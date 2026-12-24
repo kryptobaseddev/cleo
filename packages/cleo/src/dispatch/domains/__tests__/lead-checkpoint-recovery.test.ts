@@ -1,6 +1,6 @@
 /** Recovery across the real CLI and local MCP dispatch after a later worker exits (T15503). */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
@@ -15,11 +15,11 @@ import { expect, it, vi } from 'vitest';
 import { parseSoleEnvelope } from '../../../cli/__tests__/helpers/envelope.js';
 import { SessionHandler } from '../session.js';
 
-async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
+async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtrip') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
-  const cli = (args: string[], sessionId?: string) => {
+  const cli = (args: string[], sessionId?: string, expectedError?: string) => {
     const proc = spawnSync(
       process.execPath,
       [resolve(import.meta.dirname, '../../../../dist/cli/index.js'), ...args],
@@ -37,11 +37,20 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
           CLEO_DISABLE_AUTO_SYNC: '1',
           CLEO_STEWARD_UNIT_DISABLE: '1',
           CLEO_DAEMON_DISABLE: '1',
+          CLEO_AGENTMBX_DISABLE: '1',
         },
         encoding: 'utf8',
         timeout: 30000,
       },
     );
+    if (expectedError) {
+      expect(proc.status).toBe(6);
+      expect(parseSoleEnvelope(proc.stdout)).toMatchObject({
+        success: false,
+        error: { codeName: expectedError },
+      });
+      return;
+    }
     expect(proc.status, proc.error?.message ?? proc.stderr + proc.stdout).toBe(0);
     const result = parseSoleEnvelope(proc.stdout);
     expect(result.success).toBe(true);
@@ -50,7 +59,11 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
   try {
     mkdirSync(dir);
     mkdirSync(home);
-    mkdirSync(join(root, '.git'));
+    // Native startup resolves the actual git worktree and its common directory.
+    if (kind === 'linked') {
+      const git = spawnSync('git', ['init', '--quiet'], { cwd: root, encoding: 'utf8' });
+      expect(git.status, git.stderr).toBe(0);
+    } else mkdirSync(join(root, '.git'));
     vi.stubEnv('CLEO_ROOT', root);
     vi.stubEnv('CLEO_DIR', dir);
     vi.stubEnv('CLEO_HOME', home);
@@ -117,6 +130,7 @@ esac
       renderGitHub('b'.repeat(40));
       vi.stubEnv('PATH', root + delimiter + process.env.PATH);
     }
+    const historicalStop = 'STOP delivery pending a new independent review';
     const updatedAt = new Date().toISOString();
     const save = async (id: string, note?: string) => {
       const task: Task = {
@@ -145,6 +159,249 @@ esac
     await awaitBackgroundOps();
     await closeAllDatabases();
 
+    if (kind === 'roundtrip') {
+      const writer = cli(['session', 'start', '--agent', 'writer']) as Session;
+      const note = 'STOP until the owner confirms';
+      const steps = ['Check the reviewer', 'Recheck the PR head'];
+      const holds = ['No deploy', 'No takeover', 'X'.repeat(500)];
+      const refs = Array.from({ length: 50 }, (_, i) => 'D' + (11306 + i));
+      const later = 'Watcher restarted';
+      const handoff = {
+        note,
+        nextAction: steps[0],
+        claimedTaskIdsAtEnd: ['T803'],
+        continuation: {
+          nextActions: steps,
+          blockers: holds,
+          refs,
+          prHeads: ['#317@abc1234'],
+          changedWork: ['Reviewed queue'],
+          branches: ['task/T803'],
+          worktrees: ['checkout'],
+        },
+      };
+      const notes = [
+        'Independent work',
+        expect.stringMatching(/ UTC: STOP until the owner confirms$/),
+        expect.stringMatching(/ UTC: Watcher restarted$/),
+        expect.stringMatching(/ UTC: Review pending$/),
+        expect.stringMatching(/ UTC: Hold release$/),
+        expect.stringMatching(/ UTC: Check A, B \| C$/),
+        expect.stringMatching(/ UTC: Keep both\nlines$/),
+      ];
+      const readNotes = (count = notes.length) =>
+        expect(cli(['show', 'T803', '--full'])).toMatchObject({
+          task: { priority: 'high', notes: notes.slice(0, count) },
+        });
+      const checkClaim = (claimed: boolean) =>
+        expect(cli(['claim', 'show', 'T803'])).toMatchObject({ claimed });
+      const readEnd = (sessionId = writer.id) => {
+        checkClaim(false);
+        expect(cli(['session', 'show', sessionId, '--include', 'debrief', '--full'])).toMatchObject(
+          { handoff },
+        );
+        expect(cli(['session', 'handoff', '--full'])).toMatchObject({
+          handoff: { ...handoff, sessionId, actionPrStatus: 'unknown' },
+        });
+        readNotes();
+      };
+      // Each command and each proof starts in its own process, without a shared JS cache.
+      const rows = [
+        {
+          write: ['note', 'T803', note],
+          read: () =>
+            expect(cli(['show', 'T803', '--full'])).toMatchObject({
+              task: { notes: notes.slice(0, 2) },
+            }),
+        },
+        {
+          write: [
+            'update',
+            'T803',
+            '--note',
+            later,
+            '--notes=Review pending',
+            '--note',
+            'Hold release',
+            '--priority',
+            'high',
+          ],
+          read: () => readNotes(5),
+        },
+        {
+          write: [
+            'update',
+            'T803',
+            '--params',
+            JSON.stringify({ notes: ['Check A, B | C', 'Keep both\nlines'] }),
+          ],
+          read: readNotes,
+        },
+        {
+          write: ['update', 'T803', '--note', '--notes=missing previous value'],
+          error: 'E_VALIDATION_FAILED',
+          read: readNotes,
+        },
+        {
+          write: ['update', 'T803', '--params', '{"priority":"low","notes":["never append"," "]}'],
+          error: 'E_VALIDATION_FAILED',
+          read: readNotes,
+        },
+        {
+          write: ['update', 'T803', '--checkpoint-task', 'T802', '--note', 'a', '--notes=b'],
+          error: 'E_VALIDATION_FAILED',
+          read: readNotes,
+        },
+        {
+          write: ['update', 'T803', '--params', '{"priority":"low"}', '--note', 'c'],
+          error: 'E_VALIDATION_FAILED',
+          read: readNotes,
+        },
+        { write: ['claim', 'T803'], read: () => checkClaim(true) },
+        {
+          write: ['unclaim', 'T803'],
+          read: () => {
+            checkClaim(false);
+            readNotes();
+          },
+        },
+        { write: ['claim', 'T803'], read: () => checkClaim(true) },
+        {
+          write: [
+            'session',
+            'end',
+            '--next-action',
+            'Read',
+            '--blocker',
+            'X'.repeat(500) + 'A',
+            '--blocker',
+            'X'.repeat(500) + 'B',
+          ],
+          error: 'E_VALIDATION',
+          read: () => checkClaim(true),
+        },
+        {
+          write: [
+            'session',
+            'end',
+            '--blocker',
+            'STOP',
+            ...refs.map((ref) => '--ref=' + ref),
+            '--ref=T999',
+          ],
+          error: 'E_VALIDATION',
+          read: () => checkClaim(true),
+        },
+        {
+          write: [
+            'session',
+            'end',
+            '--session',
+            writer.id,
+            '--note',
+            note,
+            ...steps.flatMap((step) => ['--next-action', step]),
+            ...holds.flatMap((hold) => ['--blocker', hold]),
+            ...refs.map((ref) => '--ref=' + ref),
+            '--pr-head',
+            '#317@abc1234',
+            '--changed',
+            'Reviewed queue',
+            '--branch',
+            'task/T803',
+            '--worktree',
+            'checkout',
+          ],
+          read: readEnd,
+        },
+      ];
+      for (const row of rows) {
+        cli(row.write, writer.id, row.error);
+        row.read();
+      }
+
+      const { id: sessionId } = cli(['session', 'start', '--agent', 'dispatch-writer']) as Session;
+      cli(['claim', 'T803'], sessionId);
+      vi.stubEnv('CLEO_SESSION_ID', sessionId);
+      vi.stubEnv('CLEO_SESSION_END_SNAPSHOT', 'inline');
+      vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      const handler = new SessionHandler();
+      for (const continuation of [
+        { blockers: [...holds, 'X'.repeat(501)], refs },
+        { blockers: holds, refs: [...refs, 'T999'] },
+      ]) {
+        const rejected = await handler.mutate('end', { sessionId, note, continuation });
+        expect(rejected).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
+        expect(cli(['session', 'show', sessionId, '--full'])).toMatchObject({
+          id: sessionId,
+          status: 'active',
+        });
+        checkClaim(true);
+      }
+      const ended = await handler.mutate('end', {
+        sessionId,
+        note,
+        continuation: structuredClone(handoff.continuation),
+      });
+      expect(ended).toMatchObject({ success: true, data: { sessionId, ended: true } });
+      readEnd(sessionId);
+
+      // Exercise orchestrate.handoff with the real session operations, keeping
+      // the successor in this non-git fixture.
+      const { orchestrateHandoff } = await import('@cleocode/core/orchestrate/handoff-ops');
+      const { sessionStatus, sessionEnd, sessionContextInject } = await import(
+        '@cleocode/core/session/engine-ops'
+      );
+      mkdirSync(join(root, 'protocols'), { recursive: true });
+      writeFileSync(join(root, 'protocols', 'implementation.md'), '# Implementation protocol\n');
+      const predecessor = cli(['session', 'start', '--agent', 'orchestrator']) as Session;
+      cli(['update', 'T802', '--files', 'src/review.ts'], predecessor.id);
+      cli(['claim', 'T803'], predecessor.id);
+      vi.stubEnv('CLEO_SESSION_ID', predecessor.id);
+      const instructions = { note: 'Hold release Δ\nAwait review.', nextAction: 'Verify T803' };
+      const inputs = {
+        taskId: 'T802',
+        protocolType: 'implementation',
+        noWorktree: true,
+        ...instructions,
+      };
+      const operations = { sessionStatus, sessionEnd, sessionContextInject };
+      expect(await orchestrateHandoff(inputs, operations, root)).toMatchObject({
+        success: true,
+        data: {
+          predecessorSessionId: predecessor.id,
+          endedSessionId: predecessor.id,
+          steps: {
+            contextInject: { status: 'completed' },
+            sessionEnd: { status: 'completed' },
+            spawn: { status: 'completed' },
+          },
+        },
+      });
+      expect(cli(['session', 'handoff', '--full'])).toMatchObject({
+        handoff: { ...instructions, sessionId: predecessor.id, claimedTaskIdsAtEnd: ['T803'] },
+      });
+      checkClaim(false);
+      readNotes();
+
+      // An actual end followed by resume must not let a replacement overwrite the debrief.
+      cli(['session', 'resume', sessionId]);
+      cli(['claim', 'T803'], sessionId);
+      vi.stubEnv('CLEO_SESSION_ID', sessionId);
+      expect(await orchestrateHandoff(inputs, operations, root)).toMatchObject({
+        success: false,
+        error: { code: 'E_ALREADY_EXISTS', details: { sessionId, ended: false } },
+      });
+      expect(cli(['session', 'show', sessionId, '--full'])).toMatchObject({ status: 'active' });
+      expect(cli(['session', 'show', sessionId, '--include', 'debrief', '--full'])).toMatchObject({
+        handoff,
+      });
+      checkClaim(true);
+      readNotes();
+      return;
+    }
+
     const expected =
       kind === 'pr'
         ? leadHandoff
@@ -172,7 +429,15 @@ esac
         ],
         writer.id,
       );
-      expect(cli(['session', 'end', '--session', writer.id])).toMatchObject({ ended: true });
+      expect(
+        cli([
+          'session',
+          'end',
+          '--session',
+          writer.id,
+          ...(kind === 'linked' ? ['--note', historicalStop] : []),
+        ]),
+      ).toMatchObject({ ended: true });
     }
     const other = cli(['session', 'start', '--name', 'Unrelated', '--agent', 'other']) as Session;
     expect(other.id).toBeTruthy();
@@ -251,7 +516,89 @@ esac
     const first = await read();
     const leadTransfer = { authorized: false, reason: expect.stringContaining('cannot assume') };
     if (kind === 'linked') {
+      const recentSessionHolds = [
+        { sessionId: expect.any(String), endedAt: expect.any(String), note: historicalStop },
+      ];
+      expect(first.data.recentSessionHolds).toEqual(recentSessionHolds);
+      const page = cli(['session', 'board', '--lead', '--cursor', 'holds.first']);
+      expect(page).toMatchObject({ holds: recentSessionHolds, nextCursor: null });
+      expect((await read('holds.first')).data).toEqual(page);
+      const binary = join(root, 'agentmbx');
+      const observation = {
+        key: projectId,
+        state: 'live',
+        epoch: 1,
+        evidence: null,
+        head: {
+          agent: 'fixture-lead',
+          host: 'fixture',
+          kind: 'owner',
+          authority: 'owner',
+          exp: '2099-01-01T00:00:00.000Z',
+        },
+        liveness: {
+          scope: 'native',
+          state: 'active',
+          authoritative: true,
+          heartbeat_age_s: 1,
+          stale_after_s: 600,
+        },
+      };
+      writeFileSync(
+        binary,
+        `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
+        { mode: 0o700 },
+      );
+      for (const provider of ['claude-code', 'codex']) {
+        const hook = spawnSync(
+          process.execPath,
+          [
+            resolve(import.meta.dirname, '../../../../bin/cleo.js'),
+            'hook',
+            'run',
+            '--provider',
+            provider,
+            '--event',
+            'SessionStart',
+          ],
+          {
+            cwd: root,
+            env: {
+              PATH: process.env.PATH,
+              HOME: home,
+              CLEO_HOME: home,
+              CLEO_AGENT_ROLE: 'lead',
+              CLEO_AGENTMBX_BIN: binary,
+              CLEO_AGENTMBX_DISABLE: provider === 'codex' ? '0' : '1',
+              CLEO_DISABLE_AUTO_SYNC: '1',
+              CLEO_DAEMON_DISABLE: '1',
+              CLEO_WARM: '0',
+            },
+            input: JSON.stringify({
+              cwd: realpathSync(root),
+              hook_event_name: 'SessionStart',
+              source: 'startup',
+              session_id: 'cold-reader',
+            }),
+            encoding: 'utf8',
+            timeout: 30000,
+          },
+        );
+        expect(hook.status, hook.stderr).toBe(0);
+        const context: string = JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
+        const line = context.split('\n').find((row) => row.startsWith('{"transferAuthorized"'));
+        expect(JSON.parse(line ?? 'null'), provider + ' ' + context.slice(0, 130)).toMatchObject({
+          transferAuthorized: false,
+          board: {
+            recentSessionHolds,
+            ...(provider === 'codex' && {
+              incumbent: { state: 'live', head: { agent: 'fixture-lead' } },
+            }),
+          },
+        });
+      }
       const captured = {
+        recentSessionHolds,
         leadTransfer,
         authority: 'evidence-only',
         handoff: {
@@ -272,14 +619,41 @@ esac
       const compact = await read(undefined, true);
       expect(compact.data).toMatchObject(captured);
       expect(compact.data.roots[0].noteParts.suffix).toContain('headsDigest');
+      const refresh = first.data.refreshCursor;
+      expect(refresh).toMatch(/^refresh\./);
+      expect(direct).toMatchObject({ refreshCursor: refresh });
+      expect(await read(refresh)).toMatchObject({ success: true, data: { unchanged: true } });
+      // Scope mismatch or an invalid tag must not elicit private notes.
+      const altered = refresh.slice(0, -1) + (refresh.endsWith('a') ? 'b' : 'a');
+      for (const refusal of [
+        await read(refresh, true),
+        await read(altered),
+        await read('refresh.invalid'),
+      ]) {
+        expect(refusal.success).toBe(false);
+        expect(refusal).not.toHaveProperty('data');
+        expect(JSON.stringify(refusal)).not.toContain('Separate release hold');
+      }
       renderGitHub('c'.repeat(40));
       const changed = {
         leadTransfer,
+        recentSessionHolds,
         handoff: { success: false },
         prCheck: { state: 'live', open: 2, savedQueue: 'differs' },
       };
       expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs'])).toMatchObject(changed);
       expect(await read()).toMatchObject({ success: true, data: changed });
+      const legacy = await read(first.data.recheckCursor);
+      expect(legacy).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+      expect(legacy).not.toHaveProperty('data');
+      const fresh = await read(refresh);
+      expect(fresh).toMatchObject({ success: true, data: changed });
+      expect(fresh.data.roots[1].note).toContain('Separate release hold');
+      expect(fresh.data).not.toHaveProperty('unchanged');
+      expect(Buffer.byteLength(JSON.stringify(fresh.data))).toBeLessThanOrEqual(8192);
+      expect(
+        cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs', '--cursor', refresh]),
+      ).toMatchObject(changed);
       return;
     }
     expect(first).toMatchObject({
@@ -388,7 +762,7 @@ esac
 }
 
 it.skipIf(process.platform === 'win32')(
-  'T15627 cold CLI and MCP detect a changed second PR after a linked checkpoint without a queue note',
+  'T15627 T15637 cold CLI, hooks and MCP retain session holds and detect a changed second PR after a linked checkpoint without a queue note',
   () => checkRecovery('linked'),
   90000,
 );
@@ -406,5 +780,11 @@ it(
 it(
   'T15571 preserves a newer plain-text hold and refuses the older checkpoint in CLI and MCP',
   () => checkRecovery('prose'),
+  90000,
+);
+
+it(
+  'T15651 checks notes, updates, claim release, session end, continuation and orchestrate.handoff from fresh processes',
+  () => checkRecovery('roundtrip'),
   90000,
 );

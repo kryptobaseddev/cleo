@@ -548,6 +548,42 @@ describe.each([false, true])('earlier blocked handoff with session.start=%s (T15
     }
   });
 
+  it.each([
+    false,
+    true,
+  ])('T15615 the capped briefing skips 25 generated plans before an older written plan, generated blocker=%s', async (blocked) => {
+    const actions = ['Read the reviews', 'Check release holds'];
+    const generated = Array.from({ length: 25 }, (_, i) => ({
+      ...prior,
+      sessionId: 'automatic' + i,
+      endedAt: '2026-12-21T12:01:40Z',
+      note: null,
+      generatedContinuation: true,
+      nextAction: 'continue T925: cleo claim adopt',
+      continuation: {
+        nextActions: ['continue T925: cleo claim adopt'],
+        blockers: blocked ? ['Generated'] : [],
+      },
+    }));
+    const result = await dispatch({
+      lastSession,
+      projectHandoff: {
+        workstreams: [
+          worker,
+          ...generated,
+          {
+            ...prior,
+            nextAction: actions[0],
+            continuation: { ...prior.continuation, nextActions: actions, blockers: [] },
+          },
+        ],
+      },
+    });
+    expect(result.view).toMatchObject({
+      historicalHandoff: { sessionId: 'earlier', nextActions: actions },
+    });
+  });
+
   it('T15585 preserves a cutoff across trimming and never advances a later hint', async () => {
     const { normalizeContinuation } = await import('@cleocode/core/sessions/handoff');
     const instruction = 'x'.repeat(499) + ' only after approval';

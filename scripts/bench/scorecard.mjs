@@ -707,7 +707,7 @@ async function withWarmDaemon(cliDir, cwd, env, expectedVersion, heapCapMb, extr
  * Spawn an interactive stdio MCP server (`startMcpServer(createCliGatewayHandler())`)
  * and run `fn(call)` against it.
  */
-async function withMcpServer(cliDir, cwd, env, heapCapMb, extraNodeArgs, fn) {
+export async function withMcpServer(cliDir, cwd, env, heapCapMb, extraNodeArgs, fn) {
   const { mcpPath, handlerPath } = resolveMcpModules(cliDir);
   const driver = `
     import { startMcpServer } from ${JSON.stringify(pathToFileURL(mcpPath).href)};

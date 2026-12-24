@@ -598,7 +598,11 @@ async function closeOrphans(
             }
           : {}),
       });
-      handoffJson = JSON.stringify({ ...handoff, orphan: marker });
+      handoffJson = JSON.stringify({
+        ...handoff,
+        ...(continuation?.nextActions.length && { generatedContinuation: true }),
+        orphan: marker,
+      });
     } catch (err) {
       handoffError = err instanceof Error ? err.message : String(err);
     }

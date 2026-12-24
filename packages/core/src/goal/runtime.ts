@@ -53,7 +53,7 @@ export const GOAL_PACKAGE = '@cleocode/goal';
 /** Bin names CLEO Goal installs, primary first (`ocg` = "open cleo goal"). */
 export const GOAL_BINS = ['cleo-goal', 'ocg'] as const;
 
-/** Install command shown in remedies (the fix of every `E_GOAL_RUNTIME_MISSING`). */
+/** Install command for setup instructions. Runtime errors diagnose the selected bin separately. */
 export const GOAL_INSTALL_COMMAND = `npm i -g ${GOAL_PACKAGE}@latest`;
 
 /** Harnesses `cleo goal install` accepts, in rollout order (owner decision). */
@@ -215,7 +215,12 @@ interface CoreCleoReads {
  * refuses a whole `show A B`, and an empty `list` exits 100 (T15534).
  * `onStoreRead` runs before each read, the only thing here that opens a store.
  */
-function coreCleoReads(projectRoot: string, env: Env, onStoreRead?: () => void): CoreCleoReads {
+function coreCleoReads(
+  projectRoot: string,
+  env: Env,
+  deadline: number,
+  onStoreRead?: () => void,
+): CoreCleoReads {
   const refusals = new Set<string>();
   const asSpawned = (unread: readonly string[]): string[] =>
     unread.map(
@@ -245,9 +250,19 @@ function coreCleoReads(projectRoot: string, env: Env, onStoreRead?: () => void):
     for (const warning of held ?? []) pushWarning(warning);
     return text;
   };
+  // A timed-out rollup may still be unwinding. Never give the next task a fresh budget.
+  const read = async <T>(argv: string, start: () => Promise<EngineResult<T>>) => {
+    if (Date.now() < deadline) {
+      onStoreRead?.();
+      const result = await within(start(), deadline);
+      if (result !== undefined) return result;
+    }
+    // @sync-invariant none:local-only the read missed the enclosing goal operation's deadline
+    throw refusal(argv, ExitCode.GENERAL_ERROR, 'E_GOAL_RUNTIME_TIMEOUT: read deadline exceeded');
+  };
   const show = async (id: string) => {
-    onStoreRead?.();
-    return (await import('../tasks/show.js')).taskShow(projectRoot, id);
+    const { taskShow } = await import('../tasks/show.js');
+    return read(`show ${id}`, () => taskShow(projectRoot, id));
   };
 
   return {
@@ -273,35 +288,44 @@ function coreCleoReads(projectRoot: string, env: Env, onStoreRead?: () => void):
       },
       children: async (parent) => {
         const argv = `list --parent ${parent} --full --limit 0`;
-        onStoreRead?.();
         const { taskList } = await import('../tasks/list.js');
-        const page = data(argv, await taskList(projectRoot, { parent, limit: 0 }));
+        const page = data(
+          argv,
+          await read(argv, () => taskList(projectRoot, { parent, limit: 0 })),
+        );
         if (page.tasks.length > 0) return page.tasks;
         // @sync-invariant none:input-shape an empty CLEO read inside goal status; nothing is written
         throw refusal(argv, ExitCode.NO_DATA, await envelope(page, 'tasks.list', 'No tasks found'));
       },
       sagaMembers: async (sagaId) => {
-        onStoreRead?.();
+        const argv = `saga members ${sagaId}`;
         const { sagaMembers } = await import('../sagas/members.js');
-        return data(`saga members ${sagaId}`, await sagaMembers(projectRoot, { sagaId })).members;
+        return data(argv, await read(argv, () => sagaMembers(projectRoot, { sagaId }))).members;
       },
       rollup: async (sagaId) => {
-        onStoreRead?.();
+        const argv = `saga rollup ${sagaId}`;
         const { sagaRollup } = await import('../sagas/rollup.js');
-        return data(`saga rollup ${sagaId}`, await sagaRollup(projectRoot, { sagaId }));
+        return data(argv, await read(argv, () => sagaRollup(projectRoot, { sagaId })));
       },
     },
   };
 }
 
-/** `work`, or `null` once `ms` pass. */
-async function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+/** A null export permits spawning the bin. An expired budget never does. */
+async function within<T>(
+  work: Promise<T>,
+  deadline: number,
+  keepCompleted = false,
+): Promise<T | undefined> {
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<null>((done) => {
-    timer = setTimeout(() => done(null), ms);
+  const late = new Promise<undefined>((done) => {
+    timer = setTimeout(() => done(undefined), Math.max(1, deadline - Date.now()));
   });
   try {
-    return await Promise.race([work, late]);
+    const result = await Promise.race([work, late]);
+    // Discovery and nested reads must not start more work late. A tick that
+    // already committed before the timer ran has an authoritative answer.
+    return keepCompleted || Date.now() < deadline ? result : undefined;
   } finally {
     clearTimeout(timer);
   }
@@ -360,13 +384,15 @@ export async function runGoalTick(
   const deadline = Date.now() + opts.timeoutMs;
   const env = opts.env ?? process.env;
   const bin = resolveGoalBin(env);
-  const goal =
-    bin === null
-      ? null
-      : await importGoalExport<typeof import('@cleocode/goal/tick')>(bin, 'tick', env);
+  if (bin === null) return null;
+  const goal = await within(
+    importGoalExport<typeof import('@cleocode/goal/tick')>(bin, 'tick', env),
+    deadline,
+  );
+  if (goal === undefined) return { status: null, stdout: '' };
   if (goal === null) return null;
   const projectRoot = realpathSync(opts.projectRoot);
-  const { cleo } = coreCleoReads(projectRoot, env);
+  const { cleo } = coreCleoReads(projectRoot, env, deadline);
   const run = goal
     .tick(input, {
       projectRoot,
@@ -381,8 +407,8 @@ export async function runGoalTick(
       (stdout): GoalTickRun => ({ status: 0, stdout }),
       (): GoalTickRun => ({ status: 1, stdout: '' }),
     );
-  const done = await within(run, deadline - Date.now());
-  if (done !== null) return done;
+  const done = await within(run, deadline, true);
+  if (done !== undefined) return done;
   process.once('exit', () => killDescendants(process.pid));
   return { status: null, stdout: '' };
 }
@@ -470,14 +496,17 @@ function readGoalReply<T>(
   }
   const body = parseVersioned(r.stdout ?? '');
   if ((r.status === 0 || r.status === 1) && body === null) {
-    const out = (r.stdout ?? '').trim().slice(0, 200);
+    const out =
+      args[0] === 'status'
+        ? `${Buffer.byteLength(r.stdout ?? '')} bytes, possibly truncated`
+        : (r.stdout ?? '').trim().slice(0, 200);
     // @sync-invariant none:local-only the goal bin replied with non-JSON; nothing is written
     return engineError(
       'E_GOAL_RUNTIME_FAILED',
       `${command} replied with non-JSON output: ${out || '(empty)'}`,
       {
         exitCode: ExitCode.GENERAL_ERROR,
-        fix: `${GOAL_INSTALL_COMMAND} (this CLEO reads ${command} as JSON, schemaVersion ${GOAL_RUNTIME_SCHEMA_VERSION})`,
+        fix: `Check ${bin} --version. Verify complete schemaVersion ${GOAL_RUNTIME_SCHEMA_VERSION} JSON from the runtime before retrying.`,
       },
     );
   }
@@ -488,7 +517,7 @@ function readGoalReply<T>(
       `${command}: ${(r.stderr ?? '').trim() || 'usage error'}`,
       {
         exitCode: ExitCode.GENERAL_ERROR,
-        fix: `${GOAL_INSTALL_COMMAND} (this CLEO needs a cleo-goal that accepts: ${args.join(' ')})`,
+        fix: `Check ${bin} --version and verify it accepts ${args.join(' ')}.`,
       },
     );
   }
@@ -499,7 +528,7 @@ function readGoalReply<T>(
       `${command} replied with schemaVersion ${String(body?.schemaVersion)}; this CLEO understands ${GOAL_RUNTIME_SCHEMA_VERSION}`,
       {
         exitCode: ExitCode.DEPENDENCY_ERROR,
-        fix: 'Upgrade both: npm i -g @cleocode/cleo@latest @cleocode/goal@latest',
+        fix: `Check ${bin} --version and select a project-compatible runtime providing schemaVersion ${GOAL_RUNTIME_SCHEMA_VERSION}.`,
       },
     );
   }
@@ -515,13 +544,16 @@ function readGoalReply<T>(
   });
 }
 
-/** The missing-bin failure, with the install command as the fix. */
+/** A missing executable may be a PATH issue even with a compatible runtime installed. */
 function goalRuntimeMissing<T>(): EngineResult<T> {
   // @sync-invariant none:local-only the goal bin is absent on this machine; nothing is written
   return engineError(
     'E_GOAL_RUNTIME_MISSING',
     `CLEO Goal is not installed: neither ${GOAL_BINS.join(' nor ')} is on PATH`,
-    { exitCode: ExitCode.DEPENDENCY_ERROR, fix: GOAL_INSTALL_COMMAND },
+    {
+      exitCode: ExitCode.DEPENDENCY_ERROR,
+      fix: `Put a project-approved ${GOAL_PACKAGE} release on PATH and check cleo-goal --version.`,
+    },
   );
 }
 
@@ -532,13 +564,17 @@ async function probeGoalState(
   slug: string,
 ): Promise<Pick<GoalReply, 'status' | 'stdout'>> {
   const { env } = process;
-  const timeout = 15_000;
-  const goal = await importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env);
+  const deadline = Date.now() + 15_000;
+  const goal = await within(
+    importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
+    deadline,
+  );
+  if (goal === undefined) return { status: null, stdout: '' };
   if (goal === null) {
     return spawnSync(bin, ['status', '--json', slug], {
       cwd: projectRoot,
       encoding: 'utf8',
-      timeout,
+      timeout: Math.max(1, deadline - Date.now()),
     });
   }
   const read = goal.readStatus(realpathSync(projectRoot), { slug, env }).then(
@@ -552,7 +588,7 @@ async function probeGoalState(
       }),
     }),
   );
-  return (await within(read, timeout)) ?? { status: null, stdout: '' };
+  return (await within(read, deadline)) ?? { status: null, stdout: '' };
 }
 
 /**
@@ -599,7 +635,7 @@ export async function resolveGoalStartBin(
   // @sync-invariant none:local-only a read-only probe could not establish JSON start support
   return engineError('E_GOAL_RUNTIME_SCHEMA', 'Could not verify open-goal JSON start support.', {
     exitCode: ExitCode.DEPENDENCY_ERROR,
-    fix: `Upgrade open-goal to 0.13.3 or later with ${GOAL_INSTALL_COMMAND} and check ocg status --json ${slug}`,
+    fix: `Check ${bin} --version. Upgrade open-goal to a project-compatible release (0.13.3 or later) and check ocg status --json ${slug}`,
   });
 }
 
@@ -622,16 +658,32 @@ export async function readGoalStatus(
   timeoutMs = 15_000,
   onStoreRead?: () => void,
 ): Promise<EngineResult<GoalRuntimeStatus>> {
+  const deadline = Date.now() + timeoutMs;
   const bin = resolveGoalBin(env);
   if (bin === null) return goalRuntimeMissing();
   const args = ['status', '--json'];
-  const goal = await importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env);
+  const timedOut: GoalReply = {
+    status: null,
+    stdout: null,
+    error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }),
+  };
+  const goal = await within(
+    importGoalExport<typeof import('@cleocode/goal/status')>(bin, 'status', env),
+    deadline,
+  );
+  if (goal === undefined) return readGoalReply(timedOut, bin, args, projectRoot, timeoutMs);
   if (goal === null) {
-    return runGoalJson<GoalRuntimeStatus>(bin, args, projectRoot, env, timeoutMs);
+    return runGoalJson<GoalRuntimeStatus>(
+      bin,
+      args,
+      projectRoot,
+      env,
+      Math.max(1, deadline - Date.now()),
+    );
   }
   // The reply goes through the bin's own JSON contract, so both paths answer and fail alike.
   const root = realpathSync(projectRoot);
-  const { cleo, asSpawned } = coreCleoReads(root, env, onStoreRead);
+  const { cleo, asSpawned } = coreCleoReads(root, env, deadline, onStoreRead);
   const read = goal.readStatus(root, { env, ...(cleo === undefined ? {} : { cleo }) }).then(
     (status): GoalReply => {
       const rollup = status.cleo && { ...status.cleo, unread: asSpawned(status.cleo.unread) };
@@ -645,11 +697,7 @@ export async function readGoalStatus(
       }),
     }),
   );
-  const reply = (await within(read, timeoutMs)) ?? {
-    status: null,
-    stdout: null,
-    error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }),
-  };
+  const reply = (await within(read, deadline)) ?? timedOut;
   return readGoalReply<GoalRuntimeStatus>(reply, bin, args, projectRoot, timeoutMs);
 }
 

@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.51.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.55.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -106,12 +106,7 @@ Check exit code and JSON `success` each call.
 | 6 | `E_GATE_RUN_FAILED` | A typed gate failed: apply each `error.details.failures[].fix`, rerun `cleo verify <id> --run` |
 | 10 | `E_PARENT_NOT_FOUND` | `cleo exists <id>` |
 | 80 | `E_LIFECYCLE_GATE_FAILED` | Unproven evidence gates (strict): `cleo done <id> --plan`, record what it names, retry. Names a planning-stage parent epic: tell the lead; never change `lifecycle.stageGate` |
-| — | `E_EVIDENCE_MISSING` / `E_EVIDENCE_INSUFFICIENT` | `cleo verify … --evidence <atoms>` with every atom kind the gate needs (e.g. `commit:<sha>` + `files:<list>` for `implemented`) |
-| — | `E_EVIDENCE_TESTS_FAILED` / `E_EVIDENCE_TOOL_FAILED` | Fix the source or failing tests, then re-verify |
-| — | `E_EVIDENCE_TOOL_VACUOUS` | Tool exited 0 but provably checked nothing (e.g. `tsc` without `-b` on a references-only tsconfig); run it in a covering mode |
-| — | `E_EVIDENCE_STALE` | Files/commits changed since `verify`; re-verify with fresh evidence |
-| — | `E_EVIDENCE_GIT_ROOT` | CLEO root is not a git checkout; declare `"evidence": { "gitRoot": "<subdir>" }` in `.cleo/project-context.json` or set `CLEO_EVIDENCE_GIT_ROOT=<repo>` |
-| — | `E_FLAG_REMOVED` | `cleo complete --force` removed per ADR-051. Use `--evidence` |
+| — | `E_EVIDENCE_*` · `E_FLAG_REMOVED` | Fix per code: `cleo briefing inject --section evidence` |
 | — | `E_IDEMPOTENCY_UNSUPPORTED` | That verb ignores `--idempotency-key` (list below); query before retrying |
 | 143 / 137 | *(killed — no code)* | **Outcome unknown; see below** |
 

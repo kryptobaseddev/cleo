@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.51.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.55.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -148,7 +148,7 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 
 | Step | Command | ~Tokens |
 |------|---------|---------|
-| Search | `cleo memory find "query"` | 50/hit |
+| Search | `cleo memory find "query"` includes marked partial hits. Use `--exact-only` to exclude them. | 50/hit |
 | Context | `cleo memory timeline <id>` | 200-500 |
 | Details | `cleo memory fetch <id>` | 500/entry |
 | Save | `cleo memory observe "text" --title "title"` | — |
@@ -323,6 +323,10 @@ A merged PR closes the tasks its body names (`Closes: T#### AC1,AC2`; `Refs:` bi
 
 | Exit | Code | Fix |
 |:----:|------|-----|
+| — | `E_EVIDENCE_MISSING` / `E_EVIDENCE_INSUFFICIENT` | `cleo verify … --evidence <atoms>` with every atom kind the gate needs (e.g. `commit:<sha>` + `files:<list>` for `implemented`) |
+| — | `E_EVIDENCE_TOOL_VACUOUS` | Tool exited 0 but provably checked nothing (e.g. `tsc` without `-b` on a references-only tsconfig); run it in a covering mode |
+| — | `E_EVIDENCE_STALE` | Files/commits changed since `verify`; re-verify with fresh evidence |
+| — | `E_EVIDENCE_TOOL_FAILED` | Fix the source, then re-verify |
 | — | `E_EVIDENCE_TESTS_FAILED` | Fix failing tests before re-verifying with `tool:test-affected` (needs `testing.affectedCommand`), a targeted `test-run:<json>` or `tool:test`, or `ci:<pr>` once merged (needs `evidence.ciSatisfies`) |
 | — | `E_EVIDENCE_INVALID_DECISION` | `decision:<id>` atom — decision ID not found or not accepted/proposed in BRAIN |
 | — | `E_EVIDENCE_GIT_ROOT` | The CLEO root is not a git checkout — a LAYOUT fact, not a failing atom. One child repo, or a `commit:` SHA that exists in exactly one child, resolves automatically. Otherwise declare it: `"evidence": { "gitRoot": "<subdir>" }` in `.cleo/project-context.json`, or `CLEO_EVIDENCE_GIT_ROOT=<repo>` for one invocation |
