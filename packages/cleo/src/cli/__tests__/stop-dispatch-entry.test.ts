@@ -21,11 +21,13 @@ import {
   hasGoalWorkspace,
   MAX_REASON_CHARS,
   MAX_TICK_TIMEOUT_MS,
+  parseTick,
   processStopDispatchDeps,
   runBounded,
   runTickKillable,
   SESSION_END_BENIGN_EXITS,
   SESSION_END_PROVIDERS,
+  STOP_DISPATCH_PROVIDERS,
   type StopDispatchDeps,
   sessionEndHook,
   stopDispatch,
@@ -79,6 +81,68 @@ function deps(
     } satisfies StopDispatchDeps,
   };
 }
+
+describe('long goal continuations (T15711)', () => {
+  const header = '<goal_status turn="23" run="2a63e611a001">';
+  const tail =
+    'Plan: S1 done · S2 active\nLast progress (turn 22): STOP. Await review.\n</goal_status>';
+  const block = (reason: string): TickRun => ({
+    started: true,
+    status: 0,
+    stdout: JSON.stringify({ decision: 'block', reason }),
+  });
+
+  it.each(
+    STOP_DISPATCH_PROVIDERS,
+  )('keeps the plan, STOP and exact timeout counts on %s', (provider) => {
+    const marks = Array.from({ length: 316 }, (_, i) => `✓ C${i + 1} (host)`).join('  ');
+    const reason = `${header}\nCriteria: ${marks}  · I1  · I2\n${tail}`;
+    expect(reason.length).toBeGreaterThan(MAX_REASON_CHARS);
+    const result = parseTick(block(reason), provider);
+    if (result.kind !== 'block') throw new Error('Expected a continuation');
+    const compact = `${header}\nCriteria: ✓ C1–C316 (host)  · I1–I2\n${tail}`;
+    expect(JSON.parse(result.answer)).toEqual(
+      provider === 'kimi'
+        ? { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: compact } }
+        : { decision: 'block', reason: compact },
+    );
+    expect(result.progress).toBe('run 2a63e611a001, turn 23, 316/318 proven, active stage S2');
+  });
+
+  it('counts an oversized alternating board and preserves the stop instruction', () => {
+    const marks = Array.from(
+      { length: 320 },
+      (_, i) => `${i % 2 ? '✓' : '✗'} C${i + 1} (host)`,
+    ).join('  ');
+    const got = parseTick(block(`${header}\nCriteria: ${marks}\n${tail}`));
+    if (got.kind !== 'block') throw new Error('Expected a continuation');
+    const reason = JSON.parse(got.answer).reason;
+    expect(reason).toContain('160/320 proven. Individual marks omitted.');
+    expect(reason).toContain('cleo-goal status --json');
+    expect(reason).toContain(tail);
+  });
+
+  it('keeps gaps, marks, attribution, noncanonical ids and prose distinct', () => {
+    const marks =
+      '· C1  · C2  · C4  ✓ C5 (host)  ✓ C6 (human)  ✓ C7 (human)  ⚠ C8  ⚖ C9  ✗ C10  ◐ C11  · C012  · custom  · I1';
+    const got = parseTick(block(`${header}\nCriteria: ${marks}\n${tail}`));
+    if (got.kind !== 'block') throw new Error('Expected a continuation');
+    expect(JSON.parse(got.answer).reason).toBe(
+      `${header}\nCriteria: · C1–C2  · C4  ✓ C5 (host)  ✓ C6–C7 (human)  ⚠ C8  ⚖ C9  ✗ C10  ◐ C11  · C012  · custom  · I1\n${tail}`,
+    );
+    for (const plain of [
+      'Criteria: · C1  · C2',
+      `${header}\nCriteria: · C1  · C2`,
+      `${header}\nCriteria: · C1  · C2  invalid\n${tail}`,
+    ]) {
+      const original = parseTick(block(plain));
+      expect(original).toEqual({
+        kind: 'block',
+        answer: JSON.stringify({ decision: 'block', reason: plain }) + '\n',
+      });
+    }
+  });
+});
 
 describe('stopDispatch (T13796)', () => {
   it('a live goal blocks with its continuation; ask-enforce is skipped', async () => {

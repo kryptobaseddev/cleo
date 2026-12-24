@@ -157,8 +157,9 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
   if (!isRecord(answer)) return { kind: 'final' };
   // Never relay arbitrary hook controls from the tick.
   if (answer.decision === 'block' && typeof answer.reason === 'string') {
-    const reason = answer.reason.slice(0, MAX_REASON_CHARS);
-    const progress = goalProgress(answer.reason);
+    const continuation = goalContinuation(answer.reason);
+    const reason = (continuation?.reason ?? answer.reason).slice(0, MAX_REASON_CHARS);
+    const progress = continuation?.progress;
     return { kind: 'block', answer: blockAnswer(reason, provider), ...(progress && { progress }) };
   }
   const systemMessage =
@@ -176,9 +177,30 @@ function blockAnswer(reason: string, provider?: StopDispatchProvider): string {
   return `${JSON.stringify(answer)}\n`;
 }
 
-// Only cache counters from a complete runtime continuation. Never retain the
-// Stop payload, verdict text, or a partial response from a killed process.
-function goalProgress(reason: string): string | undefined {
+// A long run of identical marks can push the plan and the latest STOP past
+// the hook limit. Only fold exact consecutive IDs with the same attribution.
+function compactMarks(marks: readonly string[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < marks.length; i++) {
+    const current = marks[i]!;
+    const match = /^([✓✗◐⚠⚖·] )([CI])([1-9]\d{0,6})( \([\w.-]+\))?$/.exec(current);
+    if (!match) {
+      parts.push(current);
+      continue;
+    }
+    const [, mark, prefix, first, by = ''] = match;
+    let last = Number(first);
+    while (marks[i + 1] === `${mark}${prefix}${last + 1}${by}`) {
+      i++;
+      last++;
+    }
+    parts.push(last === Number(first) ? current : `${mark}${prefix}${first}–${prefix}${last}${by}`);
+  }
+  return parts.join('  ');
+}
+
+// Count the original marks. Only the counters go into the timeout cache.
+function goalContinuation(reason: string) {
   const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
   const board = /^Criteria: (.+)$/m.exec(reason)?.[1];
   if (!header || !board || !reason.includes('</goal_status>')) return;
@@ -191,7 +213,20 @@ function goalProgress(reason: string): string | undefined {
     .find((step) => step.endsWith(' active'))
     ?.split(' ')[0];
   if (stage && !/^S\d{1,8}$/.test(stage)) return;
-  return `run ${header[2]}, turn ${header[1]}, ${passed}/${marks.length} proven, active stage ${stage ?? 'none'}`;
+  const progress = `run ${header[2]}, turn ${header[1]}, ${passed}/${marks.length} proven, active stage ${stage ?? 'none'}`;
+  if (header.index === 0 && reason.trimEnd().endsWith('</goal_status>')) {
+    const line = compactMarks(marks);
+    // Alternating outcomes need not compress at all. Preserve the instructions
+    // and name the full read instead of silently cutting away the plan.
+    const summary = `${passed}/${marks.length} proven. Individual marks omitted. Run cleo-goal status --json and match run ${header[2]}.`;
+    const shown =
+      reason.length - board.length + line.length <= MAX_REASON_CHARS ||
+      line.length <= summary.length
+        ? line
+        : summary;
+    reason = reason.replace(/^Criteria: .+$/m, () => `Criteria: ${shown}`);
+  }
+  return { reason, progress };
 }
 
 function tickStatePath(input: string, stateDir?: string): string | undefined {
