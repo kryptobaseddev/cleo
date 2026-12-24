@@ -89,6 +89,19 @@ describe('showTask', () => {
       }
     });
 
+    it('returns every recognised hold whole, and the count of all notes (T15671)', async () => {
+      const hold = `HOLD T3 ${'why '.repeat(500)}`;
+      const notes = [hold, 'CI is green', 'Do not merge PR 77 until QA signs off'];
+      await seedTasks(accessor, [{ id: taskId, notes }]);
+      expect(await taskShowOperation(env.tempDir, { taskId, holds: true })).toMatchObject({
+        success: true,
+        data: { task: { notes, notePage: { items: [hold, notes[2]], total: 3 } } },
+      });
+      expect(
+        await taskShowOperation(env.tempDir, { taskId, holds: true, recentNotes: 1 }),
+      ).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
+    });
+
     it('refuses invalid page sizes, unpaired positions and stale bounds', async () => {
       await seedTasks(accessor, [{ id: taskId, notes: ['one'] }]);
       for (const params of [

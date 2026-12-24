@@ -100,11 +100,12 @@ A lead's project-wide `cleo orchestrate status` lists live workers and a stopped
 Use `cleo orchestrate status --all` for history. Epic and worker views keep all records.
 Lead `find` and `list` return five rows by default. Follow `data.fullView` for the
 same filters and all rows, or for full details on `show` and `focus`. A lead's `focus`
-keeps five ready tasks (`moreReady` counts the rest), the
-newest five notes and every note CLEO recognises as a hold, in full. When `notesState` is
-`partial`, `olderNotes.firstLines` lists every other note by number. A hold in unusual words
-can be among them, so read a line that might ask you to wait: `olderNotes.read` prints the
-newest 20 of them, and `--before-note <number>` the note with that number.
+keeps three ready tasks (`moreReady` counts the rest), the newest five notes and the newest
+ten notes CLEO recognises as a hold, in full. When `notesState` is `partial`,
+`olderNotes.firstLines` lists every other note by number and first line, `[hold]` first when
+it is one. `cleo show <id> --holds --field /data/task/notePage` prints every recognised hold
+in full. Notes counted as `unclassified` can still ask you to wait: `olderNotes.read` prints
+the newest 20, and `--before-note <number>` the note with that number.
 A lead's `show` prints each criterion CLEO recognises as a hold and five others;
 `moreAcceptance` counts the rest and names the `--full` command. In these views
 `_withheld` names prose fields and sums the others under `*`. A lead keeps them after `cleo start` and in a task worktree;

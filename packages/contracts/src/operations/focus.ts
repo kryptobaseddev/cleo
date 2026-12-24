@@ -246,8 +246,8 @@ export interface FocusShowResult {
   recentActivity?: FocusRecentCommit[];
   /**
    * The newest notes on the focused entity, oldest first (at most 5; T15044).
-   * Omitted when it has none. For the confirmed lead: those and every note that states
-   * a known hold, and every note with `--full` (T15671).
+   * Omitted when it has none. For the confirmed lead: those and the newest ten known
+   * holds, and every note with `--full` (T15671).
    */
   recentNotes?: string[];
   /**

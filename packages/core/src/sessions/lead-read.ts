@@ -64,46 +64,70 @@ export function isLeadHoldNote(note: string): boolean {
   );
 }
 
-/** Rows of an unbounded list a lead view prints whole: notes, ready tasks, plain criteria. */
+/** Rows of an unbounded list a lead view prints whole: the newest notes, and plain criteria. */
 const LEAD_ROWS = 5;
 
-/** Characters of an older note's first line that a lead view lists. */
-const FIRST_LINE_CHARS = 80;
+/** Ready tasks a lead `focus` prints. */
+const LEAD_READY = 3;
+
+/** Recognised holds a lead `focus` prints whole, newest first. */
+const LEAD_HOLDS = 10;
+
+/** Bytes the first lines of all other notes share, so a long history cannot grow the view. */
+const FIRST_LINES_BYTES = 8500;
+
+/** One note's first line without its stamp, cut to `chars`. */
+function firstLine(note: string, chars: number): string {
+  const line = note.replace(noteStamp, '').trimStart().split('\n', 1)[0] ?? '';
+  const short = [...line].slice(0, chars).join('');
+  return short === line ? line : `${short}…`;
+}
 
 /**
- * The newest {@link LEAD_ROWS} notes and every note known to state a hold, whole.
- * No rule recognises every hold ("no clearance to restart"), so each other note is
- * listed by its number and first line, never only counted, and the view says it is
- * partial. The number is the `--before-note` that reads the note.
+ * The newest {@link LEAD_ROWS} notes and the newest {@link LEAD_HOLDS} recognised
+ * holds, whole. Every other note is listed by number and first line, a hold marked
+ * `[hold]`. No rule recognises every hold ("no clearance to restart"), so the rest
+ * are counted as unclassified, never as holding nothing. When the list would take
+ * more room than the notes, the notes are printed instead.
  */
-function leadNotes(notes: unknown, id: unknown, fullView: string): Row {
+function leadNotes(notes: unknown, id: unknown): Row {
   if (!Array.isArray(notes)) return {};
-  const whole = (note: unknown, index: number) =>
-    index >= notes.length - LEAD_ROWS || isLeadHoldNote(String(note));
-  const recentNotes = notes.filter(whole);
-  const older = notes.flatMap((note, index) =>
-    whole(note, index) ? [] : [{ number: index + 1, text: String(note) }],
-  );
-  const last = older.at(-1);
-  if (!last) return { recentNotes };
-  return {
-    recentNotes,
+  const rows = notes.map((note, index) => {
+    const text = String(note);
+    return { number: index + 1, text, hold: isLeadHoldNote(text) };
+  });
+  const holds = rows.filter(({ hold }) => hold);
+  const whole = new Set([...rows.slice(-LEAD_ROWS), ...holds.slice(-LEAD_HOLDS)]);
+  const listed = rows.filter((row) => !whole.has(row));
+  const last = listed.at(-1);
+  if (!last || !id) return { recentNotes: notes };
+  // A row also spends about 14 bytes on its number, quotes and marks.
+  const room = Math.floor(FIRST_LINES_BYTES / listed.length) - 14;
+  const chars = Math.max(20, Math.min(80, room));
+  const listedHolds = listed.filter(({ hold }) => hold).length;
+  const page = `--recent-notes ${Math.min(20, last.number)} --before-note ${last.number}`;
+  const view = {
+    recentNotes: rows.filter((row) => whole.has(row)).map(({ text }) => text),
     notesState: 'partial',
     olderNotes: {
-      count: older.length,
-      bytes: projectionFieldBytes(older.map(({ text }) => text)),
-      read: id
-        ? `cleo show ${id} --recent-notes ${Math.min(20, last.number)} --before-note ${last.number} --field /data/task/notePage`
-        : fullView,
+      holds: { whole: holds.length - listedHolds, listed: listedHolds },
+      unclassified: {
+        whole: whole.size - (holds.length - listedHolds),
+        listed: listed.length - listedHolds,
+      },
+      readHolds: `cleo show ${id} --holds --field /data/task/notePage`,
+      read: `cleo show ${id} ${page} --field /data/task/notePage`,
       firstLines: Object.fromEntries(
-        older.map(({ number, text }) => {
-          const line = text.replace(noteStamp, '').trimStart().split('\n', 1)[0] ?? '';
-          const short = [...line].slice(0, FIRST_LINE_CHARS).join('');
-          return [number, short === line ? line : `${short}…`];
-        }),
+        listed.map(({ number, text, hold }) => [
+          number,
+          (hold ? '[hold] ' : '') + firstLine(text, chars),
+        ]),
       ),
     },
   };
+  return projectionFieldBytes(view) < projectionFieldBytes({ recentNotes: notes })
+    ? view
+    : { recentNotes: notes };
 }
 
 /**
@@ -123,14 +147,14 @@ function leadCriteria(rows: readonly Row[], fullView: string): Row {
   };
 }
 
-/** The first {@link LEAD_ROWS} ready tasks, and the rest as a count, size and exact command. */
-function leadWave(wave: unknown, fullView: string): Row {
+/** The first {@link LEAD_READY} ready tasks, and the rest as a count and size. */
+function leadWave(wave: unknown): Row {
   if (!Array.isArray(wave)) return { readyWave: wave };
-  const rest = wave.slice(LEAD_ROWS);
+  const rest = wave.slice(LEAD_READY);
   return {
-    readyWave: wave.slice(0, LEAD_ROWS).map(withoutEmpty),
+    readyWave: wave.slice(0, LEAD_READY).map(withoutEmpty),
     ...(rest.length > 0 && {
-      moreReady: { count: rest.length, bytes: projectionFieldBytes(rest), fullView },
+      moreReady: { count: rest.length, bytes: projectionFieldBytes(rest) },
     }),
   };
 }
@@ -154,7 +178,9 @@ function shortenWithheld(record: Row): Row {
 }
 
 function diagnosticStatus(check: unknown) {
-  return isRecord(check) ? discloseProjection(check, { status: check.status }) : check;
+  return isRecord(check)
+    ? shortenWithheld({ ...discloseProjection(check, { status: check.status }) })
+    : check;
 }
 
 /**
@@ -271,8 +297,8 @@ export function compactLeadRead(data: unknown, operation: string, fullView: stri
       coverage: diagnosticStatus(coverage),
       knowledgeHealth: health,
       blockers,
-      ...leadWave(data.readyWave, fullView),
-      ...leadNotes(data.recentNotes, isRecord(data.identity) && data.identity.id, fullView),
+      ...leadWave(data.readyWave),
+      ...leadNotes(data.recentNotes, isRecord(data.identity) && data.identity.id),
       _truncated: data._truncated,
       _truncatedFields: data._truncatedFields,
       fullView,

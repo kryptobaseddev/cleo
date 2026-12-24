@@ -1153,7 +1153,7 @@ export class TasksHandler implements DomainHandler {
         response.success &&
         source === 'mcp' &&
         operation === 'show' &&
-        params?.recentNotes !== undefined
+        (params?.recentNotes !== undefined || params?.holds === true)
       ) {
         const { applyProjectionPlan } = await import('@cleocode/core/dispatch/mvi-projection');
         response.data = applyProjectionPlan(response.data, 'tasks.show', 'mvi');

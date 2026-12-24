@@ -338,10 +338,28 @@ export async function taskShowOperation(
   projectRoot: string,
   params: TasksShowParams,
 ): Promise<EngineResult<TasksShowResult | { task: TaskRecord; history?: LifecycleStageEntry[] }>> {
-  const { recentNotes, beforeNote } = params;
-  if (recentNotes === undefined && beforeNote === undefined) {
-    return readTaskForShow(projectRoot, params);
+  const { recentNotes, beforeNote, holds } = params;
+  const paged = recentNotes !== undefined || beforeNote !== undefined;
+  if (holds) {
+    if (paged) {
+      // @sync-invariant none:input-shape two selections of the same notes are query arguments
+      return engineError('E_VALIDATION', 'holds cannot be combined with a note page', {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: 'Pass holds alone, or recentNotes with an optional beforeNote.',
+      });
+    }
+    const shown = await readTaskForShow(projectRoot, params);
+    if (!shown.success) return shown;
+    const { isLeadHoldNote } = await import('../sessions/lead-read.js');
+    const all = shown.data.task.notes ?? [];
+    shown.data.task.notePage = {
+      items: all.filter(isLeadHoldNote),
+      total: all.length,
+      nextBeforeNote: null,
+    };
+    return shown;
   }
+  if (!paged) return readTaskForShow(projectRoot, params);
   if (
     recentNotes === undefined ||
     !Number.isSafeInteger(recentNotes) ||
