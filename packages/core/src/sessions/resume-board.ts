@@ -1172,6 +1172,16 @@ export async function readResumeLead(
         },
       );
       const refused = incomplete();
+      // The open target moved. Expose the new revision for inspection,
+      // without reviving the old instruction, its review or its cursor.
+      if (!task && result.actionPrStatus === 'verified-open' && prCheck.state === 'live') {
+        const observed = {
+          ...refused,
+          prCheck: { ...prCheck, headsOmitted: undefined },
+          openPrHeads: live.nodes,
+        };
+        if (fits(observed)) return observed;
+      }
       if (task || result.actionPrStatus !== 'merged' || prCheck.state !== 'live') return refused;
 
       // Preserve the refusal and null cursor. A remaining link can guide inspection,

@@ -2020,7 +2020,19 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).handoff).toEqual(local.handoff);
         feed([row, second], 'other-repo');
         expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
-        for (const nodes of [[], [second], [second, { ...row, headRefOid: 'f'.repeat(40) }]]) {
+        // T15653: a moved head remains visible, with no transferable action.
+        const moved = { ...row, headRefOid: 'f'.repeat(40) };
+        feed([second, moved]);
+        const newer = await live();
+        expect(newer).toMatchObject({
+          openPrHeads: [second, moved],
+          handoff: { success: false },
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+        });
+        expect(newer.handoff).not.toHaveProperty('data');
+        expect(newer.prCheck.headsOmitted).toBeUndefined();
+        for (const nodes of [[], [second]]) {
           feed(nodes);
           const conflict = await live();
           expect(conflict.prCheck).toMatchObject({ state: 'live', headsOmitted: true });
