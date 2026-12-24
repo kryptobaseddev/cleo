@@ -123,6 +123,32 @@ describe('cleo-goal status --json', () => {
     bin('cleo-goal', 'echo \'{"schemaVersion":2,"goal":null}\'');
     const refused = await readGoalStatus(dir, { PATH: dir });
     expect(refused.success ? null : refused.error.code).toBe('E_GOAL_RUNTIME_SCHEMA');
+    expect(refused.success ? '' : refused.error.fix).not.toContain('@latest');
+  });
+
+  it('T15665: preserves the last criterion of a complete large spawned status', async () => {
+    const criteria = Array.from({ length: 117 }, (_, i) => ({
+      id: `C${i + 1}`,
+      statement: 'retain '.repeat(90),
+    }));
+    const body = JSON.stringify({ schemaVersion: 1, goal: 'large', status: 'running', criteria });
+    expect(Buffer.byteLength(body)).toBeGreaterThan(71_000);
+    bin('cleo-goal', `printf '%s' '${body}'`);
+    const result = await readGoalStatus(dir, { PATH: dir });
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.data.criteria).toEqual(criteria);
+  });
+
+  it('T15665: diagnoses an incomplete 64 KiB reply without prescribing a global upgrade', async () => {
+    const prefix = '{"schemaVersion":1,"goal":"large","criteria":["'.padEnd(65_536, 'x');
+    bin('cleo-goal', `printf '%s' '${prefix}'`);
+    const result = await readGoalStatus(dir, { PATH: dir });
+    if (result.success) throw new Error('Expected a truncated status to fail');
+    expect(result.error.code).toBe('E_GOAL_RUNTIME_FAILED');
+    expect(result.error.message).toContain('65536 bytes');
+    expect(result.error.message).not.toContain('xxxx');
+    expect(result.error.fix).toContain('--version');
+    expect(result.error.fix).not.toContain('@latest');
   });
 
   it('passes an unjudged criterion through with null by and detail (T13870)', async () => {
@@ -223,10 +249,12 @@ describe('cleo goal install --harness', () => {
     }
   });
 
-  it('fails with the install command when the bin is missing', async () => {
+  it('diagnoses a missing bin without assuming a global install is needed', async () => {
     const result = await installGoalForHarness(dir, 'opencode', { PATH: dir });
     expect(result.success ? null : result.error.code).toBe('E_GOAL_RUNTIME_MISSING');
-    expect(result.success ? null : result.error.fix).toBe('npm i -g @cleocode/goal@latest');
+    if (result.success) throw new Error('Expected a missing runtime');
+    expect(result.error.fix).toContain('PATH');
+    expect(result.error.fix).not.toContain('@latest');
   });
 
   it('kimi installs only Stop in a project home and returns the launch command', async () => {
