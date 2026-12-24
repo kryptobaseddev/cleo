@@ -823,7 +823,16 @@ export async function readResumeLead(
             hash('sha256', JSON.stringify([board.recheckCursor, holds, nextCursor]), 'base64url')
           : null,
     };
-    if (Buffer.byteLength(JSON.stringify(withHolds)) <= leadByteLimit(age)) return withHolds;
+    const limit = leadByteLimit(age);
+    const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
+    if (fits(withHolds)) return withHolds;
+
+    // The snapshot may have had room for worker discovery before the
+    // session evidence arrived. Keep the bound cursor and every source first.
+    const { localOrca, ...essential } = { localOrca: undefined, ...withHolds };
+    if (localOrca && fits(essential)) return essential;
+    const terse = { ...essential, guidance: undefined };
+    if (fits(terse)) return terse;
   }
   // Never clip a blocker or displace a root to fit optional session history.
   return {

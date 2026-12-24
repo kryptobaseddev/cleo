@@ -515,14 +515,20 @@ function written(row: HandoffEvidence) {
   );
 }
 
-// Match a directive at a line boundary, including Markdown and emoji markers.
-// Preserve the original source verbatim when surfacing it.
+// Only a line-leading directive counts. Accept Markdown and list markers,
+// including an unchecked box or a keycap, without rewriting the source text.
 const holdNote =
-  /^(?:[\t \p{Zs}*#>_+\-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)])*(?:HOLD|STOP)(?:\b|__(?=\W|$))/imu;
+  /^(?:[\t\p{Zs}*#>_+•-]|\[[\t\p{Zs}]\]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)]|\d\ufe0f?\u20e3)*(?:\[(?:HOLD|STOP)\]|(?:HOLD(?![\t\p{Zs}-]+music\b)|STOP(?!-gap\b))_{0,2}\b)/imu;
+
+/** Recognize written STOP and HOLD directives for both ranking and recovery. @internal */
+export function isSessionHold(text: string): boolean {
+  return holdNote.test(text);
+}
+
 function evidenceClass(row: HandoffEvidence) {
   if (
     (!row.generatedContinuation && row.continuation?.blockers.length) ||
-    holdNote.test(row.note ?? '')
+    isSessionHold(row.note ?? '')
   )
     return 'holds';
   return written(row) ? 'instructions' : 'activity';
@@ -769,7 +775,7 @@ export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.f
     const blockers = new Set<string>();
     for (const source of [primary, fallback]) {
       if (!source) continue;
-      if (typeof source.note === 'string' && holdNote.test(source.note)) notes.add(source.note);
+      if (typeof source.note === 'string' && isSessionHold(source.note)) notes.add(source.note);
       if (
         ('generatedContinuation' in source && source.generatedContinuation) ||
         ('orphan' in source && source.orphan)
@@ -777,7 +783,7 @@ export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.f
         continue;
       const actions = source.continuation?.nextActions;
       for (const text of [source.nextAction, ...(Array.isArray(actions) ? actions : [])])
-        if (typeof text === 'string' && holdNote.test(text)) notes.add(text);
+        if (typeof text === 'string' && isSessionHold(text)) notes.add(text);
       const raw = source.continuation?.blockers;
       if (Array.isArray(raw))
         for (const item of raw) if (typeof item === 'string' && item.trim()) blockers.add(item);
