@@ -2333,16 +2333,34 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
-      it('T15589 keeps an exact action and all holds visible together on both entry paths', async () => {
+      it.each([
+        ['current', 'Await independent review'],
+        ['held', 'Hold pending independent review'],
+      ])('T15589 T15639 keeps an exact action and all blockers visible together on both entry paths when %s', async (state, first) => {
         await link('T9002', head, 'failure');
         const action = 'Recheck #430 at 12ab12ab1 before considering any action.';
-        const holds = ['Hold pending independent review', 'Keep the incumbent running'];
+        const holds = [first, 'Keep the incumbent running'];
         const { updateTask } = await import('../../tasks/update.js');
         await updateTask(
           { taskId: 'T9001', checkpointPr: 430, notes: action, checkpointBlockers: holds },
           root,
         );
         const expected = [...holds, 'PR #430 CI: failure'];
+        if (state === 'held') {
+          // The lead decision on T15639: a blocker that is a hold outranks the saved action.
+          const board = await read();
+          expect(board).toMatchObject({
+            handoffState: 'held',
+            handoff: { success: false },
+            holds: { total: 1, notes: [{ taskId: 'T9001', text: first }] },
+          });
+          for (const text of [action, ...expected]) expect(board.roots[0]?.note).toContain(text);
+          for (const latest of await previews()) {
+            expect(latest?.text.startsWith(`Held by T9001: ${first} `)).toBe(true);
+            expect(latest).toMatchObject({ handoffState: 'held', reportedBlockers: expected });
+          }
+          return;
+        }
         expect((await read()).handoff).toMatchObject({
           success: true,
           data: { savedNextAction: action, blockers: expected },
