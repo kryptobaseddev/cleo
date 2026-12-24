@@ -630,6 +630,31 @@ describe('runHookCli', () => {
     });
   });
 
+  it('T15699 Stop reconciles a missing marker only for the bound main session and still dispatches', async () => {
+    const stop = await import('../stop-dispatch-entry.js');
+    const dispatch = vi.spyOn(stop, 'stopDispatch').mockResolvedValue({ stdout: '' });
+    recordWait.mockClear();
+    try {
+      for (const input of [
+        { session_id: 'fixture' },
+        { session_id: 'other' },
+        { session_id: 'fixture', agent_id: 'child' },
+      ]) {
+        const ctx = capture(JSON.stringify({ hook_event_name: 'Stop', ...input }), {
+          CLAUDE_CODE_SESSION_ID: 'fixture',
+        });
+        expect(await runHookCli(['stop', '--provider', 'claude-code'], ctx.io)).toBe(0);
+      }
+      expect(dispatch).toHaveBeenCalledTimes(3);
+      expect(recordWait).toHaveBeenCalledExactlyOnceWith(dir, expect.any(Object), {
+        provider: 'claude-code',
+        phase: 'interrupted',
+      });
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
   it('rejects an unknown hook or provider with exit 1', async () => {
     const a = capture('');
     expect(await runHookCli(['nope'], a.io)).toBe(1);

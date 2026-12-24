@@ -8,7 +8,7 @@ import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { closeAllDatabases } from '../../store/sqlite.js';
-import { readOwnerWait, recordOwnerWait } from '../owner-wait.js';
+import { readCurrentOwnerWait, readOwnerWait, recordOwnerWait } from '../owner-wait.js';
 
 let root: string;
 const id = 'ses_20261224113911_0f3612';
@@ -138,6 +138,50 @@ describe('T15699 owner wait lifecycle', () => {
     await recordOwnerWait(root, local, { ...start, callId: 'toolu_c' });
     await recordOwnerWait(root, local, { ...start, callId: 'toolu_c', phase: 'returned' });
     expect(existsSync(marker)).toBe(false);
+    await writeFile(marker, '');
+    expect(
+      await recordOwnerWait(root, local, { provider: 'claude-code', phase: 'interrupted' }),
+    ).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+    await recordOwnerWait(root, local, { ...start, callId: 'lost-marker' });
+    await rm(marker);
+    expect(await readCurrentOwnerWait(root)).toMatchObject({ state: 'pending' });
+    await recordOwnerWait(root, local, { provider: 'claude-code', phase: 'interrupted' });
+    expect(await readCurrentOwnerWait(root)).toMatchObject({ state: 'interrupted' });
+  });
+
+  it.each([
+    'disabled',
+    'stale',
+    'invalid',
+    'revoked',
+    'expired',
+  ])('preserves an unverified %s start without granting a seat', async (state) => {
+    await recordOwnerWait(root, env, start);
+    await recordOwnerWait(root, env, { ...start, phase: 'returned' });
+    const seat = vi.mocked((await import('../../orchestrate/agentmbx.js')).runnerOf);
+    const live = seat();
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', state === 'disabled' ? '1' : '0');
+    seat.mockReturnValue(async (...args) => {
+      const result = await live(...args);
+      return {
+        ...result,
+        missing: state === 'disabled',
+        stdout: JSON.stringify({ ...JSON.parse(result.stdout), state }),
+      };
+    });
+    expect(await recordOwnerWait(root, env, { ...start, callId: 'uncertain' })).toBe(true);
+    expect(await readCurrentOwnerWait(root)).toEqual({ state: 'unknown' });
+    expect(await readOwnerWait(root, id)).toMatchObject({
+      state: 'unknown',
+      reason: 'unverified-start',
+    });
+    seat.mockReturnValue(live);
+    await closeAllDatabases();
+    expect(await readCurrentOwnerWait(root)).toMatchObject({
+      state: 'unknown',
+      reason: 'unverified-start',
+    });
   });
 
   it('does not replay a previous answer when the next native start cannot reach the seat', async () => {

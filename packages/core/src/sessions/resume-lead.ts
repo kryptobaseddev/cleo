@@ -956,18 +956,29 @@ export async function observeLeadSeat(root: string, expected: string | null, run
     incumbent.state !== 'live' ||
     !incumbent.liveness?.authoritative ||
     incumbent.liveness.scope !== 'native' ||
-    !holder.success ||
-    role === 'worker' ||
-    role === 'subagent' ||
-    (agent && agent !== incumbent.head?.agent)
+    !holder.success
   )
-    return { incumbent, held: false };
+    return { incumbent, held: false, waitSeat: null };
+  // Wait evidence follows one native lease, even when the same named lead
+  // restarts. Never persist the provider's raw session identifier.
+  const waitSeat = hash(
+    'sha256',
+    JSON.stringify([
+      expected,
+      incumbent.epoch,
+      incumbent.head?.agent,
+      incumbent.head?.host,
+      holder.data.liveness.session.session_id,
+    ]),
+  );
+  if (role === 'worker' || role === 'subagent' || (agent && agent !== incumbent.head?.agent))
+    return { incumbent, held: false, waitSeat };
   const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
   const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
     kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
   );
   const held = own.length > 0 && own.every((id) => id === holder.data.liveness.session.session_id);
-  return { incumbent, held };
+  return { incumbent, held, waitSeat };
 }
 
 /** Read a fresh observation only for a matching portable project. No cache or lease. */

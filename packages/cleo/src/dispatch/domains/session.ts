@@ -280,7 +280,12 @@ async function sessionBoardOp(
           checkpoint ??
           (cursor === 'previous'
             ? null
-            : { checkpoint: null, ownerWait: { state: 'unknown' as const } }),
+            : {
+                checkpoint: null,
+                ownerWait: await (
+                  await import('@cleocode/core/sessions/owner-wait.js')
+                ).readCurrentOwnerWait(getProjectRoot()),
+              }),
       };
     }
     if (

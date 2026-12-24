@@ -5,8 +5,8 @@
  * @task T15699
  */
 import { hash } from 'node:crypto';
-import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { z } from 'zod';
 import { getProjectRoot } from '../paths.js';
@@ -34,14 +34,18 @@ function waitKey(projectId: string, sessionId: string) {
 
 // A zero-byte local hint for NATIVE_PROMPT_WAIT_COMMAND. The marker may
 // request a session-bound check, never select a session or supply an answer.
-function updatePromptMarker(env: Readonly<Record<string, string | undefined>>, open: boolean) {
+function promptMarker(env: Readonly<Record<string, string | undefined>>) {
   const session = env.CLAUDE_CODE_SESSION_ID;
   if (!env.HOME || !session || !/^[a-zA-Z0-9_-]+$/.test(session)) return;
-  const dir = join(env.HOME, '.cache', 'cleo', 'owner-wait');
-  const path = join(dir, session);
+  return join(env.HOME, '.cache', 'cleo', 'owner-wait', session);
+}
+
+function updatePromptMarker(env: Readonly<Record<string, string | undefined>>, open: boolean) {
+  const path = promptMarker(env);
+  if (!path) return;
   try {
     if (open) {
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
     } else unlinkSync(path);
   } catch {
@@ -86,6 +90,13 @@ export async function recordOwnerWait(
   const generation = session.resumeCount ?? 0;
   const accessor = await getTaskAccessor(root);
   const key = waitKey(projectId, session.id);
+  // Most Stop events have never seen an ask. Do not take the writer
+  // lock for them. A marker, even a stale one, still needs reconciliation.
+  if (event.callId === undefined) {
+    const marker = promptMarker(env);
+    if ((!marker || !existsSync(marker)) && (await accessor.getMetaValue<unknown>(key)) == null)
+      return false;
+  }
   const id = hash('sha256', JSON.stringify([event.provider, event.callId]));
   return accessor.transaction(async (tx) => {
     const previous = entries.safeParse((await accessor.getMetaValue<unknown>(key)) ?? []);
@@ -95,6 +106,8 @@ export async function recordOwnerWait(
     // an older tool must never clear the marker of a newer pending question.
     const persist = async () => {
       await tx.setMetaValue(key, items);
+      if (proof && proof !== 'unverified')
+        await tx.setMetaValue('owner_wait_seat:' + proof.waitSeat, session.id);
       if (event.provider === 'claude-code')
         updatePromptMarker(
           env,
@@ -135,6 +148,7 @@ export async function recordOwnerWait(
       }
       if (event.callId === undefined) {
         if (changed) await persist();
+        else updatePromptMarker(env, false);
         return changed;
       }
     }
@@ -153,6 +167,28 @@ export async function recordOwnerWait(
     await persist();
     return true;
   });
+}
+
+/** Select by the live native seat. The checkpoint writer may have been replaced.
+ * A null seat means verification was skipped or failed. Never retry it implicitly.
+ */
+export async function readCurrentOwnerWait(root: string, seat?: string | null) {
+  try {
+    if (seat === undefined) {
+      const { observeLeadSeat } = await import('./resume-lead.js');
+      seat = (await observeLeadSeat(root, readDeclaredProjectIdentity(root)?.projectId ?? null))
+        .waitSeat;
+    }
+    if (seat) {
+      const id = await (await getTaskAccessor(root)).getMetaValue<unknown>(
+        'owner_wait_seat:' + seat,
+      );
+      if (typeof id === 'string') return await readOwnerWait(root, id);
+    }
+  } catch {
+    // An unreadable wait never hides the checkpoint or proves an answer.
+  }
+  return { state: 'unknown' } as const;
 }
 
 /** Read a bounded summary from the exact selected seat. Absence is unknown. */
@@ -175,7 +211,10 @@ export async function readOwnerWait(root: string, sessionId: string | null) {
   if (!current) return unknown;
   const { provider, at, phase } = current;
   const source = { provider, sessionId };
-  if (phase !== 'pending') return { ...source, state: phase, at };
+  if (phase !== 'pending')
+    return current.generation === (session.resumeCount ?? 0)
+      ? { ...source, state: phase, at }
+      : unknown;
   if (
     session.status !== 'active' ||
     current.generation !== (session.resumeCount ?? 0) ||

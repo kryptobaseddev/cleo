@@ -340,6 +340,7 @@ export async function readLeadCrashCheckpoint(
   projectRoot: string,
   nowMs = Date.now(),
   previous = false,
+  waitSeat?: string | null,
 ) {
   const accessor = await getTaskAccessor(projectRoot);
   const stored = parseCheckpoint(
@@ -350,10 +351,8 @@ export async function readLeadCrashCheckpoint(
   if (!stored) return null;
   const dirty = !previous && (await isDirty(accessor, stored));
   // The same read backs the compact projection and its explicit expansion.
-  const { readOwnerWait } = await import('./owner-wait.js');
-  const ownerWait = await readOwnerWait(projectRoot, stored.sessionId).catch(() => ({
-    state: 'unknown' as const,
-  }));
+  const { readCurrentOwnerWait } = await import('./owner-wait.js');
+  const ownerWait = await readCurrentOwnerWait(projectRoot, previous ? null : waitSeat);
   const ageMinutes = Math.max(0, Math.floor((nowMs - Date.parse(stored.at)) / 60_000));
   const externalAgeMinutes =
     stored.externalAt === null
@@ -397,23 +396,24 @@ export async function readLeadCrashCheckpoint(
 }
 
 /** Why the calling session is not the verified project lead, or `null` when it is. */
-async function whyNotLead(projectRoot: string, session: Session) {
+async function whyNotLead(projectRoot: string, session: Session, capture?: (seat: string) => void) {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
   if (isChildSession(session))
     return `it is a child of session ${session.parentSessionId || session.spawnedBySessionId}`;
   const { observeLeadSeat } = await import('./resume-lead.js');
-  const { incumbent, held } = await observeLeadSeat(
+  const { incumbent, held, waitSeat } = await observeLeadSeat(
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
   );
   if (
     !held &&
-    incumbent.state === 'unknown' &&
-    (incumbent.reason === 'timeout' || incumbent.reason === 'unavailable') &&
+    !waitSeat &&
     process.env.CLEO_AGENT_ROLE !== 'worker' &&
     process.env.CLEO_AGENT_ROLE !== 'subagent'
   )
-    return { unavailable: `AgentMBX verified no lead (${incumbent.reason})` };
+    return {
+      unavailable: `AgentMBX verified no lead (${incumbent.state === 'unknown' ? incumbent.reason : incumbent.state})`,
+    };
   if (!held)
     return incumbent.state === 'unknown'
       ? `AgentMBX verified no lead (${incumbent.reason})`
@@ -424,7 +424,9 @@ async function whyNotLead(projectRoot: string, session: Session) {
   if (name && name !== lead) return `it runs as ${name}, and the live lead is ${lead}`;
   // A session started before parents were recorded.
   const owner = await findHarnessParentSession(projectRoot, session);
-  return owner ? `it shares the harness session of session ${owner.id}` : null;
+  if (owner) return `it shares the harness session of session ${owner.id}`;
+  if (waitSeat) capture?.(waitSeat);
+  return null;
 }
 
 /**
@@ -448,8 +450,12 @@ export async function isLeadSession(projectRoot: string, session: Session): Prom
 
 /** Distinguish missing evidence from a rejected actor for passive wait records only. */
 export async function classifyLeadSession(projectRoot: string, session: Session) {
-  const reason = await whyNotLead(projectRoot, session);
-  return reason === null ? 'verified' : typeof reason === 'string' ? 'rejected' : 'unverified';
+  let waitSeat: string | undefined;
+  const reason = await whyNotLead(projectRoot, session, (seat) => {
+    waitSeat = seat;
+  });
+  if (typeof reason === 'string') return 'rejected';
+  return waitSeat ? { waitSeat } : 'unverified';
 }
 
 /** Decide whether a session may write the checkpoint, and whether that transfers the seat. */

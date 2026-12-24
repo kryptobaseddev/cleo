@@ -21,6 +21,8 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
 const crashRead = vi.hoisted(() => vi.fn());
+const currentWait = vi.hoisted(() => vi.fn(async () => ({ state: 'unknown' })));
+vi.mock('@cleocode/core/sessions/owner-wait.js', () => ({ readCurrentOwnerWait: currentWait }));
 const leadResume = vi.hoisted(() => vi.fn());
 const activeWorkers = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/adapters/orca-execution', () => ({
@@ -297,6 +299,22 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(await handler.query('board', { lead: true, crashCheckpoint: true })).toMatchObject({
       success: true,
       data: { checkpoint: null, ownerWait: { state: 'unknown' } },
+    });
+  });
+
+  it('T15699 reads a live wait even if no checkpoint exists', async () => {
+    crashRead.mockResolvedValueOnce(null);
+    const wait = {
+      state: 'pending',
+      sessionId: 'ses_current',
+      provider: 'claude-code',
+      since: '2026-12-24T00:00:00.000Z',
+      count: 1,
+    };
+    currentWait.mockResolvedValueOnce(wait);
+    expect(await handler.query('board', { lead: true, crashCheckpoint: true })).toMatchObject({
+      success: true,
+      data: { checkpoint: null, ownerWait: wait },
     });
   });
 

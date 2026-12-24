@@ -864,32 +864,33 @@ export async function readResumeLead(
   refresh = false,
 ) {
   const { board, saved, wait } = await readLeadWithWait(projectRoot, mbx, prs, compact, refresh);
-  if (!saved) return { ...board, ownerWait: unknownWait };
   const ceiling =
     leadByteLimit(
       board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
     ) + waitReserve;
-  const { recovery, ...age } = saved;
-  let checkpointAge: ResumeLeadCheckpointAge = saved;
-  if ('intent' in recovery && recovery.intent && 'savedNextAction' in recovery.intent) {
-    // A full checkpoint trims its action, so compare what it kept.
-    const kept = recovery.intent.savedNextAction.replace(/…$/, '');
-    const quoted = JSON.stringify(kept).slice(0, -1);
-    const shownAt =
-      board.handoff.success && board.handoff.data.savedNextAction.startsWith(kept)
-        ? ('/handoff/data' as const)
-        : board.roots.some((row) => row.note?.includes(quoted))
-          ? ('/roots' as const)
-          : null;
-    if (shownAt) checkpointAge = { ...age, recovery: { ...recovery, intent: { shownAt } } };
-  }
-  // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
-  const limit = ceiling - 144;
-  const pointer = { ...age, recovery: { read: recovery.read } };
-  // A held action is never followed, so the preview does not repeat it.
-  for (const entry of board.handoffState === 'held' ? [pointer] : [checkpointAge, pointer]) {
-    const placed = { ...board, checkpointAge: entry };
-    if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
+  if (saved) {
+    const { recovery, ...age } = saved;
+    let checkpointAge: ResumeLeadCheckpointAge = saved;
+    if ('intent' in recovery && recovery.intent && 'savedNextAction' in recovery.intent) {
+      // A full checkpoint trims its action, so compare what it kept.
+      const kept = recovery.intent.savedNextAction.replace(/…$/, '');
+      const quoted = JSON.stringify(kept).slice(0, -1);
+      const shownAt =
+        board.handoff.success && board.handoff.data.savedNextAction.startsWith(kept)
+          ? ('/handoff/data' as const)
+          : board.roots.some((row) => row.note?.includes(quoted))
+            ? ('/roots' as const)
+            : null;
+      if (shownAt) checkpointAge = { ...age, recovery: { ...recovery, intent: { shownAt } } };
+    }
+    // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
+    const limit = ceiling - 144;
+    const pointer = { ...age, recovery: { read: recovery.read } };
+    // A held action is never followed, so the preview does not repeat it.
+    for (const entry of board.handoffState === 'held' ? [pointer] : [checkpointAge, pointer]) {
+      const placed = { ...board, checkpointAge: entry };
+      if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
+    }
   }
   const withWait = { ...board, ownerWait: wait };
   if (Buffer.byteLength(JSON.stringify(withWait)) <= ceiling) return withWait;
@@ -902,14 +903,24 @@ export async function readResumeLead(
 }
 
 /** Apply one owner-wait observation after all source, queue and hold projections. */
-async function readLeadWithWait(...args: Parameters<typeof readLeadBoard>) {
-  const [projectRoot] = args;
-  const read = await readLeadBoard(...args);
+async function readLeadWithWait(
+  projectRoot: string,
+  mbx: boolean,
+  prs: boolean,
+  compact: boolean,
+  refresh = false,
+  previousObservation?: string | null,
+) {
+  const read = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
   const { board } = read;
-  const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow())).catch(
+  const seat = previousObservation === undefined ? read.waitSeat : previousObservation;
+  const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow()), seat).catch(
     () => undefined,
   );
-  const wait = saved?.ownerWait ?? unknownWait;
+  const current =
+    saved?.ownerWait ??
+    (await (await import('./owner-wait.js')).readCurrentOwnerWait(projectRoot, seat));
+  const wait = current.state === 'unknown' ? { ...unknownWait, ...current } : current;
   // Bind changes to the observed native question independently of the ticking
   // checkpoint age. Never create a cursor for a board that lacked one.
   const recheckCursor =
@@ -957,7 +968,14 @@ async function readLeadBoard(
   const board = all.length
     ? await fitLeadDirectives(project)
     : withSessionHolds(await plain(), holds);
-  return { board, plain, pages: sources.pages, live: sources.live, holds };
+  return {
+    board,
+    plain,
+    pages: sources.pages,
+    live: sources.live,
+    holds,
+    waitSeat: sources.waitSeat,
+  };
 }
 
 /**
@@ -1113,15 +1131,17 @@ async function readLeadSources(projectRoot: string, mbx: boolean, prs: boolean) 
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
-  const { observeLead, readLeadPrHeads, leadActionNumber } = await import('./resume-lead.js');
+  const { observeLeadSeat, readLeadPrHeads, leadActionNumber } = await import('./resume-lead.js');
   const found: { holds?: ResumeLeadHolds } = {};
   const a = await readProjectAnchors(projectRoot, db, now, pages, found);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const lead = continuation ? pages.get(continuation) : undefined;
   const target = prs ? leadActionNumber(lead?.checkpoint ?? lead?.note) : undefined;
-  const [observation, live] = await Promise.all([
-    mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
+  const [seat, live] = await Promise.all([
+    mbx
+      ? observeLeadSeat(projectRoot, projectId)
+      : { incumbent: { state: 'skipped' as const }, waitSeat: null },
     prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
   ]);
   return {
@@ -1133,7 +1153,8 @@ async function readLeadSources(projectRoot: string, mbx: boolean, prs: boolean) 
     holds: found.holds,
     continuation,
     target,
-    observation,
+    observation: seat.incumbent,
+    waitSeat: seat.waitSeat,
     live,
   };
 }
@@ -2109,7 +2130,11 @@ export async function computeLeadContinuity(
         projectRoot,
         readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
       )
-    : { incumbent: { check: 'AgentMBX' as const, state: 'skipped' as const }, held: false };
+    : {
+        incumbent: { check: 'AgentMBX' as const, state: 'skipped' as const },
+        held: false,
+        waitSeat: null,
+      };
   // The seat selects the view, never whether there is one. While another session leads,
   // this is a read: no recovery runs and the view names no command that writes.
   const { incumbent } = seat;
@@ -2129,7 +2154,7 @@ export async function computeLeadContinuity(
     ).catch(() => undefined);
     if (typeof result !== 'symbol') recovery = result;
   }
-  const read = await readLeadWithWait(projectRoot, false, prs, false);
+  const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
   return leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
 }
 
@@ -2137,6 +2162,7 @@ export async function computeLeadContinuity(
 async function readLeadCheckpointAge(
   projectRoot: string,
   nowMs: number,
+  waitSeat: string | null = null,
 ): Promise<ResumeSummary['leadCheckpoint']> {
   const stored = await (await getTaskAccessor(projectRoot)).getMetaValue<unknown>(
     'lead_checkpoint',
@@ -2145,6 +2171,8 @@ async function readLeadCheckpointAge(
   const checkpoint = await (await import('./lead-checkpoint.js')).readLeadCrashCheckpoint(
     projectRoot,
     nowMs,
+    false,
+    waitSeat,
   );
   if (!checkpoint) return undefined;
   return {

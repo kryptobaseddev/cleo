@@ -977,6 +977,9 @@ describe('T15551 project lesson on cold resume', () => {
   });
 
   it('reads pane focus without changing session bindings or sessions for a Claude caller', async () => {
+    // This fixture is a top-level Claude tab. A real outer Codex process
+    // would correctly treat its simulated provider key as inherited.
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     const pane = { TMUX: '/tmp/tmux-501/default,99,0', TMUX_PANE: '%7' };
     await bindTerminalToSession(
       'ses_live',
@@ -1264,7 +1267,7 @@ describe('project anchors beyond recent sessions', () => {
         since: PAST,
         count: 1,
       } as const;
-      const spy = vi.spyOn(owner, 'readOwnerWait').mockResolvedValue(timing);
+      const spy = vi.spyOn(owner, 'readCurrentOwnerWait').mockResolvedValue(timing);
       try {
         // Fill the board with one uncut source, leaving only the expansion budget.
         note('T9003', 'STOP once');
@@ -1288,6 +1291,58 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15699 follows a new native seat across providers, before a checkpoint and with the previous writer still active', async () => {
+      execFileSync('git', ['init', '-q', root]);
+      const { refreshLeadCrashCheckpoint, readLeadCrashCheckpoint } = await import(
+        '../lead-checkpoint.js'
+      );
+      const { recordOwnerWait } = await import('../owner-wait.js');
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      let holder = 'claude-A';
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', holder);
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const spy = vi
+        .spyOn(mbx, 'runnerOf')
+        .mockReturnValue(async () => liveMailbox(1, true, holder));
+      const ask = { provider: 'claude-code', phase: 'pending', callId: 'call-a' } as const;
+      const first = { CLEO_SESSION_ID: 'ses_live' };
+      expect(await recordOwnerWait(root, first, ask)).toBe(true);
+      expect(await readResumeLead(root, true)).toMatchObject({
+        ownerWait: { state: 'pending', sessionId: 'ses_live' },
+      });
+      await recordOwnerWait(root, first, { ...ask, phase: 'returned' });
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      holder = 'codex-B';
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+      vi.stubEnv('CODEX_THREAD_ID', holder);
+      await (await getTaskAccessor(root)).upsertSingleSession(session('ses_successor', 'active'));
+      expect((await readLeadCrashCheckpoint(root))?.ownerWait).toEqual({ state: 'unknown' });
+      expect(
+        await recordOwnerWait(
+          root,
+          { CLEO_SESSION_ID: 'ses_successor' },
+          { ...ask, provider: 'codex', callId: 'call-b' },
+        ),
+      ).toBe(true);
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_successor')).toBe('seat-held');
+      await closeAllDatabases();
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      const current = { state: 'pending', sessionId: 'ses_successor', provider: 'codex' };
+      expect(await readLeadCrashCheckpoint(root)).toMatchObject({
+        sessionId: 'ses_live',
+        ownerWait: current,
+      });
+      spy.mockClear();
+      const board = await readResumeLead(root, true);
+      expect(board).toMatchObject({ checkpointAge: { ownerWait: current } });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(board)).not.toContain(holder);
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    });
+
     it('T15706 binds the lead question to the retained board across cold readers', async () => {
       execFileSync('git', ['init', '-q', root]);
       const { refreshLeadCrashCheckpoint } = await import('../lead-checkpoint.js');
@@ -1299,6 +1354,7 @@ describe('project anchors beyond recent sessions', () => {
       vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
       const mbx = await import('../../orchestrate/agentmbx.js');
       vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(1, true, 'fixture-lead'));
+      const read = () => readResumeLead(root, true);
       const env = { CLEO_SESSION_ID: 'ses_live' };
       const event = { provider: 'claude-code', phase: 'pending', callId: 'toolu_abc' } as const;
       expect(await refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
@@ -1322,11 +1378,13 @@ describe('project anchors beyond recent sessions', () => {
       expect(waiting.recheckCursor).not.toBe(before.recheckCursor);
       expect((await read()).recheckCursor).toBe(waiting.recheckCursor);
       const { computeLeadContinuity } = await import('../resume-board.js');
-      const resumed = await computeLeadContinuity(root, { mbx: false, prs: false });
+      const resumed = await computeLeadContinuity(root, { mbx: true, prs: false });
       expect(resumed).toMatchObject({
         checkpoint: { ownerWait: { state: 'pending', count: 1 } },
         transferAuthorized: false,
-        cursor: waiting.recheckCursor,
+      });
+      expect(await readResumeLead(root, false)).toMatchObject({
+        checkpointAge: { ownerWait: { state: 'unknown' } },
       });
       expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThanOrEqual(8192);
       expect(Buffer.byteLength(JSON.stringify(waiting))).toBeLessThanOrEqual(8192);
