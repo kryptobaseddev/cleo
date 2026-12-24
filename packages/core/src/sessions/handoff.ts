@@ -34,7 +34,11 @@ import { getLogger } from '../logger.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
-import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
+import {
+  findNewestEndedSession,
+  insertHandoffEntry,
+  readSessionHoldCandidates,
+} from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
 import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
 import { getDecisionLog } from './decisions.js';
@@ -812,21 +816,28 @@ export async function readSessionHoldPage(
     if (!prior?.endedAt || prior.status !== 'ended' || prior.id !== id) return null;
     before = { endedAt: prior.endedAt, id };
   }
-  const page = await accessor.loadSessions({
-    status: 'ended',
-    withHandoff: true,
-    newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW + 1, ...(before && { before }) },
-  });
+  // Only the passive board skips proven non-candidates. The history command
+  // remains a complete, independent walk and accepts the same keyset cursor.
+  const limit = PROJECT_HANDOFF_SESSION_WINDOW + 1;
+  const page =
+    recorded && !before
+      ? await readSessionHoldCandidates(projectRoot, limit)
+      : await accessor.loadSessions({
+          status: 'ended',
+          withHandoff: true,
+          newestEnded: { limit, ...(before && { before }) },
+        });
   const sessions = page.slice(0, PROJECT_HANDOFF_SESSION_WINDOW);
   const more = page.length > sessions.length;
   const holds = sessions.flatMap((session) => {
     // Inspect both raw sources. The normal summary clips long legacy blockers.
-    const primary = session.handoffJson
-      ? readWindowHandoff({ ...session, debriefJson: undefined })
+    const parsed = session.handoffJson
+      ? readSessionHandoff({ ...session, debriefJson: undefined })
       : null;
+    const primary = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
     let fallback: HandoffData | undefined;
-    let unreadable = Boolean(session.handoffJson && !primary);
-    if (session.debriefJson) {
+    let unreadable = session.handoffJson != null && !primary;
+    if (session.debriefJson != null) {
       try {
         const debrief = parseHistoricalDebrief(session.debriefJson);
         if (!debrief || typeof debrief !== 'object' || Array.isArray(debrief)) unreadable = true;

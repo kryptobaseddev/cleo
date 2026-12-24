@@ -966,12 +966,18 @@ function withSessionHolds(
     const withHolds = {
       ...board,
       recentSessionHolds: holds,
-      ...(incomplete && { sessionHoldsIncomplete: page.next ?? recovery }),
+      ...(incomplete && {
+        sessionHoldsIncomplete: page.next ?? recovery,
+        ...(board.handoffState === 'current' && {
+          handoffState: 'partial' as const,
+          leadTransfer: { ...board.leadTransfer, next: 'Read sessionHoldsIncomplete first.' },
+        }),
+      }),
       ...(unscannedSessions && { unscannedSessions }),
       recheckCursor:
-        // The cursor covers the visible page and its boundary. Never imply
-        // that the reader has inspected the separately paged historical holds.
-        !unreadable && board.recheckCursor
+        // A change beyond a partial page could leave the visible boundary
+        // intact. Never reuse that page as proof of complete coverage.
+        !incomplete && board.recheckCursor
           ? 'lead.' +
             hash('sha256', JSON.stringify([board.recheckCursor, holds, nextCursor]), 'base64url')
           : null,
@@ -1009,11 +1015,10 @@ function withSessionHolds(
   return {
     ...board,
     // The action is not current while a session's hold is out of sight.
-    ...(page?.holds.length &&
-      board.handoffState === 'current' && {
-        handoffState: 'partial' as const,
-        leadTransfer: { ...board.leadTransfer, next: 'Run recentSessionHolds first.' },
-      }),
+    ...(board.handoffState === 'current' && {
+      handoffState: 'partial' as const,
+      leadTransfer: { ...board.leadTransfer, next: 'Run recentSessionHolds first.' },
+    }),
     guidance: undefined,
     recentSessionHolds: recovery,
     ...(page?.unscannedSessions && { unscannedSessions: page.unscannedSessions }),
@@ -1435,7 +1440,10 @@ async function projectLeadSnapshot(
     const partial = visibleRoots.some(
       (row) => row.withheld || (row.history && !row.history.interveningNotes),
     );
-    const recheckCursor = partial ? null : `lead.${hash('sha256', snapshot, 'base64url')}`;
+    // Without a valid handoff the cursor only detects changes to a passive
+    // board. There is no previously accepted action to invalidate.
+    const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
+    const recheckCursor = partial || drift ? null : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
   // An optional discovery hint must never evict a note, PR head or cursor.
@@ -1719,16 +1727,31 @@ async function rootHolds(notes: ReadonlyMap<string, readonly unknown[]>) {
 }
 
 /** What the session hold page adds to the lead view, and what it could not show. */
-function sessionHolds(page: SessionHoldPage | null) {
+function sessionHolds(page: SessionHoldPage | null, visibleOnBoard: boolean) {
   const read = 'cleo session board --lead --cursor holds.first';
   if (!page) return { holds: [], omitted: [{ section: 'sessions' as const, count: null, read }] };
-  const holds: LeadHoldSource[] = page.holds.flatMap(({ sessionId, endedAt, note }) =>
-    note ? [{ sessionId, at: endedAt, text: note }] : [],
+  let blockers = 0;
+  const holds: LeadHoldSource[] = page.holds.flatMap(
+    ({ sessionId, endedAt, note, blockers: items }) => {
+      const texts = new Set(note ? [note] : []);
+      for (const item of items ?? []) {
+        if (isSessionHold(item)) texts.add(item);
+        else blockers++;
+      }
+      return [...texts].map((text) => ({ sessionId, at: endedAt, text }));
+    },
   );
-  const blockers = page.holds.reduce((n, row) => n + (row.blockers?.length ?? 0), 0);
   const unreadable = page.holds.filter((row) => row.unreadable).length;
   const omitted: ResumeLeadOmission[] = [
-    ...(blockers ? [{ section: 'sessionBlockers' as const, count: blockers, read }] : []),
+    ...(blockers
+      ? [
+          {
+            section: 'sessionBlockers' as const,
+            count: blockers,
+            read: visibleOnBoard ? 'cleo session board --lead' : read,
+          },
+        ]
+      : []),
     ...(unreadable ? [{ section: 'sessions' as const, count: unreadable, read }] : []),
     ...(page.next
       ? [{ section: 'sessions' as const, count: page.unscannedSessions ?? null, read: page.next }]
@@ -1815,7 +1838,11 @@ async function leadResumeView(
         text,
       }),
     );
-  const fromSessions = sessionHolds(read.holds);
+  const fromSessions = sessionHolds(
+    read.holds,
+    'recentSessionHolds' in read.board && Array.isArray(read.board.recentSessionHolds),
+  );
+  const missingSessions = fromSessions.omitted.some((row) => row.section === 'sessions');
   const directives = roots.flatMap((id) => {
     const page = pages.get(id);
     if (!page || (id === continuation && !superseded)) return [];
@@ -1937,8 +1964,18 @@ async function leadResumeView(
   return fitLeadView({
     ...(notice && { notice }),
     savedNextAction: saved.savedNextAction,
-    status: handoff.success ? 'checked' : superseded ? 'superseded' : 'unconfirmed',
+    status: handoff.success
+      ? missingSessions
+        ? 'partial'
+        : 'checked'
+      : superseded
+        ? 'superseded'
+        : 'unconfirmed',
     ...(reason && { statusReason: reason }),
+    ...(handoff.success &&
+      missingSessions && {
+        statusReason: 'Session holds are incomplete. Run omitted[].read before acting.',
+      }),
     holds: [
       ...standing.filter((hold) => !hold.rule),
       ...taskHolds,

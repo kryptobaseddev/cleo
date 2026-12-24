@@ -570,9 +570,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     });
   });
 
-  it('review 1: counts the sessions it did not check for a hold', async () => {
+  it('T15726 skips 40 empty handoffs and counts the sessions beyond the candidate page', async () => {
     const accessor = await getTaskAccessor(root);
-    for (let i = 0; i < 20; i++)
+    for (let i = 0; i < 60; i++)
       await accessor.upsertSingleSession({
         id: `ses_old_${i}`,
         name: 'old',
@@ -581,10 +581,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         taskWork: { taskId: null, setAt: null },
         startedAt: AT,
         endedAt: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
-        handoffJson: JSON.stringify({ note: 'Done.' }),
+        handoffJson: JSON.stringify({
+          note: i === 0 ? 'STOP: never silently skip this' : 'Stop the server.',
+        }),
       } as Session);
     const view = await read();
-    expect(view).toMatchObject({ savedNextAction: ACTION, status: 'checked', holds: [] });
+    expect(view).toMatchObject({ savedNextAction: ACTION, status: 'partial', holds: [] });
+    expect(view?.cursor).toBeFalsy();
     expect(view?.omitted).toEqual([
       {
         section: 'sessions',
@@ -592,6 +595,27 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         read: expect.stringMatching(/^cleo session board --lead --cursor holds\./),
       },
     ]);
+  });
+
+  it('T15726 surfaces a hold in an older blocker and routes the remaining evidence to one board read', async () => {
+    const accessor = await getTaskAccessor(root);
+    const stop = 'STOP: keep the current lead';
+    await accessor.upsertSingleSession({
+      id: 'ses_legacy',
+      name: 'old',
+      status: 'ended',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: AT,
+      endedAt: AT,
+      debriefJson: JSON.stringify({
+        handoff: { continuation: { blockers: [stop, 'Awaiting CI'] } },
+      }),
+    } as Session);
+    expect(await read()).toMatchObject({
+      holds: [{ sessionId: 'ses_legacy', text: stop, at: AT }],
+      omitted: [{ section: 'sessionBlockers', count: 1, read: 'cleo session board --lead' }],
+    });
   });
 
   it('review 2: counts the PR heads that do not fit and names the command that lists them', async () => {

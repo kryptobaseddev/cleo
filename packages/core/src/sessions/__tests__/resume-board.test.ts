@@ -986,10 +986,18 @@ describe('T15551 project lesson on cold resume', () => {
     const tasks = await getTaskAccessor(root);
     await tasks.setMetaValue('focus_state:ses_live', { currentTask: 'T9005' });
     await add('O-1', 'Check T9005 before deployment');
-    vi.stubEnv('TMUX', pane.TMUX);
-    vi.stubEnv('TMUX_PANE', pane.TMUX_PANE);
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-board');
-    vi.stubEnv('CODEX_THREAD_ID', undefined);
+    // The test runner may itself be inside a different harness. In that case
+    // a Claude id in its environment is correctly treated as inherited.
+    // Give the caller the same isolated process table as the pane above.
+    const caller = resolveTerminalKeys({
+      env: { ...pane, CLAUDE_CODE_SESSION_ID: 'claude-board' },
+      cwd: null,
+      ppid: 0,
+    });
+    expect(caller.map((key) => key.kind)).toEqual(['provider', 'multiplexer']);
+    vi.spyOn(await import('../terminal-identity.js'), 'resolveTerminalKeys').mockReturnValue(
+      caller,
+    );
 
     const db = getNativeTasksDb(root)!;
     const snapshot = () => ({
@@ -1297,25 +1305,124 @@ describe('project anchors beyond recent sessions', () => {
         handoffJson: JSON.stringify({ nextAction: 'HOLD: wait for the owner' }),
       });
       for (let i = 0; i < 50; i++)
-        await accessor.upsertSingleSession(session('ses_later_' + i, 'ended'));
+        await accessor.upsertSingleSession({
+          ...session('ses_later_' + i, 'ended'),
+          debriefJson: JSON.stringify({ handoff: { note: 'Stopped. Thresholds. HOLD2.' } }),
+        });
       const first = await read();
       expect(first.recheckCursor).toMatch(/^lead\./);
       expect((await read()).recheckCursor).toBe(first.recheckCursor);
-      const cmd = 'sessionHoldsIncomplete' in first ? first.sessionHoldsIncomplete : undefined;
-      expect(cmd).toMatch(/^cleo session board --lead --cursor holds\./);
-      const next = await readSessionHoldPage(root, cmd?.split(' ').at(-1));
-      expect(next?.holds).toContainEqual({
+      const expected = {
         sessionId: 'ses_old_stop',
         endedAt: '2025-01-01T00:00:00.000Z',
         note: 'HOLD: wait for the owner',
-      });
+      };
+      expect(first).toMatchObject({ recentSessionHolds: [expected] });
+      expect(first).not.toHaveProperty('sessionHoldsIncomplete');
+      const history = await readSessionHoldPage(root);
+      expect(history?.holds).toEqual([]);
+      expect(history?.nextCursor).toMatch(/^holds\./);
+      const next = await readSessionHoldPage(root, history?.nextCursor ?? '');
+      expect(next?.holds).toContainEqual(expected);
       expect(next?.nextCursor).toBeNull();
       expect(await readSessionHoldPage(root, 'holds.invented')).toBeNull();
       await accessor.upsertSingleSession(session('ses_later_zzz', 'ended'));
-      const shifted = await read();
-      expect(shifted.recheckCursor).toMatch(/^lead\./);
-      expect(shifted.recheckCursor).not.toBe(first.recheckCursor);
-      expect('sessionHoldsIncomplete' in shifted && shifted.sessionHoldsIncomplete).not.toBe(cmd);
+      expect((await readSessionHoldPage(root))?.nextCursor).not.toBe(history?.nextCursor);
+      expect(await read()).toMatchObject({ recentSessionHolds: [expected] });
+
+      // An older correction preserving both the id and time must invalidate the digest.
+      const source = { ...session(expected.sessionId, 'ended'), endedAt: expected.endedAt };
+      await accessor.upsertSingleSession({ ...source, handoffJson: '{"note":"STOP: revised"}' });
+      const revised = await read();
+      expect(revised).toMatchObject({
+        recentSessionHolds: [{ ...expected, note: 'STOP: revised' }],
+      });
+      expect(revised.recheckCursor).not.toBe(first.recheckCursor);
+      await accessor.upsertSingleSession(source);
+      expect(await read()).not.toHaveProperty('recentSessionHolds');
+      await accessor.upsertSingleSession({ ...source, handoffJson: '{"note":"STOP: revised"}' });
+      getNativeTasksDb(root)!.prepare('DELETE FROM tasks_sessions WHERE id = ?').run(source.id);
+      expect(await read()).not.toHaveProperty('recentSessionHolds');
+    });
+
+    it('T15726 matches an exhaustive walk of raw and fallback sources and reports corrupt rows', async () => {
+      const accessor = await getTaskAccessor(root);
+      const raw = [
+        [String.raw`{"note":"\u0053TOP: escaped"}`, null],
+        ['{"note":"routine","note":"ſtop: duplicate"}', null],
+        [
+          '{"note":"routine"}',
+          '{"handoff":{"continuation":{"nextActions":["Hold all releases"]}}}',
+        ],
+        ['{"continuation":{"blockers":["waiting for signoff"]}}', null],
+        [
+          '{"knowledgeCoverage":{"note":"STOP: irrelevant"},"note":"STOP: before","lastTask":null}',
+          null,
+        ],
+        ['{"note":"Stop-gap"}', '{"handoff":{"note":"HOLD: written"}}'],
+        ['{"note":"STOP: written"}', '{"handoff":false}'],
+        ['{', '{"handoff":{"note":"STOP: readable"}}'],
+        ['[]', null],
+        ['{"continuation":{"blockers":[]}}', null],
+        [null, '{"handoff":{"continuation":{"blockers":["waiting"]}}}'],
+      ] as const;
+      for (const [i, [handoffJson, debriefJson]] of raw.entries()) {
+        await accessor.upsertSingleSession({
+          ...session('ses_raw_' + i, 'ended'),
+          handoffJson,
+          debriefJson,
+        });
+      }
+      const history = await readSessionHoldPage(root);
+      expect(history?.nextCursor).toBeNull();
+      expect(history?.holds).toHaveLength(raw.length - 1);
+      expect(history?.holds.filter((h) => h.unreadable)).toHaveLength(3);
+      expect(await read()).toMatchObject({
+        recentSessionHolds: history?.holds,
+        sessionHoldsIncomplete: 'cleo session board --lead --cursor holds.first',
+        leadTransfer: { authorized: false },
+        recheckCursor: null,
+      });
+    });
+
+    it('T15726 bounds candidate overflow and refuses a missing or incompatible partial index', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 51; i++)
+        await accessor.upsertSingleSession({
+          ...session('ses_over_' + i, 'ended'),
+          handoffJson: JSON.stringify({ note: i === 0 ? 'STOP: oldest' : 'Stop the server.' }),
+        });
+      const board = await read();
+      expect(board).toMatchObject({
+        sessionHoldsIncomplete: expect.stringMatching(
+          /^cleo session board --lead --cursor holds\./,
+        ),
+        leadTransfer: { authorized: false },
+        recheckCursor: null,
+      });
+      const cmd = 'sessionHoldsIncomplete' in board ? board.sessionHoldsIncomplete : undefined;
+      expect((await readSessionHoldPage(root, cmd?.split(' ').at(-1)))?.holds).toContainEqual({
+        sessionId: 'ses_over_0',
+        endedAt: PAST,
+        note: 'STOP: oldest',
+      });
+      const db = getNativeTasksDb(root)!;
+      db.exec('BEGIN; DROP INDEX idx_tasks_sessions_hold_candidates');
+      try {
+        const incomplete = {
+          recentSessionHolds: 'cleo session board --lead --cursor holds.first',
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+        };
+        expect(await read()).toMatchObject(incomplete);
+        db.exec(
+          "CREATE INDEX idx_tasks_sessions_hold_candidates ON tasks_sessions(id) WHERE status = 'active'",
+        );
+        expect(await read()).toMatchObject(incomplete);
+      } finally {
+        db.exec('ROLLBACK');
+      }
+      expect(await read()).toMatchObject({ recheckCursor: null, sessionHoldsIncomplete: cmd });
     });
 
     it.each([
@@ -2624,7 +2731,7 @@ describe('project anchors beyond recent sessions', () => {
         ]) {
           feed(nodes);
           const changed = await live();
-          expect(changed.recheckCursor).not.toBe(first.recheckCursor);
+          expect(changed.recheckCursor).toBeNull();
           expect(changed.prCheck).toMatchObject({ state: 'live', savedQueue: 'differs' });
           expect(changed.actionPrStatus).toBe('verified-open');
           expect(changed.handoff).toMatchObject({
@@ -2872,8 +2979,16 @@ describe('project anchors beyond recent sessions', () => {
       );
       try {
         const refresh = () => readResumeLead(root, enabled, true, false, true);
-        const cursor = bound ? expect.stringMatching(/^lead\./) : null;
-        expect(await refresh()).toMatchObject({ openPrHeads: nodes, recheckCursor: cursor });
+        // The fixture has a saved two-head handoff and now 40 live PRs.
+        // An authenticated but drifted handoff must never be reused.
+        const initial = await refresh();
+        expect(initial).toMatchObject({ openPrHeads: nodes, recheckCursor: null });
+        if (bound)
+          expect(initial).toMatchObject({
+            handoffState: 'drifted',
+            handoff: { success: false },
+            prCheck: { savedQueue: 'differs' },
+          });
         const accessor = await getTaskAccessor(root);
         const holds = [];
         for (let i = 1; i <= 3; i++) {
@@ -2887,7 +3002,7 @@ describe('project anchors beyond recent sessions', () => {
           holds.unshift({ sessionId, note });
         }
         if (!bound) {
-          // Without a cursor the 40 heads now fit once we drop unused hints.
+          // Without mailbox evidence the 40 heads fit once we drop unused hints.
           // Keep them, then force genuine overflow on the same refusal.
           const packed = await refresh();
           expect(packed).toMatchObject({
@@ -2897,10 +3012,10 @@ describe('project anchors beyond recent sessions', () => {
             recheckCursor: null,
           });
           expect(Buffer.byteLength(JSON.stringify(packed))).toBeLessThanOrEqual(8192);
-          for (let number = 441; number <= 444; number++) nodes.push({ number, headRefOid: head });
         }
+        for (let number = 441; number <= 444; number++) nodes.push({ number, headRefOid: head });
         const cold = await readResumeLead(root, enabled, true);
-        expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
+        expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: null });
         const changed = await refresh();
         expect(changed).toMatchObject({
           recentSessionHolds: holds,
@@ -2914,8 +3029,8 @@ describe('project anchors beyond recent sessions', () => {
         expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         nodes[39]!.headRefOid = 'c'.repeat(40);
         const drift = await refresh();
-        expect(drift).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
-        if (bound) expect(drift.recheckCursor).not.toBe(changed.recheckCursor);
+        expect(drift).toMatchObject({ recentSessionHolds: holds, recheckCursor: null });
+        if (bound) expect(drift.handoff.success).toBe(false);
       } finally {
         runner?.mockRestore();
         gh.mockRestore();

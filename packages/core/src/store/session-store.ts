@@ -15,7 +15,20 @@ import { existsSync } from 'node:fs';
 import type { DataAccessor, Session, SessionLoadFilter } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
-import { and, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, notLike, or } from 'drizzle-orm';
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  notLike,
+  or,
+  sql,
+} from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
 import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
@@ -33,6 +46,7 @@ import {
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
+import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
 import { taskClaimLeaseMs } from './task-claim.js';
@@ -40,6 +54,29 @@ import * as schema from './tasks-schema.js';
 import { runHeartbeatWrite } from './with-retry.js';
 
 // === CRUD OPERATIONS ===
+
+/**
+ * Read at most one page of possible hold sources in a single snapshot.
+ * Seek on the partial index before reading any bodies. Using the regular
+ * session columns keeps this path identical to explicit history inspection.
+ */
+export async function readSessionHoldCandidates(
+  projectRoot: string,
+  limit: number,
+): Promise<Session[]> {
+  const db = await getDb(projectRoot);
+  const t = schema.sessions;
+  const ids = sql`(SELECT id FROM main.tasks_sessions INDEXED BY idx_tasks_sessions_hold_candidates
+    WHERE status = 'ended' AND ended_at IS NOT NULL AND ${sql.raw(SESSION_HOLD_CANDIDATE)}
+    ORDER BY ended_at DESC, id DESC LIMIT ${limit})`;
+  const rows = await db
+    .select()
+    .from(t)
+    .where(inArray(t.id, ids))
+    .orderBy(desc(t.endedAt), desc(t.id))
+    .all();
+  return rows.map(rowToSession);
+}
 
 /** Create a new session. */
 export async function createSession(session: Session, cwd?: string): Promise<Session> {
