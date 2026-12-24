@@ -835,10 +835,20 @@ export async function readResumeLead(
     const terse = { ...essential, guidance: undefined };
     if (fits(terse)) return terse;
 
+    // Keep the exact root identifiers, notes and paging selectors. Even
+    // when a root is withheld, the lookup hint must yield to a real hold.
+    const untitled = {
+      ...terse,
+      roots: terse.roots.map((row) => ({ ...row, title: undefined })),
+    };
+    if (untitled.roots.some((row) => row.withheld) && fits(untitled)) return untitled;
+    const compactSources = { ...untitled, withheldRead: undefined };
+    if (fits(compactSources)) return compactSources;
+
     // The cursor digest includes the complete live listing, even when
     // only the count fits. Never displace an instruction to repeat heads.
-    if ('openPrHeads' in terse && board.prCheck.state === 'live') {
-      const { openPrHeads: _, ...sources } = terse;
+    if ('openPrHeads' in compactSources && board.prCheck.state === 'live') {
+      const { openPrHeads: _, ...sources } = compactSources;
       const counted = { ...sources, prCheck: { ...board.prCheck, headsOmitted: true as const } };
       if (fits(counted)) return counted;
     }
