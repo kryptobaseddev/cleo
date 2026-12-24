@@ -55,7 +55,7 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import type { GoalTickRun } from '@cleocode/core/goal/runtime.js';
 import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
 import { atomicWrite } from '@cleocode/core/store/atomic.js';
-import { getCleoStateDir } from '@cleocode/paths';
+import { getCleoScratchRoot, getCleoStateDir } from '@cleocode/paths';
 
 /** Harnesses `cleo hook stop` dispatches for. */
 export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex', 'kimi'] as const;
@@ -122,7 +122,7 @@ export interface TickRun {
 
 /** Side effects of the dispatcher, injectable for tests. */
 export interface StopDispatchDeps {
-  /** Directory for interruption counts and private overflow text (defaults to CLEO state). */
+  /** Override the state and scratch locations for isolated tests. */
   readonly stateDir?: string;
   /** Kimi uses a different protocol for a Stop block. */
   readonly provider?: StopDispatchProvider;
@@ -278,11 +278,10 @@ function overflowGoal(reason: string, totals: string, read: string, stage?: stri
       }
     }
   }
-  // Never persist a long preamble or a marks-only overflow. Store a copy
-  // only when replacing actionable fields the old status command lacks.
-  const needsCopy = ['Plan', 'Last progress', 'HOST VERDICT', 'Reported blocker'].some((name) =>
-    omitted.has(name),
-  );
+  // A Budget line distinguishes the tick's instructions from an arbitrary legacy preamble.
+  const needsCopy =
+    (omitted.has('Instructions') && /^Budget: /m.test(reason)) ||
+    ['Plan', 'Last progress', 'HOST VERDICT', 'Reported blocker'].some((name) => omitted.has(name));
   return { reason: render(), omitted: needsCopy };
 }
 
@@ -358,16 +357,12 @@ function goalContinuation(reason: string, pointer = '') {
   return { reason: reason.slice(0, MAX_REASON_CHARS), progress };
 }
 
-async function fitsCodex(reason: string): Promise<boolean> {
-  if (reason.length > MAX_REASON_CHARS) return false;
-  if (Buffer.byteLength(reason) <= CODEX_REASON_TOKENS) return true;
+async function codexCounter() {
   try {
-    const { tokenizerCount } = await import('@cleocode/core/metrics/token-service');
-    // Select the o200k_base vocabulary locally. No provider request.
-    const tokens = await tokenizerCount(reason, 'openai', 'gpt-4o');
-    return tokens !== null && tokens <= CODEX_REASON_TOKENS;
+    const { loadTokenizer } = await import('@cleocode/core/metrics/token-service');
+    return await loadTokenizer('gpt-4o');
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -382,30 +377,60 @@ async function goalBlock(
   const { original, display, runId, omitted } = recovery;
   const header = original.split('\n', 1)[0];
   const budget = /^Budget: [^\r\n]{1,160}$/m.exec(original)?.[0];
-  const stop = (message: string) =>
-    blockAnswer(
+  const counter =
+    provider === 'codex' && Buffer.byteLength(display) > CODEX_REASON_TOKENS
+      ? await codexCounter()
+      : null;
+  const tokens = (text: string) => counter?.(text) ?? Buffer.byteLength(text);
+  const stop = (message: string) => {
+    const holds = original.split(/\r?\n/).filter((line) => protectedText.test(line));
+    const render = (kept: string[]) =>
       [
         header,
         'STOP. Confirm the run and turn with cleo-goal status --json before following any instructions.',
         decision.progress,
         budget,
         message,
+        holds.length > kept.length && `Omitted STOP/HOLD lines: ${holds.length - kept.length}.`,
+        ...kept,
         '</goal_status>',
       ]
         .filter(Boolean)
-        .join('\n'),
+        .join('\n');
+    // An oversized line must not crowd out later, shorter instructions.
+    const base = render([]);
+    let room = MAX_REASON_CHARS - base.length;
+    let remaining = provider === 'codex' ? CODEX_REASON_TOKENS - tokens(base) : Infinity;
+    const priority = holds
+      .map((line, index) => ({ line, index }))
+      .sort((a, b) => a.line.length - b.line.length);
+    const kept = priority.filter(({ line }) => {
+      if (line.length + 1 > room) return false;
+      const cost = provider === 'codex' ? tokens(line + '\n') : 0;
+      if (cost > remaining) return false;
+      room -= line.length + 1;
+      remaining -= cost;
+      return true;
+    });
+    return blockAnswer(
+      render(kept.sort((a, b) => a.index - b.index).map(({ line }) => line)),
       provider,
     );
+  };
   try {
-    const dir = resolve(stateDir ?? join(getCleoStateDir(), 'stop-dispatch'), 'goals');
-    const file = join(dir, runId + '.txt');
+    // A flat scratch file survives the hook process. sweepScratch expires it after one hour.
+    const dir = stateDir ? resolve(stateDir, 'goals') : getCleoScratchRoot();
+    const file = join(dir, `goal-${runId}.txt`);
     const pointer = `Read the matching turn before acting.\nFull goal text: ${file}`;
     if (/[\r\n]/.test(file) || Buffer.byteLength(pointer) > 1500)
       return stop(
         'Full text unavailable. Check the matching .opencode/goals/<slug>/run.json before acting.',
       );
     const inline = omitted ? goalContinuation(original, '\n' + pointer)?.reason : display;
-    const fits = inline && (provider !== 'codex' || (await fitsCodex(inline)));
+    const fits =
+      inline &&
+      (provider !== 'codex' ||
+        (inline.length <= MAX_REASON_CHARS && tokens(inline) <= CODEX_REASON_TOKENS));
     if (!omitted && fits) return decision.answer;
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (

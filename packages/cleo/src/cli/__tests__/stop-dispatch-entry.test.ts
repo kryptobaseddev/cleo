@@ -25,6 +25,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { lockOf } from '@cleocode/core/goal/contract/parse.js';
+import { SCRATCH_ORPHAN_GRACE_MS, sweepScratch } from '@cleocode/core/paths.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ASK_ENFORCE_DEADLINE_MS,
@@ -208,7 +209,7 @@ describe('long goal continuations (T15711)', () => {
     return content.toString('utf8');
   }
 
-  async function dispatchTick(fixture: TickFixture) {
+  async function dispatchTick(fixture: TickFixture, exceedsCodexTokens = false) {
     const { passed, total = 329, turns = 80 } = fixture;
     const run = realTick(fixture);
     const original: string = JSON.parse(run.stdout).reason;
@@ -227,8 +228,10 @@ describe('long goal continuations (T15711)', () => {
       expect(reason).toContain(`Budget: turns 23/${turns}`);
       expect(reason).toContain(`${passed}/${total} proven`);
       expect(reason).toContain('cleo-goal status --json');
-      const external = provider === 'codex' && Buffer.byteLength(holdText) > MAX_REASON_CHARS;
-      const omitted = /Omitted: .*(?:Plan|Last progress|HOST VERDICT)/.test(reason);
+      const external =
+        provider === 'codex' &&
+        (Buffer.byteLength(holdText) > MAX_REASON_CHARS || exceedsCodexTokens);
+      const omitted = /Omitted: .*(?:Instructions|Plan|Last progress|HOST VERDICT)/.test(reason);
       const saved = external || omitted ? readFullGoal(reason, original) : '';
       if (external) {
         expect(reply.decision).toBe('block');
@@ -239,8 +242,14 @@ describe('long goal continuations (T15711)', () => {
         const inline = reason.replace(/^Full goal text: .+$/m, '').trimEnd();
         expect(inline.endsWith('</goal_status>')).toBe(true);
       }
-      const lines = (external ? saved : reason).split('\n');
-      for (const hold of holds) expect(lines, provider).toContain(hold);
+      for (const hold of holds) {
+        if (external && Buffer.byteLength(hold) > MAX_REASON_CHARS) {
+          expect(saved.split('\n'), provider).toContain(hold);
+          expect(reason).toMatch(/Omitted STOP\/HOLD lines: [1-9]/);
+        } else {
+          expect(reason.split('\n'), provider).toContain(hold);
+        }
+      }
       if (external || holdText.length <= MAX_REASON_CHARS)
         expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
       reasons.push(reason);
@@ -317,6 +326,63 @@ describe('long goal continuations (T15711)', () => {
     expect(holds).toContain(`Last progress (turn 22): ${note}`);
   });
 
+  it('keeps both short holds inline when unrelated text exceeds the Codex token limit', async () => {
+    const { reasons, holds } = await dispatchTick(
+      {
+        passed: 131,
+        note: '🧭鏡䷇'.repeat(620),
+        blocker: 'HOLD. Await release.'.padEnd(100, 'b'),
+      },
+      true,
+    );
+    expect(holds).toHaveLength(2);
+    for (const reason of reasons) {
+      expect(reason).not.toContain('Omitted STOP/HOLD lines');
+      for (const hold of holds) expect(reason.split('\n')).toContain(hold);
+    }
+    expect(reasons[STOP_DISPATCH_PROVIDERS.indexOf('codex')]).toContain('Full goal text:');
+  });
+
+  it.each([3550, 3600, 3650])('preserves wrap-up next to a %i-character STOP', async (length) => {
+    const run = realTick({ passed: 131, turns: 23, note: 'STOP. '.padEnd(length, 'x') });
+    const original: string = JSON.parse(run.stdout).reason;
+    const wrap = original.split('\n')[1]!;
+    expect(wrap).toContain('Do not start new substantive work');
+    for (const provider of STOP_DISPATCH_PROVIDERS) {
+      const d = deps(run);
+      const reply = JSON.parse((await stopDispatch(STOP, {}, { ...d.deps, provider })).stdout);
+      const reason: string =
+        provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+      expect(reason).toContain('  STOP. Fix the build.');
+      expect(reason).toContain('Reported blocker "review" ×1: STOP. No release.');
+      if (!reason.includes(wrap)) expect(readFullGoal(reason, original)).toContain(wrap);
+    }
+  });
+
+  it.each(
+    STOP_DISPATCH_PROVIDERS,
+  )('saves omitted instructions without a plan and expires them on %s', async (provider) => {
+    const original = [
+      header,
+      'Do not start new substantive work.',
+      'Budget: turns 23/23',
+      'Criteria: · C1',
+      'Last progress (turn 22): STOP. ' + 'x'.repeat(6000),
+      '</goal_status>',
+    ].join('\n');
+    const d = deps(block(original));
+    const reply = JSON.parse((await stopDispatch(STOP, {}, { ...d.deps, provider })).stdout);
+    const reason =
+      provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+    readFullGoal(reason, original);
+    const root = join(stateDir, 'goals');
+    expect(sweepScratch({ root }).kept).toBe(1);
+    expect(
+      sweepScratch({ root, now: Date.now() + SCRATCH_ORPHAN_GRACE_MS + 1 }).removed,
+    ).toHaveLength(1);
+    expect(readdirSync(root)).toEqual([]);
+  });
+
   it('shortens a 150-step plan before the verdict or any of four distinct holds', async () => {
     const { original, reasons, holds } = await dispatchTick({
       passed: 200,
@@ -390,7 +456,7 @@ describe('long goal continuations (T15711)', () => {
     const target = join(stateDir, 'existing');
     writeFileSync(target, 'unchanged');
     mkdirSync(join(stateDir, 'goals'));
-    symlinkSync(target, join(stateDir, 'goals', '2a63e611a001.txt'));
+    symlinkSync(target, join(stateDir, 'goals', 'goal-2a63e611a001.txt'));
     const d = deps(
       block(
         `${header}\nCriteria: · C1\nLast progress (turn 22): ${'read '.repeat(900)}\n</goal_status>`,
