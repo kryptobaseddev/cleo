@@ -707,7 +707,8 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
     ]);
     expect(fixed.withheld).toEqual([]);
     expect((await assess()).proposals).toEqual([]);
-    for (const [index, receipt] of [...fixed.receipts].reverse().entries())
+    // Oldest first: each durable rollback guards only the rows its own repair changed.
+    for (const [index, receipt] of fixed.receipts.entries())
       await rollbackJob(receipt.id, `rollback-each-${index}`);
     expect(memoryRows().slice(0, 2)).toEqual(before);
   });
