@@ -8,6 +8,7 @@ import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { WorkerMcpReport } from '@cleocode/contracts/operations/orchestrate.js';
 import type {
+  OrcaActiveWorkerFailure,
   OrcaActiveWorkerPage,
   OrcaAttempt,
   OrcaCommandReply,
@@ -245,6 +246,7 @@ export const runOrcaCommand: OrcaCommandRunner = (
           stdout,
           stderr: stderr || error?.message || '',
           exitCode: error ? (typeof error.code === 'number' ? error.code : null) : 0,
+          ...(error?.killed && { timedOut: true }),
         }),
     );
     // EPIPE is reported through the process result, never as evidence of worker exit.
@@ -275,7 +277,7 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
   }
 
   /** Read a bounded local roster without choosing a coordinator or consuming mail. */
-  async activeWorkers(cwd: string): Promise<OrcaActiveWorkerPage | null> {
+  async activeWorkers(cwd: string): Promise<OrcaActiveWorkerPage | OrcaActiveWorkerFailure> {
     const reply = await this.runner(
       this.executable,
       [
@@ -295,13 +297,17 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
       undefined,
       3_000,
     );
-    if (reply.exitCode !== 0) return null;
+    if (reply.timedOut) return 'orca-timeout';
+    if (reply.exitCode === null) return 'orca-unavailable';
+    if (reply.exitCode !== 0) return 'orca-command-failed';
+    let body: unknown;
     try {
-      const parsed = orcaActiveWorkerPageSchema.safeParse(JSON.parse(reply.stdout));
-      return parsed.success ? parsed.data : null;
+      body = JSON.parse(reply.stdout);
     } catch {
-      return null;
+      return 'orca-invalid-json';
     }
+    const parsed = orcaActiveWorkerPageSchema.safeParse(body);
+    return parsed.success ? parsed.data : 'orca-invalid-response';
   }
 
   /** Inspect hints without spawning a process; this cannot select an execution backend. */

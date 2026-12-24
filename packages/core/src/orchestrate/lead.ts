@@ -56,6 +56,7 @@ import {
   type ReapedLead,
   readLeadRecord,
   reapDeadLeads,
+  releaseLeadMailbox,
   removeLeadRecord,
   writeLeadRecord,
 } from './lead-records.js';
@@ -253,7 +254,9 @@ export async function orchestrateLead(
       {
         exitCode: 6,
         details: { epicId, reaped },
-        fix: `Run cleo orchestrate lead ${epicId} again once session ${kept.cleoSessionId} can be read and ended.`,
+        fix: kept.mailboxWarning
+          ? `Check the mailbox holder before running cleo orchestrate status ${epicId} again.`
+          : `Run cleo orchestrate lead ${epicId} again once session ${kept.cleoSessionId} can be read and ended.`,
       },
     );
   }
@@ -452,17 +455,18 @@ export async function orchestrateLead(
     }
   };
   /** Give back what the lead held: mailbox, CLEO session (the epic claim), record, broker. */
-  const settle = async (shouldEnd: boolean): Promise<void> => {
+  const settle = async (shouldEnd: boolean): Promise<string | undefined> => {
     await closeLeadBroker();
     const held = state.record;
-    if (held === null) return;
-    await client.release({ cli: LEAD_PROVIDER_CLI, session: sessionId });
+    if (held === null) return undefined;
+    const { mailboxWarning } = await releaseLeadMailbox(held, root, client);
     if (shouldEnd) {
       const ended = await endLeadSession(held.cleoSessionId, 'lead exited', root).catch(() => null);
       // A later reaper still needs the record when the store was unavailable.
-      if (ended?.status !== 'ended') return;
+      if (ended?.status !== 'ended') return 'CLEO session end was not confirmed.';
     }
-    removeLeadRecord(root, epicId);
+    if (mailboxWarning) return mailboxWarning;
+    return removeLeadRecord(root, epicId, held) ? undefined : 'Lead record changed during cleanup.';
   };
 
   const spawn = options.spawn ?? orchestrateSpawnExecute;
@@ -523,9 +527,27 @@ export async function orchestrateLead(
     )
       state.claim = status;
   }
+  const completed = mode === 'interactive' && 'status' in data && data.status === 'completed';
+  if (!started || completed) {
+    // On admission failure the spawn has already handed the task claim back.
+    const problem = await settle(completed);
+    if (problem) {
+      return withReaped(
+        // @sync-invariant none:local-only preserve the local recovery record on uncertain cleanup
+        engineError('E_LEAD_RECORD_KEPT', `Lead cleanup incomplete for ${epicId}. ${problem}`, {
+          exitCode: 6,
+          details: {
+            epicId,
+            sessionId,
+            mailboxName,
+            ...(!result.success && { spawnError: result.error }),
+          },
+          fix: `Check the holder of ${mailboxName} and run cleo orchestrate status ${epicId} before replacing the lead.`,
+        }),
+      );
+    }
+  }
   if (!started) {
-    // Refused or failed after admission: the spawn already handed the claim back.
-    await settle(false);
     if (!result.success) return withReaped(result);
     const refusedMcp = leadMcpOf(data);
     if (mode === 'detached' && refusedMcp !== null && refusedMcp.mailbox !== 'loaded') {
@@ -542,10 +564,7 @@ export async function orchestrateLead(
         ),
       );
     }
-  } else if (mode === 'interactive' && 'status' in data && data.status === 'completed') {
-    // The interactive spawn returns when the owner ends the session.
-    await settle(true);
-  } else {
+  } else if (!completed) {
     // T15383: detached (or still-running Orca-hosted) lead outlives this CLI —
     // keep its signing broker ALIVE for the full lead session (watched via
     // `watchRoot` + `reapDeadLeads`), never closing it here.
@@ -568,7 +587,7 @@ export async function orchestrateLead(
     const hasLead = held?.processes.some((p) => p.role === 'lead') === true;
     if (held !== null && hasLead) writeLeadRecord(root, { ...held, tempDir });
     // Without the lead's own pid nothing can prove it alive (this CLI exits now).
-    else if (held !== null) removeLeadRecord(root, epicId);
+    else if (held !== null) removeLeadRecord(root, epicId, held);
   }
   const mcp = leadMcpOf(data);
   const finalClaim = state.claim;

@@ -96,7 +96,7 @@ describe('session.board is a read-only project query (T15277)', () => {
 
   it('T15592 shares the optional workers probe and cursor validation between CLI and MCP', async () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
-    activeWorkers.mockResolvedValue(null);
+    activeWorkers.mockResolvedValue('orca-timeout');
     try {
       await handler.query('board', {});
       await handler.query('board', { lead: true });
@@ -123,7 +123,7 @@ describe('session.board is a read-only project query (T15277)', () => {
       expect(params).toEqual({ workers: true });
       expect(await handler.query('board', params)).toMatchObject({
         success: true,
-        data: { coverage: 'unavailable', workers: null },
+        data: { coverage: 'unavailable', gaps: ['orca-timeout'], workers: null },
       });
       expect(activeWorkers).toHaveBeenCalledExactlyOnceWith('/local-project');
       const cursor = 'workers.' + 'a'.repeat(43);
