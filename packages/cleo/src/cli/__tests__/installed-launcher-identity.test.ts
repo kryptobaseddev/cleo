@@ -69,6 +69,7 @@ let sandbox: string;
 let project: string;
 let bin: string;
 let epic: string;
+let leads = 0;
 let env: NodeJS.ProcessEnv;
 const running = new Set<ChildProcess>();
 
@@ -112,13 +113,13 @@ async function lead(
 ): Promise<{ session: string; task: string }> {
   const session = (await agent.cleo('session start --scope global --name lead', callEnv)).data
     ?.sessionId;
-  const task = (
-    await agent.cleo(
-      `add "Lead task" --type task --parent ${epic} --description "Lead work" --acceptance "it works"`,
-      callEnv,
-    )
-  ).data?.created?.[0];
-  if (!session || !task) throw new Error('lead setup failed');
+  leads += 1;
+  const added = await agent.cleo(
+    `add "Lead task ${leads}" --type task --parent ${epic} --description "Work of lead ${leads}" --acceptance "it works"`,
+    callEnv,
+  );
+  const task = added.data?.created?.[0];
+  if (!session || !task) throw new Error(`lead setup failed: ${JSON.stringify(added)}`);
   expect((await agent.cleo(`claim ${task}`, callEnv)).data?.claim?.sessionId).toBe(session);
   return { session, task };
 }
@@ -159,10 +160,12 @@ describe.runIf(runnable)('session identity through the installed launcher', () =
     const setup = harness('kimi-code');
     expect((await setup.cleo('init --quiet')).success).toBe(true);
     const acceptance = '--acceptance "one|two|three|four|five"';
-    const saga = await setup.cleo(`saga create --title "Saga" --description "Saga" ${acceptance}`);
+    const saga = await setup.cleo(
+      `saga create --title "Saga" --description "Root of the test tasks" ${acceptance}`,
+    );
     const parent = saga.data?.created?.[0] ?? saga.data?.saga?.id;
     const added = await setup.cleo(
-      `add "Epic" --type epic --parent ${parent} --description "Epic" ${acceptance}`,
+      `add "Epic" --type epic --parent ${parent} --description "Parent of the lead tasks" ${acceptance}`,
     );
     epic = added.data?.created?.[0] ?? '';
     expect(epic, JSON.stringify(added)).not.toBe('');
