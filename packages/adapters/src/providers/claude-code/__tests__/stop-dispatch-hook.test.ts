@@ -62,7 +62,7 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
   it('ends the CLEO session on SessionEnd, never on Stop (T13913)', async () => {
     expect(NATIVE_STOP_HOOK_COMMAND).not.toContain('session end');
     expect(NATIVE_SESSION_END_HOOK_COMMAND).toContain(
-      'cleo hook session-end --provider claude-code >/dev/null 2>&1; exit 0',
+      'cleo hook session-end --provider claude-code >/dev/null; [ $? -eq 2 ] && exit 2; exit 0',
     );
     expect(NATIVE_SESSION_END_HOOK_COMMAND.endsWith('# cleo-hook')).toBe(true);
     const provider = new ClaudeCodeHookProvider();
