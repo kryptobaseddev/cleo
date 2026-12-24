@@ -72,6 +72,12 @@ function noteValue(note?: string): unknown {
   }
 }
 
+/** The typed handoff in one whole task note, unchecked; null when it holds none. */
+export function parseLeadHandoff(note: string): ResumeLeadCheckpoint | null {
+  const parsed = continuationNote.safeParse(noteValue(note));
+  return parsed.success ? parsed.data.leadHandoff : null;
+}
+
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
 function checkpointDigest(
   action: ResumeLeadCheckpoint,

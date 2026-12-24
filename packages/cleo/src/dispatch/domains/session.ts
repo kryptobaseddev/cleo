@@ -160,11 +160,13 @@ async function sessionBoardOp(
     jobs?: boolean;
     workers?: boolean;
     lead?: boolean;
+    resume?: boolean;
     compact?: boolean;
   },
 ) {
   const {
     computeFittedResumeBoard,
+    computeLeadContinuity,
     readResumeEpicPage,
     readResumeJobs,
     ResumeCursorStaleError,
@@ -189,6 +191,7 @@ async function sessionBoardOp(
         'jobs',
         'workers',
         'lead',
+        'resume',
         'compact',
       ].includes(key),
   );
@@ -213,6 +216,15 @@ async function sessionBoardOp(
     return invalid('lead must be a boolean');
   if (params.workers !== undefined && typeof params.workers !== 'boolean')
     return invalid('workers must be a boolean');
+  if (params.resume !== undefined && typeof params.resume !== 'boolean')
+    return invalid('resume must be a boolean');
+  if (params.resume) {
+    if (Object.entries(params).some(([k, v]) => !['resume', 'prs', 'mbx'].includes(k) && v))
+      return invalid('Use resume with only the prs and mbx settings');
+    const view = await computeLeadContinuity(getProjectRoot(), { prs, mbx });
+    if (view) return { success: true as const, data: view };
+    // No typed handoff: the board below, as `cleo resume` prints it.
+  }
   if (params.workers) {
     if (
       params.lead ||

@@ -762,6 +762,86 @@ export interface ResumeTaskHandoff extends Pick<ResumeLeadHandoff, 'blockers' | 
 /** A checked local observation, with the original PR encoding preserved. */
 export type ResumeLeadCheckpoint = ResumeLeadHandoff | ResumeTaskHandoff;
 
+/** One task note as the lead resume shows it (T15646). A cut note names the read that returns it whole. */
+export interface ResumeLeadNote {
+  /** When it was written (ISO-8601); null when the note has no valid stamp. */
+  at: string | null;
+  /** The note, cut to fit the budget. */
+  text: string;
+  /** Present when `text` was cut: the command that prints the whole note. */
+  read?: string;
+}
+
+/**
+ * What `cleo resume` leads with when the project's continuation root holds a
+ * typed handoff (T15646): the saved action, its blockers, the checkpoint, the
+ * other roots' directives and the open tasks they name, in that order and under
+ * `budget.limitBytes`. Evidence only: it never grants the lead role.
+ */
+export interface ResumeLeadView {
+  /** The saved instruction, verbatim. */
+  savedNextAction: string;
+  /**
+   * `checked`: the saved evidence still matches. `superseded`: newer notes follow
+   * the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
+   */
+  status: 'checked' | 'superseded' | 'unconfirmed';
+  /** Why the action is not `checked`, and how to check it. */
+  statusReason?: string;
+  /** Every saved blocker, verbatim. */
+  blockers: readonly string[];
+  /** Set only when the action and blockers alone exceed the budget: the command that prints them whole. */
+  clipped?: string;
+  /** Where the handoff is stored and what it points at. */
+  checkpoint: {
+    /** The continuation root holding the handoff. */
+    taskId: string;
+    /** When it was saved (ISO-8601). */
+    savedAt: string | null;
+    /** The checkpoint PR with its saved head and live state, for a PR handoff. */
+    pr?: { number: number; head: string; state: ActionPrStatus };
+    /** The checkpoint task and its saved status, for a task handoff. */
+    task?: { id: string; status: TaskStatus };
+  };
+  /** Latest note of each other declared root, and of the handoff's own root when it is newer. */
+  directives: (ResumeLeadNote & { taskId: string })[];
+  /** Open tasks named by the action, blockers and directives, in the order named. */
+  inFlight: {
+    id: string;
+    title?: string;
+    state: ResumeStateClass;
+    /** Agent holding the claim, when recorded. */
+    agent?: string;
+    note?: ResumeLeadNote;
+  }[];
+  /** Named open tasks left out to fit the budget. */
+  inFlightOmitted?: number;
+  /** Open PRs on GitHub. `heads` is absent when they were not read or did not fit. */
+  prs: {
+    state: 'live' | 'unavailable' | 'unchecked';
+    open?: number;
+    /** The live queue against the saved one. */
+    savedQueue?: 'unknown' | 'differs' | 'matches';
+    heads?: { number: number; headRefOid: string }[];
+  };
+  /** The recorded lead. An observation, never the reader's authority. */
+  incumbent: { state: string; agent?: string; host?: string };
+  /** This read never transfers the role. */
+  transferAuthorized: false;
+  /** Session recovery this call performed, when it changed or failed anything (CLI `cleo resume` only). */
+  recovery?: {
+    continued?: string;
+    adopted: string[];
+    closed: number;
+    released: string[];
+    failed: number;
+  };
+  /** The full board, as a command and an MCP call. */
+  board: string;
+  /** Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to. */
+  budget: { bytes: number; limitBytes: number };
+}
+
 /** A portable project-local reference, without a dependency on the paths package. */
 export type ResumeProjectAnchorReference =
   | { readonly kind: 'task' | 'decision'; readonly id: string }

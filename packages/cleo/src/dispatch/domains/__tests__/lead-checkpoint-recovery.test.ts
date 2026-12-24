@@ -4,6 +4,7 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
+import { readLeadStartup } from '@cleocode/core/sessions/lead-startup';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
@@ -31,6 +32,7 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
           CLEO_SESSION_ID: sessionId,
           CLEO_HOME: home,
           CLEO_WARM: '0',
+          CLEO_AGENTMBX_DISABLE: '1',
           // The isolated CLI has no Vitest environment. Finish the real
           // snapshot before releasing the project it writes to.
           CLEO_SESSION_END_SNAPSHOT: 'inline',
@@ -60,6 +62,7 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
     vi.stubEnv('CLEO_HOME', home);
     vi.stubEnv('CLEO_SESSION_ID', undefined);
     vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
     const projectId = 'cold-recovery-project';
     const resumeAnchors: ProjectResumeAnchors = {
       schemaVersion: 1,
@@ -249,6 +252,29 @@ esac
       data: { projectLesson: board.projectLesson },
     });
     expect(initial.content[0]!.text).not.toContain('Private incident history');
+    // T15646: a bare resume leads with the same handoff on the CLI and MCP.
+    const view = cli(['resume', '--no-mbx', '--no-prs']);
+    expect(view).toMatchObject({
+      savedNextAction: leadHandoff.savedNextAction,
+      status: 'checked',
+      blockers: leadHandoff.blockers,
+      checkpoint: { taskId: 'T801' },
+    });
+    const viaMcp = await callTool(gateway, 'cleo_session_board', {
+      resume: true,
+      mbx: false,
+      prs: false,
+    });
+    const sameBytes = JSON.stringify(view);
+    expect(JSON.stringify(JSON.parse(viaMcp.content[0]!.text).data)).toBe(sameBytes);
+    if (kind === 'linked') {
+      // With live PRs and the lead lookup, the native hook carries the same bytes too.
+      const live = JSON.stringify(cli(['resume']));
+      const reply = await callTool(gateway, 'cleo_session_board', { resume: true });
+      expect(JSON.stringify(JSON.parse(reply.content[0]!.text).data)).toBe(live);
+      expect(JSON.stringify((await readLeadStartup(root))?.resume)).toBe(live);
+      expect(JSON.parse(live)).toMatchObject({ prs: { state: 'live', open: 2 } });
+    }
     const read = async (cursor?: string, compact = false) => {
       const reply = await callTool(gateway, route.mcp, {
         ...route.params,

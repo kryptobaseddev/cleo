@@ -17,6 +17,7 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const leadResume = vi.hoisted(() => vi.fn());
 const activeWorkers = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/adapters/orca-execution', () => ({
   OrcaExecutionBackend: class {
@@ -32,6 +33,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   ...(await original<typeof import('@cleocode/core/sessions/resume-board.js')>()),
   computeFittedResumeBoard: read,
   readResumeLead: leadRead,
+  computeLeadContinuity: leadResume,
   readResumeEpicPage: epicRead,
 }));
 
@@ -49,6 +51,58 @@ describe('session.board is a read-only project query (T15277)', () => {
   beforeEach(() => {
     read.mockReset().mockResolvedValue(fixture);
     leadRead.mockReset().mockResolvedValue({ authority: 'evidence-only' });
+    leadResume.mockReset().mockResolvedValue(null);
+  });
+
+  it('T15646 leads with the typed handoff on CLI and MCP and keeps the board behind a flag', async () => {
+    const view = { savedNextAction: 'Merge #1', blockers: ['Hold'] };
+    leadResume.mockResolvedValue(view);
+    await runCommand(resumeCommand, { rawArgs: ['--no-prs'] });
+    expect(output).toHaveBeenLastCalledWith(
+      view,
+      expect.objectContaining({ operation: 'resume.board' }),
+    );
+    expect(leadResume).toHaveBeenLastCalledWith('/local-project', {
+      prs: false,
+      mbx: true,
+      reconcile: true,
+    });
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    try {
+      await runCommand(sessionCommand, { rawArgs: ['board', '--resume', '--no-prs'] });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ resume: true, prs: false });
+      expect(await handler.query('board', params)).toMatchObject({ success: true, data: view });
+      // MCP reads never reconcile.
+      expect(leadResume).toHaveBeenLastCalledWith('/local-project', { prs: false, mbx: undefined });
+    } finally {
+      dispatch.mockRestore();
+    }
+    for (const bad of [{ limit: 1 }, { lead: true }, { state: 'ready' }, { compact: true }])
+      expect((await handler.query('board', { resume: true, ...bad })).success).toBe(false);
+    expect((await handler.query('board', { resume: 'yes' })).success).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+
+    const calls = leadResume.mock.calls.length;
+    for (const rawArgs of [
+      ['--board'],
+      ['--limit', '5'],
+      ['--state', 'ready'],
+      ['--git-cursor', 'more'],
+      ['--no-git-page'],
+    ])
+      await runCommand(resumeCommand, { rawArgs });
+    expect(read).toHaveBeenCalledTimes(5);
+    expect(leadResume).toHaveBeenCalledTimes(calls);
+
+    // Without a typed handoff both print the board.
+    leadResume.mockResolvedValue(null);
+    await runCommand(resumeCommand, { rawArgs: [] });
+    expect(await handler.query('board', { resume: true })).toMatchObject({
+      success: true,
+      data: fixture.board,
+    });
+    expect(read).toHaveBeenCalledTimes(7);
   });
 
   it('T14971 follows an epic cursor without replaying tasks or reconciling sessions', async () => {

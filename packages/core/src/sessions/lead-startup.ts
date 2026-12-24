@@ -2,7 +2,7 @@
  * Passive startup evidence retained by a host, independently of model tool selection.
  * @task T15596
  */
-import type { ResumeLeadRead } from '@cleocode/contracts/resume.js';
+import type { ResumeLeadRead, ResumeLeadView } from '@cleocode/contracts/resume.js';
 import type { ResolvedProject } from '@cleocode/paths';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { z } from 'zod';
@@ -109,18 +109,24 @@ type Board = z.infer<typeof board>;
 
 /** A one-shot native host uses the same passive read as CLI and MCP session.board.
  * No inherited session binding, project note or model-selected input is required.
+ * `resume` is the `cleo resume` handoff view of that read, null without a typed handoff (T15646).
  * @internal
  */
 export async function readLeadStartup(cwd: string) {
   const projectRoot = getProjectRoot(cwd);
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
   if (!projectId) return null;
-  const { readResumeLead } = await import('./resume-board.js');
+  const { computeLeadContinuity, readResumeLead } = await import('./resume-board.js');
   const read = createLeadStartup(async (root, params) => ({
     success: true,
     data: await readResumeLead(root, true, params.prs),
   }));
-  return read({ projectRoot, projectId });
+  const [evidence, resume] = await Promise.all([
+    read({ projectRoot, projectId }),
+    // Without the view the board still stands.
+    computeLeadContinuity(projectRoot).catch((): ResumeLeadView | null => null),
+  ]);
+  return { ...evidence, resume: evidence.board ? resume : null };
 }
 
 function projectEvidence(value: Board) {

@@ -149,6 +149,8 @@ const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
  * @property {number} [seedGateTasks] - Run in a project of its own seeded with that
  *   many open tasks whose acceptance holds a structured gate of every kind
  *   (T15077): reading one validates each gate, which must not load zod.
+ * @property {boolean} [seedLeadHandoff] - Run in a project of its own whose continuation
+ *   root holds a typed lead handoff (T15646).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -338,6 +340,18 @@ export const PROBES = Object.freeze([
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     maxModules: 780,
     maxRssMb: 260,
+  },
+  {
+    // T15646: a bare `cleo resume` prints the typed lead handoff. The field read
+    // exits non-zero if it falls back to the board. Budget from the first CI run.
+    name: 'resume-lead',
+    args: ['resume', '--no-prs', '--no-mbx', '--field', '/data/savedNextAction'],
+    needsProject: true,
+    seedLeadHandoff: true,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 700,
+    maxRssMb: 240,
   },
   {
     name: 'next',
@@ -962,6 +976,49 @@ function seedGateTasks(sandbox, project, count) {
 }
 
 /**
+ * Give a sandbox project a continuation root with a typed lead handoff (T15646),
+ * then settle its store.
+ *
+ * @param {string} sandbox
+ * @param {string} project - Sandbox project directory (already initialised).
+ */
+function seedLeadHandoff(sandbox, project) {
+  const manifestPath = join(project, '.cleo', 'project.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const [root, source] = ['T600001', 'T600002'];
+  manifest.resumeAnchors = {
+    schemaVersion: 1,
+    projectId: manifest.id,
+    rootTaskIds: [root, source],
+    continuation: { kind: 'task', id: root },
+    source: { kind: 'task', id: source },
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const head = 'ab'.repeat(20);
+  const leadHandoff = {
+    sourceTaskIds: [root, source],
+    prNumber: 1,
+    revisionSha: head,
+    receiptId: 'receipt-1',
+    blockers: ['Hold the release'],
+    savedNextAction: 'Merge the open PR',
+  };
+  const db = new DatabaseSync(join(project, '.cleo', 'cleo.db')); // db-open-allowed: throwaway sandbox store seeded by gate 39
+  try {
+    const insert = db.prepare(
+      `INSERT INTO tasks_tasks (id, title, status, priority, notes_json, created_at)
+       VALUES (?, ?, 'pending', 'medium', ?, '2026-01-01T00:00:00.000Z')`,
+    );
+    insert.run(root, 'continuation', JSON.stringify([JSON.stringify({ leadHandoff })]));
+    const openPRs = [{ number: 1, head, receiptId: 'receipt-1' }];
+    insert.run(source, 'queue', JSON.stringify([JSON.stringify({ openPRs })]));
+  } finally {
+    db.close();
+  }
+  settleSeededStore(sandbox, project);
+}
+
+/**
  * Start a session in the sandbox project, for the probes that need one.
  *
  * @param {string} sandbox
@@ -1220,6 +1277,9 @@ export function main({
       if (probe.seedEndedSessions) {
         probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
         seedEndedSessions(sandbox, probeProject, probe.seedEndedSessions);
+      } else if (probe.seedLeadHandoff) {
+        probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
+        seedLeadHandoff(sandbox, probeProject);
       } else if (probe.seedGateTasks) {
         // T15077: the gate probes share one seeded project.
         if (gateProject === '') {

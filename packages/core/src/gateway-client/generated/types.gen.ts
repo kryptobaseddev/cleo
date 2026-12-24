@@ -2009,6 +2009,10 @@ export type QuerySessionBoardData = {
          */
         lead?: boolean;
         /**
+         * What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.
+         */
+        resume?: boolean;
+        /**
          * Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.
          */
         workers?: boolean;

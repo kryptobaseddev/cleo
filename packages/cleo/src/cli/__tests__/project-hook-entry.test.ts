@@ -101,6 +101,25 @@ describe('native shared hook entry', () => {
     expect(header).not.toMatch(/AgentMBX|#42|#39|board\.openPrHeads/);
   });
 
+  it('T15646 hands over the resume view instead of the longer board', async () => {
+    const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+    const resume = { savedNextAction: 'Merge #1', blockers: ['Hold'], prs: { state: 'live' } };
+    lead.mockResolvedValue({
+      transferAuthorized: false,
+      incomplete: [],
+      board: { note: 'LONG BOARD' },
+      resume,
+    });
+    await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
+    const context = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
+      .additionalContext;
+    expect(context).toContain(
+      JSON.stringify({ transferAuthorized: false, incomplete: [], resume }),
+    );
+    expect(context).toContain('Check resume.prs');
+    expect(context).not.toContain('LONG BOARD');
+  });
+
   it('never accepts a role, alternate directory or event from native input', async () => {
     const args = ['--provider', 'codex', '--event', 'SessionStart'];
     const worker = io('{"role":"lead"}');
