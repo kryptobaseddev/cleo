@@ -185,6 +185,7 @@ export const SYNC_TIMESTAMP_COLUMNS: Readonly<
     // T13777 (command logs sync coverage).
     tasks_token_usage: ['created_at'],
     tasks_session_handoff_entries: ['created_at'],
+    tasks_lead_records: ['created_at'],
     tasks_rpc_grant_usage: ['created_at', 'expires_at', 'updated_at'],
     tasks_task_claim_reservations: ['created_at'],
     tasks_task_operation_results: [

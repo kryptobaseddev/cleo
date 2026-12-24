@@ -1263,6 +1263,11 @@ async function endResolvedSession(
     );
   }
 
+  if (committed.captureFailure)
+    warnings.push(
+      `A STOP or HOLD in this note is not a standing directive yet: ${endFailureCause(new Error(committed.captureFailure))}. The handoff has it; record it with 'cleo session directive add'.`,
+    );
+
   const memoryPrompt = await afterSessionEnd(projectRoot, session, debrief, {
     accessor,
     notes,

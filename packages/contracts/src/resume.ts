@@ -773,14 +773,20 @@ export interface ResumeLeadNote {
   read?: string;
 }
 
-/** One STOP or HOLD, verbatim (T15646). */
+/** One standing directive (T15642), STOP or HOLD, verbatim (T15646). */
 export interface ResumeLeadHold {
-  /** The root task carrying the note. */
+  /**
+   * Set for a standing directive: the id `cleo session directive retire` takes. When many
+   * directives need the room, the other fields and then this one are left out;
+   * `cleo session directive list` has them.
+   */
+  directiveId?: string;
+  /** The root task carrying the note, or the one the directive stands on. */
   taskId?: string;
-  /** The ended session that left it, when no task carries it. */
+  /** The session that recorded the directive, or the ended session that left a hold no task carries. */
   sessionId?: string;
   /** When it was written (ISO-8601); null when the note has no valid stamp. */
-  at: string | null;
+  at?: string | null;
   text: string;
 }
 
@@ -847,14 +853,16 @@ export interface ResumeLeadView {
   savedNextAction: string;
   /**
    * `checked`: the saved evidence still matches. `superseded`: it is held or
-   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
+   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched.
+   * `partial`: it matches, but a STOP or HOLD did not fit and `omitted` names its read. See `statusReason`.
    */
-  status: 'checked' | 'superseded' | 'unconfirmed';
+  status: 'checked' | 'partial' | 'superseded' | 'unconfirmed';
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**
-   * Every STOP or HOLD note no later valid typed checkpoint on its own root replaced, and
-   * those recent ended sessions left, verbatim. Task notes first, newest first.
+   * Every standing directive that is a STOP or HOLD, every such note no later valid typed
+   * checkpoint on its own root replaced, those recent ended sessions left, and then the
+   * other standing directives. Verbatim, newest first in each group.
    */
   holds: ResumeLeadHold[];
   /** Every saved blocker, verbatim. */
@@ -1021,8 +1029,56 @@ export interface ResumeLeadRead {
   params: { lead: true };
 }
 
+/** A standing directive of a root task, with what became of it (T15642). */
+export interface LeadDirective {
+  /** Record id, the handle to replace or retire it. */
+  id: string;
+  /** The root task it stands on; null for a project-wide directive. */
+  taskId: string | null;
+  /** The whole instruction, never clipped. */
+  text: string;
+  /** `superseded` once another directive replaced it, `retired` once it was withdrawn. */
+  state: 'current' | 'superseded' | 'retired';
+  /** The directive this one replaced. */
+  supersedes?: string;
+  /** The directives that replaced it. Two devices can each have replaced the same one. */
+  supersededBy?: string[];
+  /** When it was replaced or retired (ISO-8601). */
+  closedAt?: string;
+  /** Why it was replaced or retired, when recorded. */
+  reason?: string;
+  /** Set when CLEO captured it from a STOP or HOLD written only at session end. */
+  source?: 'session-end';
+  /** Session that wrote it. */
+  sessionId: string | null;
+  /** Agent that wrote it. */
+  agent: string | null;
+  /** When it was written (ISO-8601). */
+  createdAt: string;
+}
+
+/** The standing directives a lead reads first, each whole; what did not fit is counted (T15642). */
+export interface ResumeDirectives {
+  /**
+   * Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others.
+   * When room is short every row loses its source, then its id, before any text is left out.
+   */
+  current: (Pick<LeadDirective, 'text'> &
+    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
+  /** Present when some current directives did not fit this read: how many, and what lists them. */
+  omitted?: { holds: number; others: number; read: 'cleo session directive list' };
+  /** Directives another one replaced. */
+  superseded: number;
+  /** Directives withdrawn. */
+  retired: number;
+  /** Lists every directive with its state, including superseded and retired ones. */
+  cli: 'cleo session directive list';
+}
+
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
+  /** Standing directives, independent of the declaration and of any task note (T15642). */
+  directives?: ResumeDirectives;
   /** Optional declaration diagnostics, separate from reference diagnostics. */
   status: 'valid' | 'absent' | 'malformed' | 'unsupported' | 'foreign' | 'unavailable';
   /** Explicit owning root and expected portable identity, never selected from sessions. */

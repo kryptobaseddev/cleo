@@ -428,6 +428,8 @@ export interface SessionEndCommitted {
   debriefJson: string;
   /** Tasks whose claims the end released. */
   claimedTaskIds: string[];
+  /** Why a STOP or HOLD in the handoff was not recorded as a standing directive (T15642). */
+  captureFailure?: string;
 }
 
 /**
@@ -438,6 +440,10 @@ export interface SessionEndCommitted {
  * kept. The handoff log is write-once per session (T1609): a session that
  * ended, resumed and ends again keeps its first entry there, and its new
  * handoff goes in `handoff_json` and the debrief, which every reader uses.
+ *
+ * A STOP or HOLD in the handoff becomes a standing directive in the same transaction
+ * (T15642). Failing that never keeps a session open: the handoff carries the same text,
+ * and a lead read scans it for holds no directive has.
  *
  * @param sessionId - The session to end.
  * @param end - End time, saved-content key and serializer.
@@ -500,9 +506,16 @@ export async function commitSessionEnd(
         { fix: `cleo session end --session ${sessionId}` },
       );
     }
+    let captureFailure: string | undefined;
+    try {
+      const { captureSessionHolds } = await import('./lead-directives.js');
+      await captureSessionHolds(scope.worktreeRoot, sessionId, JSON.parse(json.handoffJson), db);
+    } catch (err) {
+      captureFailure = err instanceof Error ? err.message : String(err);
+    }
     db.delete(schema.schemaMeta).where(eq(schema.schemaMeta.key, end.savedKey)).run();
     await noteSessionStatusWritten(getNativeTasksDb(scope.worktreeRoot), sessionId, 'ended');
-    return { ...json, claimedTaskIds };
+    return { ...json, claimedTaskIds, ...(captureFailure && { captureFailure }) };
   });
 }
 

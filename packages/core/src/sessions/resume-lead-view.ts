@@ -25,7 +25,11 @@ export interface LeadNoteSource {
 }
 
 /** A hold, with its 1-based position in the task's notes when a task carries it. */
-export type LeadHoldSource = ResumeLeadHold & { noteNumber?: number };
+export type LeadHoldSource = ResumeLeadHold & {
+  noteNumber?: number;
+  /** A standing directive that is not a STOP or HOLD: left out before any hold or blocker is. */
+  rule?: true;
+};
 
 /** Everything the view shows, uncut. */
 export interface LeadViewSource
@@ -139,14 +143,21 @@ export function notesRead(taskId: string, numbers: readonly number[]): string {
 
 /** One entry per root (or for all sessions), so every hold left out stays reachable. */
 function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
+  const read = 'cleo session directive list';
+  const rules = holds.filter((hold) => hold.rule).length;
+  const standing = holds.filter((hold) => hold.directiveId).length - rules;
   const groups = new Map<string | undefined, number[]>();
-  for (const { taskId, noteNumber = 0 } of holds)
-    groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
-  return [...groups].map(([taskId, numbers]) => ({
-    section: 'holds',
-    count: numbers.length,
-    read: taskId ? notesRead(taskId, numbers) : 'cleo session board --lead --cursor holds.first',
-  }));
+  for (const { taskId, noteNumber = 0, directiveId } of holds)
+    if (!directiveId) groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
+  return [
+    ...(standing ? [{ section: 'holds' as const, count: standing, read }] : []),
+    ...(rules ? [{ section: 'directives' as const, count: rules, read }] : []),
+    ...[...groups].map(([taskId, numbers]) => ({
+      section: 'holds' as const,
+      count: numbers.length,
+      read: taskId ? notesRead(taskId, numbers) : 'cleo session board --lead --cursor holds.first',
+    })),
+  ];
 }
 
 /** What one attempt at the view keeps. */
@@ -154,6 +165,8 @@ interface Kept {
   step: Step;
   heads: number;
   holds: readonly LeadHoldSource[];
+  /** Print a directive as its id and text, or as its text alone, so that more of them fit. */
+  brief?: 'id' | 'text';
   blockers: readonly string[];
   /** Unset until the rest is settled. The jobs left out are then counted. */
   jobs?: readonly ResumeLeadJob[];
@@ -171,6 +184,17 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   const omit = (section: ResumeLeadOmission['section'], count: number, read: string) => {
     if (count > 0) omitted.push({ section, count, read });
   };
+  const unseen = omitted.reduce(
+    (n, row) => n + (row.section === 'holds' ? (row.count ?? 0) : 0),
+    0,
+  );
+  // A saved action never reads as checked while a STOP or HOLD is out of sight (T15642).
+  const reason = [
+    unseen > 0 && `${unseen} STOP or HOLD did not fit. Run omitted[].read before acting.`,
+    kept.reason,
+  ]
+    .filter(Boolean)
+    .join(' ');
   omit('blockers', source.blockers.length - blockers.length, source.handoffRead);
   const { harnessJobs } = source;
   if (harnessJobs && kept.jobs) {
@@ -198,9 +222,13 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   return {
     ...(source.notice && { notice: source.notice }),
     savedNextAction: kept.action,
-    status: source.status,
-    ...(kept.reason && { statusReason: kept.reason }),
-    holds: holds.map(({ noteNumber: _, ...hold }) => hold),
+    status: unseen > 0 && source.status === 'checked' ? 'partial' : source.status,
+    ...(reason && { statusReason: reason }),
+    holds: holds.map(({ noteNumber: _, rule: _rule, ...hold }) => {
+      const { directiveId, text } = hold;
+      if (!kept.brief || !directiveId) return hold;
+      return kept.brief === 'id' ? { directiveId, text } : { text };
+    }),
     blockers,
     ...(kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
     checkpoint: source.checkpoint,
@@ -230,14 +258,15 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
     ...(harnessJobs &&
       kept.jobs?.length && { harnessJobs: { items: [...kept.jobs], cli: harnessJobs.cli } }),
     ...(omitted.length > 0 && { omitted }),
-    cursor: source.cursor,
+    cursor: unseen > 0 ? null : source.cursor,
     more: source.more,
   };
 }
 
 /**
  * Shape and fit the view. The action, then every hold, then every blocker stay
- * whole while they fit {@link RESUME_LEAD_MAX_BYTES}. PR heads come next.
+ * whole while they fit {@link RESUME_LEAD_MAX_BYTES}; many directives first lose their
+ * provenance, never their text. PR heads come next.
  * Directives, task notes and list rows give way first. Registered jobs come last, in the room
  * the rest left under {@link RESUME_LEAD_MAX_BYTES}. They never cut a hold, blocker, directive or
  * task, but go before PR heads when the head list does not fit whole. Only the count of jobs left
@@ -251,18 +280,23 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   const heads = source.prs.heads?.length ?? 0;
   // Room for the budget object itself.
   const fits = (kept: Kept, limit: number) => size(build(source, kept)) + 48 <= limit;
-  const done = (kept: Kept, limitBytes: number): ResumeLeadView => {
-    // The longest prefix of PR heads that fits. All of them need no marker.
-    let count = heads;
-    if (!fits({ ...kept, heads }, limitBytes)) {
-      let above = heads;
-      count = 0;
-      while (above - count > 1) {
-        const middle = (count + above) >> 1;
-        if (fits({ ...kept, heads: middle }, limitBytes)) count = middle;
-        else above = middle;
-      }
+  // The longest prefix of PR heads that fits. All of them need no marker.
+  const headsWithin = (kept: Kept, limitBytes: number): number => {
+    if (fits({ ...kept, heads }, limitBytes)) return heads;
+    let above = heads;
+    let count = 0;
+    while (above - count > 1) {
+      const middle = (count + above) >> 1;
+      if (fits({ ...kept, heads: middle }, limitBytes)) count = middle;
+      else above = middle;
     }
+    return count;
+  };
+  const done = (
+    kept: Kept,
+    limitBytes: number,
+    count = headsWithin(kept, limitBytes),
+  ): ResumeLeadView => {
     const view = build(source, { ...kept, heads: count });
     return { ...view, budget: { bytes: size(view), limitBytes } };
   };
@@ -287,7 +321,9 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     }
     const kept = { ...settled, jobs: shown };
     const max = RESUME_LEAD_MAX_BYTES;
-    return done(kept, fits(kept, max) ? max : max + JOB_COUNT_BYTES);
+    if (fits(kept, max)) return done(kept, max);
+    // The count alone uses the extra room: PR heads stay as they are without it.
+    return done(kept, max + JOB_COUNT_BYTES, headsWithin(settled, max));
   };
   for (const limit of [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
     for (const step of [...STEPS, BARE])
@@ -295,11 +331,17 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
   }
 
-  // Only hand-written notes can get here. Settle the action first, then add what fits.
+  // Many holds: where each came from gives way before any text does.
   const limit = RESUME_LEAD_MAX_BYTES;
+  for (const brief of ['id', 'text'] as const)
+    if (fits({ ...whole, step: BARE, brief }, limit))
+      return withJobs({ ...whole, step: BARE, brief }, limit);
+
+  // Settle the action first, then add what fits: holds, blockers, other directives.
   const bare: Kept = {
     ...whole,
     step: BARE,
+    brief: 'text',
     holds: [],
     blockers: [],
     reason: source.statusReason && cut(source.statusReason, 1200),
@@ -312,16 +354,20 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     kept = { ...kept, directives: false };
     if (fits(kept, limit)) break;
   }
-  for (const hold of source.holds) {
-    if (size(hold) > limit) continue;
-    const next = { ...kept, holds: [...kept.holds, hold] };
-    if (fits(next, limit)) kept = next;
-  }
+  const addHolds = (rule: boolean) => {
+    for (const hold of source.holds) {
+      if (Boolean(hold.rule) !== rule || size(hold) > limit) continue;
+      const next = { ...kept, holds: [...kept.holds, hold] };
+      if (fits(next, limit)) kept = next;
+    }
+  };
+  addHolds(false);
   for (const blocker of source.blockers) {
     if (size(blocker) > limit) continue;
     const next = { ...kept, blockers: [...kept.blockers, blocker] };
     if (fits(next, limit)) kept = next;
   }
+  addHolds(true);
   return withJobs(kept, limit);
 }
 

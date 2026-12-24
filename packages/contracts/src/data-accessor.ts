@@ -765,11 +765,12 @@ export interface SessionLoadFilter {
 
 /**
  * Filter for {@link DataAccessor.countSessions}: the row-narrowing fields of
- * {@link SessionLoadFilter}. Ordering and paging fields never apply to a count.
+ * {@link SessionLoadFilter}. Ordering and limits never apply to a count;
+ * `newestEnded.before` counts every ended row past that boundary (T15642).
  */
 export type SessionCountFilter = Pick<
   SessionLoadFilter,
-  'id' | 'status' | 'excludeStatus' | 'scopeType' | 'withHandoff'
+  'id' | 'status' | 'excludeStatus' | 'scopeType' | 'withHandoff' | 'newestEnded'
 >;
 
 // Re-export AcRow at the module level for both transaction + outer accessor use.

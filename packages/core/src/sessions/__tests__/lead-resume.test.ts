@@ -10,6 +10,11 @@ import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import {
+  addLeadDirective,
+  captureSessionHolds,
+  retireLeadDirective,
+} from '../../store/lead-directives.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
@@ -377,6 +382,110 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     ]);
   });
 
+  it('shows all 41 STOPs whole, and pages the other directives with a count (T15642)', async () => {
+    const stops = Array.from(
+      { length: 41 },
+      (_, i) => `STOP merging lane ${i} until its independent review is recorded and CI is green.`,
+    );
+    for (const [i, note] of stops.entries()) await captureSessionHolds(root, `ses_${i}`, { note });
+    const all = await read();
+    expect(all?.holds.map((hold) => hold.text)).toEqual(stops.toReversed());
+    expect(all?.omitted?.map((entry) => entry.section) ?? []).not.toContain('holds');
+    for (let i = 0; i < 6; i++)
+      await addLeadDirective(root, { text: `Rule ${i}. ${'Keep this. '.repeat(180)}` });
+    const view = await read();
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
+    const texts = view?.holds.map((hold) => hold.text) ?? [];
+    expect(texts.slice(0, 41)).toEqual(stops.toReversed());
+    expect(texts.length).toBeLessThan(47);
+    expect(view?.omitted).toContainEqual({
+      section: 'directives',
+      count: 47 - texts.length,
+      read: 'cleo session directive list',
+    });
+  });
+
+  const stopText = (i: number) =>
+    `STOP merging lane ${i} until its independent review is recorded and CI is green.`;
+  const addStops = async (from: number, to: number) => {
+    for (let i = from; i < to; i++)
+      await captureSessionHolds(root, `ses_${i}`, { note: stopText(i) });
+  };
+
+  it('shows 45 STOPs whole on the lead board with --prs and a matching handoff (T15642)', async () => {
+    await addStops(0, 45);
+    const board = await readResumeLead(root, false, true);
+    expect(bytes(board)).toBeLessThanOrEqual(8192);
+    expect(board.directives?.current.map((d) => d.text)).toEqual(
+      Array.from({ length: 45 }, (_, i) => stopText(i)),
+    );
+    expect(board.directives).not.toHaveProperty('omitted');
+    // Every note is still on the board, so the handoff stays current and the cursor holds.
+    expect(board).toMatchObject({
+      handoffState: 'current',
+      handoff: { success: true, data: { savedNextAction: ACTION, blockers: BLOCKERS } },
+      prCheck: { state: 'live', savedQueue: 'matches' },
+      recheckCursor: expect.stringMatching(/^lead\./),
+    });
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(board.recheckCursor);
+    // Past that, notes and the handoff give way before a STOP does.
+    await addStops(45, 75);
+    const tight = await readResumeLead(root, false, true);
+    expect(bytes(tight)).toBeLessThanOrEqual(8192);
+    expect(tight.directives?.current.map((d) => d.text)).toEqual(
+      Array.from({ length: 75 }, (_, i) => stopText(i)),
+    );
+  });
+
+  it('calls the board and resume partial, with no cursor, when a STOP does not fit (T15642)', async () => {
+    await addStops(0, 45);
+    for (let i = 45; i < 70; i++)
+      await captureSessionHolds(root, `ses_${i}`, { note: `${stopText(i)} ${'x'.repeat(200)}` });
+    const board = await readResumeLead(root, false, true);
+    expect(bytes(board)).toBeLessThanOrEqual(8192);
+    const shown = board.directives?.current.length ?? 0;
+    expect(shown).toBeGreaterThan(15);
+    expect(board).toMatchObject({
+      handoffState: 'partial',
+      handoff: { success: false, error: { fix: 'cleo session directive list' } },
+      leadTransfer: { next: expect.stringContaining('directives.omitted.read') },
+      directives: { omitted: { holds: 70 - shown, read: 'cleo session directive list' } },
+      recheckCursor: null,
+    });
+    const view = await read();
+    const left = 70 - (view?.holds.length ?? 0);
+    expect(left).toBeGreaterThan(0);
+    expect(view).toMatchObject({
+      savedNextAction: ACTION,
+      status: 'partial',
+      statusReason: expect.stringContaining(`${left} STOP or HOLD did not fit`),
+      cursor: null,
+    });
+    expect(view?.omitted).toContainEqual({
+      section: 'holds',
+      count: left,
+      read: 'cleo session directive list',
+    });
+    expect(leadViewIncomplete(view!)).toEqual(expect.arrayContaining(['handoff', 'holds']));
+  });
+
+  it('shows every standing directive whole until it is retired (T15642)', async () => {
+    const rule = 'Ship stable releases, not only canaries.';
+    const { directive } = await addLeadDirective(root, { text: rule });
+    // A hold written at session end is a directive too, so the session scan leaves it out.
+    const stop = 'STOP the T5002 rollout until review.';
+    await captureSessionHolds(root, 'ses_worker', { note: stop });
+    append('T4010', '2026-12-24 08:00:00', 'HOLD the release.');
+    const held = await read();
+    expect(held?.holds.map((hold) => hold.text)).toEqual([stop, 'HOLD the release.', rule]);
+    expect(held?.holds[2]).toMatchObject({ directiveId: directive.id, taskId: 'T4009' });
+    expect(held?.inFlight.map((row) => row.id)).toContain('T5002');
+    expect((await readLeadStartup(root))?.resume?.holds).toEqual(held?.holds);
+    await retireLeadDirective(root, { id: directive.id, reason: 'Done' });
+    expect((await read())?.holds.map((hold) => hold.text)).toEqual([stop, 'HOLD the release.']);
+  });
+
   it('review 7: counts every root note it does not show and names the read that lists them', async () => {
     const stored = (id: string): string[] =>
       JSON.parse(
@@ -691,6 +800,44 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect((await readResumeLead(root, false, true)).recheckCursor).toBe(held?.cursor);
   });
 
+  it('T15643: jobs leave every STOP, the partial state and the cursors as they are without jobs', async () => {
+    const { registerBackgroundJob, BACKGROUND_JOBS_FILE } = await import('../background-jobs.js');
+    const registry = join(root, '.cleo', BACKGROUND_JOBS_FILE);
+    const evidence = async () => {
+      const view = await read();
+      const board = await readResumeLead(root, false, true);
+      expect(bytes(board)).toBeLessThanOrEqual(8192);
+      expect(view?.cursor).toBe(board.recheckCursor);
+      return {
+        jobs: Boolean(board.harnessJobs) || board.next === '3 jobs: cleo session job list',
+        view: [view?.savedNextAction, view?.status, view?.holds, view?.blockers, view?.directives],
+        board: [board.directives, board.handoffState, board.handoff, board.recheckCursor === null],
+      };
+    };
+    for (const [from, to, padding, partial] of [
+      [0, 45, '', false],
+      [45, 70, 'x'.repeat(200), true],
+    ] as const) {
+      await rm(registry, { force: true });
+      for (let i = from; i < to; i++)
+        await captureSessionHolds(root, `ses_${i}`, { note: `${stopText(i)} ${padding}` });
+      const without = await evidence();
+      expect(without.jobs).toBe(false);
+      expect(without.board[3]).toBe(partial);
+      expect(without.view[1]).toBe(partial ? 'partial' : 'checked');
+      for (let i = 0; i < 3; i++)
+        await registerBackgroundJob(root, {
+          sessionId: 's',
+          target: '#334',
+          kind: 'worker',
+          command: './watch',
+          purpose: 'CI',
+          restartHint: './watch 334',
+        });
+      expect(await evidence()).toEqual({ ...without, jobs: true });
+    }
+  });
+
   it('recovers sessions only when asked and never lets recovery hide the handoff', async () => {
     const orphans = await import('../orphan-recovery.js');
     const reconcile = vi.spyOn(orphans, 'reconcileOnResume');
@@ -878,6 +1025,37 @@ describe('fitLeadView', () => {
         expect(view.budget.limitBytes).toBeLessThanOrEqual(8192 + 96);
       }
     }
+  });
+
+  it('T15643: PR heads never use the room kept for the job count', () => {
+    const over = {
+      blockers: [],
+      directives: [],
+      inFlight: [],
+      prs: {
+        state: 'live' as const,
+        heads: [1, 2].map((number) => ({ number, headRefOid: HEAD })),
+      },
+    };
+    const stop = (length: number) => [
+      { taskId: 'T4010', noteNumber: 3, at: AT, text: `STOP. ${'x'.repeat(length)}` },
+    ];
+    let counted = 0;
+    for (let length = 7000; length <= 7600; length += 10) {
+      const evidence = { ...over, holds: stop(length) };
+      const plain = fitLeadView(source(evidence));
+      for (const harnessJobs of [jobs(1), { ...jobs(0)!, available: false }]) {
+        const { omitted, budget, ...view } = fitLeadView(source({ ...evidence, harnessJobs }));
+        if (budget.limitBytes <= 8192) continue;
+        counted++;
+        const { omitted: gaps = [], budget: _, ...same } = plain;
+        expect(view, String(length)).toEqual(same);
+        const line = { section: 'jobs', count: harnessJobs.available ? 1 : null };
+        expect(omitted).toHaveLength(gaps.length + 1);
+        expect(omitted).toEqual(expect.arrayContaining([...gaps, expect.objectContaining(line)]));
+      }
+    }
+    expect(counted).toBeGreaterThan(0);
   });
 
   it('T15643: ten unknown workers use the second ceiling instead of cutting a 900 byte directive', () => {

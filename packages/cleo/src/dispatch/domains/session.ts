@@ -537,7 +537,39 @@ async function sessionJobReleaseOp(
   return releaseBackgroundJob(getProjectRoot(), params.id, params.holdId);
 }
 
+async function sessionDirectiveListOp(
+  params: SessionContracts['directive.list'][0],
+): Promise<SessionContracts['directive.list'][1]> {
+  const { listLeadDirectives } = await import('@cleocode/core/store/lead-directives.js');
+  return { directives: await listLeadDirectives(getProjectRoot(), params.taskId) };
+}
+
+async function sessionDirectiveAddOp(
+  params: SessionContracts['directive.add'][0],
+): Promise<SessionContracts['directive.add'][1]> {
+  const { addLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return addLeadDirective(getProjectRoot(), params);
+}
+
+async function sessionDirectiveReplaceOp(
+  params: SessionContracts['directive.replace'][0],
+): Promise<SessionContracts['directive.replace'][1]> {
+  const { replaceLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return replaceLeadDirective(getProjectRoot(), params);
+}
+
+async function sessionDirectiveRetireOp(
+  params: SessionContracts['directive.retire'][0],
+): Promise<SessionContracts['directive.retire'][1]> {
+  const { retireLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return retireLeadDirective(getProjectRoot(), params);
+}
+
 const coreOps = {
+  'directive.list': sessionDirectiveListOp,
+  'directive.add': sessionDirectiveAddOp,
+  'directive.replace': sessionDirectiveReplaceOp,
+  'directive.retire': sessionDirectiveRetireOp,
   'job.list': sessionJobListOp,
   'job.hold': sessionJobHoldOp,
   'job.release': sessionJobReleaseOp,
@@ -573,6 +605,14 @@ type SessionOps = OpsFromCore<typeof coreOps>;
 // ---------------------------------------------------------------------------
 
 const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
+  'directive.list': async (params) =>
+    lafsSuccess(await coreOps['directive.list'](params), 'directive.list'),
+  'directive.add': async (params) =>
+    lafsSuccess(await coreOps['directive.add'](params), 'directive.add'),
+  'directive.replace': async (params) =>
+    lafsSuccess(await coreOps['directive.replace'](params), 'directive.replace'),
+  'directive.retire': async (params) =>
+    lafsSuccess(await coreOps['directive.retire'](params), 'directive.retire'),
   'job.list': async (params) => lafsSuccess(await coreOps['job.list'](params), 'job.list'),
   'job.hold': async (params) => lafsSuccess(await coreOps['job.hold'](params), 'job.hold'),
   'job.release': async (params) => lafsSuccess(await coreOps['job.release'](params), 'job.release'),
@@ -872,12 +912,16 @@ const QUERY_OPS = new Set<string>([
   'briefing.show',
   'board',
   'job.list',
+  'directive.list',
   'lint',
 ]);
 
 const MUTATE_OPS = new Set<string>([
   'job.hold',
   'job.release',
+  'directive.add',
+  'directive.replace',
+  'directive.retire',
   'start',
   'end',
   'resume',

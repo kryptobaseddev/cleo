@@ -63,7 +63,14 @@ const board = observation.extend({
   source: z.string().nullish(),
   index: z.string().nullish(),
   withheldRead: z.string().optional(),
+  directives: z
+    .looseObject({
+      current: z.array(z.looseObject({ id: z.string().optional(), text: z.string() })),
+      omitted: z.looseObject({ read: z.string() }).optional(),
+    })
+    .optional(),
   sessionHoldsIncomplete: z.string().optional(),
+  unscannedSessions: z.number().int().positive().optional(),
   recentSessionHolds: z
     .union([
       z.array(
@@ -88,7 +95,7 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
-  handoffState: z.enum(['current', 'drifted', 'held']).optional(),
+  handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
   // A full board replaces its pointer with the job count.
@@ -189,6 +196,7 @@ function projectEvidence(value: Board) {
   const { harnessJobs: jobs, next } = data;
   if ((jobs && (!jobs.available || jobs.omitted)) || (next && next !== 'cleo session board'))
     incomplete.push('jobs');
+  if (data.directives?.omitted) incomplete.push('directives');
   if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
     incomplete.push('session holds');
   if (
