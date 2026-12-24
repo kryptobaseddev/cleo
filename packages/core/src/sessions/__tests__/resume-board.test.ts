@@ -1391,6 +1391,128 @@ describe('project anchors beyond recent sessions', () => {
       expect((await read()).recheckCursor).not.toBe(tight.recheckCursor);
     });
 
+    it('T15683 retains the first instruction offset for standing directive capture', async () => {
+      const { sessionHoldStart, isSessionHold } = await import('../session-hold.js');
+      for (const [source, expected] of [
+        ['Done. STOP, wait for review.\n- HOLD: PR 4', 'STOP, wait for review.\n- HOLD: PR 4'],
+        ['## STOP a', 'STOP a'],
+        ['> - **HOLD** b', '**HOLD** b'],
+        ['⛔ STOP c', '⛔ STOP c'],
+        ['1. __STOP__ d', '__STOP__ d'],
+        ['- [ ] STOP changes', 'STOP changes'],
+        ['- hold: the tag', 'hold: the tag'],
+        ['CI is red. HOLD the tag', 'HOLD the tag'],
+        ['Stop-gap docs. “STOP” now', '“STOP” now'],
+        ['Hold music playing.\n[HOLD: reason]', '[HOLD: reason]'],
+      ] as const) {
+        const start = sessionHoldStart(source);
+        expect(start).not.toBeNull();
+        expect(source.slice(start!)).toBe(expected);
+        expect(isSessionHold(source)).toBe(true);
+      }
+      for (const text of [
+        'I stopped the job.',
+        'Fixed the non-STOP path.',
+        'STOPPED cleanly.',
+        'Hold on, this passed.',
+        'Stop-gap documentation. Deploy when ready.',
+        'Stop loss note',
+        'HOLD-MUSIC sample',
+      ]) {
+        expect(sessionHoldStart(text)).toBeNull();
+        expect(isSessionHold(text)).toBe(false);
+      }
+    });
+
+    it('T15683 recovers and ranks marked holds from notes and next steps verbatim', async () => {
+      const marks = [
+        '[HOLD: owner approval needed]',
+        '"STOP" until signoff',
+        '(HOLD) release',
+        '☐ STOP changes',
+        'Done. STOP, wait for review.',
+        'Review. **HOLD** this deploy.',
+        'HOLD music service deploy',
+        'STOP-gap release until signoff',
+      ];
+      const accessor = await getTaskAccessor(root);
+      for (const [i, text] of marks.entries()) {
+        await accessor.upsertSingleSession({
+          ...session('ses_wrapped_' + i, 'ended'),
+          handoffJson: JSON.stringify(i % 2 ? { nextAction: text } : { note: text }),
+        });
+      }
+      const page = await readSessionHoldPage(root);
+      expect(page?.holds.map((row) => row.note).sort()).toEqual([...marks].sort());
+      for (const note of marks) {
+        expect(prioritizeHandoffs([{ note: 'New routine note' }, { note }], 1)[0]?.note).toBe(note);
+      }
+    });
+
+    it('T15683 distinguishes ordinary compounds from instructions without hiding a later STOP', async () => {
+      const notes = [
+        'Stop-gaps in the manual',
+        'Stop gap documentation',
+        'Stop-loss adjustment',
+        'Hold on, this passed.',
+        'STOPPED cleanly.',
+        'I will hold: one receipt.',
+      ];
+      const accessor = await getTaskAccessor(root);
+      const actual = 'Hold music playing. STOP shipping.';
+      await accessor.upsertSingleSession({
+        ...session('ses_phrases', 'ended'),
+        handoffJson: JSON.stringify({ note: notes.join('\n'), nextAction: actual }),
+      });
+      expect((await readSessionHoldPage(root))?.holds).toEqual([
+        { sessionId: 'ses_phrases', endedAt: PAST, note: actual },
+      ]);
+      expect(
+        prioritizeHandoffs([...notes.map((note) => ({ note })), { note: actual }], 1)[0]?.note,
+      ).toBe(actual);
+    });
+
+    it('T15683 drops titles and unused lookup help before paging out an exact-fit STOP', async () => {
+      const before = await read();
+      const accessor = await getTaskAccessor(root);
+      const row = { sessionId: 'ses_edge', endedAt: PAST, note: 'STOP: Δ' };
+      const roots = before.roots.map((r) => ({ ...r, title: undefined }));
+      const minimal = {
+        ...before,
+        roots,
+        recentSessionHolds: [row],
+        localOrca: undefined,
+        guidance: undefined,
+        withheldRead: undefined,
+      };
+      row.note += 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(minimal)));
+      const save = async () =>
+        accessor.upsertSingleSession({
+          ...session(row.sessionId, 'ended'),
+          handoffJson: JSON.stringify({ note: row.note }),
+        });
+      await save();
+      const tight = await read();
+      expect(tight).toMatchObject({
+        recentSessionHolds: [row],
+        handoff: before.handoff,
+        roots,
+        recheckCursor: expect.stringMatching(/^lead\./),
+      });
+      expect(tight.withheldRead).toBeUndefined();
+      expect(Buffer.byteLength(JSON.stringify(tight))).toBe(8192);
+      expect((await read()).recheckCursor).toBe(tight.recheckCursor);
+      row.note = row.note.slice(0, -1) + 'y';
+      await save();
+      expect((await read()).recheckCursor).not.toBe(tight.recheckCursor);
+      row.note += '!';
+      await save();
+      expect(await read()).toMatchObject({
+        recentSessionHolds: 'cleo session board --lead --cursor holds.first',
+        recheckCursor: null,
+      });
+    });
+
     it('T15637 retains marked directives and ignores an ordinary debrief with no handoff', async () => {
       const accessor = await getTaskAccessor(root);
       const marks = [
@@ -2619,13 +2741,26 @@ describe('project anchors beyond recent sessions', () => {
           });
           holds.unshift({ sessionId, note });
         }
+        if (!bound) {
+          // Without a cursor the 40 heads now fit once we drop unused hints.
+          // Keep them, then force genuine overflow on the same refusal.
+          const packed = await refresh();
+          expect(packed).toMatchObject({
+            recentSessionHolds: holds,
+            openPrHeads: nodes,
+            handoff: { success: false },
+            recheckCursor: null,
+          });
+          expect(Buffer.byteLength(JSON.stringify(packed))).toBeLessThanOrEqual(8192);
+          for (let number = 441; number <= 444; number++) nodes.push({ number, headRefOid: head });
+        }
         const cold = await readResumeLead(root, enabled, true);
         expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
         const changed = await refresh();
         expect(changed).toMatchObject({
           recentSessionHolds: holds,
           incumbent: bound ? { state: mode } : { state: 'unknown', reason: 'disabled' },
-          prCheck: { state: 'live', open: 40, headsOmitted: true },
+          prCheck: { state: 'live', open: nodes.length, headsOmitted: true },
           handoff: { success: false },
           leadTransfer: { authorized: false },
           recheckCursor: cold.recheckCursor,

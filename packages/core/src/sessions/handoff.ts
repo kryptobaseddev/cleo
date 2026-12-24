@@ -37,6 +37,9 @@ import { findNewestEndedSession, insertHandoffEntry } from '../store/session-sto
 import { rankTasks } from '../task-tools/score-task-priority.js';
 import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
 import { getDecisionLog } from './decisions.js';
+import { isSessionHold } from './session-hold.js';
+
+export { isSessionHold };
 
 const execFileAsync = promisify(execFile);
 
@@ -513,16 +516,6 @@ function written(row: HandoffEvidence) {
       row.continuation?.blockers.length
     )
   );
-}
-
-// Only a line-leading directive counts. Accept Markdown and list markers,
-// including an unchecked box or a keycap, without rewriting the source text.
-const holdNote =
-  /^(?:[\t\p{Zs}*#>_+•-]|\[[\t\p{Zs}]\]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)]|\d\ufe0f?\u20e3)*(?:\[(?:HOLD|STOP)\]|(?:HOLD(?![\t\p{Zs}-]+music\b)|STOP(?!-gap\b))_{0,2}\b)/imu;
-
-/** Recognize written STOP and HOLD directives for both ranking and recovery. @internal */
-export function isSessionHold(text: string): boolean {
-  return holdNote.test(text);
 }
 
 function evidenceClass(row: HandoffEvidence) {
