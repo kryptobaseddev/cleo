@@ -48,8 +48,10 @@ export const LEAD_CHECKPOINT_MAX_BYTES = 8192;
 const MIN_ACTION_CHARS = 500;
 /** Room a stored checkpoint leaves for the ages and expansion commands a read adds. */
 const READ_RESERVE_BYTES = 1536;
-/** Lists claimed tasks: `active` when the claiming session is live, else `paused`. */
-const CLAIMS_READ = 'cleo session board --no-prs --no-mbx --limit 500';
+/** Reads the checkpoint; with `--cursor`, a whole section or the previous holder's copy. */
+const CHECKPOINT_READ = 'cleo session board --lead --crash-checkpoint';
+/** How `tasks.update` stamps a note before it stores it. */
+const NOTE_STAMP = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /;
 /**
  * The part of the room for board state each section is sure of before any takes more. The
  * lead's own claims come first in `tasks`; other sessions' claims only use what is left.
@@ -301,17 +303,83 @@ async function claimedTasks(projectRoot: string, holder: string): Promise<LocalF
     .sort((a, b) => Number(b.sessionId === holder) - Number(a.sessionId === holder));
 }
 
+/** Every worker record, running first and each part newest first, without writing anything. */
+async function workerItems(
+  projectRoot: string,
+  unreadable: (recordId: string) => void,
+): Promise<LocalFacts['workers']> {
+  const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
+  const records = await listWorkerRecords(projectRoot, unreadable);
+  const running = records.filter((worker) => !worker.stoppedAt);
+  const stopped = records.filter((worker) => worker.stoppedAt);
+  return [...running, ...stopped].map((worker) => ({
+    recordId: worker.recordId,
+    taskId: worker.taskId,
+    agentId: worker.agentId,
+    provider: worker.provider,
+    sessionId: worker.sessionId,
+    pid: worker.pid,
+    worktree: worker.worktree,
+    startedAt: worker.startedAt,
+    stoppedAt: worker.stoppedAt,
+  }));
+}
+
+/**
+ * Every claimed task or worker record, unbounded, in the order the checkpoint keeps them
+ * (T15649). A pure read: unlike `cleo orchestrate status` it settles no exited worker and
+ * reaps no dead lead.
+ *
+ * @param projectRoot - Project root.
+ * @param section - Which items to list.
+ * @returns The items with their count, and worker records that could not be read.
+ * @task T15649
+ */
+export async function readLeadCheckpointItems(projectRoot: string, section: 'tasks' | 'workers') {
+  if (section === 'workers') {
+    const unreadable: string[] = [];
+    const items = await workerItems(projectRoot, (id) => unreadable.push(id));
+    return { section, total: items.length, items, unreadable };
+  }
+  const accessor = await getTaskAccessor(projectRoot);
+  const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
+  const items = await claimedTasks(projectRoot, stored?.sessionId ?? '');
+  return { section, total: items.length, items };
+}
+
+interface LocalRead {
+  facts: LocalFacts;
+  /** Counts of items the last checkpoint left out and this read did not list again. */
+  omitted: LeadCrashCheckpoint['omitted'];
+  warnings: string[];
+}
+
+/** Read the board state; a failed section keeps the stored items and their omitted count. */
 async function localFacts(
   projectRoot: string,
-  previous: LocalFacts,
+  stored: LeadCrashCheckpoint | null,
   holder: string,
-): Promise<{ facts: LocalFacts; warnings: string[] }> {
+): Promise<LocalRead> {
+  const previous = stored ?? NO_FACTS;
   const warnings: string[] = [];
-  const fallback = async <T>(name: string, prior: T, read: () => Promise<T>): Promise<T> => {
+  // Only an external probe lists mail and PR heads again.
+  const omitted = {
+    ...emptyOmitted(),
+    mail: stored?.omitted.mail ?? 0,
+    openPrHeads: stored?.omitted.openPrHeads ?? 0,
+  };
+  const fallback = async <T>(
+    name: keyof LocalFacts,
+    prior: T,
+    read: () => Promise<T>,
+  ): Promise<T> => {
     try {
       return await read();
     } catch {
       warnings.push(`${name}: refresh failed; retained the previous checkpoint values`);
+      omitted[name] = stored?.omitted[name] ?? 0;
+      if (name === 'tasks' && stored?.sessionId === holder)
+        omitted.ownTasks = stored.omitted.ownTasks;
       return prior;
     }
   };
@@ -337,24 +405,7 @@ async function localFacts(
           )
       );
     }),
-    fallback('workers', previous.workers, async () => {
-      const { listWorkerRecords } = await import('../orchestrate/worker-records.js');
-      const records = await listWorkerRecords(projectRoot, () => undefined);
-      // Running workers first, each part newest first.
-      const running = records.filter((worker) => !worker.stoppedAt);
-      const stopped = records.filter((worker) => worker.stoppedAt);
-      return [...running, ...stopped].map((worker) => ({
-        recordId: worker.recordId,
-        taskId: worker.taskId,
-        agentId: worker.agentId,
-        provider: worker.provider,
-        sessionId: worker.sessionId,
-        pid: worker.pid,
-        worktree: worker.worktree,
-        startedAt: worker.startedAt,
-        stoppedAt: worker.stoppedAt,
-      }));
-    }),
+    fallback('workers', previous.workers, () => workerItems(projectRoot, () => undefined)),
     fallback('jobs', previous.jobs, async () => {
       const [{ listBackgroundJobs }, { redactCommandLine }] = await Promise.all([
         import('./background-jobs.js'),
@@ -374,7 +425,7 @@ async function localFacts(
         .sort((a, b) => b.registeredAt.localeCompare(a.registeredAt));
     }),
   ]);
-  return { facts: { tasks: claimed, prs, workers, jobs }, warnings };
+  return { facts: { tasks: claimed, prs, workers, jobs }, omitted, warnings };
 }
 
 /** Whether a skipped or throttled save left a change the checkpoint does not hold. */
@@ -426,9 +477,9 @@ export async function readLeadCrashCheckpoint(
     ...stored,
     ...(dirty && { dirty }),
     expansion: {
-      tasks: `${CLAIMS_READ} --state active && ${CLAIMS_READ} --state paused`,
+      tasks: `${CHECKPOINT_READ} --cursor tasks`,
       prs: 'cleo review links',
-      workers: 'cleo orchestrate status --field /data/workers',
+      workers: `${CHECKPOINT_READ} --cursor workers`,
       jobs: 'cleo session job list',
       mail: mailbox ? `agentmbx inbox ${mailbox}` : 'agentmbx inbox',
       openPrHeads: 'cleo session board --lead --prs',
@@ -438,7 +489,7 @@ export async function readLeadCrashCheckpoint(
           }
         : {}),
       ...(stored.transfer && !previous
-        ? { previous: 'cleo session board --lead --crash-checkpoint --cursor previous' }
+        ? { previous: `${CHECKPOINT_READ} --cursor previous` }
         : {}),
     },
     ageMinutes,
@@ -652,7 +703,7 @@ export async function prepareLeadCrashCheckpoint(
       });
       return 'unverified';
     }
-    const local = await localFacts(projectRoot, stored ?? NO_FACTS, sessionId);
+    const local = await localFacts(projectRoot, stored, sessionId);
     const transfer = seat.transfer ?? stored?.transfer;
     return {
       holder: stored?.sessionId ?? null,
@@ -676,7 +727,7 @@ export async function prepareLeadCrashCheckpoint(
         ),
         mail: stored?.mail ?? [],
         openPrHeads: stored?.openPrHeads ?? [],
-        omitted: emptyOmitted(),
+        omitted: local.omitted,
         warnings: local.warnings,
         ...(transfer && { transfer }),
       }),
@@ -722,25 +773,46 @@ export async function commitLeadCrashCheckpoint(
   await tx.setMetaValue(LEAD_CHECKPOINT_KEY, checkpoint);
 }
 
+/** Whether two saved notes are one note: a save holds its own note without the task's stamp. */
+function sameNote(a: string | null, b: string | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || NOTE_STAMP.test(a) === NOTE_STAMP.test(b)) return false;
+  // Clipping happens after the stamp, so clipped texts are compared as far as both go.
+  const shown = [a, b]
+    .filter((note) => note.length === 240 && note.endsWith('…'))
+    .map((note) => note.replace(NOTE_STAMP, '').length - 1);
+  const [x, y] = [a, b].map((note) => note.replace(NOTE_STAMP, '').slice(0, Math.min(...shown)));
+  return x === y;
+}
+
 /** Whether the claims, PRs, workers or jobs, and optionally the claims' notes, differ from the saved ones. */
-function itemsChanged(stored: LeadCrashCheckpoint, facts: LocalFacts, notes: boolean): boolean {
-  const differs = <T>(saved: T[], dropped: number, now: T[], key: (item: T) => string): boolean =>
-    now.length !== saved.length + dropped ||
-    saved.some((item, index) => key(item) !== key(now[index] ?? item));
+function itemsChanged(
+  stored: LeadCrashCheckpoint,
+  { facts, omitted }: LocalRead,
+  notes: boolean,
+): boolean {
+  const differs = <T>(
+    key: keyof LocalFacts,
+    saved: T[],
+    now: T[],
+    id: (item: T) => string,
+  ): boolean =>
+    now.length + omitted[key] !== saved.length + stored.omitted[key] ||
+    saved.some((item, index) => id(item) !== id(now[index] ?? item));
   return (
-    differs(stored.tasks, stored.omitted.tasks, facts.tasks, (t) =>
-      [t.id, t.sessionId, notes && t.latestNote].join(' '),
-    ) ||
-    differs(stored.prs, stored.omitted.prs, facts.prs, (pr) =>
+    differs('tasks', stored.tasks, facts.tasks, (task) => `${task.id} ${task.sessionId}`) ||
+    (notes &&
+      stored.tasks.some((task, i) => !sameNote(task.latestNote, facts.tasks[i]?.latestNote ?? null))) ||
+    differs('prs', stored.prs, facts.prs, (pr) =>
       [pr.taskId, pr.number, pr.headSha, pr.state, pr.ciState].join(' '),
     ) ||
     differs(
+      'workers',
       stored.workers,
-      stored.omitted.workers,
       facts.workers,
       (worker) => `${worker.recordId} ${worker.stoppedAt}`,
     ) ||
-    differs(stored.jobs, stored.omitted.jobs, facts.jobs, (job) => `${job.id} ${job.state}`)
+    differs('jobs', stored.jobs, facts.jobs, (job) => `${job.id} ${job.state}`)
   );
 }
 
@@ -772,7 +844,7 @@ async function defaultExternalReader(): Promise<LeadCheckpointExternalReader> {
 /**
  * Seed or refresh a lead's checkpoint without changing its intent or waiting for a write lock.
  *
- * A changed claim, PR, worker or job is saved at once. Any other change inside the
+ * A changed claim, PR, worker or job is saved at once. A changed note inside the
  * throttle marks the checkpoint dirty, and the next turn end (`external`) saves it.
  * External facts keep their own five-minute throttle.
  *
@@ -810,10 +882,11 @@ export async function refreshLeadCrashCheckpoint(
     seat.transfer !== undefined ||
     due(stored?.at, LEAD_CHECKPOINT_THROTTLE_MS) ||
     (turnEnd && stored !== null && (await isDirty(accessor, stored)));
-  const local = await localFacts(projectRoot, stored ?? NO_FACTS, sessionId);
+  const local = await localFacts(projectRoot, stored, sessionId);
   // A turn end also compares notes, so a change whose dirty mark hit a lock is still saved.
-  if (!external && !localDue && stored && !itemsChanged(stored, local.facts, turnEnd)) {
-    if (!turnEnd && !(await isDirty(accessor, stored))) await markDirty(projectRoot, nowMs);
+  if (!external && !localDue && stored && !itemsChanged(stored, local, turnEnd)) {
+    if (!turnEnd && itemsChanged(stored, local, true) && !(await isDirty(accessor, stored)))
+      await markDirty(projectRoot, nowMs);
     return 'throttled';
   }
 
@@ -831,7 +904,7 @@ export async function refreshLeadCrashCheckpoint(
     ...local.facts,
     mail: stored?.mail ?? [],
     openPrHeads: stored?.openPrHeads ?? [],
-    omitted: emptyOmitted(),
+    omitted: { ...local.omitted },
     warnings: local.warnings,
     ...(transfer && { transfer }),
   };
@@ -841,10 +914,14 @@ export async function refreshLeadCrashCheckpoint(
       reader.readPrHeads(projectRoot).catch(() => null),
       reader.readMail(projectRoot).catch(() => null),
     ]);
-    if (heads) next.openPrHeads = heads;
-    else next.warnings.push('external PRs: probe failed; retained the previous checkpoint values');
-    if (mail) next.mail = mail;
-    else next.warnings.push('mail: probe failed; retained the previous checkpoint values');
+    if (heads) {
+      next.openPrHeads = heads;
+      next.omitted.openPrHeads = 0;
+    } else next.warnings.push('external PRs: probe failed; retained the previous checkpoint values');
+    if (mail) {
+      next.mail = mail;
+      next.omitted.mail = 0;
+    } else next.warnings.push('mail: probe failed; retained the previous checkpoint values');
     if (heads && mail) next.externalAt = next.at;
   }
   if ((await getSession(sessionId, projectRoot))?.status !== 'active') return 'not-lead';

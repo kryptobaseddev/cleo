@@ -45,6 +45,7 @@ import {
   LEAD_CHECKPOINT_KEY,
   LEAD_CHECKPOINT_THROTTLE_MS,
   type LeadCrashCheckpoint,
+  readLeadCheckpointItems,
   readLeadCrashCheckpoint,
   refreshLeadCrashCheckpoint,
 } from '../lead-checkpoint.js';
@@ -392,9 +393,9 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(recovered?.jobs[0]?.command).not.toContain('secret');
     expect(recovered?.jobs[0]?.restartHint).not.toContain('secret');
     expect(recovered.expansion).toMatchObject({
-      tasks: expect.stringMatching(/--state active && .* --state paused$/),
+      tasks: 'cleo session board --lead --crash-checkpoint --cursor tasks',
       prs: 'cleo review links',
-      workers: 'cleo orchestrate status --field /data/workers',
+      workers: 'cleo session board --lead --crash-checkpoint --cursor workers',
       jobs: 'cleo session job list',
       mail: expect.stringContaining('agentmbx inbox'),
     });
@@ -1122,10 +1123,17 @@ describe('lead crash checkpoint (T15649)', () => {
       workers: 18 - saved.workers.length,
     });
     expect(saved.expansion).toMatchObject({
-      tasks: expect.stringContaining('cleo session board'),
+      tasks: 'cleo session board --lead --crash-checkpoint --cursor tasks',
       prs: 'cleo review links',
-      workers: 'cleo orchestrate status --field /data/workers',
+      workers: 'cleo session board --lead --crash-checkpoint --cursor workers',
     });
+    // Those reads list everything, in the same order.
+    const claims = await readLeadCheckpointItems(env.tempDir, 'tasks');
+    const records = await readLeadCheckpointItems(env.tempDir, 'workers');
+    expect([claims.total, records.total]).toEqual([66, 18]);
+    expect(claims.items.slice(0, saved.tasks.length)).toMatchObject(
+      saved.tasks.map(({ id }) => ({ id })),
+    );
     // Nothing changed, so an omitted item must not look like a change.
     const nowMs = Date.parse(saved.at) + 1000;
     expect(await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { nowMs })).toBe('throttled');
@@ -1167,6 +1175,69 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(saved?.dirty).toBeUndefined();
     expect(saved?.tasks.find((task) => task.id === 'T3')?.latestNote).toContain('late progress');
     expect(await turnEnd(start + 26_000)).toBe('throttled');
+  });
+
+  it('keeps the omitted mail and PR head counts until a probe lists them again', async () => {
+    const mail = Array.from({ length: 60 }, (_, i) => ({
+      id: `01MAIL${i}`,
+      from: 'reviewer',
+      subject: 'Review requested for one more pull request',
+    }));
+    const heads = Array.from({ length: 80 }, (_, i) => ({ number: 500 + i, headRefOid: HEAD }));
+    await saveAction();
+    const refresh = (readMail: () => Promise<typeof mail>) =>
+      refreshLeadCrashCheckpoint(env.tempDir, LEAD, {
+        external: true,
+        force: true,
+        reader: { readPrHeads: async () => heads, readMail },
+      });
+    /** Items shown plus items omitted, for both external sections. */
+    const totals = async () => {
+      const saved = await readLeadCrashCheckpoint(env.tempDir);
+      if (!saved) throw new Error('no checkpoint was saved');
+      expect(saved.omitted.mail).toBeGreaterThan(0);
+      expect(saved.omitted.openPrHeads).toBeGreaterThan(0);
+      return [
+        saved.mail.length + saved.omitted.mail,
+        saved.openPrHeads.length + saved.omitted.openPrHeads,
+      ];
+    };
+    expect(await refresh(async () => mail)).toBe('refreshed');
+    expect(await totals()).toEqual([60, 80]);
+    // A note save, a local refresh and a failed probe list neither again.
+    await saveAction('Next action');
+    expect(await totals()).toEqual([60, 80]);
+    expect(await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { force: true })).toBe('refreshed');
+    expect(await totals()).toEqual([60, 80]);
+    await refresh(async () => Promise.reject(new Error('mailbox down')));
+    expect(await totals()).toEqual([60, 80]);
+    // Read and acked mail is resolved, so its count goes.
+    await refresh(async () => []);
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
+      mail: [],
+      omitted: { mail: 0 },
+    });
+  });
+
+  it('a plain save is not dirty, also when the continuation is claimed and its note clipped', async () => {
+    const isDirty = async () => (await readLeadCrashCheckpoint(env.tempDir))?.dirty ?? false;
+    await saveAction();
+    expect(await isDirty()).toBe(false);
+    await env.accessor.updateTaskFields('T1', {
+      claimedBySession: LEAD,
+      claimedByAgent: 'lead',
+      claimedAt: '2026-12-24T00:00:00.000Z',
+      leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    for (const action of ['Merge PR #430', 'x'.repeat(400)]) {
+      await saveAction(action);
+      await heartbeatProjectSession(env.tempDir, LEAD);
+      expect(await isDirty()).toBe(false);
+    }
+    // A later note on a claimed task is a change the checkpoint does not hold.
+    await updateTask({ taskId: 'T3', notes: 'late progress' }, env.tempDir, env.accessor);
+    await heartbeatProjectSession(env.tempDir, LEAD);
+    expect(await isDirty()).toBe(true);
   });
 
   it('saves a claim skipped on a store lock at the next turn end', async () => {

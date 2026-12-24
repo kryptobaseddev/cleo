@@ -1385,7 +1385,7 @@ export const sessionCommand = defineCommand({
         'crash-checkpoint': {
           type: 'boolean' as const,
           description:
-            'With --lead alone, read the full bounded durable crash checkpoint, its recovery items and exact expansion commands. Add --cursor previous for the last checkpoint of the lead it replaced.',
+            'With --lead alone, read the full bounded durable crash checkpoint, its recovery items and exact expansion commands. Add --cursor previous for the last checkpoint of the lead it replaced, --cursor tasks for every claimed task, or --cursor workers for every worker record.',
         },
       },
     }),
