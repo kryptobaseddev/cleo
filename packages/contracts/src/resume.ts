@@ -1144,6 +1144,19 @@ export interface ResumeBoard {
     rule: string | null;
     _next: { fetch: string };
   };
+  /** First page only. Up to two project decisions and two lessons linked to the task or its epic. */
+  taskMemory?: {
+    taskId: string;
+    matches: Array<{
+      id: string;
+      type: 'decision' | 'lesson';
+      /** Long or multiline text requires a fetch to avoid clipping a condition. */
+      title: string | null;
+      proposed: boolean;
+      superseded: boolean;
+      _next: { fetch: string };
+    }>;
+  };
   /** Whole-board counts. */
   summary: ResumeSummary;
   /** First page only. A missing probe never implies an empty inbox or a vacant lead seat. */

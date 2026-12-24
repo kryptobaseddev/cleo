@@ -211,6 +211,32 @@ describe('Memory Engine Compat', () => {
       expect(JSON.stringify(found)).not.toContain(testRoot);
     });
 
+    it.each([
+      true,
+      false,
+    ])('answers a default partial question from the project and refuses a requested one, lessons=%s (T15659)', async (lessons) => {
+      const args = {
+        query: 'How do I verify the mailbox binding after rollout?',
+        lessons,
+        includePartial: true,
+      };
+      const fix = expect.stringContaining('cleo doctor repair-store --global --dry-run');
+      const found = await memoryFind({ ...args, allowIncomplete: true }, testRoot);
+      expect(found).toMatchObject({
+        success: true,
+        data: { results: [{ id: localId, partial: true }], unavailableScopes: ['global'], fix },
+      });
+      expect(await memoryFind(args, testRoot)).toMatchObject({
+        success: false,
+        error: { code: 'E_BRAIN_SEARCH', fix },
+      });
+      vi.stubEnv('CLEO_HOME', home);
+      _resetDualScopeDbCache();
+      const healthy = await memoryFind({ ...args, allowIncomplete: true }, testRoot);
+      expect(healthy).toMatchObject({ success: true });
+      expect(healthy).not.toHaveProperty('data.fix');
+    });
+
     it('reports both unavailable stores on lesson search and keeps surviving owner lessons', async () => {
       const { closeBrainDb } = await import('../../store/memory-sqlite.js');
       closeBrainDb();

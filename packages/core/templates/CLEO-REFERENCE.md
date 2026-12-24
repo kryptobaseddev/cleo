@@ -150,7 +150,7 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 
 | Step | Command | ~Tokens |
 |------|---------|---------|
-| Search | `cleo memory find "query"` | 50/hit |
+| Search | `cleo memory find "query"` includes marked partial hits. Use `--exact-only` to exclude them. | 50/hit |
 | Context | `cleo memory timeline <id>` | 200-500 |
 | Details | `cleo memory fetch <id>` | 500/entry |
 | Save | `cleo memory observe "text" --title "title"` | — |
