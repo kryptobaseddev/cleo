@@ -1289,9 +1289,27 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       Array.isArray(anchors['roots']) &&
       jsonBytes(minimal) > capBytes
     ) {
-      anchors['roots'] = anchors['roots'].map((entry) =>
+      // The last hold can push a briefing just over the cap. Drop task prose
+      // before ownership. Keep a lease whole or omit it, never turn it into null.
+      const references = anchors['roots'].map((entry) =>
         isRecord(entry) ? { ...entry, task: undefined } : entry,
       );
+      const ownership = anchors['roots'].map((entry, i) => {
+        if (!isRecord(entry) || !isRecord(entry['task'])) return references[i];
+        const { id, status, claim, liveness } = entry['task'];
+        if (typeof id !== 'string' || typeof status !== 'string' || claim === undefined)
+          return references[i];
+        return { ...entry, task: { id, status, claim, liveness } };
+      });
+      anchors['roots'] = ownership;
+      if (jsonBytes(minimal) > capBytes) {
+        anchors['roots'] = ownership.map((entry, i) =>
+          isRecord(entry) && isRecord(entry['task']) && entry['task']['claim']
+            ? entry
+            : references[i],
+        );
+        if (jsonBytes(minimal) > capBytes) anchors['roots'] = references;
+      }
     }
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
