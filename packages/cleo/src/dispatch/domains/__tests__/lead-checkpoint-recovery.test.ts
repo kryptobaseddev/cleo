@@ -1,6 +1,6 @@
 /** Recovery across the real CLI and local MCP dispatch after a later worker exits (T15503). */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
@@ -50,7 +50,11 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
   try {
     mkdirSync(dir);
     mkdirSync(home);
-    mkdirSync(join(root, '.git'));
+    // Native startup resolves the actual git worktree and its common directory.
+    if (kind === 'linked') {
+      const git = spawnSync('git', ['init', '--quiet'], { cwd: root, encoding: 'utf8' });
+      expect(git.status, git.stderr).toBe(0);
+    } else mkdirSync(join(root, '.git'));
     vi.stubEnv('CLEO_ROOT', root);
     vi.stubEnv('CLEO_DIR', dir);
     vi.stubEnv('CLEO_HOME', home);
@@ -117,6 +121,7 @@ esac
       renderGitHub('b'.repeat(40));
       vi.stubEnv('PATH', root + delimiter + process.env.PATH);
     }
+    const historicalStop = 'STOP delivery pending a new independent review';
     const updatedAt = new Date().toISOString();
     const save = async (id: string, note?: string) => {
       const task: Task = {
@@ -172,7 +177,15 @@ esac
         ],
         writer.id,
       );
-      expect(cli(['session', 'end', '--session', writer.id])).toMatchObject({ ended: true });
+      expect(
+        cli([
+          'session',
+          'end',
+          '--session',
+          writer.id,
+          ...(kind === 'linked' ? ['--note', historicalStop] : []),
+        ]),
+      ).toMatchObject({ ended: true });
     }
     const other = cli(['session', 'start', '--name', 'Unrelated', '--agent', 'other']) as Session;
     expect(other.id).toBeTruthy();
@@ -251,7 +264,89 @@ esac
     const first = await read();
     const leadTransfer = { authorized: false, reason: expect.stringContaining('cannot assume') };
     if (kind === 'linked') {
+      const recentSessionHolds = [
+        { sessionId: expect.any(String), endedAt: expect.any(String), note: historicalStop },
+      ];
+      expect(first.data.recentSessionHolds).toEqual(recentSessionHolds);
+      const page = cli(['session', 'board', '--lead', '--cursor', 'holds.first']);
+      expect(page).toMatchObject({ holds: recentSessionHolds, nextCursor: null });
+      expect((await read('holds.first')).data).toEqual(page);
+      const binary = join(root, 'agentmbx');
+      const observation = {
+        key: projectId,
+        state: 'live',
+        epoch: 1,
+        evidence: null,
+        head: {
+          agent: 'fixture-lead',
+          host: 'fixture',
+          kind: 'owner',
+          authority: 'owner',
+          exp: '2099-01-01T00:00:00.000Z',
+        },
+        liveness: {
+          scope: 'native',
+          state: 'active',
+          authoritative: true,
+          heartbeat_age_s: 1,
+          stale_after_s: 600,
+        },
+      };
+      writeFileSync(
+        binary,
+        `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
+        { mode: 0o700 },
+      );
+      for (const provider of ['claude-code', 'codex']) {
+        const hook = spawnSync(
+          process.execPath,
+          [
+            resolve(import.meta.dirname, '../../../../bin/cleo.js'),
+            'hook',
+            'run',
+            '--provider',
+            provider,
+            '--event',
+            'SessionStart',
+          ],
+          {
+            cwd: root,
+            env: {
+              PATH: process.env.PATH,
+              HOME: home,
+              CLEO_HOME: home,
+              CLEO_AGENT_ROLE: 'lead',
+              CLEO_AGENTMBX_BIN: binary,
+              CLEO_AGENTMBX_DISABLE: provider === 'codex' ? '0' : '1',
+              CLEO_DISABLE_AUTO_SYNC: '1',
+              CLEO_DAEMON_DISABLE: '1',
+              CLEO_WARM: '0',
+            },
+            input: JSON.stringify({
+              cwd: realpathSync(root),
+              hook_event_name: 'SessionStart',
+              source: 'startup',
+              session_id: 'cold-reader',
+            }),
+            encoding: 'utf8',
+            timeout: 30000,
+          },
+        );
+        expect(hook.status, hook.stderr).toBe(0);
+        const context: string = JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
+        const line = context.split('\n').find((row) => row.startsWith('{"transferAuthorized"'));
+        expect(JSON.parse(line ?? 'null'), provider + ' ' + context.slice(0, 130)).toMatchObject({
+          transferAuthorized: false,
+          board: {
+            recentSessionHolds,
+            ...(provider === 'codex' && {
+              incumbent: { state: 'live', head: { agent: 'fixture-lead' } },
+            }),
+          },
+        });
+      }
       const captured = {
+        recentSessionHolds,
         leadTransfer,
         authority: 'evidence-only',
         handoff: {
@@ -290,6 +385,7 @@ esac
       renderGitHub('c'.repeat(40));
       const changed = {
         leadTransfer,
+        recentSessionHolds,
         handoff: { success: false },
         prCheck: { state: 'live', open: 2, savedQueue: 'differs' },
       };
@@ -414,7 +510,7 @@ esac
 }
 
 it.skipIf(process.platform === 'win32')(
-  'T15627 cold CLI and MCP detect a changed second PR after a linked checkpoint without a queue note',
+  'T15627 T15637 cold CLI, hooks and MCP retain session holds and detect a changed second PR after a linked checkpoint without a queue note',
   () => checkRecovery('linked'),
   90000,
 );

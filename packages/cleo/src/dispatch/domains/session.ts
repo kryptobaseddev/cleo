@@ -251,6 +251,13 @@ async function sessionBoardOp(
       return invalid(
         'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
       );
+    if (cursor?.startsWith('holds.')) {
+      const { readSessionHoldPage } = await import('@cleocode/core/sessions/handoff.js');
+      const page = await readSessionHoldPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : invalid('Restart the session hold read with --cursor holds.first');
+    }
     // A plain lead cursor never requests notes on drift. Only a host that
     // deliberately passes the separately issued refresh cursor opts in.
     const refresh = cursor?.match(/^refresh\.([A-Za-z0-9_-]{43})\.[A-Za-z0-9_-]{43}$/);
