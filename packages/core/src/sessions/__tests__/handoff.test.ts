@@ -185,10 +185,45 @@ describe('computeHandoff scope resolution', () => {
       truncated: true,
       step: 1,
       count: 2,
+      steps: [
+        { step: 1, originalChars: 600 },
+        { step: 3, originalChars: 501 },
+      ],
       originalChars: 600,
       limit: 500,
       warning: expect.stringContaining('600'),
     });
+  });
+
+  it.each([
+    'primary',
+    'debrief',
+  ])('T15585 retains equal prefixes and the correct receipt from a %s handoff', async (source) => {
+    const prefix = 'x'.repeat(500);
+    const later = prefix + ' only after approval';
+    setupMockAccessor([makeSession()]);
+    const saved = await computeHandoff('/fake/project', {
+      sessionId: 'session-test-1',
+      continuation: { nextActions: [' ', prefix, later, later, 'Report'] },
+    });
+    expect(saved.nextActionTruncation?.steps).toEqual([{ step: 2, originalChars: later.length }]);
+    expect(saved.continuation?.nextActions).toEqual([prefix, prefix, 'Report']);
+    setupMockAccessor([
+      makeSession({
+        status: 'ended',
+        endedAt: '2026-12-23T12:00:00Z',
+        ...(source === 'primary'
+          ? { handoffJson: JSON.stringify(saved) }
+          : {
+              handoffJson: JSON.stringify({ note: 'Keep the primary note' }),
+              debriefJson: JSON.stringify({ handoff: saved }),
+            }),
+      }),
+    ]);
+    const [row] = (await getProjectHandoff('/fake/project')).workstreams;
+    if (source === 'debrief') expect(row?.note).toBe('Keep the primary note');
+    expect(row?.continuation?.nextActions).toEqual([prefix, prefix, 'Report']);
+    expect(row?.nextActionTruncation).toEqual(saved.nextActionTruncation);
   });
 
   it('scopes tasks to epicId and its descendants', async () => {

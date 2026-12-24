@@ -28,6 +28,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
+import { retainedActionReceipt } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
@@ -147,22 +148,33 @@ export const CONTINUATION_KEYS: readonly (keyof SessionContinuation)[] = [
  */
 export function normalizeContinuation(
   input: Partial<SessionContinuation> | null | undefined,
+  clipped?: { step: number; originalChars: number }[],
+  storedSteps = false,
 ): SessionContinuation | null {
   if (!input) return null;
-  const clean = (items: unknown): string[] => {
+  const clean = (items: unknown, actions = false): string[] => {
     if (!Array.isArray(items)) return [];
     const kept: string[] = [];
+    const originals = new Set<string>();
     for (const item of items) {
       if (typeof item !== 'string') continue;
-      const text = item.trim().slice(0, CONTINUATION_MAX_CHARS);
-      if (text && !kept.includes(text)) kept.push(text);
+      const original = item.trim();
+      const text = original.slice(0, CONTINUATION_MAX_CHARS);
+      // Only originals identify duplicates. Distinct stored actions can now
+      // have identical prefixes, so their positions must survive a reread.
+      if (!text || (!(actions && storedSteps) && originals.has(actions ? original : text)))
+        continue;
+      originals.add(actions ? original : text);
+      kept.push(text);
+      if (actions && original.length > text.length)
+        clipped?.push({ step: kept.length, originalChars: original.length });
       if (kept.length === CONTINUATION_MAX_ITEMS) break;
     }
     return kept;
   };
   const out: SessionContinuation = {
     changedWork: clean(input.changedWork),
-    nextActions: clean(input.nextActions),
+    nextActions: clean(input.nextActions, true),
     blockers: clean(input.blockers),
     branches: clean(input.branches),
     worktrees: clean(input.worktrees),
@@ -210,14 +222,8 @@ export async function computeHandoff(
   // Compute handoff data
   const lastTaskId = session.taskWork?.taskId ?? null;
   const { compactKnowledgeCoverage } = await import('../doctor/knowledge-summary.js');
-  const continuation = normalizeContinuation(options.continuation);
-  const steps = options.continuation?.nextActions;
-  const clipped = Array.isArray(steps)
-    ? steps.flatMap((step, i) => {
-        const originalChars = typeof step === 'string' ? step.trim().length : 0;
-        return originalChars > CONTINUATION_MAX_CHARS ? [{ step: i + 1, originalChars }] : [];
-      })
-    : [];
+  const clipped: { step: number; originalChars: number }[] = [];
+  const continuation = normalizeContinuation(options.continuation, clipped);
   const first = clipped[0];
   const nextAction = continuation?.nextActions[0] ?? options.nextAction ?? null;
   const handoff: HandoffData = {
@@ -246,6 +252,7 @@ export async function computeHandoff(
         truncated: true,
         ...first,
         count: clipped.length,
+        steps: clipped,
         limit: CONTINUATION_MAX_CHARS,
         warning: `Shortened ${clipped.length} action(s). Step ${first.step} went from ${first.originalChars} to ${CONTINUATION_MAX_CHARS} characters. Verify the originals before acting.`,
       },
@@ -362,6 +369,15 @@ export async function getHandoff(
 /** Status is read-time evidence. Never replay a prior or user-supplied verdict. */
 export function historicalAction(handoff: HandoffData): HandoffData {
   delete handoff.actionPrStatus;
+  if (handoff.nextActionTruncation) {
+    const receipt = retainedActionReceipt(
+      handoff.nextActionTruncation,
+      handoff.continuation?.nextActions,
+    );
+    if (receipt) handoff.nextActionTruncation = receipt;
+    // An ambiguous input position remains source evidence. The preview cannot
+    // attribute it to one action, so it warns on all plausible cutoffs.
+  }
   if (handoff.nextAction || handoff.continuation?.nextActions?.length)
     handoff.actionPrStatus = 'unknown';
   return handoff;
@@ -666,6 +682,12 @@ export async function readHandoffWindow(accessor: DataAccessor) {
     withHandoff: true,
     newestEnded: { limit: PROJECT_HANDOFF_SESSION_WINDOW },
   });
+  const storedContinuation = (source: HandoffData | null) =>
+    normalizeContinuation(
+      source?.continuation,
+      undefined,
+      Array.isArray(source?.nextActionTruncation?.steps),
+    );
   const sessions = page
     .filter((s) => s.status === 'ended' && s.endedAt)
     .sort(
@@ -678,13 +700,18 @@ export async function readHandoffWindow(accessor: DataAccessor) {
     rows: sessions.map((session) => {
       const handoff = readWindowHandoff(session);
       const note = typeof handoff?.note === 'string' && handoff.note.trim() ? handoff.note : null;
-      const continuation = normalizeContinuation(handoff?.continuation);
+      const continuation = storedContinuation(handoff);
       // A partial primary handoff can coexist with richer debrief fields.
       const fallback =
         session.handoffJson && (!note || !continuation) ? readDebriefHandoff(session) : null;
       const written =
         note ?? (typeof fallback?.note === 'string' && fallback.note.trim() ? fallback.note : null);
-      const saved = continuation ?? normalizeContinuation(fallback?.continuation);
+      const saved = continuation ?? storedContinuation(fallback);
+      // Receipt positions refer only to the stored list that supplied the actions.
+      const nextActionTruncation =
+        !continuation && saved?.nextActions.length
+          ? fallback?.nextActionTruncation
+          : handoff?.nextActionTruncation;
       const hint =
         typeof handoff?.nextAction === 'string' && handoff.nextAction.trim()
           ? handoff.nextAction
@@ -722,6 +749,7 @@ export async function readHandoffWindow(accessor: DataAccessor) {
       return {
         session,
         handoff,
+        nextActionTruncation,
         note: written,
         continuation: saved,
         hint,
@@ -764,7 +792,15 @@ export async function aggregateProjectHandoff(
       : false;
   const history: ProjectHandoffWorkstream[] = [];
   const agents = new Map<string, boolean>();
-  for (const { session, handoff, note, continuation, hint, recoveredActivity } of rows) {
+  for (const {
+    session,
+    handoff,
+    note,
+    continuation,
+    hint,
+    recoveredActivity,
+    nextActionTruncation,
+  } of rows) {
     if (!handoff) continue;
     const key = workstreamKey(session, handoff);
     const nextAction = hint ?? continuation?.nextActions[0] ?? null;
@@ -779,6 +815,7 @@ export async function aggregateProjectHandoff(
       note,
       nextAction,
       ...(nextAction && { actionPrStatus: 'unknown' as const }),
+      ...(nextActionTruncation && { nextActionTruncation }),
       ...(continuation ? { continuation } : {}),
       ...(recoveredActivity ? { recoveredActivity: true as const } : {}),
       nextSuggested: handoff.nextSuggested ?? [],

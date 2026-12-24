@@ -238,6 +238,7 @@ export async function addBatchTasks(
           err instanceof Error ? err.message : `Unknown error in task spec at index ${i}`;
         const contextMessage = `tasks.add-batch: failed at index ${i} (title: "${spec.title ?? '?'}"): ${message}`;
         if (err instanceof CleoError) {
+          // @sync-invariant none:input-shape preserves the original refusal while adding its batch index
           throw new CleoError(err.code, contextMessage, {
             cause: err,
             codeName: err.codeName,
@@ -246,6 +247,7 @@ export async function addBatchTasks(
             details: err.details,
           });
         }
+        // @sync-invariant none:input-shape preserves a non-CLEO refusal while adding its batch index
         throw new Error(contextMessage);
       }
     }
