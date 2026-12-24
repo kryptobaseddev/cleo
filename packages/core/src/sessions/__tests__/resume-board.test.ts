@@ -17,7 +17,7 @@ import { estimateTokens } from '@cleocode/lafs';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compactResumeBoard } from '../../dispatch/mvi-projection.js';
-import { readSessionHoldPage } from '../handoff.js';
+import { prioritizeHandoffs, readSessionHoldPage } from '../handoff.js';
 
 /** Every row-returning accessor read: its name, its argument and how many rows came back. */
 const reads: { method: string; arg: unknown; rows: number }[] = [];
@@ -60,6 +60,7 @@ import {
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { resolveDualScopeDbPath } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
+import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
@@ -77,6 +78,7 @@ import {
   readResumeLead,
 } from '../resume-board.js';
 import { resizeResumeGitPage } from '../resume-git.js';
+import { resolveTerminalKeys } from '../terminal-identity.js';
 
 /** Persist a real pinned document and its native identity/head in the fixture project. */
 async function anchorDocument(projectRoot = root, content = '# Project index\nCurrent roots.\n') {
@@ -974,6 +976,97 @@ describe('T15551 project lesson on cold resume', () => {
     expect((await computeResumeBoard(root, { ...options, cursor })).projectLesson).toBeUndefined();
   });
 
+  it('reads pane focus without changing session bindings or sessions for a Claude caller', async () => {
+    const pane = { TMUX: '/tmp/tmux-501/default,99,0', TMUX_PANE: '%7' };
+    await bindTerminalToSession(
+      'ses_live',
+      root,
+      resolveTerminalKeys({ env: pane, cwd: null, ppid: 0 }),
+    );
+    const tasks = await getTaskAccessor(root);
+    await tasks.setMetaValue('focus_state:ses_live', { currentTask: 'T9005' });
+    await add('O-1', 'Check T9005 before deployment');
+    vi.stubEnv('TMUX', pane.TMUX);
+    vi.stubEnv('TMUX_PANE', pane.TMUX_PANE);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-board');
+    vi.stubEnv('CODEX_THREAD_ID', undefined);
+
+    const db = getNativeTasksDb(root)!;
+    const snapshot = () => ({
+      bindings: db.prepare('SELECT * FROM session_terminal_bindings ORDER BY binding_key').all(),
+      sessions: db.prepare('SELECT * FROM tasks_sessions ORDER BY id').all(),
+    });
+    const before = snapshot();
+    const { board } = await computeFittedResumeBoard(root, { ...options, reconcile: false });
+    expect(board.taskMemory?.taskId).toBe('T9005');
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('budgets decisions and lessons for a live focus outside the page and flags their status', async () => {
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+    const tasks = await getTaskAccessor(root);
+    await tasks.setMetaValue('focus_state:ses_live', { currentTask: 'T9005' });
+    const brain = await getBrainAccessor(root);
+    for (const id of ['D1', 'D2', 'D3']) {
+      await brain.addDecision({
+        id,
+        type: 'process',
+        decision: id === 'D3' ? 'x'.repeat(300) : 'Check the rollback plan',
+        rationale: 'Details stay in BRAIN',
+        confidence: 'high',
+        contextTaskId: 'T9005',
+        confirmationState: id === 'D3' ? 'proposed' : 'accepted',
+        createdAt: AT,
+      });
+    }
+    await brain.updateDecision('D1', { supersededBy: 'D2', confirmationState: 'superseded' });
+    await add('O-1', 'First task lesson');
+    await brain.addLink({
+      memoryType: 'observation',
+      memoryId: 'O-1',
+      taskId: 'T9005',
+      linkType: 'applies_to',
+    });
+    await add('O-2', 'Check T9005 before deployment');
+    await add('O-3', 'T9000 epic guidance');
+    await add('O-4', 'Unrelated T90050');
+    const { board } = await computeFittedResumeBoard(root, options);
+    expect(board.taskMemory?.taskId).toBe('T9005');
+    expect(board.taskMemory?.matches).toMatchObject([
+      { id: 'D2', type: 'decision', proposed: false, superseded: false },
+      { id: 'D3', type: 'decision', title: null, proposed: true, superseded: false },
+      { id: 'O-2', type: 'lesson', proposed: false, superseded: false },
+      {
+        id: 'O-1',
+        type: 'lesson',
+        proposed: false,
+        superseded: false,
+        _next: { fetch: 'cleo memory fetch O-1' },
+      },
+    ]);
+    expect(JSON.stringify(board.taskMemory)).not.toContain('stay in BRAIN');
+    const cursor = board.tasks?.coverage.nextCursor;
+    expect(cursor).toBeTruthy();
+    expect((await computeResumeBoard(root, { ...options, cursor })).taskMemory).toBeUndefined();
+
+    getNativeTasksDb(root)!
+      .prepare("UPDATE brain_observations SET invalid_at = ? WHERE id = 'O-2'")
+      .run(AT);
+    // Storing a replacement also closes the old decision; it stays listed as superseded.
+    await brain.updateDecision('D3', {
+      confirmationState: 'superseded',
+      supersededBy: 'D2',
+      invalidAt: AT,
+    });
+    const refreshed = await computeResumeBoard(root, options);
+    expect(refreshed.taskMemory?.matches).toMatchObject([
+      { id: 'D2' },
+      { id: 'D3', superseded: true },
+      { id: 'O-1' },
+      { id: 'O-3' },
+    ]);
+  });
+
   it('omits absent lessons and never clips legacy rules into misleading directives', async () => {
     expect((await computeResumeBoard(root, options)).projectLesson).toBeUndefined();
     await add('O-legacy', 'Release ' + 'x'.repeat(200) + ' only when approved');
@@ -1223,6 +1316,79 @@ describe('project anchors beyond recent sessions', () => {
       expect(shifted.recheckCursor).toMatch(/^lead\./);
       expect(shifted.recheckCursor).not.toBe(first.recheckCursor);
       expect('sessionHoldsIncomplete' in shifted && shifted.sessionHoldsIncomplete).not.toBe(cmd);
+    });
+
+    it.each([
+      '- [ ] STOP',
+      '• STOP',
+      '_STOP_',
+      '1️⃣ STOP',
+      '[HOLD]',
+    ])('T15681 preserves the exact marked hold %s in history and ranks it before prose', async (mark) => {
+      const text = 'Review\n' + mark + ' release pending approval';
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_marker', 'ended'),
+        handoffJson: JSON.stringify({ note: text }),
+      });
+      expect((await readSessionHoldPage(root))?.holds).toEqual([
+        { sessionId: 'ses_marker', endedAt: PAST, note: text },
+      ]);
+      expect(prioritizeHandoffs([{ note: 'New routine note' }, { note: text }], 1)[0]?.note).toBe(
+        text,
+      );
+    });
+
+    it.each([
+      'Stop-gap documentation',
+      'hold music playing',
+      'HOLD-MUSIC sample',
+    ])('T15681 excludes %s from both the page and hold priority', async (text) => {
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_prose', 'ended'),
+        handoffJson: JSON.stringify({ note: text, nextAction: text }),
+      });
+      const directive = 'STOP: keep release blocked';
+      expect(prioritizeHandoffs([{ note: text }, { note: directive }], 1)[0]?.note).toBe(directive);
+      expect((await readSessionHoldPage(root))?.holds).toEqual([]);
+    });
+
+    it.each([
+      false,
+      true,
+    ])('T15681 spends bytes on the hold and its cursor before hints (also omit guidance %s)', async (omitGuidance) => {
+      const before = await read();
+      expect(before).toHaveProperty('localOrca');
+      expect(before.recheckCursor).toBeTruthy();
+      const accessor = await getTaskAccessor(root);
+      const row = { sessionId: 'ses_tight', endedAt: PAST, note: 'STOP: Δ' };
+      const minimal = {
+        ...before,
+        recentSessionHolds: [row],
+        localOrca: undefined,
+        ...(omitGuidance && { guidance: undefined }),
+      };
+      row.note += 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(minimal)));
+      const save = async () =>
+        accessor.upsertSingleSession({
+          ...session(row.sessionId, 'ended'),
+          handoffJson: JSON.stringify({ note: row.note }),
+        });
+      await save();
+      const tight = await read();
+      expect(tight).toMatchObject({
+        recentSessionHolds: [row],
+        roots: before.roots,
+        recheckCursor: expect.stringMatching(/^lead\./),
+        leadTransfer: { authorized: false },
+      });
+      expect(tight).not.toHaveProperty('localOrca');
+      expect(Buffer.byteLength(JSON.stringify(tight))).toBe(8192);
+      expect((await read()).recheckCursor).toBe(tight.recheckCursor);
+      row.note = row.note.slice(0, -1) + 'y';
+      await save();
+      expect((await read()).recheckCursor).not.toBe(tight.recheckCursor);
     });
 
     it('T15637 retains marked directives and ignores an ordinary debrief with no handoff', async () => {
