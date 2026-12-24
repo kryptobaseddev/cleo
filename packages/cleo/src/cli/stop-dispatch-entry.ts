@@ -37,6 +37,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -130,7 +131,7 @@ export interface StopDispatchDeps {
 
 /** The goal runtime's verdict on one stop. */
 export type TickDecision =
-  | { readonly kind: 'block'; readonly answer: string }
+  | { readonly kind: 'block'; readonly answer: string; readonly progress?: string }
   | { readonly kind: 'interrupted' }
   | { readonly kind: 'hold'; readonly answer: string }
   | { readonly kind: 'final'; readonly answer?: string };
@@ -157,7 +158,8 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
   // Never relay arbitrary hook controls from the tick.
   if (answer.decision === 'block' && typeof answer.reason === 'string') {
     const reason = answer.reason.slice(0, MAX_REASON_CHARS);
-    return { kind: 'block', answer: blockAnswer(reason, provider) };
+    const progress = goalProgress(answer.reason);
+    return { kind: 'block', answer: blockAnswer(reason, provider), ...(progress && { progress }) };
   }
   const systemMessage =
     typeof answer.systemMessage === 'string' ? answer.systemMessage.slice(0, MAX_REASON_CHARS) : '';
@@ -174,18 +176,68 @@ function blockAnswer(reason: string, provider?: StopDispatchProvider): string {
   return `${JSON.stringify(answer)}\n`;
 }
 
-/** Only grant a retry if we can persist its count across separate Stop processes. */
-async function recordTick(
-  input: string,
-  interrupted: boolean,
-  stateDir?: string,
-): Promise<boolean> {
+// Only cache counters from a complete runtime continuation. Never retain the
+// Stop payload, verdict text, or a partial response from a killed process.
+function goalProgress(reason: string): string | undefined {
+  const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
+  const board = /^Criteria: (.+)$/m.exec(reason)?.[1];
+  if (!header || !board || !reason.includes('</goal_status>')) return;
+  const marks = board.split('  ');
+  if (!marks.every((mark) => /^[✓✗◐⚠⚖·] [\w.-]+(?: \([\w.-]+\))?$/.test(mark))) return;
+  const passed = marks.filter((mark) => mark.startsWith('✓')).length;
+  const plan = /^Plan: (.+)$/m.exec(reason)?.[1];
+  const stage = plan
+    ?.split(' · ')
+    .find((step) => step.endsWith(' active'))
+    ?.split(' ')[0];
+  if (stage && !/^S\d{1,8}$/.test(stage)) return;
+  return `run ${header[2]}, turn ${header[1]}, ${passed}/${marks.length} proven, active stage ${stage ?? 'none'}`;
+}
+
+function tickStatePath(input: string, stateDir?: string): string | undefined {
   try {
     const payload = JSON.parse(input) as HookJsonValue;
     const id = isRecord(payload) && payload.session_id;
-    if (typeof id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) return false;
-    const dir = stateDir ?? join(getCleoStateDir(), 'stop-dispatch');
-    const file = join(dir, `${id}.count`);
+    if (typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) {
+      return join(stateDir ?? join(getCleoStateDir(), 'stop-dispatch'), id);
+    }
+  } catch {
+    // No reliable session key.
+  }
+  return;
+}
+
+async function lastProgress(
+  prefix: string,
+  scope: string,
+  decision: TickDecision,
+): Promise<string> {
+  try {
+    const file = prefix + '.' + createHash('sha256').update(scope).digest('hex') + '.progress';
+    const prior = lstatSync(file, { throwIfNoEntry: false });
+    if (decision.kind === 'interrupted') {
+      if (!prior?.isFile() || prior.size > 128) return '';
+      const saved = readFileSync(file, 'utf8');
+      return /^run [a-f0-9]{12}, turn \d{1,12}, \d{1,8}\/\d{1,8} proven, active stage (?:S\d{1,8}|none)$/.test(
+        saved,
+      )
+        ? ` Last known ${saved}.`
+        : '';
+    }
+    if (decision.kind === 'block' && decision.progress) {
+      if (!prior) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      await atomicWrite(file, decision.progress, { mode: 0o600 });
+    } else if (prior) unlinkSync(file);
+  } catch {
+    // The retry count and the runtime verdict are independent of the cache.
+  }
+  return '';
+}
+
+/** Only grant a retry if we can persist its count across separate Stop processes. */
+async function recordTick(prefix: string, interrupted: boolean): Promise<boolean> {
+  try {
+    const file = prefix + '.count';
     const prior = lstatSync(file, { throwIfNoEntry: false });
     if (!interrupted) {
       if (prior) unlinkSync(file);
@@ -203,7 +255,7 @@ async function recordTick(
       unlinkSync(file);
       if (count === '2') return false;
     }
-    if (!prior) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!prior) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     await atomicWrite(file, count === '1' ? '2' : '1', { mode: 0o600 });
     return true;
   } catch {
@@ -211,29 +263,23 @@ async function recordTick(
   }
 }
 
-/** `work`, or `fallback` once `ms` pass (calling `onTimeout`) or `work` rejects; the timer never holds the process. */
+/** Only an expired timer returns the fallback. Preserve a rejected operation's error. */
 function withDeadline<T>(
   work: Promise<T>,
   ms: number,
   fallback: T,
   onTimeout?: () => void,
 ): Promise<T> {
-  return new Promise((done) => {
-    const timer = setTimeout(() => {
-      onTimeout?.();
-      done(fallback);
-    }, ms);
-    timer.unref();
-    work.then(
-      (value) => {
-        clearTimeout(timer);
-        done(value);
-      },
+  return new Promise<T>((done, reject) => {
+    const timer = setTimeout(
       () => {
-        clearTimeout(timer);
+        onTimeout?.();
         done(fallback);
       },
+      Math.max(1, ms),
     );
+    timer.unref();
+    work.then(done, reject).finally(() => clearTimeout(timer));
   });
 }
 
@@ -257,21 +303,35 @@ export async function stopDispatch(
     Number.isFinite(requested) && requested > 0
       ? Math.min(requested, MAX_TICK_TIMEOUT_MS)
       : DEFAULT_TICK_TIMEOUT_MS;
-  const run =
-    env.CLEO_GOAL_TICK?.trim().toLowerCase() === 'off' || !deps.hasGoalWorkspace(stdin)
-      ? null
-      : await runGoal(stdin, env.CLEO_GOAL_TICK_COMMAND?.trim(), timeout, deps);
+  let run: TickRun | null = null;
+  if (env.CLEO_GOAL_TICK?.trim().toLowerCase() !== 'off' && deps.hasGoalWorkspace(stdin)) {
+    try {
+      run = await runGoal(stdin, env.CLEO_GOAL_TICK_COMMAND?.trim(), timeout, deps);
+    } catch (error) {
+      const err = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+      const code = err instanceof Error && 'code' in err ? `${err.code} ` : '';
+      const message = err instanceof Error ? err.message : String(err);
+      deps.warn?.(`[cleo hook] goal tick failed: ${code}${message}\n`);
+    }
+  }
   const abandoned = run?.abandoned ? { tickAbandoned: true as const } : {};
   let notice = '';
   if (run !== null) {
     const decision = parseTick(run, deps.provider);
-    const retry =
-      run.started && (await recordTick(stdin, decision.kind === 'interrupted', deps.stateDir));
+    const prefix = run.started && tickStatePath(stdin, deps.stateDir);
+    const retry = prefix && (await recordTick(prefix, decision.kind === 'interrupted'));
+    const progress = prefix
+      ? await lastProgress(
+          prefix,
+          JSON.stringify([deps.provider, stopDirectory(stdin, env), env.CLEO_GOAL_TICK_COMMAND]),
+          decision,
+        )
+      : '';
     if (decision.kind === 'interrupted') {
       const cause = run.signal
         ? `E_GOAL_TICK_INTERRUPTED: ${run.signal}`
-        : `E_GOAL_TICK_TIMEOUT: ${timeout / 1000}s deadline`;
-      const reason = `${cause}. Turn outcome unknown. Check cleo goal status or cleo-goal status --json for the recorded run and turn before retrying.`;
+        : `E_GOAL_TICK_TIMEOUT: tick timed out at the ${timeout / 1000}s deadline`;
+      const reason = `${cause}.${progress} Turn outcome unknown. Check cleo goal status or cleo-goal status --json for the recorded run and turn before retrying.`;
       if (retry) return { stdout: blockAnswer(reason, deps.provider), ...abandoned };
       // Installed hooks discard stderr. Keep the warning visible without another forced turn.
       notice = `${JSON.stringify({ systemMessage: reason })}\n`;
@@ -286,7 +346,7 @@ export async function stopDispatch(
     deps.warn?.(
       `[cleo hook] ask-enforce gave no answer within ${ASK_ENFORCE_DEADLINE_MS} ms; treated as no block\n`,
     ),
-  );
+  ).catch(() => '');
   return { stdout: asked || notice, ...abandoned };
 }
 
@@ -562,7 +622,7 @@ export function runTickKillable(
   timeoutMs: number,
   provider?: StopDispatchProvider,
 ): Promise<TickRun> {
-  return new Promise<TickRun>((done) => {
+  return new Promise<TickRun>((done, reject) => {
     let stdout = '';
     let timedOut = false;
     const deadline = Date.now() + timeoutMs;
@@ -584,17 +644,20 @@ export function runTickKillable(
         // Still bound the Stop even if the group cannot be signalled.
       }
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      signal('SIGTERM');
-      setTimeout(() => {
-        signal('SIGKILL');
-        // A grandchild that escaped the group may still hold stdout.
-        child.stdout.destroy();
-        child.unref();
-        done({ started, status: null, stdout: '' });
-      }, TICK_KILL_GRACE_MS);
-    }, deadline - Date.now());
+    const timer = setTimeout(
+      () => {
+        timedOut = true;
+        signal('SIGTERM');
+        setTimeout(() => {
+          signal('SIGKILL');
+          // A grandchild that escaped the group may still hold stdout.
+          child.stdout.destroy();
+          child.unref();
+          done({ started, status: null, stdout: '' });
+        }, TICK_KILL_GRACE_MS);
+      },
+      Math.max(1, deadline - Date.now()),
+    );
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       if (stdout.length < MAX_TICK_OUTPUT_BYTES) stdout += chunk;
@@ -604,11 +667,11 @@ export function runTickKillable(
       clearTimeout(timer);
       done({ started, status: code, stdout, ...(signal ? { signal } : {}) });
     });
-    child.on('error', () => {
+    child.on('error', (err) => {
       clearTimeout(timer);
-      done({ started, status: null, stdout: '' });
+      reject(err);
     });
     child.stdin.on('error', () => {}); // a tick that never reads stdin
     child.stdin.end(input);
-  }).catch(() => ({ started: false, status: null, stdout: '' }));
+  });
 }

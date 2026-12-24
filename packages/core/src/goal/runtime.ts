@@ -312,15 +312,20 @@ function coreCleoReads(
 }
 
 /** A null export permits spawning the bin. An expired budget never does. */
-async function within<T>(work: Promise<T>, deadline: number): Promise<T | undefined> {
+async function within<T>(
+  work: Promise<T>,
+  deadline: number,
+  keepCompleted = false,
+): Promise<T | undefined> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<undefined>((done) => {
     timer = setTimeout(() => done(undefined), Math.max(1, deadline - Date.now()));
   });
   try {
     const result = await Promise.race([work, late]);
-    // A synchronous read can finish late before the timer gets a turn.
-    return Date.now() < deadline ? result : undefined;
+    // Discovery and nested reads must not start more work late. A tick that
+    // already committed before the timer ran has an authoritative answer.
+    return keepCompleted || Date.now() < deadline ? result : undefined;
   } finally {
     clearTimeout(timer);
   }
@@ -402,7 +407,7 @@ export async function runGoalTick(
       (stdout): GoalTickRun => ({ status: 0, stdout }),
       (): GoalTickRun => ({ status: 1, stdout: '' }),
     );
-  const done = await within(run, deadline);
+  const done = await within(run, deadline, true);
   if (done !== undefined) return done;
   process.once('exit', () => killDescendants(process.pid));
   return { status: null, stdout: '' };

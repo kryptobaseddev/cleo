@@ -314,13 +314,40 @@ describe('goal tick in-process (T15563)', () => {
         ),
       });
       expect(show).toHaveBeenCalledTimes(1);
-      expect(result).toEqual({ status: null, stdout: '' });
+      // The runtime handled the refused second read and completed the tick.
+      expect(result).toEqual({ status: 0, stdout: '{"final":true}' });
     } finally {
       for (const listener of process.listeners('exit')) {
         if (!before.includes(listener)) process.off('exit', listener);
       }
       show.mockRestore();
       clock.mockRestore();
+    }
+  });
+
+  it('T15665: a completed tick wins even if synchronous execution crossed the deadline', async () => {
+    const before = process.listeners('exit');
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      const env = runtime(
+        'exports',
+        `
+        export async function tick() {
+          Date.now.mockReturnValue(Date.now() + 60_000);
+          return '{"final":true}';
+        }
+      `,
+      );
+      expect(await runGoalTick(STOP, { projectRoot: root, timeoutMs: 30_000, env })).toEqual({
+        status: 0,
+        stdout: '{"final":true}',
+      });
+      expect(process.listeners('exit')).toEqual(before);
+    } finally {
+      clock.mockRestore();
+      for (const listener of process.listeners('exit')) {
+        if (!before.includes(listener)) process.off('exit', listener);
+      }
     }
   });
 
