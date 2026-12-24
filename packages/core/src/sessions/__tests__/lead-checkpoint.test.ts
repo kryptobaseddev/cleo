@@ -649,6 +649,15 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(next && (await isLeadSession(env.tempDir, next))).toBe(false);
   });
 
+  it('keeps a long unverified action on the board, sharing one copy with the handoff', async () => {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    await expectUnverified('Check PR #430. '.padEnd(4158, 'x'), 'disabled');
+    const [root] = (await readResumeLead(env.tempDir, false, false, true)).roots;
+    expect(root).toMatchObject({
+      noteParts: { suffix: expect.stringMatching(/,"unverified":true\}$/) },
+    });
+  });
+
   it('does not repeat a held action in the checkpoint preview', async () => {
     await saveAction('Merge PR #430');
     expect((await readResumeLead(env.tempDir, false)).checkpointAge?.recovery).toHaveProperty(
