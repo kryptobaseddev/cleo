@@ -242,9 +242,14 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         'cleo_session_job_list',
         'cleo_session_job_hold',
         'cleo_session_job_release',
+        // T15642: standing lead directives.
+        'cleo_session_directive_list',
+        'cleo_session_directive_add',
+        'cleo_session_directive_replace',
+        'cleo_session_directive_retire',
       ].sort(),
     );
-    expect(names).toHaveLength(82);
+    expect(names).toHaveLength(86);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {

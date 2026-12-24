@@ -768,6 +768,9 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "record.assumption",
       "job.hold",
       "job.release",
+      "directive.add",
+      "directive.replace",
+      "directive.retire",
       "adopt",
     ],
     "query": [
@@ -778,6 +781,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "context.drift",
       "handoff.show",
       "job.list",
+      "directive.list",
       "board",
       "briefing.show",
       "find",
@@ -914,7 +918,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `351`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `355`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -1397,6 +1401,9 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "record.assumption",
       "job.hold",
       "job.release",
+      "directive.add",
+      "directive.replace",
+      "directive.retire",
       "adopt",
     ],
     "query": [
@@ -1407,6 +1414,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "context.drift",
       "handoff.show",
       "job.list",
+      "directive.list",
       "board",
       "briefing.show",
       "find",
@@ -1563,4 +1571,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `477`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `481`;
