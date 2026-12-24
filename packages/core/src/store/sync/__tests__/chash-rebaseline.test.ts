@@ -7,6 +7,7 @@
  * canonical open passes.
  *
  * @task T12775
+ * @task T15691
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -229,6 +230,39 @@ describe('migration backfills re-baseline chash and emit nothing (T12775)', () =
     const snap = chashBaselineSnapshot(db, 'project');
     db.exec('CREATE TABLE zz_t12775_quiet (id TEXT)');
     expect(rebaselineChash(db, 'project', snap)).toMatchObject({ rows: 0 });
+  });
+
+  it('hashes only the tables a migration affects, so an upgrade never costs the whole store (T15691)', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    const hashed = (run: () => void): string[] => {
+      const prepare = vi.spyOn(db, 'prepare');
+      run();
+      const tables = prepare.mock.calls.flatMap(
+        ([sql]) => /AS img FROM "(\w+)"/.exec(sql)?.[1] ?? [],
+      );
+      prepare.mockRestore();
+      return [...new Set(tables)];
+    };
+
+    expect(
+      hashed(() => {
+        migrate(db, '20991231000010_table', 'CREATE TABLE `zz_t15691` (`id` TEXT)');
+        migrate(db, '20991231000011_column', 'ALTER TABLE `zz_t15691` ADD COLUMN `note` TEXT');
+        migrate(db, '20991231000012_index', 'CREATE INDEX `zz_i` ON `tasks_tasks` (`title`)');
+      }),
+    ).toEqual([]);
+    expect(
+      hashed(() =>
+        migrate(
+          db,
+          '20991231000013_col',
+          "ALTER TABLE `tasks_tasks` ADD COLUMN `t1` TEXT DEFAULT 'x'",
+        ),
+      ),
+    ).toEqual(['tasks_tasks']);
+    expect(metaChash(db, 'uid-T1')).toBe(liveChash(db, 'uid-T1'));
   });
 
   it('the re-baseline is part of the migration transaction: a throw rolls both back, and the next run redoes both (review-hotfix MED)', async () => {

@@ -11,7 +11,7 @@
  * @see https://github.com/anthropics/cleo/issues/65
  */
 
-import { copyFileSync, existsSync } from 'node:fs';
+import { constants, copyFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -345,13 +345,14 @@ export function tableExists(nativeDb: DatabaseSync, tableName: string): boolean 
 /**
  * Create a pre-migration safety backup of the database file.
  *
- * Only creates the backup once (idempotent). Non-fatal on failure.
+ * Only creates the backup once (idempotent). Non-fatal on failure. Cloned where
+ * the filesystem supports it (APFS), a full copy elsewhere.
  */
 export function createSafetyBackup(dbPath: string): void {
   const backupPath = dbPath.replace(/\.db$/, '-pre-cleo.db.bak');
   if (!existsSync(backupPath)) {
     try {
-      copyFileSync(dbPath, backupPath);
+      copyFileSync(dbPath, backupPath, constants.COPYFILE_FICLONE);
     } catch {
       /* non-fatal */
     }

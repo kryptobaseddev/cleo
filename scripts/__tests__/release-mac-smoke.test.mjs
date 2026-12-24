@@ -17,6 +17,7 @@ import {
   DISABLED_TEST_EXIT,
   neutralizeTesting,
   runSteps,
+  SMOKE_STEPS,
   smokeStores,
 } from '../release-mac-smoke.mjs';
 
@@ -232,6 +233,24 @@ describe('release-mac-smoke (T14250)', () => {
       steps: [{ argv: ['session', 'status'], timeoutMs: 1000 }],
     });
     expect(results[0]).toMatchObject({ ok: false, error: 'timed out after 1s, exit 1' });
+  });
+
+  it('fails a step that succeeds over its budget, and budgets the first store open (T15691)', () => {
+    const slow = join(root, 'slow-ok.cjs');
+    writeFileSync(slow, 'setTimeout(() => console.log(JSON.stringify({ success: true })), 300);');
+    const run = (budgetMs) =>
+      runSteps({
+        cli: slow,
+        env: { PATH: process.env.PATH },
+        cwd: root,
+        out: join(root, 'out'),
+        steps: [{ argv: ['session', 'status'], budgetMs }],
+      }).results[0];
+    expect(run(100)).toMatchObject({ ok: false, exit: 0 });
+    expect(run(100).error).toMatch(/over its 0\.1s budget/);
+    expect(run(60_000)).toMatchObject({ ok: true, error: null });
+    const firstOpen = SMOKE_STEPS.find((s) => s.argv.join(' ') === 'session status');
+    expect(firstOpen?.budgetMs).toBe(30_000);
   });
 
   it('the sandbox environment takes the session-end snapshot inline (T15548)', () => {

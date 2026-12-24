@@ -75,7 +75,8 @@ const STORE_FAILURE =
 /**
  * A smoke step. `argv` may name `{var}` placeholders filled from earlier
  * steps' `save` pointers (dot paths into the stdout envelope); `check`
- * returns a failure message or null; `okExits` defaults to `[0]`.
+ * returns a failure message or null; `okExits` defaults to `[0]`. A step that
+ * succeeds but takes longer than `budgetMs` fails, with its real time recorded.
  *
  * @typedef {{
  *   argv: string[],
@@ -83,6 +84,7 @@ const STORE_FAILURE =
  *   check?: (envelope: {data?: object}) => string|null,
  *   okExits?: number[],
  *   timeoutMs?: number,
+ *   budgetMs?: number,
  * }} SmokeStep
  */
 
@@ -96,9 +98,10 @@ const STORE_FAILURE =
  */
 export const SMOKE_STEPS = Object.freeze([
   { argv: ['--version'], save: { cliVersion: 'data.version' } },
-  // The first store open snapshots, seals and migrates the whole copy: 60 s
-  // measured on the 2.9 GB store at load average 18 (T15548), so 3x that.
-  { argv: ['session', 'status'], timeoutMs: 180_000 },
+  // The first store open snapshots the copy, seals its backlog and migrates it.
+  // The budget is the regression check of T15691 (196 s before it); the longer
+  // timeout only lets a slow open finish, so the receipt shows its time.
+  { argv: ['session', 'status'], timeoutMs: 180_000, budgetMs: 30_000 },
   { argv: ['briefing'] },
   { argv: ['current'] },
   { argv: ['next'] },
@@ -374,6 +377,7 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
     const stem = String(i + 1).padStart(2, '0');
     writeFileSync(join(out, `${stem}.stdout`), r.stdout ?? '');
     writeFileSync(join(out, `${stem}.stderr`), r.stderr ?? '');
+    const ms = Date.now() - started;
     const exit = r.status ?? (r.signal ? `signal ${r.signal}` : 'error');
     const envelope = parseEnvelope(r.stdout ?? '');
     let error = null;
@@ -385,6 +389,9 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
     else if (envelope?.success === false)
       error = envelope.error?.message ?? 'envelope success:false';
     else if (step.check) error = step.check(envelope ?? {});
+    if (error === null && ms > (step.budgetMs ?? Number.POSITIVE_INFINITY)) {
+      error = `took ${(ms / 1000).toFixed(1)}s, over its ${step.budgetMs / 1000}s budget`;
+    }
     if (error === null && envelope) {
       for (const [name, path] of Object.entries(step.save ?? {})) {
         const value = pick(envelope, path);
@@ -397,7 +404,7 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
       exit,
       ok: error === null,
       error,
-      ms: Date.now() - started,
+      ms,
     });
     console.error(
       `${error === null ? 'ok  ' : 'FAIL'} cleo ${argv.join(' ')}${error ? ` (${error})` : ''}`,
