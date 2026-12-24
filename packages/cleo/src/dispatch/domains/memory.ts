@@ -12,6 +12,7 @@
  */
 
 import type { DocAttachmentObservationPayload, ObserveBrainResult } from '@cleocode/contracts';
+import type { MemoryScope } from '@cleocode/contracts/memory/search.js';
 import { memoryFetchIdsSchema } from '@cleocode/contracts/operations/memory.js';
 import {
   OAUTH_STATUS_PROVIDERS,
@@ -100,6 +101,12 @@ const memoryLearningFind = lazyOperation(
 );
 const memoryLearningStore = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryLearningStore,
+);
+const memoryLessonReplace = lazyOperation(
+  async () => (await import('@cleocode/core/memory/engine-compat')).memoryLessonReplace,
+);
+const memoryLessonRetire = lazyOperation(
+  async () => (await import('@cleocode/core/memory/engine-compat')).memoryLessonRetire,
 );
 const memoryLink = lazyOperation(
   async () => (await import('@cleocode/core/memory/engine-compat')).memoryLink,
@@ -1709,6 +1716,7 @@ export class MemoryHandler implements DomainHandler {
               sessionId: paramString(params, 'sessionId'),
               adrPath: paramString(params, 'adrPath'),
               supersedes: paramString(params, 'supersedes'),
+              supersededBy: paramString(params, 'supersededBy'),
               confirmationState:
                 confirmationStateRaw === 'proposed' ||
                 confirmationStateRaw === 'accepted' ||
@@ -1723,6 +1731,46 @@ export class MemoryHandler implements DomainHandler {
             },
             projectRoot,
           );
+          return wrapResult(result, 'mutate', 'memory', operation, startTime);
+        }
+
+        // T15658 — replace a lesson, or retire one that no longer applies
+        case 'lesson.replace': {
+          const id = paramStringRequired(params, 'id');
+          const text = paramStringRequired(params, 'text');
+          const title = paramStringRequired(params, 'title');
+          if (!id || !text || !title) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape missing input is refused before any write
+              'E_INVALID_INPUT',
+              'id, text and title are required',
+              startTime,
+            );
+          }
+          const scope = paramString(params, 'scope') as MemoryScope | undefined;
+          const result = await memoryLessonReplace({ id, text, title, scope }, projectRoot);
+          return wrapResult(result, 'mutate', 'memory', operation, startTime);
+        }
+
+        case 'lesson.retire': {
+          const id = paramStringRequired(params, 'id');
+          // The audit middleware records the reason with the call's other params.
+          if (!id || !paramStringRequired(params, 'reason')) {
+            return errorResult(
+              'mutate',
+              'memory',
+              operation,
+              // @sync-invariant none:input-shape missing input is refused before any write
+              'E_INVALID_INPUT',
+              'id and reason are required',
+              startTime,
+            );
+          }
+          const scope = paramString(params, 'scope') as MemoryScope | undefined;
+          const result = await memoryLessonRetire({ id, scope }, projectRoot);
           return wrapResult(result, 'mutate', 'memory', operation, startTime);
         }
 
@@ -2310,6 +2358,9 @@ export class MemoryHandler implements DomainHandler {
         'observe',
         'usage.report',
         'decision.store',
+        // T15658 — replace or retire a lesson
+        'lesson.replace',
+        'lesson.retire',
         'pattern.store',
         'learning.store',
         'link',
