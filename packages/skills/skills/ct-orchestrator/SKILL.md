@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.40.0
+  version: 4.41.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-22
+  lastReviewed: 2026-12-23
   stability: stable
 ---
 
@@ -96,8 +96,13 @@ unsupported harnesses, Windows hosts and the generic worker-start/preflight lead
 route still refuse before a model turn. Outside Orca the native route is unchanged.
 Keep `orchestrate.leadWorker.v1` enabled. Model or prompt instructions cannot replace guards.
 
+A lead's project-wide `cleo orchestrate status` lists live workers and a stopped count.
+Use `cleo orchestrate status --all` for history. Epic and worker views keep all records.
+Lead `find` and `list` return five rows by default. Follow `data.fullView` for the
+same filters and all rows, or for full details on `show` and `focus`.
+
 For a retained Orca attempt, copy its exact `workers[].recordId` from
-`cleo orchestrate status`. Use `cleo orchestrate worker show <recordId>` for
+`cleo orchestrate status --all`. Use `cleo orchestrate worker show <recordId>` for
 its observation and `cleo orchestrate worker read <recordId>` for one output
 page; pass only that page's source-pinned `--cursor` to continue. Retired
 predecessors remain readable; supervision requires the current execution mapping,

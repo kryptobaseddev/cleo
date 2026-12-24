@@ -9,6 +9,7 @@ import { createPage } from '@cleocode/core/pagination';
 import { defineCommand } from 'citty';
 import { dispatchRaw, handleRawError, maybeEmitDescribe } from '../../dispatch/adapters/cli.js';
 import { cliOutput } from '../renderers/index.js';
+import { taskPopulationFacts } from '../renderers/output-mode.js';
 /** Native citty command for `cleo find [query]`. */
 export const findCommand = defineCommand({
   meta: { name: 'find', description: 'Lexical task search; fuzzy matching requires --fuzzy' },
@@ -33,7 +34,7 @@ export const findCommand = defineCommand({
     'include-archive': { type: 'boolean', description: 'Include archived tasks' },
     limit: {
       type: 'string',
-      description: 'Max results (default: 20; --limit 0 returns every match)',
+      description: 'Max results (default: 20, or 5 for leads; --limit 0 returns every match)',
     },
     // GH #1302 — parity with `cleo list --all`. `find` truncated at 20 with no
     // way to enumerate: no such flag existed, and `--limit 0` returned zero
@@ -42,7 +43,7 @@ export const findCommand = defineCommand({
     all: {
       type: 'boolean',
       description:
-        'Return EVERY matching task in every status, instead of the default page of 20 open tasks (done, cancelled and archived are left out by default).',
+        'Return EVERY matching task in every status, instead of the default page of open tasks (done, cancelled and archived are left out by default).',
     },
     offset: { type: 'string', description: 'Skip first N results' },
     fields: { type: 'string', description: 'Comma-separated additional fields to include' },
@@ -130,7 +131,7 @@ export const findCommand = defineCommand({
     if (limit !== undefined) params['limit'] = limit;
     if (offset !== undefined) params['offset'] = offset;
     if (args.fields !== undefined) params['fields'] = args.fields;
-    if (args.verbose !== undefined) params['verbose'] = args.verbose;
+    if (args.full || args.verbose !== undefined) params['verbose'] = args.full || args.verbose;
     // T944/T9072: kind filter
     if (args.kind !== undefined) params['kind'] = args.kind;
     // T9905: unified urgency surface — only forward when the flag was set
@@ -172,13 +173,14 @@ export const findCommand = defineCommand({
       return;
     }
     const total = (data?.total as number) ?? results.length;
+    const pageLimit = taskPopulationFacts(data)?.limit ?? limit ?? 20;
     const page =
       response.page ??
       (limit === 0 && !offset
         ? { mode: 'none' as const }
         : createPage({
             total,
-            limit: limit === 0 ? Math.max(1, results.length) : (limit ?? 20),
+            limit: limit === 0 ? Math.max(1, results.length) : pageLimit,
             offset,
           }));
     cliOutput(data, { command: 'find', operation: 'tasks.find', page, enumerateAllFlag: '--all' });

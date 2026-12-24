@@ -40,7 +40,7 @@ const listArgs = {
   all: {
     type: 'boolean',
     description:
-      'Return every matching task instead of the default page of 10; equivalent to --limit 0.',
+      'Return every matching task instead of the default page of 10 (5 for leads); equivalent to --limit 0.',
   },
   // T9922 — MVI record projection opt-out flags (surfaced for --help).
   verbose: {

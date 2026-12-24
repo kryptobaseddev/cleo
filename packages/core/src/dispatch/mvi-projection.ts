@@ -639,6 +639,59 @@ function hoistListWithheld(
   return withWithheldMarker({ ...container, [path]: stripped }, withheld);
 }
 
+function diagnosticStatus(check: unknown) {
+  return isRecord(check) ? discloseProjection(check, { status: check.status }) : check;
+}
+
+/**
+ * Summarize an already MVI-projected lead read. Keep omission sizes, routing
+ * facts and diagnostic failures alongside the exact command for all details.
+ */
+export function compactLeadRead(data: unknown, operation: string, fullView: string): unknown {
+  if (!isRecord(data)) return data;
+  if (operation === 'tasks.find' || operation === 'tasks.list') {
+    const path = operation === 'tasks.find' ? 'results' : 'tasks';
+    const rows = data[path];
+    if (!Array.isArray(rows) || !rows.every(isRecord)) return data;
+    return { ...hoistListWithheld(data, path, rows), fullView };
+  }
+  if (operation === 'tasks.show' && isRecord(data.task)) {
+    const view = isRecord(data.view) ? data.view : {};
+    return discloseProjection(data, {
+      task: data.task,
+      nextAction: view.nextAction,
+      childRollup: view.childRollup,
+      gatesStatus: view.gatesStatus,
+      acceptanceCount: Array.isArray(data.acRows) ? data.acRows.length : undefined,
+      fullView,
+    });
+  }
+  if (operation === 'focus.show') {
+    const { coverage, knowledgeHealth, blockers } = data;
+    const health = isRecord(knowledgeHealth)
+      ? discloseProjection(knowledgeHealth, {
+          structure: diagnosticStatus(knowledgeHealth.structure),
+          semantics: diagnosticStatus(knowledgeHealth.semantics),
+          extraction: diagnosticStatus(knowledgeHealth.extraction),
+          coverageRef: knowledgeHealth.coverageRef,
+        })
+      : knowledgeHealth;
+    return discloseProjection(data, {
+      coverage: diagnosticStatus(coverage),
+      knowledgeHealth: health,
+      blockers,
+      _truncated: data._truncated,
+      _truncatedFields: data._truncatedFields,
+      fullView,
+    });
+  }
+  if (operation === 'orchestrate.status' && Array.isArray(data.workers)) {
+    const workers = data.workers.filter((w) => !isRecord(w) || !w.stoppedAt);
+    return { ...data, workers, stoppedCount: data.workers.length - workers.length, fullView };
+  }
+  return data;
+}
+
 /**
  * Resolve the projection mode for a request based on the opt-out signal.
  *

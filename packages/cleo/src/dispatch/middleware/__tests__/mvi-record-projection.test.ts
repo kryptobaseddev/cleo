@@ -3,10 +3,12 @@
  * (T9922 / Saga T9855 / E8.3).
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as lead from '@cleocode/core/sessions/resume-lead';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setFieldContext } from '../../../cli/field-context.js';
 import { resetProjectionOptOut, setProjectionOptOut } from '../../../cli/projection-context.js';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
+import { createBudgetEnforcement } from '../budget-enforcement.js';
 import { createMviRecordProjection } from '../mvi-record-projection.js';
 
 const FULL_TASK = {
@@ -295,5 +297,112 @@ describe('--field pointer fallback to the full projection (T12108 / gh#1197)', (
     const data = response.data as { task: Record<string, unknown> };
     expect(data.task['verification']).toBeUndefined();
     expect(response.meta.projection).toBe('mvi');
+  });
+});
+
+describe('lead CLI defaults (T15671)', () => {
+  const argv = process.argv;
+  const project = createMviRecordProjection();
+  beforeEach(() => {
+    resetProjectionOptOut();
+    vi.spyOn(lead, 'holdsLeadSeat').mockResolvedValue(true);
+  });
+  afterEach(() => {
+    process.argv = argv;
+    resetProjectionOptOut();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    'find',
+    'list',
+  ])('pages %s before dispatch and discloses omissions once', async (verb) => {
+    const path = verb === 'find' ? 'results' : 'tasks';
+    const req = { ...makeRequest('tasks', verb, { offset: 2 }), sessionId: 'lead' };
+    process.argv = ['node', 'cleo', verb, '--label', "it's $work", '--offset', '2'];
+    const population = { returned: 5, matched: 15, offset: 2, limit: 5, truncated: true };
+    const response = await project(req, async () => {
+      expect(req.params).toEqual({ offset: 2, limit: 5 });
+      return makeSuccessResponse({ [path]: Array(5).fill(FULL_TASK), population });
+    });
+    expect(response.data).toMatchObject({
+      population,
+      fullView: `cleo ${verb} --label 'it'\\''s $work' --offset 2 --limit 0 --verbose`,
+      _withheld: { [`${path}/*/description`]: 5 * Buffer.byteLength(FULL_TASK.description) },
+    });
+    expect(response.data).toHaveProperty([path, 0, 'title'], FULL_TASK.title);
+    expect(response.data).not.toHaveProperty([path, 0, '_withheld']);
+  });
+
+  it('preserves workers, other transports, explicit limits and full output', async () => {
+    process.argv = ['node', 'cleo', 'find', 'test'];
+    const request = { ...makeRequest('tasks', 'find', {}), sessionId: 'worker' };
+    const next = async () => makeSuccessResponse({ results: [FULL_TASK] });
+    vi.mocked(lead.holdsLeadSeat).mockResolvedValueOnce(false);
+    const worker = await project(request, next);
+    expect(worker.data).toHaveProperty('results.0._withheld');
+    expect(request.params).toEqual({});
+    for (const req of [
+      { ...request, source: 'mcp' as const },
+      { ...request, params: { limit: 0 } },
+    ]) {
+      expect((await project(req, next)).data).toEqual(worker.data);
+    }
+    setProjectionOptOut(true);
+    expect((await project(request, next)).data).toEqual({ results: [FULL_TASK] });
+  });
+
+  it('keeps blockers, diagnostic states and exact show/focus reads', async () => {
+    process.argv = ['node', 'cleo', 'show', 'T9922'];
+    const show = { ...makeRequest('tasks', 'show', { taskId: 'T9922' }), sessionId: 'lead' };
+    const task = await project(show, async () =>
+      makeSuccessResponse({
+        task: FULL_TASK,
+        acRows: [{ alias: 'AC1', text: 'details' }],
+        view: { nextAction: 'review' },
+      }),
+    );
+    expect(task.data).toMatchObject({
+      fullView: 'cleo show T9922 --full',
+      task: { id: 'T9922' },
+      nextAction: 'review',
+      acceptanceCount: 1,
+      _withheld: { acRows: expect.any(Number) },
+    });
+    process.argv = ['node', 'cleo', 'focus', 'T9922'];
+    const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
+    const data = {
+      identity: { id: 'T9922' },
+      blockers: ['T2'],
+      coverage: { status: 'partial', capabilities: { legend: 'large' } },
+      brainContext: 'long '.repeat(5000),
+    };
+    const read = () =>
+      project(focus, () => createBudgetEnforcement()(focus, async () => makeSuccessResponse(data)));
+    expect((await read()).data).toMatchObject({
+      fullView: 'cleo focus T9922 --full',
+      blockers: ['T2'],
+      identity: data.identity,
+      coverage: { status: 'partial', _withheld: { capabilities: expect.any(Number) } },
+    });
+    setProjectionOptOut(true);
+    expect((await read()).data).toEqual(data);
+  });
+
+  it('keeps reaps and live workers, with all records on --all or epic reads', async () => {
+    process.argv = ['node', 'cleo', 'orchestrate', 'status'];
+    const live = { recordId: 'w1', stoppedAt: null };
+    const data = { workers: [live, { recordId: 'w2', stoppedAt: 'today' }], reapedLeads: ['T2'] };
+    const status = { ...makeRequest('orchestrate', 'status'), sessionId: 'lead' };
+    const next = async () => makeSuccessResponse(data);
+    expect((await project(status, next)).data).toEqual({
+      workers: [live],
+      stoppedCount: 1,
+      reapedLeads: ['T2'],
+      fullView: 'cleo orchestrate status --all',
+    });
+    for (const params of [{ _projection: 'full' }, { epicId: 'T1' }]) {
+      expect((await project({ ...status, params }, next)).data).toEqual(data);
+    }
   });
 });

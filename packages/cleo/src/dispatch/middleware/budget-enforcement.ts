@@ -147,7 +147,8 @@ function isByteCapped(req: DispatchRequest): boolean {
  */
 function wantsFullView(req: DispatchRequest): boolean {
   return (
-    ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined &&
+    (ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined ||
+      (req.domain === 'focus' && req.operation === 'show')) &&
     (getProjectionOptOut() ||
       (req.domain === 'session' &&
         req.operation === 'briefing.show' &&

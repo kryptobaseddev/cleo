@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { formatProjectManifest } from '@cleocode/paths';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   createAgentMbxClient,
@@ -18,7 +19,9 @@ import {
   type MbxSession,
 } from '../../orchestrate/agentmbx.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
-import { createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
+import { holdsLeadSeat } from '../../sessions/resume-lead.js';
+import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
+import { bindTerminalToSession } from '../../store/session-store.js';
 import {
   checkLeadCommand,
   runLeadCommand,
@@ -122,6 +125,94 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
     // No value reaches a shell, so `$` and `\` pass through verbatim.
     const literal = await runLeadCommand(['cleo', 'find', '$HOME a\\b $(id)'], { env });
     expect(literal).toMatchObject({ allowed: true, stdout: 'fake-cleo find $HOME a\\b $(id)\n' });
+  });
+
+  it('selects compact reads by live session, never by the role label alone', async () => {
+    const db = await createTestDb();
+    try {
+      const sessionId = await bindTestSession(db);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      writeLeadRecord(db.tempDir, {
+        epicId: 'T300',
+        processes: [{ role: 'lead', pid: process.pid, startedAt: null }],
+        mode: 'interactive',
+        cleoSessionId: sessionId,
+        providerCli: 'claude',
+        providerSessionId: 'provider-lead-session',
+        mailbox: null,
+        tempDir: null,
+        startedAt: new Date().toISOString(),
+      });
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
+      const worker = await bindTestSession(db, 'ses_20260930000000_ffffaa');
+      expect(await holdsLeadSeat(db.tempDir, worker)).toBe(false);
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+    } finally {
+      await db.cleanup();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('requires the native project seat and its exact provider binding', async () => {
+    const db = await createTestDb();
+    try {
+      const sessionId = await bindTestSession(db);
+      const id = 'project-seat';
+      writeFileSync(
+        join(db.tempDir, '.cleo', 'project.json'),
+        formatProjectManifest({ schemaVersion: 1, id, name: 'Seat' }),
+      );
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'holder');
+      await bindTerminalToSession(sessionId, db.tempDir, [
+        {
+          key: 'env:CLAUDE_CODE_SESSION_ID=holder',
+          source: 'CLAUDE_CODE_SESSION_ID',
+          kind: 'provider',
+        },
+      ]);
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const state = {
+        key: id,
+        epoch: 1,
+        state: 'live',
+        evidence: null,
+        head: {
+          agent: 'leader',
+          host: 'local',
+          exp: '2099-01-01T00:00:00Z',
+          kind: 'owner',
+          authority: 'owner',
+        },
+        liveness: {
+          state: 'active',
+          authoritative: true,
+          scope: 'native',
+          heartbeat_age_s: 5,
+          stale_after_s: 60,
+        },
+      };
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+        missing: false,
+        exitCode: 0,
+        stdout: JSON.stringify(state),
+        stderr: '',
+      }));
+      const client = createAgentMbxClient();
+      vi.spyOn(mbx, 'createAgentMbxClient').mockReturnValue(client);
+      const holder = vi.spyOn(client, 'holder');
+      holder.mockResolvedValue({ ok: true, value: { cli: 'claude', session: 'other' } });
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      holder.mockResolvedValue({ ok: true, value: { cli: 'claude', session: 'holder' } });
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
+      state.liveness.authoritative = false;
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+      await db.cleanup();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('files a finding only under the lead epic subtree (T14533)', async () => {
@@ -350,6 +441,8 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       ['gh', 'run', 'view', '99', '--log-failed'],
       ['cleo', 'orchestrate', 'ready', 'T1'],
       ['cleo', 'orchestrate', 'status'],
+      ['cleo', 'orchestrate', 'status', '--all'],
+      ['cleo', 'focus', 'T1', '--full'],
       ['cleo', 'orchestrate', 'status', 'T1'],
       ['cleo', 'orchestrate', 'status', '--epic', 'T1'],
       [

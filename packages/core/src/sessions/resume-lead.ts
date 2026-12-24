@@ -840,3 +840,65 @@ export async function observeLead(root: string, expected: string | null, runner?
     return unknown('unavailable');
   }
 }
+
+/**
+ * Select compact CLI output only for a live epic lead or the bound provider
+ * holding this project's native lead seat. This read grants no authority.
+ * An unconfirmed holder keeps the normal output.
+ */
+export async function holdsLeadSeat(root: string, sessionId: string): Promise<boolean> {
+  try {
+    const { resolveBoundSession, listSessionBindingKeys } = await import(
+      '../store/session-store.js'
+    );
+    const bound = await resolveBoundSession(root, undefined, { readOnly: true });
+    if (
+      !bound ||
+      bound.adopted ||
+      bound.session.id !== sessionId ||
+      bound.session.status !== 'active'
+    )
+      return false;
+
+    const { hasLeadRecords } = await import('../orchestrate/lead-records-dir.js');
+    if (hasLeadRecords(root)) {
+      const { listLeadRecords, isLeadAlive } = await import('../orchestrate/lead-records.js');
+      const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
+      if (record) return isLeadAlive(record);
+    }
+
+    // A child can inherit the provider's environment without holding its seat.
+    if (bound.session.spawnedBySessionId || bound.session.parentSessionId) return false;
+    const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
+    const provider = TERMINAL_KEY_SOURCES.find(
+      (s) => s.kind === 'provider' && process.env[s.envVar],
+    );
+    if (!provider) return false;
+    const id = process.env[provider.envVar];
+    if (!id) return false;
+    const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId);
+    if (!keys?.some((key) => key.kind === 'provider' && key.key === `env:${provider.envVar}=${id}`))
+      return false;
+    const project = readPortableProjectId(root);
+    if (project.status !== 'valid') return false;
+    const seat = await observeLead(root, project.projectId);
+    if (
+      seat.state !== 'live' ||
+      !seat.head ||
+      !seat.liveness?.authoritative ||
+      seat.liveness.scope !== 'native' ||
+      seat.liveness.heartbeat_age_s === null
+    )
+      return false;
+    const { createAgentMbxClient, harnessOfMbxCli } = await import('../orchestrate/agentmbx.js');
+    const holder = await createAgentMbxClient().holder(seat.head.agent, root);
+    return (
+      holder.ok &&
+      holder.value !== null &&
+      holder.value.session === id &&
+      harnessOfMbxCli(holder.value.cli) === provider.origin
+    );
+  } catch {
+    return false;
+  }
+}

@@ -1113,7 +1113,7 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
     {
       verb: ['orchestrate', 'status'],
       positionals: 1,
-      flags: { '--epic': 'value', '--merge-queue': 'boolean' },
+      flags: { '--epic': 'value', '--merge-queue': 'boolean', '--all': 'boolean' },
     },
     { verb: ['orchestrate', 'dashboard'], flags: { '--window': 'value' } },
     { verb: ['orchestrate', 'roll-up'], positionals: 1, flags: { '--wave': 'value' } },
@@ -1191,6 +1191,7 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
       flagValues: { '--type': ['task'] },
       requireFlags: ['--type', '--parent', '--acceptance'],
     },
+    { verb: ['focus'], positionals: 1 },
     {
       verb: ['show'],
       positionals: 50,
