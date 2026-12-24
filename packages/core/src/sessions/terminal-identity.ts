@@ -1490,15 +1490,14 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
     const role = process.env['CLEO_AGENT_ROLE']?.trim();
     const claimsLead = role === 'lead' || role === 'orchestrator';
     if (!claimsLead && (role || bound.session.taskWork?.taskId)) return false;
-    const provider = TERMINAL_KEY_SOURCES.find(
-      (s) => s.kind === 'provider' && process.env[s.envVar],
-    );
-    const id = provider && process.env[provider.envVar];
-    if (!id) return false;
+    // Only the caller's own provider key: a nested harness also inherits the outer one's id.
+    const own = resolveTerminalKeys().find((key) => key.kind === 'provider');
+    const provider = TERMINAL_KEY_SOURCES.find((s) => s.envVar === own?.source);
+    const id = envValue(process.env, provider?.envVar ?? '');
+    if (!own || !provider || !id) return false;
     const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId);
     if (!claimsLead && keys?.some((key) => key.kind === 'worktree')) return false;
-    if (!keys?.some((key) => key.kind === 'provider' && key.key === `env:${provider.envVar}=${id}`))
-      return false;
+    if (!keys?.some((key) => key.kind === 'provider' && key.key === own.key)) return false;
     const { holdsNativeSeat } = await import('./resume-lead.js');
     return await holdsNativeSeat(root, provider.origin, id);
   } catch {
