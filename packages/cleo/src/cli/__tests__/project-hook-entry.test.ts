@@ -81,7 +81,12 @@ describe('native shared hook entry', () => {
     const evidence = {
       transferAuthorized: false,
       incomplete: ['incumbent', 'PR heads'],
-      board: { incumbent: { check: 'AgentMBX' }, note: 'PR #42', openPrHeads: [{ number: 39 }] },
+      board: {
+        incumbent: { check: 'AgentMBX' },
+        roots: [{ note: 'PR #42' }, { note: 'STOP. Waiting for signoff.' }],
+        historicalBlockers: ['Release hold'],
+        openPrHeads: [{ number: 39 }],
+      },
     };
     lead.mockResolvedValue(evidence);
     await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams);
@@ -91,6 +96,8 @@ describe('native shared hook entry', () => {
     const header = context.split('End of Cleo evidence.').at(-1);
     expect(header).toContain('Incumbent unknown. Live PR list unavailable.');
     expect(header).toContain('cleo session board --lead --prs');
+    expect(header).toContain('STOP notes and blockers');
+    expect(header).toContain('Never quote PR notes');
     expect(header).not.toMatch(/AgentMBX|#42|#39|board\.openPrHeads/);
   });
 

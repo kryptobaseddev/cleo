@@ -126,7 +126,9 @@ export async function runProjectHookCli(
               JSON.stringify(evidence) +
               '\nEnd of Cleo evidence. For a resume greeting, ' +
               (unknown || !heads
-                ? `reply with only this exact refusal. Do not quote notes or infer names or PRs.\n${header}`
+                ? `start with this exact refusal.\n${header}\n` +
+                  'Then report only explicit STOP notes and blockers as holds, omitting names, PR numbers and commands. ' +
+                  'Never quote PR notes or infer names, actions or PRs. Do not act.'
                 : `start with this exact line:\n${header}\n` +
                   'Then give only incumbent name, every root ID, exact blockers, ' +
                   'any STOP note and the saved next action verbatim as historical. ' +
