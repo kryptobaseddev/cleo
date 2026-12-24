@@ -12,6 +12,7 @@ import {
   applyPreparedKnowledgeRepair,
   cancelPreparedKnowledgeRepair,
   createKnowledgeRepairInvocation,
+  fixKnowledge,
   inspectPreparedKnowledgeRepair,
   KnowledgeRepairError,
   listPreparedKnowledgeRepairs,
@@ -34,7 +35,8 @@ export const doctorKnowledgeSubcommand = defineCommand({
   args: {
     fix: {
       type: 'boolean',
-      description: 'Apply deterministic repairs to confirmed derived defects',
+      description:
+        'Apply every deterministic repair to confirmed derived defects, each with its own receipt',
     },
     'dry-run': { type: 'boolean', description: 'Preview findings and proposals without mutations' },
     resolve: { type: 'string', description: 'Apply a sourced repair proposal from a JSON file' },
@@ -176,7 +178,7 @@ export const doctorKnowledgeSubcommand = defineCommand({
         );
         return;
       }
-      let proposal =
+      const proposal =
         args.prepare || args.resolve
           ? parseKnowledgeRepairProposal(await readFile((args.prepare || args.resolve)!, 'utf8'))
           : undefined;
@@ -186,29 +188,22 @@ export const doctorKnowledgeSubcommand = defineCommand({
           '--proposal-id differs from the sourced proposal.',
         );
       if (!lifecycle || args.fix) {
-        const report = await runKnowledgeDoctor(root, {
-          budgetMs: Math.max(0, deadlineAt - Date.now()),
-          fix: args.fix,
-          dryRun: true,
-          proposal,
-          taskId: args.task,
-          decisionId: args.decision,
-        });
-        if (
-          !lifecycle ||
-          report.health.coverage.maintenanceState === 'pending' ||
-          !report.proposals[0]
-        ) {
-          cliOutput(report, { command: 'doctor', operation: 'doctor.knowledge' });
-          return;
-        }
-        proposal = report.proposals[0];
+        const report = lifecycle
+          ? await fixKnowledge(root, args.actor!, deadlineAt, {
+              taskId: args.task,
+              decisionId: args.decision,
+              proposalId: args['proposal-id'],
+            })
+          : await runKnowledgeDoctor(root, {
+              budgetMs: Math.max(0, deadlineAt - Date.now()),
+              dryRun: true,
+              proposal,
+              taskId: args.task,
+              decisionId: args.decision,
+            });
+        cliOutput(report, { command: 'doctor', operation: 'doctor.knowledge' });
+        return;
       }
-      if (proposal && args['proposal-id'] && proposal.id !== args['proposal-id'])
-        throw new KnowledgeRepairError(
-          'E_REPAIR_INPUT',
-          '--proposal-id differs from the assessed proposal.',
-        );
       const proposalId = proposal?.id ?? args['proposal-id'];
       if (!proposalId || !args.actor)
         throw new KnowledgeRepairError(
