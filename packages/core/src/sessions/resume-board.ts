@@ -1049,11 +1049,27 @@ function withSessionHolds(
     }
   }
   // Never clip a blocker or displace a root to fit optional session history.
-  return {
+  const paged = {
     ...board,
     guidance: undefined,
     recentSessionHolds: recovery,
     recheckCursor: null,
+  };
+  const limit = leadByteLimit(
+    board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+  );
+  if (Buffer.byteLength(JSON.stringify(paged)) <= limit) return paged;
+  // The fallback selector costs bytes too. Never pay for a second live
+  // listing or its discovery hints at the expense of that selector.
+  return {
+    ...paged,
+    localOrca: undefined,
+    openPrHeads: undefined,
+    prCheck:
+      board.prCheck.state === 'live'
+        ? { ...board.prCheck, headsOmitted: true as const }
+        : board.prCheck,
+    roots: board.roots.map((row) => ({ ...row, title: undefined })),
   };
 }
 
@@ -1350,6 +1366,8 @@ async function projectLeadSnapshot(
         if (!holds) result.leadTransfer.next = 'Review all roots for holds.';
       }
     }
+    // A changed refusal can cost more bytes than the provisional one.
+    if (!fitNotes()) result.guidance = 'Check all holds.';
     return result;
   };
   // A current listing is independent evidence. Never restore the action or
@@ -1528,7 +1546,9 @@ async function projectLeadSnapshot(
       (row) => row.withheld || (row.history && !row.history.interveningNotes),
     );
     // A stable primary cannot make a changed secondary revision safe to reuse.
-    const drift = prCheck.state === 'live' && prCheck.savedQueue === 'differs';
+    // Without a valid handoff the cursor only detects changes to a passive
+    // board. There is no previously accepted action to invalidate.
+    const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
     const recheckCursor = partial || drift ? null : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
@@ -1566,13 +1586,38 @@ async function projectLeadSnapshot(
   if (live && typed.success) {
     const saved = typed.data;
     const task = 'kind' in saved;
+    const moved = task
+      ? live.nodes.length > 0
+      : !live.nodes.some(
+          (pr) => pr.number === saved.prNumber && pr.headRefOid === saved.revisionSha,
+        );
+    // On drift a historical action plus the exact queue page can save a
+    // STOP. Authenticate it before either refusal returns and before the
+    // second projection reserves space for it. Never promote it to a handoff.
     if (
-      task
-        ? live.nodes.length > 0
-        : !live.nodes.some(
-            (pr) => pr.number === saved.prNumber && pr.headRefOid === saved.revisionSha,
-          )
+      !task &&
+      !history &&
+      saved.savedPrQueue &&
+      (moved || (prCheck.state === 'live' && prCheck.savedQueue === 'differs'))
     ) {
+      const first = roots[0];
+      const note = notes.get(continuation);
+      if (
+        first?.id === continuation &&
+        first.beforeNote &&
+        note &&
+        (await checkpointParts(note, saved, false))
+      ) {
+        evidence.queue = saved.savedPrQueue;
+        evidence.read = {
+          count: saved.savedPrQueue.entries.length,
+          cli: `cleo show ${continuation} --recent-notes 1 --before-note ${first.beforeNote}`,
+          historical: { savedNextAction: saved.savedNextAction, blockers: saved.blockers },
+        };
+        if (queueReference) first.queueRead = evidence.read;
+      }
+    }
+    if (moved) {
       result.handoffState = 'drifted';
       // @sync-invariant none:local-only A conflicting read leaves the saved evidence intact.
       result.handoff = engineError(

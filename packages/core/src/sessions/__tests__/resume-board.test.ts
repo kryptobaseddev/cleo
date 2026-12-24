@@ -977,6 +977,9 @@ describe('T15551 project lesson on cold resume', () => {
   });
 
   it('reads pane focus without changing session bindings or sessions for a Claude caller', async () => {
+    // This fixture is a top-level Claude tab. A real outer Codex process
+    // would correctly treat its simulated provider key as inherited.
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     const pane = { TMUX: '/tmp/tmux-501/default,99,0', TMUX_PANE: '%7' };
     await bindTerminalToSession(
       'ses_live',
@@ -2476,6 +2479,7 @@ describe('project anchors beyond recent sessions', () => {
           rootBytes: number,
           sessionBytes: number,
           baseline?: { root: number; full: number; compact: number },
+          movement: 'none' | 'primary' | 'secondary' = 'none',
         ) => {
           const train = await import('../../tasks/merge-train.js');
           const items = Array.from({ length: count }, (_, i) => ({
@@ -2505,19 +2509,34 @@ describe('project anchors beyond recent sessions', () => {
               handoffJson: JSON.stringify({ note: sessionStop }),
             });
             await save();
+            if (movement !== 'none') {
+              payload.data.repository.pullRequests.nodes[
+                movement === 'primary' ? 0 : 1
+              ].headRefOid = other;
+              gh.mockResolvedValue(JSON.stringify(payload));
+            }
             let confirmed = false;
             for (const compact of [false, true]) {
               gh.mockClear();
               const board = await readResumeLead(root, false, true, compact);
               expect(gh).toHaveBeenCalledTimes(1);
-              const label = [source, count, sourceBytes, rootBytes, sessionBytes, compact].join(
-                '/',
-              );
+              const label = [
+                movement,
+                source,
+                count,
+                sourceBytes,
+                rootBytes,
+                sessionBytes,
+                compact,
+              ].join('/');
               if (!baseline || (rootBytes && rootBytes <= baseline.root)) {
                 expect(board.roots[2]?.note, label).toBe(rootStop);
               }
               if (!compact) confirmed = board.handoff.success;
-              if (!baseline) expect(board.handoff.success).toBe(sourceBytes === 0);
+              if (movement !== 'none') {
+                expect(board.handoff.success, label).toBe(false);
+                expect(board.recheckCursor, label).toBeNull();
+              } else if (!baseline) expect(board.handoff.success).toBe(sourceBytes === 0);
               if (
                 baseline &&
                 sessionBytes &&
@@ -2534,7 +2553,7 @@ describe('project anchors beyond recent sessions', () => {
                 expect(board.recheckCursor).toBeNull();
               } else if (sessionBytes)
                 expect(board).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
-              expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+              expect(Buffer.byteLength(JSON.stringify(board)), label).toBeLessThanOrEqual(8192);
             }
             const { computeLeadContinuity } = await import('../resume-board.js');
             gh.mockClear();
@@ -2598,7 +2617,11 @@ describe('project anchors beyond recent sessions', () => {
         // root size, followed by compact limits only where they differ.
         // Require every previously visible STOP, allow improvements.
         if (process.env.LEAD_CONTINUITY_REPLAY === '1') {
-          it('preserves both kinds of STOP across 960 queue and hold sizes', async () => {
+          it.each([
+            'none',
+            'primary',
+            'secondary',
+          ] as const)('preserves both kinds of STOP across 960 queue and hold sizes with %s movement', async (movement) => {
             const limits = {
               listing: [
                 [6000, [4200, 4200, 2500, 1000, 1000, 0], [4200, 4200, 2500, 2500, 1000, 0]],
@@ -2645,11 +2668,19 @@ describe('project anchors beyond recent sessions', () => {
                   const [root, full, compact = full] = row;
                   for (const [i, bytes] of [0, 1500, 3000, 4000, 5000, 6000].entries()) {
                     for (const sessionBytes of [0, 1000, 2500, 4200]) {
-                      await checkHolds(source, count, kb * 1000, bytes, sessionBytes, {
-                        root,
-                        full: full[i]!,
-                        compact: compact[i]!,
-                      });
+                      await checkHolds(
+                        source,
+                        count,
+                        kb * 1000,
+                        bytes,
+                        sessionBytes,
+                        {
+                          root,
+                          full: full[i]!,
+                          compact: compact[i]!,
+                        },
+                        movement,
+                      );
                       cases++;
                     }
                   }
@@ -3423,8 +3454,16 @@ describe('project anchors beyond recent sessions', () => {
       );
       try {
         const refresh = () => readResumeLead(root, enabled, true, false, true);
-        const cursor = bound ? expect.stringMatching(/^lead\./) : null;
-        expect(await refresh()).toMatchObject({ openPrHeads: nodes, recheckCursor: cursor });
+        // The fixture has a saved two-head handoff and now 40 live PRs.
+        // An authenticated but drifted handoff must never be reused.
+        const initial = await refresh();
+        expect(initial).toMatchObject({ openPrHeads: nodes, recheckCursor: null });
+        if (bound)
+          expect(initial).toMatchObject({
+            handoffState: 'drifted',
+            handoff: { success: false },
+            prCheck: { savedQueue: 'differs' },
+          });
         const accessor = await getTaskAccessor(root);
         const holds = [];
         for (let i = 1; i <= 3; i++) {
@@ -3438,7 +3477,7 @@ describe('project anchors beyond recent sessions', () => {
           holds.unshift({ sessionId, note });
         }
         if (!bound) {
-          // Without a cursor the 40 heads now fit once we drop unused hints.
+          // Without mailbox evidence the 40 heads fit once we drop unused hints.
           // Keep them, then force genuine overflow on the same refusal.
           const packed = await refresh();
           expect(packed).toMatchObject({
@@ -3448,10 +3487,10 @@ describe('project anchors beyond recent sessions', () => {
             recheckCursor: null,
           });
           expect(Buffer.byteLength(JSON.stringify(packed))).toBeLessThanOrEqual(8192);
-          for (let number = 441; number <= 444; number++) nodes.push({ number, headRefOid: head });
         }
+        for (let number = 441; number <= 444; number++) nodes.push({ number, headRefOid: head });
         const cold = await readResumeLead(root, enabled, true);
-        expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
+        expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: null });
         const changed = await refresh();
         expect(changed).toMatchObject({
           recentSessionHolds: holds,
@@ -3465,8 +3504,8 @@ describe('project anchors beyond recent sessions', () => {
         expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         nodes[39]!.headRefOid = 'c'.repeat(40);
         const drift = await refresh();
-        expect(drift).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
-        if (bound) expect(drift.recheckCursor).not.toBe(changed.recheckCursor);
+        expect(drift).toMatchObject({ recentSessionHolds: holds, recheckCursor: null });
+        if (bound) expect(drift.handoff.success).toBe(false);
       } finally {
         runner?.mockRestore();
         gh.mockRestore();
