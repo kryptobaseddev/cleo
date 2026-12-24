@@ -2688,7 +2688,7 @@ async function readResumeBoardSnapshot(
         const { readLiveFocus, resolveFocusSessionId } = await import('./focus-state-store.js');
         const focus = await readLiveFocus(
           accessor,
-          await resolveFocusSessionId(projectRoot),
+          await resolveFocusSessionId(projectRoot, { readOnly: true }),
           undefined,
           {
             adoptLegacy: false,

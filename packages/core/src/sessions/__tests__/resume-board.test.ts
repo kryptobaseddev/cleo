@@ -60,6 +60,7 @@ import {
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { resolveDualScopeDbPath } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
+import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
@@ -77,6 +78,7 @@ import {
   readResumeLead,
 } from '../resume-board.js';
 import { resizeResumeGitPage } from '../resume-git.js';
+import { resolveTerminalKeys } from '../terminal-identity.js';
 
 /** Persist a real pinned document and its native identity/head in the fixture project. */
 async function anchorDocument(projectRoot = root, content = '# Project index\nCurrent roots.\n') {
@@ -972,6 +974,32 @@ describe('T15551 project lesson on cold resume', () => {
     const cursor = board.tasks?.coverage.nextCursor;
     expect(cursor).toBeTruthy();
     expect((await computeResumeBoard(root, { ...options, cursor })).projectLesson).toBeUndefined();
+  });
+
+  it('reads pane focus without changing session bindings or sessions for a Claude caller', async () => {
+    const pane = { TMUX: '/tmp/tmux-501/default,99,0', TMUX_PANE: '%7' };
+    await bindTerminalToSession(
+      'ses_live',
+      root,
+      resolveTerminalKeys({ env: pane, cwd: null, ppid: 0 }),
+    );
+    const tasks = await getTaskAccessor(root);
+    await tasks.setMetaValue('focus_state:ses_live', { currentTask: 'T9005' });
+    await add('O-1', 'Check T9005 before deployment');
+    vi.stubEnv('TMUX', pane.TMUX);
+    vi.stubEnv('TMUX_PANE', pane.TMUX_PANE);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-board');
+    vi.stubEnv('CODEX_THREAD_ID', undefined);
+
+    const db = getNativeTasksDb(root)!;
+    const snapshot = () => ({
+      bindings: db.prepare('SELECT * FROM session_terminal_bindings ORDER BY binding_key').all(),
+      sessions: db.prepare('SELECT * FROM tasks_sessions ORDER BY id').all(),
+    });
+    const before = snapshot();
+    const { board } = await computeFittedResumeBoard(root, { ...options, reconcile: false });
+    expect(board.taskMemory?.taskId).toBe('T9005');
+    expect(snapshot()).toEqual(before);
   });
 
   it('budgets decisions and lessons for a live focus outside the page and flags their status', async () => {
