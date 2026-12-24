@@ -2715,7 +2715,7 @@ export async function runKnowledgeDoctor(
         id: `supersede-declared:${pair.previousId}:${pair.successorId}`,
         projectId: coverage.projectId,
         affectedRecordIds: [pair.previousId, pair.successorId],
-        description: `Current decision ${pair.successorId} declares it ${pair.verb}s still-current decision ${pair.previousId} ("${pair.excerpt}"); supply verified source evidence for agent resolution.`,
+        description: `Current decision ${pair.successorId} says "${pair.excerpt}" while ${pair.previousId} is still current; supply verified source evidence for agent resolution.`,
         evidence: [
           {
             id: pair.previousId,
