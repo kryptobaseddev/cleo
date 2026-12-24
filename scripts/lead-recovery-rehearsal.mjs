@@ -29,6 +29,8 @@ const cli = resolve(dirname(script), '../packages/cleo/dist/cli/index.js');
 const oldHead = 'a'.repeat(40);
 const currentHead = 'b'.repeat(40);
 const pr = 3335;
+// Opening a multi-GB snapshot may include migrations on the first session start.
+const commandTimeoutMs = 360_000;
 
 /** Only accept a dated, unlinked backup as rehearsal input. */
 export function backupPath(source) {
@@ -66,7 +68,8 @@ function invoke(env, args, sessionId) {
     cwd: env.CLEO_ROOT,
     env: { ...env, CLEO_SESSION_ID: sessionId },
     encoding: 'utf8',
-    timeout: 180000,
+    timeout: commandTimeoutMs,
+    killSignal: 'SIGKILL',
     maxBuffer: 8 * 1024 * 1024,
   });
   let reply;
@@ -288,7 +291,7 @@ function writeScenario(env, mode, id) {
     env: { ...env, CLEO_SESSION_ID: key.writer },
     cwd: env.CLEO_ROOT,
     stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
-    timeout: 180000,
+    timeout: commandTimeoutMs,
     killSignal: 'SIGKILL',
   });
   if (child.error || child.signal !== 'SIGKILL' || child.output[3]?.toString() !== id)
@@ -299,7 +302,7 @@ function writeScenario(env, mode, id) {
 // This child owns only its own registered directory. A dropped IPC channel
 // also runs cleanup after SIGKILL of the caller. allocateScratch sweeps dead
 // owners on startup if the whole machine went down.
-async function guardScratch() {
+async function guardScratch(source) {
   const { allocateScratch, getCleoCacheDir, releaseScratch } = await import(
     '../packages/core/dist/paths.js'
   );
@@ -312,9 +315,39 @@ async function guardScratch() {
   );
   try {
     if (!process.connected) return;
-    const disconnected = once(process, 'disconnect');
-    process.send(root, () => {});
-    await disconnected;
+    if (!source) {
+      const disconnected = once(process, 'disconnect');
+      process.send(root, () => {});
+      await disconnected;
+      return;
+    }
+    // Keep the guard responsive while the worker waits synchronously for a CLI.
+    // Only signal the group this guard created, never a PID found by string matching.
+    const { killProcessGroup } = await import('../packages/core/dist/resources/safe-signal.js');
+    if (!process.connected) return;
+    const worker = fork(script, ['--fixture-run', source], {
+      cwd: root,
+      detached: true,
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      execArgv: [],
+    });
+    const stop = () => {
+      if (worker.exitCode === null && worker.signalCode === null && worker.pid)
+        killProcessGroup(worker.pid, 'SIGKILL');
+    };
+    process.once('disconnect', stop);
+    try {
+      let results;
+      worker.once('message', (rows) => {
+        results = rows;
+      });
+      const [code] = await once(worker, 'exit');
+      if (!process.connected) return;
+      if (code !== 0 || !Array.isArray(results)) throw Error('Rehearsal worker failed');
+      process.send(results, () => {});
+    } finally {
+      process.off('disconnect', stop);
+    }
   } finally {
     if (waitForSandboxProcesses(root)) releaseScratch(root);
     else process.exitCode = 1;
@@ -414,127 +447,135 @@ export function recoveredTaskStatus(key, anchors, mode) {
 /** Rehearse clean end and interrupted write on independent copies of one backup. */
 export async function rehearseLeadRecovery(path) {
   const source = backupPath(path);
-  const guard = fork(script, ['--fixture-scratch'], {
+  const guard = fork(script, ['--fixture-scratch', source], {
     detached: true,
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
     execArgv: [],
   });
-  const exited = once(guard, 'exit');
+  let results;
+  guard.once('message', (rows) => {
+    results = rows;
+  });
+  const [code] = await once(guard, 'exit');
+  if (code !== 0 || !Array.isArray(results)) throw Error('Rehearsal or sandbox cleanup failed');
+  return results;
+}
+
+async function runScenarios(source) {
+  const root = realpathSync(process.cwd());
+  const { readScratchRecord, getCleoCacheDir } = await import('../packages/core/dist/paths.js');
+  const owner = readScratchRecord(root + '.json');
+  if (
+    owner?.pid !== process.ppid ||
+    owner.owner !== 'cleo-lead' ||
+    owner.purpose !== 'drill' ||
+    !/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(root)) ||
+    dirname(root) !== realpathSync(join(getCleoCacheDir(), 'lead-rehearsals'))
+  )
+    throw Error('Invalid rehearsal worker directory');
   const results = [];
-  try {
-    const [root] = await Promise.race([
-      once(guard, 'message'),
-      exited.then(() => {
-        throw Error('Sandbox allocation failed');
-      }),
+  const seedDb = join(root, 'seed.db');
+  snapshotStore(source, seedDb);
+  for (const mode of ['clean', 'crash']) {
+    const base = join(root, mode),
+      project = join(base, 'copy');
+    const dir = join(project, '.cleo');
+    mkdirSync(dir, { recursive: true });
+    copyFileSync(seedDb, join(dir, 'cleo.db'), constants.COPYFILE_FICLONE);
+    mkdirSync(join(project, '.git'));
+    const id = 'drill-' + randomUUID();
+    const key = writeScenario(environment(join(base, 'writer'), project), mode, id);
+    const reader = environment(join(base, 'reader'), project);
+    const first = recover(reader);
+    const session = invoke(environment(join(base, 'audit'), project), [
+      'session',
+      'status',
+      '--session',
+      key.writer,
+    ]).data.session;
+    const stored = session?.session ?? session;
+    const resumed = invoke(reader, [
+      'resume',
+      '--no-prs',
+      '--no-mbx',
+      '--no-git-page',
+      '--limit',
+      '1',
     ]);
-    const seedDb = join(root, 'seed.db');
-    snapshotStore(source, seedDb);
-    for (const mode of ['clean', 'crash']) {
-      const base = join(root, mode),
-        project = join(base, 'copy');
-      const dir = join(project, '.cleo');
-      mkdirSync(dir, { recursive: true });
-      copyFileSync(seedDb, join(dir, 'cleo.db'), constants.COPYFILE_FICLONE);
-      mkdirSync(join(project, '.git'));
-      const id = 'drill-' + randomUUID();
-      const key = writeScenario(environment(join(base, 'writer'), project), mode, id);
-      const reader = environment(join(base, 'reader'), project);
-      const first = recover(reader);
-      const session = invoke(environment(join(base, 'audit'), project), [
-        'session',
-        'status',
-        '--session',
-        key.writer,
-      ]).data.session;
-      const stored = session?.session ?? session;
-      const resumed = invoke(reader, [
-        'resume',
-        '--no-prs',
-        '--no-mbx',
-        '--no-git-page',
-        '--limit',
+    const checks = scoreLeadRecovery(key, first.board, first.previous, false);
+    checks.taskStatus = recoveredTaskStatus(key, first.anchors, mode);
+    if (mode === 'crash') {
+      const after = invoke(reader, [
+        'show',
+        key.roots[3],
+        '--recent-notes',
         '1',
-      ]);
-      const checks = scoreLeadRecovery(key, first.board, first.previous, false);
-      checks.taskStatus = recoveredTaskStatus(key, first.anchors, mode);
-      if (mode === 'crash') {
-        const after = invoke(reader, [
-          'show',
-          key.roots[3],
-          '--recent-notes',
-          '1',
-          '--field',
-          '/data/task/notePage',
-        ]).data;
-        checks.rollback =
-          key.before.items?.length === 1 &&
-          key.before.items[0].includes(key.worker) &&
-          after.total === key.before.total &&
-          after.items?.[0] === key.before.items[0];
-      }
-      checks.writer =
-        stored?.id === key.writer && stored.status === (mode === 'clean' ? 'ended' : 'active');
-      checks.resume =
-        resumed.data.summary?.projectAnchors?.continuation?.latestNote?.lead?.cli ===
-        'cleo session board --lead';
-      const successor = invoke(reader, [
-        'session',
-        'start',
-        '--name',
-        'Successor',
-        '--agent',
-        'fixture-successor',
+        '--field',
+        '/data/task/notePage',
       ]).data;
-      const reopened = invoke(reader, ['session', 'board', '--lead', '--prs'], successor.id);
-      checks.reopened =
-        Boolean(successor.id) &&
-        successor.id !== key.writer &&
-        Object.values(scoreLeadRecovery(key, reopened.data, [], false)).every(Boolean);
-      invoke(reader, ['session', 'end', '--session', successor.id], successor.id);
-      results.push({
-        mode,
-        checks,
-        firstBytes: first.firstBytes,
-        firstMs: first.firstMs,
-        extraBytes: first.extraBytes,
-        resumeBytes: resumed.bytes,
-      });
-      const editor = environment(join(base, 'editor'), project);
-      const worker = invoke(editor, [
-        'session',
-        'start',
-        '--name',
-        'Later worker',
-        '--agent',
-        'fixture-worker',
-      ]).data;
-      const wraps = ['Wrap-up from a newer worker', 'Another update about a watcher'];
-      for (const note of wraps) invoke(editor, ['update', key.roots[2], '--note', note], worker.id);
-      invoke(editor, ['session', 'end', '--session', worker.id], worker.id);
-      services(project, id, currentHead);
-      const later = recover(environment(join(base, 'after'), project));
-      const changed = scoreLeadRecovery(key, later.board, later.previous, true);
-      changed.taskStatus = recoveredTaskStatus(key, later.anchors, mode);
-      changed.wrapUp =
-        later.previous.some((note) => note.includes(wraps[0])) &&
-        later.board.roots.some((row) => row.id === key.roots[2] && row.note?.includes(wraps[1]));
-      results.push({
-        mode: mode + '-drift',
-        checks: changed,
-        firstBytes: later.firstBytes,
-        firstMs: later.firstMs,
-        extraBytes: later.extraBytes,
-        listing: later.board.prCheck?.state,
-        omitted: later.board.prCheck?.headsOmitted === true,
-        directiveInFirstLoad: scoreLeadRecovery(key, later.board, [], true).directive,
-      });
+      checks.rollback =
+        key.before.items?.length === 1 &&
+        key.before.items[0].includes(key.worker) &&
+        after.total === key.before.total &&
+        after.items?.[0] === key.before.items[0];
     }
-  } finally {
-    if (guard.connected) guard.disconnect();
-    await exited;
+    checks.writer =
+      stored?.id === key.writer && stored.status === (mode === 'clean' ? 'ended' : 'active');
+    checks.resume =
+      resumed.data.summary?.projectAnchors?.continuation?.latestNote?.lead?.cli ===
+      'cleo session board --lead';
+    const successor = invoke(reader, [
+      'session',
+      'start',
+      '--name',
+      'Successor',
+      '--agent',
+      'fixture-successor',
+    ]).data;
+    const reopened = invoke(reader, ['session', 'board', '--lead', '--prs'], successor.id);
+    checks.reopened =
+      Boolean(successor.id) &&
+      successor.id !== key.writer &&
+      Object.values(scoreLeadRecovery(key, reopened.data, [], false)).every(Boolean);
+    invoke(reader, ['session', 'end', '--session', successor.id], successor.id);
+    results.push({
+      mode,
+      checks,
+      firstBytes: first.firstBytes,
+      firstMs: first.firstMs,
+      extraBytes: first.extraBytes,
+      resumeBytes: resumed.bytes,
+    });
+    const editor = environment(join(base, 'editor'), project);
+    const worker = invoke(editor, [
+      'session',
+      'start',
+      '--name',
+      'Later worker',
+      '--agent',
+      'fixture-worker',
+    ]).data;
+    const wraps = ['Wrap-up from a newer worker', 'Another update about a watcher'];
+    for (const note of wraps) invoke(editor, ['update', key.roots[2], '--note', note], worker.id);
+    invoke(editor, ['session', 'end', '--session', worker.id], worker.id);
+    services(project, id, currentHead);
+    const later = recover(environment(join(base, 'after'), project));
+    const changed = scoreLeadRecovery(key, later.board, later.previous, true);
+    changed.taskStatus = recoveredTaskStatus(key, later.anchors, mode);
+    changed.wrapUp =
+      later.previous.some((note) => note.includes(wraps[0])) &&
+      later.board.roots.some((row) => row.id === key.roots[2] && row.note?.includes(wraps[1]));
+    results.push({
+      mode: mode + '-drift',
+      checks: changed,
+      firstBytes: later.firstBytes,
+      firstMs: later.firstMs,
+      extraBytes: later.extraBytes,
+      listing: later.board.prCheck?.state,
+      omitted: later.board.prCheck?.headsOmitted === true,
+      directiveInFirstLoad: scoreLeadRecovery(key, later.board, [], true).directive,
+    });
   }
-  if (guard.exitCode !== 0) throw Error('Sandbox cleanup failed');
   return results;
 }
 
@@ -553,7 +594,9 @@ export function recoveryVerdict(results) {
 if (isMain(import.meta.url)) {
   const [arg, path, ...rest] = process.argv.slice(2);
   if (arg === '--fixture-scratch' && process.send) {
-    await guardScratch();
+    await guardScratch(path);
+  } else if (arg === '--fixture-run' && process.send) {
+    process.send(await runScenarios(backupPath(path)));
   } else if (arg === '--fixture-writer') {
     await writerProcess(path, rest[0]);
   } else {

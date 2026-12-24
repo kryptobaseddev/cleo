@@ -1,9 +1,10 @@
-import { fork } from 'node:child_process';
+import { execFileSync, fork } from 'node:child_process';
 import { once } from 'node:events';
 import {
   existsSync,
   linkSync,
   mkdtempSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -70,6 +71,63 @@ if (snapshot) {
     }
   }, 60_000);
 
+  it('reaps the active CLI and store when only the rehearsal parent is killed', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'lead-parent-kill-')));
+    const parent = fork(
+      new URL('../lead-recovery-rehearsal.mjs', import.meta.url),
+      ['--snapshot', snapshot],
+      {
+        env: sandboxEnvironment(base),
+        execArgv: [],
+      },
+    );
+    const exited = once(parent, 'exit');
+    // Only follow children of our own fork. No process is signalled by name.
+    const processes = () =>
+      execFileSync('ps', ['-Aww', '-o', 'pid=,ppid=,command='], {
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+      })
+        .trim()
+        .split('\n')
+        .map((line) => line.trim().split(/\s+/));
+    try {
+      let chain;
+      await expect
+        .poll(
+          () => {
+            if (parent.exitCode !== null || parent.signalCode)
+              throw Error('Rehearsal exited before session start');
+            const rows = processes();
+            const child = (pid) => rows.find((row) => row[1] === pid);
+            const guard = child(String(parent.pid));
+            const worker = child(guard?.[0]);
+            const cli = child(worker?.[0]);
+            if (!cli?.join(' ').includes('session start --name Rehearsal writer')) return false;
+            chain = [guard[0], worker[0], cli[0]];
+            return true;
+          },
+          { timeout: 360_000, interval: 100 },
+        )
+        .toBe(true);
+      const copy = readdirSync(base, { recursive: true }).find((path) => path.endsWith('/seed.db'));
+      expect(copy).toBeTruthy();
+      const root = join(base, copy, '..');
+      expect(existsSync(join(root, 'clean', 'copy', '.cleo', 'cleo.db'))).toBe(true);
+      parent.kill('SIGKILL');
+      expect((await exited)[1]).toBe('SIGKILL');
+      await expect
+        .poll(() => processes().some((row) => chain.includes(row[0])), { timeout: 30_000 })
+        .toBe(false);
+      expect(existsSync(root)).toBe(false);
+      expect(existsSync(root + '.json')).toBe(false);
+    } finally {
+      if (parent.exitCode === null && !parent.signalCode) parent.kill('SIGKILL');
+      await exited;
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 420_000);
+
   it('checks all four recovery views against the built CLI', async () => {
     const results = await rehearseLeadRecovery(snapshot);
     console.log(JSON.stringify({ results }));
@@ -87,7 +145,8 @@ if (snapshot) {
       if (row.mode.endsWith('-drift')) expect(row.checks.wrapUp).toBe(true);
       expect(Object.values(row.checks).every(Boolean)).toBe(true);
     }
-  }, 900_000);
+    expect(recoveryVerdict(results)).toEqual({ passed: true, recovered: true });
+  }, 1_500_000);
 }
 
 const key = {
