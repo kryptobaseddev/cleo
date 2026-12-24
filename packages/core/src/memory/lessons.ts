@@ -15,6 +15,8 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '../errors.js';
 
 /** Longest one-line rule a lesson title may hold. */
 export const LESSON_RULE_MAX = 200;
@@ -100,6 +102,107 @@ function readLessons(db: DatabaseSync, scope: 'project' | 'global', limit: numbe
     }));
 }
 
+/** The project brain's native handle. */
+async function projectBrain(projectRoot: string): Promise<DatabaseSync> {
+  const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
+  await getBrainDb(projectRoot);
+  const db = getBrainNativeDb(projectRoot);
+  // @sync-invariant none:local-only an unopened local store refuses the operation
+  if (!db) throw new Error('BRAIN database unavailable while reading lessons');
+  return db;
+}
+
+/** The main brain's native handle. */
+async function globalBrain(): Promise<DatabaseSync> {
+  const { getDualScopeNativeDb, openDualScopeDb } = await import('../store/dual-scope-db.js');
+  return getDualScopeNativeDb(await openDualScopeDb('global'));
+}
+
+/**
+ * Find the store holding a current lesson (T15658), the project brain first.
+ *
+ * @param projectRoot - Project whose brain is searched.
+ * @param id - Lesson id.
+ * @param scope - Search only this store.
+ * @returns The store the lesson lives in.
+ * @throws CleoError `E_NOT_FOUND` when no store holds such a lesson, or
+ *   `E_LESSON_RETIRED` when it is no longer current.
+ */
+export async function requireCurrentLesson(
+  projectRoot: string,
+  id: string,
+  scope?: 'project' | 'global',
+): Promise<'project' | 'global'> {
+  const stores = scope ? [scope] : (['project', 'global'] as const);
+  for (const store of stores) {
+    const db = store === 'project' ? await projectBrain(projectRoot) : await globalBrain();
+    const row = db
+      .prepare("SELECT * FROM main.brain_observations WHERE id = ? AND type = 'lesson'")
+      .get(id);
+    if (!row) continue;
+    if (row.invalid_at === null) return store;
+    // @sync-invariant none:input-shape a stale lesson id is refused before any write
+    throw lessonRetiredError(id, row.superseded_by);
+  }
+  // @sync-invariant none:input-shape an unknown lesson id is refused before any write
+  throw new CleoError(
+    ExitCode.NOT_FOUND,
+    `Lesson not found in the ${scope ?? 'project or global'} store: ${id}`,
+    { codeName: 'E_NOT_FOUND', fix: 'cleo memory lessons --limit 200' },
+  );
+}
+
+/** The refusal for a lesson that is no longer current, naming its replacement when known. */
+function lessonRetiredError(id: string, successor?: unknown): CleoError {
+  // @sync-invariant none:input-shape a stale lesson id is refused before any write
+  return new CleoError(
+    ExitCode.VERSION_CONFLICT,
+    typeof successor === 'string'
+      ? `Lesson ${id} was already replaced by ${successor}`
+      : `Lesson ${id} is already retired`,
+    {
+      codeName: 'E_LESSON_RETIRED',
+      fix: typeof successor === 'string' ? `cleo memory fetch ${successor}` : 'cleo memory lessons',
+    },
+  );
+}
+
+/**
+ * Retire a current lesson, keeping its row as history (T15658). A project
+ * lesson with a successor points at it and hands over its citations; the main
+ * brain's table has no successor column, so there the link is the successor's
+ * `provenance_chain`.
+ *
+ * @param projectRoot - Project whose brain holds a project lesson.
+ * @param id - Lesson id.
+ * @param scope - Store the lesson lives in, from {@link requireCurrentLesson}.
+ * @param successorId - The lesson that replaces it, if any.
+ * @returns When it was retired.
+ * @throws CleoError `E_LESSON_RETIRED` when another writer retired it first.
+ */
+export async function retireLesson(
+  projectRoot: string,
+  id: string,
+  scope: 'project' | 'global',
+  successorId?: string,
+): Promise<string> {
+  const store = await import('../store/memory-accessor.js');
+  const at = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  let retired: number;
+  if (scope === 'global') {
+    retired = (await store.setGlobalInvalidAtWhere('observations', [id], at, null)).length;
+  } else if (successorId) {
+    const db = await projectBrain(projectRoot);
+    retired = store.supersedeObservationsNative(db, [{ id, survivorId: successorId }], at).length;
+  } else {
+    const accessor = await store.getBrainAccessor(projectRoot);
+    retired = (await accessor.setInvalidAtWhere('observations', [id], at, null)).length;
+  }
+  // @sync-invariant none:input-shape a lesson another writer retired first is refused; nothing changed
+  if (retired === 0) throw lessonRetiredError(id);
+  return at;
+}
+
 /**
  * List current lessons, newest first, from the project brain, the global
  * (main) brain, or both.
@@ -135,24 +238,11 @@ export async function listLessons(
   if (scope !== 'global') {
     readers.push([
       'project',
-      async () => {
-        const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
-        await getBrainDb(projectRoot);
-        const db = getBrainNativeDb(projectRoot);
-        // @sync-invariant none:local-only a read that cannot open the brain writes nothing
-        if (!db) throw new Error('BRAIN database unavailable while listing lessons');
-        return readLessons(db, 'project', limit);
-      },
+      async () => readLessons(await projectBrain(projectRoot), 'project', limit),
     ]);
   }
   if (scope !== 'project') {
-    readers.push([
-      'global',
-      async () => {
-        const { getDualScopeNativeDb, openDualScopeDb } = await import('../store/dual-scope-db.js');
-        return readLessons(getDualScopeNativeDb(await openDualScopeDb('global')), 'global', limit);
-      },
-    ]);
+    readers.push(['global', async () => readLessons(await globalBrain(), 'global', limit)]);
   }
   const lessons: LessonEntry[] = [];
   const errors: Array<['project' | 'global', Error]> = [];
