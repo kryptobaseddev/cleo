@@ -1075,7 +1075,7 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
       (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
     suffix &&
     ((compact && suffix === '}') ||
-      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?(?:,"rootNotes":\{[^{}]*\})?\}$/.test(
+      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?(?:,"rootNotes":\{[^{}]*\})?(?:,"unverified":true)?\}$/.test(
         suffix,
       )) &&
     !more.length
