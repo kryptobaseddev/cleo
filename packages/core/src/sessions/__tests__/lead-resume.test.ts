@@ -802,7 +802,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it('T15643: jobs leave every STOP, the partial state and the cursors as they are without jobs', async () => {
     const { registerBackgroundJob, BACKGROUND_JOBS_FILE } = await import('../background-jobs.js');
-    const registry = join(root, '.cleo', BACKGROUND_JOBS_FILE);
+    const registry = join(root, BACKGROUND_JOBS_FILE);
     const evidence = async () => {
       const view = await read();
       const board = await readResumeLead(root, false, true);
