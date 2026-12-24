@@ -2114,7 +2114,15 @@ async function readContinuity(
   });
   const notes: ResumeSessionNote[] = [];
   const activity = new Map<string, ResumeSessionNote>();
-  for (const { session, handoff, note, continuation, hint, recoveredActivity } of rows) {
+  for (const {
+    session,
+    handoff,
+    note,
+    continuation,
+    hint,
+    recoveredActivity,
+    generatedContinuation,
+  } of rows) {
     if (!note && !continuation && !hint) continue;
     const entry: ResumeSessionNote = {
       ...marker(session),
@@ -2125,6 +2133,7 @@ async function readContinuity(
       note,
       continuation,
       ...(recoveredActivity && { recoveredActivity: true }),
+      ...(generatedContinuation && { generatedContinuation: true }),
       ...(hint && !continuation?.nextActions.length && { nextAction: hint }),
       ...((hint || continuation?.nextActions.length) && { actionPrStatus: 'unknown' as const }),
     };

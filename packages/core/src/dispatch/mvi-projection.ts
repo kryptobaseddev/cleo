@@ -979,6 +979,7 @@ function projectHandoffRead(root: Record<string, unknown>) {
     if (!isRecord(row)) continue;
     if (scope['type'] === 'epic' && row['key'] !== `epic:${epic}`) continue;
     const sessionId = row['sessionId'];
+    if (row['generatedContinuation'] === true) continue;
     const saved = row['continuation'];
     if (
       !written(row['nextAction']) &&

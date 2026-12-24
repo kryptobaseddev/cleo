@@ -307,6 +307,83 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       );
     };
 
+    it('T15615 keeps ordered steps before 25 newer generated claim actions in all three views', async () => {
+      const accessor = await getTaskAccessor(root);
+      const scope = { type: 'epic', rootTaskId: 'T800', epicId: 'T800' } as const;
+      const steps = ['Check the pending review', 'Verify the owner hold'];
+      await accessor.upsertSingleSession(
+        closed(
+          0,
+          {
+            lastTask: 'T801',
+            continuation: { nextActions: steps },
+            orphan: undefined,
+          },
+          { scope },
+        ),
+      );
+      for (let i = 1; i <= 25; i++) {
+        const id = 'T' + (900 + i);
+        const action = 'continue ' + id + ' (task): cleo claim adopt ses_event' + i;
+        const at = new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString();
+        await accessor.upsertSingleSession(
+          closed(
+            i,
+            {
+              orphan: { reason: 'harness-gone', closedAt: at, claims: [id] },
+              lastTask: id,
+              generatedContinuation: true,
+              nextAction: action,
+              continuation: { nextActions: [action], prHeads: ['#41@aaaaaaa'] },
+            },
+            { agentIdentifier: 'worker-' + i },
+          ),
+        );
+      }
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      const full = await getProjectHandoff(root, undefined, true);
+      for (const view of [board.continuity, board.projectHandoff.workstreams, full.workstreams]) {
+        expect(view).toContainEqual(
+          expect.objectContaining({
+            epicId: 'T800',
+            continuation: expect.objectContaining({ nextActions: steps }),
+          }),
+        );
+        expect(view).toContainEqual(
+          expect.objectContaining({
+            generatedContinuation: true,
+            continuation: expect.objectContaining({
+              nextActions: [expect.stringContaining('cleo claim adopt')],
+            }),
+          }),
+        );
+      }
+      expect(board.projectHandoff.cut).toMatchObject({ instructions: 0, holds: 0 });
+      expect(full.history?.filter((row) => row.generatedContinuation)).toHaveLength(25);
+    });
+
+    it('T15615 keeps distinct unscoped HOLDs ahead of 22 task notes without promoting repeated copies', async () => {
+      const accessor = await getTaskAccessor(root);
+      const plain = { orphan: undefined, continuation: undefined, openBlockers: [] };
+      const holds = ['HOLD until release approval', 'HOLD: wait for inventory'];
+      for (let i = 0; i < 8; i++)
+        await accessor.upsertSingleSession(closed(i, { ...plain, note: holds[i === 0 ? 0 : 1] }));
+      for (let i = 8; i < 30; i++)
+        await accessor.upsertSingleSession(
+          closed(i, { ...plain, lastTask: 'T' + (600 + i), note: 'Updated ' + i }),
+        );
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const view of [
+        board.continuity,
+        board.projectHandoff.workstreams,
+        (await getProjectHandoff(root)).workstreams,
+      ]) {
+        expect(view.map((row) => row.note)).toEqual(expect.arrayContaining(holds));
+        expect(view.filter((row) => row.note === holds[1])).toHaveLength(1);
+        expect(view.some((row) => row.note === 'Updated 29')).toBe(true);
+      }
+    });
+
     it('preserves epic instructions and an unattributed task hold through newer activity', async () => {
       const accessor = await getTaskAccessor(root);
       const scope = { type: 'epic', rootTaskId: 'T900', epicId: 'T900' } as const;
