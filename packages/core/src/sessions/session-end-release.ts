@@ -24,7 +24,13 @@ const MAILBOX_CLI: Readonly<Record<string, string>> = {
 };
 
 /** The part of the AgentMBX adapter a session end needs. */
-export type MailboxReleasePort = Pick<AgentMbxClient, 'status' | 'release'>;
+export interface MailboxReleasePort extends Pick<AgentMbxClient, 'status'> {
+  /** Release what `session` holds; `expectedName` must be the released mailbox (T15651). */
+  release(
+    session: Parameters<AgentMbxClient['release']>[0],
+    expectedName?: string,
+  ): ReturnType<AgentMbxClient['release']>;
+}
 
 /** How a caller can still end a session when AgentMBX itself is broken. */
 const mailboxFix = (sessionId: string): string =>
@@ -81,7 +87,7 @@ export async function releaseSessionMailbox(
   // The adapter owns what a genuine release receipt is (T15651): anything
   // pending, mismatched, detach-only or co-used comes back as a failure. One
   // that took effect anyway is found free by the rerun.
-  const released = await client.release(holder);
+  const released = await client.release(holder, name);
   // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
   if (!released.ok) throw refuse(`${name} was not released: ${released.warning}`);
   const after = await client.status(holder);

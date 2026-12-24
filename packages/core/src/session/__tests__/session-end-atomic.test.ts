@@ -77,7 +77,8 @@ function mailbox(answer: 'ok' | 'refused', frees: boolean): MailboxReleasePort {
       expect(s).toEqual({ cli: 'claude', session: HARNESS });
       return { ok: true, value: status() };
     },
-    release: async () => {
+    release: async (s, expectedName) => {
+      expect([s, expectedName]).toEqual([{ cli: 'claude', session: HARNESS }, 'probe-lead']);
       if (frees) name = null;
       return answer === 'ok'
         ? { ok: true, value: status() }
