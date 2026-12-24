@@ -566,7 +566,7 @@
     "STABILITY.md"
   ],
   "devDependencies": {
-    "@cleocode/goal": "^0.14.3",
+    "@cleocode/goal": "^0.14.5",
     "@cleocode/utils": "workspace:*",
     "@hey-api/openapi-ts": "0.98.2",
     "@types/node-cron": "^3.0.11",
