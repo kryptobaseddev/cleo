@@ -17,7 +17,7 @@
  *   tasks_session_handoff_entries · tasks_task_work_history ·
  *   tasks_task_acceptance_criteria_history · tasks_external_task_links ·
  *   tasks_task_operation_results · tasks_rpc_grant_usage ·
- *   tasks_task_claim_reservations · tasks_task_v1_outbox.
+ *   tasks_task_claim_reservations · tasks_task_v1_outbox · tasks_lead_records.
  * (The `tasks_task_labels` junction was authored in batch 2.)
  *
  * ## E10 §3 — booleans
@@ -555,6 +555,40 @@ export const taskV1Outbox = sqliteTable(
       table.seq,
     ),
     index('idx_tasks_task_v1_outbox_pending').on(table.sender, table.sentMessageId, table.seq),
+  ],
+);
+
+/**
+ * `tasks_lead_records` — append-only lead intent (T15642). A row is never updated:
+ * a replacement or a retirement is a new row naming the one it `supersedes`.
+ */
+export const leadRecords = sqliteTable(
+  'tasks_lead_records',
+  {
+    /** UUIDv7, unique across devices. */
+    id: text('id').primaryKey(),
+    /** `directive` or `retire`. Readers ignore kinds they do not know. */
+    kind: text('kind').notNull(),
+    /** Root task the record belongs to; null for a project-wide record. */
+    taskId: text('task_id').references(() => tasksTasks.id, { onDelete: 'set null' }),
+    /** Kind-specific JSON (TEXT per JSON audit). */
+    bodyJson: text('body_json').notNull(),
+    /** Id of the record this one replaces or retires. */
+    supersedes: text('supersedes'),
+    /** Session that wrote it. Soft: a session that never syncs must not hold the row back. */
+    sessionId: text('session_id'),
+    /** Agent that wrote it, when known. */
+    agent: text('agent'),
+    /** Lead seat epoch at write time; null until the seat is fenced (T15649). */
+    officeEpoch: integer('office_epoch'),
+    /** ISO-8601 write instant. */
+    createdAt: text('created_at').notNull(),
+    /** Natural row identity over id. */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_lead_records_task_id').on(table.taskId),
+    uniqueIndex('uq_tasks_lead_records_uid').on(table.uid),
   ],
 );
 
