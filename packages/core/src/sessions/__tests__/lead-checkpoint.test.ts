@@ -666,6 +666,61 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
   });
 
+  it('T15702 charges the action once, so the refused lengths now save and stay on the board', async () => {
+    for (const length of [3814, 3815, 4158]) {
+      const action = 'Check PR #430. '.padEnd(length, 'x');
+      await saveAction(action);
+      const board = await readResumeLead(env.tempDir, false);
+      expect(board.handoff).toMatchObject({ success: true, data: { savedNextAction: action } });
+      expect(board.recheckCursor).toMatch(/^lead\./);
+      expect((await readLeadCrashCheckpoint(env.tempDir))?.intent?.savedNextAction).toBe(action);
+    }
+  });
+
+  it('T15702 refuses one byte over the limit by size, and shows the largest action in full', async () => {
+    const notesOf = async () => (await env.accessor.loadSingleTask('T1'))?.notes ?? [];
+    await saveAction('x');
+    const stored = (await notesOf()).at(-1)?.replace(/^.*? UTC: /, '');
+    const largest = 5120 - Buffer.byteLength(JSON.stringify(stored)) + 1;
+    await saveAction('x'.repeat(largest));
+    const board = await readResumeLead(env.tempDir, false);
+    expect(board.handoff).toMatchObject({
+      success: true,
+      data: { savedNextAction: 'x'.repeat(largest) },
+    });
+    expect(board.recheckCursor).toMatch(/^lead\./);
+    const before = await notesOf();
+    await expect(saveAction('x'.repeat(largest + 1))).rejects.toMatchObject({
+      codeName: 'E_CHECKPOINT_TOO_LARGE',
+      message: expect.stringContaining('5121 bytes and the limit is 5120'),
+      fix: expect.stringContaining('cleo update T1 --note'),
+      details: { bytes: 5121, limitBytes: 5120 },
+    });
+    expect(await notesOf()).toEqual(before);
+  });
+
+  it('T15702 binds one of several open links and names them when the PR is not linked', async () => {
+    for (const prNumber of [431, 432])
+      await linkTaskPr(
+        env.tempDir,
+        { taskId: 'T2', prNumber },
+        { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+      );
+    await saveAction('Merge PR #430');
+    expect((await readLeadCrashCheckpoint(env.tempDir))?.intent?.savedNextAction).toBe(
+      'Merge PR #430',
+    );
+    const refused = updateTask(
+      { taskId: 'T1', notes: 'Merge PR #433', checkpointPr: 433 },
+      env.tempDir,
+      env.accessor,
+    );
+    await expect(refused).rejects.toMatchObject({
+      message: expect.stringMatching(/(?=.*#430 on T2)(?=.*#431 on T2)(?=.*#432 on T2)/),
+      fix: expect.stringContaining('cleo review link 433 --task T2'),
+    });
+  });
+
   it('skips a contended refresh without waiting for the competing write lock', async () => {
     await updateTask(
       { taskId: 'T1', notes: 'Merge PR #430', checkpointPr: 430 },

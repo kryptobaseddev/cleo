@@ -760,14 +760,16 @@ export async function prepareLeadCheckpoint(
   const continuation = a.continuation?.task?.id;
   const { CleoError } = await import('../errors.js');
   const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
-  const refuse = (reason: string): never => {
+  const refuse = (reason: string, fix?: string): never => {
     const ids = sources ? [...sources.notes.keys()].filter((id) => id !== continuation) : [];
     // @sync-invariant none:input-shape Refuse before appending a checkpoint.
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `Cannot bind the checkpoint to PR #${input.checkpointPr} on ${input.taskId}. Eligible roots: ${ids.join(', ') || 'none'}. ${reason}`,
       {
-        fix: 'Save on the continuation with a single current open review link on a separate eligible root.',
+        fix:
+          fix ??
+          'Save on the continuation with a single current open review link on a separate eligible root.',
       },
     );
   };
