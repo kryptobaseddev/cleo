@@ -215,6 +215,7 @@ function services(bin, head, online) {
       authoritative: true,
       heartbeat_age_s: 1,
       stale_after_s: 600,
+      session: { cli: 'claude', session_id: 'fixture-lead-session' },
     },
   };
   install(
@@ -273,7 +274,12 @@ function seed(env) {
   note(work, assignment + '\n' + job);
   note(inbox, mail + '\n' + stop);
   note(progress, goal + '\nReview pending');
-  run('update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop);
+  // Only the project lead saves a checkpoint: the harness session AgentMBX names.
+  invoke(
+    { ...env, CLAUDE_CODE_SESSION_ID: 'fixture-lead-session' },
+    ['update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop],
+    session,
+  );
   run('session', 'end', '--session', session, '--note', stop);
   return expected(roots);
 }

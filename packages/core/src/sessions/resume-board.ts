@@ -56,6 +56,7 @@ import type {
 } from '@cleocode/contracts';
 import type {
   ResumeLeadCheckpoint,
+  ResumeLeadCheckpointAge,
   ResumeLeadHandoff,
   ResumeLeadOmission,
   ResumeLeadQueueRead,
@@ -776,14 +777,16 @@ export async function prepareLeadCheckpoint(
   const continuation = a.continuation?.task?.id;
   const { CleoError } = await import('../errors.js');
   const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
-  const refuse = (reason: string): never => {
+  const refuse = (reason: string, fix?: string): never => {
     const ids = sources ? [...sources.notes.keys()].filter((id) => id !== continuation) : [];
     // @sync-invariant none:input-shape Refuse before appending a checkpoint.
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `Cannot bind the checkpoint to PR #${input.checkpointPr} on ${input.taskId}. Eligible roots: ${ids.join(', ') || 'none'}. ${reason}`,
       {
-        fix: 'Save on the continuation with a single current open review link on a separate eligible root.',
+        fix:
+          fix ??
+          'Save on the continuation with a single current open review link on a separate eligible root.',
       },
     );
   };
@@ -809,6 +812,8 @@ export async function prepareLeadCheckpoint(
 /**
  * Opt-in passive lead view. One bounded read of declared roots, never a guess
  * from titles, the newest worker or mailbox text. No recovery or transfers.
+ * The crash checkpoint fills only the room the handoff, notes and cursor leave,
+ * and never repeats an action they already show.
  * @internal
  * @task T15426
  */
@@ -819,7 +824,33 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ) {
-  return (await readLeadBoard(projectRoot, mbx, prs, compact, refresh)).board;
+  const { board } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
+  const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow()));
+  if (!saved) return board;
+  const { recovery, ...age } = saved;
+  let checkpointAge: ResumeLeadCheckpointAge = saved;
+  if ('intent' in recovery && recovery.intent && 'savedNextAction' in recovery.intent) {
+    // A full checkpoint trims its action, so compare what it kept.
+    const kept = recovery.intent.savedNextAction.replace(/…$/, '');
+    const quoted = JSON.stringify(kept).slice(0, -1);
+    const shownAt =
+      board.handoff.success && board.handoff.data.savedNextAction.startsWith(kept)
+        ? ('/handoff/data' as const)
+        : board.roots.some((row) => row.note?.includes(quoted))
+          ? ('/roots' as const)
+          : null;
+    if (shownAt) checkpointAge = { ...age, recovery: { ...recovery, intent: { shownAt } } };
+  }
+  // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
+  const limit =
+    leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    ) - 144;
+  for (const entry of [checkpointAge, { ...age, recovery: { read: recovery.read } }]) {
+    const placed = { ...board, checkpointAge: entry };
+    if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
+  }
+  return board;
 }
 
 /** The passive lead view with the uncut sources behind it, for a caller that fits them itself. */
@@ -1914,6 +1945,55 @@ export async function computeLeadContinuity(
 }
 
 /** Whole-store counts and classified open counts, plus project-owned source references. */
+async function readLeadCheckpointAge(
+  projectRoot: string,
+  nowMs: number,
+): Promise<ResumeSummary['leadCheckpoint']> {
+  const stored = await (await getTaskAccessor(projectRoot)).getMetaValue<unknown>(
+    'lead_checkpoint',
+  );
+  if (stored === null) return undefined;
+  const checkpoint = await (await import('./lead-checkpoint.js')).readLeadCrashCheckpoint(
+    projectRoot,
+    nowMs,
+  );
+  if (!checkpoint) return undefined;
+  return {
+    at: checkpoint.at,
+    minutes: checkpoint.ageMinutes,
+    text: checkpoint.ageText,
+    freshness: checkpoint.freshness,
+    externalAt: checkpoint.externalAt,
+    externalMinutes: checkpoint.externalAgeMinutes,
+    externalText: checkpoint.externalAgeText,
+    ...(checkpoint.transfer && { transfer: checkpoint.transfer }),
+    recovery: {
+      read: 'cleo session board --lead --crash-checkpoint' as const,
+      intent: checkpoint.intent
+        ? {
+            savedNextAction: checkpoint.intent.savedNextAction,
+            blockers: checkpoint.intent.blockers,
+          }
+        : null,
+      tasks: checkpoint.tasks.slice(0, 3).map((task) => task.id),
+      prs: checkpoint.prs.slice(0, 3).map((pr) => pr.number),
+      workers: checkpoint.workers.slice(0, 3).map((worker) => worker.recordId),
+      jobs: checkpoint.jobs.slice(0, 3).map((job) => job.id),
+      mail: checkpoint.mail.slice(0, 3),
+      openPrHeads: checkpoint.openPrHeads.slice(0, 3),
+      available: {
+        tasks: checkpoint.tasks.length,
+        prs: checkpoint.prs.length,
+        workers: checkpoint.workers.length,
+        jobs: checkpoint.jobs.length,
+        mail: checkpoint.mail.length,
+        openPrHeads: checkpoint.openPrHeads.length,
+      },
+      omitted: checkpoint.omitted,
+    },
+  };
+}
+
 async function summarize(
   projectRoot: string,
   db: DatabaseSync,
@@ -1940,6 +2020,7 @@ async function summarize(
     totals.all += n;
   }
   return {
+    leadCheckpoint: await readLeadCheckpointAge(projectRoot, Date.parse(now)),
     projectAnchors: await readProjectAnchors(projectRoot, db, now),
     totals,
     open,

@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
+import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
@@ -286,6 +287,45 @@ describe('who may start a goal (D001)', () => {
     expect(await startAs(ROOT)).toMatchObject({
       success: true,
       data: { actor: { role: 'orchestrator' }, delegation: { kind: 'agent-role' } },
+    });
+  });
+
+  it('the verified project lead starts without a declared role, and its child does not', async () => {
+    const state = {
+      key: 'goal-project',
+      epoch: 1,
+      state: 'live',
+      evidence: null,
+      head: {
+        agent: 'the-lead',
+        host: 'box',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'gemini', session_id: HARNESS },
+      },
+    };
+    writeFileSync(
+      join(root, '.cleo', 'project.json'),
+      formatProjectManifest({ schemaVersion: 1, id: 'goal-project', name: 'Goal fixture' }),
+    );
+    writeFileSync(join(root, 'agentmbx'), `#!/bin/sh\necho '${JSON.stringify(state)}'\n`, {
+      mode: 0o755,
+    });
+    vi.stubEnv('CLEO_AGENTMBX_BIN', join(root, 'agentmbx'));
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    await seed('ses_child', undefined, undefined, { parentSessionId: ROOT });
+    await expectRefused('ses_child', 'cleo');
+    expect(await startAs(ROOT)).toMatchObject({
+      success: true,
+      data: { actor: { sessionId: ROOT, role: 'lead' }, delegation: { kind: 'project-lead' } },
     });
   });
 

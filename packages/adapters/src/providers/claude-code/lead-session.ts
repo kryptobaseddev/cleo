@@ -100,6 +100,8 @@ export interface LeadBinaries {
  * - `SessionStart` deletes the MCP config file: Claude Code has read it, and
  *   it may hold the mbx server's env secrets. It then requests passive lead
  *   evidence from the resolved Cleo binary before the first response.
+ * - `Stop` refreshes the lead's crash checkpoint at each turn end, in the
+ *   background so it never delays the turn (T15649).
  * - `SessionEnd` removes the spawn's temp directory, ends the lead's CLEO
  *   session (releasing its epic claim) and releases the lead mailbox held
  *   for this session. A lead killed before its hooks run is reaped by the
@@ -131,9 +133,13 @@ export function leadSessionSettings(input: {
     );
   }
   const hook = (command: string) => [{ hooks: [{ type: 'command', command }] }];
+  const refresh = input.binaries.cleo
+    ? `CLEO_AGENT_ROLE=lead ${shellQuote(input.binaries.cleo)} hook stop --provider claude-code --refresh-lead-checkpoint </dev/null >/dev/null 2>&1 &`
+    : null;
   return JSON.stringify({
     hooks: {
       SessionStart: hook(start.join(' && ')),
+      ...(refresh && { Stop: hook(refresh) }),
       SessionEnd: hook(`${end.join('; ')}; true`),
     },
   });

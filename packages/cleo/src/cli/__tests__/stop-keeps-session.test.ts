@@ -111,4 +111,26 @@ describe('a turn end keeps the bound session (T13962)', () => {
     );
     expect(added.task.id).toMatch(/^T\d+$/);
   });
+
+  it('refreshes a terminal-bound lead without CLEO_SESSION_ID', async () => {
+    const started = await sessionStart(project, {
+      scope: 'global',
+      name: 't15649-terminal-lead',
+      agentHandle: 't15649-terminal-lead',
+    });
+    const id = started.data?.id ?? '';
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    const writeStderr = vi.fn();
+    const io: HookIo = {
+      readStdin: async () => '',
+      writeStdout: () => {},
+      writeStderr,
+      env: { ...TERMINAL, CLEO_AGENTMBX_DISABLE: '1' },
+      cwd: project,
+    };
+    expect(await runHookCli(['stop', '--refresh-lead-checkpoint'], io)).toBe(0);
+    const { readLeadCrashCheckpoint } = await import('@cleocode/core/sessions/lead-checkpoint.js');
+    expect(await readLeadCrashCheckpoint(project)).toMatchObject({ sessionId: id, intent: null });
+    expect(writeStderr).not.toHaveBeenCalled();
+  });
 });

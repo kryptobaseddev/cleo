@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.15.0
+  version: 1.16.0
   tier: core
   install: harness
   covers:
@@ -34,6 +34,16 @@ Wait for a confirmed end before replacing that lead.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
+Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
+reports its age and `checkpointAge.recovery` previews saved intent, work and mail.
+Use `cleo session board --lead --crash-checkpoint` for every saved item and exact
+expansion commands. Age is not death proof, and the snapshot never authorizes takeover.
+Only the verified project lead (the `board --lead` incumbent) writes the checkpoint. An epic
+lead never does, whatever `CLEO_AGENT_ROLE` says. It passes to the next lead once the holder's
+session ended or its process is proven dead: `transfer` records from, to, reason and time,
+and `--crash-checkpoint --cursor previous` reads the old holder's last checkpoint. A live
+or unproven holder refuses, and the refused note stays in your own session's notes.
+`dirty: true` means a later change is not saved yet; the next turn end saves it.
 
 Orca lead admission records the verified owner terminal and guarded shell PID
 before releasing the first turn. The shell must be Orca's reported process or
