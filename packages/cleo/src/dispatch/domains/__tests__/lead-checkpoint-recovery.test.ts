@@ -271,6 +271,32 @@ esac
       const page = cli(['session', 'board', '--lead', '--cursor', 'holds.first']);
       expect(page).toMatchObject({ holds: recentSessionHolds, nextCursor: null });
       expect((await read('holds.first')).data).toEqual(page);
+      const binary = join(root, 'agentmbx');
+      const observation = {
+        key: projectId,
+        state: 'live',
+        epoch: 1,
+        evidence: null,
+        head: {
+          agent: 'fixture-lead',
+          host: 'fixture',
+          kind: 'owner',
+          authority: 'owner',
+          exp: '2099-01-01T00:00:00.000Z',
+        },
+        liveness: {
+          scope: 'native',
+          state: 'active',
+          authoritative: true,
+          heartbeat_age_s: 1,
+          stale_after_s: 600,
+        },
+      };
+      writeFileSync(
+        binary,
+        `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
+        { mode: 0o700 },
+      );
       for (const provider of ['claude-code', 'codex']) {
         const hook = spawnSync(
           process.execPath,
@@ -290,7 +316,8 @@ esac
               HOME: home,
               CLEO_HOME: home,
               CLEO_AGENT_ROLE: 'lead',
-              CLEO_AGENTMBX_DISABLE: '1',
+              CLEO_AGENTMBX_BIN: binary,
+              CLEO_AGENTMBX_DISABLE: provider === 'codex' ? '0' : '1',
               CLEO_DISABLE_AUTO_SYNC: '1',
               CLEO_DAEMON_DISABLE: '1',
               CLEO_WARM: '0',
@@ -310,7 +337,12 @@ esac
         const line = context.split('\n').find((row) => row.startsWith('{"transferAuthorized"'));
         expect(JSON.parse(line ?? 'null'), provider + ' ' + context.slice(0, 130)).toMatchObject({
           transferAuthorized: false,
-          board: { recentSessionHolds },
+          board: {
+            recentSessionHolds,
+            ...(provider === 'codex' && {
+              incumbent: { state: 'live', head: { agent: 'fixture-lead' } },
+            }),
+          },
         });
       }
       const captured = {

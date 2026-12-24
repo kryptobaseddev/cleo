@@ -1196,7 +1196,7 @@ describe('project anchors beyond recent sessions', () => {
       expect(await refused()).toMatchObject({ recentSessionHolds: expected });
     });
 
-    it('T15637 pages past fifty later endings without losing an old STOP or confirming a cursor', async () => {
+    it('T15637 binds the page boundary and keeps an older STOP discoverable after fifty ends', async () => {
       const accessor = await getTaskAccessor(root);
       await accessor.upsertSingleSession({
         ...session('ses_old_stop', 'ended'),
@@ -1206,7 +1206,8 @@ describe('project anchors beyond recent sessions', () => {
       for (let i = 0; i < 50; i++)
         await accessor.upsertSingleSession(session('ses_later_' + i, 'ended'));
       const first = await read();
-      expect(first.recheckCursor).toBeNull();
+      expect(first.recheckCursor).toMatch(/^lead\./);
+      expect((await read()).recheckCursor).toBe(first.recheckCursor);
       const cmd = 'sessionHoldsIncomplete' in first ? first.sessionHoldsIncomplete : undefined;
       expect(cmd).toMatch(/^cleo session board --lead --cursor holds\./);
       const next = await readSessionHoldPage(root, cmd?.split(' ').at(-1));
@@ -1217,6 +1218,41 @@ describe('project anchors beyond recent sessions', () => {
       });
       expect(next?.nextCursor).toBeNull();
       expect(await readSessionHoldPage(root, 'holds.invented')).toBeNull();
+      await accessor.upsertSingleSession(session('ses_later_zzz', 'ended'));
+      const shifted = await read();
+      expect(shifted.recheckCursor).toMatch(/^lead\./);
+      expect(shifted.recheckCursor).not.toBe(first.recheckCursor);
+      expect('sessionHoldsIncomplete' in shifted && shifted.sessionHoldsIncomplete).not.toBe(cmd);
+    });
+
+    it('T15637 retains marked directives and ignores an ordinary debrief with no handoff', async () => {
+      const accessor = await getTaskAccessor(root);
+      const marks = [
+        '- STOP',
+        '## STOP',
+        '> HOLD',
+        '1. HOLD',
+        '⛔ STOP',
+        '> - **HOLD**',
+        '__STOP__',
+        '⚠️ HOLD',
+      ];
+      for (const [i, mark] of marks.entries()) {
+        await accessor.upsertSingleSession({
+          ...session('ses_mark_' + i, 'ended'),
+          handoffJson: JSON.stringify({ note: 'Update\n' + mark + ' release' }),
+        });
+      }
+      await accessor.upsertSingleSession({
+        ...session('ses_valid', 'ended'),
+        handoffJson: JSON.stringify({ note: 'Keep ordinary prose about a stop out of this list' }),
+        debriefJson: JSON.stringify({ notes: ['ordinary debrief'] }),
+      });
+      const page = await readSessionHoldPage(root);
+      expect(page?.holds.map((row) => row.note).sort()).toEqual(
+        marks.map((mark) => 'Update\n' + mark + ' release').sort(),
+      );
+      expect((await read()).recheckCursor).toBeTruthy();
     });
 
     it('T15637 retains marked up notes, named corrupt sources and long debrief holds but skips generated blockers', async () => {

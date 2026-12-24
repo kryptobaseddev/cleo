@@ -807,7 +807,8 @@ export async function readResumeLead(
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
   if (page) {
     const { holds, nextCursor } = page;
-    const incomplete = nextCursor !== null || holds.some((row) => row.unreadable);
+    const unreadable = holds.some((row) => row.unreadable);
+    const incomplete = nextCursor !== null || unreadable;
     if (!incomplete && !holds.length) return board;
     const age = board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : null;
     const withHolds = {
@@ -815,8 +816,11 @@ export async function readResumeLead(
       recentSessionHolds: holds,
       ...(incomplete && { sessionHoldsIncomplete: page.next ?? recovery }),
       recheckCursor:
-        !incomplete && board.recheckCursor
-          ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, holds]), 'base64url')
+        // The cursor covers the visible page and its boundary. Never imply
+        // that the reader has inspected the separately paged historical holds.
+        !unreadable && board.recheckCursor
+          ? 'lead.' +
+            hash('sha256', JSON.stringify([board.recheckCursor, holds, nextCursor]), 'base64url')
           : null,
     };
     if (Buffer.byteLength(JSON.stringify(withHolds)) <= leadByteLimit(age)) return withHolds;

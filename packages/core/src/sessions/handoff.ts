@@ -515,7 +515,10 @@ function written(row: HandoffEvidence) {
   );
 }
 
-const holdNote = /^\s*(?:HOLD|STOP)\b/i;
+// Match a directive at a line boundary, including Markdown and emoji markers.
+// Preserve the original source verbatim when surfacing it.
+const holdNote =
+  /^(?:[\t \p{Zs}*#>_+\-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)])*(?:HOLD|STOP)(?:\b|__(?=\W|$))/imu;
 function evidenceClass(row: HandoffEvidence) {
   if (
     (!row.generatedContinuation && row.continuation?.blockers.length) ||
@@ -743,16 +746,30 @@ export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.f
     const primary = session.handoffJson
       ? readWindowHandoff({ ...session, debriefJson: undefined })
       : null;
-    const fallback = session.debriefJson ? readDebriefHandoff(session) : null;
-    const unreadable = Boolean(
-      (session.handoffJson && !primary) || (session.debriefJson && !fallback),
-    );
+    let fallback: HandoffData | undefined;
+    let unreadable = Boolean(session.handoffJson && !primary);
+    if (session.debriefJson) {
+      try {
+        const debrief = parseHistoricalDebrief(session.debriefJson);
+        if (!debrief || typeof debrief !== 'object' || Array.isArray(debrief)) unreadable = true;
+        else if (debrief.handoff !== undefined) {
+          if (
+            !debrief.handoff ||
+            typeof debrief.handoff !== 'object' ||
+            Array.isArray(debrief.handoff)
+          )
+            unreadable = true;
+          else fallback = debrief.handoff;
+        }
+      } catch {
+        unreadable = true;
+      }
+    }
     const notes = new Set<string>();
     const blockers = new Set<string>();
-    const stop = /^\s*(?:\*\*|__)?(?:STOP|HOLD)\b/im;
     for (const source of [primary, fallback]) {
       if (!source) continue;
-      if (typeof source.note === 'string' && stop.test(source.note)) notes.add(source.note);
+      if (typeof source.note === 'string' && holdNote.test(source.note)) notes.add(source.note);
       if (
         ('generatedContinuation' in source && source.generatedContinuation) ||
         ('orphan' in source && source.orphan)
@@ -760,7 +777,7 @@ export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.f
         continue;
       const actions = source.continuation?.nextActions;
       for (const text of [source.nextAction, ...(Array.isArray(actions) ? actions : [])])
-        if (typeof text === 'string' && stop.test(text)) notes.add(text);
+        if (typeof text === 'string' && holdNote.test(text)) notes.add(text);
       const raw = source.continuation?.blockers;
       if (Array.isArray(raw))
         for (const item of raw) if (typeof item === 'string' && item.trim()) blockers.add(item);
