@@ -90,9 +90,11 @@ import {
   bindCallingTerminal,
   bindCallingTerminalKinds,
   commitSessionEnd,
+  findHarnessParentSession,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
+  keepHarnessOwner,
   readSessionEnd,
   refuseAmbiguousHarness,
   resolveBoundSession,
@@ -707,6 +709,9 @@ export async function sessionStart(
 
     const now = new Date().toISOString();
     const sessionId = generateSessionId();
+    // T15649: an Agent-tool worker inherits its lead's harness session id. A session that
+    // already owns that harness session is this one's parent, so this one is never the lead.
+    const harnessParent = await findHarnessParentSession(projectRoot);
 
     // T4959: Chain linking — find most recent ended session for same scope
     const previousSessionId = await findNewestEndedSession(
@@ -757,6 +762,7 @@ export async function sessionStart(
       resumeCount: 0,
       ...(params.grade ? { gradeMode: true } : {}),
       ...(params.agentHandle ? { agentHandle: params.agentHandle } : {}),
+      ...(harnessParent ? { parentSessionId: harnessParent.id } : {}),
       scopeKind,
       scopeId,
       stats: {
@@ -815,6 +821,7 @@ export async function sessionStart(
     // T14869: report what binds the caller; an env export is needed only
     // when nothing does.
     const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
+    if (harnessParent) await keepHarnessOwner(harnessParent.id, projectRoot);
     if (supersededFrom && supersededClaims.length > 0) {
       const { reclaimTasks } = await import('../sessions/orphan-recovery.js');
       await reclaimTasks(
