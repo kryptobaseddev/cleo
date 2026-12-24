@@ -359,6 +359,8 @@ describe('binding specificity, SDK end, harness env ids, stale sessions (T12500 
     // …then starts its own.
     const agentA = await start(CLAUDE_1, 'agent-a');
     expect(agentA).not.toBe(human);
+    // A session Claude only adopted is not its own, so it is no parent (T15649).
+    expect((await getSession(agentA, tempDir))?.parentSessionId ?? null).toBeNull();
     expect(await inTerminal(CLAUDE_1, () => resolveBoundSessionId(tempDir))).toBe(agentA);
 
     // The human's shell still resolves the human's session, not A's.

@@ -13,14 +13,15 @@
 import type { GoalStartProvenance, Session } from '@cleocode/contracts';
 import { listLeadRecords } from '../orchestrate/lead-records.js';
 import { isOwnerSessionMark } from '../security/owner-override-auth.js';
-import {
-  isChildSession,
-  isSpawnedWorkerSession,
-  spawnHandleTaskId,
-} from '../sessions/retire-worker-session.js';
+import { isSpawnedWorkerSession, spawnHandleTaskId } from '../sessions/retire-worker-session.js';
 import { resolveTerminalKeys } from '../sessions/terminal-identity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { getSession, getSessionOwnerAuth, resolveBoundSession } from '../store/session-store.js';
+import {
+  getSession,
+  getSessionOwnerAuth,
+  isChildSession,
+  resolveBoundSession,
+} from '../store/session-store.js';
 
 /** The recorded standing of a session that may start a goal. */
 export type GoalStartAuthority = Pick<GoalStartProvenance, 'actor' | 'onBehalfOf' | 'delegation'>;

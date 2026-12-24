@@ -46,7 +46,9 @@ Only the verified project lead (the `board --lead` incumbent) writes the checkpo
 lead never does, whatever `CLEO_AGENT_ROLE` says. It passes to the next lead once the holder's
 session ended or its process is proven dead: `transfer` records from, to, reason and time,
 and `--crash-checkpoint --cursor previous` reads the old holder's last checkpoint. A live
-or unproven holder refuses, and the refused note stays in your own session's notes.
+or unproven holder keeps the seat. A checkpoint note is always saved on its task; one from
+an unverified author carries `unverified: true` and warns `W_LEAD_SEAT_UNVERIFIED`. A session
+started inside another live session's harness is its child, so an Agent-tool worker is never the lead.
 `dirty: true` means a later change is not saved yet; the next turn end saves it.
 
 Orca lead admission records the verified owner terminal and guarded shell PID

@@ -38,21 +38,6 @@ export function isSpawnedWorkerSession(session: Pick<Session, 'spawnedBySessionI
 }
 
 /**
- * Whether a session is some other session's child: a spawn recorded it, or it names a
- * parent, as an Agent-tool worker with its own session does. A child inherits the lead's
- * harness session id, so it is never the lead by that id.
- *
- * @param session - The session row.
- * @returns `true` for a spawned session or one with a parent.
- * @task T15649
- */
-export function isChildSession(
-  session: Pick<Session, 'spawnedBySessionId' | 'parentSessionId'>,
-): boolean {
-  return isSpawnedWorkerSession(session) || !!session.parentSessionId;
-}
-
-/**
  * The task named by a spawned session's `agent-<task>` handle.
  *
  * @param session - The session row.
