@@ -487,7 +487,7 @@ export async function computeBriefing(
 
   let knowledgeHealth: KnowledgeHealth;
   try {
-    knowledgeHealth = (await runKnowledgeDoctor(projectRoot, { fix: true, budgetMs: 2000 })).health;
+    knowledgeHealth = (await runKnowledgeDoctor(projectRoot, { budgetMs: 2000 })).health;
   } catch (error) {
     const coverage = await assessKnowledgeCoverage(projectRoot);
     const reasons = [

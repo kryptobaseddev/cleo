@@ -362,7 +362,7 @@ async function buildFocusEnvelope(
     };
   }
 
-  const knowledge = await runKnowledgeDoctor(projectRoot, { fix: true, budgetMs: 2000 });
+  const knowledge = await runKnowledgeDoctor(projectRoot, { budgetMs: 2000 });
   const sourceDiagnostics: Record<string, KnowledgeDiagnostic> = {};
   const task = showResult.data!.task;
 
@@ -576,7 +576,7 @@ const QUERY_OPS = new Set<string>(['show']);
  */
 export class FocusHandler implements DomainHandler {
   /**
-   * Execute a focus query with bounded deterministic knowledge maintenance.
+   * Execute a focus query with a bounded, read-only knowledge assessment.
    *
    * @param operation - Operation name (`'show'`).
    * @param params    - Raw params (must contain `id: string`; `allNotes` returns every note).
