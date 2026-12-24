@@ -1123,7 +1123,7 @@ export interface ResumeLeadCheckpointAge {
   externalText: string | null;
   /** A tool returning says nothing about approval. No observer means unknown. */
   ownerWait?:
-    | { state: 'unknown' }
+    | { state: 'unknown'; read?: 'cleo session board --lead --crash-checkpoint' }
     | { state: 'pending'; provider: string; sessionId: string; since: string; count: number }
     | { state: 'interrupted'; provider: string; sessionId: string; since: string }
     | {

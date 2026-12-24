@@ -1243,6 +1243,51 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15706 gives an explicit read without a checkpoint or space for a wait', async () => {
+      const unknown = { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' };
+      const before = await read();
+      expect(before).toMatchObject({ ownerWait: unknown });
+      execFileSync('git', ['init', '-q', root]);
+      const checkpoint = await import('../lead-checkpoint.js');
+      const owner = await import('../owner-wait.js');
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(1, true, 'fixture-lead'));
+      expect(await checkpoint.refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      const timing = {
+        state: 'pending',
+        provider: 'claude-code',
+        sessionId: 'ses_live',
+        since: PAST,
+        count: 1,
+      } as const;
+      const spy = vi.spyOn(owner, 'readOwnerWait').mockResolvedValue(timing);
+      try {
+        // Fill the board with one uncut source, leaving only the expansion budget.
+        note('T9003', 'STOP once');
+        const filled = await read();
+        const { checkpointAge: _, ...rest } = {
+          ...filled,
+          checkpointAge: 'checkpointAge' in filled ? filled.checkpointAge : undefined,
+        };
+        const room = 8192 - Buffer.byteLength(JSON.stringify({ ...rest, ownerWait: unknown }));
+        note('T9003', 'STOP once' + 'x'.repeat(room));
+        const compact = await read();
+        expect(compact).toMatchObject({ ownerWait: timing });
+        expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThanOrEqual(8192);
+        spy.mockResolvedValue({ ...timing, sessionId: 'x'.repeat(9000) });
+        const fallback = await read();
+        expect(fallback).toMatchObject({ ownerWait: unknown, recheckCursor: null });
+        expect(Buffer.byteLength(JSON.stringify(fallback))).toBeLessThanOrEqual(8192);
+        expect(JSON.stringify(fallback)).toContain('STOP once');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('T15706 binds the lead question to the retained board across cold readers', async () => {
       execFileSync('git', ['init', '-q', root]);
       const { refreshLeadCrashCheckpoint } = await import('../lead-checkpoint.js');
@@ -2945,6 +2990,8 @@ describe('project anchors beyond recent sessions', () => {
           // Keep them, then force genuine overflow on the same refusal.
           const packed = await refresh();
           expect(packed).toMatchObject({
+            ownerWait: { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' },
+            leadTransfer: { authorized: false },
             recentSessionHolds: holds,
             openPrHeads: nodes,
             handoff: { success: false },

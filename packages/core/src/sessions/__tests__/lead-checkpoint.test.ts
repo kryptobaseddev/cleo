@@ -870,7 +870,11 @@ describe('lead crash checkpoint (T15649)', () => {
     const without = await readResumeLead(env.tempDir, false);
     await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, checkpoint);
     const { checkpointAge, ...rest } = { checkpointAge: undefined, ...board };
-    expect(rest).toEqual(without);
+    // The same wait lives in the checkpoint when it fits and on the board otherwise.
+    const unknown = { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' };
+    expect(without).toMatchObject({ ownerWait: unknown });
+    if (checkpointAge) expect(checkpointAge.ownerWait).toEqual(unknown);
+    expect(checkpointAge ? { ...rest, ownerWait: checkpointAge.ownerWait } : rest).toEqual(without);
     expect(board.handoff.success).toBe(true);
     expect(board.recheckCursor).toMatch(/^lead\./);
     expect(JSON.stringify(checkpointAge) ?? '').not.toContain('x'.repeat(40));

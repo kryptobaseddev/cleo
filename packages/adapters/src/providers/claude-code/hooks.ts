@@ -64,10 +64,18 @@ export const NATIVE_OWNER_WAIT_COMMAND =
   'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null 2>&1; exit 0 # cleo-owner-wait';
 
 function installQuestionObservers(hooks: Record<string, unknown>) {
-  const matcher = getProviderAskTool(PROVIDER_ID).toolName;
-  if (!matcher) return false;
+  const tool = getProviderAskTool(PROVIDER_ID).toolName;
+  if (!tool) return false;
   let changed = false;
-  for (const event of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied']) {
+  for (const event of [
+    'PreToolUse',
+    'PostToolUse',
+    'PostToolUseFailure',
+    'PermissionDenied',
+    'Interrupt',
+    'UserPromptSubmit',
+  ]) {
+    const matcher = event === 'Interrupt' || event === 'UserPromptSubmit' ? undefined : tool;
     const entries = hooks[event];
     if (
       Array.isArray(entries) &&
@@ -83,7 +91,7 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
     )
       continue;
     appendHookEntry(hooks, event, {
-      matcher,
+      ...(matcher && { matcher }),
       hooks: [{ type: 'command', command: NATIVE_OWNER_WAIT_COMMAND, timeout: 5 }],
     });
     changed = true;

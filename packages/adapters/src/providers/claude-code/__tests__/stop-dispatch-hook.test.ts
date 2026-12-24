@@ -74,6 +74,41 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     expect(read().hooks).toEqual({ PreToolUse: [user] });
   });
 
+  it('T15705 repairs partially installed observers and leaves unrelated prompts intact', async () => {
+    const observer = { type: 'command', command: NATIVE_OWNER_WAIT_COMMAND, timeout: 5 };
+    const user = { hooks: [{ type: 'command', command: 'user-prompt' }] };
+    writeFileSync(
+      join(projectDir, '.claude', 'settings.local.json'),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [observer] }],
+          Interrupt: [{ hooks: [observer] }],
+          UserPromptSubmit: [user],
+        },
+      }),
+    );
+    const provider = new ClaudeCodeHookProvider();
+    await provider.registerNativeHooks(projectDir);
+    await provider.registerNativeHooks(projectDir);
+    for (const event of [
+      'PreToolUse',
+      'PostToolUse',
+      'PostToolUseFailure',
+      'PermissionDenied',
+      'Interrupt',
+      'UserPromptSubmit',
+    ]) {
+      const rows = read().hooks[event]?.filter((row) =>
+        row.hooks.some((h) => h.command === observer.command),
+      );
+      expect(rows).toHaveLength(1);
+      if (event === 'Interrupt' || event === 'UserPromptSubmit')
+        expect(rows?.[0]).not.toHaveProperty('matcher');
+    }
+    await provider.unregisterNativeHooks();
+    expect(read().hooks).toEqual({ UserPromptSubmit: [user] });
+  });
+
   it('registers cleo hook stop as the Stop command', async () => {
     expect(NATIVE_STOP_HOOK_COMMAND).toContain('cleo hook stop --provider claude-code 2>/dev/null');
     expect(NATIVE_STOP_HOOK_COMMAND.endsWith('exit 0 # cleo-hook')).toBe(true);

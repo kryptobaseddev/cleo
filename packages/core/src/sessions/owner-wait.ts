@@ -37,13 +37,16 @@ function waitKey(projectId: string, sessionId: string) {
 export async function recordOwnerWait(
   cwd: string,
   env: Readonly<Record<string, string | undefined>>,
-  event: { provider: string; callId: string; phase: z.infer<typeof phase> },
+  event:
+    | { provider: string; callId: string; phase: z.infer<typeof phase> }
+    | { provider: 'claude-code'; phase: 'interrupted'; callId?: never },
 ) {
   if (
     !provider.safeParse(event.provider).success ||
     !phase.safeParse(event.phase).success ||
-    !event.callId.trim() ||
-    event.callId.length > 256
+    (event.callId === undefined
+      ? event.provider !== 'claude-code' || event.phase !== 'interrupted'
+      : !event.callId.trim() || event.callId.length > 256)
   )
     return false;
   const root = getProjectRoot(cwd);
@@ -55,7 +58,7 @@ export async function recordOwnerWait(
     !session ||
     session.status !== 'active' ||
     (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session.id) ||
-    !(await isLeadSession(root, session))
+    (event.phase === 'pending' && !(await isLeadSession(root, session)))
   )
     return false;
 
@@ -67,15 +70,45 @@ export async function recordOwnerWait(
     const previous = entries.safeParse((await accessor.getMetaValue<unknown>(key)) ?? []);
     if (!previous.success) return false;
     const items = previous.data;
-    const existing = items.find((row) => row.id === id);
-    if (existing && (existing.phase !== 'pending' || event.phase === 'pending')) return false;
+    const existing = event.callId && items.find((row) => row.id === id);
+    if (
+      existing &&
+      (existing.phase !== 'pending' ||
+        event.phase === 'pending' ||
+        existing.generation !== generation)
+    )
+      return false;
+    // Claude Code asks serially. Esc can skip PostToolUseFailure. Close the old
+    // invocation on a native boundary or a *distinct* new ask, never on a replay.
+    const at = new Date().toISOString();
+    if (
+      event.provider === 'claude-code' &&
+      (event.callId === undefined || event.phase === 'pending')
+    ) {
+      let changed = false;
+      for (const item of items) {
+        if (
+          item.provider === event.provider &&
+          item.generation === generation &&
+          item.phase === 'pending'
+        ) {
+          item.phase = 'interrupted';
+          item.at = at;
+          changed = true;
+        }
+      }
+      if (event.callId === undefined) {
+        if (changed) await tx.setMetaValue(key, items);
+        return changed;
+      }
+    }
     // Explicit projection. Never spread a provider payload into the store.
     const row = {
       provider: event.provider,
       id,
       phase: event.phase,
       generation,
-      at: new Date().toISOString(),
+      at,
     };
     if (existing) items.splice(items.indexOf(existing), 1);
     items.push(row);

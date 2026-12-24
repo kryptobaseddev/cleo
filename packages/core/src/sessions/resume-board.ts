@@ -862,12 +862,11 @@ export async function readResumeLead(
   refresh = false,
 ) {
   const { board, saved, wait } = await readLeadWithWait(projectRoot, mbx, prs, compact, refresh);
-  // Without a checkpoint there is no lead session to describe. Keep the
-  // original byte boundary for diagnostic and pinned-note fallbacks.
-  if (!saved) return board;
-  const ceiling = leadByteLimit(
-    board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
-  );
+  if (!saved) return { ...board, ownerWait: unknownWait };
+  const ceiling =
+    leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    ) + waitReserve;
   const { recovery, ...age } = saved;
   let checkpointAge: ResumeLeadCheckpointAge = saved;
   if ('intent' in recovery && recovery.intent && 'savedNextAction' in recovery.intent) {
@@ -892,12 +891,12 @@ export async function readResumeLead(
   }
   const withWait = { ...board, ownerWait: wait };
   if (Buffer.byteLength(JSON.stringify(withWait)) <= ceiling) return withWait;
-  // An omitted wait must never be reusable as a negative observation.
-  if (wait.state === 'unknown') return board;
+  // Prefer timing over optional guidance. If even that fails, keep a
+  // specific expansion and prevent reusing the unseen wait as a negative.
   const compactWait = { ...withWait, guidance: undefined, recheckCursor: null };
   return Buffer.byteLength(JSON.stringify(compactWait)) <= ceiling
     ? compactWait
-    : { ...board, recheckCursor: null };
+    : { ...board, ownerWait: unknownWait, recheckCursor: null };
 }
 
 /** Apply one owner-wait observation after all source, queue and hold projections. */
@@ -977,6 +976,18 @@ function withSessionHolds(
     const compactSources = { ...untitled, withheldRead: undefined };
     if (fits(compactSources)) return compactSources;
 
+    // A reader with no confirmed incumbent or cursor must check the actual
+    // heads. Keep those and the precise wait read before generic board hints.
+    if (!board.recheckCursor && board.incumbent.state === 'unknown') {
+      const concise = {
+        ...compactSources,
+        next: undefined,
+        mcp: undefined,
+        leadTransfer: { ...board.leadTransfer, reason: 'You cannot assume this lead role.' },
+      };
+      if (fits(concise)) return concise;
+    }
+
     // The cursor digest includes the complete live listing, even when
     // only the count fits. Never displace an instruction to repeat heads.
     if ('openPrHeads' in compactSources && board.prCheck.state === 'live') {
@@ -994,11 +1005,18 @@ function withSessionHolds(
   };
 }
 
+const unknownWait = {
+  state: 'unknown',
+  read: 'cleo session board --lead --crash-checkpoint',
+} as const;
+// Account for the comma, key and value, before fitting optional notes or PRs.
+const waitReserve = Buffer.byteLength(JSON.stringify({ ownerWait: unknownWait })) - 1;
+
 // Budget every projection for the same heartbeat width. A nonnegative
 // JSON number needs at most 24 bytes ("0.00000" and 17 significant
 // digits). Keep the actual age in the reply and check expiry as usual.
 function leadByteLimit(age?: number | null) {
-  return 8192 - (age == null ? 0 : 24 - String(age).length);
+  return 8192 - waitReserve - (age == null ? 0 : 24 - String(age).length);
 }
 
 /** Read the declared roots, the incumbent and the PR queue once, then project them. */
@@ -1999,12 +2017,8 @@ async function readLeadCheckpointAge(
     nowMs,
   );
   if (!checkpoint) return undefined;
-  const { readOwnerWait } = await import('./owner-wait.js');
-  const ownerWait = await readOwnerWait(projectRoot, checkpoint.sessionId).catch(() => ({
-    state: 'unknown' as const,
-  }));
   return {
-    ownerWait,
+    ownerWait: checkpoint.ownerWait.state === 'unknown' ? unknownWait : checkpoint.ownerWait,
     at: checkpoint.at,
     minutes: checkpoint.ageMinutes,
     text: checkpoint.ageText,

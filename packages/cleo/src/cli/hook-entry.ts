@@ -1281,30 +1281,41 @@ function providerArg(rest: readonly string[]): string | undefined {
 
 // A native question is observable before Stop. Only a matching tool from
 // a bound harness is eligible. Never read an identity from stdin.
-async function observeQuestion(stdin: string, io: HookIo, tool: string | null) {
-  if (!tool || !stdin.includes('"hook_event_name"')) return false;
+async function observeQuestion(stdin: string, io: HookIo) {
+  if (!stdin.includes('"hook_event_name"')) return false;
   let input: Record<string, unknown>;
   try {
     input = JSON.parse(stdin);
   } catch {
     return false;
   }
+  const event = input?.hook_event_name;
+  const boundary = event === 'Interrupt' || event === 'UserPromptSubmit';
   if (
-    !input ||
-    typeof input.hook_event_name !== 'string' ||
-    !['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied'].includes(
-      input.hook_event_name,
-    )
+    typeof event !== 'string' ||
+    (!boundary &&
+      !['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied'].includes(event))
   )
     return false;
   if (
-    input.tool_name !== tool ||
-    typeof input.tool_use_id !== 'string' ||
     input.agent_id ||
     (!io.env.CLEO_SESSION_ID && !io.env.CLAUDE_CODE_SESSION_ID) ||
     (io.env.CLAUDE_CODE_SESSION_ID && input.session_id !== io.env.CLAUDE_CODE_SESSION_ID)
   )
     return true;
+  if (boundary) {
+    // No tool id in these events. Only the bound main conversation can close a wait.
+    if (!io.env.CLAUDE_CODE_SESSION_ID) return true;
+    const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
+    await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd, io.env, {
+      provider: 'claude-code',
+      phase: 'interrupted',
+    });
+    return true;
+  }
+  const entry = await import('./ask-enforce-entry.js');
+  const tool = (await entry.caampAskToolLookup()).toolFor('claude-code');
+  if (!tool || input.tool_name !== tool || typeof input.tool_use_id !== 'string') return true;
   const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
   await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd, io.env, {
     provider: 'claude-code',
@@ -1334,14 +1345,9 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
     return 1;
   }
   try {
-    const lookup = await entry.caampAskToolLookup();
     const stdin = await io.readStdin();
-    if (
-      provider === 'claude-code' &&
-      stdin.includes('"tool_use_id"') &&
-      (await observeQuestion(stdin, io, lookup.toolFor(provider)))
-    )
-      return 0;
+    if (provider === 'claude-code' && (await observeQuestion(stdin, io))) return 0;
+    const lookup = await entry.caampAskToolLookup();
     const answer = await entry.askEnforceHook(provider, stdin, io.env, lookup);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
     if (answer.stderr !== '') io.writeStderr(answer.stderr);

@@ -609,6 +609,27 @@ describe('runHookCli', () => {
     expect(recordWait).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    'Interrupt',
+    'UserPromptSubmit',
+  ])('T15699 closes only the same native session on %s', async (hook_event_name) => {
+    recordWait.mockClear();
+    const event = { hook_event_name, session_id: 'fixture', prompt: 'PRIVATE' };
+    for (const input of [
+      event,
+      { ...event, session_id: 'other' },
+      { ...event, agent_id: 'worker' },
+    ]) {
+      const ctx = capture(JSON.stringify(input), { CLAUDE_CODE_SESSION_ID: 'fixture' });
+      expect(await runHookCli(['ask-enforce'], ctx.io)).toBe(0);
+      expect([ctx.out, ctx.err]).toEqual([[], []]);
+    }
+    expect(recordWait).toHaveBeenCalledExactlyOnceWith(dir, expect.any(Object), {
+      provider: 'claude-code',
+      phase: 'interrupted',
+    });
+  });
+
   it('rejects an unknown hook or provider with exit 1', async () => {
     const a = capture('');
     expect(await runHookCli(['nope'], a.io)).toBe(1);

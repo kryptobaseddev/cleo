@@ -349,6 +349,11 @@ export async function readLeadCrashCheckpoint(
   );
   if (!stored) return null;
   const dirty = !previous && (await isDirty(accessor, stored));
+  // The same read backs the compact projection and its explicit expansion.
+  const { readOwnerWait } = await import('./owner-wait.js');
+  const ownerWait = await readOwnerWait(projectRoot, stored.sessionId).catch(() => ({
+    state: 'unknown' as const,
+  }));
   const ageMinutes = Math.max(0, Math.floor((nowMs - Date.parse(stored.at)) / 60_000));
   const externalAgeMinutes =
     stored.externalAt === null
@@ -357,6 +362,7 @@ export async function readLeadCrashCheckpoint(
   const mailbox = process.env['CLEO_LEAD_MAILBOX'];
   return {
     ...stored,
+    ownerWait,
     ...(dirty && { dirty }),
     expansion: {
       tasks: 'cleo list --field /data/tasks',

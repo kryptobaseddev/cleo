@@ -102,6 +102,37 @@ describe('T15699 owner wait lifecycle', () => {
     expect(await readOwnerWait(root, id)).toMatchObject({ state: 'returned' });
   });
 
+  it('closes on Esc or a new question and never reopens an abandoned ask', async () => {
+    const cancel = { provider: 'claude-code', phase: 'interrupted' } as const;
+    await recordOwnerWait(root, env, start);
+    expect(await recordOwnerWait(root, env, cancel)).toBe(true);
+    expect(await recordOwnerWait(root, env, cancel)).toBe(false);
+    expect(await readOwnerWait(root, id)).toMatchObject({ state: 'interrupted' });
+    const next = { ...start, callId: 'second' };
+    await recordOwnerWait(root, env, next);
+    expect(await recordOwnerWait(root, env, start)).toBe(false);
+    expect(await readOwnerWait(root, id)).toMatchObject({ state: 'pending', count: 1 });
+    // A subsequent ask must cover the missing-Interrupt case too.
+    const last = { ...start, callId: 'third' };
+    await recordOwnerWait(root, env, last);
+    expect(await recordOwnerWait(root, env, { ...next, phase: 'returned' })).toBe(false);
+    expect(await readOwnerWait(root, id)).toMatchObject({ state: 'pending', count: 1 });
+    expect(await recordOwnerWait(root, env, { ...last, phase: 'returned' })).toBe(true);
+    await closeAllDatabases();
+    expect(await readOwnerWait(root, id)).toMatchObject({ state: 'returned' });
+  });
+
+  it('requires live lead proof only at start and never calls MBX to close', async () => {
+    expect(await recordOwnerWait(root, env, start)).toBe(true);
+    const seat = vi.mocked((await import('../../orchestrate/agentmbx.js')).runnerOf);
+    seat.mockClear().mockImplementation(() => {
+      throw new Error('MBX timeout');
+    });
+    expect(await recordOwnerWait(root, env, { ...start, phase: 'returned' })).toBe(true);
+    expect(seat).not.toHaveBeenCalled();
+    expect(await readOwnerWait(root, id)).toMatchObject({ state: 'returned' });
+  });
+
   it('keeps overlapping calls and providers separate and ignores reordered starts', async () => {
     const second = { ...start, provider: 'other' };
     await recordOwnerWait(root, env, start);
