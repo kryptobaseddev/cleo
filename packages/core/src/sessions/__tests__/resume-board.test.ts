@@ -1207,7 +1207,7 @@ describe('project anchors beyond recent sessions', () => {
       );
     });
 
-    it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
+    it('T15562 T15639 holds the checkpoint for a later stop on another root', async () => {
       const before = await read();
       expect(before).toMatchObject({
         localOrca: {
@@ -1221,11 +1221,16 @@ describe('project anchors beyond recent sessions', () => {
       const hold = '2026-12-22 04:32:02 UTC: Stop shipping until QA signs off.';
       note('T9003', hold);
       const board = await read();
-      expect(board.handoff).toEqual(before.handoff);
-      expect(board.leadTransfer).toMatchObject({
-        authorized: false,
-        reviewHoldsOn: ['T9002', 'T9003'],
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        handoff: { success: false, error: { message: 'Held by a later note.' } },
+        holds: {
+          total: 1,
+          notes: [{ taskId: 'T9003', text: 'Stop shipping until QA signs off.' }],
+        },
       });
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.leadTransfer.reviewHoldsOn).toEqual(expect.arrayContaining(['T9002', 'T9003']));
       expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9003', note: hold }));
       expect(board.recheckCursor).toBeTruthy();
       expect(board.recheckCursor).not.toBe(before.recheckCursor);
@@ -1450,13 +1455,18 @@ describe('project anchors beyond recent sessions', () => {
           expect(board.recheckCursor).not.toBe(previous.recheckCursor);
           expect(board.leadTransfer).toMatchObject({
             authorized: false,
-            next: expect.stringContaining('2 later note(s) on T9001'),
+            next: expect.stringMatching(/^Held\. /),
             reviewHoldsOn: expect.arrayContaining(['T9001']),
           });
-          expect(board.handoff).toEqual(previous.handoff);
+          expect(board).toMatchObject({
+            handoffState: 'held',
+            handoff: { success: false, error: { message: 'Held by a later note.' } },
+            holds: { total: 1, notes: [{ beforeNote: 3, text: newer[0] }] },
+          });
           const row = board.roots[0];
           expect(row?.note).toContain(newer[1]);
           expect(row?.history).toEqual({
+            historicalCheckpoint: task.notes?.[1],
             interveningNotes: [expect.stringContaining(newer[0])],
             checkpointBeforeNote: 2,
             params: { taskId: 'T9001', beforeNote: 4, recentNotes: 3 },
@@ -1501,13 +1511,17 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).roots[0]?.total).toBe(1);
       });
 
-      it('T15608 T15639 keeps the 18:39 checkpoint beside a plain 18:41 objection', async () => {
+      it('T15608 T15639 holds the 18:39 checkpoint for the 18:41 objection', async () => {
         const checkpoint = '2026-12-23 18:39:49 UTC: ' + JSON.stringify({ leadHandoff: saved });
         const objection = '2026-12-23 18:41:24 UTC: OBJECTION. Hold all actions.';
         note('T9001', checkpoint, objection);
         queue(pr);
         const board = await read();
-        expect(board.handoff).toEqual({ success: true, data: saved });
+        expect(board).toMatchObject({
+          handoffState: 'held',
+          handoff: { success: false, error: { message: 'Held by a later note.' } },
+          holds: { total: 1, notes: [{ text: 'Hold all actions.' }] },
+        });
         expect(board.roots[0]?.note).toBe(objection);
         expect(board.leadTransfer.authorized).toBe(false);
         expect(board.leadTransfer.reviewHoldsOn).toContain('T9001');
@@ -1521,7 +1535,7 @@ describe('project anchors beyond recent sessions', () => {
 
       it('T15605 caps history at 20 and finds the last exact marker across multiple pages', async () => {
         const checkpoint = stamp + JSON.stringify({ leadHandoff: saved });
-        const later = Array.from({ length: 21 }, (_, i) => 'Hold ' + i);
+        const later = Array.from({ length: 21 }, (_, i) => 'Status ' + i);
         note('T9001', checkpoint, 'Prior', checkpoint, ...later, 'prose ' + checkpoint);
         queue(pr);
         const board = await read();
@@ -2451,6 +2465,50 @@ describe('project anchors beyond recent sessions', () => {
         expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
       }
     };
+
+    it('T15639 keeps a later hold on any open root ahead of the saved action', async () => {
+      const at = (time: string, text: string) => `2026-12-22 ${time} UTC: ${text}`;
+      const wrapper = at('04:32:01', JSON.stringify({ leadHandoff: saved }));
+      const entry = JSON.stringify({ openPRs: [pr] });
+      note('T9001', wrapper);
+      // A hold from before the handoff is history. The lead already saw it.
+      note('T9002', at('04:31:00', 'HOLD: old'), at('04:33:00', entry));
+      expect(await read()).not.toHaveProperty('holds.total');
+      note(
+        'T9002',
+        at('04:33:00', '⛔ **Hold**: wait for legal'),
+        at('04:34:00', 'Household and stopwatch: on hold, not stopped'),
+        at('04:35:00', 'Status first.\nSTOP the release'),
+        at('04:36:00', entry),
+      );
+      const board = await read();
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        handoff: { success: false },
+        holds: {
+          total: 2,
+          notes: [
+            { taskId: 'T9002', beforeNote: 3, text: 'STOP the release' },
+            { taskId: 'T9002', beforeNote: 1, text: '⛔ **Hold**: wait for legal' },
+          ],
+        },
+      });
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      for (const latest of await previews()) {
+        expect(latest).toMatchObject({ handoffState: 'held', holds: { total: 2 } });
+        expect(latest?.text).toMatch(/^Held by T9002: STOP the release \(2 holds in total\) /);
+      }
+      // Many long holds keep an exact total within the board budget.
+      note(
+        'T9001',
+        wrapper,
+        ...Array.from({ length: 30 }, (_, i) => at('05:00:00', `HOLD ${i} ${'Δ'.repeat(3000)}`)),
+        at('06:00:00', 'Plain status'),
+      );
+      const many = await read();
+      expect(many.holds).toMatchObject({ total: 32, notes: [{ beforeNote: 31 }, {}, {}] });
+      expect(Buffer.byteLength(JSON.stringify(many))).toBeLessThanOrEqual(8192);
+    });
 
     describe('T15506 task checkpoints', () => {
       const save = async (checkpointTask = 'T9005') => {

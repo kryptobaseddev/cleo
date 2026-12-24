@@ -407,7 +407,11 @@ export async function updateTask(
     const task = await acc.loadSingleTask(options.taskId);
     // @sync-invariant none:input-shape the task was read a moment earlier in this call; a vanished row is a not-found, not a rule
     if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
-    return { task, changes: [...(written?.changes ?? []), 'status'] };
+    return {
+      task,
+      changes: [...(written?.changes ?? []), 'status'],
+      ...(written?.handoff && { handoff: written.handoff }),
+    };
   }
   const acc = accessor ?? (await getTaskAccessor(cwd));
   const task = await acc.loadSingleTask(options.taskId);

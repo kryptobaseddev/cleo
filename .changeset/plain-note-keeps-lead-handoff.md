@@ -12,3 +12,7 @@ handoff that was not retired and show later notes beside it. A handoff whose
 evidence changed is labelled `drifted` instead of hidden. Only a new checkpoint
 or the new `--retire-handoff` flag changes it, and the update result says
 whether the handoff was saved, kept, replaced or retired.
+
+A later note with a sentence that opens with HOLD or STOP outranks the saved action. The lead
+board, `cleo resume` and the briefing then report `handoffState: held`, quote the
+hold first and keep it visible until a new checkpoint or a retirement clears it.

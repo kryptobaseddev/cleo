@@ -6,6 +6,7 @@
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
+import type { ResumeProjectAnchors } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -17,6 +18,7 @@ import {
 import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
 import { cliOutput } from '../../renderers/index.js';
+import { briefingCommand } from '../briefing.js';
 import { resumeCommand } from '../resume.js';
 import { sessionCommand } from '../session.js';
 import { updateCommand } from '../update.js';
@@ -110,34 +112,92 @@ afterEach(async () => {
   await env.cleanup();
 });
 
-it('keeps the handoff on the lead board and in cleo resume after plain notes', async () => {
+const latest = {
+  board: async () =>
+    ((await resume()) as BoardReply).summary.projectAnchors.continuation?.latestNote,
+  briefing: async () =>
+    ((await cli(briefingCommand)) as { resume: BoardReply['summary'] }).resume.projectAnchors
+      .continuation?.latestNote,
+};
+type BoardReply = { summary: { projectAnchors: ResumeProjectAnchors } };
+
+it('keeps the handoff on every surface after plain notes', async () => {
   const before = (await lead()) as { handoff: unknown };
-  for (const note of ['HOLD: wait for the second reviewer', 'Rebased, tests rerun', '']) {
+  for (const note of ['Waiting for the second reviewer', 'Rebased, tests rerun', '']) {
     expect(await update('--note', note)).toMatchObject({ changes: ['notes'], handoff: 'kept' });
     const board = (await lead()) as { handoff: unknown };
     expect(board.handoff).toEqual(before.handoff);
     expect(board).toMatchObject({
+      handoffState: 'current',
       leadTransfer: { authorized: false, reviewHoldsOn: expect.arrayContaining(['T001']) },
     });
     // Later notes are shown beside the handoff, never dropped.
-    expect(JSON.stringify(board)).toContain('HOLD: wait for the second reviewer');
+    expect(JSON.stringify(board)).toContain('Waiting for the second reviewer');
   }
   await update('--note', 'x'.repeat(20000));
   expect(await lead()).toMatchObject({ handoff });
 
   await update('--note', 'Newest status');
-  expect(await resume()).toMatchObject({
-    summary: {
-      projectAnchors: {
-        continuation: {
-          latestNote: {
-            text: expect.stringContaining(action),
-            reportedBlockers: blockers,
-            laterNote: { count: 5, text: 'Newest status' },
-          },
-        },
-      },
-    },
+  for (const read of [latest.board, latest.briefing]) {
+    expect(await read()).toMatchObject({
+      text: expect.stringContaining(action),
+      handoffState: 'current',
+      reportedBlockers: blockers,
+      laterNote: { count: 5, text: 'Newest status' },
+    });
+  }
+});
+
+it.each([
+  ['HOLD', 'HOLD: wait for legal, do not merge 317'],
+  ['STOP', '**STOP** do not merge 317'],
+])(
+  'a later %s outranks the saved action on every surface until it is replaced',
+  async (_, hold) => {
+    await update('--note', hold);
+    const plain = [
+      'Rebased, tests rerun',
+      '',
+      ...Array.from({ length: 25 }, (_, i) => `Status ${i}`),
+    ];
+    for (const [index, note] of [undefined, ...plain].entries()) {
+      if (note !== undefined) await update('--note', note);
+      // The first notes and the last one cover every page shape.
+      if (index > 2 && index < plain.length) continue;
+      const board = (await lead()) as object;
+      expect(board).toMatchObject({
+        holds: { total: 1, notes: [{ taskId: 'T001', beforeNote: 2, text: hold }] },
+        handoffState: 'held',
+        handoff: { success: false, error: { message: 'Held by a later note.' } },
+        leadTransfer: { authorized: false, next: expect.stringMatching(/^Held\. /) },
+      });
+      expect(Object.keys(board)[0]).toBe('holds');
+      expect(JSON.stringify(board)).not.toContain('Quote action');
+      for (const read of [latest.board, latest.briefing]) {
+        const note = await read();
+        expect(note).toMatchObject({ handoffState: 'held', holds: { total: 1 } });
+        expect(note?.text.startsWith(`Held by T001: ${hold} `)).toBe(true);
+        expect(note?.text).not.toContain('Unverified');
+      }
+    }
+    // Only an explicit new handoff clears it.
+    expect(await update('--checkpoint-pr', '317', '--note', action)).toMatchObject({
+      handoff: 'replaced',
+    });
+    const board = await lead();
+    expect(board).toMatchObject({ handoffState: 'current', handoff: { success: true } });
+    expect(board).not.toHaveProperty('holds.total');
+  },
+  60_000,
+);
+
+it('reports a retired handoff when the same update starts the task', async () => {
+  expect(await update('--status', 'active', '--retire-handoff')).toMatchObject({
+    changes: ['notes', 'status'],
+    handoff: 'retired',
+  });
+  expect(await lead()).toMatchObject({
+    handoff: { success: false, error: { message: 'No typed handoff.' } },
   });
 });
 

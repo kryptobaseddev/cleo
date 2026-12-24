@@ -21,6 +21,8 @@ import type {
   ResumeBranch,
   ResumeIntent,
   ResumeIntentEntry,
+  ResumeLeadHold,
+  ResumeLeadHolds,
   ResumeOwnerItem,
   ResumeTaskDecision,
   ResumeWait,
@@ -174,6 +176,58 @@ export function savedHandoffIndex(notes: readonly unknown[]): number {
     }
   }
   return -1;
+}
+
+/** Any case, after markdown or symbols. A false match only asks the lead to save the action again. */
+const LATER_HOLD = /(?<=^|[.!?:;\n])[^A-Za-z0-9\n]*(?:HOLD|STOP)(?![A-Za-z0-9])/i;
+
+/** Quoted holds per read. The total is always reported, so an unquoted one is never silent. */
+const HOLDS_MAX = 3;
+
+/**
+ * Notes with a sentence or line that opens with HOLD or STOP, written after the saved lead
+ * handoff on any open anchor root.
+ * Ordinary notes never clear a hold. A new handoff or a retirement does (T15608, T15639).
+ *
+ * @param histories - Stored note history by task ID, oldest first.
+ * @param continuation - The task that carries the handoff.
+ * @returns The newest holds with a total, or undefined without a saved handoff or a hold.
+ */
+export function laterHolds(
+  histories: ReadonlyMap<string, string>,
+  continuation: string,
+): ResumeLeadHolds | undefined {
+  const parse = (json = '[]'): unknown[] => {
+    try {
+      const notes: unknown = JSON.parse(json);
+      return Array.isArray(notes) ? notes : [];
+    } catch {
+      return [];
+    }
+  };
+  const split = (raw: unknown) => {
+    const text = typeof raw === 'string' ? raw : '';
+    const stamp = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: /.exec(text);
+    return { at: isoOf(stamp?.[1]), text: text.slice(stamp?.[0].length ?? 0) };
+  };
+  const own = parse(histories.get(continuation));
+  const saved = savedHandoffIndex(own);
+  if (saved < 0) return;
+  const savedAt = split(own[saved]).at;
+  const holds: ResumeLeadHold[] = [];
+  for (const [taskId, json] of histories) {
+    parse(json).forEach((raw, index) => {
+      const { at, text } = split(raw);
+      // Other roots have no shared position, so only a later stamp proves the order.
+      if (taskId === continuation ? index <= saved : !at || !savedAt || at <= savedAt) return;
+      const hold = LATER_HOLD.exec(text);
+      if (hold)
+        holds.push({ taskId, at, beforeNote: index + 1, text: line(text.slice(hold.index)) });
+    });
+  }
+  if (!holds.length) return;
+  holds.sort((x, y) => (y.at ?? '').localeCompare(x.at ?? '') || y.beforeNote - x.beforeNote);
+  return { total: holds.length, notes: holds.slice(0, HOLDS_MAX) };
 }
 
 /**

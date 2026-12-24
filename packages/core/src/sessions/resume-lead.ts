@@ -14,6 +14,7 @@ import type {
   ActionPrStatus,
   ResumeLeadCheckpoint,
   ResumeLeadHandoff,
+  ResumeLeadHolds,
   ResumeProjectAnchors,
   ResumeTaskHandoff,
 } from '@cleocode/contracts/resume.js';
@@ -577,6 +578,28 @@ export async function leadCheckpointPreview(
   note: string | undefined,
   sources: { notes: ReadonlyMap<string, string>; manifest: string } | undefined,
   budget: number,
+  holds?: ResumeLeadHolds,
+) {
+  const checked = await checkpointPreview(projectRoot, taskId, note, sources, budget, !!holds);
+  return checked && holds
+    ? { ...checked, text: heldText(holds, checked.text), handoffState: 'held' as const, holds }
+    : checked;
+}
+
+/** A hold is quoted before anything the saved handoff says. */
+function heldText(holds: ResumeLeadHolds, rest: string) {
+  const [first] = holds.notes;
+  const more = holds.total > 1 ? ` (${holds.total} holds in total)` : '';
+  return `Held by ${first?.taskId}: ${first?.text}${more} ${rest}`;
+}
+
+async function checkpointPreview(
+  projectRoot: string,
+  taskId: string,
+  note: string | undefined,
+  sources: { notes: ReadonlyMap<string, string>; manifest: string } | undefined,
+  budget: number,
+  held: boolean,
 ) {
   const historical = { text: unavailableCheckpoint };
   if (!note) return { text: 'Large note. Read the pinned source.' };
@@ -596,7 +619,7 @@ export async function leadCheckpointPreview(
       : `PR #${saved.prNumber}`;
   const count = blockers.length;
   const preview = {
-    text: `${checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    text: `${held ? 'Drifted, do not follow:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
     handoffState,
     lead: {
       cli: 'cleo session board --lead',
@@ -634,7 +657,7 @@ type SavedAction = {
 
 type ActionPreview = Pick<
   NonNullable<NonNullable<ResumeProjectAnchors['continuation']>['latestNote']>,
-  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers'
+  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers' | 'holds'
 >;
 
 /** Annotate only these fresh projections, never the stored rows. One request, no bodies. */
@@ -667,7 +690,9 @@ export async function checkSavedActions(
   ) {
     delete preview.lead;
     delete preview.reportedBlockers;
-    preview.text = unavailableCheckpoint;
+    preview.text = preview.holds
+      ? heldText(preview.holds, unavailableCheckpoint)
+      : unavailableCheckpoint;
   }
 }
 

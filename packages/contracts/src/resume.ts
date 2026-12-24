@@ -823,6 +823,25 @@ export interface ResumeProjectAnchorResolution {
   decision?: ResumeProjectAnchorDecision;
 }
 
+/** A HOLD or STOP note written after the saved lead handoff. It outranks the saved action. */
+export interface ResumeLeadHold {
+  /** The open anchor root that carries the note. */
+  taskId: string;
+  /** When it was written, ISO-8601. Null for an unstamped note. */
+  at: string | null;
+  /** Reads the full note: `cleo show <taskId> --recent-notes 1 --before-note <beforeNote>`. */
+  beforeNote: number;
+  /** The hold itself, cut like task intent. */
+  text: string;
+}
+
+/** Holds later than the saved handoff. `total` also counts those not quoted. */
+export interface ResumeLeadHolds {
+  total: number;
+  /** Newest first. */
+  notes: ResumeLeadHold[];
+}
+
 /** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
 export interface ResumeLeadRead {
   cli: 'cleo session board --lead';
@@ -881,8 +900,11 @@ export interface ResumeProjectAnchors {
       actionPrStatus?: ActionPrStatus;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
-      /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting. */
-      handoffState?: 'current' | 'drifted';
+      /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
+       * `held` means a later HOLD or STOP outranks it. Never follow the saved action. */
+      handoffState?: 'current' | 'drifted' | 'held';
+      /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
+      holds?: ResumeLeadHolds;
       /** Newest of the plain notes after the saved handoff in text. They can add holds. */
       laterNote?: { count: number; at: string | null; text: string };
       /** Passive verification of a structured checkpoint. A preview never grants authority. */
