@@ -43,6 +43,7 @@ import { memoryFind } from '@cleocode/core/memory/engine-compat';
 import { orchestrateReady } from '@cleocode/core/orchestrate/query-ops';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { isSagaType } from '@cleocode/core/sagas/is-saga-type';
+import { isHoldNote } from '@cleocode/core/sessions/lead-read';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { isReadinessDependencySatisfied } from '@cleocode/core/tasks/dependency-check';
 import { taskRelates } from '@cleocode/core/tasks/engine-wrap';
@@ -341,7 +342,7 @@ interface FocusError {
  *
  * @param id          - Task / Epic / Saga identifier.
  * @param projectRoot - Absolute project root.
- * @param allNotes    - Return every note instead of the newest five.
+ * @param allNotes    - Return every note instead of the newest five and the holds.
  *
  * @internal
  */
@@ -474,7 +475,11 @@ async function buildFocusEnvelope(
   const recentActivity = fetchRecentActivity(id, projectRoot, sourceDiagnostics);
 
   // ── 9. Assemble result ────────────────────────────────────────────────────
-  const recentNotes = (task.notes ?? []).slice(allNotes ? 0 : -FOCUS_RECENT_NOTES);
+  // An old hold still binds, so it is never cut with the older notes.
+  const notes = task.notes ?? [];
+  const recentNotes = notes.filter(
+    (note, i) => allNotes || i >= notes.length - FOCUS_RECENT_NOTES || isHoldNote(note),
+  );
 
   const members: FocusSagaMember[] | undefined =
     sagaMembersResult.status === 'fulfilled' && sagaMembersResult.value != null

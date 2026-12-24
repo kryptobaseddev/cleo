@@ -445,15 +445,82 @@ describe('lead CLI defaults (T15671)', () => {
     'Blocking: owner answer',
     'Merge is on hold until T4',
     '__Blocked__ by T2',
+    'Do not merge PR 77 until QA signs off',
+    'No npm deprecate now; revisit later. Do not start.',
+    'Gates recorded for AC1 ONLY. DO NOT COMPLETE: AC2 needs a receipt',
+    'AC2 and AC3 remain open. No merge until green.',
+    'Reviewed; don’t dispatch past T9',
+    'Never push this branch',
   ])('keeps this hold or blocker form on lead focus: %s', async (text) => {
     process.argv = ['node', 'cleo', 'focus', 'T9922'];
     const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
     const note = `2026-12-24 05:00:00 UTC: ${text}`;
-    const ordinary = ['CI is green', 'unblocked T7', 'stop-gap fix landed'];
+    const ordinary = [
+      'CI is green',
+      'unblocked T7, stop-gap fix landed',
+      'Do not infer a release from this. It never merged.',
+    ];
     const { data } = await project(focus, async () =>
       makeSuccessResponse({ identity: { id: 'T9922' }, recentNotes: [...ordinary, note] }),
     );
     expect(data).toMatchObject({ recentNotes: [note], ordinaryNotes: { count: 3 } });
+  });
+
+  it('keeps every hold in default focus past the token ceiling', async () => {
+    const focus = makeRequest('focus', 'show', { id: 'T9922' });
+    const hold = '2026-12-24 05:00:00 UTC: Do not merge PR 77 until QA signs off';
+    const read = async (recentNotes: string[]) =>
+      (
+        await createBudgetEnforcement()(focus, async () =>
+          makeSuccessResponse({
+            identity: { id: 'T9922' },
+            brainContext: 'long '.repeat(5000),
+            recentNotes,
+          }),
+        )
+      ).data;
+    expect(await read([hold, 'CI is green'])).toMatchObject({
+      recentNotes: [hold],
+      _withheld: { recentNotes: Buffer.byteLength('["CI is green"]') },
+    });
+    const complete = await read([hold]);
+    expect(complete).toMatchObject({ recentNotes: [hold], _truncatedFields: ['brainContext'] });
+    expect(complete).not.toHaveProperty('_withheld.recentNotes');
+    expect(await read(['CI is green'])).not.toHaveProperty('recentNotes');
+  });
+
+  it('bounds the criteria on lead show, never a criterion that states a hold', async () => {
+    process.argv = ['node', 'cleo', 'show', 'T9922'];
+    const show = { ...makeRequest('tasks', 'show', { taskId: 'T9922' }), sessionId: 'lead' };
+    const acRows = Array.from({ length: 60 }, (_, i) => ({ alias: `AC${i + 1}`, text: 'Ship it' }));
+    acRows[58] = { alias: 'AC59', text: 'HOLD until QA signs off' };
+    const { data } = await project(show, async () =>
+      makeSuccessResponse({ task: FULL_TASK, acRows }),
+    );
+    expect(data).toMatchObject({
+      moreAcceptance: {
+        count: 54,
+        bytes: Buffer.byteLength(JSON.stringify(Array(54).fill('Ship it'))),
+        fullView: 'cleo show T9922 --full',
+      },
+    });
+    expect(data).toHaveProperty('acceptance', {
+      ...Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`AC${n}`, 'Ship it'])),
+      AC59: 'HOLD until QA signs off',
+    });
+  });
+
+  it('bounds the ready wave on lead focus and counts the rest', async () => {
+    process.argv = ['node', 'cleo', 'focus', 'T9922'];
+    const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
+    const readyWave = Array.from({ length: 8 }, (_, i) => ({ id: `T${i}`, title: 'Next' }));
+    const { data } = await project(focus, async () =>
+      makeSuccessResponse({ identity: { id: 'T9922' }, readyWave }),
+    );
+    expect(data).toMatchObject({
+      readyWave: readyWave.slice(0, 5),
+      moreReady: { count: 3, bytes: expect.any(Number), fullView: 'cleo focus T9922 --full' },
+    });
   });
 
   it('states repeated row metadata once and keeps every omitted byte counted', async () => {

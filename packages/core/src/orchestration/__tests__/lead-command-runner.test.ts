@@ -21,7 +21,7 @@ import {
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { drainWarnings } from '../../output.js';
 import { observeLead } from '../../sessions/resume-lead.js';
-import { holdsLeadSeat } from '../../sessions/terminal-identity.js';
+import { holdsLeadSeat, resetLeadSeats } from '../../sessions/terminal-identity.js';
 import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import {
@@ -129,36 +129,13 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
     expect(literal).toMatchObject({ allowed: true, stdout: 'fake-cleo find $HOME a\\b $(id)\n' });
   });
 
-  it('selects compact reads by live session, never by the role label alone', async () => {
-    const db = await createTestDb();
-    try {
-      const sessionId = await bindTestSession(db);
-      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
-      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
-      writeLeadRecord(db.tempDir, {
-        epicId: 'T300',
-        processes: [{ role: 'lead', pid: process.pid, startedAt: null }],
-        mode: 'interactive',
-        cleoSessionId: sessionId,
-        providerCli: 'claude',
-        providerSessionId: 'provider-lead-session',
-        mailbox: null,
-        tempDir: null,
-        startedAt: new Date().toISOString(),
-      });
-      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
-      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
-      const worker = await bindTestSession(db, 'ses_20260930000000_ffffaa');
-      expect(await holdsLeadSeat(db.tempDir, worker)).toBe(false);
-      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
-    } finally {
-      await db.cleanup();
-      vi.unstubAllEnvs();
-    }
-  });
-
   it('requires the native project seat and its exact provider binding', async () => {
     const db = await createTestDb();
+    // Each step changes the seat's state, so none may reuse the last answer.
+    const fresh = (session: string) => {
+      resetLeadSeats();
+      return holdsLeadSeat(db.tempDir, session);
+    };
     try {
       const sessionId = await bindTestSession(db);
       const id = 'project-seat';
@@ -204,29 +181,57 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
         stderr: '',
       }));
       vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
-      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      expect(await fresh(sessionId)).toBe(false);
       state.liveness.session.session_id = 'holder';
       run.mockClear();
+      expect(await fresh(sessionId)).toBe(true);
+      expect(run).toHaveBeenCalledTimes(1);
+      // The same caller reuses the answer; another session or agent asks for itself.
       expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
       expect(run).toHaveBeenCalledTimes(1);
+      vi.stubEnv('CLEO_AGENT_ID', 'other');
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
+      expect(run).toHaveBeenCalledTimes(2);
+      vi.stubEnv('CLEO_AGENT_ID', undefined);
+      expect(await holdsLeadSeat(db.tempDir, 'ses_20260930000000_ffffaa')).toBe(false);
       expect(JSON.stringify(await observeLead(db.tempDir, id))).not.toContain('holder');
       drainWarnings();
       run.mockResolvedValueOnce({ missing: false, exitCode: null, stdout: '', stderr: '' });
-      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      expect(await fresh(sessionId)).toBe(false);
       expect(drainWarnings()).toMatchObject([{ code: 'W_LEAD_SEAT_TIMEOUT' }]);
+      // A timeout proves nothing, so the next read asks again.
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
       state.liveness.authoritative = false;
-      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      expect(await fresh(sessionId)).toBe(false);
       expect(drainWarnings()).toBeUndefined();
 
       // A session that is not a lead by its own account never pays for the seat call.
       state.liveness.authoritative = true;
       const asks = async () => {
         run.mockClear();
-        const held = await holdsLeadSeat(db.tempDir, sessionId);
+        const held = await fresh(sessionId);
         return { held, calls: run.mock.calls.length };
       };
-      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
-      expect(await asks()).toEqual({ held: false, calls: 0 });
+      // A live epic lead record changes nothing: no role check is skipped, no seat is implied.
+      writeLeadRecord(db.tempDir, {
+        epicId: 'T300',
+        processes: [{ role: 'lead', pid: process.pid, startedAt: null }],
+        mode: 'interactive',
+        cleoSessionId: sessionId,
+        providerCli: 'claude',
+        providerSessionId: 'holder',
+        mailbox: null,
+        tempDir: null,
+        startedAt: new Date().toISOString(),
+      });
+      for (const role of ['worker', 'subagent']) {
+        vi.stubEnv('CLEO_AGENT_ROLE', role);
+        expect(await asks()).toEqual({ held: false, calls: 0 });
+      }
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      state.liveness.session.session_id = 'other';
+      expect(await asks()).toEqual({ held: false, calls: 1 });
+      state.liveness.session.session_id = 'holder';
       vi.stubEnv('CLEO_AGENT_ROLE', undefined);
       expect(await asks()).toEqual({ held: true, calls: 1 });
       await seedTasks(db.accessor, [{ id: 'T1', title: 'Started work', type: 'task' }]);

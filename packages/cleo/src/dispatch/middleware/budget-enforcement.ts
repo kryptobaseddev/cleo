@@ -33,6 +33,7 @@ import {
   MAX_TRIMMED_PATHS,
   writtenInstructions,
 } from '@cleocode/core/dispatch/mvi-projection';
+import { projectionFieldBytes } from '@cleocode/lafs/budgetEnforcement';
 import { getFieldContext } from '../../cli/field-context.js';
 import { getProjectionOptOut } from '../../cli/projection-context.js';
 import {
@@ -383,6 +384,37 @@ async function fitProjectBriefing(
 }
 
 /**
+ * The token ceiling drops the trailing `recentNotes` of `cleo focus` first.
+ * Put back the notes that state a hold, in full and over the ceiling if need be:
+ * a reader must never miss a "do not merge" (T15671). The omission marker then
+ * counts only the ordinary notes that stay out.
+ *
+ * @param before - The focus record before truncation.
+ * @param after - The truncated record; changed in place.
+ */
+async function restoreFocusHolds(before: unknown, after: unknown): Promise<void> {
+  if (!isRecord(before) || !isRecord(after) || after['recentNotes'] !== undefined) return;
+  const notes = before['recentNotes'];
+  if (!Array.isArray(notes)) return;
+  const { isHoldNote } = await import('@cleocode/core/sessions/lead-read');
+  const holds = notes.filter((note) => isHoldNote(String(note)));
+  if (holds.length === 0) return;
+  const ordinary = notes.filter((note) => !holds.includes(note));
+  after['recentNotes'] = holds;
+  const withheld = after['_withheld'];
+  if (!isRecord(withheld)) return;
+  if (ordinary.length > 0) withheld['recentNotes'] = projectionFieldBytes(ordinary);
+  else delete withheld['recentNotes'];
+  const fields = after['_truncatedFields'];
+  if (ordinary.length === 0 && Array.isArray(fields))
+    after['_truncatedFields'] = fields.filter((field) => field !== 'recentNotes');
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
  * Create the MVI budget-enforcement middleware.
  *
  * @returns A `Middleware` that enforces {@link BUDGET_POLICIES} (plus the
@@ -524,6 +556,7 @@ export function createBudgetEnforcement(): Middleware {
 
     response.meta = enforcedMeta;
     if (enforcedData !== undefined) {
+      if (req.domain === 'focus') await restoreFocusHolds(response.data, enforcedData);
       response.data = enforcedData;
     }
     applyByteCap(req, response, fullViewOverride);

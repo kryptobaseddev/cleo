@@ -35,19 +35,38 @@ const looseHolds = [
 const blocker = /(?<![a-z])block(?:ed|ers?|ing)(?![a-z])(?!"\s*:\s*(?:\[\s*\]|null|""))/i;
 
 /**
- * Whether a task note states a hold or a blocker. The shared
- * {@link isSessionHold} reads the note without its UTC stamp, which would
- * otherwise open the first sentence.
+ * Prohibitions: "Do not merge PR 77 until QA signs off", "DO NOT COMPLETE",
+ * "No merge until green". The shared rule skips them because it also ranks the
+ * lead board. Advice on how to read a fact ("do not infer") holds nothing.
+ */
+const prohibitions = [
+  /\b(?:(?:do|must|should)\s+not|(?:do|must|should)n['’]t)\s+(?!(?:infer|interpret|attribute|count|treat|mistake|assume|call|prove|suggest|establish|cover|exist)\b)\p{L}/iu,
+  /(?:^|[.:;!?\n])[^\p{L}\n]*(?:never|no|not)\s+(?:\p{L}+\s+)?(?:merg|start|complet|clos|ship|releas|publish|deploy|push|land|dispatch|delet|restart)(?:e|es|s|ing|ion|ions|ment)?\b/iu,
+];
+
+/**
+ * Whether a task note tells the reader to hold: the shared {@link isSessionHold}
+ * rule plus prohibitions. Default and lead focus both print such a note in full,
+ * however old it is. The UTC stamp is dropped first; it would otherwise open the
+ * first sentence.
+ *
+ * @param note - One stored task note, stamp included.
+ * @returns True when no focus view may omit the note.
+ */
+export function isHoldNote(note: string): boolean {
+  const text = note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
+  return isSessionHold(text) || prohibitions.some((rule) => rule.test(text));
+}
+
+/**
+ * Whether a task note states a hold in any form, or a blocker. Wider than
+ * {@link isHoldNote}: the lead view prints no other note.
  *
  * @param note - One stored task note, stamp included.
  * @returns True when the lead view must keep the note verbatim.
  */
 export function isLeadHoldNote(note: string): boolean {
-  return (
-    isSessionHold(note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '')) ||
-    blocker.test(note) ||
-    looseHolds.some((hold) => hold.test(note))
-  );
+  return isHoldNote(note) || blocker.test(note) || looseHolds.some((hold) => hold.test(note));
 }
 
 /** Keep every hold and blocker note verbatim; count the ordinary ones. */
@@ -59,6 +78,38 @@ function leadNotes(notes: unknown) {
     recentNotes: holds,
     ...(ordinary.length > 0 && {
       ordinaryNotes: { count: ordinary.length, bytes: projectionFieldBytes(ordinary) },
+    }),
+  };
+}
+
+/** Rows of an unbounded list a lead view prints: ready tasks, and criteria without a hold. */
+const LEAD_ROWS = 5;
+
+/**
+ * Every criterion that states a hold, in full, plus the first
+ * {@link LEAD_ROWS} others, keyed by alias; the rest as a count, their size
+ * and the exact command that prints them.
+ */
+function leadCriteria(rows: readonly Row[], fullView: string): Row {
+  let room = LEAD_ROWS;
+  const kept = rows.filter((row) => isLeadHoldNote(String(row.text)) || room-- > 0);
+  const omitted = rows.filter((row) => !kept.includes(row)).map((row) => row.text);
+  return {
+    acceptance: Object.fromEntries(kept.map((row) => [row.alias, row.text])),
+    ...(omitted.length > 0 && {
+      moreAcceptance: { count: omitted.length, bytes: projectionFieldBytes(omitted), fullView },
+    }),
+  };
+}
+
+/** The first {@link LEAD_ROWS} ready tasks, and the rest as a count, size and exact command. */
+function leadWave(wave: unknown, fullView: string): Row {
+  if (!Array.isArray(wave)) return { readyWave: wave };
+  const rest = wave.slice(LEAD_ROWS);
+  return {
+    readyWave: wave.slice(0, LEAD_ROWS).map(withoutEmpty),
+    ...(rest.length > 0 && {
+      moreReady: { count: rest.length, bytes: projectionFieldBytes(rest), fullView },
     }),
   };
 }
@@ -135,7 +186,7 @@ function leadShow(data: Row, shown: Row, fullView: string): Row {
   };
   const view = isRecord(data.view) ? data.view : {};
   const { acRows, ...rest } = data;
-  if (!Array.isArray(acRows))
+  if (!Array.isArray(acRows) || !acRows.every(isRecord))
     return shortenWithheld({
       ...discloseProjection(data, {
         task: shortenWithheld(task),
@@ -143,7 +194,8 @@ function leadShow(data: Row, shown: Row, fullView: string): Row {
         fullView,
       }),
     });
-  // The criteria below are the same text, so neither copy counts as withheld.
+  // The criteria below are the same text and state their own omissions, so
+  // neither copy counts as withheld.
   const { acceptance: _shown, ...marker } = isRecord(task[WITHHELD_KEY]) ? task[WITHHELD_KEY] : {};
   return shortenWithheld({
     ...discloseProjection(rest, {
@@ -151,8 +203,7 @@ function leadShow(data: Row, shown: Row, fullView: string): Row {
       nextAction: view.nextAction,
       childRollup: view.childRollup,
       gatesStatus: view.gatesStatus,
-      // A criterion can carry a hold, so its text always stays, keyed by alias.
-      acceptance: Object.fromEntries(acRows.map((row) => [row.alias, row.text])),
+      ...leadCriteria(acRows, fullView),
       fullView,
     }),
   });
@@ -199,7 +250,7 @@ export function compactLeadRead(data: unknown, operation: string, fullView: stri
       coverage: diagnosticStatus(coverage),
       knowledgeHealth: health,
       blockers,
-      readyWave: Array.isArray(data.readyWave) ? data.readyWave.map(withoutEmpty) : data.readyWave,
+      ...leadWave(data.readyWave, fullView),
       ...leadNotes(data.recentNotes),
       _truncated: data._truncated,
       _truncatedFields: data._truncatedFields,

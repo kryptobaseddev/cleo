@@ -51,12 +51,11 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { join } from 'node:path';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
-import { boundedExecOptions, getCleoStateDir, readPortableProjectId } from '@cleocode/paths';
-import { resolveCleoDir } from '../paths.js';
+import { boundedExecOptions, getCleoStateDir } from '@cleocode/paths';
 import { isPidAlive } from '../store/pid-alive.js';
 import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
 
@@ -1437,37 +1436,27 @@ function resolveAnchor(
   );
 }
 
-/**
- * Directory holding a project's lead records (`<cleoDir>/leads`).
- *
- * @param projectRoot - Project root.
- * @returns The directory path.
- * @task T14363
- */
-export function leadRecordsDir(projectRoot: string): string {
-  return join(resolveCleoDir(projectRoot), 'leads');
+/** How long one session's seat answer is reused: about one lead turn. */
+const LEAD_SEAT_TTL_MS = 60_000;
+
+/** Seat answers by caller ({@link holdsLeadSeat}). The warm CLI daemon serves many callers. */
+const leadSeats = new Map<string, { readonly held: boolean; readonly until: number }>();
+
+/** Forget every cached seat answer (tests). @internal */
+export function resetLeadSeats(): void {
+  leadSeats.clear();
 }
 
 /**
- * Whether any lead record may exist, without loading `lead-records.ts` and its
- * reaper, AgentMBX and worktree imports (gate 39).
- *
- * @param projectRoot - Project root.
- * @returns True when the lead records directory exists.
- * @task T14363
- */
-export function hasLeadRecords(projectRoot: string): boolean {
-  return existsSync(leadRecordsDir(projectRoot));
-}
-
-/**
- * Whether the calling terminal is a live epic lead, or the bound provider
- * holding this project's native lead seat. It selects the compact lead output
- * and grants no authority; an unconfirmed holder keeps the normal output.
+ * Whether the calling terminal is the project's lead, by the shared
+ * `isLeadSession` check. It selects the compact lead output and grants no
+ * authority; an unconfirmed lead keeps the normal output.
  *
  * Every bound CLI read runs this, so it lives in a module those reads already
- * load. The seat reader and its zod schemas load only for a session that may
- * hold the seat (gate 39).
+ * load: the shared check and its zod schemas load only for a session that may
+ * be the lead (gate 39). The AgentMBX call takes about a second, so the answer
+ * is kept in this process for {@link LEAD_SEAT_TTL_MS}, per project, session,
+ * provider id, role and agent. No other session ever reads it.
  *
  * @param root - Project root.
  * @param sessionId - CLEO session the caller claims.
@@ -1488,29 +1477,31 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
     )
       return false;
 
-    if (hasLeadRecords(root)) {
-      const { listLeadRecords, isLeadAlive } = await import('../orchestrate/lead-records.js');
-      const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
-      if (record) return isLeadAlive(record);
-    }
-
-    // A child can inherit the provider's environment without holding its seat.
+    // Cheap facts first. A child can inherit the provider's environment without being the lead.
+    // A session that declares another role, or declares none and works on a started task or in
+    // a task worktree, says itself that it is not the lead.
     if (bound.session.spawnedBySessionId || bound.session.parentSessionId) return false;
-    // The seat check runs another program. Spare it when the session says it is not a lead: it
-    // declares another role, or declares none and works on a started task or in a task worktree.
     const role = process.env['CLEO_AGENT_ROLE']?.trim();
     const claimsLead = role === 'lead' || role === 'orchestrator';
     if (!claimsLead && (role || bound.session.taskWork?.taskId)) return false;
     // Only the caller's own provider key: a nested harness also inherits the outer one's id.
     const own = resolveTerminalKeys().find((key) => key.kind === 'provider');
     const keys = own && (await listSessionBindingKeys([sessionId], root)).get(sessionId);
-    if (!keys?.some((key) => key.kind === 'provider' && key.key === own?.key)) return false;
+    if (!own || !keys?.some((key) => key.kind === 'provider' && key.key === own.key)) return false;
     if (!claimsLead && keys.some((key) => key.kind === 'worktree')) return false;
-    const project = readPortableProjectId(root);
-    if (project.status !== 'valid') return false;
-    const { observeLeadSeat } = await import('./resume-lead.js');
-    const { incumbent, held } = await observeLeadSeat(root, project.projectId, undefined, 3000);
-    if ('reason' in incumbent && incumbent.reason === 'timeout') {
+
+    const caller = JSON.stringify([root, sessionId, own.key, role, process.env['CLEO_AGENT_ID']]);
+    const known = leadSeats.get(caller);
+    if (known && known.until > Date.now()) return known.held;
+    let timedOut = false;
+    const { isLeadSession } = await import('./lead-checkpoint.js');
+    const held = await isLeadSession(root, bound.session, {
+      timeoutMs: 3000,
+      onTimeout: () => {
+        timedOut = true;
+      },
+    });
+    if (timedOut) {
       const { pushWarning } = await import('../output.js');
       pushWarning({
         // @sync-invariant none:input-shape the warning only reports a skipped output default; nothing is rejected
@@ -1519,7 +1510,10 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
           'The lead seat check (agentmbx lead state) timed out after 3 s, so this read uses the ' +
           'normal output, not the compact lead view. Run it again for the compact view.',
       });
+      return false;
     }
+    if (leadSeats.size >= LIVE_ANCHOR_MEMO_MAX) leadSeats.clear();
+    leadSeats.set(caller, { held, until: Date.now() + LEAD_SEAT_TTL_MS });
     return held;
   } catch {
     return false;

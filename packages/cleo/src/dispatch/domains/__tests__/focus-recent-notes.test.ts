@@ -43,6 +43,13 @@ describe('focus recentNotes (T15044)', () => {
     await seedTasks(env.accessor, [
       { id: 'T100', title: 'Epic', type: 'epic' },
       { id: 'T001', title: 'With notes', type: 'task', parentId: 'T100', notes },
+      {
+        id: 'T003',
+        title: 'Old hold',
+        type: 'task',
+        parentId: 'T100',
+        notes: ['Do not merge PR 77 until QA signs off', ...notes],
+      },
       { id: 'T002', title: 'No notes', type: 'task', parentId: 'T100' },
     ]);
   });
@@ -57,6 +64,14 @@ describe('focus recentNotes (T15044)', () => {
     expect(res.success).toBe(true);
     const data = res.data as { recentNotes?: string[] };
     expect(data.recentNotes).toEqual(['note 3', 'note 4', 'note 5', 'note 6', 'note 7']);
+  });
+
+  it('keeps a hold older than the newest five notes (T15671)', async () => {
+    const res = await new FocusHandler().query('show', { id: 'T003' });
+    expect((res.data as { recentNotes?: string[] }).recentNotes).toEqual([
+      'Do not merge PR 77 until QA signs off',
+      ...['note 3', 'note 4', 'note 5', 'note 6', 'note 7'],
+    ]);
   });
 
   it('returns every note for the lead view (T15671)', async () => {

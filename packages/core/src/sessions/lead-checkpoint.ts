@@ -392,15 +392,30 @@ export async function readLeadCrashCheckpoint(
 /** What {@link leadStanding} proved. `unverifiable`: this machine has no AgentMBX to ask. */
 type LeadStanding = 'lead' | 'not-lead' | 'unverifiable';
 
-async function leadStanding(projectRoot: string, session: Session): Promise<LeadStanding> {
+/** How {@link isLeadSession} asks AgentMBX. */
+export interface LeadProbe {
+  /** Limit for the AgentMBX call. */
+  readonly timeoutMs?: number;
+  /** Called when the call ran out of time, so the answer proves nothing. */
+  readonly onTimeout?: () => void;
+}
+
+async function leadStanding(
+  projectRoot: string,
+  session: Session,
+  probe: LeadProbe = {},
+): Promise<LeadStanding> {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
   if (isChildSession(session)) return 'not-lead';
   const { observeLeadSeat } = await import('./resume-lead.js');
   const { incumbent, held } = await observeLeadSeat(
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
+    undefined,
+    probe.timeoutMs,
   );
   if (held) return 'lead';
+  if ('reason' in incumbent && incumbent.reason === 'timeout') probe.onTimeout?.();
   return incumbent.state === 'unknown' && ['disabled', 'unavailable'].includes(incumbent.reason)
     ? 'unverifiable'
     : 'not-lead';
@@ -417,11 +432,16 @@ async function leadStanding(projectRoot: string, session: Session): Promise<Lead
  * @param projectRoot - Project whose incumbent is read from AgentMBX.
  * @param session - The caller's own session. The harness id comes from this process, so
  *   another session's record gives a wrong answer.
+ * @param probe - Time limit and timeout notice for the AgentMBX call.
  * @returns `true` only when AgentMBX names this session as the live lead.
  * @task T15649
  */
-export async function isLeadSession(projectRoot: string, session: Session): Promise<boolean> {
-  return (await leadStanding(projectRoot, session)) === 'lead';
+export async function isLeadSession(
+  projectRoot: string,
+  session: Session,
+  probe?: LeadProbe,
+): Promise<boolean> {
+  return (await leadStanding(projectRoot, session, probe)) === 'lead';
 }
 
 /** Decide whether a session may write the checkpoint, and whether that transfers the seat. */

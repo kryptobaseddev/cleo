@@ -32,7 +32,6 @@ import { getEnrichedWaves, planEpicWaves } from '../orchestration/waves.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
 import { isSagaShape } from '../sagas/enforcement.js';
 import { resolveSagaMemberIds } from '../sagas/storage.js';
-import { hasLeadRecords } from '../sessions/terminal-identity.js';
 import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
 import { orderByRanking } from '../task-tools/score-task-priority.js';
 import type { DepGraphIssue } from '../tasks/dep-graph-validator.js';
@@ -44,6 +43,7 @@ import {
 import { loadRankingContext } from '../tasks/task-next.js';
 import { computeAgentAdmission } from './admission.js';
 import type { ReapedLead } from './lead-records.js';
+import { hasLeadRecords } from './lead-records-dir.js';
 import { listWorkerRecords, reconcileWorkerExits, type WorkerRecord } from './worker-records.js';
 
 // ---------------------------------------------------------------------------

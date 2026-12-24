@@ -42,10 +42,10 @@ import {
   orcaLeadTerminalSchema,
 } from '@cleocode/contracts/orca-execution.js';
 import { type ProcessLiveness, probeProcess } from '@cleocode/worktree';
-import { leadRecordsDir } from '../sessions/terminal-identity.js';
 import { withLockSync } from '../store/lock.js';
 import { endSession, getSession } from '../store/session-store.js';
 import { type AgentMbxClient, createAgentMbxClient } from './agentmbx.js';
+import { leadRecordsDir } from './lead-records-dir.js';
 
 /** One process of a lead, identified by pid AND start time (pids are reused). */
 export interface LeadProcess {
