@@ -2,7 +2,7 @@
   "adapters/src/providers/kimi/spawn.ts :: const response = await fetch(`${MOONSHOT_API_BASE}/chat/completions`, {",
   "caamp/src/core/network/fetch.ts :: return await fetch(url, {",
   "cleo/src/cli/web-subsystem.ts :: const response = await fetch(`http://${host}:${port}/api/health`);",
-  "contracts/src/facade.ts :: fetch(params: { ids: string[] }): Promise<unknown>;",
+  "contracts/src/facade.ts :: fetch(params: MemoryFetchParams): Promise<unknown>;",
   "core/src/brain-tools/brain-fetch.ts :: const result = await fetch(input.projectRoot, input.params);",
   "core/src/cloud/http.ts :: this.fetch = o.fetch ?? ((i, init) => globalThis.fetch(i, init));",
   "core/src/cloud/journal.ts :: const dl = await this.o.http.request(",

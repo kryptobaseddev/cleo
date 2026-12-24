@@ -10,7 +10,11 @@
  */
 
 import type { BrainSourceConfidence } from './brain.js';
-import type { SessionBackgroundJobStatus, SessionRegisteredJobs } from './operations/session.js';
+import type {
+  SessionBackgroundJobStatus,
+  SessionEndResult,
+  SessionRegisteredJobs,
+} from './operations/session.js';
 import type { LinkedPr } from './review-verdict.js';
 import type { TaskPriority, TaskStatus, TaskType, TaskWaitingOn } from './task.js';
 import type { UnownedClaim, UnownedClaimsReport } from './unowned-claims.js';
@@ -652,6 +656,8 @@ export interface ImplicitSessionStart {
  * Sessions without a task also use their own session keys.
  */
 export interface ProjectHandoffWorkstream {
+  /** Historical assignments. Check each task's current status before taking work. */
+  claimedTaskIdsAtEnd?: string[];
   /** Retained even when another session holds the epic display key. */
   epicId?: string;
   /** Workstream key: `epic:<id>`, `task:<id>` or `session:<id>`. */
@@ -671,6 +677,8 @@ export interface ProjectHandoffWorkstream {
   note: string | null;
   /** Next action, when written. */
   nextAction: string | null;
+  /** Clipping disclosure from the original writer. */
+  nextActionTruncation?: SessionEndResult['nextActionTruncation'];
   /** A historical action or continuation never establishes current PR state. */
   actionPrStatus?: ActionPrStatus;
   /** Structured handoff including written blockers, separate from blocked task IDs. */

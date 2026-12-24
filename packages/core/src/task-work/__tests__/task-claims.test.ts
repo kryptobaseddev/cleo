@@ -19,9 +19,11 @@
  * @epic T12497
  */
 
+import { once } from 'node:events';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import {
   ExitCode,
   type Session,
@@ -261,6 +263,128 @@ describe('leased task claims (T12502)', () => {
     expect(Date.parse(task?.claim?.leaseExpiresAt ?? '')).toBeGreaterThan(Date.now());
     expect(taskVersion(task)).toBe(v);
     expect(await renewClaimsForSession(env.accessor, SES_B)).toBe(0);
+  });
+
+  it('T15617 waits for a competing writer before reading the release set', async () => {
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    // A separate thread can commit while the main SQLite handle waits.
+    const writer = new Worker(
+      `const { parentPort, workerData } = require('node:worker_threads');
+       const { DatabaseSync } = require('node:sqlite');
+       const db = new DatabaseSync(workerData);
+       db.exec('BEGIN IMMEDIATE');
+       parentPort.postMessage('locked');
+       setTimeout(() => { db.exec('COMMIT'); db.close(); }, 400);`,
+      { eval: true, workerData: join(env.cleoDir, 'cleo.db') },
+    );
+    try {
+      expect(await once(writer, 'message')).toEqual(['locked']);
+      const ended = await endSession(SES_A, 'lead exited', env.tempDir);
+      expect(ended?.status).toBe('ended');
+      expect(ended?.stats?.claimsAtEnd?.taskIds).toEqual(['T001']);
+      expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
+    } finally {
+      await writer.terminate();
+    }
+  });
+
+  it('T15617 joins an existing transaction on partial end without nesting BEGIN', async () => {
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    await env.accessor.transaction(async () => {
+      const ended = await endSession(SES_A, 'lead exited', env.tempDir);
+      expect(ended?.stats?.claimsAtEnd?.taskIds).toEqual(['T001']);
+    });
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
+  });
+
+  it('T15617 preserves assignments when worker retirement orphans a session', async () => {
+    const { orphanSessionsAndReleaseLocks } = await import(
+      '../../sessions/retire-worker-session.js'
+    );
+    const { computeHandoff } = await import('../../sessions/handoff.js');
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    await orphanSessionsAndReleaseLocks(env.tempDir, [session(SES_A)]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
+    const history = await computeHandoff(env.tempDir, { sessionId: SES_A });
+    expect(history.claimedTaskIdsAtEnd).toEqual(['T001']);
+  });
+
+  it('T15617 exposes a lead exit in the shared briefing even after a lease lapses', async () => {
+    const { endLeadSession } = await import('../../orchestrate/lead-records.js');
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    await env.accessor.claimTask('T002', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    await expireLease();
+    const ended = await endLeadSession(SES_A, 'lead exited', env.tempDir);
+    expect(ended?.stats?.claimsAtEnd).toEqual({
+      endedAt: ended?.endedAt,
+      taskIds: ['T001', 'T002'],
+    });
+    expect((await env.accessor.loadSingleTask('T002'))?.claim).toBeFalsy();
+    expect((await computeBriefing(env.tempDir)).lastSession?.handoff).toMatchObject({
+      claimedTaskIdsAtEnd: ['T001', 'T002'],
+    });
+    const again = await endLeadSession(SES_A, 'lead died; reaped', env.tempDir);
+    expect(again?.endedAt).toEqual(ended?.endedAt);
+    expect(again?.notes).toEqual(['lead exited']);
+  });
+
+  it('T15617 preserves every claim released by the end trigger, even without a note', async () => {
+    const { computeHandoff, getProjectHandoff, persistHandoff } = await import(
+      '../../sessions/handoff.js'
+    );
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const { readBriefingRecoverySection } = await import('../../sessions/briefing-recovery.js');
+    const { capEnvelopeData } = await import('../../dispatch/mvi-projection.js');
+    const live = Array.from({ length: 12 }, (_, i) => 'T' + (101 + i));
+    await seedTasks(
+      env.accessor,
+      live.map((id, i) => ({ id, ...(i === 1 && { depends: [live[0]!] }) })),
+    );
+    const ids = ['T001', ...live];
+    for (const id of ids) {
+      await env.accessor.claimTask(id, { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    }
+    await env.accessor.claimTask('T002', { sessionId: SES_B, agentId: null, mode: 'acquire' });
+    await expireLease();
+    const finish = async (id: string, at: string) => {
+      const ending: Session = { ...session(id), status: 'ended', endedAt: at };
+      await env.accessor.upsertSingleSession(ending);
+      // A retry can carry the original record from before the release.
+      await env.accessor.upsertSingleSession(ending);
+      const handoff = await computeHandoff(env.tempDir, { sessionId: id });
+      await persistHandoff(env.tempDir, id, handoff);
+    };
+    // T001 lapsed but the end trigger still clears this session's assignment.
+    await finish(SES_A, new Date().toISOString());
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeFalsy();
+    expect((await env.accessor.loadSingleTask(live[0]!))?.claim).toBeFalsy();
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(SES_B);
+    const briefing = await computeBriefing(env.tempDir);
+    expect(briefing.lastSession?.handoff).toMatchObject({ claimedTaskIdsAtEnd: ids, note: null });
+    const capped = capEnvelopeData(
+      { ...briefing, extra: 'x'.repeat(10000) },
+      { fullView: 'cleo briefing --full' },
+    );
+    expect(capped.bytes).toBeLessThanOrEqual(8192);
+    expect(capped.data).toMatchObject({
+      lastSession: {
+        handoff: { claimedTaskIdsAtEnd: ids.slice(0, 8), claimCountAtEnd: ids.length },
+      },
+    });
+    await finish(SES_B, new Date(Date.now() + 1000).toISOString());
+    const rows = (await getProjectHandoff(env.tempDir)).workstreams;
+    expect(rows.find((r) => r.sessionId === SES_B)).toMatchObject({
+      claimedTaskIdsAtEnd: ['T002'],
+    });
+    expect(rows.find((r) => r.sessionId === SES_A)).toMatchObject({ claimedTaskIdsAtEnd: ids });
+    const section = await readBriefingRecoverySection(env.tempDir, 'projectHandoff', {
+      full: true,
+    });
+    expect(JSON.parse(section.content!).history).toContainEqual(
+      expect.objectContaining({ sessionId: SES_A, claimedTaskIdsAtEnd: ids }),
+    );
+    expect((await env.accessor.loadSingleTask(live[1]!))?.depends).toEqual([live[0]]);
   });
 
   it('explicit renew works only for the holder', async () => {

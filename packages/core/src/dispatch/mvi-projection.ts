@@ -709,7 +709,7 @@ export interface EnvelopeCapResult {
 /** A shortened string keeps at least this many characters; one under twice it is never cut. */
 const MIN_STRING_CHARS = 120;
 /** At most this many trimmed paths are listed in the marker. */
-const MAX_TRIMMED_PATHS = 20;
+export const MAX_TRIMMED_PATHS = 20;
 
 /** UTF-8 byte length of a value's JSON serialization. */
 function jsonBytes(value: unknown): number {
@@ -953,6 +953,10 @@ function handoffPreview(handoff: Record<string, unknown>) {
         }
       : continuation,
     openBlockers: first(openBlockers),
+    ...(Array.isArray(handoff['claimedTaskIdsAtEnd']) && {
+      claimedTaskIdsAtEnd: handoff['claimedTaskIdsAtEnd'].slice(0, 8),
+      claimCountAtEnd: handoff['claimedTaskIdsAtEnd'].length,
+    }),
   };
 }
 
@@ -1012,6 +1016,58 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
     paths.push('/' + key);
     trimmed.push('/' + key);
   };
+  // Remove only anonymous copies of a queue already carried by a writer.
+  // Otherwise halving the workstream array can keep only empty recent sessions.
+  const project = root['projectHandoff'];
+  if (isRecord(project) && Array.isArray(project['workstreams'])) {
+    const rows = project['workstreams'];
+    const queues = new Set<string>();
+    for (const row of rows) {
+      if (
+        isRecord(row) &&
+        (row['nextAction'] || row['continuation']) &&
+        Array.isArray(row['openBlockers']) &&
+        row['openBlockers'].length === 0 &&
+        Array.isArray(row['nextSuggested'])
+      )
+        queues.add(JSON.stringify(row['nextSuggested']));
+    }
+    const kept = rows.filter((row) => {
+      if (!isRecord(row)) return true;
+      const {
+        key,
+        sessionId,
+        endedAt,
+        nextSuggested,
+        openBlockers,
+        tasksCompleted,
+        agent,
+        lastTask,
+        note,
+        nextAction,
+        ...extra
+      } = row;
+      return !(
+        typeof sessionId === 'string' &&
+        key === 'session:' + sessionId &&
+        typeof endedAt === 'string' &&
+        agent === null &&
+        lastTask === null &&
+        note === null &&
+        nextAction === null &&
+        Array.isArray(openBlockers) &&
+        openBlockers.length === 0 &&
+        Array.isArray(tasksCompleted) &&
+        tasksCompleted.length === 0 &&
+        Object.keys(extra).length === 0 &&
+        queues.has(JSON.stringify(nextSuggested))
+      );
+    });
+    if (kept.length < rows.length) {
+      root['projectHandoff'] = { ...project, workstreams: kept, truncated: true };
+      trimmed.push('/projectHandoff/workstreams');
+    }
+  }
   const unowned = root['unownedClaims'];
   if (isRecord(unowned) && Array.isArray(unowned['items'])) {
     protect('unownedClaims', { ...unowned, items: unowned['items'].slice(0, 1) });
@@ -1259,14 +1315,148 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
 }
 
+/** Omit repeated empty evidence pairs in a capped start receipt without changing shared tasks. */
+export function compactEmptyRootEvidence(resume: unknown) {
+  if (!isRecord(resume)) return;
+  const anchors = resume['projectAnchors'];
+  if (!isRecord(anchors) || !Array.isArray(anchors['roots'])) return;
+  const compact = (entry: unknown) => {
+    if (!isRecord(entry) || !isRecord(entry['task'])) return entry;
+    const { lastEvidence, linkedPrs, ...task } = entry['task'];
+    if (lastEvidence !== null || !Array.isArray(linkedPrs) || linkedPrs.length) return entry;
+    return { ...entry, task };
+  };
+  const roots = anchors['roots'].map(compact);
+  return {
+    ...resume,
+    projectAnchors: { ...anchors, roots, continuation: compact(anchors['continuation']) },
+  };
+}
+
+/** Restore the latest author's whole change list independently of the step preview. */
+export function writtenInstructions(original: unknown, projected: Record<string, unknown>) {
+  if (!isRecord(original)) return;
+  const source = isRecord(original['briefing']) ? original['briefing'] : original;
+  const latest = source['lastSession'];
+  const visible = projected['lastSession'];
+  if (!isRecord(latest) || !isRecord(visible) || latest['endedAt'] !== visible['endedAt']) return;
+  const saved = latest['handoff'];
+  const shown = visible['handoff'];
+  if (!isRecord(saved) || !isRecord(shown)) return;
+  const full = saved['continuation'];
+  const preview = shown['continuation'];
+  if (!isRecord(full) || !isRecord(preview) || 'changedWork' in preview) return;
+  const { changedWork } = full;
+  if (!Array.isArray(changedWork) || !changedWork.length) return;
+  return { ...visible, handoff: { ...shown, continuation: { ...preview, changedWork } } };
+}
+
+/** Earlier writers recorded an input position, before blanks and duplicates
+ * were removed. Only the first cut was identified. A retained position cannot
+ * be later than that input position. Never assign a cut to an unrelated step.
+ * @internal
+ */
+export function retainedActionReceipt<T>(receipt: T, actions: unknown): T | undefined {
+  if (
+    !receipt ||
+    typeof receipt !== 'object' ||
+    'steps' in receipt ||
+    !('step' in receipt) ||
+    typeof receipt.step !== 'number' ||
+    !Array.isArray(actions)
+  )
+    return receipt;
+  const input = receipt.step;
+  const candidates: number[] = [];
+  for (let i = 0; i < input && i < actions.length; i++) {
+    const step = actions[i];
+    if (typeof step === 'string' && step.length >= 490 && step.length <= 500)
+      candidates.push(i + 1);
+  }
+  // Lost inputs cannot be reconstructed. Let the reader flag all plausible
+  // steps as possibly clipped when the exact one cannot be established.
+  if (candidates.length !== 1) return undefined;
+  const step = candidates[0]!;
+  return step === input
+    ? receipt
+    : {
+        ...receipt,
+        step,
+        warning: `Step ${step} was shortened. Check the saved evidence before acting.`,
+      };
+}
+
+/** Keep a shortening warning inseparable from its historical step, even
+ * when the caller projects only the step list. A fetch returns the stored
+ * evidence, which may itself have been clipped by the original writer.
+ * @internal
+ */
+export function displayedSteps<T>(
+  row: { sessionId?: unknown; nextAction?: unknown; nextActionTruncation?: T },
+  steps: unknown,
+  compact = false,
+) {
+  const nextActionTruncation = retainedActionReceipt(row.nextActionTruncation, steps);
+  const marker = isRecord(nextActionTruncation) ? nextActionTruncation : undefined;
+  const hint = typeof row.nextAction === 'string' ? row.nextAction : undefined;
+  const source =
+    typeof row.sessionId === 'string' && /^[\w-]+$/.test(row.sessionId)
+      ? 'cleo session status --session ' + row.sessionId + ' --full'
+      : 'cleo briefing inject --section projectHandoff --full';
+  const actions = Array.isArray(steps) && steps.length ? steps : undefined;
+  const nextActions = actions?.map((step: string, index: number) => {
+    if (typeof step !== 'string') return step;
+    const n = index + 1;
+    const entries = marker?.['steps'];
+    const entry = Array.isArray(entries)
+      ? entries.find((item) => isRecord(item) && item['step'] === n)
+      : marker?.['step'] === n
+        ? marker
+        : undefined;
+    const original =
+      typeof entry?.['originalChars'] === 'number' ? entry['originalChars'] : undefined;
+    // Reading an old continuation trims trailing spaces after its original cut.
+    // With a complete receipt, only the listed positions were clipped.
+    // Longer steps were never bounded by the 500-character writer.
+    if (
+      !original &&
+      (Array.isArray(entries) || marker?.['count'] === 1 || step.length < 490 || step.length > 500)
+    )
+      return step;
+    if (
+      !index &&
+      hint &&
+      hint.trim().length > step.length &&
+      hint.startsWith(step) &&
+      (!original || original === hint.length)
+    )
+      return hint;
+    const status = original ? 'clipped' : 'possibly clipped';
+    return compact
+      ? `[step ${n} ${status}. Check ${source}]`
+      : step +
+          ` [${status}: ${step.length}${original ? ' of ' + original : ''} characters. Check ${source}]`;
+  });
+  const match = hint
+    ? actions?.findIndex((step) => step === hint || step === hint.trim())
+    : undefined;
+  const nextAction = match !== undefined && match >= 0 ? nextActions?.[match] : hint;
+  return { nextAction, nextActions, nextActionTruncation };
+}
+
 /**
- * Find the first earlier blocked writer in the original workstreams after the briefing was cut.
+ * Prefer an earlier blocker. When the last writer left no steps, also
+ * consider the newest earlier ordered plan. Neither is present authority.
  * @param original - The unabridged briefing or session start receipt.
  * @param projected - The compact briefing with recovery links.
  * @returns The earlier writer's whole instructions, if available.
  * @task T15409
  */
-export function historicalHandoffPreview(original: unknown, projected: Record<string, unknown>) {
+export function historicalHandoffPreview(
+  original: unknown,
+  projected: Record<string, unknown>,
+  compact = false,
+) {
   if (!isRecord(original)) return;
   const source = isRecord(original['briefing']) ? original['briefing'] : original;
   const project = source['projectHandoff'];
@@ -1289,13 +1479,74 @@ export function historicalHandoffPreview(original: unknown, projected: Record<st
       Array.isArray(row['continuation']['blockers']) &&
       row['continuation']['blockers'].length > 0,
   );
-  if (!prior) return;
-  const { sessionId, note, nextAction, continuation } = prior;
-  return {
-    sessionId,
-    note,
-    nextAction,
-    actionPrStatus: prior['actionPrStatus'],
-    blockers: [...continuation.blockers],
-  };
+  if (prior) {
+    const { sessionId, note, continuation } = prior;
+    const { changedWork } = continuation;
+    const { nextActions, nextAction, nextActionTruncation } = displayedSteps(
+      prior,
+      continuation.nextActions,
+      compact,
+    );
+    return {
+      sessionId,
+      note,
+      nextAction,
+      ...(nextActionTruncation ? { nextActionTruncation } : {}),
+      actionPrStatus: prior['actionPrStatus'],
+      blockers: [...continuation.blockers],
+      ...(Array.isArray(nextActions) && nextActions.length
+        ? {
+            authority: 'historical',
+            endedAt: prior['endedAt'],
+            nextActions,
+            changedWork,
+            ...(!compact && Array.isArray(continuation.prHeads) && continuation.prHeads.length
+              ? { prHeads: continuation.prHeads }
+              : {}),
+          }
+        : {}),
+    };
+  }
+  const latest = source['lastSession'];
+  const handoff = isRecord(latest) ? latest['handoff'] : undefined;
+  if (!isRecord(handoff) || handoff['nextAction']) return;
+  const saved = handoff['continuation'];
+  if (
+    isRecord(saved) &&
+    [saved['nextActions'], saved['blockers']].some((items) => Array.isArray(items) && items.length)
+  )
+    return;
+  for (const row of project['workstreams']) {
+    if (
+      !isRecord(row) ||
+      typeof row['sessionId'] !== 'string' ||
+      !row['sessionId'] ||
+      typeof row['endedAt'] !== 'string' ||
+      !(Date.parse(row['endedAt']) < end)
+    )
+      continue;
+    const steps = row['continuation'];
+    const {
+      nextActions: plan,
+      nextAction: hint,
+      nextActionTruncation,
+    } = displayedSteps(row, isRecord(steps) ? steps['nextActions'] : undefined, compact);
+    const nextActions = plan ?? (typeof hint === 'string' && hint.trim() ? [hint] : undefined);
+    if (!nextActions) continue;
+    return {
+      authority: 'historical',
+      sessionId: row['sessionId'],
+      endedAt: row['endedAt'],
+      note: row['note'],
+      ...(nextActionTruncation ? { nextActionTruncation } : {}),
+      actionPrStatus: row['actionPrStatus'] ?? 'unknown',
+      nextActions,
+      changedWork: isRecord(steps) ? steps['changedWork'] : undefined,
+      ...(!compact && isRecord(steps) && Array.isArray(steps['prHeads']) && steps['prHeads'].length
+        ? { prHeads: steps['prHeads'] }
+        : {}),
+      blockers: [],
+    };
+  }
+  return undefined;
 }

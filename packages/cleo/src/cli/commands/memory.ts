@@ -58,7 +58,7 @@ import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
+import { assertKnownFlags, CLI_GLOBAL_VALUE_FLAGS, UnknownFlagError } from '../lib/strict-args.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -549,9 +549,14 @@ const timelineCommand = defineCommand({
 const fetchCommand = defineCommand({
   meta: { name: 'fetch', description: 'Fetch full details for specific observation IDs' },
   args: {
-    // Note: citty doesn't support variadic positional args, so we accept a single
-    // positional and split on commas/spaces to support: `cleo memory fetch ID1,ID2`
-    // Output format is controlled by the global --json/--human flags (format-context).
+    // Citty treats undeclared options as booleans, making their values IDs.
+    // Bind them once, including when a direct caller skips the root parser.
+    ...Object.fromEntries(
+      [...CLI_GLOBAL_VALUE_FLAGS, '--session', '--idempotency-key'].map((flag) => [
+        flag.slice(2),
+        { type: 'string' as const },
+      ]),
+    ),
     ids: {
       type: 'positional',
       description: 'Comma- or space-separated observation IDs',
@@ -559,10 +564,7 @@ const fetchCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const ids = args.ids
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const ids = args._.flatMap((part) => part.trim().split(/\s*,\s*|\s+/));
     await dispatchFromCli(
       'query',
       'memory',
