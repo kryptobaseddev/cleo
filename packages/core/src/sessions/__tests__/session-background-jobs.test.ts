@@ -4,8 +4,8 @@
  * whose process exited.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -104,6 +104,38 @@ describe('background job registry (T14923)', () => {
     expect(probeBackgroundJob(job, { ...p, isAlive: () => null }).state).toBe('unknown');
   });
 
+  it('T15643: local aliases and renamed hosts still detect exit and reboot', async () => {
+    const p = probe(new Set([10]));
+    const input = {
+      command: 'watch',
+      purpose: 'CI',
+      restartHint: 'watch',
+      sessionId: 'lead',
+      target: 'T321',
+      pid: 10,
+    };
+    const original = await registerBackgroundJob(root, input, p);
+    expect(original.machineId).toMatch(/^[0-9a-f]{64}$/);
+    const path = join(root, BACKGROUND_JOBS_FILE);
+    writeFileSync(path, JSON.stringify({ jobs: [{ ...original, host: 'before-rename' }] }));
+    for (const host of ['localhost', hostname().split('.')[0]]) {
+      const job = await registerBackgroundJob(root, { ...input, host }, p);
+      expect(job.machineId).toBe(original.machineId);
+    }
+    expect((await listBackgroundJobs(root, p)).map((job) => job.state)).toEqual(
+      Array(3).fill('running'),
+    );
+    const dead = await listGoneBackgroundJobs(root, probe(new Set()));
+    expect(dead.map((job) => job.goneReason)).toEqual(Array(3).fill('exited'));
+    const reboot = probe(new Set([10]), BOOT + 3_600_000);
+    expect((await listGoneBackgroundJobs(root, reboot)).map((job) => job.goneReason)).toEqual(
+      Array(3).fill('reboot'),
+    );
+    expect(probeBackgroundJob({ ...original, machineId: '0'.repeat(64) }, reboot).state).toBe(
+      'unknown',
+    );
+  });
+
   it('T15643: never probes remote work against local pids or local boot time', async () => {
     const p = { ...probe(new Set()), isAlive: vi.fn(() => false), startedAt: vi.fn(() => 'local') };
     const input = {
@@ -152,6 +184,16 @@ describe('background job registry (T14923)', () => {
     const text = readFileSync(join(root, BACKGROUND_JOBS_FILE), 'utf8');
     expect(text).not.toContain(token);
     expect(text).not.toContain('hidden-credential');
+    // A registration written by an older version must also be safe to display.
+    const legacy = {
+      ...(await listBackgroundJobs(root))[0],
+      command: 'PASSWORD=hidden watch',
+      restartHint: 'watch --token "hidden"',
+    };
+    writeFileSync(join(root, BACKGROUND_JOBS_FILE), JSON.stringify({ jobs: [legacy] }));
+    expect(await listBackgroundJobs(root)).toMatchObject([
+      { command: 'PASSWORD=[REDACTED] watch', restartHint: 'watch --token [REDACTED]' },
+    ]);
   });
 
   it('lists as gone the jobs whose process exited, not the running ones', async () => {

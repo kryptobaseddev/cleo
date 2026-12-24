@@ -239,17 +239,22 @@ const SECRET_FIELD_RE =
  */
 const SECRET_OBJECT_FIELD_RE = /(?:owner[_-]?caller|credentials?|key[_-]?material)$/i;
 
-/**
- * Credential shapes in free text that keep their label and lose only the
- * secret (T13860): a GitHub-style `Authorization: token <t>` or `Authorization: Basic <b64>` header (T13863), URL
- * userinfo passwords (`scheme://user:<p>@host`) and `--token <t>` /
- * `--token=<t>` argv flags. Re-applying them to their own output is a no-op.
- */
+// Consume a whole quoted argument before shorter patterns can split it at a space.
+const SECRET_ARGUMENT = String.raw`(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"']+)`;
+
+/** Scrub labelled credentials in free text while preserving the label (T13860). */
 const LABELLED_SECRETS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(authorization:\s*(?:token|basic)\s+)[^\s"',]+/gi, `$1${REDACTED}`],
   [/\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)[^\s@/]+@/gi, `$1${REDACTED}@`],
   [
-    /(--(?:token|password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token)(?:=|\s+))[^\s"']+/gi,
+    new RegExp(
+      String.raw`(--(?:token|password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token)(?:=|\s+)|\b(?:\w+_)?(?:token|password|passwd|api_key)=|\bx-api-key:\s*)${SECRET_ARGUMENT}`,
+      'gi',
+    ),
+    `$1${REDACTED}`,
+  ],
+  [
+    new RegExp(String.raw`(\bcurl\b[^\n;|&]*?\s(?:-u\s*|--user(?:=|\s+)))${SECRET_ARGUMENT}`, 'g'),
     `$1${REDACTED}`,
   ],
 ];
@@ -267,15 +272,15 @@ function scrubCredentialShapes(content: string): string {
     pattern.lastIndex = 0;
     result = result.replace(pattern, REDACTED);
   }
+  for (const [pattern, replacement] of LABELLED_SECRETS) {
+    pattern.lastIndex = 0;
+    result = result.replace(pattern, replacement);
+  }
   ENV_ASSIGNMENT_RE.lastIndex = 0;
   result = result.replace(
     ENV_ASSIGNMENT_RE,
     (_match, varName: string, eq: string) => `${varName}${eq}${REDACTED}`,
   );
-  for (const [pattern, replacement] of LABELLED_SECRETS) {
-    pattern.lastIndex = 0;
-    result = result.replace(pattern, replacement);
-  }
   return result;
 }
 

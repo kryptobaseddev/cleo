@@ -258,8 +258,19 @@ describe('audit secrets outside secret-named fields (T13860)', () => {
       `cleo service connect --token ${R} --provider github`,
     ],
     ['cleo service connect --token=xyz9', `cleo service connect --token=${R}`],
-  ])('redacts an argv token flag in %s', (argv, expected) => {
-    expect(redactSecretFields({ argv })).toEqual({ argv: expected });
+    ['watch --token "x" --once', `watch --token ${R} --once`],
+    ["watch --token='a b'", `watch --token=${R}`],
+    ['HCLOUD_TOKEN=a watch', `HCLOUD_TOKEN=${R} watch`],
+    ['GITHUB_TOKEN="long token value" watch', `GITHUB_TOKEN=${R} watch`],
+    ['PASSWORD="a b" watch', `PASSWORD=${R} watch`],
+    ['curl -u me:pass host', `curl -u ${R} host`],
+    ["curl -fsS -u 'me:some pass' host", `curl -fsS -u ${R} host`],
+    ['curl -H "X-Api-Key: abc" host', `curl -H "X-Api-Key: ${R}" host`],
+    ['git push -u origin main', 'git push -u origin main'],
+  ])('scrubs credentials in %s without changing the other arguments', (argv, expected) => {
+    const scrubbed = redactSecretFields({ argv });
+    expect(scrubbed).toEqual({ argv: expected });
+    expect(redactSecretFields(scrubbed)).toEqual(scrubbed);
   });
 
   it('redacts ownerCaller objects and keyMaterial/signingKey/privateKey fields (T15383)', () => {

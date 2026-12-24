@@ -993,7 +993,7 @@ export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
   };
 }
 
-/** Targeted registrations, newest first. Commands are inert operator guidance. */
+/** Targeted registrations, gone first then newest first within each group. Commands are inert operator guidance. */
 export interface ResumeHarnessJobs {
   /** An unreadable registry cannot establish that there is no work to recover. */
   available: boolean;
@@ -1006,7 +1006,7 @@ export interface ResumeHarnessJobs {
       holdReason?: string;
     }
   >;
-  /** Number of older rows outside the view's byte budget. */
+  /** Number of rows outside the view's byte budget. */
   omitted: number;
   /** Fetch all registrations, including omitted rows. */
   cli: string;

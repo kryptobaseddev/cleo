@@ -812,10 +812,9 @@ export async function readResumeLead(
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const target = prs && continuation ? leadActionNumber(pages.get(continuation)?.note) : undefined;
-  const [observation, live, registered] = await Promise.all([
+  const [observation, live] = await Promise.all([
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
     prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
-    readRegisteredJobs(projectRoot, [], 900),
   ]);
   const unchecked =
     observation.state === 'skipped' ||
@@ -930,7 +929,7 @@ export async function readResumeLead(
     open: stateCounts(db, now).open,
     continuation,
     roots,
-    ...(registered.harnessJobs && { harnessJobs: registered.harnessJobs }),
+    harnessJobs: undefined as ResumeBoard['harnessJobs'],
     prCheck,
     // A PR's live state never validates the instruction or grants transfer.
     actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
@@ -970,6 +969,12 @@ export async function readResumeLead(
       delete row.note;
       row.withheld = true;
     }
+  }
+  // Only spend the bytes left after the continuation and other source notes.
+  const remaining = limit - Buffer.byteLength(JSON.stringify(result)) - ',"harnessJobs":'.length;
+  if (remaining > 0) {
+    const { harnessJobs } = await readRegisteredJobs(projectRoot, [], Math.min(900, remaining));
+    if (harnessJobs && fits({ ...result, harnessJobs })) result.harnessJobs = harnessJobs;
   }
   // Without a usable checkpoint any visible or withheld source can carry a hold.
   // Preserve every note and selector before repeating IDs in the guidance.

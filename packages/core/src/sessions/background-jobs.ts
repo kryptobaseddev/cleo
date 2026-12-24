@@ -18,7 +18,9 @@
  * @task T14923
  */
 
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { hash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { hostname, uptime } from 'node:os';
 import { join } from 'node:path';
@@ -29,7 +31,11 @@ import type {
   SessionRegisteredJobs,
 } from '@cleocode/contracts/operations/session.js';
 import type { ResumeBoard, ResumeHarnessJobs, ResumeSummary } from '@cleocode/contracts/resume.js';
-import { BACKGROUND_JOBS_FILE } from '@cleocode/paths';
+import {
+  BACKGROUND_JOBS_FILE,
+  boundedExecOptions,
+  resolveStableDeviceIdPath,
+} from '@cleocode/paths';
 import { redactJsonText } from '@cleocode/utils';
 import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
@@ -124,8 +130,46 @@ export const hostBackgroundJobProbe: BackgroundJobProbe = {
   },
 };
 
-function isLocal(job: Pick<SessionBackgroundJob, 'kind' | 'host'>) {
-  return job.kind !== 'remote' && (job.host === undefined || job.host === hostname());
+// A host label can change during the same boot. Never expose the raw OS identifier.
+let machineId: string | undefined;
+function localMachineId(): string | undefined {
+  if (machineId) return machineId;
+  try {
+    const id =
+      process.platform === 'darwin'
+        ? execFileSync(
+            '/usr/sbin/ioreg',
+            ['-rd1', '-c', 'IOPlatformExpertDevice'],
+            boundedExecOptions({
+              encoding: 'utf8',
+              timeout: 1000,
+              stdio: ['ignore', 'pipe', 'ignore'],
+            }),
+          ).match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1]
+        : readFileSync(
+            process.platform === 'linux' ? '/etc/machine-id' : resolveStableDeviceIdPath(),
+            'utf8',
+          ).trim();
+    if (id) machineId = hash('sha256', `cleo-background-jobs:${id}`);
+  } catch {
+    // A missing machine identity cannot verify a record that has one.
+  }
+  return machineId;
+}
+
+function isLocalHost(host: string | undefined) {
+  const name = hostname().toLowerCase();
+  return (
+    !host ||
+    [name, name.split('.')[0], 'localhost', '127.0.0.1', '::1'].includes(host.toLowerCase())
+  );
+}
+
+function isLocal(job: SessionBackgroundJob) {
+  if (job.kind === 'remote' || job.machineId === null) return false;
+  if (job.machineId !== undefined) return job.machineId === localMachineId();
+  // Pre-identity registries only captured process starts for local jobs.
+  return job.pidStart !== undefined || isLocalHost(job.host);
 }
 
 function isJobKind(kind: string): kind is NonNullable<SessionBackgroundJob['kind']> {
@@ -165,7 +209,7 @@ async function readRegistry(path: string): Promise<BackgroundJobsFile> {
         (job.pidStart != null && typeof job.pidStart !== 'string') ||
         (job.kind !== undefined && !isJobKind(job.kind)) ||
         (job.target !== undefined && !JOB_TARGET.test(job.target)) ||
-        [job.owner, job.target, job.remoteId, job.host].some(
+        [job.owner, job.target, job.remoteId, job.host, job.machineId ?? undefined].some(
           (value) => value !== undefined && (typeof value !== 'string' || !value.trim()),
         ) ||
         (job.restartHold !== undefined &&
@@ -250,6 +294,7 @@ export async function registerBackgroundJob(
     owner: redactJsonText(owner.trim()),
     target,
     host: host && redactJsonText(host),
+    machineId: kind !== 'remote' && isLocalHost(host) ? localMachineId() : null,
     remoteId: remoteId && redactJsonText(remoteId),
     command: redactJsonText(input.command.trim()),
     purpose: redactJsonText(input.purpose.trim()),
@@ -323,7 +368,17 @@ export async function listBackgroundJobs(
   probe: BackgroundJobProbe = hostBackgroundJobProbe,
 ): Promise<SessionBackgroundJobStatus[]> {
   const { jobs } = await readRegistry(registryPath(projectRoot));
-  return jobs.map((job) => probeBackgroundJob(job, probe));
+  // Old registry entries may predate command redaction.
+  return jobs.map((job) =>
+    probeBackgroundJob(
+      {
+        ...job,
+        command: redactJsonText(job.command),
+        restartHint: redactJsonText(job.restartHint),
+      },
+      probe,
+    ),
+  );
 }
 
 /**
@@ -349,7 +404,10 @@ function harnessJobView(
   jobs: SessionBackgroundJobStatus[],
   budget: number,
 ): ResumeHarnessJobs | undefined {
-  const tracked = jobs.filter((job) => job.target).reverse();
+  const tracked = jobs
+    .filter((job) => job.target)
+    .reverse()
+    .sort((a, b) => Number(b.state === 'gone') - Number(a.state === 'gone'));
   if (!tracked.length) return undefined;
   const view: ResumeHarnessJobs = {
     available: true,
@@ -370,13 +428,12 @@ function harnessJobView(
       needsRearm: isRestartCandidate(job),
       ...(restartHold
         ? { holdReason: redactJsonText(restartHold.reason) }
-        : { rearmCommand: redactJsonText(job.restartHint) }),
+        : { rearmCommand: job.restartHint }),
     });
     view.omitted--;
     if (Buffer.byteLength(JSON.stringify(view)) > budget) {
       view.items.pop();
       view.omitted++;
-      break;
     }
   }
   return view;

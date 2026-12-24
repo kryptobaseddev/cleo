@@ -745,8 +745,10 @@ export interface SessionBackgroundJob {
   target?: string;
   /** External identifier, such as an Orca dispatch or remote run id. */
   remoteId?: string;
-  /** Execution host. A different host cannot be probed locally. */
+  /** Display label for the execution host. */
   host?: string;
+  /** Hashed local machine identity. Null marks external work, absent on legacy registrations. */
+  machineId?: string | null;
   /** The command that runs the job. */
   command: string;
   /** Why the job runs. */

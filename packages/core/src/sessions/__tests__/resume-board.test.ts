@@ -722,6 +722,27 @@ it('T15643: oversized commands are omitted whole with a lookup for every hidden 
   });
 });
 
+it('T15643: an oversized job and six live jobs cannot hide an older gone job', async () => {
+  const { registerBackgroundJob } = await import('../background-jobs.js');
+  const job = {
+    sessionId: 'lead',
+    target: 'T123',
+    command: 'watch',
+    purpose: 'CI',
+    restartHint: 'watch',
+  };
+  const gone = await registerBackgroundJob(root, job, { bootAtMs: () => 0, isAlive: () => false });
+  for (let i = 0; i < 6; i++) await registerBackgroundJob(root, { ...job, pid: process.pid });
+  const large = await registerBackgroundJob(root, { ...job, restartHint: 'x'.repeat(700) });
+  const { harnessJobs } = await readResumeLead(root, false);
+  expect(harnessJobs?.items[0]).toMatchObject({ id: gone.id, status: 'gone', needsRearm: true });
+  expect(harnessJobs?.items[1]?.status).toBe('live');
+  expect(harnessJobs?.items.map((job) => job.id)).not.toContain(large.id);
+  expect(harnessJobs?.cli).toBe('cleo session job list');
+  expect((harnessJobs?.items.length ?? 0) + (harnessJobs?.omitted ?? 0)).toBe(8);
+  expect(Buffer.byteLength(JSON.stringify(harnessJobs))).toBeLessThanOrEqual(900);
+});
+
 it('T15362: shows the held watcher first, even with a live deploy loop and older jobs', async () => {
   const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
   const options = { prs: false, mbx: false, limit: 1 };
@@ -1148,6 +1169,28 @@ describe('project anchors beyond recent sessions', () => {
     expect(process.env.CLEO_TEST_ENV_SANITIZED).toBe('1');
     expect(resolveDualScopeDbPath('project', root)).toBe(join(root, '.cleo', 'cleo.db'));
     expect(resolveDualScopeDbPath('global')).toBe(join(sandbox, 'cleo.db'));
+  });
+
+  it('T15643: a 6500-byte continuation keeps priority over registered jobs', async () => {
+    const { registerBackgroundJob } = await import('../background-jobs.js');
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9001'] }));
+    const note = 'x'.repeat(6500);
+    const accessor = await getTaskAccessor(root);
+    await accessor.upsertSingleTask(task('T9001', { notes: [note] }));
+    expect((await readResumeLead(root, false)).roots[0]?.note).toBe(note);
+    for (let i = 0; i < 5; i++)
+      await registerBackgroundJob(root, {
+        sessionId: 'lead',
+        target: 'T9001',
+        command: 'watch',
+        purpose: 'CI',
+        restartHint: 'watch',
+      });
+    const result = await readResumeLead(root, false);
+    expect(result.roots[0]?.note).toBe(note);
+    expect(result.harnessJobs?.cli).toBe('cleo session job list');
+    expect(result.harnessJobs?.omitted).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
   });
 
   it('T15426 reads the continuation and secondary roots together and never replays older notes', async () => {
