@@ -193,6 +193,7 @@ function fakeMbx(grant: boolean): {
       provider.state.events.push('release');
       return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
     },
+    releaseReceipt: async () => ({ ok: true, value: 'proven' }),
   };
   return { client, claims, releases, bindings };
 }

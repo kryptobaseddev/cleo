@@ -706,7 +706,8 @@ The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claud
 (T13796), in order goal tick → ask-enforce. Stop fires at every turn end, so it NEVER ends the CLEO
 session (T13913): ending there deleted the terminal binding every turn. Claude Code's `SessionEnd`
 hook (`cleo hook session-end`, always installed) runs `cleo session end --quiet` detached, waited for
-at most 20 s; Codex has no session-end event, so its sessions end explicitly. The goal runtime goes first, only when
+at most 20 s. When that end is refused or not confirmed it exits 2 and warns `E_SESSION_NOT_ENDED` with the failed step
+and its fix, which Claude Code shows the user (T15648). Codex has no session-end event, so its sessions end explicitly. The goal runtime goes first, only when
 `.opencode/goals/` exists. The tick reads Stop JSON on stdin and writes JSON on stdout.
 `CLEO_GOAL_TICK_COMMAND` overrides `cleo-goal tick` (alias `ocg tick`). The dispatcher sets
 `CLEO_HOOK_PROVIDER` and `CLEO_GOAL_TICK_DEADLINE_MS` (epoch ms) on the child. At the deadline

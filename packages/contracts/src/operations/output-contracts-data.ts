@@ -460,7 +460,17 @@ const tasksUpdateOutputContract: OperationOutputContract = {
   shapeNote:
     'The updated task ID (bare string) is at /data/updated/0 — NOT /data/updated/0/id. ' +
     'Use /data/status for the post-mutation status.',
-  dataSchema: { ...TASK_MUTATION_DATA_SCHEMA },
+  dataSchema: {
+    ...TASK_MUTATION_DATA_SCHEMA,
+    properties: {
+      ...TASK_MUTATION_DATA_SCHEMA.properties,
+      handoff: {
+        type: 'string',
+        description:
+          'What happened to the saved lead handoff: saved, kept, replaced or retired. Absent when the task has none.',
+      },
+    },
+  },
   fieldPointers: ['/data/updated/0', '/data/status', '/data/count'],
 };
 

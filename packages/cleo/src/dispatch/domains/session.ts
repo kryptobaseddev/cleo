@@ -22,7 +22,6 @@ import { realpathSync } from 'node:fs';
 import type {
   SessionOps as SessionContracts,
   SessionEndParams,
-  SessionEndResult,
   SessionGcParams,
   SessionHandoffShowParams,
   SessionLintParams,
@@ -56,12 +55,6 @@ const sessionAdopt = lazyOperation(
 );
 const sessionBriefing = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionBriefing,
-);
-const sessionComputeDebrief = lazyOperation(
-  async () => (await import('@cleocode/core/session/engine-ops')).sessionComputeDebrief,
-);
-const sessionComputeHandoff = lazyOperation(
-  async () => (await import('@cleocode/core/session/engine-ops')).sessionComputeHandoff,
 );
 const sessionContextDrift = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).sessionContextDrift,
@@ -405,6 +398,8 @@ async function sessionEndOp(params: SessionEndParams) {
   // T11346 — thread the optional explicit sessionId through. When absent,
   // sessionEnd resolves the caller's session env-first (never another agent's).
   return sessionEnd(getProjectRoot(), params.note, {
+    nextAction: params.nextAction,
+    continuation: params.continuation,
     sessionSummary: params.sessionSummary,
     ...(params.sessionId ? { sessionId: params.sessionId } : {}),
   });
@@ -763,12 +758,10 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
     return lafsSuccess(sessionData, 'start');
   },
 
-  // SSoT-EXEMPT: orchestrated post-op pipeline — sessionComputeDebrief, persistSessionMemory,
-  // unbindSession (process-context teardown), refreshMemoryBridge — ADR-058
   end: async (params: SessionOps['end'][0]) => {
     const projectRoot = getProjectRoot();
     // T14708: bulk-end stale sessions. Not the caller's own session end, so
-    // none of the debrief, unbind or bridge work below applies.
+    // none of the unbind or bridge work below applies.
     if (params.stale !== undefined) {
       return wrapCoreResult(
         await sessionEndStale(projectRoot, { stale: params.stale, apply: params.apply === true }),
@@ -788,120 +781,20 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         );
       }
     }
-    // End the session first (T140: pass sessionSummary for structured ingestion)
-    const endResult = await coreOps.end(params);
-
-    if (!endResult.success) {
-      return lafsError(
-        String(endResult.error?.code ?? 'E_INTERNAL'),
-        endResult.error?.message ?? 'Unknown error',
-        'end',
-        // Keep the typed error's next step (e.g. E_SESSION_AMBIGUOUS names its fix).
-        endResult.error?.fix,
-        endResult.error?.details as Record<string, unknown> | undefined,
-      );
-    }
-
-    // The CLI passes an object with empty arrays even for a bare session end.
-    let handoffUnverified = Boolean(
-      params.note?.trim() ||
-        params.nextAction?.trim() ||
-        Object.values(params.continuation ?? {}).some(
-          (values) =>
-            Array.isArray(values) && values.some((v) => typeof v === 'string' && v.trim()),
-        ),
-    );
-    let nextActionTruncation: SessionEndResult['nextActionTruncation'];
-    // If session ended successfully, compute and persist debrief + handoff data
-    if (endResult.data) {
-      const sessionId = endResult.data.sessionId;
-      if (sessionId) {
-        // Core reports most failures as EngineResult, including failed writes.
-        // Either failure path must still try to save the explicit instructions.
-        const inputs = {
-          note: params.note,
-          nextAction: params.nextAction,
-          continuation: params.continuation,
-        };
-        const debriefResult = await sessionComputeDebrief(projectRoot, sessionId, inputs).catch(
-          () => null,
-        );
-        if (debriefResult?.success && debriefResult.data?.handoff) {
-          nextActionTruncation = debriefResult.data.handoff.nextActionTruncation;
-          handoffUnverified = false;
-        } else {
-          const fallback = await sessionComputeHandoff(projectRoot, sessionId, inputs).catch(
-            () => null,
-          );
-          if (fallback?.success && fallback.data) {
-            nextActionTruncation = fallback.data.nextActionTruncation;
-            handoffUnverified = false;
-          } else if (handoffUnverified) {
-            // A debrief can fail after its write-once handoff was saved.
-            // A previous row for this id only counts if the instructions agree.
-            const handoffs = await import('@cleocode/core/sessions/handoff.js').catch(() => null);
-            const saved = await handoffs?.getHandoff(projectRoot, sessionId).catch(() => null);
-            if (saved && handoffs) {
-              const { isDeepStrictEqual } = await import('node:util');
-              const continuation = handoffs.normalizeContinuation(inputs.continuation);
-              if (
-                saved.note === (inputs.note ?? null) &&
-                saved.nextAction === (continuation?.nextActions[0] ?? inputs.nextAction ?? null) &&
-                isDeepStrictEqual(saved.continuation ?? null, continuation)
-              ) {
-                nextActionTruncation = saved.nextActionTruncation;
-                handoffUnverified = false;
-              }
-            }
-          }
-        }
-
-        // Wave 3A: Persist session memory to brain.db (best-effort)
-        if (debriefResult?.success && debriefResult.data) {
-          try {
-            // T13834: from its defining module — the CORE barrel cost every Stop ~1 s.
-            const { persistSessionMemory } = await import(
-              '@cleocode/core/memory/session-memory.js'
-            );
-            await persistSessionMemory(projectRoot, sessionId, debriefResult.data);
-          } catch {
-            // Memory persistence failure should not fail session end
-          }
-        }
-      }
-
+    // T15648: core saves, releases, commits and reads back. An error names the failed step.
+    const result = await coreOps.end(params);
+    if (result.success) {
       // T4959: Unbind session from process-scoped context
       unbindSession();
+      // Refresh the memory bridge AFTER all session end work completes (T546).
+      try {
+        const { refreshMemoryBridge } = await import('@cleocode/core/memory/memory-bridge.js');
+        await refreshMemoryBridge(projectRoot);
+      } catch {
+        // Best-effort: never block session end on bridge refresh failure
+      }
     }
-
-    // Refresh memory bridge AFTER all session end work completes (T546).
-    // The engine path (session-engine.ts) does not go through core/sessions/index.ts
-    // which has the direct refreshMemoryBridge call, so we must trigger it here.
-    try {
-      const { refreshMemoryBridge } = await import('@cleocode/core/memory/memory-bridge.js');
-      await refreshMemoryBridge(projectRoot);
-    } catch {
-      // Best-effort: never block session end on bridge refresh failure
-    }
-
-    if (!endResult.data) {
-      return lafsError('E_INTERNAL', 'session.end returned no data', 'end');
-    }
-    if (handoffUnverified) {
-      const { sessionId } = endResult.data;
-      return lafsError(
-        // @sync-invariant none:local-only Reports a local save failure after session end has committed.
-        'E_INTERNAL',
-        'The session ended, but Cleo could not confirm the written handoff.',
-        'end',
-        `Check cleo session show ${sessionId} --include debrief. Save any missing instructions on the project task. Do not retry session end.`,
-        { sessionId, ended: true, handoffVerified: false },
-      );
-    }
-    return lafsSuccess(
-      nextActionTruncation ? { ...endResult.data, nextActionTruncation } : endResult.data,
-      'end',
-    );
+    return wrapCoreResult(result, 'end');
   },
 
   resume: async (params: SessionOps['resume'][0]) => {

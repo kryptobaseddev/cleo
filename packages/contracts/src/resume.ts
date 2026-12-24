@@ -726,7 +726,8 @@ export interface ProjectHandoff {
 
 /**
  * Exact evidence for a host to retain with the lead board and its recheck cursor.
- * The latest continuation note stores `{leadHandoff: <this value>}`. The other
+ * The continuation stores `{leadHandoff: <this value>}` in a note. Later plain
+ * notes never displace it. Only a new checkpoint or `--retire-handoff` does. The other
  * declared root stores `{openPRs: [{number, head, receiptId}, ...]}` with one
  * matching PR. With checkpointPr, the other root instead supplies its current
  * pr.link audit receipt. A later receipt or a changed queue invalidates the
@@ -774,14 +775,18 @@ export interface ResumeLeadNote {
 
 /** One standing directive (T15642), STOP or HOLD, verbatim (T15646). */
 export interface ResumeLeadHold {
-  /** Set for a standing directive: the id `cleo session directive retire` takes. */
+  /**
+   * Set for a standing directive: the id `cleo session directive retire` takes. When many
+   * directives need the room, the other fields and then this one are left out;
+   * `cleo session directive list` has them.
+   */
   directiveId?: string;
   /** The root task carrying the note, or the one the directive stands on. */
   taskId?: string;
   /** The session that recorded the directive, or the ended session that left a hold no task carries. */
   sessionId?: string;
   /** When it was written (ISO-8601); null when the note has no valid stamp. */
-  at: string | null;
+  at?: string | null;
   text: string;
 }
 
@@ -827,16 +832,17 @@ export interface ResumeLeadView {
   /** The saved instruction, verbatim. */
   savedNextAction: string;
   /**
-   * `checked`: the saved evidence still matches. `superseded`: newer notes follow
-   * the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
+   * `checked`: the saved evidence still matches. `superseded`: it is held or
+   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched.
+   * `partial`: it matches, but a STOP or HOLD did not fit and `omitted` names its read. See `statusReason`.
    */
-  status: 'checked' | 'superseded' | 'unconfirmed';
+  status: 'checked' | 'partial' | 'superseded' | 'unconfirmed';
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**
-   * Every current standing directive, every STOP or HOLD note no later valid typed checkpoint
-   * on its own root replaced, and those recent ended sessions left, verbatim. Directives
-   * first, then task notes, newest first.
+   * Every standing directive that is a STOP or HOLD, every such note no later valid typed
+   * checkpoint on its own root replaced, those recent ended sessions left, and then the
+   * other standing directives. Verbatim, newest first in each group.
    */
   holds: ResumeLeadHold[];
   /** Every saved blocker, verbatim. */
@@ -968,6 +974,23 @@ export interface ResumeProjectAnchorResolution {
   decision?: ResumeProjectAnchorDecision;
 }
 
+/** A HOLD or STOP saved in the lead handoff or written after it. It outranks the saved action. */
+export interface ResumeHandoffHold extends ResumeLeadHold {
+  /** The open anchor root that carries the note. */
+  taskId: string;
+  /** Reads the full note: `cleo show <taskId> --recent-notes 1 --before-note <beforeNote>`. */
+  beforeNote: number;
+  /** The hold itself, cut like task intent. */
+  text: string;
+}
+
+/** Holds in or after the saved handoff. `total` also counts those not quoted. */
+export interface ResumeLeadHolds {
+  total: number;
+  /** Newest first. */
+  notes: ResumeHandoffHold[];
+}
+
 /** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
 export interface ResumeLeadRead {
   cli: 'cleo session board --lead';
@@ -1019,10 +1042,17 @@ export interface TaskHoldCoverage {
   omitted: number;
 }
 
-/** Standing directives in full, with a bounded view of automatic task holds. */
+/** The standing directives a lead reads first, each whole; what did not fit is counted (T15642). */
 export interface ResumeDirectives {
-  /** Standing directives first, then whole task holds, newest first. */
-  current: Pick<LeadDirective, 'id' | 'taskId' | 'text' | 'supersedes' | 'source' | 'sessionId'>[];
+  /**
+   * Standing directives oldest first, then task holds newest first, with recovered notes last.
+   * Standing STOPs and HOLDs take first priority.
+   * When room is short every row loses its source, then its id, before any text is left out.
+   */
+  current: (Pick<LeadDirective, 'text'> &
+    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
+  /** Present when some current directives did not fit this read: how many, and what lists them. */
+  omitted?: { holds: number; others: number; read: 'cleo session directive list' };
   /** Coverage of automatic task-note extraction when holds or unreadable notes exist. */
   taskHolds?: TaskHoldCoverage;
   /** Directives another one replaced. */
@@ -1035,7 +1065,7 @@ export interface ResumeDirectives {
 
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
-  /** Standing directives, in full, independent of the declaration and of any task note (T15642). */
+  /** Standing directives, independent of the declaration and of any task note (T15642). */
   directives?: ResumeDirectives;
   /** Optional declaration diagnostics, separate from reference diagnostics. */
   status: 'valid' | 'absent' | 'malformed' | 'unsupported' | 'foreign' | 'unavailable';
@@ -1086,6 +1116,13 @@ export interface ResumeProjectAnchors {
       actionPrStatus?: ActionPrStatus;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
+      /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
+       * `held` means a HOLD or STOP outranks it. Never follow the saved action. */
+      handoffState?: 'current' | 'drifted' | 'held';
+      /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
+      holds?: ResumeLeadHolds;
+      /** Newest of the plain notes after the saved handoff in text. They can add holds. */
+      laterNote?: { count: number; at: string | null; text: string };
       /** Passive verification of a structured checkpoint. A preview never grants authority. */
       lead?: ResumeLeadRead;
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */

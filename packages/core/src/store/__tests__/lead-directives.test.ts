@@ -176,12 +176,59 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     expect((await readResumeLead(root, false)).recheckCursor).not.toBe(none.recheckCursor);
   });
 
-  it('refuses text that would not fit, and says how to make room', async () => {
-    await addLeadDirective(root, { text: 'x'.repeat(DIRECTIVE_BUDGET_BYTES - 400) });
-    await expect(addLeadDirective(root, { text: 'y'.repeat(400) })).rejects.toMatchObject({
-      fix: expect.stringMatching(/replace.*retire/),
+  it('preserves standing write order across session ends in one millisecond', async () => {
+    const expected = Array.from({ length: 12 }, (_, i) => `STOP merging lane ${i}.`);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(AT));
+    try {
+      for (let i = 0; i < expected.length; i += 3) {
+        await captureSessionHolds(root, `ses_${i}`, {
+          note: expected.slice(i, i + 2).join('\n\n'),
+        });
+        await addLeadDirective(root, { text: expected[i + 2]! });
+      }
+    } finally {
+      now.mockRestore();
+    }
+    const all = await listLeadDirectives(root);
+    expect(all.map((d) => d.createdAt)).toEqual(expected.map(() => AT));
+    expect(all.map((d) => d.text)).toEqual(expected);
+    expect((await readResumeLead(root, false)).directives?.current.map((d) => d.text)).toEqual(
+      expected,
+    );
+  });
+
+  it('never refuses a directive for size: a read counts what does not fit and names the list', async () => {
+    const stop = (i: number) => `STOP merging lane ${i} until its review is recorded.`;
+    for (let i = 0; i < 45; i++) await captureSessionHolds(root, `ses_${i}`, { note: stop(i) });
+    for (let i = 0; i < 4; i++)
+      await addLeadDirective(root, { text: `Rule ${i}. ${'Keep this. '.repeat(60)}` });
+    const all = await listLeadDirectives(root);
+    expect(all).toHaveLength(49);
+
+    const board = await readResumeLead(root, false);
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    const shown = board.directives?.current.map((d) => d.text) ?? [];
+    // Every STOP whole, before any other directive.
+    expect(shown).toEqual(Array.from({ length: 45 }, (_, i) => stop(i)));
+    expect(board.directives?.omitted).toEqual({
+      holds: 0,
+      others: 4,
+      read: 'cleo session directive list',
     });
-    expect(await listLeadDirectives(root)).toHaveLength(1);
+    const hook = await createLeadStartup(async () => ({ success: true, data: board }))({
+      projectRoot: root,
+      projectId: PROJECT,
+    });
+    expect(hook.incomplete).toContain('directives');
+    // The full board has the room, so it shows every STOP.
+    const { board: full } = await computeFittedResumeBoard(root, {
+      mbx: false,
+      readMergeQueue: async () => ({ available: true, prs: [] }),
+    });
+    expect(full.summary?.projectAnchors.directives).toMatchObject({
+      current: all.slice(0, 45).map(({ id, text }) => ({ id, text })),
+      omitted: { holds: 0, others: 4 },
+    });
   });
 
   it('refuses blank text, a credential and an unknown task without writing', async () => {
@@ -376,6 +423,7 @@ describe('automatic task-note holds (T15688)', () => {
       current: [{ text: stop }],
       retired: 1,
     });
+    expect(replay.directives?.current[0]?.id).toBeTruthy();
     expect(replay.directives?.current[0]?.id).not.toBe(first!.id);
     expect(pending()).toEqual([]);
     expect(replay.recheckCursor).toBeTruthy();
@@ -471,21 +519,69 @@ describe('automatic task-note holds (T15688)', () => {
     expect(await listLeadDirectives(root)).toMatchObject([{ state: 'retired' }]);
   });
 
-  it('protects standing directives, counts overflow and leaves every redacted hold retrievable', async () => {
-    const secret = 'ghp_' + 'a1B2'.repeat(9);
-    const notes = Array.from({ length: 40 }, (_, i) => 'HOLD: job ' + i + ' pending ' + secret);
-    await (await getTaskAccessor(root)).upsertSingleTask({ ...task('T3'), notes });
-    await addLeadDirective(root, { text: 'Keep the owner informed' });
+  it('retires identical task and session holds independently across replay', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T2', { notesJson: JSON.stringify([stamped]) });
+    await end('ses_same', stop);
+    const [taskHold] = await listLeadDirectives(root, 'T2');
+    const [sessionHold] = await listLeadDirectives(root, 'T1');
+    expect(taskHold?.source).toBe('task-note');
+    expect(sessionHold?.source).toBe('session-end');
+    await retireLeadDirective(root, { id: taskHold!.id, reason: 'Worker cleared' });
+    expect(await texts()).toEqual([stop]);
+    await retireLeadDirective(root, { id: sessionHold!.id, reason: 'Lead cleared' });
+    legacy(JSON.stringify([stamped, 'Worker update']));
+    expect(await captureSessionHolds(root, 'ses_same', { note: stop })).toEqual([]);
+    for (let read = 0; read < 2; read++) {
+      const board = await readResumeLead(root, false);
+      expect(board.directives).toMatchObject({ current: [], retired: 2 });
+      expect(JSON.stringify(board)).not.toContain(stop);
+    }
+  });
+
+  it('keeps an ordinary standing rule beside task holds when they fit', async () => {
+    const rule = 'Keep the owner informed';
+    await addLeadDirective(root, { text: rule });
+    await (await getTaskAccessor(root)).upsertSingleTask({ ...task('T3'), notes: [stop] });
     const board = await readResumeLead(root, false);
-    expect(board.directives?.current[0]?.text).toBe('Keep the owner informed');
-    const omitted = board.directives?.taskHolds?.omitted ?? 0;
+    expect(board.directives?.current.map((row) => row.text)).toEqual([rule, stop]);
+    expect(board.directives?.taskHolds?.omitted).toBe(0);
+    expect(board.directives).not.toHaveProperty('omitted');
+  });
+
+  it('protects a standing STOP and counts every redacted task hold that does not fit', async () => {
+    const rule = 'STOP: wait for owner signoff';
+    await addLeadDirective(root, { text: rule });
+    const secret = 'ghp_' + 'a1B2'.repeat(9);
+    const notes = Array.from(
+      { length: 40 },
+      (_, i) => `2099-01-01 00:00:00 UTC: HOLD: job ${i} pending ${'review '.repeat(40)}${secret}`,
+    );
+    await (await getTaskAccessor(root)).upsertSingleTask({ ...task('T3'), notes });
+    const board = await readResumeLead(root, false);
+    const shown = board.directives?.current.map((row) => row.text) ?? [];
+    expect(shown[0]).toBe(rule);
+    expect(shown[1]).toContain('HOLD: job 39 pending');
+    const omitted = notes.length - (shown.length - 1);
     expect(omitted).toBeGreaterThan(0);
-    expect((board.directives?.current.length ?? 0) + omitted).toBe(41);
+    expect(board.directives?.taskHolds).toEqual({
+      captured: notes.length,
+      recovered: 0,
+      unreadable: 0,
+      omitted,
+    });
+    expect(board.directives?.omitted).toEqual({
+      holds: omitted,
+      others: 0,
+      read: 'cleo session directive list',
+    });
     expect(board.recheckCursor).toBeNull();
     expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    expect(JSON.stringify(board)).not.toContain(secret);
     const listed = await listLeadDirectives(root, 'T3');
-    expect(listed).toHaveLength(40);
+    expect(listed).toHaveLength(notes.length);
     expect(JSON.stringify(listed)).not.toContain(secret);
+    expect((await listLeadDirectives(root)).map((row) => row.text)).toContain(rule);
   });
 });
 
@@ -626,16 +722,21 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
     expect(await captureSessionHolds(root, 'ses_b', handoff)).toHaveLength(1);
   });
 
-  it('points at the session when the text does not fit, and never stores a credential', async () => {
+  it('records a long hold whole, counts it where it does not fit, and never stores a credential', async () => {
     const long = `STOP ${'x'.repeat(DIRECTIVE_BUDGET_BYTES)}`;
     await captureSessionHolds(root, 'ses_long', { note: long });
-    expect(await texts()).toEqual([
-      expect.stringContaining('cleo session show ses_long --include debrief'),
-    ]);
+    expect(await listLeadDirectives(root)).toMatchObject([{ text: long }]);
+    expect(await readResumeDirectives(root)).toMatchObject({
+      current: [],
+      omitted: { holds: 1, others: 0 },
+    });
+    expect((await readResumeLead(root, false)).directives).toMatchObject({
+      current: [{ text: long }],
+    });
     const secret = `${'ghp_'}${'a1B2'.repeat(9)}`;
     await captureSessionHolds(root, 'ses_key', { note: `STOP using ${secret} today` });
-    expect(JSON.stringify(await texts())).not.toContain(secret);
-    expect(await texts()).toHaveLength(2);
+    expect(JSON.stringify(await listLeadDirectives(root))).not.toContain(secret);
+    expect(await listLeadDirectives(root)).toHaveLength(2);
   });
 
   it('takes each paragraph from its first hold line on, as isSessionHold decides', () => {

@@ -1,0 +1,374 @@
+/**
+ * Give back what a session holds outside the project store before it ends:
+ * its AgentMBX mailbox and its project office seat (T15648).
+ *
+ * Neither release shares a transaction with `cleo.db`, so both run before the
+ * end commits, and each is safe to run again. A release that cannot be proven
+ * throws, and the session stays active.
+ *
+ * @task T15648
+ */
+
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { SessionEndMailbox } from '@cleocode/contracts/operations/session.js';
+import type { Session } from '@cleocode/contracts/session.js';
+import { CleoError } from '../errors.js';
+import { type AgentMbxClient, createAgentMbxClient, MBX_NAME } from '../orchestrate/agentmbx.js';
+import { hasLeadRecords } from '../orchestrate/lead-records-dir.js';
+import {
+  getSession,
+  listSessionBindings,
+  listSessions,
+  readProviderBinding,
+} from '../store/session-store.js';
+import { resolveSessionIdFromEnv } from './session-id.js';
+import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from './terminal-identity.js';
+
+/** The part of the AgentMBX adapter a session end needs. */
+export type MailboxReleasePort = Pick<
+  AgentMbxClient,
+  'status' | 'release' | 'releaseReceipt' | 'holder'
+>;
+
+/** A mailbox an end is about to release, saved first so a rerun can prove what became of it. */
+export interface SessionMailboxClaim {
+  name: string;
+  /** Provider session holding it. */
+  cli: string;
+  session: string;
+  /** A verified receipt was returned for this claim. */
+  receipt?: true;
+  /** The receipt, and then an explicit unbound read, proved this release. */
+  released?: true;
+  /** Why AgentMBX's answer to the last release was not accepted. */
+  refused?: string;
+  /** AgentMBX's id for that release: later ends look its receipt up by it. */
+  receiptId?: string;
+  /** Seen gone with no receipt. From then on only the receipt itself settles it. */
+  absent?: true;
+}
+
+/** Inputs of {@link releaseSessionMailbox} beyond the session. */
+export interface SessionMailboxOptions {
+  /** Claims an interrupted end of this session saved. */
+  pending?: readonly SessionMailboxClaim[];
+  /** Persist the claims before a release, and the proof after it. */
+  save: (claims: readonly SessionMailboxClaim[]) => Promise<void>;
+  /** AgentMBX adapter. Default: the real client. */
+  port?: MailboxReleasePort;
+  /** The caller's environment. Default `process.env`. */
+  env?: NodeJS.ProcessEnv;
+}
+
+/** A provider session this CLEO session may hold a mailbox through. */
+interface Harness {
+  cli: string;
+  session: string;
+  /** The store records it as this session's own, not merely as shared with it. */
+  own: boolean;
+  /** AgentMBX has no name for this harness, so its "unbound" proves nothing. */
+  unmapped?: true;
+}
+
+/** The provider session a terminal binding key names, bare or qualified by an agent. */
+function harnessOf(key: string, own: boolean): Harness | null {
+  const [, envVar, session] = /(?:^|\|)env:([A-Z0-9_]+)=([^|]+)/.exec(key) ?? [];
+  if (!envVar || !session) return null;
+  const source = TERMINAL_KEY_SOURCES.find((row) => row.envVar === envVar);
+  if (source && source.kind !== 'provider') return null; // a pane, tab or CI job
+  return source?.mailboxCli
+    ? { cli: source.mailboxCli, session, own }
+    : { cli: source?.origin ?? envVar, session, own, unmapped: true };
+}
+
+/** The provider binding key of an AgentMBX holder, or null for a harness CLEO has no key for. */
+function providerKeyOf(holder: { cli: string; session: string }): string | null {
+  const source = TERMINAL_KEY_SOURCES.find((row) => row.mailboxCli === holder.cli);
+  return source ? `env:${source.envVar}=${holder.session}` : null;
+}
+
+/**
+ * Release every mailbox a session holds, and prove each is free.
+ *
+ * Whose mailbox it is comes from what the store recorded about the session:
+ * its lead record, the harness sessions bound to it, and its agent name. The
+ * caller's own harness counts only when `CLEO_SESSION_ID` names this session.
+ * Teammates share one harness session, so a mailbox reached through a shared
+ * one is released only when it carries this session's agent name. One that
+ * another active session owns is left alone; one nobody can place is refused,
+ * and so is a harness AgentMBX has no name for: whether it holds one is unknown.
+ *
+ * A mailbox counts as released only on a verified AgentMBX receipt for that
+ * claim. One an interrupted end left behind that is now free, or held by a
+ * successor, stays `unresolved` until its receipt is found: every later end
+ * looks it up again by id.
+ * Every status read must say "unbound" outright, and even that proves nothing
+ * about a claim whose release was started: a retry with no proof, AgentMBX
+ * disabled included, is refused.
+ *
+ * @param projectRoot - Project root.
+ * @param session - The session being ended.
+ * @param options - Saved claims, how to save new ones, adapter and environment.
+ * @returns What happened to the mailbox. `unresolved` must not end the session.
+ * @throws {CleoError} When a mailbox is, or may still be, held.
+ */
+export async function releaseSessionMailbox(
+  projectRoot: string,
+  session: Pick<Session, 'id' | 'agentHandle' | 'agentIdentifier'>,
+  { pending = [], save, port, env = process.env }: SessionMailboxOptions,
+): Promise<SessionEndMailbox> {
+  const client = port ?? createAgentMbxClient();
+  const rerun = `cleo session end --session ${session.id}`;
+  const claims: SessionMailboxClaim[] = [...pending];
+  /** Never a manual release or a disabled AgentMBX: neither proves whose mailbox it was. */
+  const defaultFix = (): string => {
+    const shared = claims.some((claim) => !claim.released)
+      ? " If it is refused again, another process may share this harness session: 'agentmbx identity list' names it. Close that process, then rerun."
+      : '';
+    return `Rerun '${rerun}' later: finished steps are skipped and it checks again by itself. Do not claim or release the mailbox by hand; a new holder is never touched.${shared}`;
+  };
+  const refuse = (why: string, fix = defaultFix()): CleoError =>
+    // @sync-invariant none:local-only the mailbox lives in AgentMBX; nothing in cleo.db was written
+    new CleoError(ExitCode.GENERAL_ERROR, why, { fix });
+  const unresolved = (name: string, holder: { cli: string; session: string }): CleoError =>
+    refuse(
+      `cannot tell whether ${name}, held by ${holder.cli} session ${holder.session}, is this session's mailbox`,
+    );
+  // Absent (or disabled) is the one failure that proves there is no lease to
+  // release. A timeout does not, so it refuses.
+  const absent = (warning: string): boolean => {
+    if (!warning.startsWith('agentmbx is not installed')) return false;
+    const unproven = claims.find((claim) => !claim.released);
+    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+    if (unproven) throw unprovable(unproven, warning);
+    return true;
+  };
+  const unprovable = (claim: SessionMailboxClaim, why: string): CleoError =>
+    refuse(
+      `an earlier end started to release ${claim.name}, and nothing proves it is free: ${why}`,
+      `Rerun '${rerun}' with AgentMBX enabled: it looks for the proof again by itself. Do not claim or release the mailbox by hand.`,
+    );
+
+  const names = new Set(
+    [session.agentHandle, session.agentIdentifier].filter(
+      (name): name is string => !!name && MBX_NAME.test(name),
+    ),
+  );
+  const harnesses: Harness[] = [];
+  if (hasLeadRecords(projectRoot)) {
+    const { listLeadRecords } = await import('../orchestrate/lead-records.js');
+    for (const lead of listLeadRecords(projectRoot)) {
+      if (lead.cleoSessionId !== session.id) continue;
+      harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
+    }
+  }
+  for (const { key, kind } of await listSessionBindings(session.id, projectRoot)) {
+    const harness = harnessOf(key, kind === 'provider');
+    if (harness) harnesses.push(harness);
+  }
+  if (resolveSessionIdFromEnv(env) === session.id) {
+    const caller = resolveTerminalKeys({ env }).find((key) => key.kind === 'provider');
+    const harness = caller && harnessOf(caller.key, false);
+    if (harness) harnesses.push(harness);
+  }
+  harnesses.sort((a, b) => Number(b.own) - Number(a.own));
+
+  const foreign: string[] = [];
+  const claimed = (name: string): boolean =>
+    claims.some((claim) => claim.name === name && !claim.released);
+  /** Place a mailbox no record ties to this session: claim it, leave it, or refuse. */
+  const place = async (name: string, holder: { cli: string; session: string }): Promise<void> => {
+    const key = providerKeyOf(holder);
+    const owner = key && (await readProviderBinding(key, projectRoot));
+    if (owner && owner !== session.id) {
+      if ((await getSession(owner, projectRoot))?.status === 'active') {
+        foreign.push(`${name} belongs to active session ${owner}`);
+        return;
+      }
+    }
+    const namesake = (await listSessions({ active: true }, projectRoot)).some(
+      (other) =>
+        other.id !== session.id && (other.agentHandle === name || other.agentIdentifier === name),
+    );
+    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+    if (!names.has(name) || namesake) throw unresolved(name, holder);
+    claims.push({ name, cli: holder.cli, session: holder.session });
+  };
+
+  const seen = new Set<string>();
+  for (const { cli, session: id, own, unmapped } of harnesses) {
+    if (seen.has(`${cli}:${id}`)) continue;
+    seen.add(`${cli}:${id}`);
+    const holder = { cli, session: id };
+    const status = await client.status(holder);
+    if (!status.ok && absent(status.warning)) {
+      return { state: 'unchecked', reason: status.warning };
+    }
+    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+    if (!status.ok) throw refuse(`could not read the mailbox: ${status.warning}`);
+    if (unmapped) {
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+      throw refuse(
+        `cannot tell whether ${cli} session ${id} holds a mailbox: CLEO knows no AgentMBX name for that harness`,
+      );
+    }
+    const { name, state } = status.value;
+    if (name === null && state !== 'unbound') {
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+      throw refuse(`AgentMBX reports ${cli} session ${id} as ${state}, not as unbound`);
+    }
+    if (name === null || claimed(name)) continue;
+    if (own) claims.push({ name, ...holder });
+    else await place(name, holder);
+  }
+  // The agent's own mailbox, held through a harness the store never saw.
+  for (const name of names) {
+    if (claimed(name)) continue;
+    const held = await client.holder(name, projectRoot);
+    if (!held.ok && absent(held.warning)) return { state: 'unchecked', reason: held.warning };
+    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+    if (!held.ok) throw refuse(`could not read who holds ${name}: ${held.warning}`);
+    if (held.value && !seen.has(`${held.value.cli}:${held.value.session}`)) {
+      await place(name, held.value);
+    }
+  }
+  if (claims.length === 0) {
+    if (foreign.length > 0) return { state: 'unchecked', reason: foreign.join('; ') };
+    // A free agent name does not show that no mailbox is held under another one.
+    return harnesses.length > 0
+      ? { state: 'not-held' }
+      : { state: 'unchecked', reason: 'no harness session is recorded for this session' };
+  }
+
+  // Saved before the first release: a rerun must know which mailbox to prove
+  // free, because the harness no longer names it once a release took effect.
+  if (claims.length > pending.length) await save(claims);
+  for (const [index, claim] of claims.entries()) {
+    const { name, cli, session: id, released: proven } = claim;
+    if (proven) continue;
+    if (!claim.receipt && pending.includes(claim)) {
+      const found = claim.receiptId
+        ? await client.releaseReceipt(claim.receiptId, { cli, session: id }, name)
+        : null;
+      if (found?.ok && found.value === 'proven') {
+        claims[index] = { name, cli, session: id, receipt: true };
+        await save(claims);
+      } else {
+        const now = await client.holder(name, projectRoot, 'release');
+        // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+        if (!now.ok) throw unprovable(claim, now.warning);
+        const ours = now.value?.cli === cli && now.value.session === id;
+        // Absence is no release, and neither is a later claim by this harness: once
+        // gone, only the old receipt settles it. A new holder is never touched.
+        // Release again only when that operation was explicitly refused or never recorded.
+        const settled = !found || (found.ok && found.value !== 'pending');
+        if (!ours || claim.absent || !settled) {
+          if (!ours && !claim.absent) {
+            claims[index] = { ...claim, absent: true };
+            await save(claims);
+          }
+          const holder = now.value
+            ? `held by ${now.value.cli} session ${now.value.session}`
+            : 'held by nobody';
+          const lookup = !claim.receiptId
+            ? 'AgentMBX returned no receipt id for it'
+            : found?.ok
+              ? `receipt ${claim.receiptId} is ${found.value}`
+              : (found?.warning ?? '');
+          return {
+            state: 'unresolved',
+            name,
+            reason: `it is ${holder}, but no receipt proves that this session released it: ${lookup}${claim.refused ? ` (${claim.refused})` : ''}`,
+            ...(claim.receiptId && { receiptId: claim.receiptId }),
+          };
+        }
+      }
+    }
+    // The adapter verifies the receipt: completed, released, not co-used, and
+    // for exactly this mailbox and provider session.
+    if (!claims[index]?.receipt) {
+      const released = await client.release({ cli, session: id }, name);
+      claims[index] = released.ok
+        ? { name, cli, session: id, receipt: true }
+        : {
+            name,
+            cli,
+            session: id,
+            refused: released.warning,
+            ...(released.receiptId && { receiptId: released.receiptId }),
+          };
+      await save(claims);
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+      if (!released.ok) throw refuse(`${name} was not released: ${released.warning}`);
+    }
+    const after = await client.status({ cli, session: id });
+    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+    if (!after.ok) throw refuse(`could not confirm that ${name} was released: ${after.warning}`);
+    if (after.value.name !== null || after.value.state !== 'unbound') {
+      // Still bound, so that receipt proves nothing: the next try needs a new one.
+      if (after.value.name !== null) {
+        claims[index] = { name, cli, session: id };
+        await save(claims);
+      }
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+      throw refuse(
+        `AgentMBX does not report this harness session as unbound after releasing ${name} (${after.value.name ?? after.value.state})`,
+      );
+    }
+    claims[index] = { name, cli, session: id, receipt: true, released: true };
+    await save(claims);
+  }
+  return { state: 'released', name: [...new Set(claims.map((claim) => claim.name))].join(', ') };
+}
+
+/** The project office, open, or null outside a project. */
+async function openProjectOffice(projectRoot: string) {
+  const { currentOfficeProjectId, openOfficeStore, parseOfficeScope, releaseOffice, showOffice } =
+    await import('../agents/office.js');
+  const projectId = await currentOfficeProjectId(projectRoot);
+  if (!projectId) return null;
+  const scope = parseOfficeScope('project', projectId);
+  const db = await openOfficeStore();
+  return {
+    read: () => showOffice(db, scope, { eventLimit: 1 }).office,
+    release: (agent: string, expectedEpoch: number) =>
+      releaseOffice(db, { scope, agent, expectedEpoch }),
+  };
+}
+
+/**
+ * The epoch at which the ending session's agent holds the project office seat.
+ *
+ * @param projectRoot - Project root.
+ * @param agent - The session's agent identity, if it has one.
+ * @returns The epoch, or `null` when the agent holds no seat.
+ */
+export async function readSessionSeat(
+  projectRoot: string,
+  agent: string | null | undefined,
+): Promise<number | null> {
+  const seat = agent ? (await openProjectOffice(projectRoot))?.read() : null;
+  return seat?.holder === agent ? (seat?.epoch ?? null) : null;
+}
+
+/**
+ * Release the project's office seat at the epoch the end first saw it held.
+ * The seat already left is fine; one the same agent holds at another epoch was
+ * claimed again, possibly by its successor, and is refused.
+ *
+ * @param projectRoot - Project root.
+ * @param agent - The session's agent identity, if it has one.
+ * @param epoch - What {@link readSessionSeat} returned when the end began.
+ * @returns The epoch released, or `null` when there was no seat to release.
+ * @throws {CleoError} When the seat could not be released.
+ */
+export async function releaseSessionSeat(
+  projectRoot: string,
+  agent: string | null | undefined,
+  epoch: number | null,
+): Promise<number | null> {
+  if (!agent || epoch === null) return null;
+  const office = await openProjectOffice(projectRoot);
+  if (office && office.read().holder === agent) office.release(agent, epoch);
+  return epoch;
+}

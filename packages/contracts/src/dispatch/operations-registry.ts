@@ -1756,6 +1756,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Store to read: project (default) or global, the synced main brain',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3516,6 +3517,13 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Holds to retain with checkpointPr or checkpointTask',
         cli: { flag: 'blocker' },
+      },
+      {
+        name: 'retireHandoff',
+        type: 'boolean',
+        required: false,
+        description: 'Retire the saved lead handoff. A plain note always keeps it',
+        cli: { flag: 'retire-handoff' },
       },
       {
         name: 'labels',

@@ -30,6 +30,7 @@ const observation = z.object({
   prCheck: z.looseObject({ state: z.string() }),
   actionPrStatus: z.string(),
   leadTransfer: z.looseObject({ authorized: z.literal(false) }).optional(),
+  holds: z.looseObject({ total: z.number(), notes: z.array(z.unknown()) }).optional(),
 });
 const checkpoint = z.looseObject({
   sourceTaskIds: z.tuple([z.string(), z.string()]),
@@ -43,7 +44,8 @@ const board = observation.extend({
   withheldRead: z.string().optional(),
   directives: z
     .looseObject({
-      current: z.array(z.looseObject({ id: z.string(), text: z.string() })),
+      current: z.array(z.looseObject({ id: z.string().optional(), text: z.string() })),
+      omitted: z.looseObject({ read: z.string() }).optional(),
       taskHolds: z
         .looseObject({
           unreadable: z.number().int().nonnegative(),
@@ -78,6 +80,7 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
+  handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
   next: z.literal('cleo session board').optional().catch(undefined),
@@ -169,6 +172,7 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
+  if (data.directives?.omitted) incomplete.push('directives');
   if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
     incomplete.push('session holds');
   if (
