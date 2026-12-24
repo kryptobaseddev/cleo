@@ -391,6 +391,9 @@ describe('session end mailbox (T15648)', () => {
   };
   const status = async () =>
     (await (await getTaskAccessor(root)).loadSessions({ id: SID }))[0]?.status;
+  const BY_HAND = 'Do not claim or release the mailbox by hand';
+  /** Advice that would end a session with its mailbox unproven. */
+  const BYPASS = /agentmbx identity release|CLEO_AGENTMBX_DISABLE|yourself/;
 
   // Each bad receipt comes with exit 0, and the mailbox even reads unbound afterwards.
   it.each<[kind: string, answer: unknown]>([
@@ -416,8 +419,8 @@ describe('session end mailbox (T15648)', () => {
     agentmbx({ answer });
     const failed = await sessionEnd(root, NOTE);
     expect(failed).toMatchObject(refused);
-    // A started release cannot be skipped by disabling AgentMBX, so the fix must not say so.
-    expect(failed.error?.fix).not.toContain('CLEO_AGENTMBX_DISABLE');
+    expect(failed.error?.fix).toContain(BY_HAND);
+    expect(failed.error?.fix).not.toMatch(BYPASS);
     expect(await status()).toBe('active');
   });
 
@@ -599,11 +602,17 @@ describe('session end mailbox (T15648)', () => {
     const box = agentmbx({ idle });
     // Before the release: no name, but not an explicit "unbound" either.
     box.unbound = true;
-    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    const before = await sessionEnd(root, NOTE);
+    expect(before).toMatchObject(refused);
     expect(box.released).toEqual([]);
     // After it: the receipt is genuine, the read that should confirm it is not.
     box.unbound = false;
-    expect(await sessionEnd(root)).toMatchObject(refused);
+    const after = await sessionEnd(root);
+    expect(after).toMatchObject(refused);
+    for (const failed of [before, after]) {
+      expect(failed.error?.fix).toContain(BY_HAND);
+      expect(failed.error?.fix).not.toMatch(BYPASS);
+    }
     expect(box.released).toHaveLength(1);
     expect(await status()).toBe('active');
   });
@@ -766,9 +775,8 @@ describe('session end mailbox (T15648)', () => {
     const box = agentmbx();
     const failed = await sessionEnd(root, NOTE);
     expect(failed).toMatchObject(refused);
-    expect(failed.error?.fix).toContain('Do not claim or release the mailbox by hand');
-    // Neither a manual release nor a disabled AgentMBX proves whose mailbox it is.
-    expect(failed.error?.fix).not.toMatch(/agentmbx identity release|CLEO_AGENTMBX_DISABLE/);
+    expect(failed.error?.fix).toContain(BY_HAND);
+    expect(failed.error?.fix).not.toMatch(BYPASS);
     expect(box.released).toEqual([]);
   });
 

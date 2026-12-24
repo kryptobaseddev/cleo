@@ -119,18 +119,19 @@ export async function releaseSessionMailbox(
   const client = port ?? createAgentMbxClient();
   const rerun = `cleo session end --session ${session.id}`;
   const claims: SessionMailboxClaim[] = [...pending];
-  /** Once a release has started, disabling AgentMBX is refused, so never advise it then. */
-  const defaultFix = (): string =>
-    claims.some((claim) => !claim.released)
-      ? `Rerun '${rerun}'; finished steps are skipped. If it is refused again, another process may share this harness session: 'agentmbx identity list' names it. Close that process, then rerun.`
-      : `Rerun '${rerun}'; finished steps are skipped. If AgentMBX is broken, prefix it with CLEO_AGENTMBX_DISABLE=1 and release the mailbox yourself.`;
+  /** Never a manual release or a disabled AgentMBX: neither proves whose mailbox it was. */
+  const defaultFix = (): string => {
+    const shared = claims.some((claim) => !claim.released)
+      ? " If it is refused again, another process may share this harness session: 'agentmbx identity list' names it. Close that process, then rerun."
+      : '';
+    return `Rerun '${rerun}' later: finished steps are skipped and it checks again by itself. Do not claim or release the mailbox by hand; a new holder is never touched.${shared}`;
+  };
   const refuse = (why: string, fix = defaultFix()): CleoError =>
     // @sync-invariant none:local-only the mailbox lives in AgentMBX; nothing in cleo.db was written
     new CleoError(ExitCode.GENERAL_ERROR, why, { fix });
   const unresolved = (name: string, holder: { cli: string; session: string }): CleoError =>
     refuse(
       `cannot tell whether ${name}, held by ${holder.cli} session ${holder.session}, is this session's mailbox`,
-      `Rerun '${rerun}' later: it checks again by itself. Do not claim or release the mailbox by hand; a new holder is never touched.`,
     );
   // Absent (or disabled) is the one failure that proves there is no lease to
   // release. A timeout does not, so it refuses.
