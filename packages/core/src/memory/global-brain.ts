@@ -42,6 +42,7 @@ export type DecisionGetRow = Pick<
   | 'confirmationState'
   | 'contextTaskId'
   | 'createdAt'
+  | 'supersedes'
   | 'supersededBy'
   | 'invalidAt'
   | 'recorderSessionId'
@@ -140,10 +141,12 @@ export async function observeGlobalBrain(
 /**
  * Store a decision in the main brain (global store) with the next `Dnnn` id.
  * A colliding id from another device is re-minted by sync's collision settle.
+ * A call that states a confirmation state re-records a current decision with the
+ * same text, so a held replacement can be accepted (T15658).
  *
- * @param params - Decision, rationale and optional lifecycle fields.
+ * @param params - Decision, rationale and optional lifecycle and supersession fields.
  * @param projectRoot - Project whose bound session recorded it (T15597).
- * @returns The new decision's id and creation time, tagged `scope: 'global'`.
+ * @returns The decision's id and creation time, tagged `scope: 'global'`.
  * @example
  * ```ts
  * const { id } = await storeGlobalDecision({ decision: 'Use pnpm', rationale: 'workspaces' });
@@ -157,26 +160,42 @@ export async function storeGlobalDecision(
     adrPath?: string | null;
     confirmationState?: 'proposed' | 'accepted' | 'superseded';
     decidedBy?: 'owner' | 'council' | 'agent';
+    supersedes?: string | null;
+    supersededBy?: string | null;
   },
   projectRoot?: string,
 ): Promise<{ id: string; type: string; decision: string; createdAt: string; scope: 'global' }> {
   const createdAt = nowSql();
   const recorder = await resolveDecisionRecorder(projectRoot);
-  const id = await addGlobalDecision({
+  const id = await addGlobalDecision(
+    {
+      type: 'technical',
+      decision: params.decision.trim(),
+      rationale: params.rationale.trim(),
+      confidence: 'medium',
+      outcome: 'pending',
+      alternativesJson: params.alternatives?.length ? JSON.stringify(params.alternatives) : null,
+      adrPath: params.adrPath ?? null,
+      confirmationState: params.confirmationState ?? 'proposed',
+      decidedBy: params.decidedBy ?? 'agent',
+      createdAt,
+      recorderSessionId: recorder.sessionId,
+      recorderAgentId: recorder.agentId,
+    },
+    {
+      supersedes: params.supersedes ?? undefined,
+      supersededBy: params.supersededBy ?? undefined,
+    },
+    params.confirmationState !== undefined,
+  );
+  const stored = await getGlobalDecision(id);
+  return {
+    id,
     type: 'technical',
-    decision: params.decision.trim(),
-    rationale: params.rationale.trim(),
-    confidence: 'medium',
-    outcome: 'pending',
-    alternativesJson: params.alternatives?.length ? JSON.stringify(params.alternatives) : null,
-    adrPath: params.adrPath ?? null,
-    confirmationState: params.confirmationState ?? 'proposed',
-    decidedBy: params.decidedBy ?? 'agent',
-    createdAt,
-    recorderSessionId: recorder.sessionId,
-    recorderAgentId: recorder.agentId,
-  });
-  return { id, type: 'technical', decision: params.decision.trim(), createdAt, scope: 'global' };
+    decision: stored?.decision ?? params.decision.trim(),
+    createdAt: stored?.createdAt ?? createdAt,
+    scope: 'global',
+  };
 }
 
 /**
@@ -190,7 +209,7 @@ export async function getGlobalDecision(id: string): Promise<DecisionGetRow | nu
     .prepare(
       `SELECT id, decision, rationale, decided_by AS decidedBy,
               confirmation_state AS confirmationState, context_task_id AS contextTaskId,
-              created_at AS createdAt, superseded_by AS supersededBy,
+              created_at AS createdAt, supersedes, superseded_by AS supersededBy,
               invalid_at AS invalidAt,
               recorder_session_id AS recorderSessionId, recorder_agent_id AS recorderAgentId
        FROM main.brain_decisions WHERE id = ?`,

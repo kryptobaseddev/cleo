@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.51.0
+  version: 2.52.0
   tier: core
   install: harness
   covers:
@@ -455,7 +455,7 @@ cite decisions by durable BRAIN decision IDs.
 **Why BRAIN decisions over markdown ledgers:**
 - Decisions are durable, queryable, and have source provenance (`source_table`, `source_rowid`)
 - Decision IDs disambiguate overloaded D0xx/AGT-* identifiers via provenance tracking
-- The decision-store supports lifecycle tracking (pending → accepted → superseded)
+- Replace a decision with `--supersedes <id>`: an accepted one stays current until its successor is accepted too. Correct a lesson with `cleo memory lesson-replace <id> "<why>" --title "<rule>"`, or drop it with `cleo memory lesson-retire <id> --reason "..."`
 - Memory link pattern: cite a BRAIN decision ID in task descriptions, then `cleo memory fetch <id>` for full context
 
 **Migration rule:** When you encounter a decision ONLY in a markdown ledger
