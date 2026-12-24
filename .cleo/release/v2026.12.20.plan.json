@@ -1,0 +1,941 @@
+{
+  "$schema": "https://cleocode.io/schemas/release-plan/v1.json",
+  "version": "v2026.12.20",
+  "resolvedVersion": "v2026.12.20",
+  "suffixApplied": false,
+  "scheme": "calver",
+  "channel": "latest",
+  "epicId": null,
+  "releaseKind": "regular",
+  "hooksV1Promotion": false,
+  "createdAt": "2026-12-24T10:06:03.878Z",
+  "createdBy": "keatonhoskins",
+  "previousVersion": "v2026.12.19",
+  "previousTag": "v2026.12.19",
+  "previousShippedAt": "2026-12-23T17:44:25.480Z",
+  "tasks": [
+    {
+      "id": "T11870",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Stream nexus impact-graph adjacency via stmt.iterate() instead of .all() (packages/cleo/src/dispatch/domains/nexus.ts:1299)",
+      "evidenceAtoms": [
+        "pr:3470",
+        "files:.changeset/t11870-nexus-incoming.md,packages/core/src/nexus/__tests__/impact-scoped-coverage.test.ts,packages/core/src/nexus/impact.ts",
+        "ci:3470"
+      ],
+      "epicAncestor": "T11679",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T14484",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Merge sweep cannot close a task with a typed test gate: it demands a tool run in the task worktree, which never contains the merge commit",
+      "evidenceAtoms": [
+        "pr:3501",
+        "files:packages/core/src/release/ci-evidence.ts,packages/core/src/tasks/done-plan.ts,packages/core/src/tasks/merge-close.ts",
+        "ci:3501"
+      ],
+      "epicAncestor": "T12956",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T14956",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Stuck-agent alarm follow-ups from #3177: cache the AgentMBX roster for briefing, flag idle rows with untaken wakes, add a briefing-level wiring test",
+      "evidenceAtoms": [
+        "pr:3480",
+        "files:.changeset/briefing-untaken-mail.md,packages/cleo/src/dispatch/middleware/__tests__/briefing-withheld-fetch.test.ts,packages/cleo/src/dispatch/middleware/budget-enforcement.ts,packages/core/src/orchestrate/__tests__/agentmbx-stuck-agents.test.ts,packages/core/src/orchestrate/agentmbx.ts,packages/core/src/sessions/__tests__/briefing.test.ts,packages/core/src/sessions/briefing-recovery.ts,packages/core/src/sessions/briefing.ts,packages/core/src/sessions/resume-intent.ts",
+        "ci:3480"
+      ],
+      "epicAncestor": "T14768",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T14963",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Session continuation nits from #3187: scalar nextAction keeps the last value while nextActions lists the first; argv parsing and dispatch wiring untested",
+      "evidenceAtoms": [
+        "pr:3481",
+        "files:.changeset/session-first-action.md,packages/cleo/src/cli/__tests__/session-end-snapshot-cli.test.ts,packages/cleo/src/cli/commands/__tests__/session-end-continuation.test.ts,packages/cleo/src/cli/commands/session.ts,packages/cleo/src/dispatch/domains/session.ts,packages/contracts/src/operations/session.ts,packages/core/src/dispatch/__tests__/mvi-projection.test.ts,packages/core/src/dispatch/mvi-projection.ts,packages/core/src/sessions/__tests__/handoff.test.ts,packages/core/src/sessions/handoff.ts,packages/skills/skills/ct-cleo/SKILL.md",
+        "ci:3481"
+      ],
+      "epicAncestor": "T14918",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15490",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Claim CAS enforces expectedEpoch on acquire, force, renew and release",
+      "evidenceAtoms": [
+        "pr:3436",
+        "files:packages/core/src/store/__tests__/claim-epoch.test.ts,packages/core/src/store/sqlite-data-accessor.ts",
+        "ci:3436"
+      ],
+      "epicAncestor": "T14974",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15491",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Derive the task/v1 agent identity and session from the verified host key, never the sender's on_behalf_of",
+      "evidenceAtoms": [
+        "pr:3436",
+        "files:packages/runtime/src/gateway/mcp/cleo-rpc-listener.ts,packages/runtime/src/gateway/mcp/task-v1.ts",
+        "ci:3436"
+      ],
+      "epicAncestor": "T14974",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15492",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Refuse unauthenticated task/v1 senders without a signed reply",
+      "evidenceAtoms": [
+        "pr:3436",
+        "files:packages/runtime/src/gateway/mcp/cleo-rpc-agentmbx.ts,packages/runtime/src/gateway/mcp/task-v1.ts",
+        "ci:3436"
+      ],
+      "epicAncestor": "T14974",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15493",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Make task/v1 replay protection durable and bound to sender and project",
+      "evidenceAtoms": [
+        "pr:3436",
+        "files:packages/runtime/src/gateway/mcp/cleo-rpc.ts,packages/runtime/src/gateway/mcp/task-v1.ts",
+        "ci:3436"
+      ],
+      "epicAncestor": "T14974",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15496",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "task/v1 decompose and unblock are fenced by claim epoch and work on a real store",
+      "evidenceAtoms": [
+        "pr:3436",
+        "files:packages/core/src/store/sqlite-data-accessor.ts",
+        "ci:3436"
+      ],
+      "epicAncestor": "T14974",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15500",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "task/v1 recovery matches the pending intent by its stored createdAt, not now",
+      "evidenceAtoms": [
+        "pr:3436",
+        "files:packages/runtime/src/gateway/mcp/__tests__/task-v1.test.ts,packages/runtime/src/gateway/mcp/task-v1.ts",
+        "ci:3436"
+      ],
+      "epicAncestor": "T14974",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15501",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "A single-use grant used without an idempotency_key is recorded durably before it applies",
+      "evidenceAtoms": [
+        "pr:3436",
+        "files:packages/runtime/src/gateway/mcp/__tests__/cleo-rpc.test.ts,packages/runtime/src/gateway/mcp/cleo-rpc.ts",
+        "ci:3436"
+      ],
+      "epicAncestor": "T14974",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15534",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Read goal status in-process through @cleocode/goal/status instead of spawning the ocg bin",
+      "evidenceAtoms": [
+        "pr:3491",
+        "files:packages/core/src/goal/runtime.ts,packages/core/src/goal/status.ts",
+        "ci:3491"
+      ],
+      "epicAncestor": "T13791",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15563",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Run the goal tick in-process from cleo hook stop through @cleocode/goal/tick instead of spawning the ocg bin",
+      "evidenceAtoms": [
+        "pr:3491",
+        "files:packages/cleo/src/cli/stop-dispatch-entry.ts,packages/core/src/goal/runtime.ts",
+        "ci:3491"
+      ],
+      "epicAncestor": "T13791",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15572",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Lead board: flag holds in queue notes without queueDigest and in source-only task notes",
+      "evidenceAtoms": [
+        "pr:3469",
+        "files:packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-lead.ts",
+        "ci:3469"
+      ],
+      "epicAncestor": "T15430",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15575",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Advertise the existing Nexus symbol impact query to local MCP agents with its CLI options",
+      "evidenceAtoms": [
+        "pr:3471",
+        "files:.changeset/local-impact-read.md,packages/cleo/src/dispatch/domains/__tests__/nexus-stale-refusal.test.ts,packages/cleo/src/dispatch/domains/nexus.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/core/src/gateway-client/generated/sdk.gen.ts,packages/core/src/gateway-client/generated/types.gen.ts,packages/runtime/src/gateway/mcp/__tests__/mcp-adapter.test.ts",
+        "ci:3471"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15579",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recover current owner and project lessons on partial question searches through CLI and MCP",
+      "evidenceAtoms": [
+        "pr:3475",
+        "files:.changeset/partial-lesson-recall.md,packages/cleo/src/cli/commands/__tests__/memory.test.ts,packages/cleo/src/cli/commands/memory.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/memory/search.ts,packages/core/src/gateway-client/generated/types.gen.ts,packages/core/src/memory/__tests__/brain-search-recall.test.ts,packages/core/src/memory/__tests__/memory-find-limit-lessons.test.ts,packages/core/src/memory/brain-search.ts,packages/core/src/memory/engine-compat.ts,packages/core/src/memory/retrieval/search.ts",
+        "ci:3475"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15580",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recover exact current document names on Axiom and Cleo project searches",
+      "evidenceAtoms": [
+        "pr:3476",
+        "files:.changeset/exact-doc-search.md,packages/core/src/docs/__tests__/lineage.test.ts,packages/core/src/docs/__tests__/search-all-project-docs.test.ts,packages/core/src/docs/docs-fts.ts,packages/core/src/docs/docs-ops.ts,packages/core/src/docs/lineage.ts,packages/core/src/memory/engine-compat.ts",
+        "ci:3476"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15585",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recover written actions in the default briefing after an unrelated worker ends without a blocker",
+      "evidenceAtoms": [
+        "pr:3479",
+        "files:.changeset/ordered-handoff-briefing.md,packages/cleo/src/dispatch/middleware/__tests__/briefing-withheld-fetch.test.ts,packages/cleo/src/dispatch/middleware/budget-enforcement.ts,packages/core/src/dispatch/mvi-projection.ts",
+        "ci:3479"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15587",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Keep written steps and holds visible through a burst of repeated orphan activity on resume",
+      "evidenceAtoms": [
+        "pr:3482",
+        "files:.changeset/resume-orphan-activity.md,packages/contracts/src/resume.ts,packages/core/src/sessions/__tests__/project-handoff.test.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/briefing-recovery.ts,packages/core/src/sessions/handoff.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3482"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15588",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Explain active task status alongside paused board rows after the holding session ends",
+      "evidenceAtoms": [
+        "pr:3483",
+        "files:.changeset/paused-task-reason.md,packages/cleo/src/dispatch/domains/__tests__/session-board-claims.test.ts,packages/contracts/src/resume.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3483"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15589",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Reject a lead checkpoint action that names a different PR from its linked target",
+      "evidenceAtoms": [
+        "pr:3484",
+        "files:.changeset/lead-checkpoint-target.md,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-lead.ts",
+        "ci:3484"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15590",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Withhold a saved lead action when the declared PR queue diverges beyond its target",
+      "evidenceAtoms": [
+        "pr:3485",
+        "files:.changeset/lead-live-queue-drift.md,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3485"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15591",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recover a packed native embedding probe after a transient model gateway timeout",
+      "evidenceAtoms": [
+        "pr:3486",
+        "files:scripts/__tests__/packed-install-smoke.test.mjs,scripts/packed-install-smoke.mjs",
+        "ci:3486"
+      ],
+      "epicAncestor": "T12956",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15592",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recover active project Orca dispatches from the Cleo board with no prior run ID",
+      "evidenceAtoms": [
+        "pr:3487",
+        "files:.changeset/project-orca-workers.md,packages/adapters/src/__tests__/orca-execution.test.ts,packages/adapters/src/orca-execution.ts,packages/cleo/src/cli/commands/session.ts,packages/cleo/src/dispatch/domains/__tests__/session-board.test.ts,packages/cleo/src/dispatch/domains/session.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/orca-execution.ts,packages/core/src/gateway-client/generated/types.gen.ts,packages/core/src/sessions/__tests__/resume-workers.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-workers.ts,packages/core/templates/CLEO-INJECTION.md,packages/core/templates/CLEO-REFERENCE.md,packages/runtime/src/gateway/mcp/__tests__/mcp-adapter.test.ts,packages/skills/skills/ct-cleo/SKILL.md,packages/skills/skills/manifest.json",
+        "ci:3487"
+      ],
+      "epicAncestor": "T15536",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15593",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Flag newer project notes before an older continuation can misdirect a returning lead",
+      "evidenceAtoms": [
+        "pr:3488",
+        "files:.changeset/newer-project-notes.md,packages/contracts/src/resume.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3488"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15594",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Serve exact passive lead board reads and cursor rechecks through the warm CLI",
+      "evidenceAtoms": [
+        "pr:3489",
+        "files:.changeset/warm-lead-board.md,crates/cleo-warm-client/src/main.rs,crates/cleo-warm-client/tests/fallback.rs,packages/cleo/bin/launcher.sh,packages/cleo/bin/warm-commands.d.ts,packages/cleo/bin/warm-commands.js,packages/cleo/src/cli/warm/__tests__/warm.test.ts,packages/cleo/src/cli/warm/server.ts",
+        "ci:3489"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15595",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Route fresh lead requests to passive board evidence without a session ID or write instructions",
+      "evidenceAtoms": [
+        "pr:3490",
+        "files:.changeset/passive-lead-guidance.md,packages/cleo/src/cli/commands/session.ts,packages/cleo/src/dispatch/domains/__tests__/lead-checkpoint-recovery.test.ts,packages/cleo/src/dispatch/domains/__tests__/session-board.test.ts,packages/cleo/src/dispatch/domains/session.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/resume.ts,packages/core/src/admin/__tests__/__snapshots__/help-tier-snapshot.test.ts.snap,packages/core/src/gateway-client/generated/sdk.gen.ts,packages/core/src/gateway-client/generated/types.gen.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-lead.ts,packages/core/templates/CLEO-INJECTION.md,packages/core/templates/CLEO-REFERENCE.md,packages/runtime/src/gateway/mcp/__tests__/mcp-adapter.test.ts,packages/skills/skills/ct-cleo/SKILL.md,packages/skills/skills/manifest.json",
+        "ci:3490"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15597",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Read verbs for goal verification: cleo ask show <D> and cleo memory decision-get <D>, with recorder session and agent",
+      "evidenceAtoms": [
+        "pr:3494",
+        "files:.changeset/t15597-decision-recorder-reads.md,packages/cleo/src/cli/commands/ask.ts,packages/cleo/src/cli/commands/memory.ts,packages/cleo/src/cli/generated/command-dispatches.ts,packages/cleo/src/dispatch/domains/memory.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/operations/memory.ts,packages/core/migrations/drizzle-brain/20261223190000_t15597-decision-recorder/migration.sql,packages/core/migrations/drizzle-cleo-global/20261223190000_t15597-decision-recorder/migration.sql,packages/core/migrations/drizzle-cleo-project/20261223190000_t15597-decision-recorder/migration.sql,packages/core/src/admin/__tests__/__snapshots__/help-tier-snapshot.test.ts.snap,packages/core/src/agents/execution-learning.ts,packages/core/src/gateway-client/generated/index.ts,packages/core/src/gateway-client/generated/namespaces.gen.ts,packages/core/src/gateway-client/generated/sdk.gen.ts,packages/core/src/gateway-client/generated/types.gen.ts,packages/core/src/internal.ts,packages/core/src/memory/__tests__/decision-get.test.ts,packages/core/src/memory/claude-mem-migration.ts,packages/core/src/memory/decision-recorder.ts,packages/core/src/memory/decisions.ts,packages/core/src/memory/engine-compat.ts,packages/core/src/memory/global-brain.ts,packages/core/src/routing/capability-matrix.ts,packages/core/src/sessions/connection-session-handle.ts,packages/core/src/store/__tests__/fixtures/table-classification-columns.json,packages/core/src/store/memory-accessor.ts,packages/core/src/store/schema/cleo-shared/brain.ts,packages/core/src/store/schema/memory-schema.ts,packages/core/src/tasks/__tests__/owner-ask.test.ts,packages/core/src/tasks/owner-ask.ts,packages/core/templates/CLEO-INJECTION.md,packages/core/templates/CLEO-REFERENCE.md,packages/runtime/src/gateway/http/__tests__/v1-facade.test.ts,packages/runtime/src/gateway/http/server.ts,packages/skills/skills/ct-cleo/SKILL.md,packages/skills/skills/manifest.json,packages/studio/src/routes/api/memory/__tests__/write-endpoints.test.ts,packages/studio/src/routes/api/memory/decision-store/+server.ts,scripts/.lint-dual-scope-unqualified-reads-baseline.json,scripts/.lint-no-raw-table-writes-baseline.json",
+        "ci:3494"
+      ],
+      "epicAncestor": "T15430",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15605",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Surface displaced lead checkpoints alongside every later hold without reviving stale actions",
+      "evidenceAtoms": [
+        "pr:3495",
+        "files:.changeset/lead-displaced.md,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-intent.ts",
+        "ci:3495"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15606",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Align installed MCP memory.fetch ids schema with actual batch reads",
+      "evidenceAtoms": [
+        "pr:3499",
+        "files:.changeset/T15606.md,packages/cleo/src/cli/commands/memory.ts,packages/cleo/src/dispatch/domains/__tests__/memory-fetch.test.ts,packages/cleo/src/dispatch/domains/memory.ts,packages/contracts/src/__tests__/__snapshots__/operations-registry.test.ts.snap,packages/contracts/src/dispatch/operations-registry.ts,packages/contracts/src/facade.ts,packages/contracts/src/operations/memory.ts,packages/core/src/cleo.ts,packages/core/src/conduit/__tests__/fixtures/network-call-sites.json,packages/core/src/gateway-client/generated/types.gen.ts,packages/core/src/memory/__tests__/global-brain.test.ts,packages/core/src/memory/engine-compat.ts,packages/core/src/tools/__tests__/memory-agent-tools.test.ts,packages/core/src/tools/memory-agent-tools.ts,packages/runtime/src/gateway/mcp/__tests__/t14879-review-session-docs-memory.test.ts",
+        "ci:3499"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15608",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Lead checkpoint: a plain note after a typed checkpoint hides it (No typed handoff); show both with explicit invalidation",
+      "evidenceAtoms": [
+        "pr:3495",
+        "files:.changeset/lead-displaced.md,packages/cleo/src/dispatch/domains/__tests__/lead-checkpoint-recovery.test.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-intent.ts,packages/core/src/sessions/resume-lead.ts,packages/core/src/tasks/pr-link.ts",
+        "ci:3495"
+      ],
+      "epicAncestor": "T15430",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15609",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "cleo review packet: read a PR diff over GitHub's 20,000-line limit from local git at the verified head",
+      "evidenceAtoms": [
+        "pr:3496",
+        "files:packages/core/src/tasks/__tests__/review-verdict.test.ts,packages/core/src/tasks/review-verdict.ts",
+        "ci:3496"
+      ],
+      "epicAncestor": "T15536",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15612",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Fix the two flaky merge-close.test.ts tests (gh#3492, gh#3286) that hold main over the quarantine budget",
+      "evidenceAtoms": [
+        "pr:3497",
+        "files:packages/core/src/store/__tests__/test-db-helper.test.ts,packages/core/src/store/__tests__/test-db-helper.ts",
+        "ci:3497"
+      ],
+      "epicAncestor": "T15057",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15613",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "healClock full-scans _sync_op and _sync_row_meta inside BEGIN IMMEDIATE on every store open: 3 s CPU per briefing and a write lock that stalls parallel cleo calls",
+      "evidenceAtoms": [
+        "pr:3498",
+        "files:packages/core/migrations/sync-journal/20261223200000_t15613-hlc-index/migration.sql,packages/core/src/store/sync/clock-store.ts",
+        "ci:3498"
+      ],
+      "epicAncestor": "T15057",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15615",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Handoff ranking treats generated nextActions from automatic closures as written instructions, so a closure burst cuts an older epic's ordered plan",
+      "evidenceAtoms": [
+        "pr:3510",
+        "files:packages/core/src/sessions/handoff.ts,packages/core/src/sessions/orphan-recovery.ts",
+        "ci:3510"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15617",
+      "kind": "fix",
+      "impact": "patch",
+      "userFacingSummary": "Recover prior assignments when an explicit session end releases several live task claims",
+      "evidenceAtoms": [
+        "pr:3500",
+        "files:.changeset/lead-assignments-at-end.md,packages/contracts/src/resume.ts,packages/contracts/src/session.ts,packages/core/src/dispatch/mvi-projection.ts,packages/core/src/orchestrate/lead-records.ts,packages/core/src/orchestrate/lead.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/briefing-recovery.ts,packages/core/src/sessions/handoff.ts,packages/core/src/sessions/resume-lead.ts,packages/core/src/store/db-helpers.ts,packages/core/src/store/session-store.ts,packages/core/src/task-work/__tests__/task-claims.test.ts,packages/skills/skills/ct-lead/SKILL.md,packages/skills/skills/manifest.json",
+        "ci:3500"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15619",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Keep a local readiness path in the saved lead action on cold recovery",
+      "evidenceAtoms": [
+        "pr:3500",
+        "files:.changeset/lead-assignments-at-end.md,packages/contracts/src/resume.ts,packages/contracts/src/session.ts,packages/core/src/dispatch/mvi-projection.ts,packages/core/src/orchestrate/lead-records.ts,packages/core/src/orchestrate/lead.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/briefing-recovery.ts,packages/core/src/sessions/handoff.ts,packages/core/src/sessions/resume-lead.ts,packages/core/src/store/db-helpers.ts,packages/core/src/store/session-store.ts,packages/core/src/task-work/__tests__/task-claims.test.ts,packages/skills/skills/ct-lead/SKILL.md,packages/skills/skills/manifest.json",
+        "ci:3500"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15620",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Bound disk use and explain large-project session end latency during cold-copy recovery",
+      "evidenceAtoms": [
+        "pr:3502",
+        "files:.changeset/T15620.md,scripts/__tests__/brain-recall-bench.test.mjs,scripts/__tests__/hot-commands-bench.test.mjs,scripts/bench/brain-recall.mjs,scripts/bench/cold-recovery.mjs,scripts/bench/hot-commands.mjs,scripts/bench/scorecard-fixture.mjs",
+        "ci:3502"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15621",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Detect stale macOS worktree addons before a detached lead fails to start",
+      "evidenceAtoms": [
+        "pr:3503",
+        "files:.changeset/T15621.md,packages/core/src/system/__tests__/worktree-napi-check.test.ts,packages/core/src/system/dependencies.ts,packages/worktree/src/__tests__/napi-status.test.ts,packages/worktree/src/napi-binding.ts",
+        "ci:3503"
+      ],
+      "epicAncestor": "T15100",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15623",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "cleo goal status and the Stop hook's no-goal path: fast path that loads only @cleocode/goal/status and opens no store (421 ms, of which the package is 0.6 ms)",
+      "evidenceAtoms": [
+        "pr:3504",
+        "files:packages/cleo/src/cli/commands/goal.ts",
+        "ci:3504"
+      ],
+      "epicAncestor": "T15057",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15624",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "cloud status reports verdict ok while no project replica syncs and global is not attached: add an explicit replicationReady signal",
+      "evidenceAtoms": [
+        "pr:3505",
+        "files:.changeset/T15624.md,packages/cleo/src/cli/commands/__tests__/cloud-commands.test.ts,packages/cleo/src/cli/lib/nexus-cloud-cli.ts,packages/contracts/src/nexus-cloud.ts,packages/core/src/cloud/__tests__/nexus-cloud.test.ts,packages/core/src/cloud/nexus-cloud-status.ts,packages/core/src/cloud/nexus-home.ts",
+        "ci:3505"
+      ],
+      "epicAncestor": "T12956",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15627",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recover the saved PR queue from a normal linked lead checkpoint without hand-written JSON",
+      "evidenceAtoms": [
+        "pr:3506",
+        "files:.changeset/T15627.md,packages/cleo/src/dispatch/domains/__tests__/lead-checkpoint-recovery.test.ts,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-lead.ts",
+        "ci:3506"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15631",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recover remaining linked PRs and holds after the checkpoint target merges",
+      "evidenceAtoms": [
+        "pr:3507",
+        "files:.changeset/T15631.md,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/resume-board.ts,packages/core/src/sessions/resume-lead.ts",
+        "ci:3507"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15633",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Read commands wait up to 48 s on the cold-open lease: openSchemaAtHead returns false on an at-head store, so every open takes the lease",
+      "evidenceAtoms": [
+        "pr:3508",
+        "files:packages/core/src/store/dual-scope-db.ts",
+        "ci:3508"
+      ],
+      "epicAncestor": "T14547",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15635",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Retain verified PR root links, historical holds and worker discovery in passive lead startup",
+      "evidenceAtoms": [
+        "pr:3509",
+        "files:.changeset/lead-startup-evidence.md,packages/core/src/sessions/__tests__/lead-startup.test.ts,packages/core/src/sessions/lead-startup.ts",
+        "ci:3509"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15636",
+      "kind": "fix",
+      "impact": "patch",
+      "userFacingSummary": "Prevent silent loss of written lead instructions when debrief persistence fails after session end",
+      "evidenceAtoms": [
+        "pr:3511",
+        "files:.changeset/T15636.md,packages/cleo/src/dispatch/domains/__tests__/lead-checkpoint-recovery.test.ts,packages/cleo/src/dispatch/domains/__tests__/session.test.ts,packages/cleo/src/dispatch/domains/session.ts",
+        "ci:3511"
+      ],
+      "epicAncestor": "T15641",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15637",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Recover recent session-only STOP and HOLD instructions on passive lead reads",
+      "evidenceAtoms": [
+        "pr:3512",
+        "files:packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/lead-startup.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3512"
+      ],
+      "epicAncestor": "T15098",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15653",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Scripted end, crash and resume rehearsal for a project lead, runnable by a fresh session on axiom-app copies",
+      "evidenceAtoms": [
+        "pr:3514",
+        "files:.changeset/T15653.md,scripts/__tests__/lead-recovery-rehearsal.test.mjs,scripts/lead-recovery-rehearsal.mjs",
+        "ci:3514"
+      ],
+      "epicAncestor": "T15641",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15658",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Memory write path: safe decision supersede, lesson replace and retire",
+      "evidenceAtoms": [
+        "pr:3520",
+        "files:packages/cleo/src/cli/commands/memory.ts,packages/core/src/memory/__tests__/decision-get.test.ts,packages/core/src/memory/__tests__/memory-supersede.test.ts,packages/core/src/memory/decisions.ts,packages/core/src/memory/engine-compat.ts,packages/core/src/memory/global-brain.ts,packages/core/src/memory/lessons.ts",
+        "ci:3520"
+      ],
+      "epicAncestor": "T15641",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15659",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Memory serve path: partial matches by default and task-relevant decisions in resume",
+      "evidenceAtoms": [
+        "pr:3519",
+        "files:packages/core/src/memory/__tests__/engine-compat.test.ts,packages/core/src/memory/__tests__/session-memory.test.ts,packages/core/src/memory/eligibility.ts,packages/core/src/memory/engine-compat.ts,packages/core/src/memory/lessons.ts,packages/core/src/memory/retrieval/build-retrieval-bundle.ts,packages/core/src/memory/retrieval/search.ts",
+        "ci:3519"
+      ],
+      "epicAncestor": "T15641",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15669",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Load coding-gate detail on demand, not in every lead's always-on instructions",
+      "evidenceAtoms": [
+        "pr:3526",
+        "files:AGENTS.md,packages/core/templates/CLEO-INJECTION.md,packages/skills/skills/ct-cleo/SKILL.md",
+        "ci:3526"
+      ],
+      "epicAncestor": "T15641",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15672",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Replay 100 lead turns against real CLI and MCP with measured cost and a recall gate",
+      "evidenceAtoms": [
+        "pr:3524",
+        "files:.changeset/T15672.md,scripts/__tests__/lead-continuity.test.mjs,scripts/bench/scorecard.mjs,scripts/lead-continuity.mjs",
+        "ci:3524"
+      ],
+      "epicAncestor": "T15641",
+      "ivtrPhaseAtPlan": "contribution"
+    },
+    {
+      "id": "T15681",
+      "kind": "feat",
+      "impact": "minor",
+      "userFacingSummary": "Hold detector misses and false positives; holds must outrank optional board hints",
+      "evidenceAtoms": [
+        "pr:3531",
+        "files:.changeset/T15681.md,packages/core/src/sessions/__tests__/resume-board.test.ts,packages/core/src/sessions/handoff.ts,packages/core/src/sessions/resume-board.ts",
+        "ci:3531"
+      ],
+      "epicAncestor": "T15641",
+      "ivtrPhaseAtPlan": "contribution"
+    }
+  ],
+  "changelog": {
+    "features": [
+      "T11870",
+      "T14484",
+      "T14956",
+      "T14963",
+      "T15490",
+      "T15491",
+      "T15492",
+      "T15493",
+      "T15496",
+      "T15500",
+      "T15501",
+      "T15534",
+      "T15563",
+      "T15572",
+      "T15575",
+      "T15579",
+      "T15580",
+      "T15585",
+      "T15587",
+      "T15588",
+      "T15589",
+      "T15590",
+      "T15591",
+      "T15592",
+      "T15593",
+      "T15594",
+      "T15595",
+      "T15597",
+      "T15605",
+      "T15606",
+      "T15608",
+      "T15609",
+      "T15612",
+      "T15613",
+      "T15615",
+      "T15619",
+      "T15620",
+      "T15621",
+      "T15623",
+      "T15624",
+      "T15627",
+      "T15631",
+      "T15633",
+      "T15635",
+      "T15637",
+      "T15653",
+      "T15658",
+      "T15659",
+      "T15669",
+      "T15672",
+      "T15681"
+    ],
+    "fixes": [
+      "T15617",
+      "T15636"
+    ],
+    "chores": [],
+    "breaking": []
+  },
+  "gates": [
+    {
+      "name": "test",
+      "atom": "tool:test",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-24T10:06:03.878Z",
+      "resolvedCommand": "pnpm run test",
+      "resolvedSource": "project-context"
+    },
+    {
+      "name": "build",
+      "atom": "tool:build",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-24T10:06:03.878Z",
+      "resolvedCommand": "pnpm run build",
+      "resolvedSource": "project-context"
+    },
+    {
+      "name": "lint",
+      "atom": "tool:lint",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-24T10:06:03.878Z",
+      "resolvedCommand": "pnpm run lint",
+      "resolvedSource": "package-script"
+    },
+    {
+      "name": "typecheck",
+      "atom": "tool:typecheck",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-24T10:06:03.878Z",
+      "resolvedCommand": "pnpm run typecheck",
+      "resolvedSource": "package-script"
+    },
+    {
+      "name": "audit",
+      "atom": "tool:audit",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-24T10:06:03.878Z",
+      "resolvedCommand": "npm audit",
+      "resolvedSource": "language-default"
+    },
+    {
+      "name": "security-scan",
+      "atom": "tool:security-scan",
+      "status": "unresolved",
+      "lastVerifiedAt": "2026-12-24T10:06:03.878Z",
+      "resolvedCommand": "npm audit",
+      "resolvedSource": "language-default"
+    }
+  ],
+  "platformMatrix": [
+    {
+      "platform": "any",
+      "publisher": "npm",
+      "package": "@cleocode/cleo"
+    }
+  ],
+  "preflightSummary": {
+    "esbuildExternalsDrift": false,
+    "lockfileDrift": false,
+    "epicCompletenessClean": true,
+    "doubleListingClean": true,
+    "preflightWarnings": [
+      "Skipped 1676 out-of-scope changeset entries whose task anchors are not part of this release plan"
+    ]
+  },
+  "workflowRunUrl": null,
+  "prUrl": null,
+  "mergeCommitSha": null,
+  "status": "planned",
+  "meta": {
+    "firstEverRelease": false,
+    "archetype": "node",
+    "releaseNotes": "## v2026.12.20 — 2026-12-24\n\n### Added\n\n- Local MCP agents can inspect Nexus callers and coverage with cleo_nexus_impact. _(provenance: [T15575](https://github.com/kryptobaseddev/cleo/search?q=T15575&type=commits))_\n- Inspect active local Orca workers from the project board without knowing a run ID. _(provenance: [T15592](https://github.com/kryptobaseddev/cleo/search?q=T15592&type=commits))_\n- cleo ask show and cleo memory decision-get read one owner question or decision by id, with the session and agent that recorded it _(provenance: [T15597](https://github.com/kryptobaseddev/cleo/search?q=T15597&type=commits))_\n\n### Changed\n\n- cleo briefing inject --section also prints a project's own AGENTS-REFERENCE.md sections, and this repo's gate table moved there out of every session's startup context _(provenance: [T15669](https://github.com/kryptobaseddev/cleo/search?q=T15669&type=commits))_\n- Run cleo goal status and the Stop hook's goal tick in-process when the installed CLEO Goal exports them. _(provenance: [T15534](https://github.com/kryptobaseddev/cleo/search?q=T15534&type=commits), [T15563](https://github.com/kryptobaseddev/cleo/search?q=T15563&type=commits))_\n- Answer cleo goal status and the Stop hook without a goal in about a third to half the time, opening no store. _(provenance: [T15623](https://github.com/kryptobaseddev/cleo/search?q=T15623&type=commits))_\n- opening a synced store no longer scans the whole change journal under the write lock _(provenance: [T15613](https://github.com/kryptobaseddev/cleo/search?q=T15613&type=commits))_\n- Read commands on a store with sync on no longer wait behind other writers to open it _(provenance: [T15633](https://github.com/kryptobaseddev/cleo/search?q=T15633&type=commits))_\n- Nexus impact reads incoming relationships as it reaches each symbol and checks coverage once. _(provenance: [T11870](https://github.com/kryptobaseddev/cleo/search?q=T11870&type=commits))_\n- Reuse the warm CLI process for passive lead board reads and rechecks. _(provenance: [T15594](https://github.com/kryptobaseddev/cleo/search?q=T15594&type=commits))_\n\n### Fixed\n\n- Memory fetch advertises an array of IDs to MCP and SDK clients and rejects malformed batches before retrieval _(provenance: [T15606](https://github.com/kryptobaseddev/cleo/search?q=T15606&type=commits))_\n- Keep written plans and distinct project holds ahead of automatic claim recovery steps. _(provenance: [T15615](https://github.com/kryptobaseddev/cleo/search?q=T15615&type=commits))_\n- Preflight free space for recovery rehearsals and remove partial sandbox copies when staging fails. _(provenance: [T15620](https://github.com/kryptobaseddev/cleo/search?q=T15620&type=commits))_\n- Cleo doctor flags an outdated macOS worktree addon before a detached lead fails its process identity check. _(provenance: [T15621](https://github.com/kryptobaseddev/cleo/search?q=T15621&type=commits))_\n- Cloud status separates connection health from replication readiness for the project and global stores. _(provenance: [T15624](https://github.com/kryptobaseddev/cleo/search?q=T15624&type=commits))_\n- A linked lead checkpoint can detect changes to other open PRs without a separate queue note. _(provenance: [T15627](https://github.com/kryptobaseddev/cleo/search?q=T15627&type=commits))_\n- Keep the remaining PRs and holds visible after a lead checkpoint merges. _(provenance: [T15631](https://github.com/kryptobaseddev/cleo/search?q=T15631&type=commits))_\n- Preserve written handoffs when computing a session debrief fails. _(provenance: [T15636](https://github.com/kryptobaseddev/cleo/search?q=T15636&type=commits))_\n- Show recent session STOP and HOLD instructions and explicit blockers in lead startup evidence. _(provenance: [T15637](https://github.com/kryptobaseddev/cleo/search?q=T15637&type=commits))_\n- Rehearse lead recovery after a clean end, a writer crash and a changed review. _(provenance: [T15653](https://github.com/kryptobaseddev/cleo/search?q=T15653&type=commits))_\n- Measure lead board recovery over 100 turns and refuse savings claims when required facts are lost. _(provenance: [T15672](https://github.com/kryptobaseddev/cleo/search?q=T15672&type=commits))_\n- Prioritize saved STOP and HOLD instructions over optional lead board hints. _(provenance: [T15681](https://github.com/kryptobaseddev/cleo/search?q=T15681&type=commits))_\n- Flag unread work on idle agents and reuse the project warning for up to ten seconds. _(provenance: [T14956](https://github.com/kryptobaseddev/cleo/search?q=T14956&type=commits))_\n- Find a current document by its exact slug in memory find and docs query, even when the body search misses it. _(provenance: [T15580](https://github.com/kryptobaseddev/cleo/search?q=T15580&type=commits))_\n- Retain an ending session’s assignment history and recover lead checkpoints with a local readiness check. _(provenance: [T15617](https://github.com/kryptobaseddev/cleo/search?q=T15617&type=commits), [T15619](https://github.com/kryptobaseddev/cleo/search?q=T15619&type=commits))_\n- Refuse lead actions that name the wrong PR on save and recovery. Keep historical notes available and include short actions with all their holds in startup previews. _(provenance: [T15589](https://github.com/kryptobaseddev/cleo/search?q=T15589&type=commits))_\n- When a newer note displaces a lead checkpoint, keep the latest note and return the exact CLI and MCP history page. Do not restore the old action or allow cursor reuse. _(provenance: [T15605](https://github.com/kryptobaseddev/cleo/search?q=T15605&type=commits), [T15608](https://github.com/kryptobaseddev/cleo/search?q=T15608&type=commits))_\n- Withhold a saved lead action if another pull request has changed in the declared queue, even when the target revision is still open. _(provenance: [T15590](https://github.com/kryptobaseddev/cleo/search?q=T15590&type=commits))_\n- Keep PR root links, historical blockers and the local Orca lookup on passive lead startup. _(provenance: [T15635](https://github.com/kryptobaseddev/cleo/search?q=T15635&type=commits))_\n- Decision supersede is safe in both stores, and lessons can be replaced or retired _(provenance: [T15658](https://github.com/kryptobaseddev/cleo/search?q=T15658&type=commits))_\n- Warn returning agents when another project root has a later note than the saved continuation. _(provenance: [T15593](https://github.com/kryptobaseddev/cleo/search?q=T15593&type=commits))_\n- Keep a writer’s ordered actions and changes visible in a compact briefing after an unrelated worker ends. _(provenance: [T15585](https://github.com/kryptobaseddev/cleo/search?q=T15585&type=commits))_\n- Surface partial lesson suggestions for questions in memory find and honor --include-partial on lesson searches. _(provenance: [T15579](https://github.com/kryptobaseddev/cleo/search?q=T15579&type=commits))_\n- Guide returning leads to the project board without a session ID. _(provenance: [T15595](https://github.com/kryptobaseddev/cleo/search?q=T15595&type=commits))_\n- Show why a task is paused on every board page, even when its lease still says active. _(provenance: [T15588](https://github.com/kryptobaseddev/cleo/search?q=T15588&type=commits))_\n- Keep written steps and holds visible when automatic session recovery repeats the same activity. _(provenance: [T15587](https://github.com/kryptobaseddev/cleo/search?q=T15587&type=commits))_\n- cleo review packet reads a PR diff over GitHub's 20,000-line limit from local git _(provenance: [T15609](https://github.com/kryptobaseddev/cleo/search?q=T15609&type=commits))_\n- Use the first written step as the handoff hint when an agent repeats --next-action. _(provenance: [T14963](https://github.com/kryptobaseddev/cleo/search?q=T14963&type=commits))_\n- Surface unchecked queue instructions and separate project source notes on passive lead reads _(provenance: [T15572](https://github.com/kryptobaseddev/cleo/search?q=T15572&type=commits))_\n\n### BREAKING CHANGES\n\n- Unfiltered cleo memory find searches for patterns and learnings now return ranked hits in data.results and mark partial matches. _(provenance: [T15659](https://github.com/kryptobaseddev/cleo/search?q=T15659&type=commits); [#3519](https://github.com/kryptobaseddev/cleo/pull/3519))_\n\n  Migration:\n\n  For --type pattern and --type learning, read data.results instead of data.patterns or data.learnings. Add --exact-only to keep the previous keys and full records. Searches with --pattern-type, --min-confidence or --actionable retain their existing output.\n",
+    "changesetEntryCount": 40,
+    "changesetIds": [
+      "T15606",
+      "T15615",
+      "T15620",
+      "T15621",
+      "T15624",
+      "T15627",
+      "T15631",
+      "T15636",
+      "T15637",
+      "T15653",
+      "T15672",
+      "T15681",
+      "briefing-untaken-mail",
+      "coding-gates-on-demand",
+      "exact-doc-search",
+      "goal-in-process-status-tick",
+      "goal-status-fast-path",
+      "heal-clock-hlc-index",
+      "lead-assignments-at-end",
+      "lead-checkpoint-target",
+      "lead-displaced",
+      "lead-live-queue-drift",
+      "lead-startup-evidence",
+      "local-impact-read",
+      "memory-supersede-safe",
+      "newer-project-notes",
+      "ordered-handoff-briefing",
+      "partial-lesson-recall",
+      "passive-lead-guidance",
+      "paused-task-reason",
+      "project-orca-workers",
+      "resume-orphan-activity",
+      "review-packet-too-large-diff",
+      "session-first-action",
+      "sync-on-open-skips-write-lock",
+      "t11870-nexus-incoming",
+      "t15572-lead-hold-sources",
+      "t15597-decision-recorder-reads",
+      "t15659-memory-find-partial-results",
+      "warm-lead-board"
+    ],
+    "taskIds": [
+      "T11870",
+      "T14484",
+      "T14956",
+      "T14963",
+      "T15490",
+      "T15491",
+      "T15492",
+      "T15493",
+      "T15496",
+      "T15500",
+      "T15501",
+      "T15534",
+      "T15563",
+      "T15572",
+      "T15575",
+      "T15579",
+      "T15580",
+      "T15585",
+      "T15587",
+      "T15588",
+      "T15589",
+      "T15590",
+      "T15591",
+      "T15592",
+      "T15593",
+      "T15594",
+      "T15595",
+      "T15597",
+      "T15605",
+      "T15606",
+      "T15608",
+      "T15609",
+      "T15612",
+      "T15613",
+      "T15615",
+      "T15617",
+      "T15619",
+      "T15620",
+      "T15621",
+      "T15623",
+      "T15624",
+      "T15627",
+      "T15631",
+      "T15633",
+      "T15635",
+      "T15636",
+      "T15637",
+      "T15653",
+      "T15658",
+      "T15659",
+      "T15669",
+      "T15672",
+      "T15681"
+    ]
+  }
+}
