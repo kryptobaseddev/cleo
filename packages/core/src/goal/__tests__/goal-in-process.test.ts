@@ -13,6 +13,7 @@ import {
   chmodSync,
   copyFileSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -89,7 +90,7 @@ function runtime(kind: 'exports' | 'older', tick?: string): NodeJS.ProcessEnv {
 }
 
 /** A project with a live goal, started by the real runtime. */
-function liveGoal(cleo = ''): void {
+function liveGoal(cleo = '', statements = ['s']): void {
   const dir = join(root, '.opencode', 'goals', 'ship-a');
   mkdirSync(dir, { recursive: true });
   writeFileSync(
@@ -103,7 +104,10 @@ function liveGoal(cleo = ''): void {
       'non_goals: [anything else]',
       ...(cleo ? [cleo] : []),
       'criteria:',
-      '  - {id: C1, statement: s, essential: true, check: {kind: command, run: "test -f done.txt"}}',
+      ...statements.map(
+        (statement, i) =>
+          `  - {id: C${i + 1}, statement: ${JSON.stringify(statement)}, essential: true, check: {kind: command, run: "test -f done.txt"}}`,
+      ),
       '',
     ].join('\n'),
   );
@@ -224,6 +228,47 @@ process.stdout.write(JSON.stringify(r[process.argv.slice(2).join(' ')] ?? { succ
 });
 
 describe('goal tick in-process (T15563)', () => {
+  it('T15665: reads a large goal intact and times one Stop on a disposable copy', async () => {
+    const statements = Array.from(
+      { length: 117 },
+      (_, i) =>
+        `Keep directive ${i + 1} visible.${' Verify the original source and the recorded outcome.'.repeat(10)}`,
+    );
+    liveGoal('', statements);
+    const copy = join(aux, 'rehearsal');
+    cpSync(root, copy, { recursive: true });
+    const runtimeEnv = runtime('exports');
+    const before = await goalStatus({ projectRoot: copy, env: runtimeEnv });
+    if (!before.success || !before.data.live) throw new Error('Expected a live goal');
+    expect(Buffer.byteLength(JSON.stringify(before.data.live))).toBeGreaterThan(71_000);
+    expect(before.data.live.criteria.map((c) => c.statement)).toEqual(statements);
+
+    const trace = join(aux, 'git-events.jsonl');
+    const started = performance.now();
+    const result = await runGoalTick(STOP, {
+      projectRoot: copy,
+      provider: PROVIDER,
+      timeoutMs: 30_000,
+      env: { ...runtimeEnv, GIT_TRACE2_EVENT: trace },
+    });
+    const elapsed = performance.now() - started;
+    const events = readFileSync(trace, 'utf8');
+    const commands = [...events.matchAll(/"event":"cmd_name".*?"name":"([^"]+)"/g)].map(
+      (m) => m[1],
+    );
+    const gitMs = [...events.matchAll(/"event":"exit".*?"t_abs":([\d.]+)/g)].reduce(
+      (sum, m) => sum + Number(m[1]) * 1000,
+      0,
+    );
+    const timing = `tick ${elapsed.toFixed()} ms, cumulative Git ${gitMs.toFixed()} ms (${commands.join(', ')})`;
+    expect(result?.status, timing).toBe(0);
+    expect(elapsed, timing).toBeLessThan(30_000);
+    expect(commands, timing).toContain('worktree');
+    const turn = before.data.live.turn;
+    expect(await readGoalStatus(copy, runtimeEnv)).toMatchObject({ data: { turn: turn + 1 } });
+    expect(await readGoalStatus(root, runtimeEnv)).toMatchObject({ data: { turn } });
+  }, 45_000);
+
   it('returns the bytes the spawned bin prints; an older runtime is left to the spawn', async () => {
     liveGoal();
     const twin = join(aux, 'twin');
@@ -245,6 +290,86 @@ describe('goal tick in-process (T15563)', () => {
     });
     expect(inProcess).toEqual({ status: 0, stdout: spawned });
     expect(JSON.parse(spawned)).toMatchObject({ decision: 'block' });
+  });
+
+  it('T15665: a batch that exhausts the tick budget never starts its next store read', async () => {
+    const before = process.listeners('exit');
+    const tasks = await import('../../tasks/show.js');
+    const missing = await tasks.taskShow(root, 'T1');
+    const clock = vi.spyOn(Date, 'now');
+    const show = vi.spyOn(tasks, 'taskShow').mockImplementationOnce(async () => {
+      clock.mockReturnValue(Date.now() + 60_000);
+      return missing;
+    });
+    try {
+      const result = await runGoalTick(STOP, {
+        projectRoot: root,
+        timeoutMs: 30_000,
+        env: runtime(
+          'exports',
+          `export async function tick(_, { cleo }) {
+          try { await cleo.tasks(['T1', 'T2']); } catch { /* The host still owns the deadline. */ }
+          return '{"final":true}';
+        }`,
+        ),
+      });
+      expect(show).toHaveBeenCalledTimes(1);
+      // The runtime handled the refused second read and completed the tick.
+      expect(result).toEqual({ status: 0, stdout: '{"final":true}' });
+    } finally {
+      for (const listener of process.listeners('exit')) {
+        if (!before.includes(listener)) process.off('exit', listener);
+      }
+      show.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it('T15665: a completed tick wins even if synchronous execution crossed the deadline', async () => {
+    const before = process.listeners('exit');
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      const env = runtime(
+        'exports',
+        `
+        export async function tick() {
+          Date.now.mockReturnValue(Date.now() + 60_000);
+          return '{"final":true}';
+        }
+      `,
+      );
+      expect(await runGoalTick(STOP, { projectRoot: root, timeoutMs: 30_000, env })).toEqual({
+        status: 0,
+        stdout: '{"final":true}',
+      });
+      expect(process.listeners('exit')).toEqual(before);
+    } finally {
+      clock.mockRestore();
+      for (const listener of process.listeners('exit')) {
+        if (!before.includes(listener)) process.off('exit', listener);
+      }
+    }
+  });
+
+  it('T15665: an expired import never launches a late tick or requests a spawn', async () => {
+    const marker = join(aux, 'late-tick');
+    const env = runtime(
+      'exports',
+      `
+      import { writeFileSync } from 'node:fs';
+      await new Promise(resolve => setTimeout(resolve, 80));
+      export async function tick() {
+        writeFileSync(${JSON.stringify(marker)}, 'started');
+        return '{"final":true}';
+      }
+    `,
+    );
+    expect(await runGoalTick(STOP, { projectRoot: root, timeoutMs: 5, env })).toEqual({
+      status: null,
+      stdout: '',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(existsSync(marker)).toBe(false);
   });
 
   it('gives up at the deadline and kills what is left when the process exits', async () => {

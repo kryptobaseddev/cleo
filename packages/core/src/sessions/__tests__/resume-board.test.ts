@@ -1623,6 +1623,243 @@ describe('project anchors beyond recent sessions', () => {
       expect((await read()).recheckCursor).not.toBe(tight.recheckCursor);
     });
 
+    it('T15683 uses one rule for marked, uppercase and conditional instructions', async () => {
+      const { isSessionHold } = await import('../handoff.js');
+      for (const text of [
+        'STOP:',
+        'hold:',
+        'Stop: no deploys',
+        '- hold: the tag',
+        '[Stop]',
+        '[Hold] x',
+        '[HOLD: reason]',
+        '**Stop**: x',
+        '**Hold**: x',
+        '- [ ] STOP',
+        '- [ ] STOP: x',
+        '☐ Hold: keep the lead',
+        '1) HOLD',
+        '1️⃣ STOP',
+        'Hold v2026.12.19 until QA signs off',
+        'Stop file.ts pending signoff',
+        'Hold 1.5 unless confirmed',
+        'Hold v1.2; awaiting QA.',
+        '"Stop"',
+        '(hold)',
+        'Done. STOP, wait for review.\n- HOLD: PR 4',
+        '## STOP a',
+        '> - **HOLD** b',
+        '⛔ STOP c',
+        '1. __STOP__ d',
+        'HOLD on, do not merge PR 5 until signoff',
+        'CI is red. HOLD the tag',
+        'Stop-gap docs. “STOP” now',
+        'Hold music playing.\n[HOLD: reason]',
+        'Stop merging until the owner replies',
+        'Hold the release until QA signs off.',
+        'OBJECTION. Hold all actions.',
+        'Stop all deployments.',
+        'Hold pending review.',
+        'Status! Stop awaiting approval.',
+        'Ready? Hold unless approved.',
+      ])
+        expect(isSessionHold(text), text).toBe(true);
+      for (const text of [
+        'I stopped the job.',
+        'Fixed the non-STOP path.',
+        'STOPPED cleanly.',
+        'Stop hook fixed.',
+        'Fixed it. Stop hook now runs.',
+        'Done. Stop the server.',
+        'Stop the server.',
+        'stop the server',
+        'hold on',
+        'Hold on',
+        "don't stop",
+        'Hold on, this passed.',
+        'Stop hook fixed. Tests pending.',
+        'Stop hook now runs before commit.',
+        '1. Stop hook fixed.',
+        '2) Hold music fixed',
+        '1. Stop-gap applied',
+        '- [ ] Stop-loss calc',
+        '1. STOP-gap release until signoff',
+        'Hold before launch.',
+        'Stop hook runs? Tests pending.',
+        'Stop hook runs! Tests pending.',
+        'Stop hook runs.\nTests pending.',
+        'Hold music fixed',
+        'HOLD music service deploy',
+        'HOLD-MUSIC sample',
+        'Stop-gap applied',
+        'Stop gap',
+        'Stop-loss',
+        'Stop loss note',
+        'STOP-gap release until signoff',
+        'STOP-loss',
+        'Stop-gap documentation. Deploy when ready.',
+        'Stop the server.\nHold on',
+      ])
+        expect(isSessionHold(text), text).toBe(false);
+
+      for (const prefix of ['1. ', '2) ', '- ', '* ', '- [ ] ', '☐ ', '1️⃣ ']) {
+        for (const text of [
+          'Stop hook fixed.',
+          'HOLD music fixed',
+          'STOP-gap',
+          'Stop-loss',
+          'Hold on',
+          'stop',
+        ])
+          expect(isSessionHold(prefix + text), prefix + text).toBe(false);
+        for (const text of ['HOLD', 'stop: wait', 'Hold all changes.', 'Stop v1.2 until QA.'])
+          expect(isSessionHold(prefix + text), prefix + text).toBe(true);
+      }
+    });
+
+    it('T15683 recovers and ranks marked holds from notes and next steps verbatim', async () => {
+      const marks = [
+        '[HOLD: owner approval needed]',
+        '"STOP" until signoff',
+        '(HOLD) release',
+        '☐ STOP changes',
+        'Done. STOP, wait for review.',
+        'Review. **HOLD** this deploy.',
+        'HOLD on, do not merge PR 5 until signoff',
+        'Hold the release until QA signs off.',
+        'OBJECTION. Hold all actions.',
+      ];
+      const accessor = await getTaskAccessor(root);
+      for (const [i, text] of marks.entries()) {
+        await accessor.upsertSingleSession({
+          ...session('ses_wrapped_' + i, 'ended'),
+          handoffJson: JSON.stringify(i % 2 ? { nextAction: text } : { note: text }),
+        });
+      }
+      const page = await readSessionHoldPage(root);
+      expect(page?.holds.map((row) => row.note).sort()).toEqual([...marks].sort());
+      for (const note of marks) {
+        expect(prioritizeHandoffs([{ note: 'New routine note' }, { note }], 1)[0]?.note).toBe(note);
+      }
+    });
+
+    it('T15683 distinguishes ordinary compounds from instructions without hiding a later STOP', async () => {
+      const notes = [
+        'Stop-gaps in the manual',
+        'Stop gap documentation',
+        'Stop-loss adjustment',
+        'Hold on, this passed.',
+        'STOPPED cleanly.',
+        'I will hold: one receipt.',
+      ];
+      const accessor = await getTaskAccessor(root);
+      const actual = 'Hold music playing. STOP shipping.';
+      await accessor.upsertSingleSession({
+        ...session('ses_phrases', 'ended'),
+        handoffJson: JSON.stringify({ note: notes.join('\n'), nextAction: actual }),
+      });
+      expect((await readSessionHoldPage(root))?.holds).toEqual([
+        { sessionId: 'ses_phrases', endedAt: PAST, note: actual },
+      ]);
+      expect(
+        prioritizeHandoffs([...notes.map((note) => ({ note })), { note: actual }], 1)[0]?.note,
+      ).toBe(actual);
+    });
+
+    it('T15683 keeps a real STOP and cursor despite long prose and numbered status notes', async () => {
+      const accessor = await getTaskAccessor(root);
+      const stop = 'STOP: wait for signoff';
+      const prose = [
+        'Fixed it. Stop hook now runs.',
+        'Done. Stop the server.',
+        '1. Stop hook fixed.',
+        '2) Hold music fixed.',
+        '- [ ] Stop-loss calc.',
+        '1. STOP-gap release until signoff.',
+      ];
+      for (const [i, note] of [
+        stop,
+        ...prose.map((line) => line + ' ' + 'x'.repeat(1900)),
+      ].entries()) {
+        await accessor.upsertSingleSession({
+          ...session('ses_crowd_' + i, 'ended'),
+          handoffJson: JSON.stringify({ note }),
+        });
+      }
+      const board = await read();
+      expect(board.recentSessionHolds).toEqual([
+        { sessionId: 'ses_crowd_0', endedAt: PAST, note: stop },
+      ]);
+      expect(board.recheckCursor).toMatch(/^lead\./);
+    });
+
+    it('T15683 omits lookup help before a hold even with a withheld root', async () => {
+      note('T9003', 'x'.repeat(9000));
+      const before = await refused();
+      const row = { sessionId: 'ses_withheld', endedAt: PAST, note: 'STOP: keep the lead' };
+      const roots = before.roots.map((r) => ({ ...r, title: undefined }));
+      const withHint = {
+        ...before,
+        roots,
+        recentSessionHolds: [row],
+        localOrca: undefined,
+        guidance: undefined,
+      };
+      expect(before.withheldRead).toBeTruthy();
+      row.note += 'x'.repeat(8192 + 40 - Buffer.byteLength(JSON.stringify(withHint)));
+      await (await getTaskAccessor(root)).upsertSingleSession({
+        ...session(row.sessionId, 'ended'),
+        handoffJson: JSON.stringify({ note: row.note }),
+      });
+      const board = await refused();
+      expect(board.recentSessionHolds).toEqual([row]);
+      expect(board.roots).toEqual(roots);
+      expect(board.roots[2]).toMatchObject({ id: 'T9003', withheld: true, beforeNote: 1 });
+      expect(board.withheldRead).toBeUndefined();
+      expect(board.recheckCursor).toBeNull();
+    });
+
+    it('T15683 drops titles and unused lookup help before paging out an exact-fit STOP', async () => {
+      const before = await read();
+      const accessor = await getTaskAccessor(root);
+      const row = { sessionId: 'ses_edge', endedAt: PAST, note: 'STOP: Δ' };
+      const roots = before.roots.map((r) => ({ ...r, title: undefined }));
+      const minimal = {
+        ...before,
+        roots,
+        recentSessionHolds: [row],
+        localOrca: undefined,
+        guidance: undefined,
+        withheldRead: undefined,
+      };
+      row.note += 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(minimal)));
+      const save = async () =>
+        accessor.upsertSingleSession({
+          ...session(row.sessionId, 'ended'),
+          handoffJson: JSON.stringify({ note: row.note }),
+        });
+      await save();
+      const tight = await read();
+      expect(tight).toMatchObject({
+        recentSessionHolds: [row],
+        handoff: before.handoff,
+        roots,
+        recheckCursor: expect.stringMatching(/^lead\./),
+      });
+      expect(tight.withheldRead).toBeUndefined();
+      expect(Buffer.byteLength(JSON.stringify(tight))).toBe(8192);
+      expect((await read()).recheckCursor).toBe(tight.recheckCursor);
+      row.note = row.note.slice(0, -1) + 'y';
+      await save();
+      expect((await read()).recheckCursor).not.toBe(tight.recheckCursor);
+      row.note += '!';
+      await save();
+      expect(await read()).toMatchObject({
+        recentSessionHolds: 'cleo session board --lead --cursor holds.first',
+        recheckCursor: null,
+      });
+    });
+
     it('T15637 retains marked directives and ignores an ordinary debrief with no handoff', async () => {
       const accessor = await getTaskAccessor(root);
       const marks = [
@@ -2789,6 +3026,104 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    const liveMailbox = (age: number, authoritative = true) => ({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        key: ANCHOR_PROJECT,
+        state: 'live',
+        epoch: 3,
+        evidence: null,
+        head: { agent: 'lead', host: 'local', exp: FUTURE, kind: 'owner', authority: 'owner' },
+        liveness: {
+          state: 'active',
+          authoritative,
+          scope: 'native',
+          heartbeat_age_s: age,
+          stale_after_s: 600,
+        },
+      }),
+    });
+
+    it.each([
+      'disabled',
+      'live',
+      'skipped',
+    ])('T15676 keeps inline STOPs before optional PR heads with the mailbox %s', async (mode) => {
+      const train = await import('../../tasks/merge-train.js');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const enabled = mode !== 'skipped';
+      const bound = mode !== 'disabled';
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', bound ? '0' : '1');
+      const runner =
+        mode === 'live'
+          ? vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(9))
+          : undefined;
+      const nodes = Array.from({ length: 40 }, (_, i) => ({ number: i + 401, headRefOid: head }));
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              p430: { number: 430, state: 'OPEN' },
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+            },
+          },
+        }),
+      );
+      try {
+        const refresh = () => readResumeLead(root, enabled, true, false, true);
+        const cursor = bound ? expect.stringMatching(/^lead\./) : null;
+        expect(await refresh()).toMatchObject({ openPrHeads: nodes, recheckCursor: cursor });
+        const accessor = await getTaskAccessor(root);
+        const holds = [];
+        for (let i = 1; i <= 3; i++) {
+          const sessionId = 'ses_0' + i;
+          const note = ('STOP release ' + i + ' ').padEnd(1200, 'x');
+          await accessor.upsertSingleSession({
+            ...session(sessionId, 'ended'),
+            endedAt: '2026-12-21T12:00:0' + i + '.000Z',
+            handoffJson: JSON.stringify({ note }),
+          });
+          holds.unshift({ sessionId, note });
+        }
+        if (!bound) {
+          // Without a cursor the 40 heads now fit once we drop unused hints.
+          // Keep them, then force genuine overflow on the same refusal.
+          const packed = await refresh();
+          expect(packed).toMatchObject({
+            recentSessionHolds: holds,
+            openPrHeads: nodes,
+            handoff: { success: false },
+            recheckCursor: null,
+          });
+          expect(Buffer.byteLength(JSON.stringify(packed))).toBeLessThanOrEqual(8192);
+          for (let number = 441; number <= 444; number++) nodes.push({ number, headRefOid: head });
+        }
+        const cold = await readResumeLead(root, enabled, true);
+        expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
+        const changed = await refresh();
+        expect(changed).toMatchObject({
+          recentSessionHolds: holds,
+          incumbent: bound ? { state: mode } : { state: 'unknown', reason: 'disabled' },
+          prCheck: { state: 'live', open: nodes.length, headsOmitted: true },
+          handoff: { success: false },
+          leadTransfer: { authorized: false },
+          recheckCursor: cold.recheckCursor,
+        });
+        expect(changed).not.toHaveProperty('openPrHeads');
+        expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
+        nodes[39]!.headRefOid = 'c'.repeat(40);
+        const drift = await refresh();
+        expect(drift).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
+        if (bound) expect(drift.recheckCursor).not.toBe(changed.recheckCursor);
+      } finally {
+        runner?.mockRestore();
+        gh.mockRestore();
+      }
+    });
+
     it('T15560 keeps the same evidence across ticking ages at the live list boundary', async () => {
       const train = await import('../../tasks/merge-train.js');
       const mbx = await import('../../orchestrate/agentmbx.js');
@@ -2807,25 +3142,7 @@ describe('project anchors beyond recent sessions', () => {
       );
       const runner = vi.spyOn(mbx, 'runnerOf');
       const atAge = (age: number, authoritative = true) => {
-        runner.mockReturnValue(async () => ({
-          missing: false,
-          exitCode: 0,
-          stderr: '',
-          stdout: JSON.stringify({
-            key: ANCHOR_PROJECT,
-            state: 'live',
-            epoch: 3,
-            evidence: null,
-            head: { agent: 'lead', host: 'local', exp: FUTURE, kind: 'owner', authority: 'owner' },
-            liveness: {
-              state: 'active',
-              authoritative,
-              scope: 'native',
-              heartbeat_age_s: age,
-              stale_after_s: 600,
-            },
-          }),
-        }));
+        runner.mockReturnValue(async () => liveMailbox(age, authoritative));
         return readResumeLead(root, true, true);
       };
       try {
