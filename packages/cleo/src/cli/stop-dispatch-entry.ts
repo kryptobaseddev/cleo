@@ -104,6 +104,8 @@ export interface TickRun {
   readonly stdout: string;
   /** An in-process tick that overran its deadline and is still running. */
   readonly abandoned?: boolean;
+  /** A child died before the deadline, independently of the timeout handler. */
+  readonly signal?: NodeJS.Signals;
 }
 
 /** Side effects of the dispatcher, injectable for tests. */
@@ -266,8 +268,13 @@ export async function stopDispatch(
     const retry =
       run.started && (await recordTick(stdin, decision.kind === 'interrupted', deps.stateDir));
     if (decision.kind === 'interrupted') {
-      const reason = `Goal tick interrupted at the ${timeout / 1000}s deadline. Check cleo-goal status before continuing.`;
+      const cause = run.signal
+        ? `E_GOAL_TICK_INTERRUPTED: ${run.signal}`
+        : `E_GOAL_TICK_TIMEOUT: ${timeout / 1000}s deadline`;
+      const reason = `${cause}. Turn outcome unknown. Check cleo goal status or cleo-goal status --json for the recorded run and turn before retrying.`;
       if (retry) return { stdout: blockAnswer(reason, deps.provider), ...abandoned };
+      // Installed hooks discard stderr. Keep the warning visible without another forced turn.
+      notice = `${JSON.stringify({ systemMessage: reason })}\n`;
       deps.warn?.(
         `[cleo hook] ${reason} No more automatic retries. Falling through to ask-enforce.\n`,
       );
@@ -290,12 +297,17 @@ async function runGoal(
   timeoutMs: number,
   deps: StopDispatchDeps,
 ): Promise<TickRun | null> {
-  if (!custom) {
-    const run = await deps.tickInProcess?.(input, timeoutMs);
-    if (run) return { started: true, ...run, ...(run.status === null ? { abandoned: true } : {}) };
-  }
-  const command = custom || (await deps.goalTick());
-  return command === null ? null : deps.runTick(command, input, timeoutMs);
+  if (custom) return deps.runTick(custom, input, timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  const run = await deps.tickInProcess?.(input, timeoutMs);
+  if (run) return { started: true, ...run, ...(run.status === null ? { abandoned: true } : {}) };
+  // An older runtime uses a subprocess. Discovery has already spent part of this Stop.
+  const expired: TickRun = { started: true, status: null, stdout: '' };
+  if (Date.now() >= deadline) return expired;
+  const command = await withDeadline(deps.goalTick(), deadline - Date.now(), undefined);
+  const remaining = deadline - Date.now();
+  if (command === undefined || remaining <= 0) return expired;
+  return command === null ? null : deps.runTick(command, input, remaining);
 }
 
 /**
@@ -386,10 +398,17 @@ export function processStopDispatchDeps(
       return goalTickCommand({ ...process.env, ...env });
     },
     tickInProcess: async (input, timeoutMs) => {
-      const { runGoalTick } = await import('@cleocode/core/goal/runtime.js');
-      return runGoalTick(input, {
-        projectRoot: process.cwd(),
+      const deadline = Date.now() + timeoutMs;
+      const runtime = await withDeadline(
+        import('@cleocode/core/goal/runtime.js'),
         timeoutMs,
+        undefined,
+      );
+      const remaining = deadline - Date.now();
+      if (!runtime || remaining <= 0) return { status: null, stdout: '' };
+      return runtime.runGoalTick(input, {
+        projectRoot: process.cwd(),
+        timeoutMs: remaining,
         provider,
         env: { ...process.env, ...env },
       });
@@ -580,10 +599,10 @@ export function runTickKillable(
     child.stdout.on('data', (chunk: string) => {
       if (stdout.length < MAX_TICK_OUTPUT_BYTES) stdout += chunk;
     });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (timedOut) return;
       clearTimeout(timer);
-      done({ started, status: code, stdout });
+      done({ started, status: code, stdout, ...(signal ? { signal } : {}) });
     });
     child.on('error', () => {
       clearTimeout(timer);

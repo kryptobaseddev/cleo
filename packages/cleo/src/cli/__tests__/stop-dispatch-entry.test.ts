@@ -46,6 +46,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   rmSync(stateDir, { recursive: true, force: true });
 });
 
@@ -81,6 +82,7 @@ function deps(
 
 describe('stopDispatch (T13796)', () => {
   it('a live goal blocks with its continuation; ask-enforce is skipped', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const block = '{"decision":"block","reason":"C2 is not proven yet: keep going"}';
     const d = deps({ started: true, status: 0, stdout: `${block}\n` }, async () => ASK_BLOCK);
     expect(await stopDispatch(STOP, {}, d.deps)).toEqual({ stdout: `${block}\n` });
@@ -159,7 +161,7 @@ describe('stopDispatch (T13796)', () => {
     const other = JSON.stringify({ session_id: 'other' });
     const block = {
       decision: 'block',
-      reason: expect.stringMatching(/30s deadline.*cleo-goal status/),
+      reason: expect.stringMatching(/E_GOAL_TICK_TIMEOUT.*30s deadline.*cleo-goal status --json/),
     };
     expect(JSON.parse((await stop()).stdout)).toEqual(block);
     expect(JSON.parse((await stop()).stdout)).toEqual(block);
@@ -195,12 +197,25 @@ describe('stopDispatch (T13796)', () => {
     expect(JSON.parse((await stop()).stdout).decision).toBe('block');
     expect(readFileSync(file, 'utf8')).toBe('1');
     expect(JSON.parse((await stop()).stdout).decision).toBe('block');
-    expect(await stop()).toEqual({ stdout: '' });
+    expect(JSON.parse((await stop()).stdout)).toEqual({
+      systemMessage: expect.stringMatching(
+        /E_GOAL_TICK_TIMEOUT.*outcome unknown.*cleo-goal status --json/,
+      ),
+    });
     expect(readdirSync(stateDir)).toEqual([]);
     writeFileSync(file, contents);
     d.runTick.mockResolvedValueOnce({ started: true, status: 0, stdout: '{"final":false}' });
     await stop();
     expect(readdirSync(stateDir)).toEqual([]);
+  });
+
+  it('identifies an external signal separately from a timeout and ignores partial success', async () => {
+    const d = deps(await runTickKillable(`printf '{"final":true}'; kill -TERM $$`, STOP, 5000));
+    const answer = JSON.parse((await stopDispatch(STOP, {}, d.deps)).stdout);
+    expect(answer).toEqual({
+      decision: 'block',
+      reason: expect.stringMatching(/E_GOAL_TICK_INTERRUPTED.*SIGTERM.*outcome unknown/),
+    });
   });
 
   it.each([
@@ -313,6 +328,7 @@ describe('stopDispatch (T13796)', () => {
     'NaN',
     'Infinity',
   ])('uses the default deadline for invalid timeout %s', async (value) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const d = deps({ started: true, status: null, stdout: '' });
     const result = await stopDispatch(STOP, { CLEO_GOAL_TICK_TIMEOUT_MS: value }, d.deps);
     expect(d.runTick).toHaveBeenCalledWith(TICK, STOP, 30_000);
@@ -529,6 +545,7 @@ describe('stopDispatch (T13796)', () => {
       decision: 'block',
       reason: expect.stringMatching(/0\.4s deadline.*cleo-goal status/),
     });
+    vi.useFakeTimers({ toFake: ['Date'] });
     const capped = deps({ started: true, status: 0, stdout: '' });
     await stopDispatch(STOP, { CLEO_GOAL_TICK_TIMEOUT_MS: '999999' }, capped.deps);
     expect(capped.runTick).toHaveBeenCalledWith(TICK, STOP, MAX_TICK_TIMEOUT_MS);
@@ -591,8 +608,23 @@ describe('stopDispatch (T13796)', () => {
     });
     expect(tickInProcess).toHaveBeenCalledWith(STOP, 30_000);
     expect(inProcess.runTick).not.toHaveBeenCalled();
-    await stopDispatch(STOP, {}, { ...inProcess.deps, tickInProcess: async () => null });
-    expect(inProcess.runTick).toHaveBeenCalledWith(TICK, STOP, 30_000);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const probe = async (ms: number) =>
+      stopDispatch(
+        STOP,
+        {},
+        {
+          ...inProcess.deps,
+          tickInProcess: async () => {
+            vi.setSystemTime(Date.now() + ms);
+            return null;
+          },
+        },
+      );
+    await probe(500);
+    expect(inProcess.runTick).toHaveBeenCalledWith(TICK, STOP, 29_500);
+    expect((await probe(30_000)).stdout).toContain('E_GOAL_TICK_TIMEOUT');
+    expect(inProcess.runTick).toHaveBeenCalledTimes(1);
     tickInProcess.mockClear();
     await stopDispatch(
       STOP,
