@@ -98,9 +98,9 @@ function firstLine(text: string, bytes: number): string {
 /** A job as one bounded line. A live one needs no command; a `notice` view names only reads. */
 function jobRow(job: ResumeHarnessJobs['items'][number], readOnly: boolean): ResumeLeadJob {
   const field = (text?: string) => text && firstLine(text, JOB_FIELD_BYTES);
-  const { kind, status, id, needsRearm, holdReason, rearmCommand } = job;
+  const { status, id, needsRearm, holdReason, rearmCommand } = job;
   const row = {
-    kind: firstLine(kind, JOB_FIELD_BYTES),
+    kind: field(job.kind),
     owner: field(job.owner),
     target: field(job.target),
     status,

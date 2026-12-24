@@ -786,7 +786,7 @@ export interface ResumeLeadHold {
 
 /** One registered job in the lead resume (T15643). Every text is one bounded line; a cut one ends in `…`. */
 export interface ResumeLeadJob {
-  kind: string;
+  kind?: string;
   owner?: string;
   target?: string;
   status: 'live' | 'gone' | 'unknown';

@@ -44,7 +44,7 @@ const harnessJobs = z.object({
   items: z.array(
     z.object({
       id: z.string(),
-      kind: z.string(),
+      kind: z.string().optional(),
       owner: z.string().optional(),
       target: z.string().optional(),
       host: z.string().optional(),

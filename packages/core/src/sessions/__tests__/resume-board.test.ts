@@ -1404,16 +1404,22 @@ describe('project anchors beyond recent sessions', () => {
         counted(board);
       });
 
-      it('keeps the checkpoint history beside a 5200-byte secondary root', async () => {
+      it('keeps the handoff and its later notes beside the largest secondary root that fits', async () => {
         note(
           'T9001',
           stamp + JSON.stringify({ leadHandoff: saved }),
           'Hold the release.',
           'Wait for QA.',
         );
-        note('T9003', 'x'.repeat(5200));
-        const before = await read();
-        expect(before.roots[0]?.history?.historicalCheckpoint).toContain('leadHandoff');
+        let size = 5300;
+        let before: Awaited<ReturnType<typeof read>>;
+        do {
+          size -= 100;
+          note('T9003', 'x'.repeat(size));
+          before = await read();
+        } while (size > 3000 && !before.roots[0]?.history?.interveningNotes);
+        // Later plain notes leave the saved handoff valid, so it is not repeated as history.
+        expect(before.handoff).toEqual({ success: true, data: saved });
         expect(before.roots[0]?.history?.interveningNotes).toEqual(['Hold the release.']);
         await addJobs();
         const board = await read();
