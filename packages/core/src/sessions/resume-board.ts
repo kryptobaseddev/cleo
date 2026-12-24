@@ -976,7 +976,7 @@ export async function readResumeLead(
   const laterViews = (refused: boolean): (typeof roots)[] => {
     const [first, ...rest] = roots;
     const page = history && pages.get(history.params.taskId);
-    if (!first || !page || page.note.length > limit) return [roots];
+    if (!first || !history || !page || page.note.length > limit) return [roots];
     const newest = { ...first, withheld: undefined, note: page.note };
     const prior = page.prior;
     const whole = prior?.every(
