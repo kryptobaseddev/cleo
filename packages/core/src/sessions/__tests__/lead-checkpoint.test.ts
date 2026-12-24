@@ -649,6 +649,19 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(next && (await isLeadSession(env.tempDir, next))).toBe(false);
   });
 
+  it('does not repeat a held action in the checkpoint preview', async () => {
+    await saveAction('Merge PR #430');
+    expect((await readResumeLead(env.tempDir, false)).checkpointAge?.recovery).toHaveProperty(
+      'intent',
+    );
+    await updateTask({ taskId: 'T2', notes: 'HOLD: do not merge yet.' }, env.tempDir, env.accessor);
+    const board = await readResumeLead(env.tempDir, false);
+    expect(board.handoffState).toBe('held');
+    expect(board.checkpointAge?.recovery).toEqual({
+      read: 'cleo session board --lead --crash-checkpoint',
+    });
+  });
+
   it('a session stored without a parent is still a child of an older one in its harness', async () => {
     vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     await bindTerminalToSession(LEAD, env.tempDir);

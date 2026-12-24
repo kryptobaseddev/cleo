@@ -92,6 +92,7 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'checkpointPr',
   'checkpointTask',
   'checkpointBlockers',
+  'retireHandoff',
   'acceptance',
   'files',
   'addFiles',
@@ -139,6 +140,8 @@ export interface UpdateTaskOptions {
   checkpointTask?: string;
   /** Holds to retain without changing the task's blocked status. */
   checkpointBlockers?: string[];
+  /** Retire the saved lead handoff. A plain note never does. */
+  retireHandoff?: boolean;
   acceptance?: string[];
   files?: string[];
   /** Add files incrementally without replacing the full array. @task T9242 */
@@ -343,6 +346,8 @@ function rebaseTaskUpdate(
 export interface UpdateTaskResult {
   task: Task;
   changes: string[];
+  /** What this update did to the task's saved lead handoff. Absent when it has none. */
+  handoff?: 'saved' | 'kept' | 'replaced' | 'retired';
 }
 
 /**
@@ -421,7 +426,11 @@ export async function updateTask(
     const task = await acc.loadSingleTask(options.taskId);
     // @sync-invariant none:input-shape the task was read a moment earlier in this call; a vanished row is a not-found, not a rule
     if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
-    return { task, changes: [...(written?.changes ?? []), 'status'] };
+    return {
+      task,
+      changes: [...(written?.changes ?? []), 'status'],
+      ...(written?.handoff && { handoff: written.handoff }),
+    };
   }
   const acc = accessor ?? (await getTaskAccessor(cwd));
   const task = await acc.loadSingleTask(options.taskId);
@@ -434,6 +443,55 @@ export async function updateTask(
   await requireActiveSession('tasks.update', cwd);
 
   let durableCheckpoint: PreparedLeadCheckpoint | null = null;
+  // Only an explicit flag replaces or retires a saved lead handoff (T15639).
+  let handoff: UpdateTaskResult['handoff'];
+  const history = task.notes ?? [];
+  if (
+    checkpoint ||
+    options.retireHandoff ||
+    (notes.length > 0 && [...history, ...notes].some((note) => note.includes('"leadHandoff"')))
+  ) {
+    const { isHandoffNote, newestLeadHandoff } = await import('../sessions/resume-lead.js');
+    const saved = newestLeadHandoff(options.taskId, history);
+    if (options.retireHandoff) {
+      if (checkpoint || !saved) {
+        // @sync-invariant none:input-shape Retire exactly one saved handoff, never while saving another.
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          checkpoint
+            ? 'Retire a handoff or save one, never both.'
+            : `${options.taskId} has no saved handoff to retire.`,
+          {
+            fix: checkpoint
+              ? 'Drop --retire-handoff. A new checkpoint replaces the saved one.'
+              : 'Use --note alone to add a note.',
+          },
+        );
+      }
+      options = {
+        ...options,
+        expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
+      };
+      notes.splice(
+        0,
+        notes.length,
+        JSON.stringify({ leadHandoff: null, note: notes.join('\n') || undefined }),
+      );
+      handoff = 'retired';
+    } else if (checkpoint) {
+      handoff = saved ? 'replaced' : 'saved';
+    } else if (notes.some(isHandoffNote)) {
+      // @sync-invariant none:input-shape A plain note never replaces or retires a handoff.
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        'A plain note cannot save or retire a lead handoff.',
+        {
+          fix: 'Use --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff to retire it.',
+        },
+      );
+    } else if (saved) handoff = 'kept';
+  }
+
   if (checkpoint) {
     const { prepareLeadCheckpoint } = await import('../sessions/resume-board.js');
     const action = await prepareLeadCheckpoint(resolveOrCwd(cwd), { ...options, notes: notes[0] });
@@ -1129,7 +1187,7 @@ export async function updateTask(
     if (agentTitle) pushWarning({ code: 'W_AGENT_NAME_IN_TITLE', message: agentTitle });
   }
 
-  return { task: written, changes };
+  return { task: written, changes, ...(handoff && { handoff }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,7 +1241,9 @@ export async function taskUpdate(
   projectRoot: string,
   taskId: string,
   updates: Omit<TasksUpdateQueryParams, 'taskId'>,
-): Promise<EngineResult<{ task: TaskRecord; changes?: string[] }>> {
+): Promise<
+  EngineResult<{ task: TaskRecord; changes?: string[]; handoff?: UpdateTaskResult['handoff'] }>
+> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
     const result = await updateTask(
@@ -1191,7 +1251,11 @@ export async function taskUpdate(
       projectRoot,
       accessor,
     );
-    return engineSuccess({ task: taskToRecord(result.task), changes: result.changes });
+    return engineSuccess({
+      task: taskToRecord(result.task),
+      changes: result.changes,
+      ...(result.handoff && { handoff: result.handoff }),
+    });
   } catch (err: unknown) {
     // T9940 (generalizing T9838-D): surface real CleoError LAFS codes via
     // the shared `cleoErrorToEngineResult` helper. Non-CleoErrors (DB
