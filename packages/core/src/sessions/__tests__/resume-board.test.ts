@@ -78,7 +78,7 @@ import {
   readResumeLead,
 } from '../resume-board.js';
 import { resizeResumeGitPage } from '../resume-git.js';
-import { resolveTerminalKeys } from '../terminal-identity.js';
+import * as terminalIdentity from '../terminal-identity.js';
 
 /** Persist a real pinned document and its native identity/head in the fixture project. */
 async function anchorDocument(projectRoot = root, content = '# Project index\nCurrent roots.\n') {
@@ -981,7 +981,7 @@ describe('T15551 project lesson on cold resume', () => {
     await bindTerminalToSession(
       'ses_live',
       root,
-      resolveTerminalKeys({ env: pane, cwd: null, ppid: 0 }),
+      terminalIdentity.resolveTerminalKeys({ env: pane, cwd: null, ppid: 0 }),
     );
     const tasks = await getTaskAccessor(root);
     await tasks.setMetaValue('focus_state:ses_live', { currentTask: 'T9005' });
@@ -990,6 +990,18 @@ describe('T15551 project lesson on cold resume', () => {
     vi.stubEnv('TMUX_PANE', pane.TMUX_PANE);
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-board');
     vi.stubEnv('CODEX_THREAD_ID', undefined);
+    // T15661 discards an inherited Claude ID below a different harness.
+    // Model the Claude parent here even when the runner is inside Codex.
+    const caller = terminalIdentity.resolveTerminalKeys({
+      env: { ...pane, CLAUDE_CODE_SESSION_ID: 'claude-board' },
+      cwd: null,
+      ppid: 40,
+      lookupProcess: (pid) =>
+        pid === 40 ? { pid, ppid: 1, startedAt: AT, command: 'claude' } : null,
+      lookupArgs: () => 'claude',
+    });
+    expect(caller[0]?.source).toBe('CLAUDE_CODE_SESSION_ID');
+    vi.spyOn(terminalIdentity, 'resolveTerminalKeys').mockReturnValue(caller);
 
     const db = getNativeTasksDb(root)!;
     const snapshot = () => ({
