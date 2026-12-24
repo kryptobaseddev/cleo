@@ -3,6 +3,7 @@
  * @task T15646
  */
 import type {
+  ResumeHarnessJobs,
   ResumeLeadHold,
   ResumeLeadNote,
   ResumeLeadOmission,
@@ -109,6 +110,8 @@ interface Kept {
   heads: number;
   holds: readonly LeadHoldSource[];
   blockers: readonly string[];
+  /** Gone and unknown jobs. */
+  jobs: ResumeHarnessJobs['items'];
   action: string;
   reason?: string;
   directives: boolean;
@@ -124,6 +127,8 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
     if (count > 0) omitted.push({ section, count, read });
   };
   omit('blockers', source.blockers.length - blockers.length, source.handoffRead);
+  const { harnessJobs } = source;
+  if (harnessJobs) omit('jobs', harnessJobs.items.length - kept.jobs.length, harnessJobs.cli);
   if (!kept.directives) omit('directives', source.directives.length, source.more.lead);
   const hidden = source.inFlight.slice(rows).map((task) => task.id);
   omit(
@@ -150,6 +155,7 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
     blockers,
     ...(kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
     checkpoint: source.checkpoint,
+    ...(harnessJobs && { harnessJobs: { ...harnessJobs, items: kept.jobs } }),
     directives: kept.directives
       ? source.directives.map((d) => ({ taskId: d.taskId, ...noteOf(d, noteBytes) }))
       : [],
@@ -180,8 +186,8 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
 }
 
 /**
- * Shape and fit the view. The action, then every hold, then every blocker stay
- * whole while they fit {@link RESUME_LEAD_MAX_BYTES}. PR heads come next.
+ * Shape and fit the view. The action, then every hold, every blocker and every gone
+ * or unknown job stay whole while they fit {@link RESUME_LEAD_MAX_BYTES}. PR heads come next.
  * Directives, task notes and list rows give way first. A cut note names the read that
  * returns it, and anything left out is counted in `omitted` with the command that lists it.
  *
@@ -211,6 +217,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     heads: 0,
     holds: source.holds,
     blockers: source.blockers,
+    jobs: source.harnessJobs?.items ?? [],
     action: source.savedNextAction,
     reason: source.statusReason,
     directives: true,
@@ -221,13 +228,14 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     if (fits({ ...whole, step: BARE }, limit)) return done({ ...whole, step: BARE }, limit);
   }
 
-  // Only hand-written notes can get here. Settle the action first, then add what fits.
+  // Only hand-written notes or many lost jobs can get here. Settle the action first, then add what fits.
   const limit = RESUME_LEAD_MAX_BYTES;
   const bare: Kept = {
     ...whole,
     step: BARE,
     holds: [],
     blockers: [],
+    jobs: [],
     reason: source.statusReason && cut(source.statusReason, 1200),
   };
   let kept = bare;
@@ -246,6 +254,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   for (const blocker of source.blockers) {
     if (size(blocker) > limit) continue;
     const next = { ...kept, blockers: [...kept.blockers, blocker] };
+    if (fits(next, limit)) kept = next;
+  }
+  for (const job of source.harnessJobs?.items ?? []) {
+    const next = { ...kept, jobs: [...kept.jobs, job] };
     if (fits(next, limit)) kept = next;
   }
   return done(kept, limit);

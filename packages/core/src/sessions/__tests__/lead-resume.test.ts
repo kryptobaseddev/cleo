@@ -584,6 +584,91 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect((await readLeadStartup(root))?.resume).toBeNull();
   });
 
+  it('T15643: plain resume lists a gone job with its re-arm command, and counts live ones', async () => {
+    const { registerBackgroundJob } = await import('../background-jobs.js');
+    const job = { sessionId: 'previous', owner: 'lead', purpose: 'watch CI', command: './watch' };
+    const live = {
+      ...job,
+      kind: 'watcher',
+      target: '#42',
+      restartHint: './live',
+      pid: process.pid,
+    };
+    await registerBackgroundJob(root, live);
+    const lost = { ...job, kind: 'worker', remoteId: 'orca-12', target: 'T5002' };
+    await registerBackgroundJob(root, { ...lost, restartHint: 'check orca-12' });
+    const restartHint = 'DB_PASS=hunter2 ./watch 334 --token $TOKEN';
+    await registerBackgroundJob(
+      root,
+      { ...job, kind: 'watcher', target: '#334', restartHint },
+      { bootAtMs: () => 0, isAlive: () => false },
+    );
+    const resume = (mbx: boolean) =>
+      computeLeadContinuity(root, { prs: false, mbx, reconcile: true });
+    const view = await resume(false);
+    expect(view).toMatchObject({ savedNextAction: ACTION, status: 'checked' });
+    expect(view?.harnessJobs).toMatchObject({
+      items: [
+        {
+          kind: 'watcher',
+          owner: 'lead',
+          target: '#334',
+          status: 'gone',
+          needsRearm: true,
+          rearmCommand: 'DB_PASS=[REDACTED] ./watch 334 --token $TOKEN',
+        },
+        { kind: 'worker', owner: 'lead', target: 'T5002', status: 'unknown', needsRearm: false },
+      ],
+      live: 1,
+      cli: 'cleo session job list',
+    });
+    expect(view?.harnessJobs?.items).toHaveLength(2);
+    expect(view?.harnessJobs?.items[1]?.rearmCommand).toBe('check orca-12');
+    // Another live lead: the job stays visible, the command that writes does not.
+    await seat('lead-session');
+    const watching = await resume(true);
+    expect(watching).toMatchObject({
+      notice: expect.stringContaining('read-only'),
+      harnessJobs: { items: [{ status: 'gone', needsRearm: true }, { status: 'unknown' }] },
+    });
+    expect(JSON.stringify(watching)).not.toContain('rearmCommand');
+    // An unreadable registry is a gap, never an empty list.
+    await writeFile(join(root, '.cleo', 'background-jobs.json'), '{broken');
+    const unreadable = await resume(false);
+    expect(unreadable).not.toHaveProperty('harnessJobs');
+    expect(leadViewIncomplete(unreadable!)).toContain('jobs');
+  });
+
+  it('T15643: the resume cursor is the one session board --lead checks, jobs included', async () => {
+    const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+    const before = (await read())?.cursor;
+    const job = { sessionId: 's', target: '#334', purpose: 'CI', command: './watch' };
+    const jobs = [];
+    // More than the lead board's job budget shows, so its cursor must cover hidden rows too.
+    for (let i = 0; i < 8; i++)
+      jobs.push(
+        await registerBackgroundJob(
+          root,
+          { ...job, restartHint: `./watch ${i} ${'x'.repeat(150)}` },
+          { bootAtMs: () => 0, isAlive: () => false },
+        ),
+      );
+    const view = await read();
+    const board = await readResumeLead(root, false, true);
+    expect(view?.more.lead).toBe('cleo session board --lead --prs --no-mbx');
+    expect(view?.cursor).toMatch(/^lead\.[\w-]{43}$/);
+    expect(view?.cursor).not.toBe(before);
+    expect(board.recheckCursor).toBe(view?.cursor);
+    expect(view?.harnessJobs?.items).toHaveLength(8);
+    expect(board.harnessJobs?.omitted).toBeGreaterThan(0);
+    // The oldest row is hidden on the board. A change to it still moves both cursors.
+    expect(board.harnessJobs?.items.map(({ id }) => id)).not.toContain(jobs[0]?.id);
+    await holdBackgroundJob(root, jobs[0]!.id, 'wait');
+    const held = await read();
+    expect(held?.cursor).not.toBe(view?.cursor);
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(held?.cursor);
+  });
+
   it('recovers sessions only when asked and never lets recovery hide the handoff', async () => {
     const orphans = await import('../orphan-recovery.js');
     const reconcile = vi.spyOn(orphans, 'reconcileOnResume');
@@ -656,6 +741,40 @@ describe('fitLeadView', () => {
     expect(view.inFlight.length + (left.get('tasks')?.count ?? 0)).toBe(60);
     expect((view.prs.heads?.length ?? 0) + (left.get('prHeads')?.count ?? 0)).toBe(100);
     for (const { read: command } of left.values()) expect(command).toMatch(/^(cleo|gh) /);
+  });
+
+  it('T15643: keeps jobs ahead of tasks, and gone jobs ahead of unknown ones', () => {
+    const row = (i: number, status: 'gone' | 'unknown') => ({
+      id: `job_${status}_${i}`,
+      kind: 'worker' as const,
+      owner: 'lead',
+      target: 'T5001',
+      status,
+      needsRearm: status === 'gone',
+      rearmCommand: `./start ${'x'.repeat(200)}`,
+    });
+    const jobs = (gone: number, unknown: number) => ({
+      items: [
+        ...Array.from({ length: gone }, (_, i) => row(i, 'gone')),
+        ...Array.from({ length: unknown }, (_, i) => row(i, 'unknown')),
+      ],
+      live: 7,
+      cli: 'cleo session job list',
+    });
+    const few = fitLeadView(source({ harnessJobs: jobs(3, 3) }));
+    expect(few.harnessJobs).toEqual(jobs(3, 3));
+    expect(few.omitted?.map((entry) => entry.section)).not.toContain('jobs');
+    const many = fitLeadView(source({ harnessJobs: jobs(10, 40) }));
+    expect(bytes(many)).toBeLessThanOrEqual(8192);
+    expect(many).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
+    const shown = many.harnessJobs?.items ?? [];
+    expect(shown.filter((job) => job.status === 'gone')).toHaveLength(10);
+    expect(many.harnessJobs?.live).toBe(7);
+    expect(many.omitted).toContainEqual({
+      section: 'jobs',
+      count: 50 - shown.length,
+      read: 'cleo session job list',
+    });
   });
 
   it('review 6: never gives up the action or a hold for 900 released claims', () => {

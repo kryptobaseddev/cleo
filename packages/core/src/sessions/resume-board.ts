@@ -832,18 +832,16 @@ async function readLeadBoard(
   await getTaskAccessor(projectRoot);
   const { board, pages, live } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
   const holds = await readSessionHoldPage(projectRoot).catch(() => null);
-  return {
-    board: await withRegisteredJobs(projectRoot, withSessionHolds(board, holds)),
-    pages,
-    live,
-    holds,
-  };
+  // One registry read, so the jobs a caller shows are the ones the cursor covers.
+  const { harnessJobs: jobs } = await readRegisteredJobs(projectRoot, [], Number.MAX_SAFE_INTEGER);
+  const shown = withSessionHolds(board, holds);
+  return { board: jobs ? await withRegisteredJobs(shown, jobs) : shown, pages, live, holds, jobs };
 }
 
 /** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
 async function withRegisteredJobs(
-  projectRoot: string,
   board: ReturnType<typeof withSessionHolds>,
+  jobs: NonNullable<ResumeBoard['harnessJobs']>,
 ) {
   const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
   const limit = leadByteLimit(
@@ -852,20 +850,15 @@ async function withRegisteredJobs(
   // Jobs only spend what the finished evidence left. They never evict the
   // handoff, a hold, a note, the checkpoint history or a cursor.
   const room = limit - size({ ...board, localOrca: undefined }) - ',"harnessJobs":'.length;
-  const { harnessJobs } = await readRegisteredJobs(
-    projectRoot,
-    [],
-    Math.max(1, Math.min(900, room)),
-  );
-  if (!harnessJobs) return board;
+  const { fitHarnessJobs } = await import('./background-jobs.js');
+  const harnessJobs = fitHarnessJobs(jobs, Math.max(1, Math.min(900, room)));
   const { recheckCursor } = board;
   const withJobs = {
     ...board,
     harnessJobs,
     // A job that stopped since the last read must make the retained board stale.
     recheckCursor:
-      recheckCursor &&
-      `lead.${hash('sha256', JSON.stringify([recheckCursor, harnessJobs]), 'base64url')}`,
+      recheckCursor && `lead.${hash('sha256', JSON.stringify([recheckCursor, jobs]), 'base64url')}`,
   };
   // With no room for a row the view is only a count and its lookup. Drop the
   // worker hint, the titles, then the fixed guidance to print it.
@@ -1575,7 +1568,7 @@ async function leadResumeView(
   notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
-  const { board, pages, live } = read;
+  const { board, pages, live, jobs } = read;
   const { continuation, prCheck, handoff } = board;
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
@@ -1768,7 +1761,23 @@ async function leadResumeView(
         },
       }),
     workers: { recorded: workers, read: 'cleo session board --workers' },
-    omitted: [...unshown, ...fromSessions.omitted],
+    ...(jobs?.available && {
+      harnessJobs: {
+        // Gone first. While another session leads, the view names only reads.
+        items: jobs.items
+          .filter((job) => job.status !== 'live')
+          .map((job) => (notice ? { ...job, rearmCommand: undefined } : job)),
+        live: jobs.items.filter((job) => job.status === 'live').length,
+        cli: jobs.cli,
+      },
+    }),
+    omitted: [
+      ...unshown,
+      ...fromSessions.omitted,
+      ...(jobs && !jobs.available
+        ? [{ section: 'jobs' as const, count: null, read: jobs.cli }]
+        : []),
+    ],
     cursor: board.recheckCursor,
     more: {
       // The flags the cursor was bound to.

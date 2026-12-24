@@ -400,36 +400,47 @@ export async function listGoneBackgroundJobs(
 const jobLookup = { cli: 'cleo session job list', mcp: 'cleo_session_job_list {}' };
 
 /** Only an explicit target opts a restart hint into the resume view. */
-function harnessJobView(
-  jobs: SessionBackgroundJobStatus[],
-  budget: number,
-): ResumeHarnessJobs | undefined {
+function harnessJobView(jobs: SessionBackgroundJobStatus[]): ResumeHarnessJobs | undefined {
   const tracked = jobs
     .filter((job) => job.target)
     .reverse()
     .sort((a, b) => Number(b.state === 'gone') - Number(a.state === 'gone'));
   if (!tracked.length) return undefined;
-  const view: ResumeHarnessJobs = {
-    available: true,
-    items: [],
-    omitted: tracked.length,
-    cli: jobLookup.cli,
-  };
-  for (const job of tracked) {
+  const items = tracked.map((job) => {
     const { id, kind, owner, target, host, remoteId, state, restartHold } = job;
-    view.items.push({
+    return {
       id,
       kind,
       owner,
       target,
       host,
       remoteId,
-      status: state === 'running' ? 'live' : state,
+      status: state === 'running' ? ('live' as const) : state,
       needsRearm: isRestartCandidate(job),
       ...(restartHold
         ? { holdReason: redactJsonText(restartHold.reason) }
         : { rearmCommand: job.restartHint }),
-    });
+    };
+  });
+  return { available: true, items, omitted: 0, cli: jobLookup.cli };
+}
+
+/**
+ * Keep the whole rows that fit, in order, and count the rest as omitted.
+ *
+ * @param jobs - Every targeted registration, most important first.
+ * @param budget - Ceiling for the result, in UTF-8 bytes of JSON.
+ * @returns The fitted view. An unreadable registry stays marked unavailable.
+ * @example
+ * ```ts
+ * const shown = fitHarnessJobs(all, 900);
+ * ```
+ */
+export function fitHarnessJobs(jobs: ResumeHarnessJobs, budget: number): ResumeHarnessJobs {
+  const view = { ...jobs, items: [] as ResumeHarnessJobs['items'] };
+  view.omitted = jobs.omitted + jobs.items.length;
+  for (const item of jobs.items) {
+    view.items.push(item);
     view.omitted--;
     if (Buffer.byteLength(JSON.stringify(view)) > budget) {
       view.items.pop();
@@ -496,8 +507,9 @@ export async function registeredJobRecovery(
         });
     }
   }
+  const tracked = harnessBudget ? harnessJobView(jobs) : undefined;
   return {
-    harnessJobs: harnessBudget ? harnessJobView(jobs, harnessBudget) : undefined,
+    harnessJobs: tracked && harnessBudget ? fitHarnessJobs(tracked, harnessBudget) : undefined,
     registeredJobs: {
       available: true,
       counts,

@@ -800,7 +800,9 @@ export interface ResumeLeadOmission {
     /** Blockers ended sessions recorded, which are not STOP or HOLD notes. */
     | 'sessionBlockers'
     /** Ended sessions not checked for a STOP or HOLD. */
-    | 'sessions';
+    | 'sessions'
+    /** Gone or unknown registered jobs. */
+    | 'jobs';
   /** How many; null when the source could not be read. */
   count: number | null;
   read: string;
@@ -893,6 +895,12 @@ export interface ResumeLeadView {
     released: string[];
     failed: number;
   };
+  /**
+   * Jobs registered against a task or PR (T15643). `items` holds each gone and then each
+   * unknown one, whole; `live` counts the rest and `cli` lists them all. A `notice`
+   * withholds every re-arm command. Nothing here runs a command.
+   */
+  harnessJobs?: Pick<ResumeHarnessJobs, 'items' | 'cli'> & { live: number };
   /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
   workers: { recorded: number | null; read: string };
   /** Everything that did not fit or was not checked. Absent when the view is whole. */

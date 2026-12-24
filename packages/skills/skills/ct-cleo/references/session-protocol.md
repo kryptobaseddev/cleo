@@ -53,7 +53,8 @@ Check `harnessJobs.items` for the target, owner, status and re-arm command.
 A local exit, reused PID or reboot marks the job gone. A missing start
 identity, remote job or different host gives unknown status. Check those
 jobs with their owner. Resume never executes the command. It withholds
-commands for held jobs. Follow `harnessJobs.cli` for omitted rows.
+commands for held jobs. The typed handoff view lists gone and unknown jobs and
+counts live ones. Follow `harnessJobs.cli` for the rest.
 
 ### STOP (nothing required)
 
