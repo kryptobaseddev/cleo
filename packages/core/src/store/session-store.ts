@@ -1632,7 +1632,7 @@ export function isChildSession(
 
 /**
  * The live session that owns the calling harness session (T15649): the oldest active one
- * bound under the same provider id that is nobody's child and not proven gone. An
+ * the harness started under the same provider id that is nobody's child and not proven gone. An
  * Agent-tool worker inherits that id, so a session it starts belongs under this one.
  *
  * @param cwd - Working directory for DB resolution.
@@ -1657,7 +1657,13 @@ export async function findHarnessParentSession(
           sessionId: sessionTerminalBindings.sessionId,
         })
         .from(sessionTerminalBindings)
-        .where(sql`instr(${sessionTerminalBindings.bindingKey}, ${provider}) > 0`)
+        .where(
+          and(
+            // A human's session this harness only adopted is not the harness's own.
+            eq(sessionTerminalBindings.boundByProvider, true),
+            sql`instr(${sessionTerminalBindings.bindingKey}, ${provider}) > 0`,
+          ),
+        )
         .all();
     } catch (err) {
       if (err instanceof Error && isMissingBindingSchema(err)) return null;
