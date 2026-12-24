@@ -923,10 +923,12 @@ describe('lead crash checkpoint (T15649)', () => {
 
   it('repeats no action in the checkpoint preview of a partial board', async () => {
     await saveAction('Merge PR #430');
-    for (let i = 0; i < 90; i++)
-      await addLeadDirective(env.tempDir, { text: `STOP merging lane ${i}. ${'x'.repeat(150)}` });
+    // One STOP too large for any board: it is counted, not shown.
+    await addLeadDirective(env.tempDir, { text: `STOP merging. ${'x'.repeat(9000)}` });
     const board = await readResumeLead(env.tempDir, false);
     expect(board.handoffState).toBe('partial');
+    // The preview would fit, so it is hidden by rule and not for lack of room.
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThan(8192 - 2048);
     expect(board.checkpointAge?.recovery).toEqual({
       read: 'cleo session board --lead --crash-checkpoint',
     });

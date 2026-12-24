@@ -581,6 +581,7 @@ function sessionStartConflictError(
   const conflictId = blocking[0]?.id ?? 'unknown';
   // The name itself is taken, so `--agent <handle>` is what just failed: name what works.
   if (agentHandle) {
+    // @sync-invariant none:local-only Sessions are machine-local; a name conflict stops a start here only.
     return engineError(
       'E_SESSION_CONFLICT',
       `Agent '${agentHandle}' already has an active session (${conflictId}).`,
