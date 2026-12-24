@@ -1663,9 +1663,36 @@ async function assertProviderUnambiguous(
 }
 
 /**
+ * Refuse a caller whose harness cannot be told apart from the ones around it
+ * (T15661): provider ids of several nested harnesses are set and nothing proves
+ * which one is the caller's, so acting under any of them could end or take an
+ * outer agent's session. With no live session there is nothing to take.
+ *
+ * @param caller - The caller's `ambiguous` key.
+ * @param cwd - Project root.
+ * @throws CleoError `SESSION_AMBIGUOUS` naming the inherited variables.
+ */
+export async function refuseAmbiguousHarness(caller: TerminalKey, cwd: string): Promise<void> {
+  if (!(await hasActiveSession(cwd))) return;
+  // @sync-invariant none:input-shape a caller whose nested harness is unproven is refused before anything is written
+  throw new CleoError(
+    ExitCode.SESSION_AMBIGUOUS,
+    `This caller runs below another agent's harness (it carries ${caller.source}) and CLEO cannot tell which harness is its own, so it will not act in the outer agent's session`,
+    {
+      fix: "Name yourself: export CLEO_AGENT_ID=<your agent name>, run 'cleo session start --agent <your agent name>', then retry; or export CLEO_SESSION_ID=<your session id>.",
+      details: {
+        field: 'CLEO_AGENT_ID',
+        expected: 'the calling agent name',
+        inherited: caller.source,
+      },
+    },
+  );
+}
+
+/**
  * Give an agent inside a shared harness session its own CLEO session, once
  * (T14269 · decision D11234), or refuse an unqualified caller that is
- * ambiguous ({@link assertProviderUnambiguous}).
+ * ambiguous ({@link assertProviderUnambiguous}, {@link refuseAmbiguousHarness}).
  *
  * Mutations and SubagentStart create an agent session once. A subagent
  * inherits its parent's scope, never its claims. An explicit session remains
@@ -1694,7 +1721,8 @@ export async function ensureAgentSession(
     (agentId && pane?.kind === 'harness' && pane.key.includes(`#agent=${agentId}`)
       ? pane
       : undefined);
-  if (!provider && !agent) return null;
+  const ambiguous = keys.find((k) => k.kind === 'ambiguous');
+  if (!provider && !agent && !ambiguous) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
     if (!existsSync(getDbPath(scope.worktreeRoot))) return null;
@@ -1703,7 +1731,7 @@ export async function ensureAgentSession(
     const explicit = envId ? await getSession(envId, scope.worktreeRoot) : null;
     const db = await getDb(scope.worktreeRoot);
     if (!agent || !agentId) {
-      if (!provider || explicit?.status === 'active') return null;
+      if (explicit?.status === 'active') return null;
       // T14869: a caller whose worktree names a live session is not ambiguous.
       if (worktree) {
         const row = await readBinding(db, worktree).catch(() => undefined);
@@ -1711,6 +1739,8 @@ export async function ensureAgentSession(
           return null;
         }
       }
+      if (ambiguous) await refuseAmbiguousHarness(ambiguous, scope.worktreeRoot);
+      if (!provider) return null;
       try {
         await assertProviderUnambiguous(db, provider, scope.worktreeRoot);
       } catch (err) {
