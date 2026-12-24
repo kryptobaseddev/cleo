@@ -16,8 +16,16 @@ function isRecord(value: unknown): value is Row {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** A hold that no clause starts with: capitals mid-sentence, "on hold", or a saved JSON field. */
-const inlineHold = /\b(?:HOLD|STOP)\b|\b[Oo]n hold\b|"hold":\s*(?:true|"[^"])/;
+/**
+ * Holds the shared rule skips to keep the lead board short, but a task view must
+ * not lose: capitals mid-sentence, "on hold", and any clause that opens with the
+ * word, such as "- [ ] Hold merges". Stop-gap, stop-loss and hold music are nouns.
+ */
+const looseHolds = [
+  /\b(?:HOLD|STOP)\b/,
+  /\bon hold\b/i,
+  /(?:^|[.:;!?"\n])[^\p{L}]*(?:hold|stop)(?![\p{L}\p{N}]|[\s-]+(?:gaps?|loss(?:es)?|music)\b)/iu,
+];
 
 /**
  * Any form of the word block, in any case and markup: "**Blocker:**",
@@ -27,16 +35,18 @@ const inlineHold = /\b(?:HOLD|STOP)\b|\b[Oo]n hold\b|"hold":\s*(?:true|"[^"])/;
 const blocker = /(?<![a-z])block(?:ed|ers?|ing)(?![a-z])(?!"\s*:\s*(?:\[\s*\]|null|""))/i;
 
 /**
- * Whether a task note states a hold or a blocker. {@link isSessionHold} reads
- * only the start of a line, and a task note opens with a UTC stamp and may
- * state its hold in a later sentence, so every clause is checked.
+ * Whether a task note states a hold or a blocker. The shared
+ * {@link isSessionHold} reads the note without its UTC stamp, which would
+ * otherwise open the first sentence.
  *
  * @param note - One stored task note, stamp included.
  * @returns True when the lead view must keep the note verbatim.
  */
 export function isLeadHoldNote(note: string): boolean {
   return (
-    blocker.test(note) || inlineHold.test(note) || note.split(/[.:;!?"]\s*|\n/).some(isSessionHold)
+    isSessionHold(note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '')) ||
+    blocker.test(note) ||
+    looseHolds.some((hold) => hold.test(note))
   );
 }
 

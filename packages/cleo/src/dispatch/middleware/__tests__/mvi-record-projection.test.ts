@@ -431,7 +431,10 @@ describe('lead CLI defaults (T15671)', () => {
 
   it.each([
     '**Blocker:** T4 not merged',
-    '- [ ] Hold merges until Friday',
+    '- [ ] Hold merges',
+    '“Hold” for QA',
+    'hold: merges',
+    'Next: hold the release',
     'PR is blocked by T9',
     '## Blockers\n- T4',
     '> Blocked on T9',
