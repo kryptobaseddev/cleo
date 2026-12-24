@@ -242,6 +242,13 @@ async function sessionBoardOp(
       return invalid(
         'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
       );
+    if (cursor?.startsWith('holds.')) {
+      const { readSessionHoldPage } = await import('@cleocode/core/sessions/handoff.js');
+      const page = await readSessionHoldPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : invalid('Restart the session hold read with --cursor holds.first');
+    }
     if (cursor !== undefined && !/^lead\.[A-Za-z0-9_-]{43}$/.test(cursor))
       return invalid('Pass recheckCursor from the retained lead board or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');

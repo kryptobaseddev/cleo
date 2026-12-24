@@ -101,6 +101,11 @@ export const REFUSAL_PATHS = [
     file: 'packages/core/src/store/session-store.ts',
     functions: ['commitSessionEnd'],
   },
+  {
+    path: 'memory-find',
+    file: 'packages/core/src/memory/engine-compat.ts',
+    functions: ['memoryFind'],
+  },
 ];
 
 /** Fix-less or unrunnable refusals allowed per file; may only fall (T14299). */
@@ -121,6 +126,7 @@ export const PINNED = {
   'packages/core/src/session/engine-ops.ts': 0,
   'packages/core/src/sessions/session-end-release.ts': 0,
   'packages/core/src/store/session-store.ts': 0,
+  'packages/core/src/memory/engine-compat.ts': 0,
 };
 
 /** The name a function-like node is known by, or null. */

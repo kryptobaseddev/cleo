@@ -253,6 +253,7 @@ export async function orchestrateHandoff(
     if (detail && typeof detail === 'object' && 'ended' in detail && detail.ended === 'unknown') {
       // The commit may have landed, so a retry from the start could be refused or end another session.
       idempotency.safeRetryFrom = 'session.show';
+      // @sync-invariant none:local-only reports an unconfirmed end; the handoff wrote nothing here
       return engineError(
         endResult.error?.code ?? 'E_GENERAL',
         endResult.error?.message ?? 'Could not confirm that the predecessor session ended',
