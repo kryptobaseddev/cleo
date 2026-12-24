@@ -696,34 +696,32 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
       );
     }
 
+    let handoffUnverified = Boolean(params.note || params.nextAction || params.continuation);
     let nextActionTruncation: SessionEndResult['nextActionTruncation'];
     // If session ended successfully, compute and persist debrief + handoff data
     if (endResult.data) {
       const sessionId = endResult.data.sessionId;
       if (sessionId) {
-        // T4959: Compute rich debrief (superset of handoff)
-        let debriefResult: {
-          success: boolean;
-          data?: import('@cleocode/core/sessions/handoff.js').DebriefData;
-        } | null = null;
-        try {
-          debriefResult = await sessionComputeDebrief(projectRoot, sessionId, {
-            note: params.note,
-            nextAction: params.nextAction,
-            continuation: params.continuation,
-          });
-          nextActionTruncation = debriefResult?.data?.handoff?.nextActionTruncation;
-        } catch {
-          // Debrief failure — fall back to handoff only
-          try {
-            const fallback = await sessionComputeHandoff(projectRoot, sessionId, {
-              note: params.note,
-              nextAction: params.nextAction,
-              continuation: params.continuation,
-            });
-            if (fallback.success) nextActionTruncation = fallback.data?.nextActionTruncation;
-          } catch {
-            // Handoff computation failure should not fail the end operation
+        // Core reports most failures as EngineResult, including failed writes.
+        // Either failure path must still try to save the explicit instructions.
+        const inputs = {
+          note: params.note,
+          nextAction: params.nextAction,
+          continuation: params.continuation,
+        };
+        const debriefResult = await sessionComputeDebrief(projectRoot, sessionId, inputs).catch(
+          () => null,
+        );
+        if (debriefResult?.success && debriefResult.data?.handoff) {
+          nextActionTruncation = debriefResult.data.handoff.nextActionTruncation;
+          handoffUnverified = false;
+        } else {
+          const fallback = await sessionComputeHandoff(projectRoot, sessionId, inputs).catch(
+            () => null,
+          );
+          if (fallback?.success && fallback.data) {
+            nextActionTruncation = fallback.data.nextActionTruncation;
+            handoffUnverified = false;
           }
         }
 
@@ -757,6 +755,16 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
 
     if (!endResult.data) {
       return lafsError('E_INTERNAL', 'session.end returned no data', 'end');
+    }
+    if (handoffUnverified) {
+      const { sessionId } = endResult.data;
+      return lafsError(
+        'E_INTERNAL',
+        'The session ended, but Cleo could not confirm the written handoff.',
+        'end',
+        `Check cleo session show ${sessionId} --include debrief. Save any missing instructions on the project task. Do not retry session end.`,
+        { sessionId, ended: true, handoffVerified: false },
+      );
     }
     return lafsSuccess(
       nextActionTruncation ? { ...endResult.data, nextActionTruncation } : endResult.data,

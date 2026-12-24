@@ -206,6 +206,17 @@ esac
     const gateway = createGatewayHandler({
       handlers: new Map([['session', new SessionHandler()]]),
     });
+    // The writer has exited. Both transports must recover the exact same
+    // written note, even after the caller loses its session binding.
+    if (kind === 'task') {
+      const expected = { handoff: { note: 'Unrelated work has finished.' } };
+      expect(cli(['session', 'show', other.id, '--include', 'debrief'])).toMatchObject(expected);
+      const shown = await callTool(gateway, 'cleo_session_show', {
+        sessionId: other.id,
+        include: 'debrief',
+      });
+      expect(JSON.parse(shown.content[0]!.text)).toMatchObject({ success: true, data: expected });
+    }
     const initial = await callTool(gateway, 'cleo_session_board', {
       mbx: false,
       prs: false,
