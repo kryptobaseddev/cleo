@@ -940,7 +940,7 @@ export async function adoptOrphanClaims(
   if (!parsed) {
     result.skipped.push({
       taskId: orphanSessionId,
-      reason: 'not a session CLEO closed as orphaned (see cleo resume: orphans)',
+      reason: 'not a session CLEO closed as orphaned (see cleo resume --board: orphans)',
     });
     return result;
   }

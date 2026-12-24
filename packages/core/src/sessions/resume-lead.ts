@@ -72,6 +72,22 @@ function noteValue(note?: string): unknown {
   }
 }
 
+/**
+ * The newest valid typed handoff among one task's notes, with its 1-based position. It
+ * must parse whole and name `taskId` as its own root, so a malformed or misplaced one is
+ * an ordinary note. Its evidence is not checked against the live sources here.
+ */
+export function newestLeadHandoff(taskId: string, notes: readonly unknown[]) {
+  for (let index = notes.length - 1; index >= 0; index--) {
+    const note = notes[index];
+    if (typeof note !== 'string' || !note.includes('"leadHandoff"')) continue;
+    const parsed = continuationNote.safeParse(noteValue(note));
+    if (parsed.success && parsed.data.leadHandoff.sourceTaskIds[0] === taskId)
+      return { saved: parsed.data.leadHandoff, note, noteNumber: index + 1 };
+  }
+  return null;
+}
+
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
 function checkpointDigest(
   action: ResumeLeadCheckpoint,
@@ -800,8 +816,54 @@ const observation = z.object({
     .nullable(),
 });
 
+/** The harness session behind a live lead. Compared here only: the id never leaves this module. */
+const seatHolder = z.object({
+  liveness: z.object({ session: z.object({ session_id: z.string().min(1) }) }),
+});
+
+/**
+ * Observe the lead, and whether the caller's own harness session holds the seat
+ * (T15646). Only a live, authoritative local lease counts. A worker, a separately
+ * named agent or a harness nested in the lead's inherits the lead's session id
+ * without being the lead, so each of those is refused.
+ *
+ * @param root - Project root.
+ * @param expected - The declared project id.
+ * @param runner - Replaces the AgentMBX CLI (tests).
+ * @returns The observation, and `held`, false whenever it cannot be proven.
+ */
+export async function observeLeadSeat(root: string, expected: string | null, runner?: MbxRunner) {
+  let raw: unknown;
+  const incumbent = await observeLead(root, expected, runner, (state) => {
+    raw = state;
+  });
+  const holder = seatHolder.safeParse(raw);
+  const { CLEO_AGENT_ROLE: role, CLEO_AGENT_ID: agent } = process.env;
+  if (
+    incumbent.state !== 'live' ||
+    !incumbent.liveness?.authoritative ||
+    incumbent.liveness.scope !== 'native' ||
+    !holder.success ||
+    role === 'worker' ||
+    role === 'subagent' ||
+    (agent && agent !== incumbent.head?.agent)
+  )
+    return { incumbent, held: false };
+  const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
+  const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
+    kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
+  );
+  const held = own.length > 0 && own.every((id) => id === holder.data.liveness.session.session_id);
+  return { incumbent, held };
+}
+
 /** Read a fresh observation only for a matching portable project. No cache or lease. */
-export async function observeLead(root: string, expected: string | null, runner?: MbxRunner) {
+export async function observeLead(
+  root: string,
+  expected: string | null,
+  runner?: MbxRunner,
+  onState?: (state: unknown) => void,
+) {
   const unknown = (reason: string) => ({ state: 'unknown' as const, reason });
   try {
     const project = readPortableProjectId(root);
@@ -812,7 +874,9 @@ export async function observeLead(root: string, expected: string | null, runner?
     const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs: 1500 });
     if (result.missing) return unknown(disabled ? 'disabled' : 'unavailable');
     if (result.exitCode !== 0) return unknown(result.exitCode === null ? 'timeout' : 'unavailable');
-    const parsed = observation.safeParse(JSON.parse(result.stdout));
+    const raw = JSON.parse(result.stdout);
+    onState?.(raw);
+    const parsed = observation.safeParse(raw);
     if (!parsed.success) return unknown('invalid');
     const { key, epoch, state, evidence, head, liveness } = parsed.data;
     if (key !== expected) return unknown('project-mismatch');
