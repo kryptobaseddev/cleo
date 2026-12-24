@@ -5,10 +5,14 @@
 import { hash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import type { OrcaActiveWorkerPage } from '@cleocode/contracts/orca-execution.js';
+import type { OrcaActiveWorkerPage, OrcaWorkerReport } from '@cleocode/contracts/orca-execution.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { engineError, engineSuccess } from '../engine-result.js';
-import { isCurrentOrcaWorker, listWorkerRecords } from '../orchestrate/worker-records.js';
+import {
+  isCurrentOrcaWorker,
+  listWorkerRecords,
+  type WorkerRecord,
+} from '../orchestrate/worker-records.js';
 
 type Row = NonNullable<OrcaActiveWorkerPage['result']['workers'][number]>;
 
@@ -19,6 +23,27 @@ function workspacePath(id: string) {
   if (delimiter < 1) return null;
   const path = id.slice(delimiter + 2);
   return isAbsolute(path) ? path : null;
+}
+
+/** Keep the manifest pointer, never worker prose, mail, or a report path. */
+function lastReport(
+  report: OrcaWorkerReport | undefined,
+  row: Row,
+  runtimeId: string,
+  gaps: Set<string>,
+) {
+  if (!report) return null;
+  const { event, manifestId, ingestedAt } = report;
+  if (
+    event.runtimeId !== runtimeId ||
+    event.dispatchId !== row.dispatchId ||
+    event.runId !== row.runId ||
+    event.orcaTaskId !== row.taskId
+  ) {
+    gaps.add('report-mismatch');
+    return null;
+  }
+  return { manifestId, ingestedAt, outcome: event.outcome };
 }
 
 async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
@@ -33,13 +58,41 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
 
   // Only a local record establishes task identity. A Git worktree can
   // establish project membership, even if its task binding was lost.
-  const records = await listWorkerRecords(root, (id) => gaps.add('unreadable-worker:' + id)).catch(
-    () => {
-      gaps.add('records-unavailable');
-      return [];
-    },
-  );
-  const current = records.filter(isCurrentOrcaWorker);
+  let recordGap = projectId ? undefined : 'project-identity-unavailable';
+  const records = await listWorkerRecords(root, (id) => {
+    recordGap = 'records-incomplete';
+    gaps.add('unreadable-worker:' + id);
+  }).catch(() => {
+    recordGap = 'records-unavailable';
+    gaps.add(recordGap);
+    return [];
+  });
+  // A spawn can predate job registration. Index only assignments from this project.
+  const current = new Map<string, WorkerRecord>();
+  const conflicts = new Map<string, string>();
+  for (const record of records) {
+    const a = record.execution;
+    if (
+      !projectId ||
+      !a?.dispatchId ||
+      !isCurrentOrcaWorker(record) ||
+      a.launch.projectId !== projectId ||
+      a.launch.projectRoot !== root
+    )
+      continue;
+    const { dispatchId, launch } = a;
+    if (current.has(dispatchId)) conflicts.set(dispatchId, 'ambiguous-binding');
+    else if (
+      launch.taskId !== record.taskId ||
+      launch.workerSessionId !== record.sessionId ||
+      launch.worktreePath !== record.worktree ||
+      launch.harness !== record.provider ||
+      launch.instanceId !== record.instanceId ||
+      launch.agentId !== record.agentId
+    )
+      conflicts.set(dispatchId, 'spawn-mismatch');
+    current.set(dispatchId, record);
+  }
   // Canonical paths establish project membership only. A missing checkout
   // keeps its lexical path so that a listed worker cannot silently disappear.
   const canonical = (path: string) => {
@@ -77,26 +130,18 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       return;
     }
     const path = workspacePath(p.workspace.id);
-    const matches = current.filter((r) => {
-      const a = r.execution;
-      return (
-        a &&
-        projectId &&
-        a.launch.projectId === projectId &&
-        a.launch.projectRoot === root &&
-        a.context.runtimeId === _meta.runtimeId &&
-        a.workspaceId === p.workspace.id &&
-        a.dispatchId === dispatchId &&
-        a.runId === runId &&
-        a.orcaTaskId === orcaTaskId &&
-        a.launch.taskId === r.taskId &&
-        a.launch.workerSessionId === r.sessionId &&
-        a.launch.worktreePath === r.worktree &&
-        (!path || path === r.worktree)
-      );
-    });
-    const match = matches.length === 1 ? matches[0] : undefined;
-    if (matches.length > 1) gaps.add('ambiguous-binding');
+    const saved = current.get(dispatchId);
+    const a = saved?.execution;
+    const match =
+      saved &&
+      a &&
+      !conflicts.has(dispatchId) &&
+      a.context.runtimeId === _meta.runtimeId &&
+      a.workspaceId === p.workspace.id &&
+      a.runId === runId &&
+      a.orcaTaskId === orcaTaskId &&
+      (!path || path === saved.worktree);
+    if (saved && !match && !conflicts.has(dispatchId)) conflicts.set(dispatchId, 'spawn-mismatch');
     if (!match && (p.workspace.kind !== 'folder_or_worktree' || !path)) {
       gaps.add('unknown-workspace');
       return;
@@ -104,13 +149,22 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     // A known workspace with no task binding is still a fully observed
     // dispatch. Its binding and workspace both participate in the cursor.
     if (!match && path !== root && (!path || !(await linkedWorkspace(path)))) return;
+    const conflict = conflicts.get(dispatchId);
     return {
       dispatchId,
       runId,
       orcaTaskId,
+      bindingReason: match ? undefined : (conflict ?? recordGap ?? 'missing-spawn-record'),
       ...(match
-        ? { binding: 'verified', taskId: match.taskId, recordId: match.recordId }
-        : { binding: matches.length ? 'ambiguous' : 'unbound' }),
+        ? {
+            binding: 'verified',
+            taskId: saved.taskId,
+            recordId: saved.recordId,
+            harness: a.launch.harness,
+            worktree: saved.worktree,
+            lastReport: lastReport(saved.report, row, _meta.runtimeId, gaps),
+          }
+        : { binding: conflict === 'ambiguous-binding' ? 'ambiguous' : 'unbound' }),
       provider: p.provider.id,
       process: p.stage.worker,
       dispatch: p.stage.dispatch,
@@ -133,12 +187,35 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   scoped.sort(({ worker: a }, { worker: b }) =>
     a.dispatchId < b.dispatchId ? -1 : a.dispatchId > b.dispatchId ? 1 : 0,
   );
+  const workers = scoped.map(({ worker }) => worker);
+  const unverifiable = new Set(conflicts.keys());
+  for (const reason of conflicts.values()) gaps.add(reason);
+  for (const worker of workers) {
+    if (worker.liveness === 'unverifiable' || (recordGap && worker.binding !== 'verified'))
+      unverifiable.add(worker.dispatchId);
+  }
+  const missing = [];
+  for (const [dispatchId, record] of current) {
+    if (record.resourceRelease || counts.has(dispatchId)) continue;
+    const { execution, recordId, taskId } = record;
+    if (execution?.context.runtimeId !== _meta.runtimeId) unverifiable.add(dispatchId);
+    else missing.push({ dispatchId, runId: execution.runId, taskId, recordId });
+  }
+  // An incomplete inventory cannot prove absence.
+  const reconciliation = {
+    new: recordGap
+      ? null
+      : workers.flatMap((w) => (current.has(w.dispatchId) ? [] : [w.dispatchId])),
+    missing: gaps.size ? null : missing,
+    unverifiable: [...unverifiable].sort(),
+  };
   // A new workspace can reuse an old path. Bind it without disclosing its ID.
-  const snapshot = JSON.stringify([root, projectId, _meta.runtimeId, scoped]);
+  const snapshot = JSON.stringify([root, projectId, _meta.runtimeId, scoped, reconciliation]);
   return {
     coverage: gaps.size ? 'partial' : 'complete',
     gaps: [...gaps],
-    workers: scoped.map(({ worker }) => worker),
+    workers,
+    reconciliation,
     recheckCursor: gaps.size ? null : 'workers.' + hash('sha256', snapshot, 'base64url'),
   };
 }
@@ -166,6 +243,7 @@ export async function readResumeWorkers(
         coverage: 'unavailable',
         gaps: ['orca-unavailable'],
         workers: null,
+        reconciliation: null,
         recheckCursor: null,
       };
   const evidence = { authority: 'evidence-only', source: 'orca', scope: 'local-active' };

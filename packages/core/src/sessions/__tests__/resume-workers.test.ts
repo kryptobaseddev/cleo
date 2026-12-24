@@ -19,7 +19,7 @@ vi.mock('../../orchestrate/worker-records.js', () => ({
 
 const root = '/work/project';
 function row(id = 'ctx_one', path = root) {
-  const keys = { dispatchId: id, taskId: 'task_one', runId: 'run_one' };
+  const keys = { dispatchId: id, taskId: id.replace('ctx_', 'task_'), runId: 'run_one' };
   return {
     ...keys,
     terminalState: 'active',
@@ -57,25 +57,32 @@ function page(...workers: ReturnType<typeof row>[]) {
   });
 }
 
-function record(worktree = root) {
+function record(worktree = root, dispatchId = 'ctx_one', taskId = 'T123') {
+  const { runId, taskId: orcaTaskId } = row(dispatchId);
   return {
-    taskId: 'T123',
+    taskId,
     sessionId: 'session',
+    provider: 'claude-code',
+    instanceId: 'instance-' + taskId,
+    agentId: 'agent-' + taskId,
     worktree,
     recordId: 'record',
     execution: {
       launch: {
         projectId: 'p1',
         projectRoot: root,
-        taskId: 'T123',
+        taskId,
+        harness: 'claude-code',
+        instanceId: 'instance-' + taskId,
+        agentId: 'agent-' + taskId,
         workerSessionId: 'session',
         worktreePath: worktree,
       },
       context: { runtimeId: 'local-1' },
       workspaceId: 'folder::' + worktree,
-      dispatchId: 'ctx_one',
-      runId: 'run_one',
-      orcaTaskId: 'task_one',
+      dispatchId,
+      runId,
+      orcaTaskId,
     },
   };
 }
@@ -224,6 +231,153 @@ describe('T15592 local active Orca evidence', () => {
         gaps: ['unreadable-worker:agt_bad'],
         recheckCursor: null,
         workers: [{ binding: 'verified', taskId: 'T123' }],
+      },
+    });
+  });
+
+  it('attributes six pre-registration spawns and reconciles takeover by dispatch, never by workspace', async () => {
+    const saved = Array.from({ length: 6 }, (_, i) => ({
+      ...record('/linked/' + i, 'ctx_' + i, 'T10' + i),
+      recordId: 'record-' + i,
+    }));
+    const live = saved.map(({ execution, worktree }, i) => {
+      const worker = row(execution.dispatchId, worktree);
+      if (i !== 1) worker.projection.liveness.verdict = 'live';
+      return worker;
+    });
+    records.mockResolvedValue(saved);
+    const initial = await read(page(...live));
+    const cursor = cursorOf(initial);
+    expect(initial).toMatchObject({
+      data: {
+        workers: saved.map(({ taskId, worktree, recordId, execution }) => ({
+          dispatchId: execution.dispatchId,
+          binding: 'verified',
+          taskId,
+          recordId,
+          harness: 'claude-code',
+          worktree,
+          lastReport: null,
+        })),
+        reconciliation: { new: [], missing: [], unverifiable: ['ctx_1'] },
+      },
+    });
+    worktrees.mockReturnValue([{ path: root }, { path: '/linked/5' }]);
+    const newer = row('ctx_6', '/linked/5');
+    newer.projection.liveness.verdict = 'live';
+    const takeover = page(...live.slice(0, 5), newer, row('ctx_7'));
+    expect(await read(takeover, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    const result = await read(takeover);
+    expect(result).toMatchObject({
+      data: {
+        workers: expect.arrayContaining([
+          expect.objectContaining({
+            dispatchId: 'ctx_6',
+            binding: 'unbound',
+            bindingReason: 'missing-spawn-record',
+          }),
+        ]),
+        reconciliation: {
+          new: ['ctx_6', 'ctx_7'],
+          missing: [
+            { dispatchId: 'ctx_5', runId: 'run_one', taskId: 'T105', recordId: 'record-5' },
+          ],
+          unverifiable: ['ctx_1', 'ctx_7'],
+        },
+      },
+    });
+    takeover.result.page.hasMore = true;
+    expect(await read(takeover)).toMatchObject({
+      data: { coverage: 'partial', reconciliation: { missing: null }, recheckCursor: null },
+    });
+  });
+
+  it('rechecks missing assignments and excludes retired, released and foreign workers', async () => {
+    const snapshot = page();
+    const cursor = cursorOf(await read(snapshot));
+    const foreign = record(root, 'ctx_foreign');
+    foreign.execution.launch.projectId = 'other';
+    const old = record(root, 'ctx_old');
+    old.execution.context.runtimeId = 'prior-runtime';
+    records.mockResolvedValue([
+      record(),
+      foreign,
+      old,
+      { ...record(root, 'ctx_retired'), retiredAt: 'then' },
+      { ...record(root, 'ctx_released'), resourceRelease: { dispatchId: 'ctx_released' } },
+    ]);
+    expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    expect(await read(snapshot)).toMatchObject({
+      data: {
+        workers: [],
+        reconciliation: {
+          new: [],
+          missing: [{ dispatchId: 'ctx_one', taskId: 'T123' }],
+          unverifiable: ['ctx_old'],
+        },
+      },
+    });
+  });
+
+  it('rechecks the last report without exposing prose or borrowing another dispatch’s report', async () => {
+    const snapshot = page(row());
+    const saved = record();
+    records.mockResolvedValue([saved]);
+    const cursor = cursorOf(await read(snapshot));
+    const report = {
+      manifestId: 'manifest-1',
+      ingestedAt: '2026-12-24T04:30:00Z',
+      reportText: 'private-report',
+      event: {
+        dispatchId: 'ctx_one',
+        runId: 'run_one',
+        orcaTaskId: 'task_one',
+        runtimeId: 'local-1',
+        outcome: 'succeeded',
+        reportPath: 'private-path',
+        body: 'private-message',
+      },
+    };
+    records.mockResolvedValue([{ ...saved, report }]);
+    expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    const result = await read(snapshot);
+    expect(result).toMatchObject({
+      data: {
+        workers: [
+          {
+            lastReport: {
+              manifestId: report.manifestId,
+              ingestedAt: report.ingestedAt,
+              outcome: 'succeeded',
+            },
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('private');
+    report.event.dispatchId = 'other';
+    expect(await read(snapshot)).toMatchObject({
+      data: { gaps: ['report-mismatch'], workers: [{ lastReport: null }], recheckCursor: null },
+    });
+  });
+
+  it('distinguishes failed reads and conflicting launches from absent mappings', async () => {
+    records.mockRejectedValueOnce(Error('private error'));
+    expect(await read(page(row()))).toMatchObject({
+      data: {
+        workers: [{ binding: 'unbound', bindingReason: 'records-unavailable' }],
+        reconciliation: { new: null, missing: null, unverifiable: ['ctx_one'] },
+        recheckCursor: null,
+      },
+    });
+    const saved = record();
+    saved.execution.runId = 'different-run';
+    records.mockResolvedValue([saved]);
+    expect(await read(page(row()))).toMatchObject({
+      data: {
+        workers: [{ binding: 'unbound', bindingReason: 'spawn-mismatch' }],
+        reconciliation: { new: [], missing: null, unverifiable: ['ctx_one'] },
+        recheckCursor: null,
       },
     });
   });
