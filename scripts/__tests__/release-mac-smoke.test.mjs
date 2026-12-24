@@ -248,9 +248,9 @@ describe('release-mac-smoke (T14250)', () => {
       }).results[0];
     expect(run(100)).toMatchObject({ ok: false, exit: 0 });
     expect(run(100).error).toMatch(/over its 0\.1s budget/);
-    expect(run(60_000)).toMatchObject({ ok: true, error: null });
+    expect(run(60_000)).toMatchObject({ ok: true, error: null, load: expect.any(Number) });
     const firstOpen = SMOKE_STEPS.find((s) => s.argv.join(' ') === 'session status');
-    expect(firstOpen?.budgetMs).toBe(30_000);
+    expect(firstOpen?.budgetMs).toBe(60_000);
   });
 
   it('the sandbox environment takes the session-end snapshot inline (T15548)', () => {

@@ -17,7 +17,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
-import { runBracketedMigrations } from '../../migration-runner.js';
+import { migrationTouchedTables, runBracketedMigrations } from '../../migration-runner.js';
 import {
   captureTableDef,
   finishCaptureFrame,
@@ -87,16 +87,16 @@ function addTask(db: DatabaseSync, id: string): void {
   db.exec('COMMIT');
 }
 
-const metaChash = (db: DatabaseSync, uid: string) =>
+const metaChash = (db: DatabaseSync, uid: string, tbl = 'tasks_tasks') =>
   (
-    db.prepare("SELECT chash FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = ?").get(uid) as
+    db.prepare('SELECT chash FROM _sync_row_meta WHERE tbl = ? AND uid = ?').get(tbl, uid) as
       | { chash: string | null }
       | undefined
   )?.chash;
 
-const liveChash = (db: DatabaseSync, uid: string) => {
-  const def = captureTableDef(db, 'project', 'tasks_tasks');
-  if (!def) throw new Error('fixture: tasks_tasks is not in the sync set');
+const liveChash = (db: DatabaseSync, uid: string, tbl = 'tasks_tasks') => {
+  const def = captureTableDef(db, 'project', tbl);
+  if (!def) throw new Error(`fixture: ${tbl} is not in the sync set`);
   return rowChash(db, 'project', def, uid);
 };
 
@@ -263,6 +263,28 @@ describe('migration backfills re-baseline chash and emit nothing (T12775)', () =
       ),
     ).toEqual(['tasks_tasks']);
     expect(metaChash(db, 'uid-T1')).toBe(liveChash(db, 'uid-T1'));
+  });
+
+  it('re-baselines a table that only references a written row, with no foreign key to it (T15691)', async () => {
+    const db = await store();
+    const tbl = 'brain_task_observations';
+    addTask(db, 'T1');
+    db.exec('BEGIN IMMEDIATE');
+    const frame = openCaptureFrame(db, 'write', 'test');
+    db.exec(`INSERT INTO ${tbl} (observation_id, task_id) VALUES ('O-1', 'T1')`);
+    finishCaptureFrame(db, frame);
+    db.exec('COMMIT');
+    seal(db);
+    const { uid } = db.prepare(`SELECT uid FROM ${tbl}`).get() as { uid: string };
+    const before = metaChash(db, uid, tbl);
+    expect(before).toBe(liveChash(db, uid, tbl));
+
+    // The link's task_id hashes as the task's uid, so its hash moves with it.
+    const sql = "DELETE FROM `tasks_tasks` WHERE `id` = 'T1'";
+    expect(migrationTouchedTables(db, [sql]).rows).not.toContain(tbl);
+    migrate(db, '20991231000014_ref', sql);
+    expect(liveChash(db, uid, tbl)).not.toBe(before);
+    expect(metaChash(db, uid, tbl)).toBe(liveChash(db, uid, tbl));
   });
 
   it('the re-baseline is part of the migration transaction: a throw rolls both back, and the next run redoes both (review-hotfix MED)', async () => {
