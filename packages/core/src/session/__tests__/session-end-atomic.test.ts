@@ -617,6 +617,8 @@ describe('session end mailbox (T15648)', () => {
       error: { ...refused.error, message: expect.stringContaining('nothing proves it is free') },
     });
     expect(await status()).toBe('active');
+    // Enabled again, the end finds the receipt itself.
+    box.receipt = RECEIPT;
     fault.mbx = box.runner;
     expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
   });

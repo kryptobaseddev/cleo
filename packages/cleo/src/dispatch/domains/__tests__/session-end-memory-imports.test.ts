@@ -1,8 +1,8 @@
 /**
  * T13834 / T13847: session end's post-end memory steps run inside a
  * best-effort try, so a bad import specifier would skip them silently. Pin
- * that every specifier the session domain uses for them resolves and exports
- * the helper it calls.
+ * that every specifier session end uses for them, in the session domain or in
+ * core (T15648), resolves and exports the helper it calls.
  *
  * @task T13847
  */
@@ -11,12 +11,19 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const SOURCE = readFileSync(join(__dirname, '..', 'session.ts'), 'utf8');
+const SOURCE = [
+  join(__dirname, '..', 'session.ts'),
+  join(__dirname, '../../../../../core/src/session/engine-ops.ts'),
+]
+  .map((path) => readFileSync(path, 'utf8'))
+  .join('\n');
 
-/** Each `const { name } = await import('specifier')` in the session domain. */
+/** Each `const { name } = await import('specifier')`; core's relative ones by their public path. */
 function dynamicImports(name: string): string[] {
   const re = new RegExp(`const \\{ ${name} \\} = await import\\(\\s*'([^']+)'`, 'g');
-  return [...SOURCE.matchAll(re)].map((m) => m[1] as string);
+  return [...SOURCE.matchAll(re)].map((m) =>
+    (m[1] as string).replace(/^\.\.\//, '@cleocode/core/'),
+  );
 }
 
 describe('session end memory helpers (T13847)', () => {
