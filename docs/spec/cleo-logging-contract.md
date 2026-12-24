@@ -64,7 +64,7 @@ Separate from both stores, the CLI output contract (ADR-086) puts exactly one LA
 | `actor` | TEXT NOT NULL | Actor identity. Column default `'system'`; the dispatch middleware writes `'agent'` when no user id is known |
 | `details_json` | TEXT | JSON-serialized request parameters (redacted column) |
 | `before_json` | TEXT | Pre-operation state snapshot (from `appendLog()`; redacted column) |
-| `after_json` | TEXT | Post-operation state (from `appendLog()`); for a dispatch row with an idempotency key, the response envelope (redacted column) |
+| `after_json` | TEXT | Post-operation state (from `appendLog()`); for a dispatch row, the minimal synced author projection, or the exact redacted response envelope when its idempotency key requires replay |
 | `domain` | TEXT | Dispatch domain (e.g. `'tasks'`, `'session'`, `'memory'`) |
 | `operation` | TEXT | Dispatch operation (e.g. `'add'`, `'complete'`, `'find'`) |
 | `session_id` | TEXT | Active session ID (NULL if no session) |

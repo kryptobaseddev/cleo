@@ -1329,6 +1329,9 @@ export interface Task {
    */
   claim?: TaskClaim;
 
+  /** Last claim generation, retained after release for monotonic re-claims. */
+  claimEpoch?: number;
+
   /**
    * Abort reason when a worker was stopped due to runaway detection (T1658).
    *
@@ -1658,4 +1661,6 @@ export interface TaskClaim {
   claimedAt: string;
   /** ISO-8601 UTC instant the lease lapses unless renewed. */
   leaseExpiresAt: string;
+  /** Monotonic claim generation; zero for claims written before task/v1 epochs. */
+  epoch?: number;
 }

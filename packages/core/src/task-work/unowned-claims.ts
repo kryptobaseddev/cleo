@@ -118,7 +118,7 @@ async function readClaimed(projectRoot: string, accessor: DataAccessor): Promise
     typeof value === 'string' ? value : null;
   return db
     .prepare(
-      `SELECT t.id, t.title, t.status, t.claimed_by_session, t.claimed_by_agent, t.claimed_at, t.lease_expires_at,
+      `SELECT t.id, t.title, t.status, t.claimed_by_session, t.claimed_by_agent, t.claimed_at, t.lease_expires_at, t.claim_epoch,
               s.status AS holder_status,s.started_at,s.ended_at,s.last_activity
        FROM tasks_tasks t LEFT JOIN tasks_sessions s ON s.id=t.claimed_by_session
        WHERE t.claimed_by_session IS NOT NULL AND t.status NOT IN (${terminal.map(() => '?').join(', ')})
@@ -144,6 +144,7 @@ async function readClaimed(projectRoot: string, accessor: DataAccessor): Promise
           claimedByAgent: text(row.claimed_by_agent),
           claimedAt: text(row.claimed_at),
           leaseExpiresAt: text(row.lease_expires_at),
+          claimEpoch: typeof row.claim_epoch === 'number' ? row.claim_epoch : 0,
         }),
       };
     });

@@ -45,13 +45,16 @@
  * @epic T11666
  */
 
+import { createHash } from 'node:crypto';
 import type { CleoRpcHandler, CleoRpcResponse, CleoRpcResponseTooLarge } from './cleo-rpc.js';
 import {
   CLEO_RPC_SESSION_BOUND_OPERATIONS,
   CLEO_RPC_VERSION,
+  type CleoRpcAuth,
   type CleoRpcCaller,
   isCleoRpcKeySourceUnavailable,
 } from './cleo-rpc.js';
+import { TaskV1PendingError, type TaskV1RpcAdapter, type TaskV1RpcReply } from './task-v1.js';
 
 /** Subject prefix every cleo-rpc request carries (`cleo-rpc/v1 tasks.show`). */
 export const CLEO_RPC_SUBJECT_PREFIX = CLEO_RPC_VERSION + ' ';
@@ -119,6 +122,8 @@ export interface CleoRpcInboxHeader {
 export interface CleoRpcOpenedMail {
   /** The decrypted body (the JSON {@link CleoRpcRequest}). */
   body: string;
+  /** The stored signed envelope for task/v1 validation. */
+  envelope?: unknown;
   /** Thread id to reply on, when the transport has one. */
   thread?: string | null;
   /**
@@ -128,6 +133,8 @@ export interface CleoRpcOpenedMail {
    * An adapter must never copy an unverified, sender-asserted value here.
    */
   senderKeyId: string | null;
+  /** The verified envelope sender, or null when the transport cannot attest it. */
+  senderAddress?: string | null;
 }
 
 /** A reply to send. */
@@ -144,6 +151,12 @@ export interface CleoRpcReplyInput {
   body: string;
   /** Stable per request, so a retried reply is delivered once. */
   idempotencyKey: string;
+  /** Signed task/v1 metadata; ordinary RPC replies omit it. */
+  metadata?: Record<string, unknown>;
+  /** Envelope kind override for task/v1. */
+  kind?: string;
+  /** Whether the task result needs a reply. */
+  needsReply?: boolean;
 }
 
 /**
@@ -171,7 +184,8 @@ export type CleoRpcMessageOutcome =
   | 'reply-dropped' // handled, reply refused for good (non-retryable): acked, no reply
   | 'ack-failed' // replied (or dropped), ack failed: retried as ack-only
   | 'open-failed' // could not be opened: left unacked for retry
-  | 'deferred' // key set temporarily unavailable: left unacked, no reply, backoff
+  | 'deferred' // task outcome pending: left unacked, later rows may continue
+  | 'key-deferred' // key set temporarily unavailable: stop the batch and back off
   | 'skipped'; // not cleo-rpc mail: untouched
 
 /** One structured log record. Never carries a body, grant, ticket or token. */
@@ -234,6 +248,8 @@ export interface CleoRpcHostListenerOptions {
   mailbox: CleoRpcListenerMailbox;
   /** The host handler (`createCleoRpcHandler(gateway, …)`). */
   handler: Pick<CleoRpcHandler, 'handle'>;
+  /** Optional task/v1 handler; without it task/v1 mail remains untouched. */
+  taskHandler?: TaskV1RpcAdapter;
   /** Stops the loop; in-flight requests finish first. */
   signal?: AbortSignal;
   /** Idle poll gap; defaults to {@link CLEO_RPC_LISTENER_DEFAULT_POLL_MS} (min 50 ms). */
@@ -282,6 +298,11 @@ export function isCleoRpcRequestHeader(
     typeof row.from === 'string' &&
     acceptSender(row.from)
   );
+}
+
+/** True when an inbox row uses the AgentMBX task/v1 intent shape. */
+export function isTaskV1RequestHeader(row: CleoRpcInboxHeader): boolean {
+  return row.kind === 'request' && row.subject.startsWith('task/v1 ');
 }
 
 /** A short, single-line, length-capped description of an error (no stack). */
@@ -358,8 +379,8 @@ export function cleoRpcResponseTooLarge(
 /**
  * True when a reply failure is permanent: the transport refused the body
  * itself (agentmbx "body must be a string of at most N bytes" / "body is over
- * N KB"), so resending the same reply can never succeed. Anything else is
- * treated as transient and retried on a later poll.
+ * N KB"), so resending the same reply can never succeed. Other failures are
+ * transient; the listener handles an idempotent duplicate as already sent.
  *
  * @param err - What `mailbox.reply` threw.
  * @returns Whether the reply should be dropped (and the request acked).
@@ -369,22 +390,26 @@ export function isNonRetryableReplyError(err: unknown): boolean {
   return /\bbody (?:must be a string of at most|is over|over) \d+/i.test(msg);
 }
 
+function duplicateReplyId(err: unknown): string | null {
+  if (typeof err !== 'object' || err === null || !('code' in err) || !('id' in err)) return null;
+  return err.code === 'IDEMPOTENT_DUPLICATE' && typeof err.id === 'string' && err.id.length > 0
+    ? err.id
+    : null;
+}
+
 /**
  * Start the host listener loop.
  *
  * Delivery is AT-LEAST-ONCE (PR #3107 review N3). A request is acked only
  * after its reply was accepted, so a crash, kill or lost ack between dispatch
  * and ack makes the next poll (or the next process) handle the same mail
- * again. Within one process the handler's idempotency cache replays the
- * original result for a mutation that carries `idempotency_key`, and a
- * single-use grant / confirm-ticket `jti` is refused if presented twice. Both
- * caches are IN MEMORY: after a restart a redelivered mutation runs again
- * (with `idempotency_key` or not) as long as its grant or ticket is still
- * unexpired (5 minutes at most), and a spent jti is accepted once more.
- * Callers that need exactly-once effects must use idempotent operations or
- * check state with a read tool before retrying (Nexus already tells agents
- * this on a timeout). Replies carry a stable per-request idempotency key, so a
- * retried reply is delivered once by AgentMBX.
+ * again. The handler's idempotency cache replays the original result for a
+ * mutation that carries `idempotency_key`, and a single-use grant or
+ * confirm-ticket `jti` is refused if presented twice. The host listener wires
+ * durable grant and result stores so a restart replays or recovers the
+ * original outcome without dispatching the mutation again. Replies carry a
+ * stable per-request idempotency key, so a retried reply is delivered once by
+ * AgentMBX.
  *
  * Backoff: transient `list` errors and batches that make no progress (every
  * row failed or was deferred) sleep with exponential backoff up to
@@ -517,14 +542,42 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         envelope = null;
       }
     }
+    const senderAddress =
+      typeof opened.senderAddress === 'string' && opened.senderAddress.length > 0
+        ? opened.senderAddress
+        : null;
     const senderKeyId =
-      typeof opened.senderKeyId === 'string' && opened.senderKeyId.length > 0
+      senderAddress !== null &&
+      typeof opened.senderKeyId === 'string' &&
+      opened.senderKeyId.length > 0
         ? opened.senderKeyId
         : '';
-    let res: CleoRpcResponse;
+    const taskHandler =
+      opts.taskHandler && isTaskV1RequestHeader(row) ? opts.taskHandler : undefined;
+    let taskReply: TaskV1RpcReply | null = null;
+    let res: CleoRpcResponse | null = null;
     try {
-      res = await handler.handle(envelope, { senderKeyId });
+      if (taskHandler) {
+        taskReply = await taskHandler.handle({
+          envelope: opened.envelope,
+          body,
+          auth: {
+            senderKeyId,
+            ...(senderAddress !== null ? { senderAddress } : {}),
+          },
+        });
+      } else {
+        res = await handler.handle(envelope, {
+          senderKeyId,
+          ...(senderAddress !== null ? { senderAddress } : {}),
+        });
+      }
     } catch (err) {
+      if (err instanceof TaskV1PendingError) {
+        stats.deferred += 1;
+        log({ level: 'info', event: 'rpc.task-pending', mailId: row.id });
+        return 'deferred';
+      }
       if (isCleoRpcKeySourceUnavailable(err)) {
         // Not an untrusted sender: the keys that decide it are unavailable.
         // Leave the mail unacked, send nothing, and let the loop back off.
@@ -535,7 +588,7 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           mailId: row.id,
           error: describeListenerError(err),
         });
-        return 'deferred';
+        return 'key-deferred';
       }
       // The handler never throws for caller input; a throw is a host fault.
       // Leave the mail unacked so a later poll retries it.
@@ -548,14 +601,26 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       });
       return 'open-failed';
     }
-    const base = {
-      mailId: row.id,
-      rpcId: res.rpc_id,
-      status: res.status,
-      ...('tool' in res && typeof res.tool === 'string' ? { tool: res.tool } : {}),
-      ...('reason' in res && typeof res.reason === 'string' ? { reason: res.reason } : {}),
-    };
-    if (res.rpc_id === null) {
+    const base = taskHandler
+      ? {
+          mailId: row.id,
+          rpcId: row.id,
+          status: taskReply?.metadata.task.stage ?? 'refused',
+          tool: taskReply ? `task.${taskReply.metadata.task.op}` : 'task',
+          ...(taskReply?.metadata.task.code ? { reason: taskReply.metadata.task.code } : {}),
+        }
+      : {
+          mailId: row.id,
+          rpcId: res!.rpc_id,
+          status: res!.status,
+          ...('tool' in res! && typeof res!.tool === 'string' ? { tool: res!.tool } : {}),
+          ...('reason' in res! && typeof res!.reason === 'string' ? { reason: res!.reason } : {}),
+        };
+    if (
+      taskHandler
+        ? taskReply === null
+        : res!.rpc_id === null || ('reason' in res! && res!.reason === 'unauthenticated-sender')
+    ) {
       // Unauthenticated sender or unparseable envelope: nothing to correlate a
       // reply with, and replying would reflect forged mail. Ack and drop.
       try {
@@ -570,27 +635,49 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       log({ level: 'warn', event: 'rpc.dropped', ...base, durationMs: now() - started });
       return 'dropped';
     }
-    let out: CleoRpcResponse = res;
-    let replyBody = JSON.stringify(res);
+    let out = res;
+    let replyBody = taskHandler ? taskReply!.body : JSON.stringify(res);
     const bytes = Buffer.byteLength(replyBody, 'utf8');
-    if (bytes > CLEO_RPC_LISTENER_MAX_BODY_BYTES) {
+    if (!taskHandler && bytes > CLEO_RPC_LISTENER_MAX_BODY_BYTES) {
       // The relay refuses it for good; retrying would block the batch forever (T14886).
-      out = cleoRpcResponseTooLarge({ ...res, rpc_id: res.rpc_id }, bytes);
+      out = cleoRpcResponseTooLarge({ ...res!, rpc_id: res!.rpc_id! }, bytes);
       replyBody = JSON.stringify(out);
       stats.oversizedReplies += 1;
       log({ level: 'warn', event: 'rpc.reply-oversized', ...base, responseBytes: bytes });
     }
     try {
-      await mailbox.reply({
+      const sentReply = await mailbox.reply({
         to: row.from,
         inReplyTo: row.id,
         thread: opened.thread ?? null,
-        subject: replySubject(out),
+        subject: taskHandler ? taskReply!.subject : replySubject(out!),
         body: replyBody,
-        idempotencyKey: 'cleo-rpc-reply:' + row.id,
+        idempotencyKey: taskHandler ? taskReply!.idempotencyKey : 'cleo-rpc-reply:' + row.id,
+        ...(taskHandler
+          ? {
+              metadata: taskReply!.metadata,
+              kind: taskReply!.kind,
+              needsReply: taskReply!.needsReply,
+            }
+          : {}),
       });
+      if (taskHandler) await taskHandler.markSent?.(taskReply!, sentReply.id);
     } catch (err) {
-      if (isNonRetryableReplyError(err)) {
+      const duplicateId = duplicateReplyId(err);
+      if (duplicateId !== null) {
+        try {
+          if (taskHandler) await taskHandler.markSent?.(taskReply!, duplicateId);
+        } catch (markErr) {
+          stats.replyFailures += 1;
+          log({
+            level: 'warn',
+            event: 'rpc.reply-failed',
+            ...base,
+            error: describeListenerError(markErr),
+          });
+          return 'reply-failed';
+        }
+      } else if (isNonRetryableReplyError(err)) {
         // Resending cannot succeed: ack so the request never stalls the inbox.
         stats.replyDropped += 1;
         log({
@@ -613,10 +700,16 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           return 'ack-failed';
         }
         return 'reply-dropped';
+      } else {
+        stats.replyFailures += 1;
+        log({
+          level: 'warn',
+          event: 'rpc.reply-failed',
+          ...base,
+          error: describeListenerError(err),
+        });
+        return 'reply-failed';
       }
-      stats.replyFailures += 1;
-      log({ level: 'warn', event: 'rpc.reply-failed', ...base, error: describeListenerError(err) });
-      return 'reply-failed';
     }
     try {
       await mailbox.ack(row.id);
@@ -638,7 +731,7 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
    * later poll (PR #3107 review N5).
    *
    * @returns `progressed`: rows that completed (replied, dropped or ack-retried);
-   *   `deferred`: rows left unacked for a key-source outage.
+   *   `deferred`: rows left unacked for a pending task outcome or key-source outage.
    */
   const drain = async (
     rows: CleoRpcInboxHeader[],
@@ -646,15 +739,19 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
     let next = 0;
     let progressed = 0;
     let deferred = 0;
+    let keyDeferred = 0;
     const worker = async (): Promise<void> => {
-      while (next < rows.length && !signal?.aborted && deferred === 0) {
+      while (next < rows.length && !signal?.aborted && keyDeferred === 0) {
         const row = rows[next++];
         if (!row) continue;
         try {
           const outcome = await processOne(row);
           if (outcome === 'replied' || outcome === 'dropped' || outcome === 'reply-dropped') {
             progressed += 1;
-          } else if (outcome === 'deferred') deferred += 1;
+          } else if (outcome === 'deferred' || outcome === 'key-deferred') {
+            deferred += 1;
+            if (outcome === 'key-deferred') keyDeferred += 1;
+          }
         } finally {
           inFlight.delete(row.id);
         }
@@ -688,7 +785,10 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           for (const row of list) {
             if (!row || typeof row.id !== 'string' || inFlight.has(row.id)) continue;
             if (work.some((w) => w.id === row.id)) continue;
-            if (!isCleoRpcRequestHeader(row, accept)) {
+            if (
+              !(opts.taskHandler && isTaskV1RequestHeader(row)) &&
+              !isCleoRpcRequestHeader(row, accept)
+            ) {
               if (!skippedIds.has(row.id)) {
                 if (skippedIds.size >= 450) skippedIds.clear();
                 skippedIds.add(row.id);
@@ -751,8 +851,8 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
 
 /** Options for {@link createCleoRpcSessionResolver}. */
 export interface CleoRpcSessionResolverOptions {
-  /** Creates a live host session for a remote caller and returns its id. */
-  createSession: (caller: CleoRpcCaller) => Promise<string>;
+  /** Creates a live host session for a verified remote caller and returns its id. */
+  createSession: (caller: CleoRpcCaller, auth?: CleoRpcAuth) => Promise<string>;
   /** Ends a session created here (on {@link CleoRpcSessionResolver.endAll}). */
   endSession?: (sessionId: string) => Promise<void>;
   /** Liveness check for a cached id; an ended session is recreated. */
@@ -770,20 +870,38 @@ export interface CleoRpcSessionResolverOptions {
 /** A per-caller session resolver for `CleoRpcHandlerOptions.resolveSession`. */
 export interface CleoRpcSessionResolver {
   /** Plug into `CleoRpcHandlerOptions.resolveSession`. Throws when creation fails (the handler fails closed). */
-  resolveSession(caller: CleoRpcCaller, op: string): Promise<string | null>;
+  resolveSession(caller: CleoRpcCaller, op: string, auth?: CleoRpcAuth): Promise<string | null>;
   /** Live caller key → session id entries. */
   sessions(): ReadonlyMap<string, string>;
   /** End every session this resolver created (graceful shutdown). */
   endAll(): Promise<void>;
 }
 
-/** The stable key of one remote caller: `org/project/agent_label`. */
-export function cleoRpcCallerKey(caller: CleoRpcCaller): string {
-  return [caller.org_id, caller.project_id, caller.agent_label].join('/');
+/** The stable key of one remote caller, including its verified transport identity when present. */
+export function cleoRpcCallerKey(caller: CleoRpcCaller, auth?: CleoRpcAuth): string {
+  return [
+    caller.org_id,
+    caller.project_id,
+    auth?.senderKeyId ?? '',
+    auth?.senderAddress ?? '',
+    caller.agent_label,
+  ].join('\u0000');
+}
+
+/** A restart-stable, remote-only session id derived from the verified caller identity. */
+export function cleoRpcSessionId(caller: CleoRpcCaller, auth: CleoRpcAuth): string {
+  if (!auth.senderKeyId || !auth.senderAddress) {
+    throw new TypeError('cleoRpcSessionId requires a verified sender key and address');
+  }
+  const digest = createHash('sha256')
+    .update(cleoRpcCallerKey(caller, auth))
+    .digest('hex')
+    .slice(0, 24);
+  return `ses_cleo_rpc_${digest}`;
 }
 
 /**
- * One host CLEO session per remote caller (`org/project/agent_label`),
+ * One host CLEO session per remote caller and verified transport identity,
  * created on the first op that needs one and reused after. Concurrent first
  * calls share one creation. Nothing here reads `CLEO_SESSION_ID` or the
  * terminal binding: a remote caller never acts as the host's own session.
@@ -804,11 +922,11 @@ export function createCleoRpcSessionResolver(
   const pending = new Map<string, Promise<string>>();
   const created = new Set<string>();
 
-  const create = (key: string, caller: CleoRpcCaller): Promise<string> => {
+  const create = (key: string, caller: CleoRpcCaller, auth?: CleoRpcAuth): Promise<string> => {
     const running = pending.get(key);
     if (running) return running;
     const p = (async () => {
-      const id = await opts.createSession(caller);
+      const id = await opts.createSession(caller, auth);
       if (typeof id !== 'string' || id.trim().length === 0) {
         throw new Error('createSession returned no session id');
       }
@@ -821,15 +939,19 @@ export function createCleoRpcSessionResolver(
   };
 
   return {
-    async resolveSession(caller: CleoRpcCaller, op: string): Promise<string | null> {
-      const key = cleoRpcCallerKey(caller);
+    async resolveSession(
+      caller: CleoRpcCaller,
+      op: string,
+      auth?: CleoRpcAuth,
+    ): Promise<string | null> {
+      const key = cleoRpcCallerKey(caller, auth);
       const cached = live.get(key);
       if (cached !== undefined) {
         if (!opts.isSessionLive || (await opts.isSessionLive(cached))) return cached;
         live.delete(key);
       }
       if (!creates(op)) return pending.has(key) ? (pending.get(key) ?? null) : null;
-      return create(key, caller);
+      return create(key, caller, auth);
     },
     sessions: () => new Map(live),
     async endAll(): Promise<void> {

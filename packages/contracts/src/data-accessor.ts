@@ -194,6 +194,8 @@ export interface TaskFieldUpdates {
   claimedAt?: string | null;
   /** ISO-8601 UTC instant the lease lapses unless renewed (T12502). */
   leaseExpiresAt?: string | null;
+  /** Monotonic claim generation, incremented on acquire, take-over and force. */
+  claimEpoch?: number;
 }
 
 /**
@@ -351,6 +353,8 @@ export interface TaskAuditLogRow {
 export interface TaskWriteGuard {
   /** Version the caller read; the write fails with `E_CONFLICT` if the row moved on. */
   expectedUpdatedAt?: string;
+  /** Retained claim generation the caller read; a mismatch fails with `E_TASK_CLAIMED`. */
+  expectedEpoch?: number;
   /**
    * The task as the caller read it. Used only to build the conflict summary:
    * on `E_CONFLICT`, the fields whose stored value differs from this snapshot
@@ -404,6 +408,8 @@ export interface TaskClaimGuard {
    * different named agent is not the caller's own.
    */
   agentId?: string | null;
+  /** Reject the write when the stored claim generation differs. */
+  expectedEpoch?: number;
 }
 
 /**
@@ -416,6 +422,8 @@ export interface TaskClaimGeneration {
   sessionId: string;
   /** The lease expiry that was read (ISO-8601 UTC). */
   leaseExpiresAt: string;
+  /** The claim generation that was read, when epochs are supported. */
+  epoch?: number;
 }
 
 /**
@@ -434,6 +442,10 @@ export interface TaskClaimRequest {
   now?: string;
   /** A session whose live lease `acquire` may take over (spawn hand-off). */
   handoffFrom?: string | null;
+  /** Reject the claim when its stored generation differs. */
+  expectedEpoch?: number;
+  /** Optional progress note appended atomically with the claim renewal. */
+  note?: string;
 }
 
 /**
@@ -1052,7 +1064,14 @@ export interface DataAccessor {
    */
   unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
+    release: {
+      sessionId: string | null;
+      force?: boolean;
+      expect?: TaskClaimGeneration;
+      reserveFor?: string;
+      reserveUntil?: string;
+      note?: string;
+    },
   ): Promise<boolean>;
 
   /**

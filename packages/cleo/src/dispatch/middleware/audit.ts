@@ -23,6 +23,49 @@ import type { DispatchNext, DispatchRequest, DispatchResponse, Middleware } from
 
 const log = getLogger('audit');
 
+function dispatchAuditResponse(
+  entry: AuditEntry,
+  response: DispatchResponse,
+): Record<string, unknown> {
+  if (typeof entry.params['idempotencyKey'] === 'string') {
+    return {
+      success: response.success,
+      ...(response.data !== undefined ? { data: response.data } : {}),
+      ...(response.page !== undefined ? { page: response.page } : {}),
+      ...(response.partial !== undefined ? { partial: response.partial } : {}),
+      ...(response.error !== undefined ? { error: response.error } : {}),
+    };
+  }
+  const data =
+    typeof response.data === 'object' && response.data !== null && !Array.isArray(response.data)
+      ? (response.data as Record<string, unknown>)
+      : null;
+  const nested = [data?.claim, data?.task]
+    .flatMap((value) => {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) return [];
+      const record = value as Record<string, unknown>;
+      return [
+        record,
+        ...(typeof record.claim === 'object' && record.claim !== null ? [record.claim] : []),
+      ];
+    })
+    .filter(
+      (value): value is Record<string, unknown> => typeof value === 'object' && value !== null,
+    );
+  const candidates = data ? [data, ...nested] : nested;
+  const identity = (key: 'sessionId' | 'agentId'): string | undefined =>
+    candidates
+      .map((value) => value[key])
+      .find((value): value is string => typeof value === 'string' && value !== '');
+  const sessionId = identity('sessionId');
+  const agentId = identity('agentId');
+  return {
+    success: response.success,
+    ...(sessionId ? { sessionId } : {}),
+    ...(agentId ? { agentId } : {}),
+  };
+}
+
 /** Cached project hash — read once from project-info.json (immutable at runtime). */
 let cachedProjectHash: string | null | undefined;
 function resolveProjectHash(): string | null {
@@ -134,18 +177,9 @@ async function writeToSqlite(
       source: entry.metadata.source,
       gateway: entry.metadata.gateway ?? null,
       errorMessage: entry.error ? redactJsonText(entry.error) : null,
-      afterJson:
-        typeof entry.params['idempotencyKey'] === 'string' && response
-          ? redactJsonText(
-              JSON.stringify({
-                success: response.success,
-                ...(response.data !== undefined ? { data: response.data } : {}),
-                ...(response.page !== undefined ? { page: response.page } : {}),
-                ...(response.partial !== undefined ? { partial: response.partial } : {}),
-                ...(response.error !== undefined ? { error: response.error } : {}),
-              }),
-            )
-          : null,
+      afterJson: response
+        ? redactJsonText(JSON.stringify(dispatchAuditResponse(entry, response)))
+        : null,
       // Project correlation (T5337)
       projectHash: resolveProjectHash(),
     };
@@ -194,7 +228,10 @@ export function createAudit(): Middleware {
     // T15383: redact secret-bearing params (password, token, secret, keyMaterial,
     // ownerCaller, etc.) through the shared redaction helper BEFORE creating the
     // audit entry, Pino log, or SQLite tasks_audit_log row (even on failure).
-    const safeParams = redactAuditParams(req.params || {});
+    const safeParams = redactAuditParams({
+      ...(req.idempotencyKey === undefined ? {} : { idempotencyKey: req.idempotencyKey }),
+      ...(req.params || {}),
+    });
     const safeError = response.error?.message ? redactJsonText(response.error.message) : undefined;
     const entry: AuditEntry = {
       timestamp: new Date().toISOString(),
