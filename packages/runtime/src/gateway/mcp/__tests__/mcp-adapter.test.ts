@@ -184,6 +184,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
       'limit',
       'mbx',
       'prs',
+      'resume',
       'state',
       'workers',
     ]);

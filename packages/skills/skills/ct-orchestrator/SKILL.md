@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.40.0
+  version: 4.41.0
   tier: core
   install: harness
   covers:
@@ -652,7 +652,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 | `cleo done --from-merge <pr> --dry-run` | Check a PR's `Closes:`/`Refs:` lines before merge |
 | `cleo release cut v2026.MM.N --dry-run` | Preview a release; drop `--dry-run` to tag and publish |
 | `cleo manifest list --filter pending` | Followup items |
-| `cleo resume` | Whole board with each in-flight task's latest intent, wait and decisions (no handoff doc needed) |
+| `cleo resume --board` | Whole board with each in-flight task's latest intent, wait and decisions (no handoff doc needed) |
 
 ## Evidence-Based Completion (ADR-051 / T832)
 

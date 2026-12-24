@@ -63,7 +63,7 @@ export const claimCommand = defineCommand({
       if (!orphan) {
         cliError('cleo claim adopt needs the orphaned session id', 6, {
           name: 'E_VALIDATION',
-          fix: 'cleo resume (data.orphans[].adopt names the command)',
+          fix: 'cleo resume --board (data.orphans[].adopt names the command)',
         });
         process.exitCode = 6;
         return;

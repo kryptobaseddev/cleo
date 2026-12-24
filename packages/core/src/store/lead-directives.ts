@@ -17,7 +17,7 @@ import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
 import { redactContent } from '../memory/redaction.js';
 import { isSessionHold } from '../sessions/handoff.js';
-import { checkpointInstructions } from '../sessions/resume-lead.js';
+import { checkpointInstructions, newestLeadHandoff } from '../sessions/resume-lead.js';
 import { safeParseJson } from './parsers.js';
 import { mintedRowUid, parseStoreTimestamp } from './row-identity.js';
 import { getDb, getNativeTasksDb } from './sqlite.js';
@@ -426,6 +426,7 @@ function extractTaskHolds(
   // An older writer may have left an unprocessed prefix. Never credit the
   // current agent with a STOP they merely carried forward.
   const prior = safeParseJson<readonly string[]>(previous);
+  const checkpoint = newestLeadHandoff(task.id, notes);
   const seen = new Map<string, number>();
   let complete = true;
   for (const [i, note] of notes.entries()) {
@@ -471,6 +472,20 @@ function extractTaskHolds(
         Number.isFinite(date) ? date : 0,
         id,
       );
+      // A validated checkpoint explicitly naming this root closes only
+      // earlier occurrences on this same task. Ordinary notes never do.
+      if (checkpoint && i + 1 < checkpoint.noteNumber) {
+        const stampedAt = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: /.exec(checkpoint.note)?.[1];
+        const at = stampedAt ? Date.parse(stampedAt.replace(' ', 'T') + 'Z') : date;
+        insert(
+          tx,
+          { sessionId: null, agent: null },
+          { kind: 'retire', taskId: task.id, supersedes: id },
+          { reason: 'Superseded by the typed checkpoint on ' + task.id + ' at note ' + checkpoint.noteNumber },
+          Number.isFinite(at) ? at : 0,
+          mintedRowUid('project', 'tasks_lead_records', ['task-checkpoint', id], task.createdAt),
+        );
+      }
     }
   }
   return complete;
