@@ -45,6 +45,9 @@ const prohibitions = [
   /(?:^|[.:;!?\n])[^\p{L}\n]*(?:never|no|not)\s+(?:\p{L}+\s+)?(?:merg|start|complet|clos|ship|releas|publish|deploy|push|land|dispatch|delet|restart)(?:e|es|s|ing|ion|ions|ment)?\b/iu,
 ];
 
+/** The stamp `cleo update --note` puts before a note. */
+const noteStamp = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /;
+
 /**
  * Whether a task note or criterion is known to state a hold or a blocker. False
  * proves nothing: a hold can be worded in ways no rule here knows. The shared
@@ -55,37 +58,51 @@ const prohibitions = [
  * @returns True when the lead view must keep the text verbatim.
  */
 export function isLeadHoldNote(note: string): boolean {
-  const text = note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
+  const text = note.replace(noteStamp, '');
   return (
     isSessionHold(text) || [...prohibitions, ...looseHolds, blocker].some((rule) => rule.test(text))
   );
 }
 
-/** Rows of an unbounded list a lead view prints: progress notes, ready tasks, plain criteria. */
+/** Rows of an unbounded list a lead view prints whole: notes, ready tasks, plain criteria. */
 const LEAD_ROWS = 5;
 
-/** The marker a writer opens a note with to say it holds nothing: `Progress: CI is green`. */
-const progressMark = /^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: )?Progress:/;
+/** Characters of an older note's first line that a lead view lists. */
+const FIRST_LINE_CHARS = 80;
 
 /**
- * Count a note only when its writer marked it as progress and no hold rule
- * disagrees, and then only past the newest {@link LEAD_ROWS} of those. No list of
- * phrases can recognise every hold ("no clearance to restart"), so an unmarked
- * note always prints in full.
+ * The newest {@link LEAD_ROWS} notes and every note known to state a hold, whole.
+ * No rule recognises every hold ("no clearance to restart"), so each other note is
+ * listed by its number and first line, never only counted, and the view says it is
+ * partial. The number is the `--before-note` that reads the note.
  */
-function leadNotes(notes: unknown) {
+function leadNotes(notes: unknown, id: unknown, fullView: string): Row {
   if (!Array.isArray(notes)) return {};
-  const isProgress = (note: unknown) =>
-    progressMark.test(String(note)) && !isLeadHoldNote(String(note));
-  let excess = notes.filter(isProgress).length - LEAD_ROWS;
-  const older: unknown[] = [];
-  const recentNotes: unknown[] = [];
-  for (const note of notes) (isProgress(note) && excess-- > 0 ? older : recentNotes).push(note);
+  const whole = (note: unknown, index: number) =>
+    index >= notes.length - LEAD_ROWS || isLeadHoldNote(String(note));
+  const recentNotes = notes.filter(whole);
+  const older = notes.flatMap((note, index) =>
+    whole(note, index) ? [] : [{ number: index + 1, text: String(note) }],
+  );
+  const last = older.at(-1);
+  if (!last) return { recentNotes };
   return {
     recentNotes,
-    ...(older.length > 0 && {
-      progressNotes: { count: older.length, bytes: projectionFieldBytes(older) },
-    }),
+    notesState: 'partial',
+    olderNotes: {
+      count: older.length,
+      bytes: projectionFieldBytes(older.map(({ text }) => text)),
+      read: id
+        ? `cleo show ${id} --recent-notes ${Math.min(20, last.number)} --before-note ${last.number} --field /data/task/notePage`
+        : fullView,
+      firstLines: Object.fromEntries(
+        older.map(({ number, text }) => {
+          const line = text.replace(noteStamp, '').trimStart().split('\n', 1)[0] ?? '';
+          const short = [...line].slice(0, FIRST_LINE_CHARS).join('');
+          return [number, short === line ? line : `${short}…`];
+        }),
+      ),
+    },
   };
 }
 
@@ -255,7 +272,7 @@ export function compactLeadRead(data: unknown, operation: string, fullView: stri
       knowledgeHealth: health,
       blockers,
       ...leadWave(data.readyWave, fullView),
-      ...leadNotes(data.recentNotes),
+      ...leadNotes(data.recentNotes, isRecord(data.identity) && data.identity.id, fullView),
       _truncated: data._truncated,
       _truncatedFields: data._truncatedFields,
       fullView,

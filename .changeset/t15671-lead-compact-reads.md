@@ -13,10 +13,10 @@ their output.
   repeats the same filters with `--limit 0 --verbose`.
 - `cleo show` prints every acceptance criterion recognised as a hold and five
   others; `moreAcceptance` counts the rest and names the `--full` command.
-- `cleo focus` keeps blockers, five ready tasks (`moreReady` counts the rest)
-  and every task note in full. Only notes that open with `Progress:` and state no
-  hold are paged: the newest five print, `progressNotes` counts the older ones
-  and `--full` prints every note.
+- `cleo focus` keeps blockers, five ready tasks (`moreReady` counts the rest),
+  the newest five task notes and every note recognised as a hold, in full. Each
+  other note is listed by its number and first line, `notesState` says `partial`
+  and `olderNotes.read` is the command that prints them.
 - `_withheld` in these views names withheld prose and sums the rest under `*`.
 - `cleo orchestrate status` lists live workers and a stopped count; `--all`
   prints the stopped ones.
