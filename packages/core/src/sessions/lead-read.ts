@@ -46,12 +46,13 @@ const prohibitions = [
 ];
 
 /**
- * Whether a task note states a hold in any form, or a blocker. The shared
+ * Whether a task note or criterion is known to state a hold or a blocker. False
+ * proves nothing: a hold can be worded in ways no rule here knows. The shared
  * {@link isSessionHold} reads the note without its UTC stamp, which would
  * otherwise open the first sentence.
  *
- * @param note - One stored task note, stamp included.
- * @returns True when the lead view must keep the note verbatim.
+ * @param note - One stored task note, stamp included, or one criterion.
+ * @returns True when the lead view must keep the text verbatim.
  */
 export function isLeadHoldNote(note: string): boolean {
   const text = note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
@@ -60,24 +61,36 @@ export function isLeadHoldNote(note: string): boolean {
   );
 }
 
-/** Keep every hold and blocker note verbatim; count the ordinary ones. */
+/** Rows of an unbounded list a lead view prints: progress notes, ready tasks, plain criteria. */
+const LEAD_ROWS = 5;
+
+/** The marker a writer opens a note with to say it holds nothing: `Progress: CI is green`. */
+const progressMark = /^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: )?Progress:/;
+
+/**
+ * Count a note only when its writer marked it as progress and no hold rule
+ * disagrees, and then only past the newest {@link LEAD_ROWS} of those. No list of
+ * phrases can recognise every hold ("no clearance to restart"), so an unmarked
+ * note always prints in full.
+ */
 function leadNotes(notes: unknown) {
   if (!Array.isArray(notes)) return {};
-  const holds = notes.filter((note) => isLeadHoldNote(String(note)));
-  const ordinary = notes.filter((note) => !holds.includes(note));
+  const isProgress = (note: unknown) =>
+    progressMark.test(String(note)) && !isLeadHoldNote(String(note));
+  let excess = notes.filter(isProgress).length - LEAD_ROWS;
+  const older: unknown[] = [];
+  const recentNotes: unknown[] = [];
+  for (const note of notes) (isProgress(note) && excess-- > 0 ? older : recentNotes).push(note);
   return {
-    recentNotes: holds,
-    ...(ordinary.length > 0 && {
-      ordinaryNotes: { count: ordinary.length, bytes: projectionFieldBytes(ordinary) },
+    recentNotes,
+    ...(older.length > 0 && {
+      progressNotes: { count: older.length, bytes: projectionFieldBytes(older) },
     }),
   };
 }
 
-/** Rows of an unbounded list a lead view prints: ready tasks, and criteria without a hold. */
-const LEAD_ROWS = 5;
-
 /**
- * Every criterion that states a hold, in full, plus the first
+ * Every criterion {@link isLeadHoldNote} recognises as a hold, in full, plus the first
  * {@link LEAD_ROWS} others, keyed by alias; the rest as a count, their size
  * and the exact command that prints them.
  */

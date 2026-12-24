@@ -11,11 +11,12 @@ their output.
 
 - `cleo find` and `cleo list` return five rows by default. `data.fullView`
   repeats the same filters with `--limit 0 --verbose`.
-- `cleo show` prints every acceptance criterion that states a hold and five
+- `cleo show` prints every acceptance criterion recognised as a hold and five
   others; `moreAcceptance` counts the rest and names the `--full` command.
-- `cleo focus` keeps blockers, five ready tasks and every note that states a
-  hold, a "do not merge" or a blocker verbatim, however old. `moreReady` and
-  `ordinaryNotes` count the rest, and `--full` prints every note.
+- `cleo focus` keeps blockers, five ready tasks (`moreReady` counts the rest)
+  and every task note in full. Only notes that open with `Progress:` and state no
+  hold are paged: the newest five print, `progressNotes` counts the older ones
+  and `--full` prints every note.
 - `_withheld` in these views names withheld prose and sums the rest under `*`.
 - `cleo orchestrate status` lists live workers and a stopped count; `--all`
   prints the stopped ones.

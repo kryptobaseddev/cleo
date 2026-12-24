@@ -388,19 +388,22 @@ describe('lead CLI defaults (T15671)', () => {
     expect((await read()).data).toEqual(data);
   });
 
-  it('keeps every hold and blocker note and the ready wave on lead focus', async () => {
+  it('keeps every unmarked note and the ready wave on lead focus', async () => {
     process.argv = ['node', 'cleo', 'focus', 'T9922'];
     const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
     const stamp = '2026-12-24 05:00:00 UTC: ';
-    const holds = [
+    const unmarked = [
+      // Real T15098 notes that no hold rule recognises (review ctx_9e710b6f1121).
+      'no clearance to restart',
+      'Wait for #3507 before rebasing and publishing',
+      'Axiom PR freeze retained',
       'STOP: do not merge PR 77',
-      'HOLD T3',
-      'Reviewed. Hold all actions.',
-      'waiting: BLOCKED on T4',
-      '⛔ __stop__ shipping',
-      '{"leadHandoff":{"savedNextAction":"x","blockers":["owner approval"]}}',
+      'CI is green',
+      'Made progress: 3 of 5 done',
+      '{"leadHandoff":{"savedNextAction":"x","blockers":[]}}',
     ].map((note) => stamp + note);
-    const ordinary = ['CI is green', '{"leadHandoff":{"blockers":[]}}'].map((n) => stamp + n);
+    // Two equal notes: position decides which one is older, never the text.
+    const progress = [1, 1, 2, 3, 4, 5, 6].map((n) => `${stamp}Progress: step ${n} done`);
     const readyWave = [
       { id: 'T5', title: 'Next', priority: 'high', depends: ['T1'] },
       { id: 'T6', title: 'Free', priority: 'high' },
@@ -414,15 +417,15 @@ describe('lead CLI defaults (T15671)', () => {
             brainContext: 'long '.repeat(5000),
             blockers: [],
             readyWave: readyWave.map((row) => ({ depends: [], ...row })),
-            recentNotes: [...holds, ...ordinary],
+            recentNotes: [...progress, ...unmarked],
           }),
         ),
       );
     const { data } = await read();
     expect(data).toMatchObject({
       readyWave,
-      recentNotes: holds,
-      ordinaryNotes: { count: 2, bytes: expect.any(Number) },
+      recentNotes: [...progress.slice(2), ...unmarked],
+      progressNotes: { count: 2, bytes: Buffer.byteLength(JSON.stringify(progress.slice(0, 2))) },
       fullView: 'cleo focus T9922 --full',
       _withheld: { brainContext: 25000 },
     });
@@ -455,19 +458,24 @@ describe('lead CLI defaults (T15671)', () => {
     'Continue T4061 hold',
     'No manual re-run. Holding new PRs.',
     'Rollout held until the owner answers',
-  ])('keeps this hold or blocker form on lead focus: %s', async (text) => {
+  ])('never counts a note marked as progress that states a hold: %s', async (text) => {
     process.argv = ['node', 'cleo', 'focus', 'T9922'];
     const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
-    const note = `2026-12-24 05:00:00 UTC: ${text}`;
+    const stamp = '2026-12-24 05:00:00 UTC: Progress: ';
+    const note = stamp + text;
     const ordinary = [
       'CI is green',
       'unblocked T7, stop-gap fix landed, hold music fixed',
       'Do not infer a release from this. It never merged.',
-    ];
+      ...['a', 'b', 'c'],
+    ].map((n) => stamp + n);
     const { data } = await project(focus, async () =>
-      makeSuccessResponse({ identity: { id: 'T9922' }, recentNotes: [...ordinary, note] }),
+      makeSuccessResponse({ identity: { id: 'T9922' }, recentNotes: [note, ...ordinary] }),
     );
-    expect(data).toMatchObject({ recentNotes: [note], ordinaryNotes: { count: 3 } });
+    expect(data).toMatchObject({
+      recentNotes: [note, ...ordinary.slice(1)],
+      progressNotes: { count: 1 },
+    });
   });
 
   it('leaves a worker focus as it was, with and without --full', async () => {
