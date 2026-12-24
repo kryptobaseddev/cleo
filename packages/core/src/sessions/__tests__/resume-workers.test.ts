@@ -1,7 +1,10 @@
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { orcaActiveWorkerPageSchema } from '@cleocode/contracts/orca-execution.js';
+import {
+  type OrcaActiveWorkerFailure,
+  orcaActiveWorkerPageSchema,
+} from '@cleocode/contracts/orca-execution.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readResumeWorkers } from '../resume-workers.js';
 
@@ -87,7 +90,7 @@ function record(worktree = root, dispatchId = 'ctx_one', taskId = 'T123') {
   };
 }
 
-async function read(snapshot: ReturnType<typeof page> | null, cursor?: string) {
+async function read(snapshot: ReturnType<typeof page> | OrcaActiveWorkerFailure, cursor?: string) {
   return readResumeWorkers(root, async () => snapshot, cursor);
 }
 
@@ -361,6 +364,136 @@ describe('T15592 local active Orca evidence', () => {
     });
   });
 
+  it('reports a spawn whose start receipt was lost by record, never as absent or new', async () => {
+    const lost = { ...record('/linked/lost', 'ctx_lost', 'T200'), recordId: 'record-lost' };
+    Object.assign(lost.execution, { dispatchId: null, runId: null, orcaTaskId: null });
+    const gone = { ...record(root, 'ctx_gone', 'T201'), recordId: 'record-gone' };
+    const refused = { ...lost, recordId: 'record-refused' };
+    refused.execution = Object.assign(
+      { ...lost.execution },
+      { startRefusal: 'agent_unconfigured' },
+    );
+    records.mockResolvedValue([lost, gone, refused]);
+    worktrees.mockReturnValue([{ path: root }, { path: '/linked/lost' }]);
+    const unverifiableRecords = [
+      { recordId: 'record-lost', taskId: 'T200', reason: 'missing-dispatch-id' },
+    ];
+    // With no live dispatch, the saved assignment still appears.
+    expect(await read(page())).toMatchObject({
+      data: {
+        coverage: 'partial',
+        gaps: ['missing-dispatch-id'],
+        recheckCursor: null,
+        reconciliation: {
+          new: [],
+          // The Orca inventory is complete, so another assignment's absence stays proven.
+          missing: [{ dispatchId: 'ctx_gone' }],
+          unverifiable: [],
+          unverifiableRecords,
+        },
+      },
+    });
+    const live = [row('ctx_lost', '/linked/lost'), row('ctx_other')];
+    for (const worker of live) worker.projection.liveness.verdict = 'live';
+    expect(await read(page(...live))).toMatchObject({
+      data: {
+        coverage: 'partial',
+        workers: [
+          { dispatchId: 'ctx_lost', binding: 'unbound', bindingReason: 'possible-lost-start' },
+          { dispatchId: 'ctx_other', binding: 'unbound', bindingReason: 'missing-spawn-record' },
+        ],
+        reconciliation: { new: ['ctx_other'], unverifiable: ['ctx_lost'], unverifiableRecords },
+        recheckCursor: null,
+      },
+    });
+  });
+
+  it('shows an exited worker that reported as finished, with its last report', async () => {
+    const event = {
+      dispatchId: 'ctx_one',
+      runId: 'run_one',
+      orcaTaskId: 'task_one',
+      runtimeId: 'local-1',
+      outcome: 'succeeded',
+      body: 'private-message',
+    };
+    const report = { manifestId: 'manifest-1', ingestedAt: '2026-12-24T04:30:00Z', event };
+    records.mockResolvedValue([{ ...record(), report }, record(root, 'ctx_two', 'T124')]);
+    const result = await read(page());
+    expect(result).toMatchObject({
+      data: {
+        coverage: 'complete',
+        reconciliation: {
+          finished: [
+            {
+              dispatchId: 'ctx_one',
+              taskId: 'T123',
+              recordId: 'record',
+              lastReport: {
+                manifestId: 'manifest-1',
+                ingestedAt: report.ingestedAt,
+                outcome: 'succeeded',
+              },
+            },
+          ],
+          missing: [{ dispatchId: 'ctx_two' }],
+        },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('private');
+    // Another dispatch's report never proves that this worker finished.
+    event.dispatchId = 'other';
+    expect(await read(page())).toMatchObject({
+      data: {
+        gaps: ['report-mismatch'],
+        reconciliation: {
+          finished: [],
+          missing: [{ dispatchId: 'ctx_one' }, { dispatchId: 'ctx_two' }],
+        },
+        recheckCursor: null,
+      },
+    });
+  });
+
+  it('shows a retired dispatch that is still live, even in an unlinked worktree', async () => {
+    const path = '/linked/retired';
+    const worker = row('ctx_one', path);
+    worker.projection.liveness.verdict = 'live';
+    const retired = { ...record(path), retiredAt: 'then' };
+    records.mockResolvedValue([retired]);
+    expect(await read(page(worker))).toMatchObject({
+      data: {
+        coverage: 'complete',
+        workers: [
+          { binding: 'retired', bindingReason: 'retired-but-live', taskId: 'T123', worktree: path },
+        ],
+        reconciliation: { new: [], missing: [], retired: ['ctx_one'], unverifiable: [] },
+      },
+    });
+    worktrees.mockReturnValue([{ path: root }, { path }]);
+    retired.sessionId = 'another';
+    expect(await read(page(worker))).toMatchObject({
+      data: {
+        workers: [{ binding: 'unbound', bindingReason: 'spawn-mismatch' }],
+        reconciliation: { new: [], retired: [], unverifiable: ['ctx_one'] },
+        recheckCursor: null,
+      },
+    });
+  });
+
+  it('carries the reason Orca could not be read', async () => {
+    for (const reason of [
+      'orca-timeout',
+      'orca-command-failed',
+      'orca-invalid-json',
+      'orca-invalid-response',
+      'orca-unavailable',
+    ] as const)
+      expect(await read(reason)).toMatchObject({
+        data: { coverage: 'unavailable', gaps: [reason], workers: null, recheckCursor: null },
+      });
+  });
+
   it('distinguishes failed reads and conflicting launches from absent mappings', async () => {
     records.mockRejectedValueOnce(Error('private error'));
     expect(await read(page(row()))).toMatchObject({
@@ -391,7 +524,6 @@ describe('T15592 local active Orca evidence', () => {
       data: { workers: [{ binding: 'verified', taskId: 'T123', recordId: 'record' }] },
     });
     for (const mismatch of [
-      { retiredAt: 'then' },
       { sessionId: 'another' },
       { taskId: 'T222' },
       { worktree: root },
@@ -501,7 +633,7 @@ describe('T15592 local active Orca evidence', () => {
     limited.result.scope.source = 'bound';
     const stale = { success: false, error: { code: 'E_CURSOR_STALE' } };
     expect(await read(limited, cursor)).toMatchObject(stale);
-    expect(await read(null, cursor)).toMatchObject(stale);
+    expect(await read('orca-timeout', cursor)).toMatchObject(stale);
     expect(
       await readResumeWorkers(root, () => {
         throw Error('private');

@@ -5,7 +5,12 @@
 import { hash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import type { OrcaActiveWorkerPage, OrcaWorkerReport } from '@cleocode/contracts/orca-execution.js';
+import type {
+  OrcaActiveWorkerFailure,
+  OrcaActiveWorkerPage,
+  OrcaAttempt,
+  OrcaWorkerReport,
+} from '@cleocode/contracts/orca-execution.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { engineError, engineSuccess } from '../engine-result.js';
 import {
@@ -28,7 +33,7 @@ function workspacePath(id: string) {
 /** Keep the manifest pointer, never worker prose, mail, or a report path. */
 function lastReport(
   report: OrcaWorkerReport | undefined,
-  row: Row,
+  { dispatchId, runId, orcaTaskId }: Pick<OrcaAttempt, 'dispatchId' | 'runId' | 'orcaTaskId'>,
   runtimeId: string,
   gaps: Set<string>,
 ) {
@@ -36,14 +41,26 @@ function lastReport(
   const { event, manifestId, ingestedAt } = report;
   if (
     event.runtimeId !== runtimeId ||
-    event.dispatchId !== row.dispatchId ||
-    event.runId !== row.runId ||
-    event.orcaTaskId !== row.taskId
+    event.dispatchId !== dispatchId ||
+    event.runId !== runId ||
+    event.orcaTaskId !== orcaTaskId
   ) {
     gaps.add('report-mismatch');
     return null;
   }
   return { manifestId, ingestedAt, outcome: event.outcome };
+}
+
+/** Whether the saved launch still describes the record that holds it. */
+function launchMatches(record: WorkerRecord, { launch }: OrcaAttempt) {
+  return (
+    launch.taskId === record.taskId &&
+    launch.workerSessionId === record.sessionId &&
+    launch.worktreePath === record.worktree &&
+    launch.harness === record.provider &&
+    launch.instanceId === record.instanceId &&
+    launch.agentId === record.agentId
+  );
 }
 
 async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
@@ -69,28 +86,26 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   });
   // A spawn can predate job registration. Index only assignments from this project.
   const current = new Map<string, WorkerRecord>();
+  // Retired assignments explain a dispatch that is still live, never an absent one.
+  const retired = new Map<string, WorkerRecord>();
+  // A lost start receipt leaves a saved assignment that no dispatch ID can check.
+  const lost: { record: WorkerRecord; attempt: OrcaAttempt }[] = [];
   const conflicts = new Map<string, string>();
   for (const record of records) {
     const a = record.execution;
-    if (
-      !projectId ||
-      !a?.dispatchId ||
-      !isCurrentOrcaWorker(record) ||
-      a.launch.projectId !== projectId ||
-      a.launch.projectRoot !== root
-    )
+    if (!projectId || a?.launch.projectId !== projectId || a.launch.projectRoot !== root) continue;
+    const { dispatchId } = a;
+    if (!isCurrentOrcaWorker(record)) {
+      if (dispatchId) retired.set(dispatchId, record);
       continue;
-    const { dispatchId, launch } = a;
+    }
+    if (!dispatchId) {
+      // A start refusal proves that Orca created no dispatch.
+      if (!a.startRefusal) lost.push({ record, attempt: a });
+      continue;
+    }
     if (current.has(dispatchId)) conflicts.set(dispatchId, 'ambiguous-binding');
-    else if (
-      launch.taskId !== record.taskId ||
-      launch.workerSessionId !== record.sessionId ||
-      launch.worktreePath !== record.worktree ||
-      launch.harness !== record.provider ||
-      launch.instanceId !== record.instanceId ||
-      launch.agentId !== record.agentId
-    )
-      conflicts.set(dispatchId, 'spawn-mismatch');
+    else if (!launchMatches(record, a)) conflicts.set(dispatchId, 'spawn-mismatch');
     current.set(dispatchId, record);
   }
   // Canonical paths establish project membership only. A missing checkout
@@ -130,12 +145,14 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       return;
     }
     const path = workspacePath(p.workspace.id);
-    const saved = current.get(dispatchId);
+    const active = current.get(dispatchId);
+    const saved = active ?? retired.get(dispatchId);
     const a = saved?.execution;
     const match =
       saved &&
       a &&
       !conflicts.has(dispatchId) &&
+      launchMatches(saved, a) &&
       a.context.runtimeId === _meta.runtimeId &&
       a.workspaceId === p.workspace.id &&
       a.runId === runId &&
@@ -150,19 +167,30 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     // dispatch. Its binding and workspace both participate in the cursor.
     if (!match && path !== root && (!path || !(await linkedWorkspace(path)))) return;
     const conflict = conflicts.get(dispatchId);
+    // A shared workspace never binds a task, but it rules out calling the dispatch new.
+    const possible =
+      !saved &&
+      lost.some(
+        ({ attempt }) =>
+          attempt.context.runtimeId === _meta.runtimeId &&
+          attempt.workspaceId === p.workspace.id &&
+          (!attempt.runId || attempt.runId === runId) &&
+          (!attempt.orcaTaskId || attempt.orcaTaskId === orcaTaskId),
+      );
+    const unbound = recordGap ?? (possible ? 'possible-lost-start' : 'missing-spawn-record');
     return {
       dispatchId,
       runId,
       orcaTaskId,
-      bindingReason: match ? undefined : (conflict ?? recordGap ?? 'missing-spawn-record'),
+      bindingReason: match ? (active ? undefined : 'retired-but-live') : (conflict ?? unbound),
       ...(match
         ? {
-            binding: 'verified',
+            binding: active ? 'verified' : 'retired',
             taskId: saved.taskId,
             recordId: saved.recordId,
             harness: a.launch.harness,
             worktree: saved.worktree,
-            lastReport: lastReport(saved.report, row, _meta.runtimeId, gaps),
+            lastReport: lastReport(saved.report, a, _meta.runtimeId, gaps),
           }
         : { binding: conflict === 'ambiguous-binding' ? 'ambiguous' : 'unbound' }),
       provider: p.provider.id,
@@ -191,23 +219,46 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   const unverifiable = new Set(conflicts.keys());
   for (const reason of conflicts.values()) gaps.add(reason);
   for (const worker of workers) {
-    if (worker.liveness === 'unverifiable' || (recordGap && worker.binding !== 'verified'))
+    if (
+      worker.liveness === 'unverifiable' ||
+      worker.bindingReason === 'possible-lost-start' ||
+      (recordGap && worker.binding === 'unbound')
+    )
       unverifiable.add(worker.dispatchId);
   }
+  // An incomplete inventory cannot prove absence. Gaps found below concern one
+  // saved assignment, so they do not hide what is known about the others.
+  const absenceProven = !gaps.size;
   const missing = [];
+  const finished = [];
   for (const [dispatchId, record] of current) {
     if (record.resourceRelease || counts.has(dispatchId)) continue;
     const { execution, recordId, taskId } = record;
-    if (execution?.context.runtimeId !== _meta.runtimeId) unverifiable.add(dispatchId);
-    else missing.push({ dispatchId, runId: execution.runId, taskId, recordId });
+    if (execution?.context.runtimeId !== _meta.runtimeId) {
+      unverifiable.add(dispatchId);
+      continue;
+    }
+    const assignment = { dispatchId, runId: execution.runId, taskId, recordId };
+    const report = lastReport(record.report, execution, _meta.runtimeId, gaps);
+    if (report) finished.push({ ...assignment, lastReport: report });
+    else missing.push(assignment);
   }
-  // An incomplete inventory cannot prove absence.
+  if (lost.length) gaps.add('missing-dispatch-id');
   const reconciliation = {
     new: recordGap
       ? null
-      : workers.flatMap((w) => (current.has(w.dispatchId) ? [] : [w.dispatchId])),
-    missing: gaps.size ? null : missing,
+      : workers.flatMap(({ dispatchId: id, bindingReason }) =>
+          current.has(id) || retired.has(id) || bindingReason === 'possible-lost-start' ? [] : [id],
+        ),
+    missing: absenceProven ? missing : null,
+    finished: absenceProven ? finished : null,
+    retired: workers.flatMap((w) => (w.binding === 'retired' ? [w.dispatchId] : [])),
     unverifiable: [...unverifiable].sort(),
+    unverifiableRecords: lost.map(({ record: { recordId, taskId } }) => ({
+      recordId,
+      taskId,
+      reason: 'missing-dispatch-id',
+    })),
   };
   // A new workspace can reuse an old path. Bind it without disclosing its ID.
   const snapshot = JSON.stringify([root, projectId, _meta.runtimeId, scoped, reconciliation]);
@@ -228,24 +279,25 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
  */
 export async function readResumeWorkers(
   projectRoot: string,
-  read: (root: string) => Promise<OrcaActiveWorkerPage | null>,
+  read: (root: string) => Promise<OrcaActiveWorkerPage | OrcaActiveWorkerFailure>,
   cursor?: string,
 ) {
-  let page: OrcaActiveWorkerPage | null;
+  let page: OrcaActiveWorkerPage | OrcaActiveWorkerFailure;
   try {
     page = await read(projectRoot);
   } catch {
-    page = null;
+    page = 'orca-unavailable';
   }
-  const roster = page
-    ? await projectWorkers(projectRoot, page)
-    : {
-        coverage: 'unavailable',
-        gaps: ['orca-unavailable'],
-        workers: null,
-        reconciliation: null,
-        recheckCursor: null,
-      };
+  const roster =
+    typeof page !== 'string'
+      ? await projectWorkers(projectRoot, page)
+      : {
+          coverage: 'unavailable',
+          gaps: [page],
+          workers: null,
+          reconciliation: null,
+          recheckCursor: null,
+        };
   const evidence = { authority: 'evidence-only', source: 'orca', scope: 'local-active' };
   if (cursor === undefined) return engineSuccess({ ...evidence, ...roster });
   if (cursor !== roster.recheckCursor) {
