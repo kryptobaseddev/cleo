@@ -1990,6 +1990,39 @@ export type QuerySessionJobListResponses = {
 
 export type QuerySessionJobListResponse = QuerySessionJobListResponses[keyof QuerySessionJobListResponses];
 
+export type QuerySessionDirectiveListData = {
+    body?: {
+        /**
+         * Only this root task
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.list';
+};
+
+export type QuerySessionDirectiveListResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionDirectiveListResponse = QuerySessionDirectiveListResponses[keyof QuerySessionDirectiveListResponses];
+
 export type QuerySessionBoardData = {
     body?: {
         /**
@@ -7556,6 +7589,121 @@ export type MutateSessionJobReleaseResponses = {
 };
 
 export type MutateSessionJobReleaseResponse = MutateSessionJobReleaseResponses[keyof MutateSessionJobReleaseResponses];
+
+export type MutateSessionDirectiveAddData = {
+    body: {
+        /**
+         * The whole instruction
+         */
+        text: string;
+        /**
+         * Root task it stands on (default: the declared continuation root)
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.add';
+};
+
+export type MutateSessionDirectiveAddResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveAddResponse = MutateSessionDirectiveAddResponses[keyof MutateSessionDirectiveAddResponses];
+
+export type MutateSessionDirectiveReplaceData = {
+    body: {
+        /**
+         * Current directive id
+         */
+        id: string;
+        /**
+         * The whole new instruction
+         */
+        text: string;
+        /**
+         * Why it changed
+         */
+        reason?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.replace';
+};
+
+export type MutateSessionDirectiveReplaceResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveReplaceResponse = MutateSessionDirectiveReplaceResponses[keyof MutateSessionDirectiveReplaceResponses];
+
+export type MutateSessionDirectiveRetireData = {
+    body: {
+        /**
+         * Current directive id
+         */
+        id: string;
+        /**
+         * Why it no longer applies
+         */
+        reason: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.retire';
+};
+
+export type MutateSessionDirectiveRetireResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveRetireResponse = MutateSessionDirectiveRetireResponses[keyof MutateSessionDirectiveRetireResponses];
 
 export type MutateSessionAdoptData = {
     body?: {

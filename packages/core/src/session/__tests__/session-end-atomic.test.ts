@@ -64,10 +64,11 @@ vi.mock('../../orchestrate/agentmbx.js', async (original) => {
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { allocateScratch, releaseScratch } from '../../paths.js';
 import { registerBackgroundJob } from '../../sessions/background-jobs.js';
-import { getHandoff } from '../../sessions/handoff.js';
+import { getHandoff, readSessionHoldPage } from '../../sessions/handoff.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
+import { listLeadDirectives } from '../../store/lead-directives.js';
 import { readSessionEnd } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
 import { sessionEnd, sessionResume } from '../engine-ops.js';
@@ -217,6 +218,42 @@ afterEach(async () => {
 });
 
 describe('session end (T15648)', () => {
+  it('records the STOPs of its note as standing directives in the same commit (T15642)', async () => {
+    agentmbx();
+    const note = 'Reviewed the queue.\n\nSTOP: no merges until review.\n\nHOLD the tag.';
+    exec(
+      "CREATE TRIGGER refuse_end BEFORE UPDATE ON tasks_sessions WHEN NEW.status = 'ended' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    expect(await sessionEnd(root, note)).toMatchObject({ success: false });
+    expect(await listLeadDirectives(root)).toEqual([]);
+    exec('DROP TRIGGER refuse_end;');
+    expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
+    expect(await listLeadDirectives(root)).toMatchObject([
+      { text: 'STOP: no merges until review.', source: 'session-end', sessionId: SID },
+      { text: 'HOLD the tag.', source: 'session-end', agent: 'lead' },
+    ]);
+    // The same session, resumed and ended again with the same note, adds nothing.
+    expect((await sessionResume(root, SID)).success).toBe(true);
+    const again = await sessionEnd(root, note);
+    expect(again.success ? null : again.error).toBeNull();
+    expect(await listLeadDirectives(root)).toHaveLength(2);
+  });
+
+  it('still ends when a STOP cannot be recorded, and says so (T15642)', async () => {
+    agentmbx();
+    exec(
+      "CREATE TRIGGER refuse_hold BEFORE INSERT ON tasks_lead_records BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    expect(await sessionEnd(root, 'STOP: no merges.')).toMatchObject({
+      success: true,
+      data: {
+        ended: true,
+        warnings: expect.arrayContaining([expect.stringContaining('cleo session directive add')]),
+      },
+    });
+    expect((await readSessionHoldPage(root))?.holds).toMatchObject([{ note: 'STOP: no merges.' }]);
+  });
+
   it('commits handoff, debrief, status and claims together and reports what it released', async () => {
     agentmbx();
     const job = { command: 'watch.sh', purpose: 'watch CI', restartHint: 'run watch.sh' };

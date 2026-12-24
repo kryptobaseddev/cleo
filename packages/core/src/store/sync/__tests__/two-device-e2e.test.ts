@@ -1583,6 +1583,39 @@ describe('the command logs reach a second device (T13777)', () => {
   });
 });
 
+describe('standing lead directives reach a second device (T15642)', () => {
+  it('merges directives written on both devices as a union, also when both replaced the same one', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    const add = (r: Replica, id: string, text: string, supersedes: string | null = null) =>
+      write(
+        r.db,
+        `INSERT INTO tasks_lead_records (id, kind, body_json, supersedes, created_at) VALUES
+           ('${id}', 'directive', '${JSON.stringify({ text })}', ${supersedes ? `'${supersedes}'` : 'NULL'}, '2026-12-24T00:00:00.000Z')`,
+      );
+    add(a, 'd1', 'base');
+    await push(a, stream);
+    await pull(b, stream);
+    add(a, 'd2', 'from a', 'd1');
+    add(b, 'd3', 'from b', 'd1');
+    await push(a, stream);
+    await pull(b, stream);
+    await push(b, stream);
+    await pull(a, stream);
+    for (const r of [a, b]) {
+      expect(
+        r.db.prepare('SELECT id, supersedes FROM tasks_lead_records ORDER BY id').all(),
+      ).toEqual([
+        { id: 'd1', supersedes: null },
+        { id: 'd2', supersedes: 'd1' },
+        { id: 'd3', supersedes: 'd1' },
+      ]);
+      expect(listConflicts(r.db)).toEqual([]);
+    }
+    expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+});
+
 describe('legacy-format timestamps echo without conflicts (T13714)', () => {
   it("A's own echo of brain rows with 'YYYY-MM-DD HH:MM:SS' text records no conflict, and both devices list the same set", async () => {
     const { a, b } = await twoDevices();
