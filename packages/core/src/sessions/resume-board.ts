@@ -1072,6 +1072,7 @@ export async function readResumeLead(
     notes,
     projectRoot,
     a.sha256,
+    result.actionPrStatus === 'merged' && prCheck.state === 'live' ? target : undefined,
   );
   if (live && prCheck.state === 'live') {
     const verified = typed.success && !('kind' in typed.data);
@@ -1176,7 +1177,14 @@ export async function readResumeLead(
       // Preserve the refusal and null cursor. A remaining link can guide inspection,
       // never inherit the merged action, its CI state or its permissions.
       const { remainingLeadHeads } = await import('./resume-lead.js');
-      const heads = await remainingLeadHeads(projectRoot, continuation, notes, a.sha256, live);
+      const heads = await remainingLeadHeads(
+        projectRoot,
+        continuation,
+        notes,
+        a.sha256,
+        live,
+        saved.prNumber,
+      );
       const only = heads.length === 1 ? heads[0] : undefined;
       const next =
         only && 'linkedRoot' in only && only.linkedRoot
