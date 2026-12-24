@@ -602,7 +602,7 @@ describe('Orchestrate Engine', () => {
       });
     });
 
-    it('T15640 keeps an uncertain commit receipt without advising a second end', async () => {
+    it('T15640 keeps an uncertain commit receipt and names the step to resume at (T15648)', async () => {
       const started = await sessionStart(TEST_ROOT, { scope: 'epic:T100', name: 'uncertain' });
       if (!started.success) throw new Error(started.error.message);
       const receipt = engineError<never>('E_INTERNAL', 'Readback interrupted', {
@@ -616,7 +616,24 @@ describe('Orchestrate Engine', () => {
         TEST_ROOT,
       );
       expect(end).toHaveBeenCalledTimes(1);
-      expect(result).toEqual(receipt);
+      if (receipt.success) throw new Error('the receipt must be a failure');
+      expect(result).toMatchObject({
+        success: false,
+        error: {
+          code: receipt.error.code,
+          message: receipt.error.message,
+          details: {
+            sessionId: started.data.id,
+            ended: 'unknown',
+            failedStep: 'commit.verify',
+            idempotency: { safeRetryFrom: 'session.show' },
+            steps: { spawn: { status: 'skipped' } },
+          },
+          fix: expect.stringMatching(
+            new RegExp(`cleo session show ${started.data.id} .*cleo orchestrate spawn T102`),
+          ),
+        },
+      });
     });
 
     it('T15640 reports a failed handoff read after end without spawning or repeating end', async () => {
