@@ -2464,11 +2464,42 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
-    it('T15676 keeps the same inline STOP before optional PR heads when the mailbox goes offline', async () => {
+    const liveMailbox = (age: number, authoritative = true) => ({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify({
+        key: ANCHOR_PROJECT,
+        state: 'live',
+        epoch: 3,
+        evidence: null,
+        head: { agent: 'lead', host: 'local', exp: FUTURE, kind: 'owner', authority: 'owner' },
+        liveness: {
+          state: 'active',
+          authoritative,
+          scope: 'native',
+          heartbeat_age_s: age,
+          stale_after_s: 600,
+        },
+      }),
+    });
+
+    it.each([
+      'disabled',
+      'live',
+      'skipped',
+    ])('T15676 keeps inline STOPs before optional PR heads with the mailbox %s', async (mode) => {
       const train = await import('../../tasks/merge-train.js');
-      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const enabled = mode !== 'skipped';
+      const bound = mode !== 'disabled';
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', bound ? '0' : '1');
+      const runner =
+        mode === 'live'
+          ? vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(9))
+          : undefined;
       const nodes = Array.from({ length: 40 }, (_, i) => ({ number: i + 401, headRefOid: head }));
-      const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
         JSON.stringify({
           data: {
             repository: {
@@ -2480,8 +2511,9 @@ describe('project anchors beyond recent sessions', () => {
         }),
       );
       try {
-        const refresh = () => readResumeLead(root, true, true, false, true);
-        expect(await refresh()).toMatchObject({ openPrHeads: nodes, recheckCursor: null });
+        const refresh = () => readResumeLead(root, enabled, true, false, true);
+        const cursor = bound ? expect.stringMatching(/^lead\./) : null;
+        expect(await refresh()).toMatchObject({ openPrHeads: nodes, recheckCursor: cursor });
         const accessor = await getTaskAccessor(root);
         const holds = [];
         for (let i = 1; i <= 3; i++) {
@@ -2494,20 +2526,25 @@ describe('project anchors beyond recent sessions', () => {
           });
           holds.unshift({ sessionId, note });
         }
-        const cold = await readResumeLead(root, true, true);
-        expect(cold).toMatchObject({ recentSessionHolds: holds });
+        const cold = await readResumeLead(root, enabled, true);
+        expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
         const changed = await refresh();
         expect(changed).toMatchObject({
           recentSessionHolds: holds,
-          incumbent: { state: 'unknown', reason: 'disabled' },
+          incumbent: bound ? { state: mode } : { state: 'unknown', reason: 'disabled' },
           prCheck: { state: 'live', open: 40, headsOmitted: true },
           handoff: { success: false },
           leadTransfer: { authorized: false },
-          recheckCursor: null,
+          recheckCursor: cold.recheckCursor,
         });
         expect(changed).not.toHaveProperty('openPrHeads');
         expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
+        nodes[39]!.headRefOid = 'c'.repeat(40);
+        const drift = await refresh();
+        expect(drift).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
+        if (bound) expect(drift.recheckCursor).not.toBe(changed.recheckCursor);
       } finally {
+        runner?.mockRestore();
         gh.mockRestore();
       }
     });
@@ -2530,25 +2567,7 @@ describe('project anchors beyond recent sessions', () => {
       );
       const runner = vi.spyOn(mbx, 'runnerOf');
       const atAge = (age: number, authoritative = true) => {
-        runner.mockReturnValue(async () => ({
-          missing: false,
-          exitCode: 0,
-          stderr: '',
-          stdout: JSON.stringify({
-            key: ANCHOR_PROJECT,
-            state: 'live',
-            epoch: 3,
-            evidence: null,
-            head: { agent: 'lead', host: 'local', exp: FUTURE, kind: 'owner', authority: 'owner' },
-            liveness: {
-              state: 'active',
-              authoritative,
-              scope: 'native',
-              heartbeat_age_s: age,
-              stale_after_s: 600,
-            },
-          }),
-        }));
+        runner.mockReturnValue(async () => liveMailbox(age, authoritative));
         return readResumeLead(root, true, true);
       };
       try {

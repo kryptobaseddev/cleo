@@ -835,9 +835,9 @@ export async function readResumeLead(
     const terse = { ...essential, guidance: undefined };
     if (fits(terse)) return terse;
 
-    // A refusal has no bound projection. A fresh list of PR heads is
-    // optional evidence and must never push a current STOP off the board.
-    if (!board.recheckCursor && 'openPrHeads' in terse && board.prCheck.state === 'live') {
+    // The cursor digest includes the complete live listing, even when
+    // only the count fits. Never displace an instruction to repeat heads.
+    if ('openPrHeads' in terse && board.prCheck.state === 'live') {
       const { openPrHeads: _, ...sources } = terse;
       const counted = { ...sources, prCheck: { ...board.prCheck, headsOmitted: true as const } };
       if (fits(counted)) return counted;
