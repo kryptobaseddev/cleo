@@ -575,7 +575,7 @@ describe('lead crash checkpoint (T15649)', () => {
   it.each([
     ['AgentMBX is disabled', 'disabled'],
     ['AgentMBX times out', 'timeout'],
-    ['no lead is claimed', 'does not name it'],
+    ['no lead is claimed', 'no-local-record'],
     ['the caller has no provider id', 'does not name it'],
     ['CLEO_AGENT_ID names another agent', 'does not name it'],
   ])('saves the note unverified, and nobody takes the seat, when %s', async (cause, why) => {
@@ -584,7 +584,7 @@ describe('lead crash checkpoint (T15649)', () => {
     if (cause === 'AgentMBX times out') writeFileSync(binary, '#!/bin/sh\nexec sleep 5\n');
     if (cause === 'no lead is claimed') {
       const { id } = JSON.parse(readFileSync(join(env.cleoDir, 'project.json'), 'utf8'));
-      const free = { key: id, epoch: 0, state: 'unclaimed', evidence: null, head: null };
+      const free = { key: id, epoch: 0, state: 'none', evidence: null, head: null };
       writeFileSync(binary, `#!/bin/sh\necho '${JSON.stringify({ ...free, liveness: null })}'\n`);
     }
     if (cause === 'the caller has no provider id') vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);

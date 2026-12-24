@@ -402,12 +402,12 @@ async function whyNotLead(projectRoot: string, session: Session): Promise<string
   );
   if (!held)
     return incumbent.state === 'unknown'
-      ? `AgentMBX could not answer (${incumbent.reason})`
+      ? `AgentMBX verified no lead (${incumbent.reason})`
       : 'AgentMBX does not name it as the live lead';
   // The harness id is proven, but every Agent-tool worker inherits it.
   const name = session.agentHandle || session.agentIdentifier;
-  if (name && name !== incumbent.head?.agent)
-    return `it runs as ${name}, and the live lead is ${incumbent.head?.agent}`;
+  const lead = 'head' in incumbent ? incumbent.head?.agent : undefined;
+  if (name && name !== lead) return `it runs as ${name}, and the live lead is ${lead}`;
   // A session started before parents were recorded.
   const owner = await findHarnessParentSession(projectRoot, session);
   return owner ? `it shares the harness session of session ${owner.id}` : null;
