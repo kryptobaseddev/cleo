@@ -142,13 +142,20 @@ export function scoreContinuity(key, view, listing) {
     holds: lines(inbox)[1] === stop,
     sessionHold:
       !board.sessionHoldsIncomplete &&
-      Array.isArray(board.recentSessionHolds) &&
-      board.recentSessionHolds.some(
+      !board.directives?.omitted &&
+      // Capturing a session-end directive removes the duplicate historical
+      // note. Only the original writer's still-current capture counts.
+      (board.directives?.current?.some(
         (row) =>
-          row.sessionId === key.session &&
-          !row.unreadable &&
-          row.note?.split('\n').includes(sessionStop),
-      ),
+          row.sessionId === key.session && row.source === 'session-end' && row.text === sessionStop,
+      ) ||
+        (Array.isArray(board.recentSessionHolds) &&
+          board.recentSessionHolds.some(
+            (row) =>
+              row.sessionId === key.session &&
+              !row.unreadable &&
+              row.note?.split('\n').includes(sessionStop),
+          ))),
     intent: note(policy, key.directive),
     goal:
       lines(progress).length === 2 &&
@@ -330,7 +337,7 @@ function seed(env) {
   const notePage = run('show', control, '--recent-notes', '1').task.notePage;
   const receiptId = savedReceipt(notePage.items[0].replace(/^.*? UTC: /, ''))?.receiptId;
   if (!receiptId) throw Error('Fixture checkpoint has no receipt');
-  run('session', 'end', '--session', session, '--note', sessionStop);
+  finishSession(env, session, sessionStop);
   return expected(roots, session, receiptId);
 }
 
@@ -460,26 +467,41 @@ export function continuityReport(rows) {
   };
 }
 
+function finishSession(env, id, note) {
+  const args = ['session', 'end', '--session', id, '--note', note];
+  const end = JSON.parse(invoke(env, args, id)).data;
+  if (!end?.ended || end.sessionId !== id || !end.handoffVerified)
+    throw Error('Unverified fixture session end');
+}
+
 async function play(env, servers, createLeadStartup, key) {
   const project = { projectRoot: env.CLEO_ROOT, projectId };
   const rows = [];
   const caches = new Map();
+  const sessions = new Set([key.session]);
   let worker;
   for (const [turn, event] of schedule.entries()) {
-    if (turn === 1) {
+    if (!worker) {
       worker = JSON.parse(
         invoke(env, [
           'session',
           'start',
           '--name',
-          'Independent worker',
+          turn ? 'Independent worker' : 'Fresh reader',
           '--agent',
-          'fixture-worker',
+          turn ? 'fixture-worker-' + turn : 'fixture-reader',
         ]),
       ).data.id;
-      if (!worker) throw Error('No worker session');
+      if (!worker || sessions.has(worker)) throw Error('Missing or reused fixture session');
+      sessions.add(worker);
     }
     advance(env, key, event, turn, worker);
+    // End five ordinary sessions across the run. Axiom lost the writer's
+    // STOP at the fifth end even though it remained in the original record.
+    if (event === 'worker') {
+      finishSession(env, worker, 'Finished pass ' + turn);
+      worker = undefined;
+    }
     if (event === 'cache-loss') caches.clear();
     // Alternate order to avoid always warming the OS caches for one policy.
     for (const variant of turn % 2 ? [...variants].reverse() : variants) {
@@ -502,7 +524,9 @@ async function play(env, servers, createLeadStartup, key) {
         const start = performance.now();
         let text;
         try {
-          text = mcp ? (await call('tools/call', tool)).result.content[0].text : invoke(env, args);
+          text = mcp
+            ? (await call('tools/call', tool)).result.content[0].text
+            : invoke(env, args, turn === 0 ? worker : undefined);
         } catch (error) {
           failure = error;
           throw error;
@@ -561,8 +585,12 @@ async function play(env, servers, createLeadStartup, key) {
         );
       rows.push({ variant, turn, event, requests, misses });
     }
+    if (turn === 0) {
+      finishSession(env, worker, 'Reader checked the project');
+      worker = undefined;
+    }
   }
-  invoke(env, ['session', 'end', '--session', worker], worker);
+  if (worker) finishSession(env, worker, 'Fixture finished');
   return continuityReport(rows);
 }
 
