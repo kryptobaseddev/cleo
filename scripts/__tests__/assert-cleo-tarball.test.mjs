@@ -63,6 +63,7 @@ const required = [
   'dist/cli/hook-entry.js',
   'dist/cli/update-check-entry.js',
   'dist/cli/project-hook-entry.js',
+  'dist/cli/goal-status-entry.js',
   'studio-dist/index.js',
   'studio-dist/handler.js',
   'studio-dist/server/index.js',

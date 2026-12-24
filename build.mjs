@@ -479,8 +479,6 @@ const cleoBuildOptions = {
     // runs before every agent shell command, so it skips the CLI bootstrap).
     { in: 'packages/cleo/src/cli/hook-entry.ts', out: 'cli/hook-entry' },
     { in: 'packages/cleo/src/cli/project-hook-entry.ts', out: 'cli/project-hook-entry' },
-    // T15623: `bin/cleo.js` imports this for a plain `cleo goal status`.
-    { in: 'packages/cleo/src/cli/goal-status-entry.ts', out: 'cli/goal-status-entry' },
     // T13137: the detached dist-tags check behind the passive update notice,
     // spawned by `lib/update-notice.ts` from the file beside `cli/index.js`.
     { in: 'packages/cleo/src/cli/update-check-entry.ts', out: 'cli/update-check-entry' },
@@ -564,6 +562,20 @@ const cleoBuildOptions = {
         'packages/animations/src/render/index.ts',
       ),
     }),
+  ],
+};
+
+/**
+ * The `cleo goal status` entry `bin/cleo.js` imports (T15623), bundled in its
+ * own pass: as an entry of {@link cleoBuildOptions} it would move code it shares
+ * with `cli/index.js` into extra chunks that every command loads (gate 39).
+ *
+ * @type {esbuild.BuildOptions}
+ */
+const goalStatusBuildOptions = {
+  ...cleoBuildOptions,
+  entryPoints: [
+    { in: 'packages/cleo/src/cli/goal-status-entry.ts', out: 'cli/goal-status-entry' },
   ],
 };
 
@@ -1261,6 +1273,7 @@ async function build() {
   console.log('\n[build] Wave 8: cleo (esbuild)');
   assertDepsReady('packages/cleo/dist/');
   await esbuild.build(cleoBuildOptions);
+  await esbuild.build(goalStatusBuildOptions);
   await sanitizeSourcemaps('packages/cleo/dist'); // T9184
   // Make CLI entry executable (shebang only works with +x)
   await chmod('packages/cleo/dist/cli/index.js', 0o755);
@@ -1287,8 +1300,10 @@ async function build() {
 }
 
 if (isWatch) {
-  const ctx = await esbuild.context(cleoBuildOptions);
-  await ctx.watch();
+  for (const options of [cleoBuildOptions, goalStatusBuildOptions]) {
+    const ctx = await esbuild.context(options);
+    await ctx.watch();
+  }
   console.log('Watching for changes...');
 } else {
   await build();

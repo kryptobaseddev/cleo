@@ -26,6 +26,7 @@
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
+import { emitGoalStatus } from '../lib/emit-goal-status.js';
 import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
 
 /**
@@ -228,8 +229,7 @@ const statusCommand = defineCommand({
     task: { type: 'string', description: 'Only goals serving this task (T123)' },
   },
   async run({ args }) {
-    // bin/cleo.js answers the plain form through the same module, without this CLI (T15623).
-    const { emitGoalStatus } = await import('../goal-status-entry.js');
+    // bin/cleo.js answers the plain form through goal-status-entry.ts, without this CLI (T15623).
     await emitGoalStatus(typeof args.task === 'string' ? args.task : undefined);
   },
 });
