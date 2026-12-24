@@ -372,8 +372,11 @@ export function processStopDispatchDeps(
   return {
     provider,
     askEnforce: async (input) => {
-      if (outside(input) || (await askEnforceOptedOut(env, process.cwd()))) return '';
+      if (outside(input)) return '';
       const entry = await import('./ask-enforce-entry.js');
+      // Most turns ask nothing: decide that before loading the config and CAAMP (T15623).
+      if (!(await entry.mayBlockTurn(input, env))) return '';
+      if (await askEnforceOptedOut(env, process.cwd())) return '';
       const lookup = await entry.caampAskToolLookup();
       const answer = await entry.askEnforceHook(provider, input, env, lookup);
       return answer.exitCode === 2 ? blockAnswer(answer.stderr.trim(), provider) : answer.stdout;

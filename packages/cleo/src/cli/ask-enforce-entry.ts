@@ -313,6 +313,33 @@ export async function caampAskToolLookup(): Promise<AskToolLookup> {
 }
 
 /**
+ * Whether this turn would be blocked before ask-tool names are considered.
+ * Those names only ever turn a block into an allow, so `false` is final and
+ * spares the common turn, which asks nothing, CAAMP and the config (T15623).
+ *
+ * @param stdin - the Stop payload.
+ * @param env - environment (mode).
+ * @returns `false` when {@link askEnforceHook} would answer {@link SILENT}.
+ */
+export async function mayBlockTurn(
+  stdin: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<boolean> {
+  if (askEnforceMode(env) === 'off') return false;
+  const turn = parseStopTurn(stdin);
+  if (turn === null) return false;
+  const { classifyOwnerAsk } = await import('@cleocode/core/harness/ask-enforce.js');
+  const verdict = classifyOwnerAsk({
+    lastAssistantText: turn.lastAssistantText,
+    turnToolCalls: turn.toolCalls,
+    askToolNames: [],
+    stopHookActive: turn.stopHookActive,
+    blocksThisTurn: turn.loopCount,
+  });
+  return verdict.verdict === 'block';
+}
+
+/**
  * Run the ask-enforce hook for one Stop payload.
  *
  * @param provider - the harness.

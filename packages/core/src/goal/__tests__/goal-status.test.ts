@@ -78,8 +78,8 @@ describe('goalStatus (T13821)', () => {
     goal('later', 'schema: goal/v1\nid: later\ntitle: Later\ncleo: {tasks: [T9]}\n');
   });
 
-  it('drafted goals list the tasks from cleo.tasks and proves', () => {
-    expect(draftedGoals(root)).toEqual([
+  it('drafted goals list the tasks from cleo.tasks and proves', async () => {
+    expect(await draftedGoals(root)).toEqual([
       { slug: 'later', title: 'Later', tasks: ['T9'] },
       { slug: 'ship-a', title: 'Ship A', tasks: ['T1', 'T2', 'T3'] },
     ]);

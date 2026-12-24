@@ -213,8 +213,9 @@ interface CoreCleoReads {
  * run (`show`, `list --parent`, `saga members`, `saga rollup`), loaded on
  * use, and is refused exactly when that verb exits non-zero: one missing id
  * refuses a whole `show A B`, and an empty `list` exits 100 (T15534).
+ * `onStoreRead` runs before each read, the only thing here that opens a store.
  */
-function coreCleoReads(projectRoot: string, env: Env): CoreCleoReads {
+function coreCleoReads(projectRoot: string, env: Env, onStoreRead?: () => void): CoreCleoReads {
   const refusals = new Set<string>();
   const asSpawned = (unread: readonly string[]): string[] =>
     unread.map(
@@ -244,7 +245,10 @@ function coreCleoReads(projectRoot: string, env: Env): CoreCleoReads {
     for (const warning of held ?? []) pushWarning(warning);
     return text;
   };
-  const show = async (id: string) => (await import('../tasks/show.js')).taskShow(projectRoot, id);
+  const show = async (id: string) => {
+    onStoreRead?.();
+    return (await import('../tasks/show.js')).taskShow(projectRoot, id);
+  };
 
   return {
     asSpawned,
@@ -269,6 +273,7 @@ function coreCleoReads(projectRoot: string, env: Env): CoreCleoReads {
       },
       children: async (parent) => {
         const argv = `list --parent ${parent} --full --limit 0`;
+        onStoreRead?.();
         const { taskList } = await import('../tasks/list.js');
         const page = data(argv, await taskList(projectRoot, { parent, limit: 0 }));
         if (page.tasks.length > 0) return page.tasks;
@@ -276,10 +281,12 @@ function coreCleoReads(projectRoot: string, env: Env): CoreCleoReads {
         throw refusal(argv, ExitCode.NO_DATA, await envelope(page, 'tasks.list', 'No tasks found'));
       },
       sagaMembers: async (sagaId) => {
+        onStoreRead?.();
         const { sagaMembers } = await import('../sagas/members.js');
         return data(`saga members ${sagaId}`, await sagaMembers(projectRoot, { sagaId })).members;
       },
       rollup: async (sagaId) => {
+        onStoreRead?.();
         const { sagaRollup } = await import('../sagas/rollup.js');
         return data(`saga rollup ${sagaId}`, await sagaRollup(projectRoot, { sagaId }));
       },
@@ -604,6 +611,7 @@ export async function resolveGoalStartBin(
  * @param projectRoot - absolute project root (the bin's cwd)
  * @param env - environment for the bin lookup and the read (default `process.env`)
  * @param timeoutMs - deadline for the read (default 15 s; `cleo doctor` passes 2 s)
+ * @param onStoreRead - told when the goal's `cleo:` block needs the task store
  * @returns the status shape, or a failure (`E_GOAL_RUNTIME_MISSING`,
  *   `E_GOAL_RUNTIME_SCHEMA`, `E_GOAL_RUNTIME_USAGE`, `E_GOAL_RUNTIME_TIMEOUT`,
  *   `E_GOAL_RUNTIME_FAILED`)
@@ -612,6 +620,7 @@ export async function readGoalStatus(
   projectRoot: string,
   env: Env = process.env,
   timeoutMs = 15_000,
+  onStoreRead?: () => void,
 ): Promise<EngineResult<GoalRuntimeStatus>> {
   const bin = resolveGoalBin(env);
   if (bin === null) return goalRuntimeMissing();
@@ -622,7 +631,7 @@ export async function readGoalStatus(
   }
   // The reply goes through the bin's own JSON contract, so both paths answer and fail alike.
   const root = realpathSync(projectRoot);
-  const { cleo, asSpawned } = coreCleoReads(root, env);
+  const { cleo, asSpawned } = coreCleoReads(root, env, onStoreRead);
   const read = goal.readStatus(root, { env, ...(cleo === undefined ? {} : { cleo }) }).then(
     (status): GoalReply => {
       const rollup = status.cleo && { ...status.cleo, unread: asSpawned(status.cleo.unread) };

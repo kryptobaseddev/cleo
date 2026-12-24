@@ -228,17 +228,9 @@ const statusCommand = defineCommand({
     task: { type: 'string', description: 'Only goals serving this task (T123)' },
   },
   async run({ args }) {
-    const { goalStatus } = await import('@cleocode/core/goal/status.js');
-    const result = await goalStatus({
-      projectRoot: getProjectRoot(),
-      ...(typeof args.task === 'string' && args.task ? { taskId: args.task } : {}),
-    });
-    if (!result.success) {
-      cliError(result.error.message, result.error.code, { fix: result.error.fix });
-      process.exitCode = result.error.exitCode ?? 1;
-      return;
-    }
-    cliOutput(result.data, { command: 'goal status', operation: 'goal.status' });
+    // bin/cleo.js answers the plain form through the same module, without this CLI (T15623).
+    const { emitGoalStatus } = await import('../goal-status-entry.js');
+    await emitGoalStatus(typeof args.task === 'string' ? args.task : undefined);
   },
 });
 

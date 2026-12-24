@@ -479,6 +479,8 @@ const cleoBuildOptions = {
     // runs before every agent shell command, so it skips the CLI bootstrap).
     { in: 'packages/cleo/src/cli/hook-entry.ts', out: 'cli/hook-entry' },
     { in: 'packages/cleo/src/cli/project-hook-entry.ts', out: 'cli/project-hook-entry' },
+    // T15623: `bin/cleo.js` imports this for a plain `cleo goal status`.
+    { in: 'packages/cleo/src/cli/goal-status-entry.ts', out: 'cli/goal-status-entry' },
     // T13137: the detached dist-tags check behind the passive update notice,
     // spawned by `lib/update-notice.ts` from the file beside `cli/index.js`.
     { in: 'packages/cleo/src/cli/update-check-entry.ts', out: 'cli/update-check-entry' },
