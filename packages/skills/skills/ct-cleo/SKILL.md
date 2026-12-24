@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.53.0
+  version: 2.54.0
   tier: core
   install: harness
   covers:
@@ -125,7 +125,7 @@ Code-graph answers (`cleo nexus impact`, `context`, `full-context`, `why`, `sear
 
 Before stopping a watcher, run `cleo session job hold <id> --reason "<condition>"`. Check ownership, liveness and the hold with `cleo session job list --id <id>`. Once the condition is met, `cleo session job release <id> --hold-id <restartHold.id>` restores restart suggestions. Neither command controls a process.
 
-Use `cleo session end --next-action "Check the queue" --next-action "Report the result"` to save steps in order. Keep steps within 500 characters and check `nextActionTruncation` on the receipt. On resume, read `continuation.nextActions` for the sequence. New handoffs use the first nonblank step as the `nextAction` hint. Older hints may show the last step.
+Use `cleo session end --next-action "Check the queue" --next-action "Report the result"` to save ordered steps. Check `nextActionTruncation` for cuts over 500 characters. Read `continuation.nextActions` and `continuation.blockers` in `cleo session handoff` for the latest end or `cleo session show <id> --include debrief --full` for a specific writer. The `nextAction` hint may show only one step. Use up to 50 distinct items per list. Other fields over 500 characters fail before end. Keep `--stale` separate. For task notes, repeat `--note` on `cleo update` or pass a JSON `notes` array to append a batch in order. A linked checkpoint takes one action. On `E_EXPORT_FAILED`, the end already succeeded. Read the recorded session instead of repeating the end.
 
 `cleo session start` binds the calling agent process (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, …), pane (`TMUX_PANE`, …), tab (`TERM_SESSION_ID`, …), CI job (`GITHUB_RUN_ID`+`GITHUB_RUN_ATTEMPT`+`GITHUB_JOB`, `CI_JOB_ID`) or ssh login tty (`SSH_TTY`+`SSH_CONNECTION`).
 With no provider key it also walks the process tree (T12864): a known single-agent harness (Kimi, aider, amp, cursor-agent, … — past its per-call `bash -c` shells) or an interactive / script shell becomes the identity, so `session start` then `cleo start` in separate `bash -c` calls share one session; a harness below a human's tab / pane, an ssh login or a CI job gets its own, more specific key, so it must run `cleo session start` itself.
