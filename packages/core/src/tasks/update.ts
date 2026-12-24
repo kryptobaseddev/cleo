@@ -449,10 +449,10 @@ export async function updateTask(
     options.retireHandoff ||
     (notes.length > 0 && [...history, ...notes].some((note) => note.includes('"leadHandoff"')))
   ) {
-    const { savedHandoffIndex } = await import('../sessions/resume-intent.js');
-    const saved = savedHandoffIndex(history);
+    const { isHandoffNote, newestLeadHandoff } = await import('../sessions/resume-lead.js');
+    const saved = newestLeadHandoff(options.taskId, history);
     if (options.retireHandoff) {
-      if (checkpoint || saved < 0) {
+      if (checkpoint || !saved) {
         // @sync-invariant none:input-shape Retire exactly one saved handoff, never while saving another.
         throw new CleoError(
           ExitCode.VALIDATION_ERROR,
@@ -477,8 +477,8 @@ export async function updateTask(
       );
       handoff = 'retired';
     } else if (checkpoint) {
-      handoff = saved < 0 ? 'saved' : 'replaced';
-    } else if (savedHandoffIndex([...history, ...notes]) !== saved) {
+      handoff = saved ? 'replaced' : 'saved';
+    } else if (notes.some(isHandoffNote)) {
       // @sync-invariant none:input-shape A plain note never replaces or retires a handoff.
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
@@ -487,7 +487,7 @@ export async function updateTask(
           fix: 'Use --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff to retire it.',
         },
       );
-    } else if (saved >= 0) handoff = 'kept';
+    } else if (saved) handoff = 'kept';
   }
 
   if (checkpoint) {

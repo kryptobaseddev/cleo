@@ -43,7 +43,9 @@ async function cli(command: Parameters<typeof runCommand>[0], ...rawArgs: string
 }
 const update = (...args: string[]) => cli(updateCommand, 'T001', ...args);
 const lead = () => cli(sessionCommand, 'board', '--lead', '--no-mbx');
-const resume = () => cli(resumeCommand, '--no-mbx', '--no-prs', '--no-git-page');
+const resume = () => cli(resumeCommand, '--board', '--no-mbx', '--no-prs', '--no-git-page');
+/** What a bare `cleo resume` leads with. */
+const view = () => cli(resumeCommand, '--no-mbx', '--no-prs');
 const link = (headSha: string) =>
   linkTaskPr(
     env.tempDir,
@@ -135,6 +137,7 @@ it('keeps the handoff on every surface after plain notes', async () => {
     // Later notes are shown beside the handoff, never dropped.
     expect(JSON.stringify(board)).toContain('Waiting for the second reviewer');
   }
+  expect(await view()).toMatchObject({ savedNextAction: action, status: 'checked', blockers });
   await update('--note', 'x'.repeat(20000));
   expect(await lead()).toMatchObject({ handoff });
 
@@ -201,6 +204,9 @@ it.each([
     handoff: { success: false },
     leadTransfer: { authorized: false, next: expect.stringMatching(/^Held\. /) },
   });
+  const resumed = (await view()) as { status: string; holds: { text: string }[] };
+  expect(resumed.status).not.toBe('checked');
+  expect(resumed.holds.map((hold) => hold.text)).toEqual([text]);
   for (const read of [latest.board, latest.briefing]) {
     const note = await read();
     expect(note).toMatchObject({ handoffState: 'held', holds: { total: 1 } });

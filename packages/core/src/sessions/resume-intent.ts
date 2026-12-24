@@ -26,7 +26,6 @@ import type {
   ResumeWait,
   TaskWaitingOn,
 } from '@cleocode/contracts';
-import type { ResumeLeadHold, ResumeLeadHolds } from '@cleocode/contracts/resume.js';
 import { getCleoPlatformPaths } from '@cleocode/paths';
 import { DEADLINE_EXCEEDED, runBoundedGit, withDeadline } from '../git/bounded-git.js';
 import type { MbxRunResult, MbxStuckAgent } from '../orchestrate/agentmbx.js';
@@ -155,109 +154,22 @@ export function noteIntent(notesJson: string | null): ResumeIntentEntry | null {
 }
 
 /**
- * Locate the typed lead handoff in force. A later plain note never displaces it;
- * only a newer handoff or an explicit retirement (`leadHandoff: null`) does (T15639).
- * Only a whole written wrapper counts, never an action quoted in prose.
+ * One line of a hold, from the line or sentence the shared detector flags.
  *
- * @param notes - Stored task note history, oldest first.
- * @returns The index of the handoff's note, or -1 when there is none or it was retired.
+ * @param text - A note or blocker `isSessionHold` accepts.
  */
-export function savedHandoffIndex(notes: readonly unknown[]): number {
-  for (let index = notes.length - 1; index >= 0; index--) {
-    const raw = notes[index];
-    if (typeof raw !== 'string' || !raw.includes('"leadHandoff"')) continue;
-    try {
-      const value: unknown = JSON.parse(raw.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, ''));
-      if (!value || typeof value !== 'object' || !('leadHandoff' in value)) continue;
-      if (value.leadHandoff === null) return -1;
-      if (typeof value.leadHandoff === 'object' && !Array.isArray(value.leadHandoff)) return index;
-    } catch {
-      // Prose that mentions the key is not a handoff.
-    }
-  }
-  return -1;
-}
-
-/** Quoted holds per read. The total is always reported, so an unquoted one is never silent. */
-const HOLDS_MAX = 3;
-
-/** The wrapper {@link savedHandoffIndex} accepted. Its fields are still unchecked. */
-type SavedHandoffNote = {
-  leadHandoff: { savedNextAction?: unknown; blockers?: unknown };
-  /** Note count of every other open root when the checkpoint was saved. */
-  rootNotes?: Record<string, unknown> | null;
-};
-
-/** Quote from the line or sentence the shared detector flags. Null when the text holds nothing. */
-function holdQuote(text: string): string | null {
-  if (!isSessionHold(text)) return null;
+export function holdQuote(text: string): string {
   const parts = text.split(/(?<=[.!?])\s+|\n+/);
   return line(parts.slice(Math.max(parts.findIndex(isSessionHold), 0)).join(' '));
 }
 
 /**
- * Holds that outrank the saved lead handoff: a STOP or HOLD in the checkpoint's own action
- * or blockers, or in a note written after it on any open anchor root.
- * Ordinary notes never clear a hold. A new handoff or a retirement does (T15608, T15639).
- *
- * @param histories - Stored note history by task ID, oldest first.
- * @param continuation - The task that carries the handoff.
- * @returns The newest holds with a total, or undefined without a saved handoff or a hold.
- */
-export function handoffHolds(
-  histories: ReadonlyMap<string, string>,
-  continuation: string,
-): ResumeLeadHolds | undefined {
-  const parse = (json = '[]'): unknown[] => {
-    try {
-      const notes: unknown = JSON.parse(json);
-      return Array.isArray(notes) ? notes : [];
-    } catch {
-      return [];
-    }
-  };
-  const split = (raw: unknown) => {
-    const text = typeof raw === 'string' ? raw : '';
-    const stamp = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: /.exec(text);
-    return { at: isoOf(stamp?.[1]), text: text.slice(stamp?.[0].length ?? 0) };
-  };
-  const own = parse(histories.get(continuation));
-  const saved = savedHandoffIndex(own);
-  if (saved < 0) return;
-  const { at: savedAt, text: wrapper } = split(own[saved]);
-  const { leadHandoff, rootNotes }: SavedHandoffNote = JSON.parse(wrapper);
-  const holds: ResumeLeadHold[] = [];
-  const add = (taskId: string, at: string | null, index: number, source: unknown) => {
-    const text = typeof source === 'string' ? holdQuote(source) : null;
-    if (text) holds.push({ taskId, at, beforeNote: index + 1, text });
-  };
-  const blockers: unknown[] = Array.isArray(leadHandoff.blockers) ? leadHandoff.blockers : [];
-  for (const source of [leadHandoff.savedNextAction, ...blockers])
-    add(continuation, savedAt, saved, source);
-  for (const [taskId, json] of histories) {
-    const notes = parse(json);
-    // Notes are append-only, so the count recorded at the save orders another root exactly.
-    const seen: unknown = taskId === continuation ? saved + 1 : rootNotes?.[taskId];
-    const counted = typeof seen === 'number' && seen <= notes.length;
-    notes.forEach((raw, index) => {
-      const { at, text } = split(raw);
-      // Without a count only stamps order the roots. The same second may be later, so it holds.
-      if (counted ? index < seen : !at || !savedAt || at < savedAt) return;
-      add(taskId, at, index, text);
-    });
-  }
-  if (!holds.length) return;
-  holds.sort((x, y) => (y.at ?? '').localeCompare(x.at ?? '') || y.beforeNote - x.beforeNote);
-  return { total: holds.length, notes: holds.slice(0, HOLDS_MAX) };
-}
-
-/**
  * Keep the original position for tasks.show, even with blank trailing entries.
  * @param notesJson - Stored task note history, oldest first.
- * @param locateCheckpoint - Include the saved handoff when later notes follow it.
+ * @param handoffNote - 1-based position of the saved handoff, included when later notes follow it.
  * @returns The preview and its exclusive page boundary, or null without a usable note.
  */
-export function latestTaskNote(notesJson: string | null, locateCheckpoint = false) {
+export function latestTaskNote(notesJson: string | null, handoffNote = 0) {
   let notes: unknown = [];
   try {
     notes = JSON.parse(notesJson ?? '[]');
@@ -276,7 +188,7 @@ export function latestTaskNote(notesJson: string | null, locateCheckpoint = fals
     ref: null,
   };
   // Use the same snapshot and positions as the current note.
-  const checkpoint = locateCheckpoint ? savedHandoffIndex(notes) : -1;
+  const checkpoint = handoffNote - 1;
   return {
     entry,
     beforeNote: index + 1,
