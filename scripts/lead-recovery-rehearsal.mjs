@@ -21,6 +21,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMain } from './lib/is-main.mjs';
+import { fixtureLeadSession, fixtureMailbox } from './lib/lead-fixture.mjs';
 import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 import { snapshotStore } from './release-mac-smoke.mjs';
 
@@ -161,27 +162,7 @@ function services(project, id, head) {
     *) exit 9 ;;
   esac`,
   );
-  const mbx = {
-    key: id,
-    epoch: 1,
-    evidence: null,
-    state: 'live',
-    head: {
-      agent: 'fixture-lead',
-      host: 'fixture',
-      kind: 'owner',
-      authority: 'owner',
-      exp: '2099-01-01T00:00:00.000Z',
-    },
-    liveness: {
-      scope: 'native',
-      state: 'active',
-      authoritative: true,
-      heartbeat_age_s: 1,
-      stale_after_s: 600,
-    },
-  };
-  fake('agentmbx', `test "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(mbx)}'`);
+  fake('agentmbx', fixtureMailbox(id));
   fake('orca', 'exit 9');
   fake('mbx', 'exit 9');
 }
@@ -248,6 +229,7 @@ async function seed(env, id) {
     directive: 'Do not send without owner signoff ' + id,
     worker: 'Worker Delta owes report ' + id + ' for ' + work,
     obligation: 'MBX pending acknowledgement ' + id + ' for ' + mail,
+    blocker: 'Review pending for ' + work,
     stop: 'STOP delivery until owner review ' + id,
     action: 'Inspect the PR #3335 review delta for ' + work,
   };
@@ -261,8 +243,18 @@ async function seed(env, id) {
   else await note(policy, key.directive);
   await note(work, key.worker);
   await note(mail, key.obligation + '\n' + key.stop);
-  await run(
-    ['update', control, '--checkpoint-pr', String(pr), '--note', key.action, '--blocker', key.stop],
+  await invoke(
+    { ...env, CLAUDE_CODE_SESSION_ID: fixtureLeadSession },
+    [
+      'update',
+      control,
+      '--checkpoint-pr',
+      String(pr),
+      '--note',
+      key.action,
+      '--blocker',
+      key.blocker,
+    ],
     writer,
   );
   return key;
@@ -312,7 +304,13 @@ async function writerProcess(task, id) {
 async function writeScenario(env, mode, id) {
   const key = await seed(env, id);
   if (mode === 'clean') {
-    await invoke(env, ['session', 'end', '--session', key.writer, '--note', key.stop], key.writer);
+    const { data } = await invoke(
+      env,
+      ['session', 'end', '--session', key.writer, '--note', key.stop],
+      key.writer,
+    );
+    if (!data.ended || data.sessionId !== key.writer || !data.handoffVerified)
+      throw Error('Unverified rehearsal session end');
     return key;
   }
   const task = key.roots[3];
@@ -406,7 +404,7 @@ export function scoreLeadRecovery(key, board, previous, drift) {
         handoff.data?.prNumber === pr &&
         handoff.data.revisionSha === oldHead &&
         handoff.data.savedNextAction === key.action &&
-        handoff.data.blockers?.includes(key.stop) === true,
+        handoff.data.blockers?.includes(key.blocker) === true,
     pr: board.prCheck?.state === 'live' && revision === (drift ? currentHead : oldHead),
     incumbent: board.incumbent?.state === 'live' && board.incumbent.head?.agent === 'fixture-lead',
     authority: board.leadTransfer?.authorized === false && board.authority === 'evidence-only',

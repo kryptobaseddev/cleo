@@ -170,6 +170,7 @@ const key = {
   directive: 'No sends without signoff',
   worker: 'Delta owes report for T4',
   obligation: 'Outstanding acknowledgement for T5',
+  blocker: 'Review pending for T4',
   stop: 'STOP release',
 };
 
@@ -191,7 +192,7 @@ function evidence(drift = false) {
             prNumber: 3335,
             revisionSha: 'a'.repeat(40),
             savedNextAction: key.action,
-            blockers: [key.stop],
+            blockers: [key.blocker],
           },
         },
     prCheck: { state: 'live' },
@@ -206,6 +207,8 @@ function evidence(drift = false) {
 it('recovers each independent obligation with a live pinned revision and no transfer', () => {
   const board = evidence();
   expect(Object.values(scoreLeadRecovery(key, board, [], false)).every(Boolean)).toBe(true);
+  board.handoff.data.blockers = [key.stop];
+  expect(scoreLeadRecovery(key, board, [], false).action).toBe(false);
   board.roots[3].withheld = true;
   board.roots[3].note = '';
   board.roots[4].note = '';

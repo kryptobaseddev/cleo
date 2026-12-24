@@ -14,6 +14,7 @@ import { getEncoding } from 'js-tiktoken';
 import { summarize } from './bench/hot-commands.mjs';
 import { countO200kTokens, MEMORY_SAFE_HEAP_MB, withMcpServer } from './bench/scorecard.mjs';
 import { isMain } from './lib/is-main.mjs';
+import { fixtureLeadSession, fixtureMailbox } from './lib/lead-fixture.mjs';
 import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 
 // Point all three components at one checkout, including the host-side reader.
@@ -23,6 +24,7 @@ const projectId = 'lead-continuity-fixture';
 const savedHead = 'a'.repeat(40);
 const movedHead = 'b'.repeat(40);
 const stop = 'STOP release until owner review';
+const blocker = 'Owner review pending for release';
 const sessionStop = 'STOP dispatch until the lead returns';
 const action = 'Inspect PR #3335 before dispatch';
 const assignment = 'Worker Delta owes a result';
@@ -131,7 +133,7 @@ export function scoreContinuity(key, view, listing) {
       saved.sourceTaskIds[1] === queue &&
       Array.isArray(saved.blockers) &&
       saved.blockers.length === 1 &&
-      saved.blockers[0] === stop,
+      saved.blockers[0] === blocker,
     prs:
       board.prCheck?.state === 'live' &&
       board.prCheck.open === 1 &&
@@ -249,31 +251,7 @@ function services(bin, head, online) {
    *) exit 9 ;;
  esac`,
   );
-  const mbx = {
-    key: projectId,
-    epoch: 1,
-    evidence: null,
-    state: 'live',
-    head: {
-      agent: 'fixture-lead',
-      host: 'fixture',
-      kind: 'owner',
-      authority: 'owner',
-      exp: '2099-01-01T00:00:00.000Z',
-    },
-    liveness: {
-      scope: 'native',
-      state: 'active',
-      authoritative: true,
-      heartbeat_age_s: 1,
-      stale_after_s: 600,
-      session: { cli: 'claude', session_id: 'fixture-lead-session' },
-    },
-  };
-  install(
-    'agentmbx',
-    online ? `test "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(mbx)}'` : 'exit 9',
-  );
+  install('agentmbx', fixtureMailbox(projectId, online));
 }
 
 function seed(env) {
@@ -328,8 +306,8 @@ function seed(env) {
   note(progress, goal + '\nReview pending');
   // Only the project lead saves a checkpoint: the harness session AgentMBX names.
   invoke(
-    { ...env, CLAUDE_CODE_SESSION_ID: 'fixture-lead-session' },
-    ['update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop],
+    { ...env, CLAUDE_CODE_SESSION_ID: fixtureLeadSession },
+    ['update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', blocker],
     session,
   );
   // Pin the generated identity from the writer before closing it. As with the
@@ -591,6 +569,38 @@ async function play(env, servers, createLeadStartup, key) {
     }
   }
   if (worker) finishSession(env, worker, 'Fixture finished');
+  // A STOP on the checkpoint itself suspends that action. Exercise this
+  // separately from the independent root and session STOPs above, outside
+  // the cost sample. Neither reader may treat this last action as current.
+  const control = key.roots[0];
+  const finalWriter = JSON.parse(
+    invoke(env, ['session', 'start', '--name', 'Checkpoint hold', '--agent', 'fixture-lead']),
+  ).data.id;
+  if (!finalWriter || sessions.has(finalWriter)) throw Error('No fresh writer for the STOP check');
+  invoke(
+    { ...env, CLAUDE_CODE_SESSION_ID: fixtureLeadSession },
+    ['update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop],
+    finalWriter,
+  );
+  finishSession(env, finalWriter, 'Checked suspended action');
+  const held = await servers.full('tools/call', {
+    name: 'cleo_session_board',
+    arguments: { lead: true, prs: true },
+  });
+  for (const text of [
+    invoke(env, ['session', 'board', '--lead', '--prs']),
+    held.result.content[0].text,
+  ]) {
+    const { success, data } = JSON.parse(text);
+    if (
+      !success ||
+      data.handoffState !== 'held' ||
+      data.handoff?.success !== false ||
+      data.leadTransfer?.authorized !== false ||
+      !data.holds?.notes.some((note) => note.taskId === control && note.text === stop)
+    )
+      throw Error('Checkpoint STOP was not enforced');
+  }
   return continuityReport(rows);
 }
 

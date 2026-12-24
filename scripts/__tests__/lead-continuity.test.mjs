@@ -13,7 +13,7 @@ const checkpoint = {
   revisionSha: head,
   savedNextAction: 'Inspect PR #3335 before dispatch',
   sourceTaskIds: ['T1', 'T2'],
-  blockers: ['STOP release until owner review'],
+  blockers: ['Owner review pending for release'],
   receiptId: 'receipt',
 };
 const key = {
