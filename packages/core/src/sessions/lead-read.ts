@@ -127,7 +127,7 @@ function withoutEmpty(record: unknown): unknown {
 }
 
 function leadShow(data: Row, shown: Row, fullView: string): Row {
-  const task = {
+  const task: Row = {
     ...shown,
     ...(shown.relationCounts !== undefined && {
       relationCounts: withoutEmpty(shown.relationCounts),
