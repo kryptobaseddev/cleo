@@ -225,6 +225,24 @@ function goalContinuation(reason: string) {
         ? line
         : summary;
     reason = reason.replace(/^Criteria: .+$/m, () => `Criteria: ${shown}`);
+    if (reason.length > MAX_REASON_CHARS) {
+      // Even after folding, long prose can hide a later stop order. Never
+      // present a clipped action as complete or let a partial one authorize work.
+      const end = '\n</goal_status>';
+      const lines = reason.split(/\r?\n/);
+      reason = `${header[0]}\nSTOP. Goal context omitted. Read cleo-goal status --json and confirm run ${header[2]} before acting.`;
+      for (const field of [
+        /^Plan: /,
+        /^Last progress \(turn \d+\): /,
+        /^Budget: /,
+        /^Criteria: /,
+      ]) {
+        const line = lines.find((item) => field.test(item));
+        if (line && reason.length + line.length + 1 + end.length <= MAX_REASON_CHARS)
+          reason += `\n${line}`;
+      }
+      reason += end;
+    }
   }
   return { reason, progress };
 }

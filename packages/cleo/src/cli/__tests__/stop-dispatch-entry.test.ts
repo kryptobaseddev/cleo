@@ -109,6 +109,21 @@ describe('long goal continuations (T15711)', () => {
     expect(result.progress).toBe('run 2a63e611a001, turn 23, 316/318 proven, active stage S2');
   });
 
+  it('keeps plan and progress ahead of oversized prose and refuses partial actions', () => {
+    for (const long of ['prose '.repeat(900), '']) {
+      const progress = long ? tail : tail.replace('STOP.', 'deploy '.repeat(800) + 'STOP.');
+      const got = parseTick(block(`${header}\n${long}\nCriteria: · C1  · C2\n${progress}`));
+      if (got.kind !== 'block') throw new Error('Expected a continuation');
+      const reason = JSON.parse(got.answer).reason;
+      expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+      expect(reason).toContain('STOP. Goal context omitted.');
+      expect(reason).toContain('Plan: S1 done · S2 active');
+      expect(reason).not.toContain('deploy');
+      if (long) expect(reason).toContain('STOP. Await review.');
+      expect(reason.endsWith('</goal_status>')).toBe(true);
+    }
+  });
+
   it('counts an oversized alternating board and preserves the stop instruction', () => {
     const marks = Array.from(
       { length: 320 },
