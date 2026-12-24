@@ -17,7 +17,7 @@ import { estimateTokens } from '@cleocode/lafs';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compactResumeBoard } from '../../dispatch/mvi-projection.js';
-import { readSessionHoldPage } from '../handoff.js';
+import { prioritizeHandoffs, readSessionHoldPage } from '../handoff.js';
 
 /** Every row-returning accessor read: its name, its argument and how many rows came back. */
 const reads: { method: string; arg: unknown; rows: number }[] = [];
@@ -1223,6 +1223,79 @@ describe('project anchors beyond recent sessions', () => {
       expect(shifted.recheckCursor).toMatch(/^lead\./);
       expect(shifted.recheckCursor).not.toBe(first.recheckCursor);
       expect('sessionHoldsIncomplete' in shifted && shifted.sessionHoldsIncomplete).not.toBe(cmd);
+    });
+
+    it.each([
+      '- [ ] STOP',
+      '• STOP',
+      '_STOP_',
+      '1️⃣ STOP',
+      '[HOLD]',
+    ])('T15681 preserves the exact marked hold %s in history and ranks it before prose', async (mark) => {
+      const text = 'Review\n' + mark + ' release pending approval';
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_marker', 'ended'),
+        handoffJson: JSON.stringify({ note: text }),
+      });
+      expect((await readSessionHoldPage(root))?.holds).toEqual([
+        { sessionId: 'ses_marker', endedAt: PAST, note: text },
+      ]);
+      expect(prioritizeHandoffs([{ note: 'New routine note' }, { note: text }], 1)[0]?.note).toBe(
+        text,
+      );
+    });
+
+    it.each([
+      'Stop-gap documentation',
+      'hold music playing',
+      'HOLD-MUSIC sample',
+    ])('T15681 excludes %s from both the page and hold priority', async (text) => {
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_prose', 'ended'),
+        handoffJson: JSON.stringify({ note: text, nextAction: text }),
+      });
+      const directive = 'STOP: keep release blocked';
+      expect(prioritizeHandoffs([{ note: text }, { note: directive }], 1)[0]?.note).toBe(directive);
+      expect((await readSessionHoldPage(root))?.holds).toEqual([]);
+    });
+
+    it.each([
+      false,
+      true,
+    ])('T15681 spends bytes on the hold and its cursor before hints (also omit guidance %s)', async (omitGuidance) => {
+      const before = await read();
+      expect(before).toHaveProperty('localOrca');
+      expect(before.recheckCursor).toBeTruthy();
+      const accessor = await getTaskAccessor(root);
+      const row = { sessionId: 'ses_tight', endedAt: PAST, note: 'STOP: Δ' };
+      const minimal = {
+        ...before,
+        recentSessionHolds: [row],
+        localOrca: undefined,
+        ...(omitGuidance && { guidance: undefined }),
+      };
+      row.note += 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(minimal)));
+      const save = async () =>
+        accessor.upsertSingleSession({
+          ...session(row.sessionId, 'ended'),
+          handoffJson: JSON.stringify({ note: row.note }),
+        });
+      await save();
+      const tight = await read();
+      expect(tight).toMatchObject({
+        recentSessionHolds: [row],
+        roots: before.roots,
+        recheckCursor: expect.stringMatching(/^lead\./),
+        leadTransfer: { authorized: false },
+      });
+      expect(tight).not.toHaveProperty('localOrca');
+      expect(Buffer.byteLength(JSON.stringify(tight))).toBe(8192);
+      expect((await read()).recheckCursor).toBe(tight.recheckCursor);
+      row.note = row.note.slice(0, -1) + 'y';
+      await save();
+      expect((await read()).recheckCursor).not.toBe(tight.recheckCursor);
     });
 
     it('T15637 retains marked directives and ignores an ordinary debrief with no handoff', async () => {

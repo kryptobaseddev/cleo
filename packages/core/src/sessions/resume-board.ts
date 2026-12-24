@@ -824,13 +824,23 @@ export async function readResumeLead(
             hash('sha256', JSON.stringify([board.recheckCursor, holds, nextCursor]), 'base64url')
           : null,
     };
-    if (Buffer.byteLength(JSON.stringify(withHolds)) <= leadByteLimit(age)) return withHolds;
+    const limit = leadByteLimit(age);
+    const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
+    if (fits(withHolds)) return withHolds;
+
+    // The snapshot may have had room for worker discovery before the
+    // session evidence arrived. Keep the bound cursor and every source first.
+    const { localOrca, ...essential } = { localOrca: undefined, ...withHolds };
+    if (localOrca && fits(essential)) return essential;
+    const terse = { ...essential, guidance: undefined };
+    if (fits(terse)) return terse;
+
     // A refusal has no bound projection. A fresh list of PR heads is
     // optional evidence and must never push a current STOP off the board.
-    if (!board.recheckCursor && 'openPrHeads' in withHolds && board.prCheck.state === 'live') {
-      const { openPrHeads: _, ...sources } = withHolds;
+    if (!board.recheckCursor && 'openPrHeads' in terse && board.prCheck.state === 'live') {
+      const { openPrHeads: _, ...sources } = terse;
       const counted = { ...sources, prCheck: { ...board.prCheck, headsOmitted: true as const } };
-      if (Buffer.byteLength(JSON.stringify(counted)) <= leadByteLimit(age)) return counted;
+      if (fits(counted)) return counted;
     }
   }
   // Never clip a blocker or displace a root to fit optional session history.
