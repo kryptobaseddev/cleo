@@ -60,8 +60,11 @@ describe('printed lead commands, through the built CLI (T15649)', () => {
   const rows = () => {
     const db = new DatabaseSync(join(root, '.cleo', 'cleo.db'), { readOnly: true });
     try {
+      // A virtual table needs its extension; its rows are in shadow tables, which are read.
       const tables = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name",
+        )
         .all()
         .map((row) => String(row['name']));
       const store = Object.fromEntries(
