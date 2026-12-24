@@ -1219,7 +1219,7 @@ export const sessionCommand = defineCommand({
         resume: {
           type: 'boolean' as const,
           description:
-            'The view `cleo resume` prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with --no-prs and --no-mbx.',
+            'The view `cleo resume` prints for the lead seat, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with --no-prs and --no-mbx.',
         },
         workers: {
           type: 'boolean' as const,

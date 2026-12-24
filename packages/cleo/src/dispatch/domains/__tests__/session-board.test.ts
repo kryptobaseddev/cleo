@@ -3,8 +3,11 @@
  * boundary tests. The real board and its cursors live in core's board suite.
  * @task T15277
  */
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { claimCommand } from '../../../cli/commands/claim.js';
 import { resumeCommand } from '../../../cli/commands/resume.js';
 import { sessionCommand } from '../../../cli/commands/session.js';
 import { resolveFieldContext, setFieldContext } from '../../../cli/field-context.js';
@@ -66,6 +69,7 @@ describe('session.board is a read-only project query (T15277)', () => {
       prs: false,
       mbx: true,
       reconcile: true,
+      seatOnly: true,
     });
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {
@@ -95,7 +99,7 @@ describe('session.board is a read-only project query (T15277)', () => {
     expect(read).toHaveBeenCalledTimes(5);
     expect(leadResume).toHaveBeenCalledTimes(calls);
 
-    // Without a typed handoff both print the board.
+    // Off the lead seat, or without a typed handoff, a bare resume prints the board.
     leadResume.mockResolvedValue(null);
     await runCommand(resumeCommand, { rawArgs: [] });
     expect(await handler.query('board', { resume: true })).toMatchObject({
@@ -103,6 +107,29 @@ describe('session.board is a read-only project query (T15277)', () => {
       data: fixture.board,
     });
     expect(read).toHaveBeenCalledTimes(7);
+  });
+
+  it('T15646 sends every caller that needs board fields to --board, whoever holds the seat', async () => {
+    await runCommand(claimCommand, { rawArgs: ['adopt'] });
+    expect(cliError).toHaveBeenLastCalledWith(
+      expect.any(String),
+      6,
+      expect.objectContaining({ fix: expect.stringContaining('cleo resume --board') }),
+    );
+    process.exitCode = undefined;
+    const packages = resolve(import.meta.dirname, '../../../../..');
+    const lines = [
+      'skills/skills/ct-task-executor/SKILL.md',
+      'skills/skills/ct-orchestrator/SKILL.md',
+      'adapters/orca-plugin/src/actions.ts',
+    ].flatMap((path) => readFileSync(join(packages, path), 'utf8').split('\n'));
+    // recovery.kept, orphan listings, the whole board and the Orca board button.
+    const needsBoard = lines.filter(
+      (line) =>
+        /\bresume\b/.test(line) && /recovery\.kept|lists the dead|Whole board|\} resume/.test(line),
+    );
+    expect(needsBoard).toHaveLength(4);
+    for (const line of needsBoard) expect(line).toContain('resume --board');
   });
 
   it('T14971 follows an epic cursor without replaying tasks or reconciling sessions', async () => {

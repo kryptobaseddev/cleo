@@ -20,7 +20,7 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
   const root = allocateScratch({ owner: 'session.board', purpose: 'cold-lead' });
   const dir = join(root, '.cleo');
   const home = join(root, 'home');
-  const cli = (args: string[], sessionId?: string) => {
+  const cli = (args: string[], sessionId?: string, env: Record<string, string> = {}) => {
     const proc = spawnSync(
       process.execPath,
       [resolve(import.meta.dirname, '../../../../dist/cli/index.js'), ...args],
@@ -39,6 +39,7 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked') {
           CLEO_DISABLE_AUTO_SYNC: '1',
           CLEO_STEWARD_UNIT_DISABLE: '1',
           CLEO_DAEMON_DISABLE: '1',
+          ...env,
         },
         encoding: 'utf8',
         timeout: 30000,
@@ -252,8 +253,35 @@ esac
       data: { projectLesson: board.projectLesson },
     });
     expect(initial.content[0]!.text).not.toContain('Private incident history');
-    // T15646: a bare resume leads with the same handoff on the CLI and MCP.
-    const view = cli(['resume', '--no-mbx', '--no-prs']);
+    const binary = join(root, 'agentmbx');
+    const observation = {
+      key: projectId,
+      state: 'live',
+      epoch: 1,
+      evidence: null,
+      head: {
+        agent: 'fixture-lead',
+        host: 'fixture',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'claude', session_id: 'lead-session' },
+      },
+    };
+    writeFileSync(
+      binary,
+      `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
+      { mode: 0o700 },
+    );
+    // T15646: the lead view is the same on the CLI and MCP, for any session that names it.
+    const view = cli(['session', 'board', '--resume', '--no-mbx', '--no-prs']);
     expect(view).toMatchObject({
       savedNextAction: leadHandoff.savedNextAction,
       status: 'checked',
@@ -268,12 +296,26 @@ esac
     const sameBytes = JSON.stringify(view);
     expect(JSON.stringify(JSON.parse(viaMcp.content[0]!.text).data)).toBe(sameBytes);
     if (kind === 'linked') {
+      const mailbox = { CLEO_AGENTMBX_BIN: binary, CLEO_AGENTMBX_DISABLE: '0' };
+      // Only the session holding the lead seat gets it from a bare resume. Others keep the board.
+      expect(
+        cli(['resume'], undefined, { ...mailbox, CLAUDE_CODE_SESSION_ID: 'worker-session' }),
+      ).toMatchObject({ orphans: [], recovery: { kept: [] }, tasks: {} });
+      const lead = { ...mailbox, CLAUDE_CODE_SESSION_ID: 'lead-session' };
+      const live = JSON.stringify(cli(['resume'], undefined, lead));
+      expect(JSON.parse(live)).toMatchObject({
+        holds: [{ text: historicalStop }],
+        prs: { state: 'live', open: 2 },
+        incumbent: { state: 'live', agent: 'fixture-lead' },
+      });
       // With live PRs and the lead lookup, the native hook carries the same bytes too.
-      const live = JSON.stringify(cli(['resume']));
+      for (const [key, value] of Object.entries(lead)) vi.stubEnv(key, value);
       const reply = await callTool(gateway, 'cleo_session_board', { resume: true });
       expect(JSON.stringify(JSON.parse(reply.content[0]!.text).data)).toBe(live);
       expect(JSON.stringify((await readLeadStartup(root))?.resume)).toBe(live);
-      expect(JSON.parse(live)).toMatchObject({ prs: { state: 'live', open: 2 } });
+      vi.stubEnv('CLEO_AGENTMBX_BIN', undefined);
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
     }
     const read = async (cursor?: string, compact = false) => {
       const reply = await callTool(gateway, route.mcp, {
@@ -297,32 +339,6 @@ esac
       const page = cli(['session', 'board', '--lead', '--cursor', 'holds.first']);
       expect(page).toMatchObject({ holds: recentSessionHolds, nextCursor: null });
       expect((await read('holds.first')).data).toEqual(page);
-      const binary = join(root, 'agentmbx');
-      const observation = {
-        key: projectId,
-        state: 'live',
-        epoch: 1,
-        evidence: null,
-        head: {
-          agent: 'fixture-lead',
-          host: 'fixture',
-          kind: 'owner',
-          authority: 'owner',
-          exp: '2099-01-01T00:00:00.000Z',
-        },
-        liveness: {
-          scope: 'native',
-          state: 'active',
-          authoritative: true,
-          heartbeat_age_s: 1,
-          stale_after_s: 600,
-        },
-      };
-      writeFileSync(
-        binary,
-        `#!/bin/sh\ntest "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(observation)}'\n`,
-        { mode: 0o700 },
-      );
       for (const provider of ['claude-code', 'codex']) {
         const hook = spawnSync(
           process.execPath,

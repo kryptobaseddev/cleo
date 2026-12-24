@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.23.0
+version: 2.24.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.23.0
+  version: 2.24.0
   tier: core
   install: harness
   covers:
@@ -414,7 +414,7 @@ PRs, and only then releases its claims (if that write fails, the session keeps
 every claim, nothing of it is released, and `recovery.failed` says so). A
 session nothing proves gone (a Claude Code or Codex session id records no
 process, or no binding at all) is never closed, however long it was silent:
-`cleo resume` reports it under `recovery.kept` as `liveness-unknown`.
+`cleo resume --board` reports it under `recovery.kept` as `liveness-unknown`.
 `claude --resume` or `codex resume` (same provider id, same harness kind and
 worktree) keeps its session after a crash, with an audited
 `session_crash_resumed` receipt and a once-only notice (`resumed session X
@@ -426,7 +426,7 @@ bound session starts one when the terminal identity is unambiguous (never for
 an unqualified caller of a harness live agents share, and never taking a
 worktree a live session owns); in the same harness and worktree it continues
 the crashed session once and adopts its claims, reported as
-`W_SESSION_CONTINUED`. From anywhere else, `cleo resume` lists the dead
+`W_SESSION_CONTINUED`. From anywhere else, `cleo resume --board` lists the dead
 session under `orphans` (each orphan is offered once), and one audited call
 takes its claims:
 

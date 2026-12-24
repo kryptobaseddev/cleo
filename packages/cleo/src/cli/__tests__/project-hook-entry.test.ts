@@ -103,21 +103,23 @@ describe('native shared hook entry', () => {
 
   it('T15646 hands over the resume view instead of the longer board', async () => {
     const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
-    const resume = { savedNextAction: 'Merge #1', blockers: ['Hold'], prs: { state: 'live' } };
-    lead.mockResolvedValue({
-      transferAuthorized: false,
-      incomplete: [],
-      board: { note: 'LONG BOARD' },
-      resume,
-    });
+    const resume = {
+      savedNextAction: 'Merge #1',
+      holds: [{ taskId: 'T1', at: null, text: 'STOP. No merges.' }],
+      prs: { state: 'live', open: 14, heads: [{ number: 1, headRefOid: 'a'.repeat(40) }] },
+      omitted: [{ section: 'prHeads', count: 13, read: 'gh pr list' }],
+    };
+    const incomplete = ['PR heads'];
+    lead.mockResolvedValue({ transferAuthorized: false, incomplete, board: null, resume });
     await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
     const context = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
       .additionalContext;
-    expect(context).toContain(
-      JSON.stringify({ transferAuthorized: false, incomplete: [], resume }),
-    );
-    expect(context).toContain('Check resume.prs');
-    expect(context).not.toContain('LONG BOARD');
+    expect(context).toContain(JSON.stringify({ transferAuthorized: false, incomplete, resume }));
+    // Heads that did not fit are counted, never reported as an unreadable queue.
+    expect(context).toContain('Open PRs (unordered) #1 and 13 more in resume.omitted.');
+    expect(context).toContain('Missing evidence: PR heads.');
+    expect(context).toContain('Run every resume.omitted[].read before acting.');
+    expect(context).not.toContain('Live PR list unavailable');
   });
 
   it('never accepts a role, alternate directory or event from native input', async () => {

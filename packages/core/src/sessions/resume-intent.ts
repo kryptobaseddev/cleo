@@ -152,6 +152,25 @@ export function noteIntent(notesJson: string | null): ResumeIntentEntry | null {
   return latestTaskNote(notesJson)?.entry ?? null;
 }
 
+/** Whether one stored note is a typed lead checkpoint, whatever its fields hold. */
+export function isCheckpointNote(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw.includes('"leadHandoff"')) return false;
+  const json = raw.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
+  try {
+    const value: unknown = JSON.parse(json);
+    return (
+      !!value &&
+      typeof value === 'object' &&
+      'leadHandoff' in value &&
+      !!value.leadHandoff &&
+      typeof value.leadHandoff === 'object' &&
+      !Array.isArray(value.leadHandoff)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Keep the original position for tasks.show, even with blank trailing entries.
  * @param notesJson - Stored task note history, oldest first.
@@ -178,25 +197,7 @@ export function latestTaskNote(notesJson: string | null, locateCheckpoint = fals
   };
   // Only locate a written wrapper. Never extract actions or infer authority from
   // older text. Use the same snapshot and positions as the current note.
-  const checkpoint = locateCheckpoint
-    ? notes.findLastIndex((raw) => {
-        if (typeof raw !== 'string' || !raw.includes('"leadHandoff"')) return false;
-        const json = raw.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
-        try {
-          const value: unknown = JSON.parse(json);
-          return (
-            !!value &&
-            typeof value === 'object' &&
-            'leadHandoff' in value &&
-            !!value.leadHandoff &&
-            typeof value.leadHandoff === 'object' &&
-            !Array.isArray(value.leadHandoff)
-          );
-        } catch {
-          return false;
-        }
-      })
-    : -1;
+  const checkpoint = locateCheckpoint ? notes.findLastIndex(isCheckpointNote) : -1;
   return {
     entry,
     beforeNote: index + 1,

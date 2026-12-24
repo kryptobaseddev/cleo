@@ -1476,7 +1476,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'resume',
     description:
-      "The lead's typed handoff in a few KB when the project has one: next action, blockers, PR, directives and tasks in flight. ",
+      'For the session holding the lead seat, its typed handoff in a few KB: next action, holds, blockers, PR, directives and tasks in flight. ',
     dispatches: [],
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },

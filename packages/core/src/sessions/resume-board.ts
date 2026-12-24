@@ -56,6 +56,7 @@ import type {
 } from '@cleocode/contracts';
 import type {
   ResumeLeadCheckpoint,
+  ResumeLeadOmission,
   ResumeLeadView,
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
@@ -73,6 +74,8 @@ import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
 import {
   aggregateProjectHandoff,
   handoffCuts,
+  isSessionHold,
+  PROJECT_HANDOFF_SESSION_WINDOW,
   prioritizeHandoffs,
   readHandoffWindow,
   readSessionHoldPage,
@@ -80,6 +83,8 @@ import {
 } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
+import type { readLeadPrHeads } from './resume-lead.js';
+import type { LeadHoldSource } from './resume-lead-view.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
@@ -723,6 +728,8 @@ async function readProjectAnchors(
   }
 }
 
+type SessionHoldPage = NonNullable<Awaited<ReturnType<typeof readSessionHoldPage>>>;
+
 type LeadPage = {
   beforeNote: number;
   total: number;
@@ -809,11 +816,23 @@ export async function readResumeLead(
   mbx = true,
   prs = false,
   compact = false,
-  pages = new Map<string, LeadPage | null>(),
 ) {
+  return (await readLeadBoard(projectRoot, mbx, prs, compact)).board;
+}
+
+/** The passive lead view with the uncut sources behind it, for a caller that fits them itself. */
+async function readLeadBoard(projectRoot: string, mbx: boolean, prs: boolean, compact: boolean) {
   await getTaskAccessor(projectRoot);
-  const board = await readLeadSnapshot(projectRoot, mbx, prs, compact);
-  const page = await readSessionHoldPage(projectRoot).catch(() => null);
+  const { board, pages, live } = await readLeadSnapshot(projectRoot, mbx, prs, compact);
+  const holds = await readSessionHoldPage(projectRoot).catch(() => null);
+  return { board: withSessionHolds(board, holds), pages, live, holds };
+}
+
+/** Add the recent sessions' holds to a lead board while they fit. */
+function withSessionHolds(
+  board: Awaited<ReturnType<typeof readLeadSnapshot>>['board'],
+  page: SessionHoldPage | null,
+) {
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
   if (page) {
     const { holds, nextCursor } = page;
@@ -860,7 +879,22 @@ function leadByteLimit(age?: number | null) {
   return 8192 - (age == null ? 0 : 24 - String(age).length);
 }
 
+/** Read the declared roots, the incumbent and the PR queue once, then project them. */
 async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean, compact: boolean) {
+  const pages = new Map<string, LeadPage | null>();
+  const sources: { live?: Awaited<ReturnType<typeof readLeadPrHeads>> } = {};
+  const board = await projectLeadSnapshot(projectRoot, mbx, prs, compact, pages, sources);
+  return { board, pages, live: sources.live };
+}
+
+async function projectLeadSnapshot(
+  projectRoot: string,
+  mbx: boolean,
+  prs: boolean,
+  compact: boolean,
+  pages: Map<string, LeadPage | null>,
+  sources: { live?: Awaited<ReturnType<typeof readLeadPrHeads>> },
+) {
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
@@ -875,6 +909,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
     prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
   ]);
+  sources.live = live;
   const unchecked =
     observation.state === 'skipped' ||
     (observation.state === 'unknown' && observation.reason === 'disabled');
@@ -1357,29 +1392,105 @@ async function savedLeadHandoff(
   return note !== null && saved ? { saved, note, beforeNote } : null;
 }
 
-/** Most distinct task ids read from the handoff and directives. */
-const LEAD_NAMED_TASKS = 100;
+/** A stored task note split from the stamp `tasks.update` wrote. */
+function splitNote(note: string, isoOf: (stamp?: string) => string | null) {
+  const stamp = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: /.exec(note);
+  return { at: isoOf(stamp?.[1]), text: stamp ? note.slice(stamp[0].length) : note };
+}
+
+/**
+ * Every STOP or HOLD on the declared roots, newest first (T15646). A typed
+ * checkpoint replaces the holds before it on its own root. Nothing else retires a
+ * task note yet, so an older hold on any other root still stands.
+ */
+async function rootHolds(db: DatabaseSync, roots: readonly string[]): Promise<LeadHoldSource[]> {
+  const { isCheckpointNote, isoOf } = await import('./resume-intent.js');
+  return db
+    .prepare(`SELECT id, notes_json FROM tasks_tasks WHERE id IN (${marks(roots.length)})`)
+    .all(...roots)
+    .flatMap((row) => {
+      let notes: unknown;
+      try {
+        notes = JSON.parse(textOrNull(row, 'notes_json') ?? '[]');
+      } catch {
+        return []; // The view names this root as unreadable.
+      }
+      if (!Array.isArray(notes)) return [];
+      const checkpoint = notes.findLastIndex(isCheckpointNote);
+      return notes.flatMap((note: unknown, index) => {
+        if (index <= checkpoint || typeof note !== 'string') return [];
+        const { at, text: body } = splitNote(note, isoOf);
+        return isSessionHold(body)
+          ? [{ taskId: text(row, 'id'), noteNumber: index + 1, at, text: body }]
+          : [];
+      });
+    })
+    .sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || b.noteNumber - a.noteNumber);
+}
+
+/** Ended sessions with a handoff that the newest hold page did not reach. */
+function olderSessions(db: DatabaseSync): number {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM tasks_sessions
+         WHERE status = 'ended' AND (handoff_json IS NOT NULL OR debrief_json IS NOT NULL)`,
+    )
+    .get();
+  return Math.max(0, (row ? num(row, 'n') : 0) - PROJECT_HANDOFF_SESSION_WINDOW);
+}
+
+/** What the session hold page adds to the lead view, and what it could not show. */
+function sessionHolds(db: DatabaseSync, page: SessionHoldPage | null) {
+  const read = 'cleo session board --lead --cursor holds.first';
+  if (!page) return { holds: [], omitted: [{ section: 'sessions' as const, count: null, read }] };
+  const holds: LeadHoldSource[] = page.holds.flatMap(({ sessionId, endedAt, note }) =>
+    note ? [{ sessionId, at: endedAt, text: note }] : [],
+  );
+  const blockers = page.holds.reduce((n, row) => n + (row.blockers?.length ?? 0), 0);
+  const unreadable = page.holds.filter((row) => row.unreadable).length;
+  const omitted: ResumeLeadOmission[] = [
+    ...(blockers ? [{ section: 'sessionBlockers' as const, count: blockers, read }] : []),
+    ...(unreadable ? [{ section: 'sessions' as const, count: unreadable, read }] : []),
+    ...(page.next
+      ? [{ section: 'sessions' as const, count: olderSessions(db), read: page.next }]
+      : []),
+  ];
+  return { holds, omitted };
+}
+
+/** Current worker dispatches in the local records, or null when they cannot be read. */
+async function recordedWorkers(projectRoot: string): Promise<number | null> {
+  try {
+    const { isCurrentOrcaWorker, listWorkerRecords } = await import(
+      '../orchestrate/worker-records.js'
+    );
+    return (await listWorkerRecords(projectRoot, () => undefined)).filter(isCurrentOrcaWorker)
+      .length;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Shape a lead board into the handoff-first view (T15646). Uses the board's own
- * checks and the pages it read, so the two surfaces never disagree.
+ * checks and the sources it read, so the two surfaces never disagree. What the board
+ * itself had to leave out is taken from those sources, never lost.
  *
  * @param projectRoot - Project root.
- * @param board - The result of {@link readResumeLead}.
- * @param pages - The note pages that call filled.
+ * @param read - The lead board and its sources.
+ * @param prs - Whether that read asked GitHub.
  * @param incumbent - The recorded lead, read separately.
  * @param recovery - What the caller reconciled first, if anything.
  * @returns The view, or null when the continuation root has no typed handoff.
  */
 async function leadResumeView(
   projectRoot: string,
-  board: Awaited<ReturnType<typeof readResumeLead>> & {
-    openPrHeads?: readonly { number: number; headRefOid: string }[];
-  },
-  pages: ReadonlyMap<string, LeadPage | null>,
+  read: Awaited<ReturnType<typeof readLeadBoard>>,
+  prs: boolean,
   incumbent: Awaited<ReturnType<typeof readResumeLead>>['incumbent'],
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
+  const { board, pages, live } = read;
   const { continuation, prCheck, handoff } = board;
   const db = nativeDb(projectRoot);
   const found = continuation && (await savedLeadHandoff(db, continuation, pages));
@@ -1391,35 +1502,54 @@ async function leadResumeView(
   ]);
   const readNote = (id: string, before: number) =>
     `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
-  const split = (note: string) => {
-    const stamp = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: /.exec(note);
-    return { at: isoOf(stamp?.[1]), text: stamp ? note.slice(stamp[0].length) : note };
-  };
   const superseded = pages.get(continuation)?.beforeNote !== savedAt;
-  const directives = board.roots.flatMap(({ id }) => {
+  const roots = board.roots.map((row) => row.id);
+  const [taskHolds, workers] = await Promise.all([
+    rootHolds(db, roots),
+    recordedWorkers(projectRoot),
+  ]);
+  const fromSessions = sessionHolds(db, read.holds);
+  const directives = roots.flatMap((id) => {
     const page = pages.get(id);
     if (!page || (id === continuation && !superseded)) return [];
-    return [{ taskId: id, ...split(page.note), read: readNote(id, page.beforeNote) }];
+    if (taskHolds.some((hold) => hold.taskId === id && hold.noteNumber === page.beforeNote))
+      return [];
+    return [{ taskId: id, ...splitNote(page.note, isoOf), read: readNote(id, page.beforeNote) }];
+  });
+  const rootsWithoutNote = board.roots.flatMap(({ id, status }) => {
+    const page = pages.get(id);
+    if (page) return [];
+    const reason =
+      status !== 'resolved'
+        ? status
+        : page === null
+          ? ('unreadable' as const)
+          : ('no-notes' as const);
+    return [{ taskId: id, reason }];
   });
 
   const target = 'kind' in saved ? saved.sourceTaskIds[1] : '';
-  const rootIds = new Set(board.roots.map((row) => row.id));
   const named = [
     ...new Set(
-      [saved.savedNextAction, ...saved.blockers, target, ...directives.map((d) => d.text)]
+      [
+        saved.savedNextAction,
+        ...taskHolds.map((hold) => hold.text),
+        ...saved.blockers,
+        target,
+        ...directives.map((d) => d.text),
+      ]
         .join(' ')
         .match(/\bT\d+\b/g),
     ),
-  ]
-    .filter((id) => !rootIds.has(id))
-    .slice(0, LEAD_NAMED_TASKS);
+  ].filter((id) => !roots.includes(id));
   const open = new Map(
     db
       .prepare(
         `WITH ${boardCte(claimClockNow())} SELECT t.id, t.title, b.state, t.claimed_by_agent, t.notes_json
-           FROM board b JOIN tasks_tasks t ON t.id = b.id WHERE t.id IN (${marks(named.length)})`,
+           FROM board b JOIN tasks_tasks t ON t.id = b.id
+           WHERE t.id IN (SELECT value FROM json_each(?))`,
       )
-      .all(...named)
+      .all(JSON.stringify(named))
       .map((row) => [text(row, 'id'), row]),
   );
   const inFlight = named.flatMap((id) => {
@@ -1453,21 +1583,23 @@ async function leadResumeView(
         .filter(Boolean)
         .join(' ');
   const head = 'head' in incumbent ? incumbent.head : undefined;
-  const changed =
+  const reconciled =
     recovery &&
     (recovery.continued ||
       recovery.closed.length ||
+      recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
   return fitLeadView({
     savedNextAction: saved.savedNextAction,
     status: handoff.success ? 'checked' : superseded ? 'superseded' : 'unconfirmed',
     ...(reason && { statusReason: reason }),
+    holds: [...taskHolds, ...fromSessions.holds],
     blockers: saved.blockers,
     handoffRead: readNote(continuation, savedAt),
     checkpoint: {
       taskId: continuation,
-      savedAt: split(handoffNote).at,
+      savedAt: splitNote(handoffNote, isoOf).at,
       ...('kind' in saved
         ? { task: { id: target, status: saved.taskStatus } }
         : {
@@ -1481,11 +1613,12 @@ async function leadResumeView(
     },
     directives,
     inFlight,
+    ...(rootsWithoutNote.length > 0 && { rootsWithoutNote }),
     prs: {
       state: prCheck.state,
       ...(prCheck.state === 'live' && { open: prCheck.open, savedQueue: prCheck.savedQueue }),
-      ...(board.openPrHeads && {
-        heads: board.openPrHeads.map(({ number, headRefOid }) => ({ number, headRefOid })),
+      ...(live && {
+        heads: live.nodes.map(({ number, headRefOid }) => ({ number, headRefOid })),
       }),
     },
     incumbent: {
@@ -1494,33 +1627,46 @@ async function leadResumeView(
     },
     transferAuthorized: false,
     ...(recovery &&
-      changed && {
+      reconciled && {
         recovery: {
           ...(recovery.continued && { continued: recovery.continued.sessionId }),
           adopted: recovery.continued?.adopted ?? [],
           closed: recovery.closed.length,
+          kept: recovery.kept.length,
           released: recovery.released.map((claim) => claim.taskId),
           failed: recovery.failed.length,
         },
       }),
-    board:
-      'Full board: cleo resume --board (read only: cleo session board, MCP cleo_session_board {}).',
+    workers: { recorded: workers, read: 'cleo session board --workers' },
+    omitted: fromSessions.omitted,
+    cursor: board.recheckCursor,
+    more: {
+      // The flags the cursor was bound to.
+      lead: `cleo session board --lead${prs ? ' --prs' : ''} --no-mbx`,
+      board: 'cleo resume --board',
+    },
   });
 }
 
 /**
- * The lead's typed handoff, first and within a few KB (T15646). Ended sessions
- * are never read, so none can displace it.
+ * The lead's typed handoff, first and within a few KB (T15646). An ended session
+ * adds only a STOP or HOLD it left, so none can displace the handoff.
  *
  * @param projectRoot - Project root.
  * @param options - `prs` and `mbx` default to true. `reconcile` runs the same bounded
- *   recovery as the full board first; only `cleo resume` sets it.
- * @returns The view, or null when no typed handoff exists and the board applies.
+ *   recovery as the full board first; only `cleo resume` sets it. `seatOnly` answers
+ *   null unless the caller's own session provably holds the lead seat, which takes
+ *   AgentMBX: a surface that is not asked for this view by name sets it.
+ * @returns The view, or null when the board applies instead.
  */
 export async function computeLeadContinuity(
   projectRoot: string,
-  options: Pick<ResumeBoardOptions, 'prs' | 'mbx' | 'reconcile' | 'reconcileOptions'> = {},
+  options: Pick<ResumeBoardOptions, 'prs' | 'mbx' | 'reconcile' | 'reconcileOptions'> & {
+    seatOnly?: boolean;
+  } = {},
 ): Promise<ResumeLeadView | null> {
+  const { prs = true, mbx = true, seatOnly = false } = options;
+  if (seatOnly && !mbx) return null;
   await getTaskAccessor(projectRoot);
   // Look before recovering or calling GitHub: without a handoff the full board does both itself.
   const found = new Map<string, LeadPage | null>();
@@ -1528,6 +1674,16 @@ export async function computeLeadContinuity(
   const { continuation } = await readProjectAnchors(projectRoot, db, claimClockNow(), found);
   const id = continuation?.reference.kind === 'task' ? continuation.reference.id : null;
   if (!id || !(await savedLeadHandoff(db, id, found))) return null;
+  // Who holds the lead is separate from whether the saved action still matches: an
+  // unreachable mailbox must not mark a matching handoff as unconfirmed.
+  const { observeLeadSeat } = await import('./resume-lead.js');
+  const seat = mbx
+    ? await observeLeadSeat(
+        projectRoot,
+        readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
+      )
+    : { incumbent: { check: 'AgentMBX' as const, state: 'skipped' as const }, held: false };
+  if (seatOnly && !seat.held) return null;
   let recovery: ResumeRecovery | undefined;
   if (options.reconcile) {
     const { reconcileOnResume } = await import('./orphan-recovery.js');
@@ -1540,17 +1696,8 @@ export async function computeLeadContinuity(
     ).catch(() => undefined);
     if (typeof result !== 'symbol') recovery = result;
   }
-  const pages = new Map<string, LeadPage | null>();
-  const { observeLead } = await import('./resume-lead.js');
-  // Who holds the lead is separate from whether the saved action still matches: an
-  // unreachable mailbox must not mark a matching handoff as unconfirmed.
-  const [board, incumbent] = await Promise.all([
-    readResumeLead(projectRoot, false, options.prs !== false, false, pages),
-    options.mbx === false
-      ? { check: 'AgentMBX' as const, state: 'skipped' as const }
-      : observeLead(projectRoot, readDeclaredProjectIdentity(projectRoot)?.projectId ?? null),
-  ]);
-  return leadResumeView(projectRoot, board, pages, incumbent, recovery);
+  const read = await readLeadBoard(projectRoot, false, prs, false);
+  return leadResumeView(projectRoot, read, prs, seat.incumbent, recovery);
 }
 
 /** Whole-store counts and classified open counts, plus project-owned source references. */

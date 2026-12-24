@@ -772,11 +772,43 @@ export interface ResumeLeadNote {
   read?: string;
 }
 
+/** One STOP or HOLD, verbatim (T15646). */
+export interface ResumeLeadHold {
+  /** The root task carrying the note. */
+  taskId?: string;
+  /** The ended session that left it, when no task carries it. */
+  sessionId?: string;
+  /** When it was written (ISO-8601); null when the note has no valid stamp. */
+  at: string | null;
+  text: string;
+}
+
+/** Something the lead resume left out, with the command that lists it (T15646). */
+export interface ResumeLeadOmission {
+  section:
+    | 'holds'
+    | 'blockers'
+    | 'directives'
+    | 'tasks'
+    | 'prHeads'
+    | 'adoptedClaims'
+    | 'releasedClaims'
+    /** Blockers ended sessions recorded, which are not STOP or HOLD notes. */
+    | 'sessionBlockers'
+    /** Ended sessions not checked for a STOP or HOLD. */
+    | 'sessions';
+  /** How many; null when the source could not be read. */
+  count: number | null;
+  read: string;
+}
+
 /**
  * What `cleo resume` leads with when the project's continuation root holds a
- * typed handoff (T15646): the saved action, its blockers, the checkpoint, the
- * other roots' directives and the open tasks they name, in that order and under
- * `budget.limitBytes`. Evidence only: it never grants the lead role.
+ * typed handoff (T15646) and the caller holds the lead seat: the saved action,
+ * every STOP and HOLD, the blockers, the checkpoint, the other roots' directives
+ * and the open tasks they name, in that order and under `budget.limitBytes`.
+ * Nothing is left out without an `omitted` entry. Evidence only: it never grants
+ * the lead role.
  */
 export interface ResumeLeadView {
   /** The saved instruction, verbatim. */
@@ -788,9 +820,14 @@ export interface ResumeLeadView {
   status: 'checked' | 'superseded' | 'unconfirmed';
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
+  /**
+   * Every STOP or HOLD note no later typed checkpoint on its own root replaced, and
+   * those recent ended sessions left, verbatim. Task notes first, newest first.
+   */
+  holds: ResumeLeadHold[];
   /** Every saved blocker, verbatim. */
   blockers: readonly string[];
-  /** Set only when the action and blockers alone exceed the budget: the command that prints them whole. */
+  /** Set only when the action alone exceeds the budget: the command that prints it whole. */
   clipped?: string;
   /** Where the handoff is stored and what it points at. */
   checkpoint: {
@@ -803,7 +840,10 @@ export interface ResumeLeadView {
     /** The checkpoint task and its saved status, for a task handoff. */
     task?: { id: string; status: TaskStatus };
   };
-  /** Latest note of each other declared root, and of the handoff's own root when it is newer. */
+  /**
+   * Latest note of each other declared root, and of the handoff's own root when it
+   * is newer. A note already in `holds` is not repeated.
+   */
   directives: (ResumeLeadNote & { taskId: string })[];
   /** Open tasks named by the action, blockers and directives, in the order named. */
   inFlight: {
@@ -814,9 +854,12 @@ export interface ResumeLeadView {
     agent?: string;
     note?: ResumeLeadNote;
   }[];
-  /** Named open tasks left out to fit the budget. */
-  inFlightOmitted?: number;
-  /** Open PRs on GitHub. `heads` is absent when they were not read or did not fit. */
+  /** Declared roots that supplied no note, and why. */
+  rootsWithoutNote?: {
+    taskId: string;
+    reason: 'no-notes' | 'unreadable' | 'missing' | 'mismatched' | 'unavailable';
+  }[];
+  /** Open PRs on GitHub. `heads` holds those that fit; `omitted` counts the rest. */
   prs: {
     state: 'live' | 'unavailable' | 'unchecked';
     open?: number;
@@ -828,16 +871,24 @@ export interface ResumeLeadView {
   incumbent: { state: string; agent?: string; host?: string };
   /** This read never transfers the role. */
   transferAuthorized: false;
-  /** Session recovery this call performed, when it changed or failed anything (CLI `cleo resume` only). */
+  /** Session recovery this call performed, when it changed, kept or failed anything (CLI `cleo resume` only). */
   recovery?: {
     continued?: string;
     adopted: string[];
     closed: number;
+    /** Sessions left alone because nothing proves them gone. The full board names them. */
+    kept: number;
     released: string[];
     failed: number;
   };
-  /** The full board, as a command and an MCP call. */
-  board: string;
+  /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
+  workers: { recorded: number | null; read: string };
+  /** Everything that did not fit or was not checked. Absent when the view is whole. */
+  omitted?: ResumeLeadOmission[];
+  /** Cursor for `more.lead`: that read answers `unchanged` while this evidence stands. Null when it cannot be bound. */
+  cursor: string | null;
+  /** The longer reads: every root note, and the full board. */
+  more: { lead: string; board: string };
   /** Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to. */
   budget: { bytes: number; limitBytes: number };
 }

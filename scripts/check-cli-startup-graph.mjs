@@ -342,16 +342,18 @@ export const PROBES = Object.freeze([
     maxRssMb: 260,
   },
   {
-    // T15646: a bare `cleo resume` prints the typed lead handoff. The field read
-    // exits non-zero if it falls back to the board. ~510 modules, 153 MB on ubuntu-latest.
+    // T15646: a bare `cleo resume` prints the typed lead handoff to the session a stub
+    // AgentMBX names as the lead. The field read exits non-zero if it falls back to the
+    // board. Budget set above the last CI count (~510 before the seat check).
     name: 'resume-lead',
-    args: ['resume', '--no-prs', '--no-mbx', '--field', '/data/savedNextAction'],
+    args: ['resume', '--no-prs', '--field', '/data/savedNextAction'],
+    env: { CLEO_AGENTMBX_BIN: './agentmbx', CLAUDE_CODE_SESSION_ID: 'probe-lead' },
     needsProject: true,
     seedLeadHandoff: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 560,
-    maxRssMb: 200,
+    maxModules: 700,
+    maxRssMb: 240,
   },
   {
     name: 'next',
@@ -994,6 +996,30 @@ function seedLeadHandoff(sandbox, project) {
     source: { kind: 'task', id: source },
   };
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const lead = {
+    key: manifest.id,
+    epoch: 1,
+    state: 'live',
+    evidence: null,
+    head: {
+      agent: 'probe-lead',
+      host: 'probe',
+      kind: 'owner',
+      authority: 'owner',
+      exp: '2099-01-01T00:00:00.000Z',
+    },
+    liveness: {
+      scope: 'native',
+      state: 'active',
+      authoritative: true,
+      heartbeat_age_s: 1,
+      stale_after_s: 600,
+      session: { cli: 'claude', session_id: 'probe-lead' },
+    },
+  };
+  writeFileSync(join(project, 'agentmbx'), `#!/bin/sh\necho '${JSON.stringify(lead)}'\n`, {
+    mode: 0o700,
+  });
   const head = 'ab'.repeat(20);
   const leadHandoff = {
     sourceTaskIds: [root, source],
