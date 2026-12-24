@@ -18,7 +18,7 @@
  *    Stop JSON. The tick MUST write only JSON to stdout.
  * 2. `{"decision":"block","reason":…}` on its stdout: a live goal continues the
  *    turn. CLEO renders the block in the provider's protocol using only
- *    the reason (capped at {@link MAX_REASON_CHARS}). Other fields are dropped.
+ *    the reason. Goal safety instructions can exceed {@link MAX_REASON_CHARS}.
  * 3. `{"final":false}`: a live goal that is not finished but does not
  *    continue the turn (paused, waiting on the owner). Only a bounded
  *    `systemMessage`, when supplied, reaches the harness.
@@ -93,7 +93,7 @@ export const ASK_ENFORCE_DEADLINE_MS = 5_000;
  */
 export const SESSION_END_WAIT_MS = 20_000;
 
-/** Longest block reason forwarded to the harness. */
+/** Display budget for block reasons. Never truncate a goal STOP or HOLD to meet it. */
 export const MAX_REASON_CHARS = 4000;
 
 /** Longest tick stdout read. */
@@ -165,8 +165,9 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
   if (!isRecord(answer)) return { kind: 'final' };
   // Never relay arbitrary hook controls from the tick.
   if (answer.decision === 'block' && typeof answer.reason === 'string') {
-    const reason = answer.reason.slice(0, MAX_REASON_CHARS);
-    const progress = goalProgress(answer.reason);
+    const continuation = goalContinuation(answer.reason);
+    const reason = continuation?.reason ?? answer.reason.slice(0, MAX_REASON_CHARS);
+    const progress = continuation?.progress;
     return { kind: 'block', answer: blockAnswer(reason, provider), ...(progress && { progress }) };
   }
   const systemMessage =
@@ -184,22 +185,149 @@ function blockAnswer(reason: string, provider?: StopDispatchProvider): string {
   return `${JSON.stringify(answer)}\n`;
 }
 
-// Only cache counters from a complete runtime continuation. Never retain the
-// Stop payload, verdict text, or a partial response from a killed process.
-function goalProgress(reason: string): string | undefined {
+// A long run of identical marks can push the plan and the latest STOP past
+// the hook limit. Only fold exact consecutive IDs with the same attribution.
+function compactMarks(marks: readonly string[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < marks.length; i++) {
+    const current = marks[i]!;
+    const match = /^([✓✗◐⚠⚖·] )([CI])([1-9]\d{0,6})( \([\w.-]+\))?$/.exec(current);
+    if (!match) {
+      parts.push(current);
+      continue;
+    }
+    const [, mark, prefix, first, by = ''] = match;
+    let last = Number(first);
+    while (marks[i + 1] === `${mark}${prefix}${last + 1}${by}`) {
+      i++;
+      last++;
+    }
+    parts.push(last === Number(first) ? current : `${mark}${prefix}${first}–${prefix}${last}${by}`);
+  }
+  return parts.join('  ');
+}
+
+// Keep even a quoted STOP or HOLD inside prose, with its full line and indentation.
+// Only session code decides whether a line creates a standing directive.
+const protectedText = /(?:^|[^\p{L}\p{N}])(?:STOP|HOLD)(?![\p{L}\p{N}])/iu;
+
+function overflowGoal(reason: string, totals: string, read: string, stage?: string): string {
+  const [header, ...body] = reason.trimEnd().split(/\r?\n/);
+  body.pop(); // closing tag
+  const omitted = new Set<string>(['Individual marks']);
+  let field = 'Instructions';
+  const lines = body.map((line) => {
+    const label =
+      /^(Plan|Last progress|HOST VERDICT|Reported blocker|Budget warning|Budget|Criteria|Context was compacted)(?=:| \(turn | "| omitted:|\.)/.exec(
+        line,
+      )?.[1];
+    if (label) field = label;
+    if (label === 'Budget' || protectedText.test(line) || label === 'HOST VERDICT')
+      return { line, name: '' };
+    const name = field === 'Criteria' ? 'Individual marks' : field;
+    omitted.add(name);
+    return { line, name };
+  });
+  const render = () =>
+    [
+      header,
+      `STOP. Goal context omitted. ${totals} proven. Omitted: ${[...omitted].join(', ')}. ${read}`,
+      ...(stage && omitted.has('Plan') ? [`Plan: ${stage} active (partial)`] : []),
+      ...lines.filter(({ name }) => !omitted.has(name)).map(({ line }) => line),
+      '</goal_status>',
+    ].join('\n');
+  // Offer space to the verdict before the restorable plan. Never cut an
+  // action mid-sentence. Mandatory text alone may exceed the display budget.
+  for (const name of [
+    'HOST VERDICT',
+    'Reported blocker',
+    'Last progress',
+    'Plan',
+    'Budget warning',
+    'Context was compacted',
+  ]) {
+    if (!omitted.delete(name) || render().length <= MAX_REASON_CHARS) continue;
+    omitted.add(name);
+    if (name === 'HOST VERDICT') {
+      let room = MAX_REASON_CHARS - render().length;
+      for (const entry of lines) {
+        if (entry.name !== name) continue;
+        room -= entry.line.length + 1;
+        if (room < 0) break;
+        entry.name = '';
+      }
+    }
+  }
+  return render();
+}
+
+// Count the original marks. Only the counters go into the timeout cache.
+function goalContinuation(reason: string) {
   const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
-  const board = /^Criteria: (.+)$/m.exec(reason)?.[1];
-  if (!header || !board || !reason.includes('</goal_status>')) return;
+  if (!header) return;
+  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.`;
+  if (!reason.includes('</goal_status>')) {
+    // Older ticks cut the rendered text at exactly 4000 characters. Neither
+    // the unseen instructions nor the counters can be inferred from a prefix.
+    if (
+      header.index === 0 &&
+      reason.length === MAX_REASON_CHARS &&
+      /^Budget: .+\r?\n(?:Budget warning: .+\r?\n)?Criteria: [✓✗◐⚠⚖·] [\w.-]+/m.test(reason)
+    ) {
+      const visible = reason.split(/\r?\n/).filter((line) => protectedText.test(line));
+      return {
+        reason: [`STOP. Goal runtime truncated the continuation. ${read}`, ...visible].join('\n'),
+      };
+    }
+    return;
+  }
+  const criteria = /^Criteria: (.+)(?:\r?\nCriteria omitted: (.*))?$/m.exec(reason);
+  const board = criteria?.[1];
+  if (!board) return;
   const marks = board.split('  ');
   if (!marks.every((mark) => /^[✓✗◐⚠⚖·] [\w.-]+(?: \([\w.-]+\))?$/.test(mark))) return;
-  const passed = marks.filter((mark) => mark.startsWith('✓')).length;
+  let passed = marks.filter((mark) => mark.startsWith('✓')).length;
+  let total = marks.length;
+  // Goal 0.14.5 keeps a prefix of whole marks and reports the original
+  // counts on the immediately following line. Never cache a partial count.
+  if (criteria?.[2] !== undefined) {
+    const counts =
+      /^(\d{1,8}) criteri(?:on|a) omitted \((\d{1,8})\/(\d{1,8}) proven\) — run `cleo-goal status --json` for the full criteria list\.$/.exec(
+        criteria[2],
+      );
+    if (!counts) return;
+    const dropped = Number(counts[1]);
+    const proven = Number(counts[2]);
+    if (total + dropped !== Number(counts[3]) || proven < passed || proven > passed + dropped)
+      return;
+    total += dropped;
+    passed = proven;
+  }
   const plan = /^Plan: (.+)$/m.exec(reason)?.[1];
   const stage = plan
     ?.split(' · ')
     .find((step) => step.endsWith(' active'))
     ?.split(' ')[0];
   if (stage && !/^S\d{1,8}$/.test(stage)) return;
-  return `run ${header[2]}, turn ${header[1]}, ${passed}/${marks.length} proven, active stage ${stage ?? 'none'}`;
+  const progress = `run ${header[2]}, turn ${header[1]}, ${passed}/${total} proven, active stage ${stage ?? 'none'}`;
+  if (header.index === 0 && reason.trimEnd().endsWith('</goal_status>')) {
+    const line = compactMarks(marks);
+    // Alternating outcomes need not compress at all. Preserve the instructions
+    // and name the full read instead of silently cutting away the plan.
+    const summary = `${passed}/${total} proven. Individual marks omitted. ${read}`;
+    const shown =
+      reason.length - board.length + line.length <= MAX_REASON_CHARS ||
+      line.length <= summary.length
+        ? line
+        : summary;
+    reason = reason.replace(/^Criteria: .+$/m, () => `Criteria: ${shown}`);
+    if (reason.length > MAX_REASON_CHARS) {
+      reason = overflowGoal(reason, `${passed}/${total}`, read, stage);
+    }
+  } else {
+    reason = reason.slice(0, MAX_REASON_CHARS);
+  }
+  return { reason, progress };
 }
 
 function tickStatePath(input: string, stateDir?: string): string | undefined {
