@@ -341,12 +341,14 @@ interface FocusError {
  *
  * @param id          - Task / Epic / Saga identifier.
  * @param projectRoot - Absolute project root.
+ * @param allNotes    - Return every note instead of the newest five.
  *
  * @internal
  */
 async function buildFocusEnvelope(
   id: string,
   projectRoot: string,
+  allNotes = false,
 ): Promise<FocusShowResult | FocusError> {
   // ── 1. Core task record ───────────────────────────────────────────────────
   const showResult = await taskShow(projectRoot, id);
@@ -472,7 +474,7 @@ async function buildFocusEnvelope(
   const recentActivity = fetchRecentActivity(id, projectRoot, sourceDiagnostics);
 
   // ── 9. Assemble result ────────────────────────────────────────────────────
-  const recentNotes = (task.notes ?? []).slice(-FOCUS_RECENT_NOTES);
+  const recentNotes = (task.notes ?? []).slice(allNotes ? 0 : -FOCUS_RECENT_NOTES);
 
   const members: FocusSagaMember[] | undefined =
     sagaMembersResult.status === 'fulfilled' && sagaMembersResult.value != null
@@ -572,7 +574,7 @@ export class FocusHandler implements DomainHandler {
    * Execute a focus query with bounded deterministic knowledge maintenance.
    *
    * @param operation - Operation name (`'show'`).
-   * @param params    - Raw params (must contain `id: string`).
+   * @param params    - Raw params (must contain `id: string`; `allNotes` returns every note).
    */
   async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
     const startTime = Date.now();
@@ -592,7 +594,7 @@ export class FocusHandler implements DomainHandler {
       }
 
       const projectRoot = getProjectRoot();
-      const result = await buildFocusEnvelope(id, projectRoot);
+      const result = await buildFocusEnvelope(id, projectRoot, params?.['allNotes'] === true);
 
       if ('error' in result) {
         return {

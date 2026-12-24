@@ -131,7 +131,7 @@ export const findCommand = defineCommand({
     if (limit !== undefined) params['limit'] = limit;
     if (offset !== undefined) params['offset'] = offset;
     if (args.fields !== undefined) params['fields'] = args.fields;
-    if (args.full || args.verbose !== undefined) params['verbose'] = args.full || args.verbose;
+    if (args.verbose !== undefined) params['verbose'] = args.verbose;
     // T944/T9072: kind filter
     if (args.kind !== undefined) params['kind'] = args.kind;
     // T9905: unified urgency surface — only forward when the flag was set

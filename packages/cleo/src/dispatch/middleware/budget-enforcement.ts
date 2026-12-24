@@ -150,6 +150,7 @@ function wantsFullView(req: DispatchRequest): boolean {
     (ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined ||
       (req.domain === 'focus' && req.operation === 'show')) &&
     (getProjectionOptOut() ||
+      req.params?.['allNotes'] === true ||
       (req.domain === 'session' &&
         req.operation === 'briefing.show' &&
         getFieldContext().field?.startsWith('/') === true)) &&

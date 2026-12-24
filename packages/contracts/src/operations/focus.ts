@@ -49,6 +49,11 @@ export interface AttentionDigestPreviewItem {
 export interface FocusShowParams {
   /** Task, Epic, or Saga ID to orient on (e.g. `T9973`, `T9831`). Required. */
   id: string;
+  /**
+   * Return every note and skip the automatic token ceiling. The compact lead
+   * view sets it so that no hold is cut before the view selects its notes.
+   */
+  allNotes?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -239,7 +244,7 @@ export interface FocusShowResult {
    */
   recentActivity?: FocusRecentCommit[];
   /**
-   * The newest notes on the focused entity, oldest first (at most 5; T15044).
+   * The newest notes on the focused entity, oldest first (at most 5; T15044; all with `allNotes`).
    * Omitted when it has none. `cleo show <id> --full` returns every note.
    */
   recentNotes?: string[];

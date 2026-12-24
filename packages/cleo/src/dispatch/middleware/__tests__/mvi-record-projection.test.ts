@@ -358,7 +358,7 @@ describe('lead CLI defaults (T15671)', () => {
     const task = await project(show, async () =>
       makeSuccessResponse({
         task: FULL_TASK,
-        acRows: [{ alias: 'AC1', text: 'details' }],
+        acRows: [{ alias: 'AC1', text: 'Ship it. HOLD until QA signs off' }],
         view: { nextAction: 'review' },
       }),
     );
@@ -366,7 +366,7 @@ describe('lead CLI defaults (T15671)', () => {
       fullView: 'cleo show T9922 --full',
       task: { id: 'T9922' },
       nextAction: 'review',
-      acceptanceCount: 1,
+      acceptance: { AC1: 'Ship it. HOLD until QA signs off' },
       _withheld: { acRows: expect.any(Number) },
     });
     process.argv = ['node', 'cleo', 'focus', 'T9922'];
@@ -387,6 +387,43 @@ describe('lead CLI defaults (T15671)', () => {
     });
     setProjectionOptOut(true);
     expect((await read()).data).toEqual(data);
+  });
+
+  it('keeps every hold and blocker note and the ready wave on lead focus', async () => {
+    process.argv = ['node', 'cleo', 'focus', 'T9922'];
+    const focus = { ...makeRequest('focus', 'show', { id: 'T9922' }), sessionId: 'lead' };
+    const stamp = '2026-12-24 05:00:00 UTC: ';
+    const holds = [
+      'STOP: do not merge PR 77',
+      'HOLD T3',
+      'Reviewed. Hold all actions.',
+      'waiting: BLOCKED on T4',
+      '{"leadHandoff":{"savedNextAction":"x","blockers":["owner approval"]}}',
+    ].map((note) => stamp + note);
+    const ordinary = ['CI is green', '{"leadHandoff":{"blockers":[]}}'].map((n) => stamp + n);
+    const readyWave = [{ id: 'T5', title: 'Next', priority: 'high', depends: [] }];
+    // The old order lost these trailing fields to the token ceiling first.
+    const read = () =>
+      project(focus, () =>
+        createBudgetEnforcement()(focus, async () =>
+          makeSuccessResponse({
+            identity: { id: 'T9922' },
+            brainContext: 'long '.repeat(5000),
+            blockers: [],
+            readyWave,
+            recentNotes: [...holds, ...ordinary],
+          }),
+        ),
+      );
+    const { data } = await read();
+    expect(data).toMatchObject({
+      readyWave,
+      recentNotes: holds,
+      ordinaryNotes: { count: 2, bytes: expect.any(Number), fullView: 'cleo show T9922 --full' },
+      fullView: 'cleo focus T9922 --full',
+      _withheld: { brainContext: 25000 },
+    });
+    expect(focus.params).toMatchObject({ allNotes: true });
   });
 
   it('keeps reaps and live workers, with all records on --all or epic reads', async () => {

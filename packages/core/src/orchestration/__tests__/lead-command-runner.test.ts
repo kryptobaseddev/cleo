@@ -19,7 +19,8 @@ import {
   type MbxSession,
 } from '../../orchestrate/agentmbx.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
-import { holdsLeadSeat } from '../../sessions/resume-lead.js';
+import { drainWarnings } from '../../output.js';
+import { holdsLeadSeat, observeLead } from '../../sessions/resume-lead.js';
 import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import {
@@ -191,23 +192,29 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
           scope: 'native',
           heartbeat_age_s: 5,
           stale_after_s: 60,
+          session: { cli: 'claude', session_id: 'other' },
         },
       };
-      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+      const run = vi.fn(async () => ({
         missing: false,
-        exitCode: 0,
+        exitCode: 0 as number | null,
         stdout: JSON.stringify(state),
         stderr: '',
       }));
-      const client = createAgentMbxClient();
-      vi.spyOn(mbx, 'createAgentMbxClient').mockReturnValue(client);
-      const holder = vi.spyOn(client, 'holder');
-      holder.mockResolvedValue({ ok: true, value: { cli: 'claude', session: 'other' } });
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
       expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
-      holder.mockResolvedValue({ ok: true, value: { cli: 'claude', session: 'holder' } });
+      state.liveness.session.session_id = 'holder';
+      run.mockClear();
       expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(await observeLead(db.tempDir, id))).not.toContain('holder');
+      drainWarnings();
+      run.mockResolvedValueOnce({ missing: false, exitCode: null, stdout: '', stderr: '' });
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      expect(drainWarnings()).toMatchObject([{ code: 'W_LEAD_SEAT_TIMEOUT' }]);
       state.liveness.authoritative = false;
       expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      expect(drainWarnings()).toBeUndefined();
     } finally {
       vi.restoreAllMocks();
       await db.cleanup();

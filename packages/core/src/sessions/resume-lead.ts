@@ -800,8 +800,24 @@ const observation = z.object({
     .nullable(),
 });
 
-/** Read a fresh observation only for a matching portable project. No cache or lease. */
-export async function observeLead(root: string, expected: string | null, runner?: MbxRunner) {
+// The provider session behind the seat. It never joins the observation above.
+const seatSession = z.object({
+  liveness: z.object({ session: z.object({ cli: z.string(), session_id: z.string() }) }),
+});
+type SeatSession = z.infer<typeof seatSession>['liveness']['session'];
+
+/**
+ * Read a fresh observation only for a matching portable project. No cache or lease.
+ * `onSession` receives the provider session from the same call; it is kept out
+ * of the result so that no session id leaves core.
+ */
+export async function observeLead(
+  root: string,
+  expected: string | null,
+  runner?: MbxRunner,
+  timeoutMs = 1500,
+  onSession?: (session: SeatSession | undefined) => void,
+) {
   const unknown = (reason: string) => ({ state: 'unknown' as const, reason });
   try {
     const project = readPortableProjectId(root);
@@ -809,10 +825,11 @@ export async function observeLead(root: string, expected: string | null, runner?
     const { runnerOf } = await import('../orchestrate/agentmbx.js');
     const run = runnerOf(runner);
     const disabled = !runner && process.env['CLEO_AGENTMBX_DISABLE'] === '1';
-    const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs: 1500 });
+    const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs });
     if (result.missing) return unknown(disabled ? 'disabled' : 'unavailable');
     if (result.exitCode !== 0) return unknown(result.exitCode === null ? 'timeout' : 'unavailable');
-    const parsed = observation.safeParse(JSON.parse(result.stdout));
+    const raw: unknown = JSON.parse(result.stdout);
+    const parsed = observation.safeParse(raw);
     if (!parsed.success) return unknown('invalid');
     const { key, epoch, state, evidence, head, liveness } = parsed.data;
     if (key !== expected) return unknown('project-mismatch');
@@ -835,6 +852,7 @@ export async function observeLead(root: string, expected: string | null, runner?
         (liveness.heartbeat_age_s !== null && liveness.heartbeat_age_s >= liveness.stale_after_s))
     )
       return unknown('inconsistent');
+    onSession?.(seatSession.safeParse(raw).data?.liveness.session);
     return { state, epoch, head, liveness, evidence, observedAt: new Date().toISOString() };
   } catch {
     return unknown('unavailable');
@@ -881,7 +899,21 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
       return false;
     const project = readPortableProjectId(root);
     if (project.status !== 'valid') return false;
-    const seat = await observeLead(root, project.projectId);
+    const seen: { holder?: SeatSession } = {};
+    const seat = await observeLead(root, project.projectId, undefined, 3000, (session) => {
+      seen.holder = session;
+    });
+    if ('reason' in seat && seat.reason === 'timeout') {
+      const { pushWarning } = await import('../output.js');
+      pushWarning({
+        // @sync-invariant none:input-shape the warning only reports a skipped output default; nothing is rejected
+        code: 'W_LEAD_SEAT_TIMEOUT',
+        message:
+          'The lead seat check (agentmbx lead state) timed out after 3 s, so this read uses the ' +
+          'normal output, not the compact lead view. Run it again for the compact view.',
+      });
+      return false;
+    }
     if (
       seat.state !== 'live' ||
       !seat.head ||
@@ -890,14 +922,8 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
       seat.liveness.heartbeat_age_s === null
     )
       return false;
-    const { createAgentMbxClient, harnessOfMbxCli } = await import('../orchestrate/agentmbx.js');
-    const holder = await createAgentMbxClient().holder(seat.head.agent, root);
-    return (
-      holder.ok &&
-      holder.value !== null &&
-      holder.value.session === id &&
-      harnessOfMbxCli(holder.value.cli) === provider.origin
-    );
+    const { harnessOfMbxCli } = await import('../orchestrate/agentmbx.js');
+    return seen.holder?.session_id === id && harnessOfMbxCli(seen.holder.cli) === provider.origin;
   } catch {
     return false;
   }

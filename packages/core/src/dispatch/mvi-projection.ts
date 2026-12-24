@@ -639,6 +639,37 @@ function hoistListWithheld(
   return withWithheldMarker({ ...container, [path]: stripped }, withheld);
 }
 
+/** A session or task note that opens with a hold, as handoffs rank it. */
+export const HOLD_NOTE = /^\s*(?:HOLD|STOP)\b/i;
+
+// Task notes carry a UTC stamp and may state the hold in a later sentence, in
+// capitals mid-sentence, or as the blockers of a saved JSON handoff. A false
+// match only costs bytes, so match every one of these.
+const LEAD_HOLDS = [
+  HOLD_NOTE,
+  /\b(?:HOLD|STOP|BLOCKED|BLOCKERS?)\b/,
+  /(?:^|[.:;!\n])\s*(?:hold|stop|blocked|blockers?)\b/i,
+  /"(?:blockers|hold)":\s*(?:\[\s*[^\]\s]|"[^"]|true)/,
+];
+
+/** Keep every hold and blocker note verbatim; count the ordinary ones and name their read. */
+function leadNotes(data: Record<string, unknown>) {
+  if (!Array.isArray(data.recentNotes)) return {};
+  const isHold = (note: unknown) => LEAD_HOLDS.some((hold) => hold.test(String(note)));
+  const ordinary = data.recentNotes.filter((note) => !isHold(note));
+  const id = isRecord(data.identity) ? data.identity.id : undefined;
+  return {
+    recentNotes: data.recentNotes.filter(isHold),
+    ...(ordinary.length > 0 && {
+      ordinaryNotes: {
+        count: ordinary.length,
+        bytes: projectionFieldBytes(ordinary),
+        fullView: `cleo show ${id} --full`,
+      },
+    }),
+  };
+}
+
 function diagnosticStatus(check: unknown) {
   return isRecord(check) ? discloseProjection(check, { status: check.status }) : check;
 }
@@ -662,7 +693,10 @@ export function compactLeadRead(data: unknown, operation: string, fullView: stri
       nextAction: view.nextAction,
       childRollup: view.childRollup,
       gatesStatus: view.gatesStatus,
-      acceptanceCount: Array.isArray(data.acRows) ? data.acRows.length : undefined,
+      // A criterion can carry a hold, so its text always stays, keyed by alias.
+      acceptance: Array.isArray(data.acRows)
+        ? Object.fromEntries(data.acRows.map((row) => [row.alias, row.text]))
+        : undefined,
       fullView,
     });
   }
@@ -680,6 +714,8 @@ export function compactLeadRead(data: unknown, operation: string, fullView: stri
       coverage: diagnosticStatus(coverage),
       knowledgeHealth: health,
       blockers,
+      readyWave: data.readyWave,
+      ...leadNotes(data),
       _truncated: data._truncated,
       _truncatedFields: data._truncatedFields,
       fullView,

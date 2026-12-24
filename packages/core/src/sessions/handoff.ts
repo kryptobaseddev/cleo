@@ -28,7 +28,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
-import { retainedActionReceipt } from '../dispatch/mvi-projection.js';
+import { HOLD_NOTE, retainedActionReceipt } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
@@ -515,11 +515,10 @@ function written(row: HandoffEvidence) {
   );
 }
 
-const holdNote = /^\s*(?:HOLD|STOP)\b/i;
 function evidenceClass(row: HandoffEvidence) {
   if (
     (!row.generatedContinuation && row.continuation?.blockers.length) ||
-    holdNote.test(row.note ?? '')
+    HOLD_NOTE.test(row.note ?? '')
   )
     return 'holds';
   return written(row) ? 'instructions' : 'activity';

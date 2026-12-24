@@ -124,6 +124,9 @@ async function leadFullView(req: DispatchRequest, op: string): Promise<string | 
   if (!(await holdsLeadSeat(getProjectRoot(), req.sessionId))) return;
   if (op === 'orchestrate.status') return 'cleo orchestrate status --all';
   const { shellQuote } = await import('@cleocode/core/lib/shell-quote');
+  // The token ceiling and the five-note window would cut a hold before the
+  // lead view can keep it.
+  if (op === 'focus.show') req.params = { ...params, allNotes: true };
   if (!page) return `cleo ${verb} ${shellQuote(String(params.taskId ?? params.id))} --full`;
 
   req.params = { ...params, limit: 5 };
