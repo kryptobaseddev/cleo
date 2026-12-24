@@ -761,8 +761,14 @@ describe('lead crash checkpoint (T15649)', () => {
       authority: { actor: { sessionId: second }, delegation: { kind: 'project-lead' } },
     });
     expect(await isLeadSession(env.tempDir, await sessionOf(worker))).toBe(false);
-    const rival = { ...(await sessionOf(third)), agentHandle: null, agentIdentifier: null };
-    expect(await isLeadSession(env.tempDir, rival)).toBe(false);
+    const named = (name: string | null) => ({ agentHandle: name, agentIdentifier: name });
+    const later = await sessionOf(third);
+    // Without the lead's name it may be any worker; with it, the older second session wins.
+    expect(await isLeadSession(env.tempDir, { ...later, ...named(null) })).toBe(false);
+    expect(await isLeadSession(env.tempDir, { ...later, ...named('the-lead') })).toBe(false);
+    await end(second);
+    expect(await isLeadSession(env.tempDir, { ...later, ...named(null) })).toBe(false);
+    expect(await isLeadSession(env.tempDir, { ...later, ...named('the-lead') })).toBe(true);
   });
 
   it('beside a human session the harness adopted, the seat waits until that session ends', async () => {

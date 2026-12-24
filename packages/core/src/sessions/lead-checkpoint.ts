@@ -473,6 +473,12 @@ async function whyNotLead(projectRoot: string, session: Session): Promise<LeadRe
   const lead = 'head' in incumbent ? incumbent.head?.agent : undefined;
   if (name && name !== lead)
     return { why: `it runs as ${name}, and the live lead is ${lead}`, fix: board };
+  // Its parent ended. Only the lead's name tells the lead's second session from a worker.
+  if (session.parentSessionId && !name)
+    return {
+      why: `it was started inside the harness of session ${session.parentSessionId} without the lead's name`,
+      fix: `If this is the lead, run cleo session end, then cleo session start --agent ${lead}.`,
+    };
   return harnessDoubt(projectRoot, session, lead);
 }
 

@@ -1674,7 +1674,7 @@ export interface HarnessOwner {
  * @param cwd - Working directory for DB resolution.
  * @param own - The caller's existing session: only an older one can own its harness. A child
  *   whose parent ended yields to any session that is not a child, and to an older such child.
- * @param leadName - With `own`: an ended parent's child under another name does not count.
+ * @param leadName - With `own`: an ended parent's child counts only under this name.
  * @returns The owner, or `null` when no other live session shares the provider id.
  * @throws When the bindings cannot be read: an unknown owner is not the same as none.
  * @task T15649
@@ -1707,7 +1707,7 @@ export async function findHarnessOwner(
       if (session?.status !== 'active') continue;
       if (isChildSession(session)) {
         const name = session.agentHandle || session.agentIdentifier;
-        if (!own?.parentSessionId || (name && name !== leadName)) continue;
+        if (!own?.parentSessionId || !name || name !== leadName) continue;
         if (session.startedAt >= own.startedAt) continue;
         if (session.spawnedBySessionId || (await hasLiveParent(session, scope.worktreeRoot)))
           continue;
