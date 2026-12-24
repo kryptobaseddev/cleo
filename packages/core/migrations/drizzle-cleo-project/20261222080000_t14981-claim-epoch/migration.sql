@@ -1,0 +1,1 @@
+ALTER TABLE tasks_tasks ADD COLUMN claim_epoch INTEGER NOT NULL DEFAULT 0;

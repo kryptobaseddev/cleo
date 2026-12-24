@@ -134,6 +134,7 @@ describe('gateway contract — field-shape snapshot (drift guard)', () => {
         "domain",
         "executionSessionId",
         "gateway",
+        "idempotencyKey",
         "operation",
         "originSessionId",
         "params",

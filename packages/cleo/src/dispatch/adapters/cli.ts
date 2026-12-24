@@ -40,6 +40,7 @@ import { createMviRecordProjection } from '../middleware/mvi-record-projection.j
 import { createSanitizer } from '../middleware/sanitizer.js';
 import { createSessionResolver } from '../middleware/session-resolver.js';
 import { createStoreWriteGuard } from '../middleware/store-write-guard.js';
+import { createTaskV1Projection } from '../middleware/task-v1-projection.js';
 import { createTelemetry } from '../middleware/telemetry.js';
 import { createWriteActor } from '../middleware/write-actor.js';
 import type { DispatchRequest, DispatchResponse, Gateway } from '../types.js';
@@ -491,6 +492,7 @@ export function createCliDispatcher(): Dispatcher {
       // and BEFORE audit/telemetry (so they record the final budget-enforced
       // bytes). Enforces per-op ceilings from BUDGET_POLICIES (e.g. focus ≤1500).
       createBudgetEnforcement(),
+      createTaskV1Projection(), // T14981: local ledger results become durable signed task/v1 facts
       createAudit(), // T4959: CLI now gets audit trail
       createIdempotency(), // T10600: duplicate retry protection after audit wraps the response
       createTelemetry(), // T624: opt-in self-improvement telemetry

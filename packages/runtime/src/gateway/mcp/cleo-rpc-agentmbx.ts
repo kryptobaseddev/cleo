@@ -19,9 +19,9 @@
  *     sha256, grouped `xxxx-xxxx-xxxx-xxxx`). This is the primary sender id,
  *     and `envelope.from` must be an address at `sig.host`;
  *   - `envelope.meta.sender_verification`, when present, must be
- *     `cloud-delegated` (`unverified` / `leased` senders are refused). AgentMBX
- *     main does not write `cloud-delegated` yet; absence is allowed because
- *     the signature check above is what proves the signer.
+ *     `cloud-delegated` or `leased` (`unverified` senders are refused). A
+ *     leased sender still needs the verified host signature and address binding
+ *     above; only `cloud-delegated` can use the unsigned delegation path below.
  *
  * Only when a verified envelope has NO `sig` (a future relay path that
  * verified a Nexus delegation itself) is `meta.signer_fp` used, and only with
@@ -64,8 +64,36 @@ export interface AgentMbxRpcMessageRow {
   thread?: string;
 }
 
+interface AgentMbxTaskDraft {
+  from: string;
+  to: string[];
+  subject: string;
+  body: string;
+  kind: string;
+  reply_to: string;
+  thread?: string | null;
+  needs_reply: boolean;
+  metadata: Record<string, unknown>;
+}
+
 /** Structural subset of agentmbx/core `Mailbox` (methods may be sync or async). */
 export interface AgentMbxRpcCoreMailbox {
+  /** Optional signed node path required for task/v1 metadata. */
+  node?: {
+    send(
+      draft: AgentMbxTaskDraft,
+      session?: undefined,
+      owner?: undefined,
+      prebuilt?: undefined,
+      scope?: undefined,
+      once?: { key: string },
+    ):
+      | { id: string }
+      | { envelope: { id: string } }
+      | Promise<{ id: string } | { envelope: { id: string } }>;
+  };
+  /** Mailbox identity used for a signed task result. */
+  selection?: { as?: string };
   inbox(opts?: {
     all?: boolean;
     limit?: number;
@@ -106,6 +134,8 @@ export interface AgentMbxVerifiedSigner {
   host: string | null;
   /** Which field the key id came from. */
   source: 'sig.key' | 'meta.signer_fp';
+  /** The verified envelope sender, when present. */
+  address: string | null;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
@@ -159,8 +189,9 @@ function verifiedCloudSignerUnbound(row: AgentMbxRpcMessageRow): AgentMbxVerifie
   }
   if (!isObj(env)) return null;
   const meta = isObj(env.meta) ? env.meta : {};
+  const address = typeof env.from === 'string' ? env.from : null;
   const sv = meta.sender_verification;
-  if (sv !== undefined && sv !== 'cloud-delegated') return null;
+  if (sv !== undefined && sv !== 'cloud-delegated' && sv !== 'leased') return null;
   const sig = env.sig;
   if (sig !== undefined && sig !== null) {
     if (!isObj(sig)) return null;
@@ -173,10 +204,10 @@ function verifiedCloudSignerUnbound(row: AgentMbxRpcMessageRow): AgentMbxVerifie
     ) {
       return null;
     }
-    return { keyId: sig.key, host: sig.host, source: 'sig.key' };
+    return { keyId: sig.key, host: sig.host, source: 'sig.key', address };
   }
   if (sv === 'cloud-delegated' && cleanId(meta.signer_fp)) {
-    return { keyId: meta.signer_fp, host: null, source: 'meta.signer_fp' };
+    return { keyId: meta.signer_fp, host: null, source: 'meta.signer_fp', address: null };
   }
   return null;
 }
@@ -216,13 +247,45 @@ export function createAgentMbxCoreRpcMailbox(
     },
     async open(id: string): Promise<CleoRpcOpenedMail> {
       const { message } = await mailbox.read(id, { mode: 'full' });
+      let envelope: unknown;
+      try {
+        envelope = JSON.parse(message.envelope);
+      } catch {
+        envelope = undefined;
+      }
       return {
         body: typeof message.body === 'string' ? message.body : '',
         thread: message.thread ?? null,
         senderKeyId: await keyOf(message),
+        senderAddress: verifiedCloudSigner(message)?.address ?? null,
+        ...(envelope === undefined ? {} : { envelope }),
       };
     },
     async reply(input: CleoRpcReplyInput): Promise<{ id: string }> {
+      if (input.metadata) {
+        if (!mailbox.node || !mailbox.selection?.as) {
+          throw new Error('task/v1 replies require the signed AgentMBX node');
+        }
+        const sent = await mailbox.node.send(
+          {
+            from: mailbox.selection.as,
+            to: [input.to],
+            subject: input.subject ?? '',
+            body: input.body,
+            kind: input.kind ?? 'reply',
+            reply_to: input.inReplyTo,
+            thread: input.thread ?? null,
+            needs_reply: input.needsReply ?? false,
+            metadata: input.metadata,
+          },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { key: input.idempotencyKey.slice(0, MAX_IDEMPOTENCY_KEY) },
+        );
+        return { id: 'id' in sent ? sent.id : sent.envelope.id };
+      }
       const sent = await mailbox.send({
         to: input.to,
         subject: input.subject,

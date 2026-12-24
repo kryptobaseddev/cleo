@@ -225,6 +225,35 @@ describe('createAudit middleware', () => {
     });
   });
 
+  it('keeps an unkeyed mutation to the author identity a peer needs', async () => {
+    const middleware = createAudit();
+    const response = makeResponse({
+      data: {
+        agentId: 'agent-peer',
+        claim: { sessionId: 'ses-peer', agentId: 'agent-peer' },
+        notes: 'the rest of the response is not an authorship record',
+      },
+    });
+    await middleware(makeRequest({ operation: 'claim', params: { taskId: 'T100' } }), () =>
+      Promise.resolve(response),
+    );
+    await settleWrite();
+    const inserted = mockInsertValues.mock.calls[0]?.[0] as Record<string, string | null>;
+    expect(JSON.parse(inserted.afterJson ?? 'null')).toEqual({
+      success: true,
+      sessionId: 'ses-peer',
+      agentId: 'agent-peer',
+    });
+    const { reviewAuthors } = await import('../../../../../core/src/tasks/review-verdict.js');
+    expect(
+      reviewAuthors(
+        { claim: null },
+        [{ beforeJson: null, afterJson: inserted.afterJson ?? null, sessionId: null }],
+        [],
+      ),
+    ).toEqual({ sessionIds: ['ses-peer'], agentIds: ['agent-peer'] });
+  });
+
   it('should NOT audit query operations (non-grade session)', async () => {
     const middleware = createAudit();
     const response = makeResponse({ meta: { ...makeResponse().meta, gateway: 'query' } });

@@ -218,6 +218,10 @@ export interface UpdateTaskOptions {
    * operations below are atomic either way. @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject the update when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
+  forceClaim?: boolean;
 }
 
 /**
@@ -384,7 +388,6 @@ export async function updateTask(
     const current = await acc.loadSingleTask(options.taskId);
     // @sync-invariant none:input-shape an unknown task id is refused before anything is written
     if (!current) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
-    await assertTaskStartable(acc, options.taskId);
     const claimant = await resolveClaimant(cwd);
     const { claimAllows, claimClockNow, taskClaimedError } = await import('../store/task-claim.js');
     const now = claimClockNow();
@@ -395,8 +398,12 @@ export async function updateTask(
       // @sync-invariant none:input-shape another holder's live lease is refused before anything is written
       throw taskClaimedError(options.taskId, held, claimant, now, 'start');
     }
-    const written = others ? await updateTask(rest, cwd, acc) : null;
-    await startTask(options.taskId, cwd, acc);
+    const written = await acc.transaction(async () => {
+      const result = others ? await updateTask(rest, cwd, acc) : null;
+      await assertTaskStartable(acc, options.taskId);
+      await startTask(options.taskId, cwd, acc);
+      return result;
+    });
     const task = await acc.loadSingleTask(options.taskId);
     // @sync-invariant none:input-shape the task was read a moment earlier in this call; a vanished row is a not-found, not a rule
     if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
@@ -500,7 +507,11 @@ export async function updateTask(
     // The complete flow owns its own write transaction and checks the guard
     // inside it. @task T12503
     const result = await completeTask(
-      { taskId: options.taskId, expectedUpdatedAt: options.expectedUpdatedAt },
+      {
+        taskId: options.taskId,
+        expectedUpdatedAt: options.expectedUpdatedAt,
+        expectedEpoch: options.expectedEpoch,
+      },
       cwd,
       accessor,
     );
@@ -912,6 +923,26 @@ export async function updateTask(
       });
     }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
+    if (options.expectedEpoch !== undefined) {
+      const claim = current.claim
+        ? {
+            sessionId: await (await import('../store/session-store.js')).resolveBoundSessionId(cwd),
+            mode: options.forceClaim === true ? ('force' as const) : ('release' as const),
+            now: new Date().toISOString(),
+            expectedEpoch: options.expectedEpoch,
+          }
+        : undefined;
+      // @sync-side-effect task.claim.stale-epoch the update is refused when the retained generation differs
+      await tx.updateTaskFields(
+        options.taskId,
+        {},
+        {
+          expectedEpoch: options.expectedEpoch,
+          ...(claim ? { claim } : {}),
+          keepVersion: true,
+        },
+      );
+    }
     written = rebaseTaskUpdate(current, task, changes, options, timestampedNote);
     written.updatedAt = nextTaskVersion(current, now);
     // T13474: the resulting labels hold at most one known gate profile, and a

@@ -76,7 +76,8 @@ fn seed_migrated_project_db(path: &Path) -> Result<Connection, Box<dyn std::erro
             claimed_by_session TEXT,
             claimed_by_agent TEXT,
             claimed_at TEXT,
-            lease_expires_at TEXT
+            lease_expires_at TEXT,
+            claim_epoch INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE main.tasks_task_dependencies (
             task_id TEXT NOT NULL,
@@ -1089,8 +1090,8 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
             [],
         )?;
         conn.execute(
-            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
-             VALUES ('T2', 'Archived task', '', 'archived', 'medium', 'work', 'feature', '2026-01-01T00:00:00.000Z', 0)",
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version, claimed_by_session, claimed_by_agent, claimed_at, lease_expires_at, claim_epoch)
+             VALUES ('T2', 'Archived task', '', 'archived', 'medium', 'work', 'feature', '2026-01-01T00:00:00.000Z', 0, 'ses-fixture', 'agent-fixture', '2026-01-01T00:00:00.000Z', '2026-01-01T00:30:00.000Z', 7)",
             [],
         )?;
     }
@@ -1160,6 +1161,14 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
     assert_eq!(
         extract_by_json_pointer(&parsed_arch, "/data/view/nextAction"),
         Some(&OrderedJson::string("already-complete"))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed_arch, "/data/task/claim/epoch"),
+        Some(&OrderedJson::uint(7))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed_arch, "/data/task/claimEpoch"),
+        None
     );
 
     let missing = execute_show_with_env(

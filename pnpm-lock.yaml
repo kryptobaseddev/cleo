@@ -323,8 +323,8 @@ importers:
         specifier: ^0.79.1
         version: 0.79.1
       agentmbx:
-        specifier: ^0.5.92
-        version: 0.5.92
+        specifier: ^0.5.107
+        version: 0.5.107
       check-disk-space:
         specifier: ^3.4.0
         version: 3.4.0
@@ -791,6 +791,9 @@ importers:
         specifier: ^4.2.1
         version: 4.2.1
     devDependencies:
+      agentmbx:
+        specifier: ^0.5.107
+        version: 0.5.107
       tsup:
         specifier: ^8.0.0
         version: 8.5.1(jiti@2.6.1)(postcss@8.5.8)(tsx@4.21.0)(typescript@6.0.2)(yaml@2.8.3)
@@ -3027,8 +3030,8 @@ packages:
     resolution: {integrity: sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==}
     engines: {node: '>= 14'}
 
-  agentmbx@0.5.92:
-    resolution: {integrity: sha512-oms3w68ChgmK5/faLSkLA1G2prIMpY7JkGwbtM9YwCT1x2nUc0LvhcHdv1Z2fbkPTuMTEMphYk2H4m/TqnJxAQ==}
+  agentmbx@0.5.107:
+    resolution: {integrity: sha512-AoSXDqa2PAlZ4xACOlZR6rdmJ8NC1aAHj5L1K4LcCmjT8p17G7F8vE6/CihAjP9NZMis36fj1iyLNACC2zsNlg==}
     engines: {node: '>=24'}
     hasBin: true
 
@@ -8856,7 +8859,7 @@ snapshots:
 
   agent-base@7.1.4: {}
 
-  agentmbx@0.5.92: {}
+  agentmbx@0.5.107: {}
 
   ai@6.0.162(zod@4.3.6):
     dependencies:

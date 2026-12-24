@@ -21,8 +21,8 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSession } from '../store/session-store.js';
-import { claimClockNow, isLiveClaim } from '../store/task-claim.js';
-import { claimModeFor, resolveClaimant } from '../task-work/claims.js';
+import { claimClockNow, isLiveClaim, resolveClaimMode } from '../store/task-claim.js';
+import { resolveClaimant } from '../task-work/claims.js';
 import type { DepGraphValidateResult, DepValidateScope } from './dep-graph-validator.js';
 import { runValidation } from './dep-graph-validator.js';
 import type { RankingChange } from './ranking-audit.js';
@@ -506,8 +506,13 @@ export async function taskClaim(
       );
     }
     const acc = await getTaskAccessor(projectRoot);
-    const mode = params.renew ? 'renew' : claimModeFor(params);
-    const claim = await acc.claimTask(taskId, { ...claimant, mode });
+    const mode = resolveClaimMode(params);
+    const claim = await acc.claimTask(taskId, {
+      ...claimant,
+      mode,
+      ...(params.expectedEpoch !== undefined ? { expectedEpoch: params.expectedEpoch } : {}),
+      ...(params.note !== undefined ? { note: params.note } : {}),
+    });
     if (!claim) return engineError('E_INTERNAL', `Claim on ${taskId} returned no lease`);
     return engineSuccess({ taskId, agentId: claim.agentId, claim });
   } catch (err: unknown) {
@@ -597,9 +602,23 @@ export async function taskUnclaim(
       ...(params.reason !== undefined ? { reason: params.reason } : {}),
     });
     const acc = await getTaskAccessor(projectRoot);
+    const current = params.expectedEpoch === undefined ? null : await acc.loadSingleTask(taskId);
+    const currentClaim = current?.claim;
     const released = await acc.unclaimTask(taskId, {
       sessionId: claimant.sessionId,
       force: params.forceClaim === true,
+      ...(params.reserveFor !== undefined ? { reserveFor: params.reserveFor } : {}),
+      ...(params.reserveUntil !== undefined ? { reserveUntil: params.reserveUntil } : {}),
+      ...(params.note !== undefined ? { note: params.note } : {}),
+      ...(params.expectedEpoch !== undefined
+        ? {
+            expect: {
+              sessionId: currentClaim?.sessionId ?? '',
+              leaseExpiresAt: currentClaim?.leaseExpiresAt ?? '',
+              epoch: params.expectedEpoch,
+            },
+          }
+        : {}),
     });
     return engineSuccess({ taskId, released });
   } catch (err: unknown) {

@@ -1445,6 +1445,8 @@ export interface TasksAddBatchParams {
   }>;
   /** Optional default parent ID applied when a task spec omits `parent`. */
   defaultParent?: string;
+  /** Reject the batch when the parent's retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Dry-run mode: validate each spec and return predicted IDs without
    * writing to the database. Created count is always 0 in dry-run.
@@ -1722,6 +1724,10 @@ export interface TasksUpdateQueryParams {
    * @task T12800
    */
   expectedUpdatedAt?: string;
+  /** Reject the update when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
+  forceClaim?: boolean;
 }
 /**
  * Result of `tasks.update` — the updated task record with change list.
@@ -1826,6 +1832,8 @@ export interface TasksCompleteQueryParams {
    * @task T12800
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree integration (`--no-integrate`): the task branch and worktree
    * are left untouched (T14053).
@@ -1995,6 +2003,10 @@ export interface TasksClaimParams {
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** Reject the claim when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Optional progress note appended atomically with the claim renewal. */
+  note?: string;
 }
 /**
  * Result of `tasks.claim` — the lease now held.
@@ -2053,6 +2065,14 @@ export interface TasksUnclaimParams {
   taskId: string;
   /** Release a lease held by ANOTHER session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** Reject the release when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Reserve the released task for one full target mailbox address (task/v1 handoff). */
+  reserveFor?: string;
+  /** ISO-8601 reservation expiry, at most 15 minutes ahead and never past the intent horizon. */
+  reserveUntil?: string;
+  /** Handoff note appended atomically with the release. */
+  note?: string;
   /** T14776: release even though the task worktree holds unsaved work (needs `reason`, audited). */
   abandonLocal?: boolean;
   /** T14776: why the unsaved local work may be left behind. */
@@ -2751,6 +2771,7 @@ export const TASKS_ADD_BATCH_INPUT_SCHEMA: JsonSchema = {
       },
     },
     defaultParent: { type: 'string' },
+    expectedEpoch: { type: 'number', minimum: 0 },
     dryRun: { type: 'boolean' },
   },
 };
@@ -2878,6 +2899,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     removeRelates: { type: 'array', items: { type: 'string' } },
     expectedUpdatedAt: { type: 'string', minLength: 1 },
+    expectedEpoch: { type: 'number', minimum: 0 },
   },
 };
 

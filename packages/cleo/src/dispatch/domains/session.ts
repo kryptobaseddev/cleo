@@ -696,34 +696,57 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
       );
     }
 
+    // The CLI passes an object with empty arrays even for a bare session end.
+    let handoffUnverified = Boolean(
+      params.note?.trim() ||
+        params.nextAction?.trim() ||
+        Object.values(params.continuation ?? {}).some(
+          (values) =>
+            Array.isArray(values) && values.some((v) => typeof v === 'string' && v.trim()),
+        ),
+    );
     let nextActionTruncation: SessionEndResult['nextActionTruncation'];
     // If session ended successfully, compute and persist debrief + handoff data
     if (endResult.data) {
       const sessionId = endResult.data.sessionId;
       if (sessionId) {
-        // T4959: Compute rich debrief (superset of handoff)
-        let debriefResult: {
-          success: boolean;
-          data?: import('@cleocode/core/sessions/handoff.js').DebriefData;
-        } | null = null;
-        try {
-          debriefResult = await sessionComputeDebrief(projectRoot, sessionId, {
-            note: params.note,
-            nextAction: params.nextAction,
-            continuation: params.continuation,
-          });
-          nextActionTruncation = debriefResult?.data?.handoff?.nextActionTruncation;
-        } catch {
-          // Debrief failure — fall back to handoff only
-          try {
-            const fallback = await sessionComputeHandoff(projectRoot, sessionId, {
-              note: params.note,
-              nextAction: params.nextAction,
-              continuation: params.continuation,
-            });
-            if (fallback.success) nextActionTruncation = fallback.data?.nextActionTruncation;
-          } catch {
-            // Handoff computation failure should not fail the end operation
+        // Core reports most failures as EngineResult, including failed writes.
+        // Either failure path must still try to save the explicit instructions.
+        const inputs = {
+          note: params.note,
+          nextAction: params.nextAction,
+          continuation: params.continuation,
+        };
+        const debriefResult = await sessionComputeDebrief(projectRoot, sessionId, inputs).catch(
+          () => null,
+        );
+        if (debriefResult?.success && debriefResult.data?.handoff) {
+          nextActionTruncation = debriefResult.data.handoff.nextActionTruncation;
+          handoffUnverified = false;
+        } else {
+          const fallback = await sessionComputeHandoff(projectRoot, sessionId, inputs).catch(
+            () => null,
+          );
+          if (fallback?.success && fallback.data) {
+            nextActionTruncation = fallback.data.nextActionTruncation;
+            handoffUnverified = false;
+          } else if (handoffUnverified) {
+            // A debrief can fail after its write-once handoff was saved.
+            // A previous row for this id only counts if the instructions agree.
+            const handoffs = await import('@cleocode/core/sessions/handoff.js').catch(() => null);
+            const saved = await handoffs?.getHandoff(projectRoot, sessionId).catch(() => null);
+            if (saved && handoffs) {
+              const { isDeepStrictEqual } = await import('node:util');
+              const continuation = handoffs.normalizeContinuation(inputs.continuation);
+              if (
+                saved.note === (inputs.note ?? null) &&
+                saved.nextAction === (continuation?.nextActions[0] ?? inputs.nextAction ?? null) &&
+                isDeepStrictEqual(saved.continuation ?? null, continuation)
+              ) {
+                nextActionTruncation = saved.nextActionTruncation;
+                handoffUnverified = false;
+              }
+            }
           }
         }
 
@@ -757,6 +780,17 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
 
     if (!endResult.data) {
       return lafsError('E_INTERNAL', 'session.end returned no data', 'end');
+    }
+    if (handoffUnverified) {
+      const { sessionId } = endResult.data;
+      return lafsError(
+        // @sync-invariant none:local-only Reports a local save failure after session end has committed.
+        'E_INTERNAL',
+        'The session ended, but Cleo could not confirm the written handoff.',
+        'end',
+        `Check cleo session show ${sessionId} --include debrief. Save any missing instructions on the project task. Do not retry session end.`,
+        { sessionId, ended: true, handoffVerified: false },
+      );
     }
     return lafsSuccess(
       nextActionTruncation ? { ...endResult.data, nextActionTruncation } : endResult.data,

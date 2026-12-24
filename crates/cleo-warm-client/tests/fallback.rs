@@ -526,7 +526,8 @@ fn seed_valid_native_project(project: &Path) {
             claimed_by_session TEXT,
             claimed_by_agent TEXT,
             claimed_at TEXT,
-            lease_expires_at TEXT
+            lease_expires_at TEXT,
+            claim_epoch INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE main.tasks_task_dependencies (task_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY (task_id, depends_on));
         CREATE TABLE main.tasks_task_relations (task_id TEXT NOT NULL, related_to TEXT NOT NULL, relation_type TEXT NOT NULL, reason TEXT);

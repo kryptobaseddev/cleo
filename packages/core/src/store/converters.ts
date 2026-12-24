@@ -323,6 +323,7 @@ export function rowToTask(row: TaskRow): Task {
     // T12502: the agent claim lease — read-only here; taskToRow never writes it.
     // Present only when claimed, so an unclaimed task record is unchanged.
     ...claimEntry(row),
+    claimEpoch: row.claimEpoch ?? 0,
     // T944/T9072: orthogonal axes — kind (intent, DB col 'role') and scope (granularity)
     kind: (row.kind as TaskKind) ?? undefined,
     scope: (row.scope as TaskScope) ?? undefined,

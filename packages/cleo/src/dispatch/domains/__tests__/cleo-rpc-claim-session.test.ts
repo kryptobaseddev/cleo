@@ -16,6 +16,12 @@ import {
   type TestDbEnv,
 } from '@cleocode/core/store/__tests__/test-db-helper';
 import { createSession, endSession } from '@cleocode/core/store/session-store';
+import { completeTask } from '@cleocode/core/tasks/complete';
+import {
+  CLAIM_AUTHOR_ACTIONS,
+  reviewAuthors,
+  reviewerIsAuthor,
+} from '@cleocode/core/tasks/review-verdict';
 import { createGatewayHandler, type GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { type CleoRpcRequest, createCleoRpcHandler } from '@cleocode/runtime/gateway/mcp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -68,7 +74,7 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
   });
 
   const rpcReq = (
-    operation: 'claim' | 'unclaim' | 'update',
+    operation: 'claim' | 'unclaim' | 'update' | 'add-batch',
     key: string,
     params: Record<string, unknown> = { taskId: 'T001' },
   ): CleoRpcRequest => ({
@@ -114,6 +120,145 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
     expect(released.response.success).toBe(true);
     const after = await env.accessor.loadSingleTask('T001');
     expect(after?.claim?.sessionId ?? null).toBeNull();
+  });
+
+  it('counts the remote claimant as an author for the independent-verdict rule', async () => {
+    const rpc = handler();
+    expect((await rpc.handle(rpcReq('claim', 'k-author'), AUTH)).status).toBe('ok');
+    const task = await env.accessor.loadSingleTask('T001');
+    if (!task) throw new Error('claim fixture missing');
+    const claimRows = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: CLAIM_AUTHOR_ACTIONS,
+    });
+    const authors = reviewAuthors(task, claimRows, []);
+    expect(authors.sessionIds).toContain(SES_REMOTE);
+    expect(reviewerIsAuthor(authors, { sessionId: SES_REMOTE, agentId: 'kimi-dev' })).toBe(true);
+    expect(reviewerIsAuthor(authors, { sessionId: SES_HOST, agentId: 'host-daemon' })).toBe(false);
+  });
+
+  it('fences local completion to the remote claim generation', async () => {
+    const rpc = handler();
+    expect((await rpc.handle(rpcReq('claim', 'k-completion'), AUTH)).status).toBe('ok');
+    await env.accessor.claimTask('T001', {
+      sessionId: SES_HOST,
+      agentId: 'host-daemon',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    await expect(
+      completeTask({ taskId: 'T001', expectedEpoch: 1 }, env.tempDir, env.accessor),
+    ).rejects.toMatchObject({ code: 35 });
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('active');
+    vi.stubEnv('CLEO_SESSION_ID', SES_REMOTE);
+    await expect(
+      completeTask({ taskId: 'T001', expectedEpoch: 2 }, env.tempDir, env.accessor),
+    ).rejects.toMatchObject({ code: 35 });
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('active');
+    vi.stubEnv('CLEO_SESSION_ID', SES_HOST);
+    const completed = await completeTask(
+      { taskId: 'T001', expectedEpoch: 2 },
+      env.tempDir,
+      env.accessor,
+    );
+    expect(completed.task.status).toBe('done');
+  });
+
+  it('fences add-batch to the current parent epoch', async () => {
+    const rpc = handler();
+    expect((await rpc.handle(rpcReq('claim', 'k-batch'), AUTH)).status).toBe('ok');
+    await env.accessor.claimTask('T001', {
+      sessionId: SES_HOST,
+      agentId: 'host-daemon',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    const stale = await rpc.handle(
+      rpcReq('add-batch', 'k-batch-stale', {
+        defaultParent: 'T001',
+        tasks: [{ title: 'Stale child', acceptance: [] }],
+        expectedEpoch: 1,
+      }),
+      AUTH,
+    );
+    expect(stale.status).toBe('ok');
+    if (stale.status !== 'ok') return;
+    expect(stale.response).toMatchObject({
+      success: false,
+      error: { code: 'E_TASK_CLAIMED', exitCode: 35 },
+    });
+    expect((await env.accessor.getChildren('T001')).length).toBe(0);
+
+    const nonHolder = await rpc.handle(
+      rpcReq('add-batch', 'k-batch-current', {
+        defaultParent: 'T001',
+        tasks: [{ title: 'Non-holder child', acceptance: [] }],
+        expectedEpoch: 2,
+      }),
+      AUTH,
+    );
+    expect(nonHolder.status).toBe('ok');
+    if (nonHolder.status !== 'ok') return;
+    expect(nonHolder.response.success).toBe(false);
+    expect((await env.accessor.getChildren('T001')).length).toBe(0);
+
+    expect(
+      (
+        await rpc.handle(
+          rpcReq('claim', 'k-batch-reclaim', {
+            taskId: 'T001',
+            forceClaim: true,
+            expectedEpoch: 2,
+          }),
+          AUTH,
+        )
+      ).status,
+    ).toBe('ok');
+    const current = await rpc.handle(
+      rpcReq('add-batch', 'k-batch-holder', {
+        defaultParent: 'T001',
+        tasks: [{ title: 'Current child', acceptance: [] }],
+        expectedEpoch: 3,
+      }),
+      AUTH,
+    );
+    expect(current.status).toBe('ok');
+    if (current.status !== 'ok') return;
+    expect(current.response.success).toBe(true);
+    expect((await env.accessor.getChildren('T001')).length).toBe(1);
+  });
+
+  it('does not release a lease replaced since the expected generation', async () => {
+    const rpc = handler();
+    expect((await rpc.handle(rpcReq('claim', 'k-release-epoch'), AUTH)).status).toBe('ok');
+    await env.accessor.claimTask('T001', {
+      sessionId: SES_HOST,
+      agentId: 'host-daemon',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    const stale = await rpc.handle(
+      rpcReq('unclaim', 'k-stale-release', { taskId: 'T001', expectedEpoch: 1 }),
+      AUTH,
+    );
+    expect(stale.status).toBe('ok');
+    if (stale.status !== 'ok') return;
+    expect(stale.response).toMatchObject({
+      success: false,
+      error: { code: 'E_TASK_CLAIMED' },
+    });
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.epoch).toBe(2);
+    const current = await rpc.handle(
+      rpcReq('unclaim', 'k-current-release', {
+        taskId: 'T001',
+        expectedEpoch: 2,
+        forceClaim: true,
+      }),
+      AUTH,
+    );
+    expect(current.status).toBe('ok');
+    if (current.status !== 'ok') return;
+    expect(current.response).toMatchObject({ success: true, data: { released: true } });
   });
 
   it('a retry of the same claim replays instead of re-claiming', async () => {

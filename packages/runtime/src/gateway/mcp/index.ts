@@ -97,9 +97,11 @@ export {
   type CleoRpcSessionResolverOptions,
   cleoRpcCallerKey,
   cleoRpcNexusSenderFor,
+  cleoRpcSessionId,
   createCleoRpcSessionResolver,
   describeListenerError,
   isCleoRpcRequestHeader,
+  isTaskV1RequestHeader,
   startCleoRpcHostListener,
 } from './cleo-rpc-listener.js';
 export {
@@ -113,6 +115,10 @@ export {
   type RelayDirectKeyPair,
   type RelayDirectRpcMailboxOptions,
 } from './cleo-rpc-relay-direct.js';
+export {
+  allocateCleoRpcSession,
+  type CleoRpcSessionAllocationStore,
+} from './cleo-rpc-session-allocation.js';
 export {
   agentMbxKeyFingerprint,
   CLEO_RPC_CONFIRM_TYP,
@@ -153,6 +159,27 @@ export {
   type McpServerOptions,
   startMcpServer,
 } from './server.js';
+export {
+  type AgentMbxTaskModule,
+  createTaskV1RpcAdapter,
+  isTaskV1ProjectionSuppressed,
+  projectTaskV1Result,
+  type TaskV1Codec,
+  TaskV1PendingError,
+  type TaskV1ReplayStore,
+  type TaskV1RpcAdapter,
+  type TaskV1RpcAdapterOptions,
+  type TaskV1RpcInput,
+  type TaskV1RpcReply,
+  taskV1CodecFrom,
+  withoutTaskV1Projection,
+} from './task-v1.js';
+export {
+  configureLocalTaskV1Projection,
+  createTaskV1ProjectionEmitter,
+  emitLocalTaskV1Projection,
+  type TaskV1ProjectionEmitterOptions,
+} from './task-v1-emitter.js';
 export {
   type GatewayOperationKey,
   MCP_TOOL_PREFIX,

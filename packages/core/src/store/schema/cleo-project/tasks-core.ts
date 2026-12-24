@@ -1,5 +1,5 @@
 /**
- * Project-scope `cleo.db` — consolidated **tasks-core** domain (13 tables).
+ * Project-scope `cleo.db` — consolidated **tasks-core** domain (15 tables).
  *
  * Part of the consolidated PROJECT-scope `cleo.db` target shape authored for
  * SG-DB-SUBSTRATE-V2 (saga T11242, epic T11245/E2, task T11360). Target-shape
@@ -15,7 +15,9 @@
  *   tasks_acceptance_projection_state · tasks_acceptance_projection_dirty ·
  *   tasks_task_dependencies · tasks_task_relations · tasks_sessions ·
  *   tasks_session_handoff_entries · tasks_task_work_history ·
- *   tasks_task_acceptance_criteria_history · tasks_external_task_links.
+ *   tasks_task_acceptance_criteria_history · tasks_external_task_links ·
+ *   tasks_task_operation_results · tasks_rpc_grant_usage ·
+ *   tasks_task_claim_reservations · tasks_task_v1_outbox.
  * (The `tasks_task_labels` junction was authored in batch 2.)
  *
  * ## E10 §3 — booleans
@@ -208,6 +210,8 @@ export const tasksTasks = sqliteTable(
     claimedAt: text('claimed_at'),
     /** ISO-8601 UTC instant the claim lease lapses unless renewed (T12502). */
     leaseExpiresAt: text('lease_expires_at'),
+    /** Monotonic claim generation (T14981); zero for legacy claims. */
+    claimEpoch: integer('claim_epoch').notNull().default(0),
     /**
      * Caller-supplied stable idempotency key (§7 Pattern A); NULL for legacy /
      * non-agent task creates. Sentient propose / stage-drift re-ticks set it so
@@ -431,6 +435,126 @@ export const tasksTaskRelations = sqliteTable(
     ),
     index('idx_tasks_task_relations_relation_type').on(table.relationType),
     uniqueIndex('uq_tasks_task_relations_uid').on(table.uid),
+  ],
+);
+
+/** Durable task/v1 operation results for replay after restart (T14981). */
+export const taskOperationResults = sqliteTable(
+  'tasks_task_operation_results',
+  {
+    /** Verified sender key, address, project, task and sequence joined with NUL. */
+    key: text('key').primaryKey(),
+    /** Operation fingerprint; a different operation with this key is a conflict. */
+    fingerprint: text('fingerprint').notNull(),
+    /** Verified single-use grant id consumed by this operation. */
+    grantJti: text('grant_jti').notNull().default(''),
+    /** Signed result message JSON. */
+    responseJson: text('response_json').notNull(),
+    /** ISO-8601 replay expiry. */
+    expiresAt: text('expires_at').notNull(),
+    /** ISO-8601 first-write instant. */
+    createdAt: text('created_at').notNull(),
+    /** ISO-8601 last-write instant. */
+    updatedAt: text('updated_at').notNull(),
+    /** ISO-8601 instant the canonical mutation committed, set in the same transaction (T14981). */
+    ledgerAppliedAt: text('ledger_applied_at'),
+    /** Listener instance that owns a pending operation. */
+    ownerId: text('owner_id'),
+    /** ISO-8601 last listener heartbeat for a pending operation. */
+    ownerHeartbeatAt: text('owner_heartbeat_at'),
+    /** Natural row identity (T14981). */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_task_operation_results_expires_at').on(table.expiresAt),
+    index('idx_tasks_task_operation_results_ledger_applied').on(table.ledgerAppliedAt),
+    index('idx_tasks_task_operation_results_owner_heartbeat').on(table.ownerHeartbeatAt),
+    uniqueIndex('uq_tasks_task_operation_results_grant_jti').on(table.grantJti),
+    uniqueIndex('uq_tasks_task_operation_results_uid').on(table.uid),
+  ],
+);
+
+/** Durable single-use cleo-rpc grant and confirm-ticket consumption (T14981). */
+export const rpcGrantUsage = sqliteTable(
+  'tasks_rpc_grant_usage',
+  {
+    /** Verified single-use grant or ticket id. */
+    jti: text('jti').primaryKey(),
+    /** Caller, project, operation and idempotency key joined with NUL. */
+    operationKey: text('operation_key').notNull(),
+    /** Canonical operation and arguments digest. */
+    fingerprint: text('fingerprint').notNull(),
+    /** Canonical cleo-rpc response JSON; null while the outcome is pending. */
+    responseJson: text('response_json'),
+    /** ISO-8601 authorization expiry. */
+    expiresAt: text('expires_at').notNull(),
+    /** ISO-8601 first-write instant. */
+    createdAt: text('created_at').notNull(),
+    /** ISO-8601 last-write instant. */
+    updatedAt: text('updated_at').notNull(),
+    /** Standing rule that authorized a claim override. */
+    delegationRuleId: text('delegation_rule_id'),
+    /** Registered owner who created that rule. */
+    delegatorOwnerId: text('delegator_owner_id'),
+    /** Natural row identity over jti (T14981). */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_rpc_grant_usage_operation_key').on(table.operationKey),
+    index('idx_tasks_rpc_grant_usage_expires_at').on(table.expiresAt),
+    uniqueIndex('uq_tasks_rpc_grant_usage_uid').on(table.uid),
+  ],
+);
+
+/** Bounded handoff reservations that name the only persona allowed to acquire next (T14981). */
+export const taskClaimReservations = sqliteTable(
+  'tasks_task_claim_reservations',
+  {
+    /** Task reserved for one target persona. */
+    taskId: text('task_id')
+      .primaryKey()
+      .references(() => tasksTasks.id, { onDelete: 'cascade' }),
+    /** Full mailbox address of the target persona. */
+    reservedFor: text('reserved_for').notNull(),
+    /** ISO-8601 instant after which any persona may acquire. */
+    until: text('until').notNull(),
+    /** ISO-8601 reservation creation instant. */
+    createdAt: text('created_at').notNull(),
+    /** Natural row identity over task_id (T14981). */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_task_claim_reservations_until').on(table.until),
+    uniqueIndex('uq_tasks_task_claim_reservations_uid').on(table.uid),
+  ],
+);
+
+/** Local task/v1 facts awaiting sealed AgentMBX delivery (T14981). */
+export const taskV1Outbox = sqliteTable(
+  'tasks_task_v1_outbox',
+  {
+    /** Canonical dispatch request id; retries return the same fact. */
+    requestId: text('request_id').primaryKey(),
+    /** Bare sender mailbox whose sequence this fact uses. */
+    sender: text('sender').notNull(),
+    /** CLEO task id. */
+    taskId: text('task_id').notNull(),
+    /** Strictly increasing sender-local task sequence. */
+    seq: integer('seq').notNull(),
+    /** Complete signed task result input JSON. */
+    resultJson: text('result_json').notNull(),
+    /** ISO-8601 durable enqueue instant. */
+    createdAt: text('created_at').notNull(),
+    /** AgentMBX id after transport acceptance; null while delivery is pending. */
+    sentMessageId: text('sent_message_id'),
+  },
+  (table) => [
+    uniqueIndex('uq_tasks_task_v1_outbox_sender_task_seq').on(
+      table.sender,
+      table.taskId,
+      table.seq,
+    ),
+    index('idx_tasks_task_v1_outbox_pending').on(table.sender, table.sentMessageId, table.seq),
   ],
 );
 

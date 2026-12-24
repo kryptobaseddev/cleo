@@ -5,6 +5,7 @@
  * ~/.agentmbx or a mbx.db.
  */
 
+import { generateKeyPairSync } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
   type AgentMbxRelayModule,
@@ -15,9 +16,27 @@ import {
   type RelayDirectOpenedItem,
   type RelayDirectPulledItem,
 } from '../cleo-rpc-relay-direct.js';
+import { createNexusCleoRpcVerifiers } from '../nexus-jwks.js';
 
 const NEXUS_PUB = 'TkVYVVMtUFVCLUtFWS0zMi1CWVRFUy0wMDAwMDAwMDA=';
 const NEXUS_FP = '1a2b-3c4d-5e6f-7a8b';
+
+function publishedSigningKey(kid: string) {
+  const jwk = generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' });
+  if (!jwk.x) throw new Error('Ed25519 JWK has no public key');
+  return {
+    pub: Buffer.from(jwk.x, 'base64url').toString('base64'),
+    row: {
+      kid,
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: jwk.x,
+      status: 'active',
+      org_id: 'org-a',
+      org_slug: 'acme',
+    },
+  };
+}
 
 interface FakeItem {
   seq: number;
@@ -28,6 +47,8 @@ interface FakeItem {
   body?: string;
   /** Relay-authenticated sender key (default NEXUS_PUB). */
   pub?: string;
+  /** Require this key in the current host pins, like agentmbx openPulledItem. */
+  requiredPub?: string;
 }
 
 function fakeRelay(
@@ -49,6 +70,7 @@ function fakeRelay(
       targets: { host_pubkey: string; host?: string }[];
     }[],
     encAds: 0,
+    openSenderKeys: [] as { senderKeys?: (host: string) => readonly string[] | undefined }[],
   };
   let epoch = opts.epoch ?? 'e1';
   const client: RelayDirectClient = {
@@ -74,11 +96,23 @@ function fakeRelay(
         more: false,
       };
     },
-    async openItem(item): Promise<RelayDirectOpenedItem> {
+    async openItem(item, options): Promise<RelayDirectOpenedItem> {
+      calls.openSenderKeys.push(options ?? {});
       const f = items.find((i) => i.id === item.item_id) as FakeItem;
       if (f.ok === false)
         return { ok: false, seq: f.seq, item_id: f.id, kind: 'envelope', reason: 'bad signature' };
       const from = f.from ?? 'cleo-rpc@nexus-acme';
+      if (
+        f.requiredPub !== undefined &&
+        !options?.senderKeys?.(from.slice(from.lastIndexOf('@') + 1))?.includes(f.requiredPub)
+      )
+        return {
+          ok: false,
+          seq: f.seq,
+          item_id: f.id,
+          kind: 'envelope',
+          reason: 'sender key is not pinned for nexus-acme',
+        };
       return {
         ok: true,
         seq: f.seq,
@@ -143,7 +177,11 @@ function fakeRelay(
 function mailbox(
   relay: AgentMbxRelayModule,
   grant = { grant: 'g1' },
-  extra: { onAckError?: (err: unknown) => void } = {},
+  extra: {
+    onAckError?: (err: unknown) => void;
+    senderKeys?: ((host: string) => readonly string[] | undefined) | null;
+    refreshSenderKeys?: () => Promise<void>;
+  } = {},
 ) {
   return createRelayDirectRpcMailbox({
     ...extra,
@@ -154,6 +192,8 @@ function mailbox(
     as: 'cleo-rpc',
     hostKey: { privateKey: 'k' },
     encKey: { privateKey: 'e' },
+    senderKeys:
+      extra.senderKeys === null ? undefined : (extra.senderKeys ?? (() => ['pinned-test-key'])),
     grant: async () => grant,
   });
 }
@@ -179,6 +219,111 @@ describe('createRelayDirectRpcMailbox', () => {
     // A second poll pulls after the cursor and returns the still-held mail once.
     expect((await mb.list({ limit: 10 })).map((h) => h.id)).toEqual(['A', 'B']);
     expect(calls.pulls.at(-1)?.after).toBe(2);
+  });
+
+  it('passes host pins to openItem and withholds the address without pins', async () => {
+    const { relay, calls } = fakeRelay([{ seq: 1, id: 'A' }]);
+    const mb = mailbox(relay);
+    await mb.list({ limit: 1 });
+    expect(calls.openSenderKeys[0]?.senderKeys?.('nexus-acme')).toEqual(['pinned-test-key']);
+    expect((await mb.open('A')).senderAddress).toBe('cleo-rpc@nexus-acme');
+
+    const unpinned = mailbox(relay, undefined, { senderKeys: null });
+    await unpinned.list({ limit: 1 });
+    expect((await unpinned.open('A')).senderAddress).toBeNull();
+  });
+
+  it('refreshes rotated sender keys before every pull', async () => {
+    const { relay, calls } = fakeRelay([{ seq: 1, id: 'A' }]);
+    let keys = ['initial-key'];
+    let refreshes = 0;
+    const mb = mailbox(relay, undefined, {
+      senderKeys: () => keys,
+      refreshSenderKeys: async () => {
+        refreshes += 1;
+        keys = [refreshes === 1 ? 'rotated-key' : 'next-key'];
+      },
+    });
+    await mb.list({ limit: 1 });
+    expect(calls.openSenderKeys[0]?.senderKeys?.('nexus-acme')).toEqual(['rotated-key']);
+    await mb.list({ limit: 1 });
+    expect(calls.openSenderKeys.at(-1)?.senderKeys?.('nexus-acme')).toEqual(['next-key']);
+    expect(refreshes).toBe(calls.pulls.length);
+  });
+
+  it('uses the real JWKS refresher on a pin miss and never acks an unknown key', async () => {
+    const before = publishedSigningKey('before');
+    const rotated = publishedSigningKey('rotated');
+    let current = before;
+    const fetches: string[] = [];
+    const nexus = createNexusCleoRpcVerifiers({
+      nexusApiUrl: 'https://api.example.dev',
+      fetch: async (url) => {
+        fetches.push(url);
+        return { ok: true, status: 200, text: async () => JSON.stringify({ keys: [current.row] }) };
+      },
+    });
+    const scope = { orgId: 'org-a', host: 'nexus-acme' } as const;
+    let pins = await nexus.getSenderPublicKeys(scope);
+    const { relay, calls } = fakeRelay([
+      { seq: 1, id: 'A', pub: rotated.pub, requiredPub: rotated.pub },
+    ]);
+    const mb = mailbox(relay, undefined, {
+      senderKeys: () => pins,
+      refreshSenderKeys: async (force) => {
+        pins = await nexus.getSenderPublicKeys(scope, force);
+      },
+    });
+    current = rotated;
+    expect((await mb.list({ limit: 1 })).map((h) => h.id)).toEqual(['A']);
+    expect(fetches).toHaveLength(2);
+    expect(calls.acks).toEqual([]);
+    await mb.ack('A');
+    expect(calls.acks).toEqual([{ epoch: 'e1', through: 1 }]);
+
+    current = before;
+    pins = await nexus.getSenderPublicKeys(scope, true);
+    const unknown = fakeRelay([
+      { seq: 1, id: 'UNKNOWN', pub: rotated.pub, requiredPub: rotated.pub },
+    ]);
+    const held = mailbox(unknown.relay, undefined, {
+      senderKeys: () => pins,
+      refreshSenderKeys: async (force) => {
+        pins = await nexus.getSenderPublicKeys(scope, force);
+      },
+    });
+    expect(await held.list({ limit: 1 })).toEqual([]);
+    expect(unknown.calls.acks).toEqual([]);
+    expect(held.stats()).toMatchObject({ cursor: 1, ackedThrough: 0, quarantined: 0 });
+    expect(await held.list({ limit: 1 })).toEqual([]);
+    expect(unknown.calls.acks).toEqual([]);
+    expect(unknown.calls.openSenderKeys.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('shares one forced pin refresh per sender across items and polls', async () => {
+    const remote = publishedSigningKey('pin-storm');
+    const { relay, calls } = fakeRelay(
+      Array.from({ length: 5 }, (_, index) => ({
+        seq: index + 1,
+        id: `P${index + 1}`,
+        pub: remote.pub,
+        requiredPub: remote.pub,
+      })),
+    );
+    let forced = 0;
+    const mb = mailbox(relay, undefined, {
+      senderKeys: () => [],
+      refreshSenderKeys: async (force) => {
+        if (force) forced += 1;
+      },
+      pinRefreshIntervalMs: 60_000,
+    });
+    for (let poll = 0; poll < 3; poll += 1) {
+      expect(await mb.list({ limit: 10 })).toEqual([]);
+    }
+    expect(forced).toBe(1);
+    expect(calls.pulls).toHaveLength(3);
+    expect(calls.acks).toEqual([]);
   });
 
   it('reports the sender key only when sig.key is the relay-authenticated key', async () => {

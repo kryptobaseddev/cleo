@@ -251,6 +251,24 @@ describe('SQLite session-store', () => {
       expect(updated!.status).toBe('ended');
     });
 
+    it('clears an end timestamp and owner token when reactivating a session', async () => {
+      const { createSession, getSessionOwnerAuth, setSessionOwnerAuthToken, updateSession } =
+        await import('../session-store.js');
+      await createSession(
+        makeSession({ id: 'sess-001', status: 'ended', endedAt: '2026-01-01T00:00:00.000Z' }),
+      );
+      await setSessionOwnerAuthToken('sess-001', 'owner-secret');
+
+      const updated = await updateSession('sess-001', {
+        status: 'active',
+        endedAt: null,
+        ownerAuthToken: null,
+      });
+      expect(updated?.status).toBe('active');
+      expect(updated?.endedAt).toBeUndefined();
+      expect((await getSessionOwnerAuth('sess-001'))?.token).toBeNull();
+    });
+
     it('updates scope', async () => {
       const { createSession, updateSession } = await import('../session-store.js');
       await createSession(makeSession({ id: 'sess-001' }));
