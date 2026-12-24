@@ -212,14 +212,21 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
         else above = middle;
       }
     }
-    // Keep every fitted hold and live head. Replace the exact note read with
-    // the complete historical queue only when it fits as one unit.
+    // Keep every fitted hold. When declared heads match, the ordered
+    // dispositions already carry their revisions. Page the duplicate live
+    // heads before paging dispositions. Never do this on drift or outage.
     if (source.prs.savedPrQueue) {
-      const complete = build(source, { ...kept, heads: count }, true);
-      const bytes = size(complete);
-      if (bytes + 48 <= RESUME_LEAD_MAX_BYTES) {
-        const limit = bytes + 48 <= limitBytes ? limitBytes : RESUME_LEAD_MAX_BYTES;
-        return { ...complete, budget: { bytes, limitBytes: limit } };
+      const matching =
+        count &&
+        source.prs.savedQueue === 'matches' &&
+        source.prs.savedPrQueue.source === 'declared';
+      for (const heads of matching ? [count, 0] : [count]) {
+        const complete = build(source, { ...kept, heads }, true);
+        const bytes = size(complete);
+        if (bytes + 48 <= RESUME_LEAD_MAX_BYTES) {
+          const limit = bytes + 48 <= limitBytes ? limitBytes : RESUME_LEAD_MAX_BYTES;
+          return { ...complete, budget: { bytes, limitBytes: limit } };
+        }
       }
     }
     const view = build(source, { ...kept, heads: count });

@@ -29,7 +29,7 @@ const RAW_READ_ALLOWED = new Set([
   'packages/core/src/task-work/index.ts#stopTask',
   'packages/core/src/task-work/index.ts#getWorkHistory',
   'packages/core/src/phases/index.ts#renamePhase',
-  'packages/core/src/session/engine-ops.ts#sessionEnd',
+  'packages/core/src/session/engine-ops.ts#afterSessionEnd',
   'packages/core/src/session/engine-ops.ts#sessionResume',
   // T12661: reads only focus.currentPhase for the ranking tiebreak, never the
   // task pointer; readLiveFocus would load the pointed task for nothing.

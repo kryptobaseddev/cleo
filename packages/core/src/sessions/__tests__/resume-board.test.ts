@@ -1792,7 +1792,7 @@ describe('project anchors beyond recent sessions', () => {
       );
     });
 
-    it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
+    it('T15562 T15639 holds the checkpoint for a later stop on another root', async () => {
       const before = await read();
       expect(before).toMatchObject({
         localOrca: {
@@ -1806,11 +1806,16 @@ describe('project anchors beyond recent sessions', () => {
       const hold = '2026-12-22 04:32:02 UTC: Stop shipping until QA signs off.';
       note('T9003', hold);
       const board = await read();
-      expect(board.handoff).toEqual(before.handoff);
-      expect(board.leadTransfer).toMatchObject({
-        authorized: false,
-        reviewHoldsOn: ['T9002', 'T9003'],
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        handoff: { success: false, error: { message: 'Held by a STOP or HOLD note.' } },
+        holds: {
+          total: 1,
+          notes: [{ taskId: 'T9003', text: 'Stop shipping until QA signs off.' }],
+        },
       });
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.leadTransfer.reviewHoldsOn).toEqual(expect.arrayContaining(['T9002', 'T9003']));
       expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9003', note: hold }));
       expect(board.recheckCursor).toBeTruthy();
       expect(board.recheckCursor).not.toBe(before.recheckCursor);
@@ -2021,7 +2026,7 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
-      it('T15605 recovers a displaced checkpoint and all later objections without authorizing it', async () => {
+      it('T15605 T15639 keeps a checkpoint and shows every later objection without authorizing it', async () => {
         const { updateTask } = await import('../../tasks/update.js');
         const { endSession } = await import('../index.js');
         const { closeAllDatabases } = await import('../../store/sqlite.js');
@@ -2038,20 +2043,17 @@ describe('project anchors beyond recent sessions', () => {
         for (const compact of [false, true]) {
           await closeAllDatabases();
           const board = await readResumeLead(root, false, false, compact);
-          expect(board.recheckCursor).toBeNull();
-          expect(board.leadTransfer.authorized).toBe(false);
-          expect(board.handoff).toMatchObject({
-            success: false,
-            error: {
-              message: expect.stringContaining('historical'),
-              fix: expect.stringContaining(
-                'cleo show T9001 --recent-notes 3 --before-note 4 --field /data/task/notePage',
-              ),
-            },
+          expect(board.recheckCursor).toMatch(/^lead\./);
+          expect(board.recheckCursor).not.toBe(previous.recheckCursor);
+          expect(board.leadTransfer).toMatchObject({
+            authorized: false,
+            next: expect.stringMatching(/^Held\. /),
+            reviewHoldsOn: expect.arrayContaining(['T9001']),
           });
-          expect(board.handoff).not.toHaveProperty('data');
-          expect(board.handoff).toMatchObject({
-            error: { message: expect.stringContaining('Invalidated by newer notes') },
+          expect(board).toMatchObject({
+            handoffState: 'held',
+            handoff: { success: false, error: { message: 'Held by a STOP or HOLD note.' } },
+            holds: { total: 1, notes: [{ beforeNote: 3, text: newer[0] }] },
           });
           const row = board.roots[0];
           expect(row?.note).toContain(newer[1]);
@@ -2104,36 +2106,46 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).roots[0]?.total).toBe(1);
       });
 
-      it('T15608 retains the 18:39 checkpoint as history after a plain 18:41 objection', async () => {
+      it('T15608 T15639 holds the 18:39 checkpoint for the 18:41 objection', async () => {
         const checkpoint = '2026-12-23 18:39:49 UTC: ' + JSON.stringify({ leadHandoff: saved });
         const objection = '2026-12-23 18:41:24 UTC: OBJECTION. Hold all actions.';
         note('T9001', checkpoint, objection);
-        const board = await refused();
-        expect(board.roots[0]).toMatchObject({
+        queue(pr);
+        const board = await read();
+        expect(board).toMatchObject({
+          handoffState: 'held',
+          handoff: { success: false, error: { message: 'Held by a STOP or HOLD note.' } },
+          holds: { total: 1, notes: [{ text: 'Hold all actions.' }] },
+        });
+        expect(board.roots[0]?.note).toBe(objection);
+        expect(board.leadTransfer.authorized).toBe(false);
+        expect(board.leadTransfer.reviewHoldsOn).toContain('T9001');
+        // Changed evidence still refuses the action and keeps both notes readable.
+        queue({ ...pr, receiptId: 'Ref-0002' });
+        expect((await refused()).roots[0]).toMatchObject({
           note: objection,
           history: { historicalCheckpoint: checkpoint },
         });
-        expect(board.handoff).toMatchObject({
-          error: { message: expect.stringContaining('Invalidated by') },
-        });
-        expect(board.recheckCursor).toBeNull();
       });
 
       it('T15605 caps history at 20 and finds the last exact marker across multiple pages', async () => {
         const checkpoint = stamp + JSON.stringify({ leadHandoff: saved });
-        const later = Array.from({ length: 21 }, (_, i) => 'Hold ' + i);
+        const later = Array.from({ length: 21 }, (_, i) => 'Status ' + i);
         note('T9001', checkpoint, 'Prior', checkpoint, ...later, 'prose ' + checkpoint);
-        const board = await refused();
+        queue(pr);
+        const board = await read();
+        expect(board.handoff).toEqual({ success: true, data: saved });
         expect(board.roots[0]?.history).toEqual({
           checkpointBeforeNote: 3,
           params: { taskId: 'T9001', beforeNote: 25, recentNotes: 20 },
         });
+        // A later note left out of the board is never reusable by cursor.
         expect(board.recheckCursor).toBeNull();
-        expect(board.handoff).toMatchObject({
-          error: { fix: expect.stringContaining('nextBeforeNote') },
-        });
+        expect(board.leadTransfer.next).toContain('22 later note(s) on T9001');
         note('T9001', checkpoint, 'x'.repeat(20000));
-        const large = await refused();
+        const large = await read();
+        expect(large.handoff).toEqual({ success: true, data: saved });
+        expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThanOrEqual(8192);
         expect(large.roots[0]).toMatchObject({
           withheld: true,
           history: { checkpointBeforeNote: 1 },
@@ -2324,16 +2336,34 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
-      it('T15589 keeps an exact action and all holds visible together on both entry paths', async () => {
+      it.each([
+        ['current', 'Await independent review'],
+        ['held', 'Hold pending independent review'],
+      ])('T15589 T15639 keeps an exact action and all blockers visible together on both entry paths when %s', async (state, first) => {
         await link('T9002', head, 'failure');
         const action = 'Recheck #430 at 12ab12ab1 before considering any action.';
-        const holds = ['Hold pending independent review', 'Keep the incumbent running'];
+        const holds = [first, 'Keep the incumbent running'];
         const { updateTask } = await import('../../tasks/update.js');
         await updateTask(
           { taskId: 'T9001', checkpointPr: 430, notes: action, checkpointBlockers: holds },
           root,
         );
         const expected = [...holds, 'PR #430 CI: failure'];
+        if (state === 'held') {
+          // The lead decision on T15639: a blocker that is a hold outranks the saved action.
+          const board = await read();
+          expect(board).toMatchObject({
+            handoffState: 'held',
+            handoff: { success: false },
+            holds: { total: 1, notes: [{ taskId: 'T9001', text: first }] },
+          });
+          for (const text of [action, ...expected]) expect(board.roots[0]?.note).toContain(text);
+          for (const latest of await previews()) {
+            expect(latest?.text.startsWith(`Held by T9001: ${first} `)).toBe(true);
+            expect(latest).toMatchObject({ handoffState: 'held', reportedBlockers: expected });
+          }
+          return;
+        }
         expect((await read()).handoff).toMatchObject({
           success: true,
           data: { savedNextAction: action, blockers: expected },
@@ -2439,19 +2469,14 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
-        it.each([
-          ['listing', 40, 0, 5000, 2500],
-          ['listing', 40, 0, 5000, 4200],
-          ['listing', 40, 9000, 5000, 2500],
-          ['listing', 40, 9000, 5000, 4200],
-          ['declared', 15, 0, 5000, 2500],
-          ['declared', 15, 0, 5000, 4200],
-          ['declared', 25, 9000, 5000, 2500],
-          ['declared', 25, 9000, 5000, 4200],
-          ['declared', 40, 0, 1500, 2500],
-          ['declared', 40, 0, 1500, 4200],
-          ['declared', 40, 9000, 5000, 2500],
-        ] as const)('retains the root STOP with %s %i heads, %i bytes of background and %i/%i byte root and session holds', async (source, count, sourceBytes, rootBytes, sessionBytes) => {
+        const checkHolds = async (
+          source: 'declared' | 'listing',
+          count: number,
+          sourceBytes: number,
+          rootBytes: number,
+          sessionBytes: number,
+          baseline?: { root: number; full: number; compact: number },
+        ) => {
           const train = await import('../../tasks/merge-train.js');
           const items = Array.from({ length: count }, (_, i) => ({
             number: 430 + i,
@@ -2465,13 +2490,14 @@ describe('project anchors beyond recent sessions', () => {
           });
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
           try {
-            await link();
+            if (!baseline) await link();
+            note('T9001', 'Historical lead note. Zero open PRs.');
             const detail = 'x'.repeat(sourceBytes);
             if (source === 'declared')
               note('T9002', stamp + JSON.stringify({ detail, openPRs: items }));
             else note('T9002', detail || 'Review before acting');
-            const rootStop = 'STOP '.padEnd(rootBytes, 'x');
-            const sessionStop = 'STOP '.padEnd(sessionBytes, 'y');
+            const rootStop = rootBytes ? 'STOP '.padEnd(rootBytes, 'x') : 'ok';
+            const sessionStop = sessionBytes ? 'STOP '.padEnd(sessionBytes, 'y') : 'routine';
             note('T9003', rootStop);
             await (await getTaskAccessor(root)).upsertSingleSession({
               ...session('ses_hold', 'ended'),
@@ -2483,21 +2509,112 @@ describe('project anchors beyond recent sessions', () => {
               gh.mockClear();
               const board = await readResumeLead(root, false, true, compact);
               expect(gh).toHaveBeenCalledTimes(1);
-              expect(board.roots[2]?.note).toBe(rootStop);
-              expect(board.handoff.success).toBe(sourceBytes === 0);
+              const label = [source, count, sourceBytes, rootBytes, sessionBytes, compact].join('/');
+              if (!baseline || (rootBytes && rootBytes <= baseline.root)) {
+                expect(board.roots[2]?.note, label).toBe(rootStop);
+              }
+              if (!baseline) expect(board.handoff.success).toBe(sourceBytes === 0);
+              if (baseline && sessionBytes && sessionBytes <= (compact ? baseline.compact : baseline.full)) {
+                expect(board, label).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
+              }
+              expect(JSON.stringify(board), label).toContain('Preserve Δ.');
               expect(board.leadTransfer.authorized).toBe(false);
               if ('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string') {
                 expect(board.recentSessionHolds).toBe(
                   'cleo session board --lead --cursor holds.first',
                 );
                 expect(board.recheckCursor).toBeNull();
-              } else expect(board).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
+              } else if (sessionBytes) expect(board).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
               expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
             }
           } finally {
             gh.mockRestore();
           }
+        };
+
+        it.each([
+          ['listing', 40, 0, 5000, 2500],
+          ['listing', 40, 0, 5000, 4200],
+          ['listing', 40, 9000, 5000, 2500],
+          ['listing', 40, 9000, 5000, 4200],
+          ['declared', 15, 0, 5000, 2500],
+          ['declared', 15, 0, 5000, 4200],
+          ['declared', 25, 9000, 5000, 2500],
+          ['declared', 25, 9000, 5000, 4200],
+          ['declared', 40, 0, 1500, 2500],
+          ['declared', 40, 0, 1500, 4200],
+          ['declared', 40, 9000, 5000, 2500],
+        ] as const)('retains the root STOP with %s %i heads, %i bytes of background and %i/%i byte root and session holds', async (source, count, sourceBytes, rootBytes, sessionBytes) => {
+          await checkHolds(source, count, sourceBytes, rootBytes, sessionBytes);
         });
+
+        // Measured against bd71a00f54. Each row corresponds to 0–4 KB of
+        // source text. The first number is the largest visible root STOP.
+        // The next six limits are the largest visible session STOP at each
+        // root size, followed by compact limits only where they differ.
+        // Require every previously visible STOP, allow improvements.
+        if (process.env.LEAD_CONTINUITY_REPLAY === '1') {
+          it('preserves both kinds of STOP across 960 queue and hold sizes', async () => {
+            const limits = {
+              listing: [
+[6000, [4200, 4200, 2500, 1000, 1000, 0], [4200, 4200, 2500, 2500, 1000, 0]],
+[5000, [4200, 2500, 1000, 1000, 0, 4200], [4200, 2500, 2500, 1000, 0, 4200]],
+[4000, [4200, 2500, 1000, 0, 4200, 4200]],
+[3000, [2500, 1000, 0, 2500, 2500, 2500]],
+[1500, [1000, 0, 2500, 2500, 2500, 2500], [2500, 1000, 2500, 2500, 2500, 2500]],
+],
+              2: [
+[6000, [4200, 4200, 2500, 1000, 1000, 0]],
+[5000, [4200, 2500, 1000, 1000, 0, 4200]],
+[4000, [4200, 2500, 1000, 0, 4200, 4200]],
+[3000, [2500, 1000, 0, 2500, 2500, 2500]],
+[1500, [1000, 0, 1000, 1000, 1000, 1000]],
+],
+              15: [
+[5000, [4200, 2500, 1000, 0, 0, 4200], [4200, 2500, 1000, 1000, 0, 4200]],
+[4000, [2500, 1000, 0, 0, 2500, 2500], [2500, 2500, 1000, 0, 2500, 2500]],
+[3000, [2500, 1000, 0, 2500, 2500, 2500]],
+[1500, [1000, 0, 1000, 1000, 1000, 1000]],
+[0, [0, 1000, 1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000, 1000, 1000]],
+],
+              25: [
+[4000, [2500, 1000, 0, 0, 2500, 2500], [2500, 2500, 1000, 0, 2500, 2500]],
+[3000, [2500, 1000, 0, 2500, 2500, 2500]],
+[1500, [1000, 0, 1000, 1000, 1000, 1000]],
+[0, [0, 1000, 1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000, 1000, 1000]],
+[0, [0, 0, 0, 0, 0, 0]],
+],
+              40: [
+[1500, [1000, 0, 2500, 2500, 2500, 2500], [2500, 1000, 2500, 2500, 2500, 2500]],
+[1500, [1000, 0, 1000, 1000, 1000, 1000]],
+[0, [0, 0, 0, 0, 0, 0]],
+[6000, [4200, 4200, 2500, 2500, 1000, 0]],
+[6000, [4200, 4200, 2500, 2500, 1000, 0]],
+],
+            } as const;
+            await link();
+            let cases = 0;
+            for (const source of ['listing', 'declared'] as const) {
+              for (const count of [2, 15, 25, 40] as const) {
+                const table = limits[source === 'listing' ? source : count];
+                for (const [kb, row] of table.entries()) {
+                  const [root, full, compact = full] = row;
+                  for (const [i, bytes] of [0, 1500, 3000, 4000, 5000, 6000].entries()) {
+                    for (const sessionBytes of [0, 1000, 2500, 4200]) {
+                      await checkHolds(source, count, kb * 1000, bytes, sessionBytes, {
+                        root,
+                        full: full[i]!,
+                        compact: compact[i]!,
+                      });
+                      cases++;
+                    }
+                  }
+                }
+              }
+            }
+            expect(cases).toBe(960);
+          }, 1800000);
+        }
 
         it.each([
           ['root', 40, 5000],
@@ -2658,11 +2775,35 @@ describe('project anchors beyond recent sessions', () => {
           queue({ number: 430, head, disposition: disposition.repeat(400) });
           await expect(save()).rejects.toMatchObject({
             message: expect.stringMatching(/checkpoint is \d+ bytes and the limit is 5120/),
+            details: {field: 'openPRs'},
             fix: expect.stringContaining('openPRs[].disposition'),
           });
           const previous = await refused();
           expect(previous.roots[0]?.note).toBe(task.notes?.at(-1));
           expect(previous.recheckCursor).toBeNull();
+        });
+
+        it('identifies oversized notes and blockers even with a declared queue', async () => {
+          const { updateTask } = await import('../../tasks/update.js');
+          await link();
+          declare('short');
+          const large = '界'.repeat(2000);
+          await expect(save(430, large)).rejects.toMatchObject({
+            codeName: 'E_CHECKPOINT_TOO_LARGE',
+            details: { field: 'notes' },
+            fix: expect.stringContaining('--note'),
+          });
+          await expect(updateTask({
+            taskId: 'T9001',
+            notes: 'Wait',
+            checkpointPr: 430,
+            checkpointBlockers: [large],
+          }, root)).rejects.toMatchObject({
+            codeName: 'E_CHECKPOINT_TOO_LARGE',
+            details: { field: 'blockers' },
+            fix: expect.stringContaining('--blocker'),
+          });
+          expect((await read()).roots[0]?.total).toBe(1);
         });
 
         it('binds the saved queue and rejects edited or ambiguous evidence', async () => {
@@ -2732,7 +2873,7 @@ describe('project anchors beyond recent sessions', () => {
         for (const latest of await previews())
           expect(latest?.reportedBlockers).toEqual(saved.blockers);
         await link('T9002', head, 'failure');
-        await expectHistorical();
+        await expectDrifted();
         await refused();
       });
       it('binds a normal update to the stored receipt and invalidates it after refresh', async () => {
@@ -3022,7 +3163,7 @@ describe('project anchors beyond recent sessions', () => {
             savedQueue: nodes.length ? 'differs' : 'matches',
           });
           expect(displaced.handoff.success).toBe(false);
-          expect(displaced.recheckCursor).toBeNull();
+          expect(displaced.roots[0]?.note).toBe('New objection');
           expect(displaced.roots[0]?.history?.historicalCheckpoint).toContain('leadHandoff');
           expect(Buffer.byteLength(JSON.stringify(displaced))).toBeLessThanOrEqual(8192);
         }
@@ -3453,6 +3594,61 @@ describe('project anchors beyond recent sessions', () => {
       }
     };
 
+    // Changed evidence labels the saved action. It never hides it (T15639).
+    const expectDrifted = async () => {
+      for (const latest of await previews()) {
+        expect(latest?.handoffState).toBe('drifted');
+        expect(latest?.text).toMatch(/^Drifted, verify before acting: (?:PR #430|task T9005)/);
+        expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        expect(latest?.lead?.params).toEqual({ lead: true });
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
+      }
+    };
+
+    it('T15639 keeps a later hold on any open root ahead of the saved action', async () => {
+      const at = (time: string, text: string) => `2026-12-22 ${time} UTC: ${text}`;
+      const wrapper = at('04:32:01', JSON.stringify({ leadHandoff: saved }));
+      const entry = JSON.stringify({ openPRs: [pr] });
+      note('T9001', wrapper);
+      // A hold from before the handoff is history. The lead already saw it.
+      note('T9002', at('04:31:00', 'HOLD: old'), at('04:33:00', entry));
+      expect(await read()).not.toHaveProperty('holds.total');
+      note(
+        'T9002',
+        at('04:33:00', '⛔ **Hold**: wait for legal'),
+        at('04:34:00', 'Household and stopwatch: on hold, not stopped'),
+        at('04:35:00', 'Status first.\nSTOP the release'),
+        at('04:36:00', entry),
+      );
+      const board = await read();
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        handoff: { success: false },
+        holds: {
+          total: 2,
+          notes: [
+            { taskId: 'T9002', beforeNote: 3, text: 'STOP the release' },
+            { taskId: 'T9002', beforeNote: 1, text: '⛔ **Hold**: wait for legal' },
+          ],
+        },
+      });
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      for (const latest of await previews()) {
+        expect(latest).toMatchObject({ handoffState: 'held', holds: { total: 2 } });
+        expect(latest?.text).toMatch(/^Held by T9002: STOP the release \(2 holds in total\) /);
+      }
+      // Many long holds keep an exact total within the board budget.
+      note(
+        'T9001',
+        wrapper,
+        ...Array.from({ length: 30 }, (_, i) => at('05:00:00', `HOLD ${i} ${'Δ'.repeat(3000)}`)),
+        at('06:00:00', 'Plain status'),
+      );
+      const many = await read();
+      expect(many.holds).toMatchObject({ total: 32, notes: [{ beforeNote: 31 }, {}, {}] });
+      expect(Buffer.byteLength(JSON.stringify(many))).toBeLessThanOrEqual(8192);
+    });
+
     describe('T15506 task checkpoints', () => {
       const save = async (checkpointTask = 'T9005') => {
         const { updateTask } = await import('../../tasks/update.js');
@@ -3508,7 +3704,7 @@ describe('project anchors beyond recent sessions', () => {
         const db = getNativeTasksDb(root)!;
         db.prepare("UPDATE tasks_tasks SET updated_at=? WHERE id='T9005'").run(FUTURE);
         expect((await refused()).recheckCursor).not.toBe(board.recheckCursor);
-        await expectHistorical();
+        await expectDrifted();
       });
 
       it('shares exact task evidence under the byte ceiling without losing other roots', async () => {
@@ -3675,19 +3871,19 @@ describe('project anchors beyond recent sessions', () => {
     it.each([
       'T9001',
       'T9002',
-    ])('T15502 keeps only the historical read when %s closes', async (id) => {
+    ])('T15502 never presents the action as current when %s closes', async (id) => {
       getNativeTasksDb(root)!
         .prepare("UPDATE tasks_tasks SET status='cancelled', pipeline_stage='cancelled' WHERE id=?")
         .run(id);
-      await expectHistorical();
+      await (id === 'T9001' ? expectHistorical() : expectDrifted());
       await refused();
     });
 
-    it('T15502 suppresses a replaced queue, conflicting receipt or incomplete history', async () => {
+    it('T15502 labels a replaced queue or receipt drifted and suppresses incomplete history', async () => {
       queue();
-      await expectHistorical();
+      await expectDrifted();
       queue({ ...pr, receiptId: 'other' });
-      await expectHistorical();
+      await expectDrifted();
       note('T9002', JSON.stringify({ openPRs: [pr] }), ' ');
       await expectHistorical();
     });
@@ -3791,7 +3987,7 @@ describe('project anchors beyond recent sessions', () => {
       });
       queue();
       await refused();
-      await expectHistorical();
+      await expectDrifted();
     });
 
     it('T15494 keeps the check and count instead of clipping a long hold', async () => {
@@ -3901,7 +4097,7 @@ describe('project anchors beyond recent sessions', () => {
       expect(valid?.text).toContain('Unverified PR #430');
       expect((await read()).leadTransfer.reviewHoldsOn).toContain('T9003');
       queue();
-      await expectHistorical();
+      await expectDrifted();
     });
 
     it('T15570 discovers the passive board from prose without verifying an action or transferring authority', async () => {

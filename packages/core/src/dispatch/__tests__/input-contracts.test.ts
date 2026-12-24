@@ -168,6 +168,7 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     checkpointPr: 501,
     checkpointTask: 'T500',
     checkpointBlockers: ['Await review', 'Keep release on hold'],
+    retireHandoff: true,
     labels: ['first'],
     addLabels: ['second'],
     removeLabels: ['third'],

@@ -82,10 +82,10 @@ export interface MigrationBracketHooks {
    * (T14268). A throw refuses the migration: nothing has been written.
    */
   beforePendingMigrations?(db: DatabaseSync, pending: readonly MigrationMeta[]): void;
-  /** Before the first bracket: seal pending captures, repair suspect tables (S3). */
-  beforeMigrations?(db: DatabaseSync): void;
-  /** Inside each bracket, before the statements: drop the capture triggers (S2). */
-  suspendCapture?(db: DatabaseSync): void;
+  /** Before the first bracket, with the pending files: seal pending captures, repair suspect tables (S3). */
+  beforeMigrations?(db: DatabaseSync, pending: readonly MigrationMeta[]): void;
+  /** Inside each bracket, before the file's statements: drop the capture triggers (S2). */
+  suspendCapture?(db: DatabaseSync, migration: MigrationMeta): void;
   /** Inside each bracket, after the statements: reinstall the capture triggers (S2). */
   reinstallCapture?(db: DatabaseSync): void;
   /** After each committed bracket: re-baseline `chash` for the file's tables (S3). */
@@ -324,6 +324,56 @@ export function pendingHasDataDml(pending: readonly MigrationMeta[]): boolean {
   return pending.some((m) => dmlTables(m.sql).length > 0);
 }
 
+/** The tables a migration changes, from {@link migrationTouchedTables}. */
+export interface MigrationTouchedTables {
+  /** Tables whose rows the file can write, or that it creates, rebuilds or drops. */
+  readonly rows: readonly string[];
+  /** Tables whose columns it alters. */
+  readonly altered: readonly string[];
+}
+
+/**
+ * The tables a migration file can change (spec §2.3a rule 3; T15691), read
+ * from its statements before they run: its DML, created, rebuilt and dropped
+ * tables, closed over the triggers that fire on them and the foreign-key
+ * actions of their children, plus the tables it alters. It may name a table
+ * the file leaves alone, never the reverse; a test runs every shipped
+ * migration against SQLite's own write authorizations.
+ *
+ * @param db - The store, before the statements.
+ * @param statements - The file's statements.
+ */
+export function migrationTouchedTables(
+  db: DatabaseSync,
+  statements: readonly string[],
+): MigrationTouchedTables {
+  const named = (pattern: string): string[] =>
+    statements.flatMap((s) =>
+      [...code(s).matchAll(new RegExp(pattern + IDENT, 'gi'))].map((m) =>
+        (m[1] as string).replace(/^__new_/, ''),
+      ),
+    );
+  const rows = new Set([
+    ...dmlTables(statements),
+    ...rebuiltTables(statements),
+    ...named(String.raw`\bCREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`),
+  ]);
+  const triggers = db
+    .prepare("SELECT tbl_name AS tbl, sql FROM main.sqlite_master WHERE type = 'trigger'")
+    .all() as Array<{ tbl: string; sql: string }>;
+  const children = listTables(db).flatMap((child) =>
+    foreignKeys(db, child)
+      .filter((fk) => [fk.on_update, fk.on_delete].some((a) => /CASCADE|SET/i.test(a)))
+      .map((fk) => ({ child, parent: fk.table })),
+  );
+  // A Set iterates members added while it is being walked, so this is the closure.
+  for (const table of rows) {
+    for (const t of triggers) if (t.tbl === table) for (const w of dmlTables([t.sql])) rows.add(w);
+    for (const c of children) if (c.parent === table) rows.add(c.child);
+  }
+  return { rows: [...rows], altered: named(String.raw`\bALTER\s+TABLE\s+`) };
+}
+
 function listTables(db: DatabaseSync): string[] {
   return (
     db
@@ -340,6 +390,8 @@ interface FkRow {
   table: string;
   from: string;
   to: string | null;
+  on_update: string;
+  on_delete: string;
 }
 
 function foreignKeys(db: DatabaseSync, table: string): FkRow[] {
@@ -634,7 +686,7 @@ function migrationBracket(
     const before = rebuild
       ? foreignKeyViolations(nativeDb, foreignKeyScope(nativeDb, scopeTables))
       : new Map<string, number>();
-    hooks.suspendCapture?.(nativeDb);
+    hooks.suspendCapture?.(nativeDb, migration);
     if (statements.some((s) => SCHEMA_CHECKING_ALTER.test(code(s)))) {
       const orphans = dropOrphanSchemaObjects(nativeDb);
       if (orphans.length > 0) {
@@ -727,7 +779,7 @@ export function runBracketedMigrations(
       if (pending.length === 0) break;
       if (!hooked) {
         hooks.beforePendingMigrations?.(nativeDb, pending);
-        hooks.beforeMigrations?.(nativeDb);
+        hooks.beforeMigrations?.(nativeDb, pending);
         hooked = true;
       }
       const next = pending[0] as MigrationMeta;
