@@ -96,7 +96,7 @@ already in normal work: task notes, commits, PR bodies, review verdicts,
 
 ```bash
 # 1. The whole board: each in-flight task's latest intent, wait, decisions, PR heads
-cleo resume
+cleo resume --board
 
 # 2. Continue from the ready wave
 cleo orchestrate next <epic_id>
@@ -108,7 +108,7 @@ cleo orchestrate next <epic_id>
 |------|----------|---------|----------|
 | 64 | EXIT_AUTONOMOUS_BOUNDARY | HITL gate reached (closed-list item) | Park it with `cleo ask`; continue other ready tasks |
 | 65 | EXIT_HANDOFF_REQUIRED | Must stop (context limit) | Stop at a commit; no handoff doc (`cleo resume` derives intent) |
-| 66 | EXIT_RESUME_FAILED | Resume failed | Run `cleo resume` and check its warnings |
+| 66 | EXIT_RESUME_FAILED | Resume failed | Run `cleo resume --board` and check its warnings |
 | 67 | EXIT_CONCURRENT_SESSION | Scope conflict | Wait or use different scope |
 
 ## Scope Boundaries

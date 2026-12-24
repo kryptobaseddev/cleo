@@ -388,8 +388,8 @@ export function buildWorkloadCatalog(targets, resumeCursor) {
     {
       id: 'bare:resume-default',
       mode: 'bare',
-      command: 'cleo resume --no-prs --no-mbx',
-      args: ['resume', '--no-prs', '--no-mbx'],
+      command: 'cleo resume --board --no-prs --no-mbx',
+      args: ['resume', '--board', '--no-prs', '--no-mbx'],
       verify: (out) => {
         const d = parseEnvelope(out, 'resume-default');
         assert.ok(d.tasks && Array.isArray(d.tasks.items), 'resume-default must return tasks');
