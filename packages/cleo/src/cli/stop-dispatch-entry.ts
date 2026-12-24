@@ -202,23 +202,54 @@ function compactMarks(marks: readonly string[]): string {
 // Count the original marks. Only the counters go into the timeout cache.
 function goalContinuation(reason: string) {
   const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
-  const board = /^Criteria: (.+)$/m.exec(reason)?.[1];
-  if (!header || !board || !reason.includes('</goal_status>')) return;
+  if (!header) return;
+  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.`;
+  if (!reason.includes('</goal_status>')) {
+    // Older ticks cut the rendered text at exactly 4000 characters. Neither
+    // the unseen instructions nor the counters can be inferred from a prefix.
+    if (
+      header.index === 0 &&
+      reason.length === MAX_REASON_CHARS &&
+      /^Budget: .+\r?\n(?:Budget warning: .+\r?\n)?Criteria: [✓✗◐⚠⚖·] [\w.-]+/m.test(reason)
+    ) {
+      return { reason: `STOP. Goal runtime truncated the continuation. ${read}` };
+    }
+    return;
+  }
+  const criteria = /^Criteria: (.+)(?:\r?\nCriteria omitted: (.*))?$/m.exec(reason);
+  const board = criteria?.[1];
+  if (!board) return;
   const marks = board.split('  ');
   if (!marks.every((mark) => /^[✓✗◐⚠⚖·] [\w.-]+(?: \([\w.-]+\))?$/.test(mark))) return;
-  const passed = marks.filter((mark) => mark.startsWith('✓')).length;
+  let passed = marks.filter((mark) => mark.startsWith('✓')).length;
+  let total = marks.length;
+  // Goal 0.14.5 keeps a prefix of whole marks and reports the original
+  // counts on the immediately following line. Never cache a partial count.
+  if (criteria?.[2] !== undefined) {
+    const counts =
+      /^(\d{1,8}) criteri(?:on|a) omitted \((\d{1,8})\/(\d{1,8}) proven\) — run `cleo-goal status --json` for the full criteria list\.$/.exec(
+        criteria[2],
+      );
+    if (!counts) return;
+    const dropped = Number(counts[1]);
+    const proven = Number(counts[2]);
+    if (total + dropped !== Number(counts[3]) || proven < passed || proven > passed + dropped)
+      return;
+    total += dropped;
+    passed = proven;
+  }
   const plan = /^Plan: (.+)$/m.exec(reason)?.[1];
   const stage = plan
     ?.split(' · ')
     .find((step) => step.endsWith(' active'))
     ?.split(' ')[0];
   if (stage && !/^S\d{1,8}$/.test(stage)) return;
-  const progress = `run ${header[2]}, turn ${header[1]}, ${passed}/${marks.length} proven, active stage ${stage ?? 'none'}`;
+  const progress = `run ${header[2]}, turn ${header[1]}, ${passed}/${total} proven, active stage ${stage ?? 'none'}`;
   if (header.index === 0 && reason.trimEnd().endsWith('</goal_status>')) {
     const line = compactMarks(marks);
     // Alternating outcomes need not compress at all. Preserve the instructions
     // and name the full read instead of silently cutting away the plan.
-    const summary = `${passed}/${marks.length} proven. Individual marks omitted. Run cleo-goal status --json and match run ${header[2]}.`;
+    const summary = `${passed}/${total} proven. Individual marks omitted. ${read}`;
     const shown =
       reason.length - board.length + line.length <= MAX_REASON_CHARS ||
       line.length <= summary.length
@@ -229,12 +260,18 @@ function goalContinuation(reason: string) {
       // Even after folding, long prose can hide a later stop order. Never
       // present a clipped action as complete or let a partial one authorize work.
       const end = '\n</goal_status>';
-      const lines = reason.split(/\r?\n/);
-      reason = `${header[0]}\nSTOP. Goal context omitted. Read cleo-goal status --json and confirm run ${header[2]} before acting.`;
+      // Keep multi-line instructions together, including indented verdict lines.
+      const lines = reason.split(
+        /\r?\n(?=Plan: |Last progress \(turn |HOST VERDICT \(turn |Reported blocker "|Budget: |Budget warning: |Criteria: |Criteria omitted: |Context was compacted\.|<\/goal_status>)/,
+      );
+      reason = `${header[0]}\nSTOP. Goal context omitted. ${passed}/${total} proven. ${read}`;
       for (const field of [
         /^Plan: /,
         /^Last progress \(turn \d+\): /,
+        /^HOST VERDICT \(turn \d+\):/,
+        /^Reported blocker "/,
         /^Budget: /,
+        /^Criteria omitted: /,
         /^Criteria: /,
       ]) {
         const line = lines.find((item) => field.test(item));

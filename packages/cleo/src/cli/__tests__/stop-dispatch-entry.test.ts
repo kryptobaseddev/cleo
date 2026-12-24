@@ -10,10 +10,12 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
+import { lockOf } from '@cleocode/core/goal/contract/parse.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ASK_ENFORCE_DEADLINE_MS,
@@ -92,6 +94,131 @@ describe('long goal continuations (T15711)', () => {
     stdout: JSON.stringify({ decision: 'block', reason }),
   });
 
+  // Exercise the released tick's own clipping on a disposable goal only.
+  function realTick(passed: number, note: string): TickRun {
+    const core = createRequire(new URL('../../../../core/package.json', import.meta.url));
+    const cli = join(dirname(core.resolve('@cleocode/goal/tick')), 'cli.js');
+    const dir = join(stateDir, '.opencode', 'goals', 'demo');
+    mkdirSync(dir, { recursive: true });
+    const ids = Array.from({ length: 329 }, (_, i) => `C${i + 1}`);
+    const yaml = [
+      'schema: goal/v1',
+      'id: demo',
+      'title: Review',
+      'intent: {verbatim: Review the release}',
+      'outcome: All checks pass',
+      'non_goals: [deployment]',
+      'criteria:',
+      ...ids.map(
+        (id) => `  - {id: ${id}, statement: Check ${id}, check: {kind: file, path: proof.txt}}`,
+      ),
+      'plan: [{id: S1, title: Build}, {id: S2, title: Review}]',
+      'budget: {turns: 80}',
+    ].join('\n');
+    writeFileSync(join(dir, 'goal.yaml'), yaml);
+    writeFileSync(
+      join(dir, 'run.json'),
+      JSON.stringify({
+        version: 1,
+        slug: 'demo',
+        title: 'Review',
+        sessionID: 's',
+        runId: '2a63e611a001',
+        lock: lockOf(yaml),
+        status: 'running',
+        createdAt: 1,
+        updatedAt: 1,
+        turn: 22,
+        activeMs: 0,
+        activeSince: null,
+        usage: { tokens: 0, cost: 0 },
+        base: {},
+        counters: { noProgress: 0, failures: 0 },
+        flags: [],
+        amendments: [],
+        criteria: Object.fromEntries(
+          ids.map((id, i) => [
+            id,
+            {
+              status: i < passed ? 'pass' : 'fail',
+              by: 'host',
+              at: 1,
+              rejections: 0,
+            },
+          ]),
+        ),
+        steps: { S1: 'done', S2: 'active' },
+        progress: { at: 1, turn: 22, note },
+        verdict: {
+          at: 1,
+          turn: 22,
+          passed: false,
+          lines: ['Review required', 'STOP. Fix the build.'],
+        },
+        blocker: { key: 'review', count: 1, reason: 'STOP. No release.', lastTurn: 22 },
+      }),
+    );
+    const stdout = execFileSync(process.execPath, [cli, 'tick'], {
+      cwd: stateDir,
+      input: STOP,
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, [GOAL_TICK_PROVIDER_ENV]: 'claude-code' },
+    });
+    return { started: true, status: 0, stdout };
+  }
+
+  it.each([
+    { passed: 329, note: 'STOP. Await review.' },
+    { passed: 131, note: 'STOP. Await review.' + ' Please wait.'.repeat(180) },
+    { passed: 131, note: 'deploy '.repeat(800) + 'STOP.' },
+  ])('dispatches the real clipped tick with $passed/329 proven', async ({ passed, note }) => {
+    const run = realTick(passed, note);
+    const original = JSON.parse(run.stdout).reason;
+    expect(original).toContain(`(${passed}/329 proven)`);
+    expect(original).toContain('Criteria omitted: ');
+    if (passed < 329) expect(original).not.toContain('Criteria omitted: 0 ');
+    for (const provider of STOP_DISPATCH_PROVIDERS) {
+      const d = deps(run);
+      const hooks = { ...d.deps, provider };
+      const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
+      const reason =
+        provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+      expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+      expect(reason).toContain('Plan: S1 done · S2 active');
+      expect(reason).toContain(
+        'HOST VERDICT (turn 22):\n  Review required\n  STOP. Fix the build.',
+      );
+      expect(reason).toContain('Reported blocker "review" ×1: STOP. No release.');
+      expect(reason).toContain('cleo-goal status --json');
+      if (passed === 329) expect(reason).toContain('Criteria: ✓ C1–C329\n');
+      if (note.length > MAX_REASON_CHARS) {
+        expect(reason).toContain('STOP. Goal context omitted.');
+        expect(reason).not.toContain('deploy');
+      } else {
+        expect(reason).toContain(`Last progress (turn 22): ${note}`);
+      }
+      d.runTick.mockResolvedValueOnce({ started: true, status: null, stdout: '' });
+      expect((await stopDispatch(STOP, {}, hooks)).stdout).toContain(
+        `Last known run 2a63e611a001, turn 23, ${passed}/329 proven, active stage S2`,
+      );
+    }
+  });
+
+  it('warns on the legacy hard clip without guessing a tail or caching prefix counts', () => {
+    const marks = Array.from({ length: 329 }, (_, i) => `✓ C${i + 1} (host)`).join('  ');
+    const clipped =
+      `${header}\nContinue the goal.\nBudget: turns 23/80\nCriteria: ${marks}\n${tail}`.slice(
+        0,
+        MAX_REASON_CHARS,
+      );
+    const got = parseTick(block(clipped));
+    if (got.kind !== 'block') throw new Error('Expected a continuation');
+    expect(JSON.parse(got.answer).reason).toEqual(
+      'STOP. Goal runtime truncated the continuation. Read cleo-goal status --json and confirm run 2a63e611a001 before acting.',
+    );
+    expect(got.progress).toBeUndefined();
+  });
+
   it.each(
     STOP_DISPATCH_PROVIDERS,
   )('keeps the plan, STOP and exact timeout counts on %s', (provider) => {
@@ -149,6 +276,8 @@ describe('long goal continuations (T15711)', () => {
       'Criteria: · C1  · C2',
       `${header}\nCriteria: · C1  · C2`,
       `${header}\nCriteria: · C1  · C2  invalid\n${tail}`,
+      `${header}\nCriteria: ✓ C1  ✓ C2\nCriteria omitted: 1 criterion omitted (1/3 proven) — run \`cleo-goal status --json\` for the full criteria list.\n${tail}`,
+      `${header}\nCriteria: ✓ C1  ✓ C2\nCriteria omitted: invalid\n${tail}`,
     ]) {
       const original = parseTick(block(plain));
       expect(original).toEqual({
