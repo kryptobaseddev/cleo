@@ -2618,6 +2618,10 @@ export type QueryMemoryFindData = {
          */
         includePartial?: boolean;
         /**
+         * Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall
+         */
+        allowIncomplete?: boolean;
+        /**
          * Return each hit as id, type, title, date and its fetch command only
          */
         compact?: boolean;

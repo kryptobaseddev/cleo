@@ -126,6 +126,20 @@ async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[] | undef
   }
 }
 
+/**
+ * Name the read-only check for each memory store a search could not read.
+ *
+ * @param scopes - The unreadable stores.
+ * @returns One runnable check per store, then the retry.
+ */
+function unreadableStoreFix(scopes: Iterable<MemoryScope>): string {
+  const checks = [...scopes].map(
+    (scope) =>
+      `Check the ${scope} store with \`cleo doctor repair-store${scope === 'global' ? ' --global' : ''} --dry-run\`.`,
+  );
+  return `${checks.join(' ')} Then retry the search.`;
+}
+
 function resolveRoot(projectRoot?: string): string {
   return projectRoot || getProjectRoot();
 }
@@ -1011,6 +1025,8 @@ export async function memoryFind(
     agent?: string;
     /** Opt into partial full-text and lesson matches after fully supported hits. */
     includePartial?: boolean;
+    /** Answer from the readable stores when partial recall was a default, not a request (T15659). */
+    allowIncomplete?: boolean;
     /** T14321: `--type lesson` — lessons only. */
     lessons?: boolean;
     /** T15046: each hit as id, type, title, date and its `_next` fetch command only. */
@@ -1020,12 +1036,14 @@ export async function memoryFind(
 ): Promise<EngineResult> {
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
+  const unavailable = new Set<MemoryScope>();
   try {
-    const unavailable = new Set<MemoryScope>();
-    // Never rank partial suggestions against an incomplete set of stores.
-    // Strict searches keep their existing unavailableScopes contract.
+    // Never rank requested partial suggestions against an incomplete set of stores.
+    // Strict and default searches disclose unavailableScopes instead.
     const partialRecall =
-      params.includePartial === true && (params.lessons === true || isMemoryQuestion(params.query));
+      params.includePartial === true &&
+      params.allowIncomplete !== true &&
+      (params.lessons === true || isMemoryQuestion(params.query));
     const requirePartialCoverage = () => {
       if (partialRecall && unavailable.size) {
         // @sync-invariant none:local-only incomplete memory read, no mutation
@@ -1043,13 +1061,13 @@ export async function memoryFind(
         (params.tables && !params.tables.includes('observations'))
       ) {
         // @sync-invariant none:input-shape reject unsupported filters before any lesson read or write
-        return {
-          success: false,
-          error: {
-            code: 'E_INVALID_INPUT',
-            message: 'Lesson-only search cannot apply agent, date or unrelated table filters.',
+        return engineError(
+          'E_INVALID_INPUT',
+          'Lesson-only search cannot apply agent, date or unrelated table filters.',
+          {
+            fix: 'Drop those filters, or search every observation without the lesson-only option.',
           },
-        };
+        );
       }
       const root = resolveRoot(projectRoot);
       const hits = await lessonHits(
@@ -1072,7 +1090,9 @@ export async function memoryFind(
         data: {
           ...result,
           results: params.compact ? compactFindHits(result.results) : result.results,
-          ...(unavailable.size ? { unavailableScopes: [...unavailable] } : {}),
+          ...(unavailable.size
+            ? { unavailableScopes: [...unavailable], fix: unreadableStoreFix(unavailable) }
+            : {}),
           ...(await logGlobalRetrieval(root, 'find', result.results)),
         },
       };
@@ -1082,14 +1102,12 @@ export async function memoryFind(
         (table) => !['decisions', 'patterns', 'learnings', 'observations', 'docs'].includes(table),
       )
     ) {
-      return {
-        success: false,
-        error: {
-          code: 'E_INVALID_INPUT',
-          message:
-            'Unsupported memory table; use decisions, patterns, learnings, observations, or docs.',
-        },
-      };
+      // @sync-invariant none:input-shape reject an unknown table before any read
+      return engineError(
+        'E_INVALID_INPUT',
+        'Unsupported memory table; use decisions, patterns, learnings, observations, or docs.',
+        { fix: 'Pass only those table names, or omit tables to search every source.' },
+      );
     }
     const root = resolveRoot(projectRoot);
     // T14152: `docs` is a source beside the BRAIN tables, never a BRAIN table.
@@ -1188,7 +1206,10 @@ export async function memoryFind(
     requirePartialCoverage();
     delete result.partialMatches;
     applyPartialMatchPolicy(result, params.includePartial);
-    if (unavailable.size) result.unavailableScopes = [...unavailable];
+    if (unavailable.size) {
+      result.unavailableScopes = [...unavailable];
+      result.fix = unreadableStoreFix(unavailable);
+    }
     // T14930: every source above returns up to the limit; rank the merged hits
     // and cut them to it, so a broad term never returns several limits.
     const capped = rankAndCapFindHits(result.results, params.query, limit, lessonScores);
@@ -1228,13 +1249,12 @@ export async function memoryFind(
       data: { ...result, ...(await logGlobalRetrieval(root, 'find', result.results)) },
     };
   } catch (error) {
-    return {
-      success: false,
-      error: {
-        code: 'E_BRAIN_SEARCH',
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
+    // @sync-invariant none:local-only a failed memory read, no mutation
+    return engineError('E_BRAIN_SEARCH', error instanceof Error ? error.message : String(error), {
+      fix: unavailable.size
+        ? `${unreadableStoreFix(unavailable)} To search the readable stores now, omit --include-partial.`
+        : unreadableStoreFix(['project']),
+    });
   }
 }
 

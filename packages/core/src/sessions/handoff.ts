@@ -529,14 +529,20 @@ function written(row: HandoffEvidence) {
   );
 }
 
-// Match a directive at a line boundary, including Markdown and emoji markers.
-// Preserve the original source verbatim when surfacing it.
+// Only a line-leading directive counts. Accept Markdown and list markers,
+// including an unchecked box or a keycap, without rewriting the source text.
 const holdNote =
-  /^(?:[\t \p{Zs}*#>_+-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)])*(?:HOLD|STOP)(?:\b|__(?=\W|$))/imu;
+  /^(?:[\t\p{Zs}*#>_+•-]|\[[\t\p{Zs}]\]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)]|\d\ufe0f?\u20e3)*(?:\[(?:HOLD|STOP)\]|(?:HOLD(?![\t\p{Zs}-]+music\b)|STOP(?!-gap\b))_{0,2}\b)/imu;
+
+/** Recognize written STOP and HOLD directives for both ranking and recovery. @internal */
+export function isSessionHold(text: string): boolean {
+  return holdNote.test(text);
+}
+
 function evidenceClass(row: HandoffEvidence) {
   if (
     (!row.generatedContinuation && row.continuation?.blockers.length) ||
-    holdNote.test(row.note ?? '')
+    isSessionHold(row.note ?? '')
   )
     return 'holds';
   return written(row) ? 'instructions' : 'activity';
@@ -791,7 +797,7 @@ export async function readSessionHoldPage(
     const open = (text: string, item: boolean) => !recorded?.(ended, text, item);
     for (const source of [primary, fallback]) {
       if (!source) continue;
-      if (typeof source.note === 'string' && holdNote.test(source.note) && open(source.note, false))
+      if (typeof source.note === 'string' && isSessionHold(source.note) && open(source.note, false))
         notes.add(source.note);
       if (
         ('generatedContinuation' in source && source.generatedContinuation) ||
@@ -800,7 +806,7 @@ export async function readSessionHoldPage(
         continue;
       const actions = source.continuation?.nextActions;
       for (const text of [source.nextAction, ...(Array.isArray(actions) ? actions : [])])
-        if (typeof text === 'string' && holdNote.test(text) && open(text, true)) notes.add(text);
+        if (typeof text === 'string' && isSessionHold(text) && open(text, true)) notes.add(text);
       const raw = source.continuation?.blockers;
       if (Array.isArray(raw))
         for (const item of raw)
@@ -817,13 +823,20 @@ export async function readSessionHoldPage(
       },
     ];
   });
-  const nextCursor = more
-    ? 'holds.' + Buffer.from(sessions.at(-1)!.id).toString('base64url')
-    : null;
+  const last = more ? sessions.at(-1) : undefined;
+  const nextCursor = last ? 'holds.' + Buffer.from(last.id).toString('base64url') : null;
   return {
     holds,
     nextCursor,
-    ...(nextCursor && { next: 'cleo session board --lead --cursor ' + nextCursor }),
+    ...(last && {
+      next: 'cleo session board --lead --cursor ' + nextCursor,
+      // A hold older than this page must not vanish unmarked (T15642).
+      unscannedSessions: await accessor.countSessions({
+        status: 'ended',
+        withHandoff: true,
+        newestEnded: { limit: 0, before: { endedAt: last.endedAt!, id: last.id } },
+      }),
+    }),
     authority: 'evidence-only' as const,
   };
 }

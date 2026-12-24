@@ -62,9 +62,12 @@ cleo session directive replace <id> "<new text>" --reason "<why>"     # the old 
 cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
 ```
 
-Current directives may take 2,048 bytes in total; an `add` over that is refused. A line or
-sentence that starts with `STOP` or `HOLD` in a session-end note or blocker is kept as a
-directive automatically (`source: session-end`). Retire it once it is resolved.
+Current directives may take 2,048 bytes in total; an `add` over that is refused. A `STOP` or `HOLD`
+line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
+
+A hold from a session that ended before directives existed is found by a scan of the newest
+50 ended sessions. When more exist, the lead board gives their count (`unscannedSessions`)
+and the command that reads on (`sessionHoldsIncomplete`).
 
 ### STOP (nothing required)
 

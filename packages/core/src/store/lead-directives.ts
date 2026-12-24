@@ -14,6 +14,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { asc, eq } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
+import { isSessionHold } from '../sessions/handoff.js';
 import { getDb } from './sqlite.js';
 import * as schema from './tasks-schema.js';
 
@@ -319,14 +320,11 @@ export async function retireLeadDirective(
   );
 }
 
-// A line or sentence that opens with STOP or HOLD in capitals, or with "stop:" / "hold:".
-// List, heading and quote marks before it are dropped; emphasis and emoji stay with the text.
-const HOLD =
-  /(?:^(?:[\t \p{Zs}#>+-]|\*[ \t]+|\d+[.)])*|[.!?;][ \t]+)((?:[ *_]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier})*(?:(?:STOP|HOLD)(?!_?[\p{L}\p{N}])|(?:[Ss]top|[Hh]old)[ \t]*:))/mu;
-
 /**
  * The STOP and HOLD instructions in session-end text: each paragraph of the
- * note from the word on, and each written blocker or next step whole.
+ * note from its first hold line on, so later holds in it are kept too, and each
+ * written blocker or next step whole. What counts as a hold is decided by
+ * {@link isSessionHold} alone, as on the board's scan.
  *
  * @param note - The session-end note.
  * @param items - The written blockers and next steps.
@@ -337,12 +335,12 @@ export function sessionHolds(
   items: readonly string[] = [],
 ): string[] {
   const found = (note ?? '').split(/\n[ \t]*\n/).flatMap((paragraph) => {
-    const match = HOLD.exec(paragraph);
-    return match?.[1] ? [paragraph.slice(match.index + match[0].length - match[1].length)] : [];
+    const lines = paragraph.split('\n');
+    const first = lines.findIndex((line) => isSessionHold(line));
+    return first < 0 ? [] : [lines.slice(first).join('\n')];
   });
-  return [
-    ...new Set([...found, ...items.filter((item) => HOLD.test(item))].map((text) => text.trim())),
-  ];
+  const kept = items.filter((item) => isSessionHold(item));
+  return [...new Set([...found, ...kept].map((text) => text.trim()))];
 }
 
 /** Stands in for a hold that does not fit the budget. */

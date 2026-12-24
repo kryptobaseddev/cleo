@@ -15,7 +15,12 @@ import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { capEnvelopeData } from '../../dispatch/mvi-projection.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
-import { computeHandoff, persistHandoff, readSessionHoldPage } from '../../sessions/handoff.js';
+import {
+  computeHandoff,
+  isSessionHold,
+  persistHandoff,
+  readSessionHoldPage,
+} from '../../sessions/handoff.js';
 import { createLeadStartup } from '../../sessions/lead-startup.js';
 import {
   computeFittedResumeBoard,
@@ -327,6 +332,82 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
     expect(await listLeadDirectives(root)).toMatchObject([{ state: 'retired' }]);
   });
 
+  it('records every hold of a note, and shows the note while one of them is not recorded', async () => {
+    const first = 'STOP: no merges until review.';
+    const second = 'Hold the release until QA signs off.';
+    await end('ses_two', `${first}\n\n${second}`);
+    expect(await texts()).toEqual([first, second]);
+    expect(await readResumeLead(root, false)).not.toHaveProperty('recentSessionHolds');
+    // The handoff gains a hold that no capture saw.
+    const accessor = await getTaskAccessor(root);
+    const [session] = await accessor.loadSessions({ id: 'ses_two' });
+    if (!session) throw new Error('no session');
+    const note = `${first}\n\n${second}\n\n- [ ] STOP the canary.`;
+    await accessor.upsertSingleSession({
+      ...session,
+      handoffJson: JSON.stringify({ note }),
+      debriefJson: null,
+    });
+    expect(await readResumeLead(root, false)).toMatchObject({
+      recentSessionHolds: [{ sessionId: 'ses_two', note }],
+    });
+  });
+
+  it('records every form, and keeps it past the scan window', async () => {
+    await end('ses_forms', '[STOP] No deploys.\n\n- [ ] STOP the canary.', [
+      'Stop merging until the owner replies',
+    ]);
+    const forms = [
+      '[STOP] No deploys.',
+      '- [ ] STOP the canary.',
+      'Stop merging until the owner replies',
+    ];
+    expect(await texts()).toEqual(forms);
+    const accessor = await getTaskAccessor(root);
+    const [session] = await accessor.loadSessions({ id: 'ses_forms' });
+    if (!session) throw new Error('no session');
+    // Two holds from before directives existed, then more ends than one scan reads.
+    for (const [id, at] of [
+      ['ses_legacy_a', '2025-01-01T00:00:00.000Z'],
+      ['ses_legacy_b', '2025-01-02T00:00:00.000Z'],
+    ] as const)
+      await accessor.upsertSingleSession({
+        ...session,
+        id,
+        endedAt: at,
+        handoffJson: JSON.stringify({ note: `HOLD: ${id}` }),
+        debriefJson: null,
+      });
+    for (let i = 0; i < 51; i++)
+      await accessor.upsertSingleSession({
+        ...session,
+        id: `ses_later_${i}`,
+        endedAt: '2026-02-01T00:00:00.000Z',
+        handoffJson: JSON.stringify({ note: 'Routine.' }),
+        debriefJson: null,
+      });
+    const board = await readResumeLead(root, false);
+    expect(board.directives?.current.map((d) => d.text)).toEqual(forms);
+    // One routine end, ses_forms and the two legacy holds lie past the 50 scanned.
+    expect(board).toMatchObject({
+      unscannedSessions: 4,
+      sessionHoldsIncomplete: expect.stringMatching(/^cleo session board --lead --cursor holds\./),
+    });
+    const command = 'sessionHoldsIncomplete' in board ? board.sessionHoldsIncomplete : undefined;
+    const older = await readSessionHoldPage(root, command?.split(' ').at(-1));
+    expect(older?.holds.map((row) => row.sessionId)).toEqual([
+      'ses_forms',
+      'ses_legacy_b',
+      'ses_legacy_a',
+    ]);
+    expect(older).not.toHaveProperty('unscannedSessions');
+    const hook = await createLeadStartup(async () => ({ success: true, data: board }))({
+      projectRoot: root,
+      projectId: PROJECT,
+    });
+    expect(hook.board).toMatchObject({ unscannedSessions: 4 });
+  });
+
   it('adds nothing on a retry, even after the directive was retired', async () => {
     const handoff = { note: 'STOP. Do not deploy.' };
     const [id] = await captureSessionHolds(root, 'ses_a', handoff);
@@ -349,26 +430,26 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
     expect(await texts()).toHaveLength(2);
   });
 
-  it('takes an instruction, not a mention', () => {
-    expect(sessionHolds('Done. STOP, wait for review.\n- HOLD: PR 4')).toHaveLength(1);
-    expect(sessionHolds('## STOP a\n\n> - **HOLD** b\n\n⛔ STOP c\n\n1. __STOP__ d')).toEqual([
-      'STOP a',
-      '**HOLD** b',
-      '⛔ STOP c',
-      '__STOP__ d',
+  it('takes each paragraph from its first hold line on, as isSessionHold decides', () => {
+    expect(sessionHolds('Routine.\nSTOP a\nwhy\nHOLD b\n\nDone.\n\n- [ ] STOP c')).toEqual([
+      'STOP a\nwhy\nHOLD b',
+      '- [ ] STOP c',
     ]);
-    expect(sessionHolds(null, ['CI is red. HOLD the tag'])).toEqual(['CI is red. HOLD the tag']);
-    expect(sessionHolds('- hold: the tag\n\nStop: no deploys')).toEqual([
-      'hold: the tag',
-      'Stop: no deploys',
-    ]);
-    for (const note of [
-      null,
+    expect(sessionHolds(null, ['HOLD the tag', 'Waiting on CI'])).toEqual(['HOLD the tag']);
+    // One detector: what counts as a hold is tested with it, never decided here.
+    for (const text of [
+      '[STOP] now',
+      'Stop merging until review',
+      'Hold: the tag',
+      'Done. STOP, wait.',
+      'Done. Stop the server.',
+      'Stop hook fixed.',
       'I stopped the job.',
-      'Hold on, this passed.',
-      'Fixed the non-STOP path.',
       'STOPPED cleanly.',
-    ])
-      expect(sessionHolds(note)).toEqual([]);
+    ]) {
+      const kept = isSessionHold(text) ? [text] : [];
+      expect(sessionHolds(text)).toEqual(kept);
+      expect(sessionHolds(null, [text])).toEqual(kept);
+    }
   });
 });

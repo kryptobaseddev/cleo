@@ -45,6 +45,7 @@ const board = observation.extend({
     .looseObject({ current: z.array(z.looseObject({ id: z.string(), text: z.string() })) })
     .optional(),
   sessionHoldsIncomplete: z.string().optional(),
+  unscannedSessions: z.number().int().positive().optional(),
   recentSessionHolds: z
     .union([
       z.array(

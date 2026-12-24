@@ -1637,6 +1637,13 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: '--include-partial' },
       },
       {
+        name: 'allowIncomplete',
+        type: 'boolean',
+        required: false,
+        description:
+          'Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall',
+      },
+      {
         name: 'compact',
         type: 'boolean',
         required: false,
