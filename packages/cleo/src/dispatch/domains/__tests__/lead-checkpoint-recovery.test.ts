@@ -190,13 +190,13 @@ esac
         });
       const checkClaim = (claimed: boolean) =>
         expect(cli(['claim', 'show', 'T803'])).toMatchObject({ claimed });
-      const readEnd = () => {
+      const readEnd = (sessionId = writer.id) => {
         checkClaim(false);
-        expect(cli(['session', 'show', writer.id, '--include', 'debrief', '--full'])).toMatchObject(
+        expect(cli(['session', 'show', sessionId, '--include', 'debrief', '--full'])).toMatchObject(
           { handoff },
         );
         expect(cli(['session', 'handoff', '--full'])).toMatchObject({
-          handoff: { ...handoff, sessionId: writer.id, actionPrStatus: 'unknown' },
+          handoff: { ...handoff, sessionId, actionPrStatus: 'unknown' },
         });
         readNotes();
       };
@@ -311,18 +311,36 @@ esac
         },
       ];
       for (const row of rows) {
-        if (row.error === 'E_VALIDATION') {
-          const rejected = await new SessionHandler().mutate('end', {
-            sessionId: writer.id,
-            note,
-            continuation: { blockers: holds, refs: [...refs, 'T999'] },
-          });
-          expect(rejected).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
-          checkClaim(true);
-        }
         cli(row.write, writer.id, row.error);
         row.read();
       }
+
+      const { id: sessionId } = cli(['session', 'start', '--agent', 'dispatch-writer']) as Session;
+      cli(['claim', 'T803'], sessionId);
+      vi.stubEnv('CLEO_SESSION_ID', sessionId);
+      vi.stubEnv('CLEO_SESSION_END_SNAPSHOT', 'inline');
+      vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+      const handler = new SessionHandler();
+      for (const continuation of [
+        { blockers: [...holds, 'X'.repeat(501)], refs },
+        { blockers: holds, refs: [...refs, 'T999'] },
+      ]) {
+        const rejected = await handler.mutate('end', { sessionId, note, continuation });
+        expect(rejected).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
+        expect(cli(['session', 'show', sessionId, '--full'])).toMatchObject({
+          id: sessionId,
+          status: 'active',
+        });
+        checkClaim(true);
+      }
+      const ended = await handler.mutate('end', {
+        sessionId,
+        note,
+        continuation: structuredClone(handoff.continuation),
+      });
+      expect(ended).toMatchObject({ success: true, data: { sessionId, ended: true } });
+      readEnd(sessionId);
       return;
     }
 
