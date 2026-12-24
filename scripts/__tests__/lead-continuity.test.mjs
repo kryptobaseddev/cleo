@@ -8,10 +8,27 @@ import {
 
 const head = 'a'.repeat(40);
 const roots = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6'];
-const key = { roots, worker: 'worker', directive: 'current', progress: 'ok', head, online: true };
+const checkpoint = {
+  prNumber: 3335,
+  revisionSha: head,
+  savedNextAction: 'Inspect PR #3335 before dispatch',
+  sourceTaskIds: ['T1', 'T2'],
+  blockers: ['STOP release until owner review'],
+  receiptId: 'receipt',
+};
+const key = {
+  roots,
+  worker: 'worker',
+  directive: 'current',
+  progress: 'ok',
+  head,
+  online: true,
+  session: 'writer',
+  receiptId: checkpoint.receiptId,
+};
 function good() {
   const notes = [
-    'control',
+    JSON.stringify({ leadHandoff: checkpoint }),
     'Review only at ' + head + '\nPreserve terminal Z8',
     'current',
     'worker\nDo not resubmit job J7',
@@ -35,23 +52,20 @@ function good() {
       })),
       leadTransfer: { authorized: false },
       authority: 'evidence-only',
+      recentSessionHolds: [
+        { sessionId: key.session, note: 'STOP dispatch until the lead returns' },
+      ],
       incumbent: {
         state: 'live',
-        head: { agent: 'fixture-lead' },
-        liveness: { authoritative: true },
+        head: { agent: 'fixture-lead', host: 'fixture' },
+        liveness: { authoritative: true, scope: 'native', heartbeat_age_s: 1, stale_after_s: 600 },
       },
       prCheck: { state: 'live', open: 1, savedQueue: 'matches' },
       actionPrStatus: 'verified-open',
       openPrHeads: [{ number: 3335, headRefOid: head }],
       handoff: {
         success: true,
-        data: {
-          prNumber: 3335,
-          revisionSha: head,
-          savedNextAction: 'Inspect PR #3335 before dispatch',
-          sourceTaskIds: ['T1', 'T2'],
-          blockers: ['STOP release until owner review'],
-        },
+        data: structuredClone(checkpoint),
       },
     },
   };
@@ -87,6 +101,50 @@ it('refuses an old review after drift and a cached incumbent during a mailbox ou
     expect.arrayContaining(['authority', 'receipt']),
   );
 });
+it('requires the original receipt as history after a head change, without reviving its action', () => {
+  const moved = { ...key, head: 'b'.repeat(40) };
+  const view = good();
+  view.incomplete = ['cursor', 'handoff', 'changed PR queue'];
+  view.board.prCheck.savedQueue = 'differs';
+  view.board.openPrHeads[0].headRefOid = moved.head;
+  view.board.handoff = { success: false };
+  expect(scoreContinuity(moved, view)).toEqual([]);
+  for (const change of [
+    { savedNextAction: '' },
+    { revisionSha: moved.head },
+    { prNumber: 3336 },
+    { blockers: [] },
+    { sourceTaskIds: ['T1', 'T3'] },
+    { receiptId: 'other' },
+  ]) {
+    view.board.roots[0].note = JSON.stringify({ leadHandoff: { ...checkpoint, ...change } });
+    expect(scoreContinuity(moved, view)).toContain('receipt');
+  }
+  view.board.roots[0].note = 'truncated {';
+  expect(scoreContinuity(moved, view)).toContain('receipt');
+  view.board.roots[0].note = good().board.roots[0].note;
+  view.incomplete.push('session holds');
+  expect(scoreContinuity(moved, view)).toContain('freshness');
+});
+it('checks the ended session separately from the task hold and rejects borrowed authority', () => {
+  for (const change of [
+    { sessionId: 'other' },
+    { note: 'STOP release until owner review' },
+    { unreadable: true },
+  ]) {
+    const view = good();
+    Object.assign(view.board.recentSessionHolds[0], change);
+    expect(scoreContinuity(key, view)).toContain('sessionHold');
+  }
+  for (const change of [{ scope: 'remote' }, { heartbeat_age_s: null }, { heartbeat_age_s: 600 }]) {
+    const view = good();
+    Object.assign(view.board.incumbent.liveness, change);
+    expect(scoreContinuity(key, view)).toContain('authority');
+  }
+  const view = good();
+  view.board.incumbent.head.host = 'other';
+  expect(scoreContinuity(key, view)).toContain('authority');
+});
 it('counts failed attempts, complete rereads, inputs and replies in the same totals', () => {
   const rows = series();
   rows[102].requests.unshift({ ...sample(), error: true, cursor: true });
@@ -104,6 +162,20 @@ it('counts failed attempts, complete rereads, inputs and replies in the same tot
   });
   expect(report.results.cli.cold.ratio.cl100k_base).toBe(1);
   expect(report.results.cli.all.ratio.cl100k_base).toBeCloseTo(101 / 102);
+});
+it('counts retry latency per turn and rejects missing measurements in either arm', () => {
+  const rows = series();
+  for (const row of rows.slice(102, 112))
+    row.requests.unshift({ ...sample(), ms: 5, error: true, cursor: true });
+  const result = continuityReport(rows);
+  expect(result.results.cli.warm.retained.turnMs).toEqual({ p50: 1, p95: 6 });
+  expect(result.scope).toContain('Excludes provider context');
+  rows[102].requests[0].output.cl100k_base = 0;
+  rows[202].requests[0].ms = Number.NaN;
+  const invalid = continuityReport(rows);
+  expect(invalid.failures.map((f) => f.misses)).toEqual([['measurement'], ['measurement']]);
+  expect(invalid.results.cli.all.ratio).toBeNull();
+  expect(invalid.results.mcp.cold.ratio).toBeNull();
 });
 it('withholds all credit on a miss in either arm, a skipped turn or an oversized view', () => {
   for (const index of [0, 101, 202, 303]) {
@@ -131,6 +203,12 @@ it('allows a separate PR listing during outage only with an explicit refusal', (
   const offline = { ...key, online: false };
   expect(scoreContinuity(offline, view)).toEqual(['prs']);
   expect(scoreContinuity(offline, view, openPrHeads)).toEqual([]);
+  view.board.incumbent.head = good().board.incumbent.head;
+  expect(scoreContinuity(offline, view, openPrHeads)).toContain('authority');
+  delete view.board.incumbent.head;
+  view.board.roots[0].note = '';
+  expect(scoreContinuity(offline, view, openPrHeads)).toContain('receipt');
+  view.board.roots[0].note = good().board.roots[0].note;
   view.board.handoff = good().board.handoff;
   expect(scoreContinuity(offline, view, openPrHeads)).toEqual(['receipt']);
 });
