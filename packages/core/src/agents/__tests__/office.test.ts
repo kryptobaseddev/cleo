@@ -427,6 +427,12 @@ describe('claim', () => {
 
   it('release falls to the caretaker with vacantSince set', () => {
     seatLead();
+    // A release fenced to another epoch never drops the current claim (T15648).
+    const held = showOffice(db, PROJECT).office.epoch;
+    expect(() =>
+      releaseOffice(db, { scope: PROJECT, agent: 'axiom-lead', expectedEpoch: held - 1 }),
+    ).toThrow('claimed again');
+    expect(showOffice(db, PROJECT).office.holder).toBe('axiom-lead');
     const released = releaseOffice(db, { scope: PROJECT, agent: 'axiom-lead', now: at(HOUR) });
     expect(released).toMatchObject({ state: 'caretaker', holder: null, vacantSince: iso(HOUR) });
     expect(() =>

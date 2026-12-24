@@ -18,7 +18,10 @@ import { isSessionHold } from '../sessions/handoff.js';
 import { getDb } from './sqlite.js';
 import * as schema from './tasks-schema.js';
 
-/** Bytes the current directives may take on the lead board. Enforced when one is added, never when read. */
+/**
+ * Bytes the current directives may take in a lead read. It decides what that read shows,
+ * never what may be recorded: an add is not refused for size.
+ */
 export const DIRECTIVE_BUDGET_BYTES = 2048;
 
 type Row = typeof schema.leadRecords.$inferSelect;
@@ -86,9 +89,6 @@ function boardRows(all: readonly LeadDirective[]): ResumeDirectives['current'] {
     }));
 }
 
-const bytes = (all: readonly LeadDirective[]): number =>
-  Buffer.byteLength(JSON.stringify(boardRows(all)));
-
 /**
  * Every directive with its state, oldest first.
  *
@@ -105,18 +105,44 @@ export async function listLeadDirectives(
 }
 
 /**
- * The directives part of every lead read: each current one in full, the others counted.
+ * The directives part of every lead read. Each one shown is whole. A STOP or HOLD goes
+ * before any other directive and newer before older; what does not fit is counted in
+ * `omitted` with the command that lists it.
  *
  * @param projectRoot - Project root.
+ * @param holdBytes - Room for STOPs and HOLDs. Other directives never take the total past
+ *   {@link DIRECTIVE_BUDGET_BYTES}.
  * @returns The projection, or undefined when no directive was ever recorded.
  */
 export async function readResumeDirectives(
   projectRoot: string,
+  holdBytes = DIRECTIVE_BUDGET_BYTES,
 ): Promise<ResumeDirectives | undefined> {
   const all = await listLeadDirectives(projectRoot);
   if (!all.length) return undefined;
+  const rows = boardRows(all);
+  const newest = rows.toReversed();
+  const holds = newest.filter((row) => isSessionHold(row.text));
+  const others = newest.filter((row) => !holds.includes(row));
+  let used = 2;
+  const fitting = (from: typeof rows, limit: number) =>
+    from.filter((row) => {
+      const cost = Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (used + cost > limit) return false;
+      used += cost;
+      return true;
+    });
+  const shown = new Set([...fitting(holds, holdBytes), ...fitting(others, DIRECTIVE_BUDGET_BYTES)]);
+  const missing = (from: typeof rows) => from.filter((row) => !shown.has(row)).length;
   return {
-    current: boardRows(all),
+    current: rows.filter((row) => shown.has(row)),
+    ...(shown.size < rows.length && {
+      omitted: {
+        holds: missing(holds),
+        others: missing(others),
+        read: 'cleo session directive list',
+      },
+    }),
     superseded: all.filter((d) => d.state === 'superseded').length,
     retired: all.filter((d) => d.state === 'retired').length,
     cli: 'cleo session directive list',
@@ -199,27 +225,13 @@ function find(all: readonly LeadDirective[], id: string): LeadDirective {
   );
 }
 
-/** Roll the write back when it would push the current directives over the budget and make them larger. */
-function assertBudget(before: readonly LeadDirective[], after: readonly LeadDirective[]): void {
-  const size = bytes(after);
-  if (size <= DIRECTIVE_BUDGET_BYTES || size < bytes(before)) return;
-  // @sync-invariant none:input-shape an over-budget write is refused; a merged set over it is still shown in full
-  throw new CleoError(
-    ExitCode.VALIDATION_ERROR,
-    `Standing directives would take ${size} of ${DIRECTIVE_BUDGET_BYTES} bytes. They are always shown in full, so the total is limited.`,
-    {
-      fix: 'cleo session directive list, then replace a directive with shorter text or retire one that no longer applies.',
-    },
-  );
-}
-
 /**
  * Record a standing directive.
  *
  * @param projectRoot - Project root.
  * @param input - The whole instruction and the root task it stands on (default: the declared continuation root).
  * @returns The stored directive.
- * @throws CleoError when the text is blank or holds a credential, the task is unknown, or the budget is exceeded.
+ * @throws CleoError when the text is blank or holds a credential, or the task is unknown.
  */
 export async function addLeadDirective(
   projectRoot: string,
@@ -244,11 +256,8 @@ export async function addLeadDirective(
           fix: 'cleo find "<title words>"',
         });
       }
-      const before = readAll(tx);
       const id = insert(tx, author, { kind: 'directive', taskId }, { text });
-      const after = readAll(tx);
-      assertBudget(before, after);
-      return { directive: find(after, id) };
+      return { directive: find(readAll(tx), id) };
     },
     { behavior: 'immediate' },
   );
@@ -281,7 +290,6 @@ export async function replaceLeadDirective(
         { text, reason },
       );
       const after = readAll(tx);
-      assertBudget(before, after);
       const superseded = after.find((d) => d.id === input.id) ?? find(before, input.id);
       return { directive: find(after, id), superseded };
     },
@@ -343,10 +351,6 @@ export function sessionHolds(
   return [...new Set([...found, ...kept].map((text) => text.trim()))];
 }
 
-/** Stands in for a hold that does not fit the budget. */
-const holdPointer = (sessionId: string): string =>
-  `STOP or HOLD written at the end of session ${sessionId}, too long to repeat here. Read it before acting: cleo session show ${sessionId} --include debrief`;
-
 /**
  * Which session-end texts are already directives, so a board that also scans
  * old handoffs shows a hold once and never brings back a retired one. A hold
@@ -366,12 +370,11 @@ export async function readRecordedHolds(
       holds.length > 0 &&
       holds.every((hold) => {
         const { content } = redactContent(hold);
-        return all.some((d) =>
-          d.sessionId === session.id && d.text === holdPointer(session.id)
-            ? true
-            : d.text === content &&
-              // The same words written again after a retirement are a new hold.
-              (d.sessionId === session.id || !d.closedAt || d.closedAt >= session.endedAt),
+        return all.some(
+          (d) =>
+            d.text === content &&
+            // The same words written again after a retirement are a new hold.
+            (d.sessionId === session.id || !d.closedAt || d.closedAt >= session.endedAt),
         );
       })
     );
@@ -381,12 +384,13 @@ export async function readRecordedHolds(
 /**
  * Keep a STOP or HOLD written only at session end as a standing directive on
  * the declared continuation root, so no later session or note can hide it.
- * It never refuses: text that does not fit the budget is kept as a pointer to
- * the session, never clipped. Repeating a call adds nothing.
+ * It never refuses and never clips: a read that has no room counts it instead.
+ * Repeating a call adds nothing.
  *
  * @param projectRoot - Project root.
  * @param sessionId - The session that ends.
  * @param handoff - Its note, blockers and next steps. Generated ones are never a hold.
+ * @param open - The caller's open write transaction, to commit with it. Default: its own.
  * @returns The ids of the directives recorded.
  */
 export async function captureSessionHolds(
@@ -399,6 +403,7 @@ export async function captureSessionHolds(
     generatedContinuation?: boolean;
     orphan?: object;
   },
+  open?: Pick<Db, 'select' | 'insert'>,
 ): Promise<string[]> {
   const { nextAction, continuation } = handoff;
   const holds = sessionHolds(
@@ -414,43 +419,32 @@ export async function captureSessionHolds(
   if (!holds.length) return [];
   const { redactContent } = await import('../memory/redaction.js');
   const root = await defaultRoot(projectRoot);
-  const db = await getDb(projectRoot);
-  return db.transaction(
-    (tx) => {
-      const exists = (id: string) =>
-        tx.select({ id: schema.tasks.id }).from(schema.tasks).where(eq(schema.tasks.id, id)).get();
-      const taskId = root && exists(root) ? root : null;
-      const session = tx
-        .select({ agent: schema.sessions.agent, identifier: schema.sessions.agentIdentifier })
-        .from(schema.sessions)
-        .where(eq(schema.sessions.id, sessionId))
-        .get();
-      const author = { sessionId, agent: session?.identifier ?? session?.agent ?? null };
-      const pointer = holdPointer(sessionId);
-      const at = Date.now();
-      return holds.flatMap((hold, i) => {
-        const all = readAll(tx);
-        const whole = redactContent(hold).content;
-        const room =
-          bytes(all) + Buffer.byteLength(JSON.stringify(whole)) + 256 <= DIRECTIVE_BUDGET_BYTES;
-        const text = room ? whole : pointer;
-        // A retired capture stays retired when the same end is retried.
-        if (
-          all.some((d) => d.text === text && (d.state === 'current' || d.sessionId === sessionId))
+  const record = (tx: Pick<Db, 'select' | 'insert'>): string[] => {
+    const exists = (id: string) =>
+      tx.select({ id: schema.tasks.id }).from(schema.tasks).where(eq(schema.tasks.id, id)).get();
+    const taskId = root && exists(root) ? root : null;
+    const session = tx
+      .select({ agent: schema.sessions.agent, identifier: schema.sessions.agentIdentifier })
+      .from(schema.sessions)
+      .where(eq(schema.sessions.id, sessionId))
+      .get();
+    const author = { sessionId, agent: session?.identifier ?? session?.agent ?? null };
+    const at = Date.now();
+    return holds.flatMap((hold, i) => {
+      const text = redactContent(hold).content;
+      // A retired capture stays retired when the same end is retried.
+      if (
+        readAll(tx).some(
+          (d) => d.text === text && (d.state === 'current' || d.sessionId === sessionId),
         )
-          return [];
-        // One instant each keeps the written order: ids made in the same millisecond do not sort.
-        return [
-          insert(
-            tx,
-            author,
-            { kind: 'directive', taskId },
-            { text, source: 'session-end' },
-            at + i,
-          ),
-        ];
-      });
-    },
-    { behavior: 'immediate' },
-  );
+      )
+        return [];
+      // One instant each keeps the written order: ids made in the same millisecond do not sort.
+      return [
+        insert(tx, author, { kind: 'directive', taskId }, { text, source: 'session-end' }, at + i),
+      ];
+    });
+  };
+  if (open) return record(open);
+  return (await getDb(projectRoot)).transaction(record, { behavior: 'immediate' });
 }

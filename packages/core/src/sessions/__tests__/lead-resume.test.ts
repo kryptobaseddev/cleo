@@ -364,7 +364,29 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     ]);
   });
 
-  it('shows every standing directive first and whole until it is retired (T15642)', async () => {
+  it('shows all 41 STOPs whole, and pages the other directives with a count (T15642)', async () => {
+    const stops = Array.from(
+      { length: 41 },
+      (_, i) => `STOP merging lane ${i} until its independent review is recorded and CI is green.`,
+    );
+    for (const [i, note] of stops.entries()) await captureSessionHolds(root, `ses_${i}`, { note });
+    const all = await read();
+    expect(all?.holds.map((hold) => hold.text)).toEqual(stops.toReversed());
+    expect(all?.omitted?.map((entry) => entry.section) ?? []).not.toContain('holds');
+    for (let i = 0; i < 3; i++)
+      await addLeadDirective(root, { text: `Rule ${i}. ${'Keep this. '.repeat(180)}` });
+    const view = await read();
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    expect(view).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
+    expect(view?.holds.map((hold) => hold.text)).toEqual(stops.toReversed());
+    expect(view?.omitted).toContainEqual({
+      section: 'directives',
+      count: 3,
+      read: 'cleo session directive list',
+    });
+  });
+
+  it('shows every standing directive whole until it is retired (T15642)', async () => {
     const rule = 'Ship stable releases, not only canaries.';
     const { directive } = await addLeadDirective(root, { text: rule });
     // A hold written at session end is a directive too, so the session scan leaves it out.
@@ -372,8 +394,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     await captureSessionHolds(root, 'ses_worker', { note: stop });
     append('T4010', '2026-12-24 08:00:00', 'HOLD the release.');
     const held = await read();
-    expect(held?.holds.map((hold) => hold.text)).toEqual([rule, stop, 'HOLD the release.']);
-    expect(held?.holds[0]).toMatchObject({ directiveId: directive.id, taskId: 'T4009' });
+    expect(held?.holds.map((hold) => hold.text)).toEqual([stop, 'HOLD the release.', rule]);
+    expect(held?.holds[2]).toMatchObject({ directiveId: directive.id, taskId: 'T4009' });
     expect(held?.inFlight.map((row) => row.id)).toContain('T5002');
     expect((await readLeadStartup(root))?.resume?.holds).toEqual(held?.holds);
     await retireLeadDirective(root, { id: directive.id, reason: 'Done' });

@@ -52,8 +52,8 @@ Without `--pid` a job is reported gone only after a reboot. The registry is
 ### Standing directives
 
 A lasting instruction belongs in a directive, not only in a task note. `cleo resume`,
-`cleo session board --lead` and the lead hooks show every current directive in full,
-whatever is noted later.
+`cleo session board --lead` and the lead hooks show current directives whole, every STOP
+and HOLD first, whatever is noted later.
 
 ```bash
 cleo session directive add "Ship stable releases, not only canaries"   # --task T123 picks the root
@@ -62,7 +62,8 @@ cleo session directive replace <id> "<new text>" --reason "<why>"     # the old 
 cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
 ```
 
-Current directives may take 2,048 bytes in total; an `add` over that is refused. A `STOP` or `HOLD`
+An `add` is never refused for size. A read without room for every directive counts the rest
+(`directives.omitted`, or `omitted[]` in `cleo resume`): run its `read` before acting. A `STOP` or `HOLD`
 line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
 
 A hold from a session that ended before directives existed is found by a scan of the newest

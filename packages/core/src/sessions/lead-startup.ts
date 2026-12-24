@@ -42,7 +42,10 @@ const board = observation.extend({
   index: z.string().nullish(),
   withheldRead: z.string().optional(),
   directives: z
-    .looseObject({ current: z.array(z.looseObject({ id: z.string(), text: z.string() })) })
+    .looseObject({
+      current: z.array(z.looseObject({ id: z.string(), text: z.string() })),
+      omitted: z.looseObject({ read: z.string() }).optional(),
+    })
     .optional(),
   sessionHoldsIncomplete: z.string().optional(),
   unscannedSessions: z.number().int().positive().optional(),
@@ -159,6 +162,7 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
+  if (data.directives?.omitted) incomplete.push('directives');
   if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
     incomplete.push('session holds');
   if (

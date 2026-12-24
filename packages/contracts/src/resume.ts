@@ -774,14 +774,18 @@ export interface ResumeLeadNote {
 
 /** One standing directive (T15642), STOP or HOLD, verbatim (T15646). */
 export interface ResumeLeadHold {
-  /** Set for a standing directive: the id `cleo session directive retire` takes. */
+  /**
+   * Set for a standing directive: the id `cleo session directive retire` takes. When many
+   * directives need the room, the other fields and then this one are left out;
+   * `cleo session directive list` has them.
+   */
   directiveId?: string;
   /** The root task carrying the note, or the one the directive stands on. */
   taskId?: string;
   /** The session that recorded the directive, or the ended session that left a hold no task carries. */
   sessionId?: string;
   /** When it was written (ISO-8601); null when the note has no valid stamp. */
-  at: string | null;
+  at?: string | null;
   text: string;
 }
 
@@ -834,9 +838,9 @@ export interface ResumeLeadView {
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**
-   * Every current standing directive, every STOP or HOLD note no later valid typed checkpoint
-   * on its own root replaced, and those recent ended sessions left, verbatim. Directives
-   * first, then task notes, newest first.
+   * Every standing directive that is a STOP or HOLD, every such note no later valid typed
+   * checkpoint on its own root replaced, those recent ended sessions left, and then the
+   * other standing directives. Verbatim, newest first in each group.
    */
   holds: ResumeLeadHold[];
   /** Every saved blocker, verbatim. */
@@ -1003,10 +1007,12 @@ export interface LeadDirective {
   createdAt: string;
 }
 
-/** The standing directives a lead reads first: every current one in full, the rest counted (T15642). */
+/** The standing directives a lead reads first, each whole; what did not fit is counted (T15642). */
 export interface ResumeDirectives {
-  /** Current directives, oldest first. Never trimmed for a size budget. */
+  /** Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others. */
   current: Pick<LeadDirective, 'id' | 'taskId' | 'text' | 'supersedes' | 'source' | 'sessionId'>[];
+  /** Present when some current directives did not fit this read: how many, and what lists them. */
+  omitted?: { holds: number; others: number; read: 'cleo session directive list' };
   /** Directives another one replaced. */
   superseded: number;
   /** Directives withdrawn. */
@@ -1017,7 +1023,7 @@ export interface ResumeDirectives {
 
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
-  /** Standing directives, in full, independent of the declaration and of any task note (T15642). */
+  /** Standing directives, independent of the declaration and of any task note (T15642). */
   directives?: ResumeDirectives;
   /** Optional declaration diagnostics, separate from reference diagnostics. */
   status: 'valid' | 'absent' | 'malformed' | 'unsupported' | 'foreign' | 'unavailable';

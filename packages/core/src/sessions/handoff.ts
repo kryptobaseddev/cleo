@@ -436,7 +436,7 @@ export function parseHistoricalDebrief(json: string): DebriefData {
 }
 
 /** The handoff an ended session carries: its handoffJson, else its debrief's handoff. */
-function readSessionHandoff(session: Session): HandoffData | null {
+export function readSessionHandoff(session: Session): HandoffData | null {
   if (typeof session.handoffJson === 'string') {
     try {
       return historicalAction(JSON.parse(session.handoffJson) as HandoffData);

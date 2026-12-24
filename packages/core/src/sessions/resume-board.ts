@@ -727,6 +727,11 @@ async function readProjectAnchors(
   }
 }
 
+/** Room for STOPs and HOLDs on the lead board: its roots and checks need the other half. */
+const LEAD_HOLD_BYTES = 4096;
+/** The same on the full board, which may be far longer. The briefing's summary keeps the default. */
+const BOARD_HOLD_BYTES = 12_288;
+
 type SessionHoldPage = NonNullable<Awaited<ReturnType<typeof readSessionHoldPage>>>;
 
 type LeadPage = {
@@ -940,7 +945,7 @@ async function projectLeadSnapshot(
   const { readResumeDirectives } = await import('../store/lead-directives.js');
   const [a, directives] = await Promise.all([
     readProjectAnchors(projectRoot, db, now, pages),
-    readResumeDirectives(projectRoot),
+    readResumeDirectives(projectRoot, LEAD_HOLD_BYTES),
   ]);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
@@ -1549,10 +1554,13 @@ async function leadResumeView(
     listLeadDirectives(projectRoot),
   ]);
   // The session scan leaves out a hold that is a directive now, so the view takes it from here.
+  // Newest first, so the oldest is the first one left out.
   const standing = recorded
     .filter((d) => d.state === 'current')
+    .toReversed()
     .map(
       ({ id, taskId, sessionId, createdAt, text }): LeadHoldSource => ({
+        ...(!isSessionHold(text) && { rule: true }),
         directiveId: id,
         ...(taskId && { taskId }),
         ...(sessionId && { sessionId }),
@@ -1686,7 +1694,12 @@ async function leadResumeView(
     savedNextAction: saved.savedNextAction,
     status: handoff.success ? 'checked' : superseded ? 'superseded' : 'unconfirmed',
     ...(reason && { statusReason: reason }),
-    holds: [...standing, ...taskHolds, ...fromSessions.holds],
+    holds: [
+      ...standing.filter((hold) => !hold.rule),
+      ...taskHolds,
+      ...fromSessions.holds,
+      ...standing.filter((hold) => hold.rule),
+    ],
     blockers: saved.blockers,
     handoffRead: readNote(continuation, savedAt),
     checkpoint: {
@@ -1805,6 +1818,7 @@ async function summarize(
   ready = open.ready ? topIds(db, now, 'ready', 10) : [],
   paused = pausedPreview(db, now, open.paused),
   incomplete?: 'deadline' | 'failed',
+  holdBytes?: number,
 ): Promise<ResumeSummary> {
   const checks = paused
     .filter((row) => !canRestart(row, now, incomplete))
@@ -1823,7 +1837,7 @@ async function summarize(
     totals.all += n;
   }
   const { readResumeDirectives } = await import('../store/lead-directives.js');
-  const directives = await readResumeDirectives(projectRoot);
+  const directives = await readResumeDirectives(projectRoot, holdBytes);
   return {
     projectAnchors: {
       ...(await readProjectAnchors(projectRoot, db, now)),
@@ -3116,7 +3130,16 @@ async function readResumeBoardSnapshot(
   );
   const [summary, owner, projectHandoff, orphans, registered, unowned, { epics: epicRollups }] =
     await Promise.all([
-      summarize(projectRoot, db, now, page.open, page.ready, page.paused, incomplete),
+      summarize(
+        projectRoot,
+        db,
+        now,
+        page.open,
+        page.ready,
+        page.paused,
+        incomplete,
+        BOARD_HOLD_BYTES,
+      ),
       guarded<ResumeOwnerItem[]>(
         warnings,
         'owner questions',

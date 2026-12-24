@@ -176,12 +176,39 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     expect((await readResumeLead(root, false)).recheckCursor).not.toBe(none.recheckCursor);
   });
 
-  it('refuses text that would not fit, and says how to make room', async () => {
-    await addLeadDirective(root, { text: 'x'.repeat(DIRECTIVE_BUDGET_BYTES - 400) });
-    await expect(addLeadDirective(root, { text: 'y'.repeat(400) })).rejects.toMatchObject({
-      fix: expect.stringMatching(/replace.*retire/),
+  it('never refuses a directive for size: a read counts what does not fit and names the list', async () => {
+    const stop = (i: number) => `STOP merging lane ${i} until its review is recorded.`;
+    for (let i = 0; i < 45; i++) await captureSessionHolds(root, `ses_${i}`, { note: stop(i) });
+    for (let i = 0; i < 4; i++)
+      await addLeadDirective(root, { text: `Rule ${i}. ${'Keep this. '.repeat(60)}` });
+    const all = await listLeadDirectives(root);
+    expect(all).toHaveLength(49);
+
+    const board = await readResumeLead(root, false);
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    const shown = board.directives?.current.map((d) => d.text) ?? [];
+    // Whole STOPs only, the newest of them, before any other directive.
+    expect(shown.length).toBeGreaterThan(10);
+    expect(shown).toEqual(Array.from({ length: 45 }, (_, i) => stop(i)).slice(-shown.length));
+    expect(board.directives?.omitted).toEqual({
+      holds: 45 - shown.length,
+      others: 4,
+      read: 'cleo session directive list',
     });
-    expect(await listLeadDirectives(root)).toHaveLength(1);
+    const hook = await createLeadStartup(async () => ({ success: true, data: board }))({
+      projectRoot: root,
+      projectId: PROJECT,
+    });
+    expect(hook.incomplete).toContain('directives');
+    // The full board has the room, so it shows every STOP.
+    const { board: full } = await computeFittedResumeBoard(root, {
+      mbx: false,
+      readMergeQueue: async () => ({ available: true, prs: [] }),
+    });
+    expect(full.summary?.projectAnchors.directives).toMatchObject({
+      current: all.slice(0, 45).map(({ id, text }) => ({ id, text })),
+      omitted: { holds: 0, others: 4 },
+    });
   });
 
   it('refuses blank text, a credential and an unknown task without writing', async () => {
@@ -418,16 +445,21 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
     expect(await captureSessionHolds(root, 'ses_b', handoff)).toHaveLength(1);
   });
 
-  it('points at the session when the text does not fit, and never stores a credential', async () => {
+  it('records a long hold whole, counts it where it does not fit, and never stores a credential', async () => {
     const long = `STOP ${'x'.repeat(DIRECTIVE_BUDGET_BYTES)}`;
     await captureSessionHolds(root, 'ses_long', { note: long });
-    expect(await texts()).toEqual([
-      expect.stringContaining('cleo session show ses_long --include debrief'),
-    ]);
+    expect(await listLeadDirectives(root)).toMatchObject([{ text: long }]);
+    expect(await readResumeDirectives(root)).toMatchObject({
+      current: [],
+      omitted: { holds: 1, others: 0 },
+    });
+    expect((await readResumeLead(root, false)).directives).toMatchObject({
+      current: [{ text: long }],
+    });
     const secret = `${'ghp_'}${'a1B2'.repeat(9)}`;
     await captureSessionHolds(root, 'ses_key', { note: `STOP using ${secret} today` });
-    expect(JSON.stringify(await texts())).not.toContain(secret);
-    expect(await texts()).toHaveLength(2);
+    expect(JSON.stringify(await listLeadDirectives(root))).not.toContain(secret);
+    expect(await listLeadDirectives(root)).toHaveLength(2);
   });
 
   it('takes each paragraph from its first hold line on, as isSessionHold decides', () => {
