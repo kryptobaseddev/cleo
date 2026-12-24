@@ -652,6 +652,76 @@ describe('T15395 historical PR revisions', () => {
   });
 });
 
+it('T15643: resume reports each tracked job and never executes a re-arm command', async () => {
+  const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+  const marker = join(root, 'unexpected-restart');
+  const job = {
+    owner: 'lead',
+    sessionId: 'previous',
+    target: 'T42',
+    purpose: 'watch CI',
+    command: 'private-argv',
+    restartHint: `touch "${marker}"`,
+  };
+  const watch = await registerBackgroundJob(root, {
+    ...job,
+    kind: 'watcher',
+    target: '#42',
+    pid: process.pid,
+  });
+  await registerBackgroundJob(root, { ...job, kind: 'worker', remoteId: 'orca-12' });
+  await registerBackgroundJob(root, { ...job, kind: 'remote', host: 'lab', remoteId: 'run-7' });
+  const stopped = await registerBackgroundJob(root, job, {
+    bootAtMs: () => 0,
+    isAlive: () => false,
+  });
+  const options = { prs: false, mbx: false };
+  const fit = await computeFittedResumeBoard(root, options);
+  expect(fit.withinBudget).toBe(true);
+  expect(fit.board.harnessJobs).toMatchObject({
+    available: true,
+    omitted: 0,
+    items: [
+      { id: stopped.id, kind: 'background', status: 'gone', needsRearm: true },
+      { kind: 'remote', status: 'unknown', needsRearm: false, remoteId: 'run-7', host: 'lab' },
+      { kind: 'worker', status: 'unknown', needsRearm: false, remoteId: 'orca-12' },
+      { id: watch.id, kind: 'watcher', status: 'live', needsRearm: false, target: '#42' },
+    ],
+  });
+  for (const item of fit.board.harnessJobs?.items ?? [])
+    expect(item).toMatchObject({ owner: 'lead', rearmCommand: job.restartHint });
+  expect(JSON.stringify(fit.board.summary?.registeredJobs)).not.toMatch(
+    /private-argv|unexpected-restart/,
+  );
+  await holdBackgroundJob(root, stopped.id, 'wait for release');
+  const lead = await readResumeLead(root, false);
+  expect(lead.harnessJobs?.items[0]).toMatchObject({
+    id: stopped.id,
+    needsRearm: false,
+    holdReason: 'wait for release',
+  });
+  expect(lead.harnessJobs?.items[0]).not.toHaveProperty('rearmCommand');
+  expect(Buffer.byteLength(JSON.stringify(lead.harnessJobs))).toBeLessThanOrEqual(900);
+  expect((lead.harnessJobs?.items.length ?? 0) + (lead.harnessJobs?.omitted ?? 0)).toBe(4);
+  expect(existsSync(marker)).toBe(false);
+});
+
+it('T15643: oversized commands are omitted whole with a lookup for every hidden job', async () => {
+  const { registerBackgroundJob } = await import('../background-jobs.js');
+  await registerBackgroundJob(root, {
+    sessionId: 's',
+    target: 'T123',
+    command: 'watch',
+    purpose: 'merge',
+    restartHint: '🧪'.repeat(250),
+  });
+  expect((await readResumeLead(root, false)).harnessJobs).toMatchObject({
+    items: [],
+    omitted: 1,
+    cli: 'cleo session job list',
+  });
+});
+
 it('T15362: shows the held watcher first, even with a live deploy loop and older jobs', async () => {
   const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
   const options = { prs: false, mbx: false, limit: 1 };

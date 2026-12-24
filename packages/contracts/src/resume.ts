@@ -993,6 +993,25 @@ export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
   };
 }
 
+/** Targeted registrations, newest first. Commands are inert operator guidance. */
+export interface ResumeHarnessJobs {
+  /** An unreadable registry cannot establish that there is no work to recover. */
+  available: boolean;
+  /** Complete rows only. A held job never includes a re-arm command. */
+  items: Array<
+    Pick<SessionBackgroundJobStatus, 'id' | 'kind' | 'owner' | 'target' | 'remoteId' | 'host'> & {
+      status: 'live' | 'gone' | 'unknown';
+      needsRearm: boolean;
+      rearmCommand?: string;
+      holdReason?: string;
+    }
+  >;
+  /** Number of older rows outside the view's byte budget. */
+  omitted: number;
+  /** Fetch all registrations, including omitted rows. */
+  cli: string;
+}
+
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
   /** When it was computed. */
@@ -1006,6 +1025,8 @@ export interface ResumeBoard {
   };
   /** Whole-board counts. */
   summary: ResumeSummary;
+  /** Jobs explicitly registered against a PR or task. */
+  harnessJobs?: ResumeHarnessJobs;
   /** First page only. A missing probe never implies an empty inbox or a vacant lead seat. */
   mail?: {
     /** Project member work, with separate private counts when available. */

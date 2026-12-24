@@ -7,13 +7,14 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BACKGROUND_JOBS_FILE,
   type BackgroundJobProbe,
   holdBackgroundJob,
   listBackgroundJobs,
   listGoneBackgroundJobs,
+  probeBackgroundJob,
   registerBackgroundJob,
   releaseBackgroundJob,
   removeBackgroundJob,
@@ -22,7 +23,11 @@ import {
 const BOOT = Date.parse('2026-12-14T00:00:00.000Z');
 
 function probe(alive: ReadonlySet<number>, bootAt = BOOT): BackgroundJobProbe {
-  return { isAlive: (pid) => alive.has(pid), bootAtMs: () => bootAt };
+  return {
+    isAlive: (pid) => alive.has(pid),
+    startedAt: (pid) => `start-${pid}`,
+    bootAtMs: () => bootAt,
+  };
 }
 
 describe('background job registry (T14923)', () => {
@@ -70,6 +75,83 @@ describe('background job registry (T14923)', () => {
         sessionId: 'ses_a',
       }),
     ).rejects.toThrow(/--restart is required/);
+  });
+
+  it('T15643: a recycled pid proves exit, but a missing start identity proves nothing', async () => {
+    const p = probe(new Set([10]));
+    const job = await registerBackgroundJob(
+      root,
+      {
+        kind: 'watcher',
+        owner: 'lead',
+        target: '#42',
+        pid: 10,
+        command: 'watch',
+        purpose: 'merge',
+        restartHint: 'watch --pr 42',
+        sessionId: 's',
+      },
+      p,
+    );
+    expect(await listBackgroundJobs(root, p)).toMatchObject([
+      { pidStart: 'start-10', state: 'running' },
+    ]);
+    expect(await listGoneBackgroundJobs(root, { ...p, startedAt: () => 'new' })).toMatchObject([
+      { id: job.id, state: 'gone', goneReason: 'pid-reused', restartHint: 'watch --pr 42' },
+    ]);
+    expect(probeBackgroundJob({ ...job, pidStart: undefined }, p).state).toBe('unknown');
+    expect(probeBackgroundJob(job, { ...p, startedAt: () => null }).state).toBe('unknown');
+    expect(probeBackgroundJob(job, { ...p, isAlive: () => null }).state).toBe('unknown');
+  });
+
+  it('T15643: never probes remote work against local pids or local boot time', async () => {
+    const p = { ...probe(new Set()), isAlive: vi.fn(() => false), startedAt: vi.fn(() => 'local') };
+    const input = {
+      command: 'run',
+      purpose: 'deploy',
+      restartHint: 'run again',
+      sessionId: 's',
+      target: 'T321',
+      remoteId: 'dispatch-8',
+      pid: 10,
+    };
+    await registerBackgroundJob(root, input, p);
+    await registerBackgroundJob(root, { ...input, kind: 'worker', host: 'elsewhere.invalid' }, p);
+    expect(await listBackgroundJobs(root, { ...p, bootAtMs: () => BOOT + 3600000 })).toMatchObject([
+      { kind: 'remote', remoteId: 'dispatch-8', state: 'unknown' },
+      { kind: 'worker', host: 'elsewhere.invalid', state: 'unknown' },
+    ]);
+    expect(p.startedAt).not.toHaveBeenCalled();
+    expect(p.isAlive).not.toHaveBeenCalled();
+  });
+
+  it('T15643: validates tracked jobs and scrubs credentials before writing', async () => {
+    const token = 'ghp_' + 'x'.repeat(36);
+    const input = {
+      command: `watch ${token}`,
+      purpose: 'CI',
+      restartHint: 'restart --token hidden-credential',
+      sessionId: 'lead',
+      target: 'T321',
+    };
+    await expect(registerBackgroundJob(root, { ...input, kind: 'other' })).rejects.toThrow(
+      /--kind/,
+    );
+    await expect(registerBackgroundJob(root, { ...input, target: 'bad' })).rejects.toThrow(
+      /--target/,
+    );
+    await expect(registerBackgroundJob(root, { ...input, kind: 'remote' })).rejects.toThrow(
+      /--remote-id/,
+    );
+    await expect(registerBackgroundJob(root, { ...input, owner: ' ' })).rejects.toThrow(/owner/);
+    expect(await registerBackgroundJob(root, input)).toMatchObject({
+      owner: 'lead',
+      kind: 'background',
+      restartHint: 'restart --token [REDACTED]',
+    });
+    const text = readFileSync(join(root, BACKGROUND_JOBS_FILE), 'utf8');
+    expect(text).not.toContain(token);
+    expect(text).not.toContain('hidden-credential');
   });
 
   it('lists as gone the jobs whose process exited, not the running ones', async () => {

@@ -812,9 +812,10 @@ export async function readResumeLead(
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const target = prs && continuation ? leadActionNumber(pages.get(continuation)?.note) : undefined;
-  const [observation, live] = await Promise.all([
+  const [observation, live, registered] = await Promise.all([
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
     prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
+    readRegisteredJobs(projectRoot, [], 900),
   ]);
   const unchecked =
     observation.state === 'skipped' ||
@@ -929,6 +930,7 @@ export async function readResumeLead(
     open: stateCounts(db, now).open,
     continuation,
     roots,
+    ...(registered.harnessJobs && { harnessJobs: registered.harnessJobs }),
     prCheck,
     // A PR's live state never validates the instruction or grants transfer.
     actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
@@ -1342,18 +1344,18 @@ export async function computeResumeSummary(projectRoot: string): Promise<ResumeS
   return summary;
 }
 
-async function readRegisteredJobs(projectRoot: string, warnings: string[]) {
+async function readRegisteredJobs(projectRoot: string, warnings: string[], harnessBudget?: number) {
   // Keep the registry and its lock machinery off the normal briefing startup graph.
   // Other failures go through the reader so inaccessible jobs stay visible.
   try {
     await access(join(projectRoot, BACKGROUND_JOBS_FILE));
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      return { stoppedJobs: [], registeredJobs: undefined };
+      return { stoppedJobs: [], registeredJobs: undefined, harnessJobs: undefined };
     }
   }
   const { registeredJobRecovery } = await import('./background-jobs.js');
-  return registeredJobRecovery(projectRoot, warnings);
+  return registeredJobRecovery(projectRoot, warnings, harnessBudget);
 }
 
 function atomLabel(atom: EvidenceAtom): string {
@@ -2605,7 +2607,7 @@ async function readResumeBoardSnapshot(
         },
         [],
       ),
-      readRegisteredJobs(projectRoot, warnings),
+      readRegisteredJobs(projectRoot, warnings, 8192),
       // T14926: claims whose agent went offline past the threshold, with the one release command.
       guarded(
         warnings,
@@ -2836,6 +2838,7 @@ async function readResumeBoardSnapshot(
     sections,
     ...(projectLesson && { projectLesson }),
     summary,
+    ...(registered.harnessJobs && { harnessJobs: registered.harnessJobs }),
     ...(mail && { mail }),
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit, page.revision), items },
     epics: epicRollups,

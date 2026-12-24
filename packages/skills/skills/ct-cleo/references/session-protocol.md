@@ -33,21 +33,27 @@ ct complete T005               # Complete task
 ct start T006                  # Start next task
 ```
 
-### BACKGROUND JOBS (loops, watchers, workers)
+### Background jobs
 
-A deploy loop, cron watcher or Orca worker you start outside CLEO dies at a
-reboot and leaves no record. Register each one with the session, so
-`cleo session resume` lists it once its process is gone (`goneBackgroundJobs`,
-each with its restart hint):
+Register external work against a task or PR to show it in `cleo resume`.
+Use the real local PID when available. Keep secrets out of commands.
 
 ```bash
-cleo session job add --command "./deploy-loop.sh" --purpose "staging deploys" --restart "nohup ./deploy-loop.sh &" --pid 4242
-cleo session job list --gone       # what to restart now
+cleo session job add --kind watcher --owner lead --target '#42' --command './watch 42' --purpose 'Watch PR checks' --restart './watch 42' --pid 4242
+cleo session job add --kind remote --host lab --remote-id run-7 --owner lead --target T321 --command './submit' --purpose 'Run checks' --restart './submit'
+cleo session job list --gone       # includes jobs on hold
 cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-registered
 ```
 
-Without `--pid` a job is reported gone only after a reboot. The registry is
-`.cleo/background-jobs.json`, machine-local and never committed.
+Use `--kind worker` with an Orca dispatch ID in `--remote-id`, or
+`--kind background` for a loop. The owner defaults to the registering
+session. The machine-local registry lives in `.cleo/background-jobs.json`.
+
+Check `harnessJobs.items` for the target, owner, status and re-arm command.
+A local exit, reused PID or reboot marks the job gone. A missing start
+identity, remote job or different host gives unknown status. Check those
+jobs with their owner. Resume never executes the command. It withholds
+commands for held jobs. Follow `harnessJobs.cli` for omitted rows.
 
 ### STOP (nothing required)
 
