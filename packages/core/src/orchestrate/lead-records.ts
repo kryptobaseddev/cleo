@@ -24,12 +24,13 @@
  * @epic T14351
  */
 
+import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -41,6 +42,7 @@ import {
   orcaLeadTerminalSchema,
 } from '@cleocode/contracts/orca-execution.js';
 import { type ProcessLiveness, probeProcess } from '@cleocode/worktree';
+import { withLockSync } from '../store/lock.js';
 import { endSession, getSession } from '../store/session-store.js';
 import { type AgentMbxClient, createAgentMbxClient } from './agentmbx.js';
 import { leadRecordsDir } from './lead-records-dir.js';
@@ -157,8 +159,15 @@ function parseRecord(text: string): LeadRecord | null {
  */
 export function writeLeadRecord(projectRoot: string, record: LeadRecord): void {
   const file = recordPath(projectRoot, record.epicId);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+  withLockSync(file, () => {
+    const staged = file + '.' + randomUUID() + '.tmp';
+    try {
+      writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true });
+      renameSync(staged, file);
+    } finally {
+      rmSync(staged, { force: true });
+    }
+  });
 }
 
 /**
@@ -175,14 +184,28 @@ export function readLeadRecord(projectRoot: string, epicId: string): LeadRecord 
 }
 
 /**
- * Delete an epic's lead record.
- *
- * @param projectRoot - Project root.
- * @param epicId - Epic id.
- * @task T14363
+ * Delete an epic's lead record only if it still belongs to the original writer.
+ * @returns False when a replacement or unreadable record must be preserved.
  */
-export function removeLeadRecord(projectRoot: string, epicId: string): void {
-  rmSync(recordPath(projectRoot, epicId), { force: true });
+export function removeLeadRecord(
+  projectRoot: string,
+  epicId: string,
+  expected?: LeadRecord,
+): boolean {
+  const file = recordPath(projectRoot, epicId);
+  return withLockSync(file, () => {
+    if (expected && existsSync(file)) {
+      const current = readLeadRecord(projectRoot, epicId);
+      if (
+        current?.cleoSessionId !== expected.cleoSessionId ||
+        current.providerSessionId !== expected.providerSessionId ||
+        current.providerCli !== expected.providerCli
+      )
+        return false;
+    }
+    rmSync(file, { force: true });
+    return true;
+  });
 }
 
 /**
@@ -251,7 +274,10 @@ export interface ReapedLead {
   readonly pids: readonly number[];
   /** The lead's CLEO session. */
   readonly cleoSessionId: string;
+  /** True only for a confirmed release of this provider session's lease. */
   readonly mailboxReleased: boolean;
+  /** Why the recorded mailbox could not be safely released. */
+  readonly mailboxWarning?: string;
   /** The reaper ended the lead's session (it was still open). */
   readonly sessionEnded: boolean;
   /** The session had already ended (the lead's `SessionEnd` hook ran); left as it was (T14513). */
@@ -328,6 +354,31 @@ async function settleLeadSession(
   }
 }
 
+/** Release only the lease held by this lead. A retry may find it already free. */
+export async function releaseLeadMailbox(
+  record: LeadRecord,
+  projectRoot: string,
+  client: AgentMbxClient,
+): Promise<Pick<ReapedLead, 'mailboxReleased' | 'mailboxWarning'>> {
+  if (!record.mailbox) return { mailboxReleased: false };
+  const holder = await client.holder(record.mailbox, projectRoot, 'release');
+  if (!holder.ok) return { mailboxReleased: false, mailboxWarning: holder.warning };
+  if (!holder.value) return { mailboxReleased: false };
+  if (
+    holder.value.cli !== record.providerCli ||
+    holder.value.session !== record.providerSessionId
+  ) {
+    return {
+      mailboxReleased: false,
+      mailboxWarning: `Another provider session holds ${record.mailbox}.`,
+    };
+  }
+  const release = await client.release(holder.value, record.mailbox);
+  return release.ok
+    ? { mailboxReleased: true }
+    : { mailboxReleased: false, mailboxWarning: release.warning };
+}
+
 /**
  * Release what a dead lead left behind: its CLEO session (and so its epic
  * claim), its mailbox, its temp directory and its record. A live lead is
@@ -366,9 +417,8 @@ export async function reapDeadLeads(
       continue;
     }
     const client = deps.mbxClient ?? createAgentMbxClient();
-    const release = record.mailbox
-      ? await client.release({ cli: record.providerCli, session: record.providerSessionId })
-      : null;
+    const mailbox = await releaseLeadMailbox(record, projectRoot, client);
+    let keptReason = mailbox.mailboxWarning ?? null;
     let tempDirRemoved = false;
     if (record.tempDir && isSpawnTempDir(record.tempDir)) {
       rmSync(record.tempDir, { recursive: true, force: true });
@@ -420,14 +470,16 @@ export async function reapDeadLeads(
         // Best-effort cleanup of dead broker socket dir.
       }
     }
-    removeLeadRecord(projectRoot, record.epicId);
+    if (!keptReason && !removeLeadRecord(projectRoot, record.epicId, record)) {
+      keptReason = 'Lead record changed during cleanup.';
+    }
     reaped.push({
       epicId: record.epicId,
-      recordRemoved: true,
-      keptReason: null,
+      recordRemoved: keptReason === null,
+      keptReason,
       pids: record.processes.map((p) => p.pid),
       cleoSessionId: record.cleoSessionId,
-      mailboxReleased: release?.ok === true,
+      ...mailbox,
       sessionEnded: session.ended,
       sessionAlreadyEnded: session.alreadyEnded,
       tempDirRemoved,
