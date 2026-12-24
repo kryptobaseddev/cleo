@@ -28,6 +28,7 @@ import {
 import {
   bindTerminalToSession,
   getSession,
+  resolveBoundSessionId,
   setSessionSpawnedBy,
   unbindSessionTerminals,
   updateSession,
@@ -647,6 +648,145 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(next?.parentSessionId ?? null).toBeNull();
     // Named as someone else, it is not the lead even with no lead session to be a child of.
     expect(next && (await isLeadSession(env.tempDir, next))).toBe(false);
+  });
+
+  /** Start real sessions in the lead's harness, with no parent set by hand. */
+  const inLeadHarness = async () => {
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
+    await updateSession(LEAD, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
+    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    return async (agentHandle?: string) => {
+      const started = await sessionStart(env.tempDir, { agentHandle });
+      if (!started.success || !started.data) throw new Error(JSON.stringify(started));
+      return started.data.id;
+    };
+  };
+  const end = async (id: string) => {
+    await updateSession(id, { status: 'ended', endedAt: new Date().toISOString() }, env.tempDir);
+    await unbindSessionTerminals(id, env.tempDir);
+  };
+  const sessionOf = async (id: string) => {
+    const session = await getSession(id, env.tempDir);
+    if (!session) throw new Error(`no session ${id}`);
+    return session;
+  };
+  /** Neither the seat nor a goal, with and without the lead role the child inherits. */
+  const expectNoStanding = async (id: string, why: string, fix: string) => {
+    expect(await isLeadSession(env.tempDir, await sessionOf(id))).toBe(false);
+    expect(await refreshLeadCrashCheckpoint(env.tempDir, id, { force: true })).toBe('not-lead');
+    await expectUnverified('Uncertain action', why);
+    await saveAction('Uncertain action');
+    expect(drainWarnings()).toContainEqual(
+      expect.objectContaining({ message: expect.stringContaining(fix) }),
+    );
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toBeNull();
+    for (const role of ['lead', undefined]) {
+      vi.stubEnv('CLEO_AGENT_ROLE', role);
+      expect(await resolveGoalStartAuthority(env.tempDir)).toMatchObject({
+        allowed: false,
+        sessionId: id,
+      });
+    }
+  };
+
+  it('a failed parent lookup starts the session but never grants the seat or a goal', async () => {
+    const start = await inLeadHarness();
+    const lead = await start();
+    const db = getNativeTasksDb(env.tempDir);
+    if (!db) throw new Error('fixture store is not open');
+    // Only the lookup's read fails: the binding write after it still takes the shared key.
+    const prepare = db.prepare.bind(db);
+    const broken = vi.spyOn(db, 'prepare').mockImplementation((query, ...rest) => {
+      if (query.includes('instr(')) throw new Error('injected lookup failure');
+      return prepare(query, ...rest);
+    });
+    drainWarnings();
+    const child = await start('the-lead');
+    expect(broken.mock.calls.some(([query]) => query.includes('instr('))).toBe(true);
+    broken.mockRestore();
+    expect(drainWarnings()).toContainEqual(
+      expect.objectContaining({
+        code: 'W_LEAD_SEAT_UNVERIFIED',
+        message: expect.stringContaining('cleo session end, then cleo session start'),
+      }),
+    );
+    const recovery = 'Run cleo session end, then cleo session start';
+    await expectNoStanding(child, 'could not read which session owns its harness', recovery);
+    // The lead it hid stays findable, and its end does not settle the unknown parent.
+    await end(child);
+    const second = await start('the-lead');
+    expect((await sessionOf(second)).parentSessionId).toBe(lead);
+    await end(lead);
+    expect(await isLeadSession(env.tempDir, await sessionOf(child))).toBe(false);
+  });
+
+  it('a lookup that fails during the check refuses the seat and a goal', async () => {
+    const start = await inLeadHarness();
+    const lead = await start();
+    const db = getNativeTasksDb(env.tempDir);
+    if (!db) throw new Error('fixture store is not open');
+    const prepare = db.prepare.bind(db);
+    vi.spyOn(db, 'prepare').mockImplementation((query, ...rest) => {
+      if (query.includes('instr(')) throw new Error('injected lookup failure');
+      return prepare(query, ...rest);
+    });
+    await expectNoStanding(lead, 'could not read which session owns its harness', 'cleo doctor');
+  });
+
+  it("a lead's second session takes the seat and may start a goal once the first ends", async () => {
+    const start = await inLeadHarness();
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    const first = await start();
+    await saveAction();
+    const second = await start('the-lead');
+    await expectUnverified('Too early', `it is a child of session ${first}`);
+    await saveAction('Too early');
+    expect(drainWarnings()).toContainEqual(
+      expect.objectContaining({
+        message: expect.stringContaining(`cleo session end --session ${first}`),
+      }),
+    );
+    // A third child under the lead's name waits for the second; another agent's never counts.
+    const worker = await start('worker-b');
+    const third = await start('the-lead-2');
+    await end(first);
+    vi.stubEnv('CLEO_SESSION_ID', second);
+    await saveAction('Continue');
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
+      sessionId: second,
+      transfer: { from: first, to: second, reason: 'session-ended' },
+    });
+    expect(await resolveGoalStartAuthority(env.tempDir)).toMatchObject({
+      allowed: true,
+      authority: { actor: { sessionId: second }, delegation: { kind: 'project-lead' } },
+    });
+    expect(await isLeadSession(env.tempDir, await sessionOf(worker))).toBe(false);
+    const rival = { ...(await sessionOf(third)), agentHandle: null, agentIdentifier: null };
+    expect(await isLeadSession(env.tempDir, rival)).toBe(false);
+  });
+
+  it('beside a human session the harness adopted, the seat waits until that session ends', async () => {
+    const start = await inLeadHarness();
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+    vi.stubEnv('TERM_SESSION_ID', 'tab-1');
+    const human = await start();
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', LEAD_HARNESS);
+    // The harness works in the human's session first, which binds its id there.
+    expect(await resolveBoundSessionId(env.tempDir)).toBe(human);
+    drainWarnings();
+    const own = await start('the-lead');
+    expect(drainWarnings()).toContainEqual(
+      expect.objectContaining({
+        code: 'W_LEAD_SEAT_UNVERIFIED',
+        message: expect.stringContaining(`cleo session end --session ${human}`),
+      }),
+    );
+    expect((await sessionOf(own)).parentSessionId ?? null).toBeNull();
+    const recovery = `cleo session end --session ${human}`;
+    await expectNoStanding(own, `shares the harness session of session ${human}`, recovery);
+    await end(human);
+    await saveAction();
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({ sessionId: own });
   });
 
   it('keeps a long unverified action on the board, sharing one copy with the handoff', async () => {

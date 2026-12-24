@@ -90,11 +90,10 @@ import {
   bindCallingTerminal,
   bindCallingTerminalKinds,
   commitSessionEnd,
-  findHarnessParentSession,
+  findHarnessOwner,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
-  keepHarnessOwner,
   readSessionEnd,
   refuseAmbiguousHarness,
   resolveBoundSession,
@@ -106,6 +105,8 @@ import {
   type SessionStartConflicts,
   sessionAdoptedEndMessage,
   sessionUnboundMessage,
+  sharedHarnessFix,
+  UNKNOWN_PARENT_FIX,
   unbindSessionTerminals,
 } from '../store/session-store.js';
 import { getDbPath } from '../store/sqlite.js';
@@ -711,8 +712,20 @@ export async function sessionStart(
     const sessionId = generateSessionId();
     // T15649: an Agent-tool worker inherits its lead's harness session id. A session that
     // already owns that harness session is this one's parent, so this one is never the lead.
-    // Best effort, like the binding below: isLeadSession looks for that owner again.
-    const harnessParent = await findHarnessParentSession(projectRoot).catch(() => null);
+    // A failed lookup records the session as its own parent: unknown, so never the lead.
+    const owner = await findHarnessOwner(projectRoot).catch(() => 'unknown' as const);
+    const harnessParent =
+      owner === 'unknown' ? sessionId : owner && !owner.adopted ? owner.session.id : null;
+    if (owner === 'unknown' || owner?.adopted)
+      pushWarning({
+        // @sync-invariant none:local-only The session starts; only its claim to the machine-local seat is in doubt.
+        code: 'W_LEAD_SEAT_UNVERIFIED',
+        message: `Session ${sessionId} started, but it cannot take the lead seat: ${
+          owner === 'unknown'
+            ? `CLEO could not read which session owns this harness. ${UNKNOWN_PARENT_FIX}`
+            : `this harness also runs session ${owner.session.id}. ${sharedHarnessFix(owner.session.id)}`
+        }`,
+      });
 
     // T4959: Chain linking — find most recent ended session for same scope
     const previousSessionId = await findNewestEndedSession(
@@ -763,7 +776,7 @@ export async function sessionStart(
       resumeCount: 0,
       ...(params.grade ? { gradeMode: true } : {}),
       ...(params.agentHandle ? { agentHandle: params.agentHandle } : {}),
-      ...(harnessParent ? { parentSessionId: harnessParent.id } : {}),
+      ...(harnessParent ? { parentSessionId: harnessParent } : {}),
       scopeKind,
       scopeId,
       stats: {
@@ -822,7 +835,6 @@ export async function sessionStart(
     // T14869: report what binds the caller; an env export is needed only
     // when nothing does.
     const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
-    if (harnessParent) await keepHarnessOwner(harnessParent.id, projectRoot).catch(() => undefined);
     if (supersededFrom && supersededClaims.length > 0) {
       const { reclaimTasks } = await import('../sessions/orphan-recovery.js');
       await reclaimTasks(

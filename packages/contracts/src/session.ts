@@ -129,7 +129,9 @@ export interface Session {
    * Sourced from `CLEO_PARENT_SESSION_ID` (stamped by the supervisor — T11629).
    * Distinct from {@link Session.previousSessionId} (the linear resume chain):
    * `parentSessionId` is the orchestrator→worker spawn edge. NULL/undefined for a
-   * root session with no spawning parent.
+   * root session with no spawning parent. `cleo session start` also records the live
+   * session that owns the caller's harness here, or the session's OWN id when that
+   * lookup failed: its parent is unknown, so it is never treated as a root (T15649).
    *
    * @defaultValue undefined
    */

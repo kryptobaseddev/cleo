@@ -17,11 +17,14 @@ import { CleoError } from '../errors.js';
 import { pushWarning } from '../output.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
-  findHarnessParentSession,
+  findHarnessOwner,
   getSession,
+  hasLiveParent,
   isChildSession,
   isSessionProvenGone,
   resolveBoundSessionId,
+  sharedHarnessFix,
+  UNKNOWN_PARENT_FIX,
 } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
@@ -390,33 +393,93 @@ export async function readLeadCrashCheckpoint(
   };
 }
 
+/** Why a session may not hold the lead seat, and the command that changes it. */
+export interface LeadRefusal {
+  readonly why: string;
+  readonly fix: string;
+}
+
+/**
+ * Whether the session may be a child inside another session's harness (T15649): it was
+ * spawned, its parent is live or unknown, or another live session shares its harness. A
+ * lookup that fails refuses too, because an unknown owner may be the lead.
+ *
+ * @param projectRoot - Project root.
+ * @param session - The caller's own session.
+ * @param leadName - The live lead's agent name, when known.
+ * @returns The reason with its recovery, or `null` when nothing speaks against the session.
+ * @task T15649
+ */
+export async function harnessDoubt(
+  projectRoot: string,
+  session: Session,
+  leadName?: string,
+): Promise<LeadRefusal | null> {
+  if (session.spawnedBySessionId)
+    return {
+      why: `it is a child of session ${session.spawnedBySessionId}`,
+      fix: 'Run cleo session board --lead to see the incumbent.',
+    };
+  if (session.parentSessionId === session.id)
+    return {
+      why: 'CLEO could not read which session owns its harness when it started',
+      fix: UNKNOWN_PARENT_FIX,
+    };
+  try {
+    // Once the parent ended, the lead's second session may take the empty seat.
+    if (session.parentSessionId && (await hasLiveParent(session, projectRoot)))
+      return {
+        why: `it is a child of session ${session.parentSessionId}`,
+        fix: sharedHarnessFix(session.parentSessionId),
+      };
+    const owner = await findHarnessOwner(projectRoot, session, leadName);
+    return (
+      owner && {
+        why: `it shares the harness session of session ${owner.session.id}`,
+        fix: sharedHarnessFix(owner.session.id),
+      }
+    );
+  } catch (error) {
+    return {
+      why: `CLEO could not read which session owns its harness (${error instanceof Error ? error.message : String(error)})`,
+      fix: 'Save the checkpoint again; if it repeats, run cleo doctor.',
+    };
+  }
+}
+
 /** Why the calling session is not the verified project lead, or `null` when it is. */
-async function whyNotLead(projectRoot: string, session: Session): Promise<string | null> {
+async function whyNotLead(projectRoot: string, session: Session): Promise<LeadRefusal | null> {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
-  if (isChildSession(session))
-    return `it is a child of session ${session.parentSessionId || session.spawnedBySessionId}`;
+  if (isChildSession(session)) {
+    const doubt = await harnessDoubt(projectRoot, session);
+    if (doubt) return doubt;
+  }
+  const board = 'Run cleo session board --lead to see the incumbent.';
   const { observeLeadSeat } = await import('./resume-lead.js');
   const { incumbent, held } = await observeLeadSeat(
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
   );
   if (!held)
-    return incumbent.state === 'unknown'
-      ? `AgentMBX verified no lead (${incumbent.reason})`
-      : 'AgentMBX does not name it as the live lead';
+    return {
+      why:
+        incumbent.state === 'unknown'
+          ? `AgentMBX verified no lead (${incumbent.reason})`
+          : 'AgentMBX does not name it as the live lead',
+      fix: board,
+    };
   // The harness id is proven, but every Agent-tool worker inherits it.
   const name = session.agentHandle || session.agentIdentifier;
   const lead = 'head' in incumbent ? incumbent.head?.agent : undefined;
-  if (name && name !== lead) return `it runs as ${name}, and the live lead is ${lead}`;
-  // A session started before parents were recorded.
-  const owner = await findHarnessParentSession(projectRoot, session);
-  return owner ? `it shares the harness session of session ${owner.id}` : null;
+  if (name && name !== lead)
+    return { why: `it runs as ${name}, and the live lead is ${lead}`, fix: board };
+  return harnessDoubt(projectRoot, session, lead);
 }
 
 /**
  * Whether the calling session is the project's lead: the live incumbent that
  * `cleo session board --lead` reports, in its own session. `CLEO_AGENT_ROLE=lead` and a
- * lead record prove nothing here, because an epic lead has both. A child session, a session
+ * lead record prove nothing here, because an epic lead has both. A child of a live session, a session
  * started under another agent's name and one that shares an older live session's harness
  * are never the project lead, although each carries the lead's harness session id.
  *
@@ -440,11 +503,11 @@ async function resolveSeat(
   nowMs: number,
 ): Promise<
   | { allowed: true; transfer?: SeatTransfer }
-  | { allowed: false; reason: 'not-lead' | 'seat-held'; why: string }
+  | ({ allowed: false; reason: 'not-lead' | 'seat-held' } & LeadRefusal)
 > {
   if (stored?.sessionId === session.id) return { allowed: true };
-  const why = await whyNotLead(projectRoot, session);
-  if (why) return { allowed: false, reason: 'not-lead', why };
+  const refusal = await whyNotLead(projectRoot, session);
+  if (refusal) return { allowed: false, reason: 'not-lead', ...refusal };
   if (!stored) return { allowed: true };
   const ended =
     stored.phase === 'ended' ||
@@ -455,6 +518,7 @@ async function resolveSeat(
       allowed: false,
       reason: 'seat-held',
       why: `session ${stored.sessionId} still holds the seat, and nothing proves it ended`,
+      fix: sharedHarnessFix(stored.sessionId),
     };
   return {
     allowed: true,
@@ -499,7 +563,7 @@ export async function prepareLeadCrashCheckpoint(
       pushWarning({
         // @sync-invariant none:local-only The typed task note is saved. Only the machine-local copy is skipped.
         code: 'W_LEAD_SEAT_UNVERIFIED',
-        message: `Your note is saved on ${taskId}, marked unverified. Session ${sessionId} did not take the lead checkpoint seat: ${seat.why}. Run cleo session board --lead to see the incumbent.`,
+        message: `Your note is saved on ${taskId}, marked unverified. Session ${sessionId} did not take the lead checkpoint seat: ${seat.why}. ${seat.fix}`,
       });
       return 'unverified';
     }

@@ -1181,6 +1181,18 @@ export async function bindTerminalToSession(
           if (held?.status === 'active') continue;
         }
       }
+      if (key === provider) {
+        // T15649: the key moves, so the session it named keeps a row of its own. No caller
+        // resolves by that row; it proves who shares this harness, and goes when its session ends.
+        const last = await readBinding(db, key);
+        if (last && last.sessionId !== sessionId)
+          upsertBinding(
+            db,
+            { ...key, key: `${key.key}|session:${last.sessionId}` },
+            last.sessionId,
+            last.boundByProvider,
+          );
+      }
       upsertBinding(db, key, sessionId, provider !== undefined);
       bound.push(key);
     }
@@ -1617,8 +1629,8 @@ async function liveAgentNames(
 
 /**
  * Whether a session is some other session's child: a spawn recorded it, or it names a
- * parent, as `cleo session start` records for a session inside another's harness session. A child inherits the lead's
- * harness session id, so it is never the lead by that id.
+ * parent, as `cleo session start` records for a session inside another's harness session.
+ * A session that names itself could not look up its parent, so it counts as a child too.
  *
  * @param session - The session row.
  * @returns `true` for a spawned session or one with a parent.
@@ -1630,79 +1642,105 @@ export function isChildSession(
   return !!(session.spawnedBySessionId || session.parentSessionId);
 }
 
+/** Recovery when the session's parent could not be read at its start (T15649). */
+export const UNKNOWN_PARENT_FIX =
+  'Run cleo session end, then cleo session start, to look it up again.';
+
 /**
- * The live session that owns the calling harness session (T15649): the oldest active one
- * the harness started under the same provider id that is nobody's child and not proven gone. An
- * Agent-tool worker inherits that id, so a session it starts belongs under this one.
+ * Recovery when another live session holds the harness or the seat (T15649).
  *
- * @param cwd - Working directory for DB resolution.
- * @param own - The caller's existing session: only an older session can own its harness.
- * @returns The owning session, or `null` when no other live session shares the provider id.
+ * @param sessionId - The other session.
+ * @returns The two commands that settle which session leads.
  * @task T15649
  */
-export async function findHarnessParentSession(
+export function sharedHarnessFix(sessionId: string): string {
+  return `If this is the lead's own new session, run cleo session resume ${sessionId} to continue in that one, or cleo session end --session ${sessionId} to let this one take the seat.`;
+}
+
+/** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
+export interface HarnessOwner {
+  /** The other session. */
+  readonly session: Session;
+  /** The harness only adopted it, such as a human's: it is no parent, but it leaves doubt. */
+  readonly adopted: boolean;
+}
+
+/**
+ * The live session that owns the calling harness session (T15649): the oldest one bound to
+ * the same provider id that is nobody's child and not proven gone. One the harness itself
+ * started comes before one it only adopted. An Agent-tool worker inherits that id, so a
+ * session it starts belongs under this one.
+ *
+ * @param cwd - Working directory for DB resolution.
+ * @param own - The caller's existing session: only an older one can own its harness. A child
+ *   whose parent ended yields to any session that is not a child, and to an older such child.
+ * @param leadName - With `own`: an ended parent's child under another name does not count.
+ * @returns The owner, or `null` when no other live session shares the provider id.
+ * @throws When the bindings cannot be read: an unknown owner is not the same as none.
+ * @task T15649
+ */
+export async function findHarnessOwner(
   cwd?: string,
-  own?: Pick<Session, 'id' | 'startedAt'>,
-): Promise<Session | null> {
+  own?: Pick<Session, 'id' | 'startedAt' | 'parentSessionId'>,
+  leadName?: string,
+): Promise<HarnessOwner | null> {
   const provider = splitTerminalKeys(resolveTerminalKeys()).provider?.key;
   if (!provider) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
-    let rows: Array<{ key: string; sessionId: string }>;
-    try {
-      const db = await getDb(scope.worktreeRoot);
-      rows = await db
-        .select({
-          key: sessionTerminalBindings.bindingKey,
-          sessionId: sessionTerminalBindings.sessionId,
-        })
-        .from(sessionTerminalBindings)
-        .where(
-          and(
-            // A human's session this harness only adopted is not the harness's own.
-            eq(sessionTerminalBindings.boundByProvider, true),
-            sql`instr(${sessionTerminalBindings.bindingKey}, ${provider}) > 0`,
-          ),
-        )
-        .all();
-    } catch (err) {
-      if (err instanceof Error && isMissingBindingSchema(err)) return null;
-      throw err;
-    }
+    const db = await getDb(scope.worktreeRoot);
+    const rows = await db
+      .select({
+        key: sessionTerminalBindings.bindingKey,
+        sessionId: sessionTerminalBindings.sessionId,
+        owned: sessionTerminalBindings.boundByProvider,
+      })
+      .from(sessionTerminalBindings)
+      .where(sql`instr(${sessionTerminalBindings.bindingKey}, ${provider}) > 0`)
+      .all();
     // The id may be the whole key or one `|` part of an agent, harness or session key.
-    const ids = new Set(
-      rows.filter((r) => `|${r.key}|`.includes(`|${provider}|`)).map((r) => r.sessionId),
-    );
-    let owner: Session | null = null;
-    for (const id of ids) {
+    const shared = rows.filter((r) => `|${r.key}|`.includes(`|${provider}|`));
+    let owner: HarnessOwner | null = null;
+    for (const id of new Set(shared.map((r) => r.sessionId))) {
       if (id === own?.id) continue;
       const session = await getSession(id, scope.worktreeRoot);
-      if (session?.status !== 'active' || isChildSession(session)) continue;
-      if (own && session.startedAt >= own.startedAt) continue;
-      if (owner && session.startedAt >= owner.startedAt) continue;
-      if (!(await isSessionProvenGone(id, scope.worktreeRoot))) owner = session;
+      if (session?.status !== 'active') continue;
+      if (isChildSession(session)) {
+        const name = session.agentHandle || session.agentIdentifier;
+        if (!own?.parentSessionId || (name && name !== leadName)) continue;
+        if (session.startedAt >= own.startedAt) continue;
+        if (session.spawnedBySessionId || (await hasLiveParent(session, scope.worktreeRoot)))
+          continue;
+      } else if (own && !own.parentSessionId && session.startedAt >= own.startedAt) continue;
+      const adopted = !shared.some((r) => r.sessionId === id && r.owned);
+      if (
+        owner &&
+        (owner.adopted === adopted
+          ? session.startedAt >= owner.session.startedAt
+          : adopted)
+      )
+        continue;
+      if (!(await isSessionProvenGone(id, scope.worktreeRoot))) owner = { session, adopted };
     }
     return owner;
   });
 }
 
 /**
- * Keep a harness session's owner findable (T15649). A child started in it takes over the
- * shared provider key, and ending that child deletes the row, so the owner gets a row of its
- * own. No caller resolves by this key; it goes when the owner ends.
+ * Whether the parent a session names is still live (T15649). One that names itself has an
+ * unknown parent, which counts as live for as long as the session does.
  *
- * @param ownerId - From {@link findHarnessParentSession}.
+ * @param session - The child.
  * @param cwd - Working directory for DB resolution.
+ * @returns `false` without a parent, or once it ended or is proven gone.
  * @task T15649
  */
-export async function keepHarnessOwner(ownerId: string, cwd?: string): Promise<void> {
-  const { provider } = splitTerminalKeys(resolveTerminalKeys());
-  if (!provider) return;
-  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  await worktreeScope.run(scope, async () => {
-    const db = await getDb(scope.worktreeRoot);
-    upsertBinding(db, { ...provider, key: `${provider.key}|session:${ownerId}` }, ownerId, true);
-  });
+export async function hasLiveParent(
+  session: Pick<Session, 'id' | 'parentSessionId'>,
+  cwd?: string,
+): Promise<boolean> {
+  const parent = session.parentSessionId;
+  return !!parent && (parent === session.id || !(await isSessionProvenGone(parent, cwd)));
 }
 
 /**
@@ -2178,7 +2216,8 @@ export async function sessionsHeldByBindings(
         sessionRows.some(
           (r) =>
             bindingProcess(r.bindingKey) === null &&
-            !judged.has(r.bindingKey) &&
+            // T15649: a kept owner row is judged as the provider key it came from.
+            !judged.has(r.bindingKey.replace(/\|session:[^|]*$/, '')) &&
             !(harnessRecorded && r.boundByProvider) &&
             !(worktreeJudged && r.keyKind === 'worktree'),
         )
