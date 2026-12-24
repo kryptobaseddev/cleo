@@ -51,12 +51,21 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
+  // A settled checkpoint PR keeps its record. It never counts as a checked handoff.
+  staleHandoff: z
+    .looseObject({
+      state: z.literal('stale'),
+      prNumber: z.number().int().positive(),
+      prState: z.enum(['merged', 'closed']),
+    })
+    .optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   openPrHeads: z
     .array(
       z.object({
         number: z.number().int().positive(),
         headRefOid: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+        linkedRoot: z.string().optional(),
       }),
     )
     .optional(),

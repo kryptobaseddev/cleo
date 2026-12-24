@@ -15,6 +15,7 @@ import type {
   ResumeLeadCheckpoint,
   ResumeLeadHandoff,
   ResumeProjectAnchors,
+  ResumeStaleHandoff,
   ResumeTaskHandoff,
 } from '@cleocode/contracts/resume.js';
 import { isSettledChild, TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
@@ -276,6 +277,84 @@ export async function remainingLeadHeads(
       return { ...head, linkedRoot };
     }),
   );
+}
+
+/**
+ * The saved PR handoff once its PR merged or closed (T15677). A live state decides. Without
+ * one, the newest stored link on the handoff's own root does.
+ *
+ * @param projectRoot - Project root.
+ * @param continuation - The declared continuation task.
+ * @param notes - The current note of each open root.
+ * @param observed - The PR's live state, when GitHub was read.
+ * @returns The kept record and the open PRs still linked to the roots, or undefined when
+ *   the note holds no PR handoff or its PR is not known to have settled.
+ */
+export async function settledLeadHandoff(
+  projectRoot: string,
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  observed: ActionPrStatus = 'unknown',
+): Promise<
+  | (ResumeStaleHandoff &
+      Required<Pick<ResumeStaleHandoff, 'handoff'>> & { openPrHeads: InspectableHead[] })
+  | undefined
+> {
+  const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
+  if (!parsed.success || 'kind' in parsed.data.leadHandoff || observed === 'verified-open') return;
+  const handoff = parsed.data.leadHandoff;
+  const { prNumber } = handoff;
+  // The merge can also close the root that held the link, so read it by name.
+  const ids = new Set([...notes.keys(), handoff.sourceTaskIds[1]]);
+  ids.delete(continuation);
+  const { latestPrLinks } = await import('../tasks/pr-link.js');
+  const links = await latestPrLinks(projectRoot, [...ids]);
+  const recorded = links.find(
+    (link) => link.prNumber === prNumber && link.taskId === handoff.sourceTaskIds[1],
+  )?.state;
+  const prState =
+    observed !== 'unknown'
+      ? observed
+      : recorded === 'MERGED'
+        ? 'merged'
+        : recorded === 'CLOSED'
+          ? 'closed'
+          : undefined;
+  if (!prState) return;
+  const openPrHeads = links
+    .flatMap(({ prNumber: number, headSha, state, taskId }) =>
+      state === 'OPEN' && headSha && number !== prNumber
+        ? [{ number, headRefOid: headSha, linkedRoot: taskId }]
+        : [],
+    )
+    .sort((a, b) => a.number - b.number);
+  return { state: 'stale', prNumber, prState, handoff, openPrHeads };
+}
+
+type InspectableHead = NonNullable<ResumeStaleHandoff['openPrHeads']>[number];
+
+/** Name the next linked open PR for inspection. Never transfers the saved action to it. */
+export function nextLinkedHead(heads: readonly InspectableHead[]): string {
+  const linked = heads.filter((head) => head.linkedRoot);
+  const [first] = linked;
+  if (!first) return 'Review holds and the live queue. No successor selected.';
+  const rank = linked.length > 1 ? ` (lowest of ${linked.length} linked open PRs)` : '';
+  return `Review holds, then inspect #${first.number} on ${first.linkedRoot}${rank}.`;
+}
+
+/** Remaining heads kept on a preview. The lead board lists them all. */
+const PREVIEW_HEADS = 5;
+
+function previewHeads(heads: readonly InspectableHead[]) {
+  const ordered = [
+    ...heads.filter((head) => head.linkedRoot),
+    ...heads.filter((head) => !head.linkedRoot),
+  ];
+  return {
+    openPrHeads: ordered.slice(0, PREVIEW_HEADS),
+    ...(heads.length > PREVIEW_HEADS && { openPrCount: heads.length }),
+    next: nextLinkedHead(heads),
+  };
 }
 
 function targetFix(pr?: number) {
@@ -555,6 +634,12 @@ function actionNumber(text?: string | null): number | undefined {
 
 const unavailableCheckpoint = 'Saved checkpoint unavailable. Check the latest sources.';
 
+const UNVERIFIED = 'Unverified ';
+
+function staleLabel({ prNumber, prState }: Pick<ResumeStaleHandoff, 'prNumber' | 'prState'>) {
+  return `Stale, do not run: PR #${prNumber} ${prState}`;
+}
+
 /** Show a saved checkpoint only after checking its local sources. No remote or role checks here. */
 export async function leadCheckpointPreview(
   projectRoot: string,
@@ -569,15 +654,29 @@ export async function leadCheckpointPreview(
   if (!value || typeof value !== 'object' || !('leadHandoff' in value)) return;
   if (!sources) return historical;
   const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
-  if (!checked.success) return historical;
-  const { blockers, savedNextAction } = checked.data;
+  // A refreshed link can already record the merge without a live read.
+  const settled = checked.success
+    ? undefined
+    : await settledLeadHandoff(projectRoot, taskId, sources.notes);
+  const saved = checked.success ? checked.data : settled?.handoff;
+  if (!saved) return historical;
+  const { blockers, savedNextAction } = saved;
   const target =
-    'kind' in checked.data
-      ? `task ${checked.data.sourceTaskIds[1]} (${checked.data.taskStatus})`
-      : `PR #${checked.data.prNumber}`;
+    'kind' in saved
+      ? `task ${saved.sourceTaskIds[1]} (${saved.taskStatus})`
+      : `PR #${saved.prNumber}`;
   const count = blockers.length;
+  const label = settled ? staleLabel(settled) : `${UNVERIFIED}${target}`;
   const preview = {
-    text: `Unverified ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    text: `${label}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    ...(settled && {
+      staleHandoff: {
+        state: settled.state,
+        prNumber: settled.prNumber,
+        prState: settled.prState,
+        ...previewHeads(settled.openPrHeads),
+      },
+    }),
     lead: {
       cli: 'cleo session board --lead',
       mcp: 'cleo_session_board',
@@ -593,7 +692,7 @@ export async function leadCheckpointPreview(
   const text = preview.text + ' Saved action: ' + savedNextAction;
   return fits(text) &&
     !savedNextAction.endsWith('…') &&
-    !checkpointConflict(savedNextAction, 'kind' in checked.data ? undefined : checked.data.prNumber)
+    !checkpointConflict(savedNextAction, 'kind' in saved ? undefined : saved.prNumber)
     ? { ...withHolds, text }
     : withHolds;
 }
@@ -614,7 +713,7 @@ type SavedAction = {
 
 type ActionPreview = Pick<
   NonNullable<NonNullable<ResumeProjectAnchors['continuation']>['latestNote']>,
-  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers'
+  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers' | 'staleHandoff'
 >;
 
 /** Annotate only these fresh projections, never the stored rows. One request, no bodies. */
@@ -628,7 +727,7 @@ export async function checkSavedActions(
     row.actionPrStatus = 'unknown';
     if (id) targets.set(row, id);
   };
-  if (preview) add(preview, leadActionNumber(preview.text));
+  if (preview) add(preview, preview.staleHandoff?.prNumber ?? leadActionNumber(preview.text));
   for (const row of rows) {
     const actions = row.continuation?.nextActions;
     if (row.nextAction || actions?.length)
@@ -641,14 +740,36 @@ export async function checkSavedActions(
   if (!ids.length) return;
   const live = await readLeadPrHeads(root, ids, false);
   for (const [row, id] of targets) row.actionPrStatus = live?.states[id] ?? 'unknown';
-  if (
-    preview?.lead &&
-    (preview.actionPrStatus === 'merged' || preview.actionPrStatus === 'closed')
-  ) {
-    delete preview.lead;
-    delete preview.reportedBlockers;
-    preview.text = unavailableCheckpoint;
-  }
+  if (preview?.lead && (preview.actionPrStatus === 'merged' || preview.actionPrStatus === 'closed'))
+    await labelStalePreview(root, preview, targets.get(preview), preview.actionPrStatus);
+}
+
+/** Keep the saved action and holds of a settled PR, labelled, beside what is still open. */
+async function labelStalePreview(
+  root: string,
+  preview: ActionPreview,
+  prNumber: number | undefined,
+  prState: ResumeStaleHandoff['prState'],
+) {
+  if (!prNumber) return;
+  const stale = { state: 'stale' as const, prNumber, prState };
+  if (preview.text.startsWith(UNVERIFIED))
+    preview.text = preview.text.replace(`${UNVERIFIED}PR #${prNumber}`, () => staleLabel(stale));
+  // Reuse the lead board, so every surface reports one queue comparison and one cursor.
+  // This read says nothing about the incumbent, so it never waits for the mailbox.
+  const { readResumeLead } = await import('./resume-board.js');
+  const board = await readResumeLead(root, false, true);
+  preview.staleHandoff = {
+    ...preview.staleHandoff,
+    ...stale,
+    ...(board.prCheck.state === 'live' && {
+      savedQueue: board.prCheck.savedQueue,
+      ...('openPrHeads' in board && board.openPrHeads
+        ? previewHeads(board.openPrHeads)
+        : { openPrCount: board.prCheck.open }),
+      ...(board.recheckCursor && { recheckCursor: board.recheckCursor }),
+    }),
+  };
 }
 
 const actionState = z.object({ number, state: z.enum(['OPEN', 'MERGED', 'CLOSED']) }).nullable();

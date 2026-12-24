@@ -1318,9 +1318,14 @@ describe('project anchors beyond recent sessions', () => {
           const board = await inspect();
           expect(board).toMatchObject({
             actionPrStatus: 'merged',
-            recheckCursor: null,
+            recheckCursor: expect.stringMatching(/^lead\./),
             prCheck: { savedQueue: 'differs' },
-            historicalBlockers: saved.blockers,
+            staleHandoff: {
+              state: 'stale',
+              prNumber: 430,
+              prState: 'merged',
+              handoff: { savedNextAction: saved.savedNextAction, blockers: saved.blockers },
+            },
             openPrHeads: [{ ...next, linkedRoot: 'T9002' }],
             leadTransfer: { next: expect.stringContaining('inspect #431 on T9002') },
           });
@@ -1334,8 +1339,9 @@ describe('project anchors beyond recent sessions', () => {
           ).not.toContain('inspect #');
           await updateLinks('d'.repeat(40));
           const stale = await inspect();
-          expect(stale.leadTransfer.next).not.toContain('inspect #');
-          expect(stale).not.toHaveProperty('historicalBlockers');
+          // A PR updated just before its merge keeps the record too (T15677).
+          expect(stale.leadTransfer.next).toContain('inspect #431 on T9002');
+          expect(stale.staleHandoff?.handoff?.blockers).toEqual(saved.blockers);
           expect(stale.recheckCursor).toBeTruthy();
         } finally {
           gh.mockRestore();
@@ -1369,7 +1375,9 @@ describe('project anchors beyond recent sessions', () => {
           expect(board.leadTransfer.authorized).toBe(false);
           expect(board.handoff.success).toBe(false);
           expect(board.handoff).not.toHaveProperty('data');
-          expect(board.recheckCursor).toBeNull();
+          // An incomplete listing still yields no cursor.
+          if (more) expect(board.recheckCursor).toBeNull();
+          else expect(board.recheckCursor).toBeTruthy();
           expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
           return board;
         };
@@ -1392,7 +1400,7 @@ describe('project anchors beyond recent sessions', () => {
           expect(one).toMatchObject({
             actionPrStatus: 'merged',
             openPrHeads: [{ ...nodes[0], linkedRoot: 'T9002' }],
-            historicalBlockers: saved.blockers,
+            staleHandoff: { prNumber: 430, handoff: { blockers: saved.blockers } },
             leadTransfer: {
               next: expect.stringContaining('inspect #431 on T9002'),
               reviewHoldsOn: ['T9001', 'T9002'],
@@ -1405,7 +1413,7 @@ describe('project anchors beyond recent sessions', () => {
           expect(several).toMatchObject({
             openPrHeads: [{ ...nodes[0], linkedRoot: 'T9002' }, nodes[1]],
           });
-          expect(several.leadTransfer.next).not.toContain('inspect #');
+          expect(several.leadTransfer.next).toContain('inspect #431 on T9002');
           nodes.pop();
           nodes[0]!.headRefOid = head;
           expect((await inspect()).leadTransfer.next).not.toContain('inspect #');
@@ -1424,6 +1432,143 @@ describe('project anchors beyond recent sessions', () => {
           });
           expect(large).not.toHaveProperty('openPrHeads');
           expect(large.roots[0]?.note).toContain(saved.blockers[1]);
+        } finally {
+          gh.mockRestore();
+        }
+      });
+
+      it('T15677 keeps the typed handoff readable on board, resume and briefing after its PR merges', async () => {
+        const { computeBriefing } = await import('../briefing.js');
+        const { refreshPrLinks } = await import('../../tasks/pr-link.js');
+        const train = await import('../../tasks/merge-train.js');
+        const live = [431, 433].map((number) => ({
+          number,
+          headRefOid: String(number % 10).repeat(40),
+        }));
+        let state = 'OPEN';
+        const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async (args) => {
+          const nodes = state === 'OPEN' ? [{ number: 430, headRefOid: head }, ...live] : live;
+          return JSON.stringify({
+            data: {
+              repository: {
+                id: 'repo',
+                ...(args.join(' ').includes('p430:') && { p430: { number: 430, state } }),
+                ...(args.join(' ').includes('pullRequests(') && {
+                  pullRequests: {
+                    totalCount: nodes.length,
+                    nodes,
+                    pageInfo: { hasNextPage: false },
+                  },
+                }),
+              },
+            },
+          });
+        });
+        const surfaces = async (prs: boolean) => {
+          const resume = await computeResumeBoard(root, {
+            mbx: false,
+            prs,
+            readMergeQueue: async () => ({ available: true, prs: [] }),
+          });
+          const briefing = await computeBriefing(root, { prs });
+          return [resume.summary, briefing.resume].map(
+            (summary) => summary?.projectAnchors.continuation?.latestNote,
+          );
+        };
+        const heads = live.map((row) => ({ ...row, linkedRoot: 'T9002' }));
+        const next = expect.stringContaining('inspect #431 on T9002 (lowest of 2 linked open PRs)');
+        const notes = () =>
+          getNativeTasksDb(root)!
+            .prepare("SELECT notes_json FROM tasks_tasks WHERE id = 'T9001'")
+            .get()?.notes_json;
+        try {
+          note('T9002', 'Separate owner hold');
+          await link();
+          for (const { number, headRefOid } of live)
+            await linkTaskPr(
+              root,
+              { taskId: 'T9002', prNumber: number },
+              { readPr: async () => ({ headSha: headRefOid, state: 'OPEN', ciState: 'success' }) },
+            );
+          const { updateTask } = await import('../../tasks/update.js');
+          await updateTask(
+            {
+              taskId: 'T9001',
+              notes: 'Merge when green',
+              checkpointPr: 430,
+              checkpointBlockers: ['Hold'],
+            },
+            root,
+          );
+          const before = await readResumeLead(root, false, true);
+          expect(before).toMatchObject({
+            handoff: { success: true },
+            prCheck: { savedQueue: 'matches' },
+          });
+          expect(before.staleHandoff).toBeUndefined();
+          const saved = before.handoff.success ? before.handoff.data : undefined;
+          const stored = notes();
+
+          // The branch was updated right before the merge, so the link moves to a new head.
+          state = 'MERGED';
+          const unrefreshed = await readResumeLead(root, false, true);
+          await refreshPrLinks(root, ['T9002'], {
+            readPr: async (_root, number) =>
+              number === 430
+                ? { headSha: 'd'.repeat(40), state: 'MERGED', ciState: 'success' }
+                : {
+                    headSha: String(number % 10).repeat(40),
+                    state: 'OPEN',
+                    ciState: 'success',
+                  },
+          });
+          for (const board of [unrefreshed, await readResumeLead(root, false, true)]) {
+            expect(board).toMatchObject({
+              handoff: { success: false },
+              staleHandoff: { state: 'stale', prNumber: 430, prState: 'merged', handoff: saved },
+              openPrHeads: heads,
+              prCheck: { state: 'live', savedQueue: 'differs' },
+              recheckCursor: expect.stringMatching(/^lead\./),
+              leadTransfer: { authorized: false, next },
+            });
+          }
+          // Without a GitHub read the refreshed link alone marks it.
+          expect(await readResumeLead(root, false)).toMatchObject({
+            staleHandoff: { prState: 'merged', handoff: saved, openPrHeads: heads },
+            recheckCursor: expect.stringMatching(/^lead\./),
+            leadTransfer: { next },
+          });
+          for (const prs of [false, true])
+            for (const latest of await surfaces(prs)) {
+              expect(latest).toMatchObject({
+                text: expect.stringMatching(
+                  /^Stale, do not run: PR #430 merged.*Merge when green$/,
+                ),
+                reportedBlockers: ['Hold'],
+                staleHandoff: {
+                  state: 'stale',
+                  prNumber: 430,
+                  prState: 'merged',
+                  openPrHeads: heads,
+                  next,
+                  ...(prs && {
+                    savedQueue: 'differs',
+                    recheckCursor: expect.stringMatching(/^lead\./),
+                  }),
+                },
+              });
+              expect(latest?.lead).toBeDefined();
+            }
+          // An unreadable GitHub leaves no cursor, but the label and the note stay.
+          gh.mockRejectedValueOnce(new Error('offline'));
+          const offline = await readResumeLead(root, false, true);
+          expect(offline).toMatchObject({
+            recheckCursor: null,
+            staleHandoff: { state: 'stale', prNumber: 430, prState: 'merged' },
+          });
+          expect(offline.roots[0]?.note).toContain('Merge when green');
+          // Every read left the record, and its checkpoint PR, exactly as saved.
+          expect(notes()).toBe(stored);
         } finally {
           gh.mockRestore();
         }
@@ -2035,8 +2180,12 @@ describe('project anchors beyond recent sessions', () => {
         for (const nodes of [[], [second]]) {
           feed(nodes);
           const conflict = await live();
-          expect(conflict.prCheck).toMatchObject({ state: 'live', headsOmitted: true });
-          expect(conflict).not.toHaveProperty('openPrHeads');
+          // A closed target keeps its record and every remaining head too (T15677).
+          expect(conflict).toMatchObject({
+            prCheck: { state: 'live', open: nodes.length },
+            openPrHeads: nodes,
+            staleHandoff: { prNumber: 430, prState: 'closed', handoff: saved },
+          });
           expect(conflict.handoff).toMatchObject({ success: false });
           expect(conflict.handoff).not.toHaveProperty('data');
           expect(conflict.recheckCursor).not.toBe(first.recheckCursor);
@@ -2432,9 +2581,8 @@ describe('project anchors beyond recent sessions', () => {
       );
     };
 
-    const expectHistorical = async (status?: 'closed' | 'merged') => {
-      for (const latest of await previews(!!status)) {
-        if (status) expect(latest?.actionPrStatus).toBe(status);
+    const expectHistorical = async () => {
+      for (const latest of await previews()) {
         expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
         expect(latest?.fetch.mcp).toContain('cleo_tasks_show');
         expect(latest?.lead).toBeUndefined();
@@ -2685,7 +2833,7 @@ describe('project anchors beyond recent sessions', () => {
     it.each([
       'closed',
       'merged',
-    ] as const)('T15502 retains only a pinned source when the explicit PR read reports %s', async (status) => {
+    ] as const)('T15502 labels the saved action stale when the explicit PR read reports %s', async (status) => {
       const train = await import('../../tasks/merge-train.js');
       const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
         JSON.stringify({
@@ -2696,8 +2844,18 @@ describe('project anchors beyond recent sessions', () => {
       );
       try {
         continuation({ savedNextAction: 'Check receipt', blockers: ['Hold'] });
-        await expectHistorical(status);
-        expect(gh).toHaveBeenCalledTimes(2);
+        // Labelled, never blanked (T15677). An incomplete listing adds no heads or cursor.
+        for (const latest of await previews(true)) {
+          expect(latest).toMatchObject({
+            actionPrStatus: status,
+            text: `Stale, do not run: PR #430 ${status}, 1 blocker. Saved action: Check receipt`,
+            reportedBlockers: ['Hold'],
+            staleHandoff: { state: 'stale', prNumber: 430, prState: status },
+          });
+          expect(latest?.staleHandoff).not.toHaveProperty('recheckCursor');
+        }
+        // One batched state read and one lead read per surface.
+        expect(gh).toHaveBeenCalledTimes(4);
         expect((await read()).handoff.success).toBe(true);
       } finally {
         gh.mockRestore();
