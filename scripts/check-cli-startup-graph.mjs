@@ -343,15 +343,15 @@ export const PROBES = Object.freeze([
   },
   {
     // T15646: a bare `cleo resume` prints the typed lead handoff. The field read
-    // exits non-zero if it falls back to the board. Budget from the first CI run.
+    // exits non-zero if it falls back to the board. ~510 modules, 153 MB on ubuntu-latest.
     name: 'resume-lead',
     args: ['resume', '--no-prs', '--no-mbx', '--field', '/data/savedNextAction'],
     needsProject: true,
     seedLeadHandoff: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 700,
-    maxRssMb: 240,
+    maxModules: 560,
+    maxRssMb: 200,
   },
   {
     name: 'next',
