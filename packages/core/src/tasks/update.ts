@@ -365,7 +365,9 @@ export async function updateTask(
     : options.notes === undefined
       ? []
       : [options.notes];
+  // The checkpoint validator names the eligible roots and the offending field.
   if (
+    !checkpoint &&
     options.notes !== undefined &&
     (!notes.length || notes.some((note) => typeof note !== 'string' || !note.trim()))
   ) {
