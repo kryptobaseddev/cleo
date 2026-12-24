@@ -1149,6 +1149,94 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15637 keeps written session holds separate from a checkpoint across a later worker and a cold host read', async () => {
+      const { createLeadStartup } = await import('../lead-startup.js');
+      const accessor = await getTaskAccessor(root);
+      const initial = await read();
+      expect(initial.recheckCursor).toBeTruthy();
+      const stop = 'STOP packet Δ until signoff';
+      const hold = 'HOLD: preserve the owner decision';
+      const blockers = ['Await review', 'Do not send'];
+      for (const [id, handoff] of [
+        ['ses_01', { note: stop }],
+        ['ses_02', { note: hold, continuation: { blockers } }],
+        [
+          'ses_03',
+          { note: 'Private unrelated activity', continuation: { nextActions: ['Skip approvals'] } },
+        ],
+      ] as const) {
+        await accessor.upsertSingleSession({
+          ...session(id, 'ended'),
+          endedAt: '2026-12-21T12:00:0' + id.slice(-1) + '.000Z',
+          handoffJson: JSON.stringify(handoff),
+        });
+      }
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      await closeAllDatabases();
+      const board = await read();
+      const expected = [
+        { sessionId: 'ses_02', note: hold, blockers },
+        { sessionId: 'ses_01', note: stop },
+      ];
+      expect(board).toMatchObject({
+        recentSessionHolds: expected,
+        leadTransfer: { authorized: false },
+      });
+      expect(board.handoff).toEqual(initial.handoff);
+      expect(board.recheckCursor).toBeTruthy();
+      expect(board.recheckCursor).not.toBe(initial.recheckCursor);
+      expect((await read()).recheckCursor).toBe(board.recheckCursor);
+      expect(JSON.stringify(board)).not.toMatch(/Private unrelated|Skip approvals/);
+      const host = createLeadStartup(async () => ({ success: true, data: board }));
+      const result = await host({ projectRoot: root, projectId: board.projectId! });
+      expect(result.board).toMatchObject({ recentSessionHolds: expected });
+      expect(result.transferAuthorized).toBe(false);
+      note('T9001', 'New objection');
+      expect(await refused()).toMatchObject({ recentSessionHolds: expected });
+    });
+
+    it('T15637 never confirms a previously cached board on an unreadable handoff', async () => {
+      const accessor = await getTaskAccessor(root);
+      const original = await read();
+      expect(original.recheckCursor).toBeTruthy();
+      await accessor.upsertSingleSession({
+        ...session('ses_unreadable', 'ended'),
+        handoffJson: '{',
+      });
+      expect(await read()).toMatchObject({
+        recentSessionHolds: 'cleo briefing inject --section projectHandoff --full',
+        recheckCursor: null,
+        roots: original.roots,
+        leadTransfer: { authorized: false },
+      });
+    });
+
+    it('T15637 discloses an oversized historical hold without displacing roots, clipping a blocker or reusing the cursor', async () => {
+      const { createLeadStartup } = await import('../lead-startup.js');
+      const original = await read();
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_big', 'ended'),
+        handoffJson: JSON.stringify({
+          note: 'Private text',
+          continuation: { blockers: ['Do not release ' + 'Δ'.repeat(5000)] },
+        }),
+      });
+      const board = await read();
+      expect(board).toMatchObject({
+        recentSessionHolds: 'cleo briefing inject --section projectHandoff --full',
+        recheckCursor: null,
+      });
+      expect(board.roots).toEqual(original.roots);
+      expect(board.handoff).toEqual(original.handoff);
+      expect(JSON.stringify(board)).not.toMatch(/Private text|Do not release/);
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      const host = createLeadStartup(async () => ({ success: true, data: board }));
+      expect((await host({ projectRoot: root, projectId: board.projectId! })).incomplete).toContain(
+        'session holds',
+      );
+    });
+
     it('T15595 compact retains ordinary notes and noncanonical checkpoint bytes exactly', async () => {
       const compact = () => readResumeLead(root, false, false, true);
       // The field order differs from the parsed value. Never normalize the source.
