@@ -1,0 +1,749 @@
+/**
+ * Memory supersede-repair jobs in `cleo doctor knowledge` (T15660).
+ *
+ * Covers:
+ * - AC1: dry run, receipt and rollback through the durable knowledge-repair lifecycle
+ * - AC2: structural link defects (D11208) repaired automatically; the intact D11157 link
+ *   removed only on a sourced review and then not proposed again; declared pairs listed
+ * - AC3: wording never changes a link: low-overlap, similarity-only and extractor-inferred
+ *   pairs are listed with `proposedAction: null`
+ * - AC4: session summaries that say nothing merged with a receipt and exact rollback, and
+ *   summaries with content of their own kept
+ */
+
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { KnowledgeRepairProposal } from '@cleocode/contracts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { removeTempDirSync } from '../../__tests__/test-cleanup.js';
+import { memoryDecisionStore } from '../../memory/engine-compat.js';
+import {
+  decodeObservationMergeLinks,
+  encodeObservationMergeLinks,
+  scanBrokenDecisionLinks,
+  scanDeclaredDecisionReplacements,
+  scanQuestionableDecisionLinks,
+  scanSimilarityOnlyDecisionPairs,
+} from '../../memory/supersede-repair.js';
+import { generateProjectHash } from '../../nexus/hash.js';
+import { getBrainAccessor } from '../../store/memory-accessor.js';
+import { getBrainDb, getBrainNativeDb } from '../../store/memory-sqlite.js';
+import { getNexusDb } from '../../store/nexus-sqlite.js';
+import { closeAllDatabases, getDb } from '../../store/sqlite.js';
+import {
+  applyPreparedKnowledgeRepair,
+  createKnowledgeRepairInvocation,
+  inspectPreparedKnowledgeRepair,
+  prepareKnowledgeRepair,
+  prepareKnowledgeRollback,
+  runKnowledgeDoctor,
+} from '../knowledge.js';
+
+let root: string;
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function insertDecision(
+  id: string,
+  decision: string,
+  rationale: string,
+  opts: {
+    supersededBy?: string | null;
+    supersedes?: string | null;
+    invalidAt?: string | null;
+    confirmationState?: 'proposed' | 'accepted' | 'superseded';
+    outcome?: string;
+  } = {},
+): void {
+  const db = getBrainNativeDb(root);
+  if (!db) throw new Error('Missing fixture database');
+  db.prepare(
+    `INSERT INTO main.brain_decisions
+       (id, type, decision, rationale, confidence, superseded_by, supersedes, invalid_at, confirmation_state, outcome)
+     VALUES (?, 'architecture', ?, ?, 'high', ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    decision,
+    rationale,
+    opts.supersededBy ?? null,
+    opts.supersedes ?? null,
+    opts.invalidAt ?? null,
+    opts.confirmationState ?? 'accepted',
+    opts.outcome ?? 'pending',
+  );
+}
+
+function insertObservation(
+  id: string,
+  title: string,
+  narrative: string,
+  opts: {
+    type?: string;
+    verified?: number;
+    citationCount?: number;
+    createdAt?: string;
+    updatedAt?: string | null;
+  } = {},
+): void {
+  const db = getBrainNativeDb(root);
+  if (!db) throw new Error('Missing fixture database');
+  db.prepare(
+    `INSERT INTO main.brain_observations
+       (id, type, title, narrative, verified, citation_count, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    opts.type ?? 'session-summary',
+    title,
+    narrative,
+    opts.verified ?? 1,
+    opts.citationCount ?? 0,
+    opts.createdAt ?? '2026-12-15 07:56:39',
+    opts.updatedAt ?? null,
+  );
+}
+
+/** Complete decision rows, for exact before and after comparisons. */
+function decisionRows() {
+  return getBrainNativeDb(root)!.prepare('SELECT * FROM main.brain_decisions ORDER BY id').all();
+}
+
+/** Current supersession columns of one decision. */
+function links(id: string) {
+  return getBrainNativeDb(root)!
+    .prepare(
+      'SELECT superseded_by, supersedes, invalid_at, outcome, confirmation_state FROM main.brain_decisions WHERE id = ?',
+    )
+    .get(id);
+}
+
+const assess = () => runKnowledgeDoctor(root, { dryRun: true, budgetMs: 10000 });
+
+/** Prepare and apply one proposal through the durable job. */
+async function applyJob(proposal: KnowledgeRepairProposal) {
+  const ctx = await createKnowledgeRepairInvocation(
+    root,
+    'supersede-repair-worker',
+    proposal.id,
+    Date.now() + 10000,
+  );
+  try {
+    const prepared = await prepareKnowledgeRepair(ctx, proposal);
+    return {
+      jobId: prepared.jobId,
+      receipt: await applyPreparedKnowledgeRepair(ctx, prepared.jobId),
+    };
+  } finally {
+    ctx.close();
+  }
+}
+
+/** Roll one receipt back through the durable job. */
+async function rollbackJob(receiptId: string, id: string) {
+  const ctx = await createKnowledgeRepairInvocation(
+    root,
+    'supersede-repair-worker',
+    id,
+    Date.now() + 10000,
+  );
+  try {
+    const prepared = await prepareKnowledgeRollback(ctx, receiptId);
+    return await applyPreparedKnowledgeRepair(ctx, prepared.jobId);
+  } finally {
+    ctx.close();
+  }
+}
+
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), 'cleo-supersede-repair-'));
+  mkdirSync(join(root, '.cleo'));
+  vi.stubEnv('CLEO_ROOT', root);
+  vi.stubEnv('CLEO_DIR', join(root, '.cleo'));
+  vi.stubEnv('CLEO_HOME', join(root, 'home'));
+  writeFileSync(
+    join(root, '.cleo/project-info.json'),
+    JSON.stringify({
+      projectId: 'supersede-repair-test',
+      projectHash: generateProjectHash(root),
+      projectRoot: root,
+    }),
+  );
+  await getDb(root);
+  await getBrainDb(root);
+  await getNexusDb(root);
+});
+
+afterEach(async () => {
+  await closeAllDatabases();
+  vi.unstubAllEnvs();
+  removeTempDirSync(root);
+});
+
+describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () => {
+  /** The D11157 link as the cleocode store holds it: D11159 only narrows D11157. */
+  function insertNarrowedPair() {
+    insertDecision(
+      'D11159',
+      "System One integration enforces a monthly spend ceiling with console key limits, keeps decide CLI naming, and splits stale skill verdicts from generative findings (narrows D11157's routing).",
+      'Owner answers for System One integration.',
+    );
+    insertDecision(
+      'D11157',
+      'Skills curation policy defines six core skills, eleven on-demand skills, two internal skills, retires legacy lookup skills, and rejects drift trailers on core skills.',
+      'Owner answers for skills curation.',
+      { supersededBy: 'D11159', invalidAt: '2026-09-28 22:21:02', outcome: 'superseded' },
+    );
+    getBrainNativeDb(root)!
+      .prepare("UPDATE main.brain_decisions SET supersedes = 'D11157' WHERE id = 'D11159'")
+      .run();
+  }
+
+  it('repairs only structural link defects, once, with a receipt and an exact rollback', async () => {
+    insertDecision(
+      'D11208',
+      'Deploy evidence trusts only a live probe.',
+      'Supersedes D11208, which wrongly recorded the owner as decider.',
+      { supersededBy: 'D11208', invalidAt: '2026-10-28 03:33:01', outcome: 'superseded' },
+    );
+    // The predecessor records its successor, which lacks the backlink.
+    insertDecision('D11189', 'Quarantine applies at the updated counts.', 'Recount.');
+    insertDecision('D11182', 'Quarantine applies at the first counts.', 'First count.', {
+      supersededBy: 'D11189',
+      invalidAt: '2026-10-25 04:14:20',
+    });
+    insertNarrowedPair();
+    const before = decisionRows();
+
+    const dryRun = await assess();
+    expect(dryRun.receipts).toEqual([]);
+    expect(decisionRows()).toEqual(before);
+    expect(dryRun.proposals.map((proposal) => proposal.action)).toMatchObject([
+      {
+        operation: 'knowledge.repair-supersede-links',
+        arguments: { decisionIds: ['D11189', 'D11208'] },
+      },
+    ]);
+
+    const { jobId, receipt } = await applyJob(dryRun.proposals[0]!);
+    expect(receipt.state).toBe('repaired');
+    expect(links('D11208')).toEqual({
+      superseded_by: null,
+      supersedes: null,
+      invalid_at: null,
+      outcome: 'pending',
+      confirmation_state: 'accepted',
+    });
+    expect(links('D11189')).toMatchObject({ supersedes: 'D11182', superseded_by: null });
+    expect(links('D11182')).toMatchObject({ superseded_by: 'D11189', outcome: 'pending' });
+    // Narrowing wording is not a structural defect, so the link stays.
+    expect(links('D11157')).toMatchObject({ superseded_by: 'D11159', outcome: 'superseded' });
+
+    // The second run has nothing left to repair.
+    const repaired = decisionRows();
+    const second = await runKnowledgeDoctor(root, { fix: true, budgetMs: 10000 });
+    expect(second.proposals).toEqual([]);
+    expect(second.receipts).toEqual([]);
+    expect(decisionRows()).toEqual(repaired);
+
+    const rolledBack = await rollbackJob(receipt.id, 'rollback-broken-links');
+    expect(rolledBack.execution?.rollback?.receiptId).toBe(receipt.id);
+    expect(decisionRows()).toEqual(before);
+
+    const inspectCtx = await createKnowledgeRepairInvocation(
+      root,
+      'supersede-repair-worker',
+      receipt.id,
+      Date.now() + 10000,
+    );
+    try {
+      const inspected = await inspectPreparedKnowledgeRepair(inspectCtx, jobId);
+      expect(inspected.receipt?.id).toBe(receipt.id);
+      expect(inspected.rollbackReceipt?.id).toBe('rollback-broken-links');
+    } finally {
+      inspectCtx.close();
+    }
+  });
+
+  it('restores the outcome when --rollback undoes --fix', async () => {
+    insertDecision('D1', 'Probe the deployed commit.', 'Self-linked by mistake.', {
+      supersededBy: 'D1',
+      invalidAt: '2026-10-28 03:33:01',
+      outcome: 'superseded',
+    });
+    const before = decisionRows();
+    const fixed = await runKnowledgeDoctor(root, { fix: true, budgetMs: 10000 });
+    expect(links('D1')).toMatchObject({ superseded_by: null, outcome: 'pending' });
+    await runKnowledgeDoctor(root, { rollback: fixed.receipts[0]!.id, budgetMs: 10000 });
+    expect(decisionRows()).toEqual(before);
+  });
+
+  it('keeps a real replacement that shares few words with the old decision through --fix', async () => {
+    const store = async (params: { decision: string; supersedes?: string }) => {
+      const result = await memoryDecisionStore(
+        {
+          rationale: 'Owner answer.',
+          confirmationState: 'accepted',
+          decidedBy: 'owner',
+          ...params,
+        },
+        root,
+      );
+      expect(result.error).toBeUndefined();
+      return (result.data as { id: string }).id;
+    };
+    const old = await store({
+      decision:
+        'Nightly builds publish canary packages through Jenkins agents hosted inside the Frankfurt datacenter.',
+    });
+    const successor = await store({
+      decision:
+        'GitHub Actions runners produce every prerelease artifact after merge, using provenance attestations and trusted publishing.',
+      supersedes: old,
+    });
+    const before = decisionRows();
+
+    const fixed = await runKnowledgeDoctor(root, { fix: true, budgetMs: 10000 });
+
+    expect(fixed.proposals).toEqual([]);
+    expect(fixed.receipts).toEqual([]);
+    expect(decisionRows()).toEqual(before);
+    expect(links(old)).toMatchObject({ superseded_by: successor });
+    expect(
+      fixed.health.findings.find(
+        (finding) => finding.id === `supersede-questionable-link:${old}:${successor}`,
+      ),
+    ).toMatchObject({
+      repairClass: 'agent-resolvable',
+      state: 'unresolved',
+      proposedAction: null,
+    });
+  });
+
+  it('removes an intact link only on a sourced review, and does not propose the pair again', async () => {
+    insertNarrowedPair();
+    const before = decisionRows();
+    const report = await assess();
+    expect(report.proposals).toEqual([]);
+    expect(
+      report.health.findings.find(
+        (finding) => finding.id === 'supersede-questionable-link:D11157:D11159',
+      )?.proposedAction,
+    ).toBeNull();
+
+    const { projectId, assessedRevision } = report.health.coverage;
+    const [previous, successor] = ['D11157', 'D11159'].map((id) =>
+      String(before.find((row) => row.id === id)?.decision),
+    ) as [string, string];
+    const statement = "narrows D11157's routing";
+    const proposal: KnowledgeRepairProposal = {
+      id: 'agent-release-d11157-d11159',
+      findingId: 'supersede-questionable-link:D11157:D11159',
+      projectId,
+      expectedRevision: assessedRevision,
+      expectedStateHash: report.stateHash,
+      action: {
+        operation: 'knowledge.repair-supersede-links',
+        arguments: {
+          previousId: 'D11157',
+          successorId: 'D11159',
+          authorityResolution: 'caller-reviewed',
+          scope: projectId,
+          previousContentHash: sha256(previous),
+          successorContentHash: sha256(successor),
+          sourceId: 'D11159',
+          sourcePolicyStatement: statement,
+          rationale: 'D11159 narrows one clause; the curation policy still holds.',
+        },
+        prerequisites: [],
+      },
+      evidence: [
+        {
+          id: 'D11159',
+          projectId,
+          source: 'memory',
+          revision: assessedRevision,
+          precision: 'record',
+          contentHash: sha256(successor),
+          excerpt: statement,
+        },
+      ],
+    };
+
+    // Naming the row without a source, or a link without a rationale, is refused.
+    const unsourced: KnowledgeRepairProposal['action']['arguments'][] = [
+      { decisionIds: ['D11157'] },
+      { ...proposal.action.arguments, rationale: '' },
+    ];
+    for (const args of unsourced) {
+      await expect(
+        runKnowledgeDoctor(root, {
+          proposal: { ...proposal, action: { ...proposal.action, arguments: args } },
+          budgetMs: 10000,
+        }),
+      ).rejects.toMatchObject({ code: 'E_REPAIR_SOURCE' });
+    }
+    expect(decisionRows()).toEqual(before);
+
+    const { receipt } = await applyJob(proposal);
+    expect(links('D11157')).toMatchObject({
+      superseded_by: null,
+      invalid_at: null,
+      outcome: 'pending',
+    });
+    expect(links('D11159')).toMatchObject({ supersedes: null });
+
+    // The reviewed pair is settled: neither listed nor proposed, and --fix is a no-op.
+    const released = decisionRows();
+    const second = await runKnowledgeDoctor(root, { fix: true, budgetMs: 10000 });
+    expect(second.receipts).toEqual([]);
+    expect(
+      second.health.findings.filter((finding) => finding.affectedRecordIds.includes('D11157')),
+    ).toEqual([]);
+    expect(decisionRows()).toEqual(released);
+
+    await rollbackJob(receipt.id, 'rollback-release');
+    expect(decisionRows()).toEqual(before);
+    expect((await assess()).health.findings.map((finding) => finding.id)).toContain(
+      'supersede-questionable-link:D11157:D11159',
+    );
+  });
+
+  it('lists declared replacement pairs for agent resolution without applying them automatically, and accepts sourced resolution', async () => {
+    insertDecision(
+      'D11258',
+      'AgentMBX ships as a regular npm dependency rather than vendored inside CLEO.',
+      'Initial adoption.',
+      { confirmationState: 'accepted' },
+    );
+    insertDecision(
+      'D11305',
+      'CLEO ships and owns AgentMBX and the goal runtime in lockstep. This updates ADR-100 / D11258, which adopted the host install.',
+      'Owner wants one install that never drifts.',
+      { confirmationState: 'accepted' },
+    );
+    insertDecision(
+      'D11212',
+      'Release cut requires --yes with an owner password-signed standing grant at a TTY.',
+      'Original release guard.',
+      { confirmationState: 'proposed' },
+    );
+    insertDecision(
+      'D11215',
+      'Standing release authorization grants last up to 30 days and are signed at a TTY.',
+      'Standing grant extension.',
+      { confirmationState: 'proposed' },
+    );
+    insertDecision(
+      'D11221',
+      'Release cut authorization moves to an agent-settable CLEO setting with no TTY step.',
+      'Owner via ask tool. Supersedes the TTY/password requirement of D11212/D11215 for cut --yes.',
+      { confirmationState: 'proposed' },
+    );
+
+    const report = await runKnowledgeDoctor(root, { dryRun: true, budgetMs: 10000 });
+    const declaredFindings = report.health.findings.filter((f) =>
+      f.id.startsWith('supersede-declared:'),
+    );
+    expect(declaredFindings.map((f) => f.id)).toEqual([
+      'supersede-declared:D11212:D11221',
+      'supersede-declared:D11215:D11221',
+      'supersede-declared:D11258:D11305',
+    ]);
+    for (const finding of declaredFindings) {
+      expect(finding.repairClass).toBe('agent-resolvable');
+      expect(finding.state).toBe('unresolved');
+      expect(finding.proposedAction?.operation).toBe('knowledge.supersede-decision');
+    }
+    // Never auto-queued in deterministic proposals
+    expect(report.proposals).toEqual([]);
+
+    // --fix must never automatically replace declared pairs
+    const fixAttempt = await runKnowledgeDoctor(root, { fix: true, budgetMs: 10000 });
+    expect(fixAttempt.receipts).toEqual([]);
+    const accessor = await getBrainAccessor(root);
+    expect((await accessor.getDecision('D11258'))?.supersededBy).toBeNull();
+
+    // Calling agent supplies verified source evidence and applies knowledge.supersede-decision
+    const policyStatement = 'This updates ADR-100 / D11258, which adopted the host install.';
+    const d11305Text = (await accessor.getDecision('D11305'))!.decision;
+    const d11258Text = (await accessor.getDecision('D11258'))!.decision;
+    const sourcedProposal: KnowledgeRepairProposal = {
+      id: 'agent-resolve-d11258-d11305',
+      findingId: 'supersede-declared:D11258:D11305',
+      projectId: report.health.coverage.projectId,
+      expectedRevision: report.health.coverage.assessedRevision,
+      expectedStateHash: report.stateHash,
+      action: {
+        operation: 'knowledge.supersede-decision',
+        arguments: {
+          previousId: 'D11258',
+          successorId: 'D11305',
+          authorityResolution: 'caller-reviewed',
+          scope: report.health.coverage.projectId,
+          previousContentHash: sha256(d11258Text),
+          successorContentHash: sha256(d11305Text),
+          sourceId: 'D11305',
+          sourcePolicyStatement: policyStatement,
+          rationale: 'Owner bundling decision explicitly updates D11258.',
+        },
+        prerequisites: [],
+      },
+      evidence: [
+        {
+          id: 'D11305',
+          projectId: report.health.coverage.projectId,
+          source: 'memory',
+          revision: report.health.coverage.assessedRevision,
+          precision: 'record',
+          contentHash: sha256(d11305Text),
+          excerpt: policyStatement,
+        },
+      ],
+    };
+
+    const ctx = await createKnowledgeRepairInvocation(
+      root,
+      'lead-agent',
+      sourcedProposal.id,
+      Date.now() + 10000,
+    );
+    try {
+      const prepared = await prepareKnowledgeRepair(ctx, sourcedProposal);
+      const receipt = await applyPreparedKnowledgeRepair(ctx, prepared.jobId);
+      expect(receipt.state).toBe('repaired');
+    } finally {
+      ctx.close();
+    }
+
+    expect((await accessor.getDecision('D11258'))?.supersededBy).toBe('D11305');
+    // A sourced replacement is settled, whatever its wording.
+    const postCheck = await assess();
+    expect(postCheck.proposals).toEqual([]);
+    expect(postCheck.health.findings.filter((f) => f.affectedRecordIds.includes('D11258'))).toEqual(
+      [],
+    );
+  });
+
+  it('flags similarity-only decision pairs and extractor-inferred observation edges without ever auto-replacing them', async () => {
+    insertDecision(
+      'D11285',
+      'Owner question on gc: Scheduled GC found 8 worktrees of finished tasks holding work that is not proven preserved in main.',
+      'Pending owner response.',
+    );
+    insertDecision(
+      'D11291',
+      'Owner question on gc: Scheduled GC found 7 worktrees of finished tasks holding work that is not proven preserved in main.',
+      'Pending owner response.',
+    );
+    insertObservation('O-old', 'Older note', 'Substantive older observation', {
+      type: 'discovery',
+    });
+    insertObservation('O-new', 'Newer note', 'Substantive newer observation', {
+      type: 'discovery',
+    });
+    const db = getBrainNativeDb(root)!;
+    db.prepare(
+      `INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight, provenance)
+       VALUES ('observation:O-new', 'observation:O-old', 'supersedes', 0.9, 'observer-reflector')`,
+    ).run();
+
+    const dryRun = await runKnowledgeDoctor(root, { dryRun: true, budgetMs: 10000 });
+    const simFinding = dryRun.health.findings.find(
+      (f) => f.id === 'supersede-similarity:D11285:D11291',
+    );
+    expect(simFinding).toBeDefined();
+    expect(simFinding?.repairClass).toBe('agent-resolvable');
+    expect(simFinding?.proposedAction).toBeNull();
+
+    const edgeFinding = dryRun.health.findings.find((f) =>
+      f.id.startsWith('supersede-observation-edges:'),
+    );
+    expect(edgeFinding).toBeDefined();
+    expect(edgeFinding?.repairClass).toBe('agent-resolvable');
+    expect(edgeFinding?.proposedAction).toBeNull();
+    expect(edgeFinding?.affectedRecordIds).toEqual(['O-old']);
+
+    // Zero automatic proposals for similarity-only items
+    expect(dryRun.proposals).toEqual([]);
+
+    // --fix changes neither similarity-only decisions nor observation supersedes edges
+    const fixed = await runKnowledgeDoctor(root, { fix: true, budgetMs: 10000 });
+    expect(fixed.receipts).toEqual([]);
+    const accessor = await getBrainAccessor(root);
+    expect((await accessor.getDecision('D11285'))?.supersededBy).toBeNull();
+    expect((await accessor.getDecision('D11291'))?.supersededBy).toBeNull();
+    const obsRow = db
+      .prepare("SELECT invalid_at, superseded_by FROM main.brain_observations WHERE id = 'O-old'")
+      .get();
+    expect(obsRow).toEqual({ invalid_at: null, superseded_by: null });
+  });
+
+  it('merges only session summaries that say nothing or are exact copies, with an exact rollback', async () => {
+    const title = 'Session summary: 0 completed, 0 created (global)';
+    const nothing = (session: string) =>
+      `Session ${session} ended after 12 min (scope: global). Tasks completed: none. Tasks created: none.`;
+    const add = (id: string, narrative: string, citationCount: number, createdAt: string) =>
+      insertObservation(id, title, narrative, { citationCount, createdAt });
+    add('O-empty-1', `[ARCHIVED] ${nothing('ses_1')}`, 2, '2026-05-06 01:07:51');
+    add('O-empty-2', nothing('ses_2'), 3, '2026-12-16 09:00:00');
+    // Each note is content of its own, even though the summary counts are zero.
+    add('O-note-1', `${nothing('ses_3')} \n\nNote: task T14965 merged`, 1, '2026-12-15 07:56:39');
+    add('O-note-2', `${nothing('ses_4')} \n\nNote: task T14959 merged`, 1, '2026-12-15 07:57:39');
+    // Exact copies.
+    add('O-copy-1', `${nothing('ses_5')} \n\nNote: task T1 merged`, 1, '2026-12-15 08:00:00');
+    add('O-copy-2', `${nothing('ses_5')} \n\nNote: task T1 merged`, 1, '2026-12-15 08:00:01');
+    // The narrative says nothing, but the row records a fact.
+    add('O-fact', nothing('ses_6'), 1, '2026-12-14 08:00:00');
+    const db = getBrainNativeDb(root)!;
+    db.prepare(
+      `UPDATE main.brain_observations SET facts_json = '["Main is red"]' WHERE id = 'O-fact'`,
+    ).run();
+    const rows = () => db.prepare('SELECT * FROM main.brain_observations ORDER BY id').all();
+    const before = rows();
+
+    const dryRun = await assess();
+    expect(dryRun.proposals.map((proposal) => proposal.action)).toMatchObject([
+      {
+        operation: 'knowledge.merge-empty-session-summaries',
+        arguments: { links: ['O-copy-1->O-copy-2', 'O-empty-1->O-empty-2'] },
+      },
+    ]);
+    const proposal = dryRun.proposals[0]!;
+
+    // A proposal cannot merge a row with content of its own.
+    await expect(
+      runKnowledgeDoctor(root, {
+        proposal: {
+          ...proposal,
+          id: 'merge-note',
+          action: { ...proposal.action, arguments: { links: ['O-note-1->O-empty-2'] } },
+        },
+        budgetMs: 10000,
+      }),
+    ).rejects.toMatchObject({ code: 'E_REPAIR_SOURCE' });
+    expect(rows()).toEqual(before);
+
+    const { receipt } = await applyJob(proposal);
+    const current = db
+      .prepare(
+        'SELECT id, citation_count FROM main.brain_observations WHERE invalid_at IS NULL AND superseded_by IS NULL ORDER BY id',
+      )
+      .all();
+    // Survivors absorb the citations of the rows they replace.
+    expect(current).toEqual([
+      { id: 'O-copy-2', citation_count: 2 },
+      { id: 'O-empty-2', citation_count: 5 },
+      { id: 'O-fact', citation_count: 1 },
+      { id: 'O-note-1', citation_count: 1 },
+      { id: 'O-note-2', citation_count: 1 },
+    ]);
+    expect((await assess()).proposals).toEqual([]);
+
+    await rollbackJob(receipt.id, 'rollback-empty-summaries');
+    expect(rows()).toEqual(before);
+  });
+
+  it('validates pure scanner and link-codec edge cases deterministically', () => {
+    expect(encodeObservationMergeLinks([{ id: 'O-2', survivorId: 'O-3' }])).toEqual(['O-2->O-3']);
+    expect(decodeObservationMergeLinks(['O-1->O-1']).ok).toBe(false);
+    expect(decodeObservationMergeLinks(['O-1->O-2', 'O-2->O-3']).ok).toBe(false);
+    expect(decodeObservationMergeLinks([]).ok).toBe(false);
+
+    const row = (
+      id: string,
+      fields: Partial<Parameters<typeof scanBrokenDecisionLinks>[0][number]> = {},
+    ) => ({
+      id,
+      decision: `Rule ${id}`,
+      rationale: 'Why',
+      invalid_at: null,
+      superseded_by: null,
+      supersedes: null,
+      confirmation_state: 'accepted',
+      ...fields,
+    });
+    const repairs = (rows: Parameters<typeof scanBrokenDecisionLinks>[0]) =>
+      scanBrokenDecisionLinks(rows).map((item) => [item.kind, item.repair]);
+    expect(repairs([row('D1', { superseded_by: 'D9', invalid_at: '2026-10-01' })])).toEqual([
+      ['dangling-link', { decisionId: 'D1', clearSupersededBy: true }],
+    ]);
+    // A broken `supersedes` never clears the row's real successor.
+    expect(
+      repairs([
+        row('D1', { supersedes: 'D1', superseded_by: 'D2', invalid_at: '2026-10-01' }),
+        row('D2', { supersedes: 'D1' }),
+      ]),
+    ).toEqual([['self-link', { decisionId: 'D1', clearSupersededBy: false, supersedes: null }]]);
+    // Two predecessors leave the backlink ambiguous, so it is not guessed.
+    expect(
+      repairs([row('D1', { superseded_by: 'D3' }), row('D2', { superseded_by: 'D3' }), row('D3')]),
+    ).toEqual([]);
+    // Settling a one-way `supersedes` would retire a current decision: list it instead.
+    const oneWay = [row('D1'), row('D2', { supersedes: 'D1' })];
+    expect(repairs(oneWay)).toEqual([]);
+    expect(scanQuestionableDecisionLinks(oneWay)).toMatchObject([
+      { previousId: 'D1', successorId: 'D2', kind: 'not-retired' },
+    ]);
+    // A proposed successor holds its replacement on purpose (T15658).
+    expect(
+      scanQuestionableDecisionLinks([
+        row('D1'),
+        row('D2', { supersedes: 'D1', confirmation_state: 'proposed' }),
+      ]),
+    ).toEqual([]);
+
+    const declared = scanDeclaredDecisionReplacements([
+      {
+        id: 'D1',
+        decision: 'Original rule',
+        rationale: 'Initial',
+        invalid_at: null,
+        superseded_by: null,
+        supersedes: null,
+        confirmation_state: 'accepted',
+      },
+      {
+        id: 'D2',
+        decision: 'Amend D1 to tighten verification scope',
+        rationale: 'Updated',
+        invalid_at: null,
+        superseded_by: null,
+        supersedes: null,
+        confirmation_state: 'accepted',
+      },
+    ]);
+    expect(declared).toHaveLength(1);
+    expect(declared[0]).toMatchObject({ previousId: 'D1', successorId: 'D2', verb: 'amend' });
+
+    const sim = scanSimilarityOnlyDecisionPairs(
+      [
+        {
+          id: 'D1',
+          decision: 'Scheduled garbage collection found seven worktrees with unmerged commits',
+          rationale: 'First',
+          invalid_at: null,
+          superseded_by: null,
+          supersedes: null,
+          confirmation_state: 'accepted',
+        },
+        {
+          id: 'D2',
+          decision: 'Scheduled garbage collection found eight worktrees with unmerged commits',
+          rationale: 'Second',
+          invalid_at: null,
+          superseded_by: null,
+          supersedes: null,
+          confirmation_state: 'accepted',
+        },
+      ],
+      [],
+    );
+    expect(sim).toHaveLength(1);
+    expect(sim[0]?.olderId).toBe('D1');
+    expect(sim[0]?.newerId).toBe('D2');
+  });
+});

@@ -38,6 +38,19 @@ import { loadProjectInfo } from '../config/registry.js';
 import { scanBrainGraphOrphans } from '../memory/brain-doctor.js';
 import { pruneObservationStubs, restoreObservationStubs } from '../memory/brain-stub-prune.js';
 import { linkDecisionToCodeEvidence } from '../memory/decision-cross-link.js';
+import {
+  decodeObservationMergeLinks,
+  encodeObservationMergeLinks,
+  planBrokenDecisionLinkRepairs,
+  planDecisionLinkRemoval,
+  scanBrokenDecisionLinks,
+  scanDeclaredDecisionReplacements,
+  scanEmptySessionSummaryDuplicates,
+  scanObservationSupersedeEdges,
+  scanQuestionableDecisionLinks,
+  scanSimilarityOnlyDecisionPairs,
+  validateEmptySessionSummaryMergeLinks,
+} from '../memory/supersede-repair.js';
 import { generateProjectHash } from '../nexus/hash.js';
 import { assessKnowledgeCoverage, readKnowledgeIndexAssessment } from '../nexus/knowledge.js';
 import { NEXUS_IDENTITY_REMEDY_COMMAND } from '../nexus/stored-roots.js';
@@ -54,6 +67,14 @@ import {
   OperationExecutionError,
 } from '../store/background-ops.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
+import {
+  type DecisionSupersedeLinkRepair,
+  readObservationSupersedeImages,
+  repairDecisionSupersedeLinksNative,
+  restoreDecisionSupersedeSnapshotsNative,
+  restoreObservationSupersedesNative,
+  supersedeObservationsNative,
+} from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb } from '../store/nexus-sqlite.js';
 import { getDb, getNativeDb } from '../store/sqlite.js';
@@ -71,6 +92,8 @@ const actionSchema = z.object({
   operation: z.enum([
     'knowledge.quarantine-stubs',
     'knowledge.supersede-decision',
+    'knowledge.repair-supersede-links',
+    'knowledge.merge-empty-session-summaries',
     'knowledge.rollback',
   ]),
   arguments: z.record(
@@ -174,7 +197,8 @@ const storedRepairSchema = z.object({
   postHash: z.string(),
   proposalHash: z.string(),
   rolledBack: z.boolean(),
-  decisions: z.array(decisionSchema),
+  // Kept out of readState: a new hashed field would strand every earlier receipt.
+  decisions: z.array(decisionSchema.extend({ outcome: z.string().nullable().optional() })),
   quarantine: z
     .object({
       applied: z.boolean(),
@@ -189,6 +213,22 @@ const storedRepairSchema = z.object({
       quarantinedIds: z.array(z.string()).optional(),
     })
     .nullable(),
+  mergedObservations: z
+    .object({
+      supersededAt: z.string(),
+      links: z.array(z.object({ id: z.string(), survivorId: z.string() })),
+      before: z.array(
+        z.object({
+          id: z.string(),
+          supersededBy: z.string().nullable(),
+          invalidAt: z.string().nullable(),
+          citationCount: z.number(),
+          updatedAt: z.string().nullable(),
+        }),
+      ),
+    })
+    .nullable()
+    .optional(),
 });
 
 const preparedProposalSchema = proposalSchema
@@ -285,6 +325,76 @@ function stateHash(db: DatabaseSync): string {
   return hash(JSON.stringify(readState(db)));
 }
 
+/** Decision pairs, as `previousId->successorId`, that a sourced review in force settled. */
+function reviewedDecisionPairs(db: DatabaseSync): {
+  replaced: Set<string>;
+  released: Set<string>;
+} {
+  const pairs = { replaced: new Set<string>(), released: new Set<string>() };
+  const rows = db
+    .prepare(
+      `SELECT value FROM main._nexus_meta r WHERE key LIKE 'knowledge_repair:%'
+         AND NOT EXISTS (SELECT 1 FROM main._nexus_meta b
+           WHERE b.key = 'knowledge_rollback:' || substr(r.key, length('knowledge_repair:') + 1))`,
+    )
+    .all();
+  for (const row of rows) {
+    if (typeof row.value !== 'string') continue;
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(row.value);
+    } catch {
+      continue;
+    }
+    const repair = storedRepairSchema.safeParse(parsedJson).data;
+    const action = repair?.receipt.action;
+    if (!repair || !action || repair.rolledBack || repair.receipt.state !== 'repaired') continue;
+    const { previousId, successorId } = action.arguments;
+    if (typeof previousId !== 'string' || typeof successorId !== 'string') continue;
+    const pair = `${previousId}->${successorId}`;
+    if (action.operation === 'knowledge.supersede-decision') pairs.replaced.add(pair);
+    if (action.operation === 'knowledge.repair-supersede-links') pairs.released.add(pair);
+  }
+  return pairs;
+}
+
+/**
+ * Plan a `knowledge.repair-supersede-links` proposal. `decisionIds` names rows
+ * with a structural defect, which need no source. `previousId` and
+ * `successorId` name one intact link, removed only on a caller-reviewed source.
+ */
+function planSupersedeLinkRepairs(
+  db: DatabaseSync,
+  proposal: KnowledgeRepairProposal,
+  projectRoot: string,
+): DecisionSupersedeLinkRepair[] {
+  const { decisionIds, previousId, successorId } = proposal.action.arguments;
+  const { decisions } = readState(db);
+  if (previousId === undefined && successorId === undefined) {
+    const plan = planBrokenDecisionLinkRepairs(
+      decisions,
+      Array.isArray(decisionIds) ? decisionIds : [],
+    );
+    // @sync-invariant none:input-shape requested decisionIds must match live broken links before any write
+    if (!plan.ok) throw new KnowledgeRepairError('E_REPAIR_SOURCE', plan.reason);
+    return plan.repairs;
+  }
+  const previous = decisions.find((row) => row.id === previousId);
+  const successor = decisions.find((row) => row.id === successorId);
+  const repairs =
+    previous && successor && previous !== successor && decisionIds === undefined
+      ? planDecisionLinkRemoval(previous, successor)
+      : [];
+  if (!previous || !successor || repairs.length === 0)
+    // @sync-invariant none:input-shape a link removal must name one link the store records
+    throw new KnowledgeRepairError(
+      'E_REPAIR_INPUT',
+      'Removing an intact link requires the previousId and successorId of one recorded link.',
+    );
+  validateAuthoritySources(db, proposal, previous, successor, projectRoot);
+  return repairs;
+}
+
 /** Read the complete authentic original snapshot; legacy receipts require their conservative recovery path. */
 function rollbackSnapshot(db: DatabaseSync, proposal: KnowledgeRepairProposal, root: string) {
   const id = proposal.action.arguments.receiptId;
@@ -319,7 +429,11 @@ function rollbackSnapshot(db: DatabaseSync, proposal: KnowledgeRepairProposal, r
       'Receipt lacks current scoped recovery authority; inspect its retained history.',
     );
   const affected = execution.resources.filter((resource) => resource.role === 'affected');
-  const expectedIds = stored.quarantine?.quarantinedIds ?? stored.decisions.map((row) => row.id);
+  const expectedIds =
+    stored.quarantine?.quarantinedIds ??
+    (stored.mergedObservations
+      ? [...new Set(stored.mergedObservations.links.flatMap((link) => [link.id, link.survivorId]))]
+      : stored.decisions.map((row) => row.id));
   if (
     !affected.length ||
     affected.some((resource) => resource.kind === 'file') ||
@@ -368,6 +482,22 @@ function repairResources(
     if (!row) throw new KnowledgeRepairError('E_REPAIR_SOURCE', `Missing ${kind} resource ${id}`);
     resources.push({ kind, id, role, beforeHash: hash(JSON.stringify(row)) });
   };
+  const captureSources = () => {
+    const { decisions } = readState(db);
+    for (const source of proposal.evidence) {
+      if (source.source === 'file') {
+        resources.push({
+          kind: 'file',
+          id: source.id,
+          role: 'source',
+          beforeHash: hash(readFileSync(resolve(projectRoot, source.id), 'utf8')),
+        });
+      } else if (source.source === 'memory') {
+        const kind = decisions.some((row) => row.id === source.id) ? 'decision' : 'observation';
+        capture(kind, source.id, 'source');
+      }
+    }
+  };
   if (proposal.action.operation === 'knowledge.rollback') {
     const original = rollbackSnapshot(db, proposal, projectRoot);
     for (const resource of original.affected) {
@@ -389,6 +519,23 @@ function repairResources(
   } else if (proposal.action.operation === 'knowledge.quarantine-stubs') {
     for (const id of pruneObservationStubs(db, false).candidateIds ?? [])
       capture('observation', id, 'affected');
+  } else if (proposal.action.operation === 'knowledge.repair-supersede-links') {
+    for (const repair of planSupersedeLinkRepairs(db, proposal, projectRoot))
+      capture('decision', repair.decisionId, 'affected');
+    if (proposal.action.arguments.previousId !== undefined) captureSources();
+  } else if (proposal.action.operation === 'knowledge.merge-empty-session-summaries') {
+    const decoded = decodeObservationMergeLinks(proposal.action.arguments.links);
+    if (!decoded.ok)
+      // @sync-invariant none:input-shape session-summary merge requires valid "<id>-><survivorId>" links
+      throw new KnowledgeRepairError('E_REPAIR_INPUT', decoded.reason);
+    const valid = validateEmptySessionSummaryMergeLinks(db, decoded.links);
+    if (!valid.ok)
+      // @sync-invariant none:input-shape session-summary merge targets must be current empty duplicate summaries
+      throw new KnowledgeRepairError('E_REPAIR_SOURCE', valid.reason);
+    for (const link of decoded.links) {
+      capture('observation', link.id, 'affected');
+      capture('observation', link.survivorId, 'affected');
+    }
   } else if (proposal.action.operation === 'knowledge.supersede-decision') {
     const previousId = proposal.action.arguments.previousId;
     const successorId = proposal.action.arguments.successorId;
@@ -409,21 +556,7 @@ function repairResources(
     validateAuthoritySources(db, proposal, previous, successor, projectRoot);
     capture('decision', previousId, 'affected');
     capture('decision', successorId, 'affected');
-    for (const source of proposal.evidence) {
-      if (source.source === 'file') {
-        resources.push({
-          kind: 'file',
-          id: source.id,
-          role: 'source',
-          beforeHash: hash(readFileSync(resolve(projectRoot, source.id), 'utf8')),
-        });
-      } else if (source.source === 'memory') {
-        const kind = state.decisions.some((row) => row.id === source.id)
-          ? 'decision'
-          : 'observation';
-        capture(kind, source.id, 'source');
-      }
-    }
+    captureSources();
   } else throw new KnowledgeRepairError('E_REPAIR_INPUT', 'Unsupported repair resource action.');
   return resources.sort(
     (left, right) => left.kind.localeCompare(right.kind) || left.id.localeCompare(right.id),
@@ -1670,7 +1803,9 @@ function validateAuthoritySources(
     typeof args.sourcePolicyStatement === 'string' &&
     args.sourcePolicyStatement.trim().length > 0 &&
     mappedSource?.excerpt?.includes(args.sourcePolicyStatement);
-  if (!explicitReplacement && !callerReviewed) {
+  // A replacement directive is a reason to keep a link, never to remove it.
+  const removesLink = proposal.action.operation === 'knowledge.repair-supersede-links';
+  if (!callerReviewed && (removesLink || !explicitReplacement)) {
     throw new KnowledgeRepairError(
       'E_REPAIR_SOURCE',
       'Provide an explicit replacement directive or a caller-reviewed source mapping with scope, decision hashes, exact policy statement, and rationale. CLEO validates provenance; semantic relevance remains the responsibility of the calling agent.',
@@ -1715,8 +1850,9 @@ function applyProposalBody(
     );
   }
   const previous = readState(db);
-  const snapshots: z.infer<typeof decisionSchema>[] = [];
+  const snapshots: z.infer<typeof storedRepairSchema>['decisions'] = [];
   let quarantine: z.infer<typeof storedRepairSchema>['quarantine'] = null;
+  let mergedObservations: z.infer<typeof storedRepairSchema>['mergedObservations'] = null;
   if (proposal.action.operation === 'knowledge.quarantine-stubs') {
     const applied = pruneObservationStubs(db, true);
     quarantine = {
@@ -1730,6 +1866,55 @@ function applyProposalBody(
         'Quarantine count did not match the observed candidates.',
       );
     }
+  } else if (proposal.action.operation === 'knowledge.repair-supersede-links') {
+    const repairs = planSupersedeLinkRepairs(db, proposal, projectRoot);
+    const readOutcome = db.prepare('SELECT outcome FROM main.brain_decisions WHERE id = ?');
+    const previousById = new Map(previous.decisions.map((row) => [row.id, row]));
+    for (const { decisionId } of repairs) {
+      const row = previousById.get(decisionId);
+      const outcome = readOutcome.get(decisionId)?.outcome;
+      if (row) snapshots.push({ ...row, outcome: typeof outcome === 'string' ? outcome : null });
+    }
+    repairDecisionSupersedeLinksNative(db, repairs);
+    const verifiedById = new Map(readState(db).decisions.map((row) => [row.id, row]));
+    for (const repair of repairs) {
+      const row = verifiedById.get(repair.decisionId);
+      if (
+        !row ||
+        (repair.clearSupersededBy && (row.superseded_by !== null || row.invalid_at !== null)) ||
+        (repair.supersedes !== undefined && row.supersedes !== repair.supersedes)
+      ) {
+        // @sync-invariant none:local-only postcondition verification aborts repair transaction
+        throw new KnowledgeRepairError(
+          'E_REPAIR_VERIFY',
+          `Supersede links on ${repair.decisionId} were not corrected.`,
+        );
+      }
+    }
+  } else if (proposal.action.operation === 'knowledge.merge-empty-session-summaries') {
+    const decoded = decodeObservationMergeLinks(proposal.action.arguments.links);
+    if (!decoded.ok) {
+      // @sync-invariant none:input-shape malformed observation merge links refused before mutation
+      throw new KnowledgeRepairError('E_REPAIR_INPUT', decoded.reason);
+    }
+    const valid = validateEmptySessionSummaryMergeLinks(db, decoded.links);
+    if (!valid.ok) {
+      // @sync-invariant none:input-shape observation merge preconditions refused before mutation
+      throw new KnowledgeRepairError('E_REPAIR_SOURCE', valid.reason);
+    }
+    const touchedIds = [
+      ...new Set(decoded.links.flatMap((link) => [link.id, link.survivorId])),
+    ].sort();
+    const before = readObservationSupersedeImages(db, touchedIds);
+    const applied = supersedeObservationsNative(db, decoded.links, startedAt);
+    if (applied.length !== decoded.links.length) {
+      // @sync-invariant none:local-only postcondition verification aborts repair transaction
+      throw new KnowledgeRepairError(
+        'E_REPAIR_VERIFY',
+        'Merged empty session-summary count did not match proposed links.',
+      );
+    }
+    mergedObservations = { supersededAt: startedAt, links: applied, before };
   } else if (proposal.action.operation === 'knowledge.supersede-decision') {
     const oldId = proposal.action.arguments.previousId;
     const newId = proposal.action.arguments.successorId;
@@ -1808,6 +1993,7 @@ function applyProposalBody(
       rolledBack: false,
       decisions: snapshots,
       quarantine,
+      mergedObservations,
     }),
   );
   return receipt;
@@ -1958,10 +2144,22 @@ function applyRollbackBody(
         'Rollback did not restore every quarantined record.',
       );
   }
-  for (const row of original.stored.decisions)
-    db.prepare(
-      'UPDATE main.brain_decisions SET invalid_at=?,superseded_by=?,supersedes=?,confirmation_state=? WHERE id=?',
-    ).run(row.invalid_at, row.superseded_by, row.supersedes, row.confirmation_state, row.id);
+  if (original.stored.mergedObservations) {
+    const restored = restoreObservationSupersedesNative(
+      db,
+      original.stored.mergedObservations.links,
+      original.stored.mergedObservations.before,
+      [],
+      original.stored.mergedObservations.supersededAt,
+    );
+    if (restored.restored !== original.stored.mergedObservations.links.length)
+      // @sync-invariant none:local-only rollback postcondition verification aborts transaction
+      throw new KnowledgeRepairError(
+        'E_REPAIR_VERIFY',
+        'Rollback did not restore every merged empty session summary.',
+      );
+  }
+  restoreDecisionSupersedeSnapshotsNative(db, original.stored.decisions);
   for (const resource of original.affected) {
     const expected = expectedImages.get(resource.id);
     if (
@@ -2048,11 +2246,22 @@ function rollback(db: DatabaseSync, id: string): KnowledgeRepairReceipt {
             'Rollback did not restore every quarantined record.',
           );
       }
-      for (const row of stored.decisions) {
-        db.prepare(
-          'UPDATE main.brain_decisions SET invalid_at = ?, superseded_by = ?, supersedes = ?, confirmation_state = ? WHERE id = ?',
-        ).run(row.invalid_at, row.superseded_by, row.supersedes, row.confirmation_state, row.id);
+      if (stored.mergedObservations) {
+        const restored = restoreObservationSupersedesNative(
+          db,
+          stored.mergedObservations.links,
+          stored.mergedObservations.before,
+          [],
+          stored.mergedObservations.supersededAt,
+        );
+        if (restored.restored !== stored.mergedObservations.links.length)
+          // @sync-invariant none:local-only rollback postcondition verification aborts transaction
+          throw new KnowledgeRepairError(
+            'E_REPAIR_VERIFY',
+            'Rollback did not restore every merged empty session summary.',
+          );
       }
+      restoreDecisionSupersedeSnapshotsNative(db, stored.decisions);
       stored.rolledBack = true;
       stored.receipt.state = 'unresolved';
       stored.receipt.reasons.push('Repair rolled back to the captured previous state.');
@@ -2253,14 +2462,42 @@ export async function runKnowledgeDoctor(
         ],
         recovery: null,
       });
-    const decisionIds = new Set(state.decisions.map((row) => row.id));
-    const dangling = state.decisions.filter(
-      (row) => row.superseded_by && !decisionIds.has(row.superseded_by),
+    const reviewedPairs = reviewedDecisionPairs(db);
+    const brokenLinks = scanBrokenDecisionLinks(state.decisions);
+    const questionableLinks = scanQuestionableDecisionLinks(
+      state.decisions,
+      reviewedPairs.replaced,
     );
+    const declaredReplacements = scanDeclaredDecisionReplacements(
+      state.decisions,
+      reviewedPairs.released,
+    );
+    const similarityPairs = scanSimilarityOnlyDecisionPairs(state.decisions, declaredReplacements);
+    const observationEdges = scanObservationSupersedeEdges(db);
+    const emptySessionSummaries = scanEmptySessionSummaryDuplicates(db);
+    const semanticReasons: string[] = [
+      ...brokenLinks.map((item) => item.reason),
+      ...questionableLinks.map((item) => item.reason),
+      ...(declaredReplacements.length
+        ? [
+            `${declaredReplacements.length} current decision pair(s) declare replacement or amendment wording and require sourced agent resolution.`,
+          ]
+        : []),
+      ...(similarityPairs.length
+        ? [
+            `${similarityPairs.length} similarity-only current decision pair(s) flagged for review; never replaced automatically.`,
+          ]
+        : []),
+      ...(observationEdges.totalCurrentObservations > 0
+        ? [
+            `${observationEdges.totalCurrentObservations} current observation(s) sit on the older side of extractor-inferred supersedes edges; flagged for review and never retired automatically.`,
+          ]
+        : []),
+    ];
     result.health.semantics = {
-      status: dangling.length ? 'findings' : 'unavailable',
-      reasons: dangling.length
-        ? dangling.map((row) => `Decision ${row.id} references a missing successor.`)
+      status: semanticReasons.length ? 'findings' : 'unavailable',
+      reasons: semanticReasons.length
+        ? semanticReasons
         : [
             'Explicit successor references checked; semantic reconciliation requires the calling agent.',
           ],
@@ -2318,6 +2555,265 @@ export async function runKnowledgeDoctor(
         proposedAction: proposal.action,
         verification: [
           'All matched rows are retained with a quarantine timestamp and excluded from current retrieval.',
+        ],
+        recovery: null,
+      });
+    }
+    if (brokenLinks.length) {
+      const firstBroken = brokenLinks[0]!;
+      const evidence: [KnowledgeEvidenceRef, ...KnowledgeEvidenceRef[]] = [
+        {
+          id: firstBroken.decisionId,
+          projectId: coverage.projectId,
+          source: 'memory',
+          revision: coverage.assessedRevision,
+          precision: 'record',
+        },
+        ...brokenLinks.slice(1).map(
+          (item): KnowledgeEvidenceRef => ({
+            id: item.decisionId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          }),
+        ),
+      ];
+      const proposal: KnowledgeRepairProposal = {
+        id: `supersede-links-${result.stateHash.slice(0, 24)}`,
+        findingId: `supersede-broken-links:${coverage.projectId}`,
+        projectId: coverage.projectId,
+        expectedRevision: coverage.assessedRevision,
+        expectedStateHash: result.stateHash,
+        action: {
+          operation: 'knowledge.repair-supersede-links',
+          arguments: { decisionIds: brokenLinks.map((item) => item.decisionId) },
+          prerequisites: [
+            'Only self-links, links to missing decisions, and missing backlinks are corrected.',
+          ],
+        },
+        evidence,
+      };
+      proposal.id = `supersede-links-${hash(
+        JSON.stringify([
+          proposal.projectId,
+          proposal.expectedRevision,
+          proposal.expectedStateHash,
+          repairResources(db, proposal, projectRoot),
+        ]),
+      ).slice(0, 24)}`;
+      result.proposals.push(proposal);
+      const previousAttempt = readReceipt(db, proposal.id);
+      if (previousAttempt?.receipt.state === 'failed')
+        result.receipts.push(previousAttempt.receipt);
+      result.health.findings.push({
+        id: proposal.findingId,
+        projectId: coverage.projectId,
+        affectedRecordIds: brokenLinks.map((item) => item.decisionId),
+        description: `${brokenLinks.length} broken decision supersede link(s): ${brokenLinks.map((item) => `${item.decisionId} (${item.kind})`).join(', ')}.`,
+        evidence,
+        repairClass: 'automatic',
+        state: previousAttempt?.receipt.state ?? 'pending',
+        proposedAction: proposal.action,
+        verification: ['Only the broken columns change; the receipt restores every prior value.'],
+        recovery: null,
+      });
+    }
+    if (emptySessionSummaries.duplicateCount > 0) {
+      const encodedLinks = encodeObservationMergeLinks(emptySessionSummaries.links);
+      const affectedIds = [
+        ...new Set(emptySessionSummaries.links.flatMap((link) => [link.id, link.survivorId])),
+      ].sort();
+      const evidence: [KnowledgeEvidenceRef, ...KnowledgeEvidenceRef[]] = [
+        {
+          id: emptySessionSummaries.groups[0]!.survivorId,
+          projectId: coverage.projectId,
+          source: 'memory',
+          revision: coverage.assessedRevision,
+          precision: 'record',
+        },
+      ];
+      const proposal: KnowledgeRepairProposal = {
+        id: `merge-session-summaries-${result.stateHash.slice(0, 24)}`,
+        findingId: `empty-session-summaries:${coverage.projectId}`,
+        projectId: coverage.projectId,
+        expectedRevision: coverage.assessedRevision,
+        expectedStateHash: result.stateHash,
+        action: {
+          operation: 'knowledge.merge-empty-session-summaries',
+          arguments: { links: encodedLinks },
+          prerequisites: [
+            'Only session summaries that say nothing, or are exact copies, are merged; a summary with content of its own is kept.',
+          ],
+        },
+        evidence,
+      };
+      proposal.id = `merge-session-summaries-${hash(
+        JSON.stringify([
+          proposal.projectId,
+          proposal.expectedRevision,
+          proposal.expectedStateHash,
+          repairResources(db, proposal, projectRoot),
+        ]),
+      ).slice(0, 24)}`;
+      result.proposals.push(proposal);
+      const previousAttempt = readReceipt(db, proposal.id);
+      if (previousAttempt?.receipt.state === 'failed')
+        result.receipts.push(previousAttempt.receipt);
+      result.health.findings.push({
+        id: proposal.findingId,
+        projectId: coverage.projectId,
+        affectedRecordIds: affectedIds,
+        description: `${emptySessionSummaries.duplicateCount} duplicate empty session summaries across ${emptySessionSummaries.groups.length} group(s) (${emptySessionSummaries.totalRows} total rows) can be merged into ${emptySessionSummaries.groups.length} survivor(s) with a reversible receipt.`,
+        evidence,
+        repairClass: 'automatic',
+        state: previousAttempt?.receipt.state ?? 'pending',
+        proposedAction: proposal.action,
+        verification: [
+          'Every retired duplicate carries superseded_by and invalid_at pointing at its group survivor; rollback restores exact pre-merge images.',
+        ],
+        recovery: null,
+      });
+    }
+    for (const link of questionableLinks) {
+      result.health.findings.push({
+        id: `supersede-questionable-link:${link.previousId}:${link.successorId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: [link.previousId, link.successorId],
+        description: `${link.reason} Listed for review only; never changed automatically.`,
+        evidence: [
+          {
+            id: link.previousId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          },
+          {
+            id: link.successorId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          'Read both decisions. If the link is not a replacement, submit knowledge.repair-supersede-links with previousId, successorId and the caller-reviewed source fields of knowledge.supersede-decision; otherwise leave it.',
+        ],
+        recovery: null,
+      });
+    }
+    const decisionsById = new Map(state.decisions.map((row) => [row.id, row]));
+    for (const pair of declaredReplacements) {
+      const previousRow = decisionsById.get(pair.previousId);
+      const successorRow = decisionsById.get(pair.successorId);
+      if (!previousRow || !successorRow) continue;
+      result.health.findings.push({
+        id: `supersede-declared:${pair.previousId}:${pair.successorId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: [pair.previousId, pair.successorId],
+        description: `Current decision ${pair.successorId} declares it ${pair.verb}s still-current decision ${pair.previousId} ("${pair.excerpt}"); supply verified source evidence for agent resolution.`,
+        evidence: [
+          {
+            id: pair.previousId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+            contentHash: hash(previousRow.decision),
+          },
+          {
+            id: pair.successorId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+            contentHash: hash(successorRow.decision),
+            excerpt: pair.excerpt,
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: {
+          operation: 'knowledge.supersede-decision',
+          arguments: {
+            previousId: pair.previousId,
+            successorId: pair.successorId,
+            authorityResolution: 'caller-reviewed',
+            scope: coverage.projectId,
+            previousContentHash: hash(previousRow.decision),
+            successorContentHash: hash(successorRow.decision),
+          },
+          prerequisites: [
+            ...(pair.successorAccepted
+              ? []
+              : [
+                  `Successor ${pair.successorId} is not yet in accepted confirmation_state; confirm authority before superseding ${pair.previousId}.`,
+                ]),
+            'Calling agent must verify full replacement vs partial narrowing and supply verified source evidence (sourceId, sourcePolicyStatement, rationale, contentHash, excerpt).',
+            'Submit via cleo doctor knowledge --prepare <proposal.json> --actor <agent> then --apply <jobId>; never applied automatically.',
+          ],
+        },
+        verification: [
+          'Verify successor is accepted, source hashes match, and superseded decision preserves historical text.',
+        ],
+        recovery: null,
+      });
+    }
+    for (const pair of similarityPairs) {
+      result.health.findings.push({
+        id: `supersede-similarity:${pair.olderId}:${pair.newerId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: [pair.olderId, pair.newerId],
+        description: `Similarity-only current decision pair (${pair.olderId}, ${pair.newerId}, overlap ${pair.score.toFixed(2)}) flagged for review only; never replaced automatically without an explicit source.`,
+        evidence: [
+          {
+            id: pair.olderId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          },
+          {
+            id: pair.newerId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          'Review both decisions; only submit knowledge.supersede-decision if an explicit external source authorizes replacement.',
+        ],
+        recovery: null,
+      });
+    }
+    if (observationEdges.totalCurrentObservations > 0) {
+      result.health.findings.push({
+        id: `supersede-observation-edges:${coverage.projectId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: observationEdges.sampleIds,
+        description: `${observationEdges.totalCurrentObservations} current observation(s) sit on the older side of extractor-inferred supersedes graph edges; flagged for review only and never retired automatically.`,
+        evidence: [
+          {
+            id: 'brain_page_edges',
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'project',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          'Extractor-inferred supersedes edges require explicit review before retiring any observation.',
         ],
         recovery: null,
       });
