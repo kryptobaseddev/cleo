@@ -1392,7 +1392,7 @@ describe('project anchors beyond recent sessions', () => {
     });
 
     it('T15683 retains the first instruction offset for standing directive capture', async () => {
-      const { sessionHoldStart, isSessionHold } = await import('../session-hold.js');
+      const { sessionHoldStart, isSessionHold } = await import('../handoff.js');
       for (const [source, expected] of [
         ['Done. STOP, wait for review.\n- HOLD: PR 4', 'STOP, wait for review.\n- HOLD: PR 4'],
         ['## STOP a', 'STOP a'],
