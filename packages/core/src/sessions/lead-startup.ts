@@ -178,7 +178,8 @@ function projectEvidence(value: Board) {
         (r.total &&
           !r.note &&
           !r.noteParts &&
-          !(data.handoff.success &&
+          !(
+            data.handoff.success &&
             r.id === data.continuation &&
             typeof r.queueRead === 'object' &&
             r.queueRead !== null &&
@@ -187,7 +188,8 @@ function projectEvidence(value: Board) {
             Number.isSafeInteger(r.queueRead.count) &&
             r.queueRead.count > 0 &&
             'cli' in r.queueRead &&
-            r.queueRead.cli === `cleo show ${r.id} --recent-notes 1 --before-note ${r.beforeNote}`)),
+            r.queueRead.cli === `cleo show ${r.id} --recent-notes 1 --before-note ${r.beforeNote}`
+          )),
     )
   )
     incomplete.push('notes');

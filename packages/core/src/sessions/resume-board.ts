@@ -868,7 +868,10 @@ async function readLeadBoard(
   // queue copy. Both projections use this same immutable observation.
   const evidence: { queue?: ResumeLeadHandoff['savedPrQueue'] } = {};
   const project = async (queueReference: boolean) =>
-    withSessionHolds(await projectLeadSnapshot(input, compact, refresh, queueReference, evidence), holds);
+    withSessionHolds(
+      await projectLeadSnapshot(input, compact, refresh, queueReference, evidence),
+      holds,
+    );
   let board = await project(false);
   // A saved queue duplicates the declared source or records a listing without
   // dispositions. Spend space on that copy only after all holds and the cursor.
@@ -878,20 +881,29 @@ async function readLeadBoard(
     if (note?.includes(',"savedPrQueue":')) {
       const referenced = await project(true);
       const previousHolds = 'recentSessionHolds' in board ? board.recentSessionHolds : undefined;
-      const nextHolds = 'recentSessionHolds' in referenced ? referenced.recentSessionHolds : undefined;
+      const nextHolds =
+        'recentSessionHolds' in referenced ? referenced.recentSessionHolds : undefined;
       if (referenced.handoff.success && referenced.recheckCursor) board = referenced;
       else if (
         !board.handoff.success &&
         !board.recheckCursor &&
         referenced.roots[0]?.queueRead?.historical &&
-        board.roots.slice(1).every((row, i) => !row.note || referenced.roots[i + 1]?.note === row.note) &&
+        board.roots
+          .slice(1)
+          .every((row, i) => !row.note || referenced.roots[i + 1]?.note === row.note) &&
         (!Array.isArray(previousHolds) || Array.isArray(nextHolds)) &&
         (referenced.roots.some((row, i) => row.note && board.roots[i]?.withheld) ||
           (typeof previousHolds === 'string' && Array.isArray(nextHolds)))
-      ) board = referenced;
+      )
+        board = referenced;
     }
   }
-  const result = <T extends object>(projection: T) => ({ board: projection, pages: input.pages, live: input.live, holds });
+  const result = <T extends object>(projection: T) => ({
+    board: projection,
+    pages: input.pages,
+    live: input.live,
+    holds,
+  });
   const savedPrQueue = evidence.queue;
   const first = board.roots[0];
   if (savedPrQueue) {
@@ -900,8 +912,7 @@ async function readLeadBoard(
     );
     const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
     const copy = { ...board, prCheck: { ...board.prCheck, savedPrQueue } };
-    if (!board.handoff.success && fits(copy))
-      return result(copy);
+    if (!board.handoff.success && fits(copy)) return result(copy);
     // A declared queue is already visible on its own root when the handoff
     // succeeds. For a live listing retain the exact numbered heads once.
     if (first?.queueRead && savedPrQueue.source === 'listing') {
@@ -912,9 +923,13 @@ async function readLeadBoard(
       ];
       const listed = { ...board, roots };
       if (fits(listed)) return result(listed);
-      const terse = { ...listed, guidance: undefined, localOrca: undefined,
-        withheldRead: roots.some(row => row.withheld) ? board.withheldRead : undefined,
-        roots: roots.map(row => ({...row, title: undefined})) };
+      const terse = {
+        ...listed,
+        guidance: undefined,
+        localOrca: undefined,
+        withheldRead: roots.some((row) => row.withheld) ? board.withheldRead : undefined,
+        roots: roots.map((row) => ({ ...row, title: undefined })),
+      };
       if (fits(terse)) return result(terse);
     }
   }
@@ -1208,7 +1223,9 @@ async function projectLeadSnapshot(
   // Without a usable checkpoint any visible or withheld source can carry a hold.
   // Preserve every note and selector before repeating IDs in the guidance.
   const incomplete = () => {
-    const review = roots.filter((row) => row.note || row.withheld || row.queueRead || pages.get(row.id) === null);
+    const review = roots.filter(
+      (row) => row.note || row.withheld || row.queueRead || pages.get(row.id) === null,
+    );
     if (review.length) {
       result.leadTransfer.reviewHoldsOn = review.map((row) => row.id);
       if (!fitNotes()) {
@@ -1275,8 +1292,14 @@ async function projectLeadSnapshot(
     evidence.queue = savedPrQueue;
     const first = roots[0];
     const original = sources.notes.get(continuation);
-    if (queueReference && savedPrQueue && first?.id === continuation && first.beforeNote &&
-        original && await checkpointParts(original, checked.data, false)) {
+    if (
+      queueReference &&
+      savedPrQueue &&
+      first?.id === continuation &&
+      first.beforeNote &&
+      original &&
+      (await checkpointParts(original, checked.data, false))
+    ) {
       first.queueRead = {
         count: savedPrQueue.entries.length,
         cli: `cleo show ${continuation} --recent-notes 1 --before-note ${first.beforeNote}`,

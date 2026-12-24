@@ -2443,10 +2443,13 @@ describe('project anchors beyond recent sessions', () => {
           ['root', 40, 5000],
           ['session', 25, 4200],
           ['session', 15, 5400],
-        ] as const)('keeps a %s STOP ahead of %i heads with another root withheld (%i bytes)', async (kind,count,bytes) => {
+        ] as const)('keeps a %s STOP ahead of %i heads with another root withheld (%i bytes)', async (kind, count, bytes) => {
           const train = await import('../../tasks/merge-train.js');
           const payload = JSON.parse(listing());
-          const nodes = Array.from({ length: count }, (_, i) => ({ number: 430 + i, headRefOid: head }));
+          const nodes = Array.from({ length: count }, (_, i) => ({
+            number: 430 + i,
+            headRefOid: head,
+          }));
           Object.assign(payload.data.repository.pullRequests, { totalCount: count, nodes });
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
           try {
