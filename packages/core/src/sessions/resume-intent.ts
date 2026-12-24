@@ -21,13 +21,12 @@ import type {
   ResumeBranch,
   ResumeIntent,
   ResumeIntentEntry,
-  ResumeLeadHold,
-  ResumeLeadHolds,
   ResumeOwnerItem,
   ResumeTaskDecision,
   ResumeWait,
   TaskWaitingOn,
 } from '@cleocode/contracts';
+import type { ResumeLeadHold, ResumeLeadHolds } from '@cleocode/contracts/resume.js';
 import { getCleoPlatformPaths } from '@cleocode/paths';
 import { DEADLINE_EXCEEDED, runBoundedGit, withDeadline } from '../git/bounded-git.js';
 import type { MbxRunResult, MbxStuckAgent } from '../orchestrate/agentmbx.js';
