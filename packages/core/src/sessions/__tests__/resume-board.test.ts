@@ -2534,12 +2534,45 @@ describe('project anchors beyond recent sessions', () => {
                 expect(board).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
               expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
             }
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            gh.mockClear();
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            const label = [source, count, sourceBytes, rootBytes, sessionBytes, 'resume'].join('/');
+            expect(gh, label).toHaveBeenCalledTimes(1);
+            expect(view?.savedNextAction, label).toBe(saved.savedNextAction);
+            expect(view?.transferAuthorized, label).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(view)), label).toBeLessThanOrEqual(8192);
+            const visible = view?.holds.map((hold) => hold.text);
+            if (rootBytes) expect(visible, label).toContain(rootStop);
+            // Bare resume on bd71a00f54 also fits a 1 KB session STOP
+            // beside a 6 KB root STOP for these five small-source cases.
+            const lastFits = sourceBytes === 0 && (source === 'listing' || count === 2);
+            const threshold =
+              rootBytes <= 1500
+                ? 4200
+                : rootBytes <= 4000
+                  ? 2500
+                  : rootBytes <= 5000 || lastFits
+                    ? 1000
+                    : 0;
+            if (sessionBytes && sessionBytes <= threshold)
+              expect(visible, label).toContain(sessionStop);
+            if (sessionBytes && !visible?.includes(sessionStop)) {
+              expect(view?.status, label).toBe('partial');
+              expect(view?.omitted, label).toContainEqual({
+                section: 'holds',
+                count: 1,
+                read: 'cleo session board --lead --cursor holds.first',
+              });
+            }
           } finally {
             gh.mockRestore();
           }
         };
 
         it.each([
+          ['listing', 40, 0, 6000, 1000],
+          ['declared', 2, 0, 6000, 1000],
           ['listing', 40, 0, 5000, 2500],
           ['listing', 40, 0, 5000, 4200],
           ['listing', 40, 9000, 5000, 2500],
@@ -2865,6 +2898,21 @@ describe('project anchors beyond recent sessions', () => {
             const board = await readResumeLead(root, false, true);
             expect(board.prCheck).toMatchObject({ state: 'live', savedQueue: 'unknown' });
             expect(board.leadTransfer.authorized).toBe(false);
+            expect(board.handoff).toMatchObject({
+              success: false,
+              error: {
+                message: expect.stringContaining('queue not verified'),
+                fix: expect.stringContaining('cleo update T9001 --checkpoint-pr 430'),
+              },
+            });
+            expect(board.recheckCursor).toBeNull();
+            expect(board.handoffState).not.toBe('current');
+            gh.mockResolvedValueOnce(listing(head));
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view?.status).not.toBe('checked');
+            expect(view?.statusReason).toContain('queue not verified');
+            expect(view?.statusReason).toContain('cleo update T9001 --checkpoint-pr 430');
           }
           gh.mockResolvedValueOnce(listing('f'.repeat(40)));
           await expect(save()).rejects.toThrow('no longer open');

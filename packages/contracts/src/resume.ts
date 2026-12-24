@@ -856,10 +856,11 @@ export interface ResumeLeadView {
   /** The saved instruction, verbatim. */
   savedNextAction: string;
   /**
-   * `checked`: the saved evidence still matches. `superseded`: it is held or
+   * `checked`: the saved evidence still matches. `partial`: read the omitted
+   * holds or blockers before acting. `superseded`: it is held or
    * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
    */
-  status: 'checked' | 'superseded' | 'unconfirmed';
+  status: 'checked' | 'partial' | 'superseded' | 'unconfirmed';
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**

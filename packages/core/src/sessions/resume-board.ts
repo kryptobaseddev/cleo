@@ -1619,6 +1619,17 @@ async function projectLeadSnapshot(
       const bare = { ...listed, leadTransfer: refused.leadTransfer, openPrHeads: live.nodes };
       return fits(bare) ? hint(bare) : refused;
     }
+    // A matching primary head cannot establish the rest of an unpinned
+    // listing. Keep the original direction for inspection, without a cursor.
+    if (!task && prCheck.state === 'live' && prCheck.savedQueue === 'unknown') {
+      result.handoffState = undefined;
+      // @sync-invariant none:local-only Only the current lead can replace its checkpoint.
+      result.handoff = engineError('E_VALIDATION', 'PR queue not verified.', {
+        fix: `Lead after review: cleo update ${continuation} --checkpoint-pr ${saved.prNumber} --note "<action>" --blocker "<each hold>"`,
+      });
+      if (!fitNotes()) result.guidance = 'Check all holds.';
+      return listIfFits(incomplete());
+    }
     // The target can still be open after another PR merged or changed.
     // Preserve the live heads and pinned sources for reconciliation.
     if (prCheck.state === 'live' && prCheck.savedQueue === 'differs') {
@@ -2020,7 +2031,9 @@ async function leadResumeView(
           'GitHub could not be read, so open PR heads are unchecked.',
         !superseded && withheld.length && `Notes too long to check: ${withheld.join(', ')}.`,
         handoff.error.message,
-        handoff.error.fix,
+        notice && handoff.error.message === 'PR queue not verified.'
+          ? 'Ask the incumbent to reconcile the open PRs and save the checkpoint again.'
+          : handoff.error.fix,
       ]
         .filter(Boolean)
         .join(' ');

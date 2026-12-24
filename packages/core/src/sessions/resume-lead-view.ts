@@ -112,6 +112,8 @@ interface Kept {
   action: string;
   reason?: string;
   directives: boolean;
+  /** Under pressure a fresh read is cheaper than displacing a hold for a cursor. */
+  compactReads?: boolean;
 }
 
 function build(
@@ -142,17 +144,20 @@ function build(
   omit(
     'prHeads',
     heads.length - kept.heads,
-    `gh pr list --state open --limit ${heads.length} --json number,headRefOid`,
+    `gh pr list${kept.compactReads ? '' : ' --state open'} --limit ${heads.length} --json number,headRefOid`,
   );
   // Each adoption or release is one audit row, and this call wrote the newest ones.
   const log = (action: string, count: number) => `cleo log --operation ${action} --limit ${count}`;
   const [adopted, released] = [recovery?.adopted ?? [], recovery?.released ?? []];
   omit('adoptedClaims', adopted.length - rows, log('task_claim_adopted', adopted.length));
   omit('releasedClaims', released.length - rows, log('task_claim_force_release', released.length));
+  const partial = omitted.some(
+    ({ section }) => section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
+  );
   return {
     ...(source.notice && { notice: source.notice }),
     savedNextAction: kept.action,
-    status: source.status,
+    status: partial ? 'partial' : source.status,
     ...(kept.reason && { statusReason: kept.reason }),
     holds: holds.map(({ noteNumber: _, ...hold }) => hold),
     blockers,
@@ -181,8 +186,15 @@ function build(
       },
     }),
     workers: source.workers,
-    ...(omitted.length > 0 && { omitted }),
-    cursor: source.cursor,
+    ...(omitted.length > 0 && {
+      omitted: kept.compactReads
+        ? omitted.map((item) => ({
+            ...item,
+            read: item.read.replace(/ --field \/data\/task\/notePage$/, ''),
+          }))
+        : omitted,
+    }),
+    cursor: kept.compactReads ? null : source.cursor,
     more: source.more,
   };
 }
@@ -246,11 +258,18 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     if (fits({ ...whole, step: BARE }, limit)) return done({ ...whole, step: BARE }, limit);
   }
 
-  // Only hand-written notes can get here. Settle the action first, then add what fits.
   const limit = RESUME_LEAD_MAX_BYTES;
+  // Give up the recheck cursor and field projections before a queue read
+  // can force a STOP onto another page. Keep every exact note selector.
+  const compactReads = !!source.prs.savedPrQueue;
+  const guarded = { ...whole, step: BARE, compactReads, directives: false };
+  if (fits(guarded, limit)) return done(guarded, limit);
+
+  // Only hand-written notes can get here. Settle the action first, then add what fits.
   const bare: Kept = {
     ...whole,
     step: BARE,
+    compactReads,
     holds: [],
     blockers: [],
     reason: source.statusReason && cut(source.statusReason, 1200),
