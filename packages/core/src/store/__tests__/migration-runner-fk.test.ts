@@ -125,44 +125,44 @@ describe('the tables a migration touches (spec §2.3a rule 3, T15691)', () => {
     });
   });
 
-  it.each(['drizzle-cleo-project', 'drizzle-cleo-global'])(
-    'names every table each shipped %s migration writes, as SQLite authorizes it',
-    (lineage) => {
-      const store = new DatabaseSync(join(dir, `${lineage}.db`));
-      const writes = new Set<number>([
-        constants.SQLITE_INSERT,
-        constants.SQLITE_UPDATE,
-        constants.SQLITE_DELETE,
-      ]);
-      const missed: string[] = [];
-      let files = 0;
-      try {
-        runBracketedMigrations(
-          store,
-          drizzle({ client: store }),
-          [{ folder: resolve(import.meta.dirname, '../../../migrations', lineage) }],
-          {
-            suspendCapture: (d, m) => {
-              files += 1;
-              const { rows, altered } = migrationTouchedTables(d, m.sql);
-              const known = new Set([...rows, ...altered]);
-              d.setAuthorizer((action, table) => {
-                const name = table?.replace(/^__new_/, '') ?? '';
-                if (writes.has(action) && !/^(sqlite_|__drizzle)/.test(name) && !known.has(name))
-                  missed.push(`${m.name}: ${name}`);
-                return constants.SQLITE_OK;
-              });
-            },
-            reinstallCapture: (d) => d.setAuthorizer(null),
+  it.each([
+    'drizzle-cleo-project',
+    'drizzle-cleo-global',
+  ])('names every table each shipped %s migration writes, as SQLite authorizes it', (lineage) => {
+    const store = new DatabaseSync(join(dir, `${lineage}.db`));
+    const writes = new Set<number>([
+      constants.SQLITE_INSERT,
+      constants.SQLITE_UPDATE,
+      constants.SQLITE_DELETE,
+    ]);
+    const missed: string[] = [];
+    let files = 0;
+    try {
+      runBracketedMigrations(
+        store,
+        drizzle({ client: store }),
+        [{ folder: resolve(import.meta.dirname, '../../../migrations', lineage) }],
+        {
+          suspendCapture: (d, m) => {
+            files += 1;
+            const { rows, altered } = migrationTouchedTables(d, m.sql);
+            const known = new Set([...rows, ...altered]);
+            d.setAuthorizer((action, table) => {
+              const name = table?.replace(/^__new_/, '') ?? '';
+              if (writes.has(action) && !/^(sqlite_|__drizzle)/.test(name) && !known.has(name))
+                missed.push(`${m.name}: ${name}`);
+              return constants.SQLITE_OK;
+            });
           },
-        );
-      } finally {
-        store.close();
-      }
-      expect(files).toBeGreaterThan(0);
-      expect(missed).toEqual([]);
-    },
-  );
+          reinstallCapture: (d) => d.setAuthorizer(null),
+        },
+      );
+    } finally {
+      store.close();
+    }
+    expect(files).toBeGreaterThan(0);
+    expect(missed).toEqual([]);
+  });
 });
 
 describe('one bracket per migration file', () => {
