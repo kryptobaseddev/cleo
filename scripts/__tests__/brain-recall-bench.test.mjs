@@ -26,9 +26,22 @@ import {
 } from '../bench/brain-recall.mjs';
 
 describe.skipIf(process.platform === 'win32')('BRAIN staging cleanup (T15620)', () => {
-  it.each(['backup', 'staging'])('removes its automatic copy on %s failure', async (phase) => {
+  it.each([
+    'before-backup',
+    'backup',
+    'staging',
+  ])('removes its automatic copy on %s failure', async (phase) => {
     const root = mkdtempSync(join(tmpdir(), 'recall-auto-'));
     try {
+      const project = join(root, 'source');
+      const global = join(root, 'account');
+      mkdirSync(project);
+      mkdirSync(global);
+      writeFileSync(join(project, 'cleo.db'), 'local');
+      writeFileSync(join(project, 'cleo.db-wal'), 'wal');
+      writeFileSync(join(project, 'config.json'), '{}');
+      writeFileSync(join(global, 'cleo.db'), 'home');
+      writeFileSync(join(global, 'cleo.db-wal'), 'tail');
       // Nothing in PATH except the stub. No provider or installed CLI runs.
       vi.stubEnv('TMPDIR', root);
       vi.stubEnv('PATH', root);
@@ -37,27 +50,38 @@ describe.skipIf(process.platform === 'win32')('BRAIN staging cleanup (T15620)', 
         `#!/bin/sh
 set -eu
 test "$1 $2 $3" = "backup add --destination"
+if [ "${phase}" = "before-backup" ]; then printf started > "$TMPDIR/unexpected"; fi
 /bin/mkdir -p "$4"
 printf backup > "$4/cleo.db.snapshot-1"
 exit ${phase === 'backup' ? 1 : 0}
 `,
         { mode: 0o755 },
       );
+      let probes = 0;
       const result = runRecallBenchmark({
         cli: root,
+        backupDirs: { project, global },
         providers: [],
         variants: [],
         keep: false,
-        space: () => ({ bavail: 1, bsize: 1 }),
+        space: () => ({ bavail: ++probes === 1 && phase !== 'before-backup' ? 1e9 : 1, bsize: 1 }),
       });
-      if (phase === 'backup') await expect(result).rejects.toThrow('cleo backup add failed');
+      if (phase === 'before-backup')
+        await expect(result).rejects.toMatchObject({
+          code: 'E_SANDBOX_DISK_SPACE',
+          phase: 'before-backup',
+          databaseBytes: 16,
+          copyBytes: 18,
+          requiredBytes: 64 * 1024 * 1024 + 34,
+        });
+      else if (phase === 'backup') await expect(result).rejects.toThrow('cleo backup add failed');
       else
         await expect(result).rejects.toMatchObject({
           code: 'E_SANDBOX_DISK_SPACE',
           phase: 'before-copy',
           databaseBytes: 6,
         });
-      expect(readdirSync(root)).toEqual(['cleo']);
+      expect(readdirSync(root).sort()).toEqual(['account', 'cleo', 'source']);
     } finally {
       vi.unstubAllEnvs();
       rmSync(root, { recursive: true, force: true });

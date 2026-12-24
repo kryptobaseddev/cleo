@@ -398,6 +398,31 @@ export function buildSandbox(snapshot, blobs, opts = {}) {
   }
 }
 
+/**
+ * Build a volume check shared by automatic backups and later staging.
+ * @param {string} root Destination on the volume to measure.
+ * @param {number} copyBytes Size of all inputs.
+ * @param {number} databaseBytes Size of the stores including any active WAL.
+ * @param {{inlineEnd?: boolean,space?:typeof statfsSync}} opts Optional test probe and end mode.
+ * @returns A check that re-reads the free space at each write boundary.
+ */
+export function createSpaceCheck(root, copyBytes, databaseBytes, opts) {
+  // Allow for setup and journal writes. An inline session-end rehearsal also
+  // needs space for VACUUM output, its scratch file and a potential full WAL.
+  const reserveBytes = 64 * 1024 * 1024 + (opts.inlineEnd ? 3 * databaseBytes : 0);
+  return (phase, stagingBytes = 0) => {
+    const { bavail, bsize } = (opts.space ?? statfsSync)(root);
+    const availableBytes = bavail * bsize;
+    const requiredBytes = reserveBytes + stagingBytes;
+    const details = { phase, availableBytes, requiredBytes, copyBytes, databaseBytes };
+    if (availableBytes < requiredBytes) {
+      const code = 'E_SANDBOX_DISK_SPACE';
+      throw Object.assign(new Error(JSON.stringify({ code, ...details })), { code, ...details });
+    }
+    return details;
+  };
+}
+
 function populateSandbox(root, snapshot, projectDb, blobs, realHome, repoRoot, opts) {
   const home = join(root, 'home');
   const project = join(root, 'project');
@@ -451,20 +476,7 @@ function populateSandbox(root, snapshot, projectDb, blobs, realHome, repoRoot, o
       nativeClone: process.platform === 'darwin' && volume === dev && size >= 16 * 1024 * 1024,
     };
   });
-  // Allow for setup and journal writes. An inline session-end rehearsal also
-  // needs space for VACUUM output, its scratch file and a potential full WAL.
-  const reserveBytes = 64 * 1024 * 1024 + (opts.inlineEnd ? 3 * databaseBytes : 0);
-  const checkSpace = (phase, stagingBytes = 0) => {
-    const { bavail, bsize } = (opts.space ?? statfsSync)(root);
-    const availableBytes = bavail * bsize;
-    const requiredBytes = reserveBytes + stagingBytes;
-    const details = { phase, availableBytes, requiredBytes, copyBytes, databaseBytes };
-    if (availableBytes < requiredBytes) {
-      const code = 'E_SANDBOX_DISK_SPACE';
-      throw Object.assign(new Error(JSON.stringify({ code, ...details })), { code, ...details });
-    }
-    return details;
-  };
+  const checkSpace = createSpaceCheck(root, copyBytes, databaseBytes, opts);
   // A cold first open can write a migration snapshot and the legacy
   // pre-Cleo backup before the writer even starts the end transaction.
   const migrationBytes = 2 * databaseBytes;

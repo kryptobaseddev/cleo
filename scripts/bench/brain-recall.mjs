@@ -72,13 +72,20 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { canSignalGroup } from '../ci-flaky-quarantine.mjs';
-import { buildSandbox, percentile, resolveCli, sandboxEnv } from './hot-commands.mjs';
+import {
+  buildSandbox,
+  createSpaceCheck,
+  percentile,
+  resolveCli,
+  sandboxEnv,
+} from './hot-commands.mjs';
 
 /**
  * Deterministic PRNG (mulberry32) so a run's invented values are fixed by
@@ -1120,9 +1127,32 @@ export function summarizeRuns(results) {
   });
 }
 
+/** Resolve the same paths as the installed backup writer, without opening a store. */
+async function backupDirs() {
+  const installed = createRequire(join(resolveCli(), 'package.json'));
+  const [{ getProjectRoot }, { resolveStoreCleoDir, getCleoHome }] = await Promise.all([
+    import(pathToFileURL(installed.resolve('@cleocode/core/project-scope')).href),
+    import(pathToFileURL(installed.resolve('@cleocode/core/paths.js')).href),
+  ]);
+  return { project: resolveStoreCleoDir(getProjectRoot()), global: getCleoHome() };
+}
+
+/** Budget the two VACUUM outputs, possible scratch and the two JSON files. */
+function preflightBackup(root, dirs, space) {
+  const size = (dir, name) => statSync(join(dir, name), { throwIfNoEntry: false })?.size ?? 0;
+  const bytes = (dir) => size(dir, 'cleo.db') + size(dir, 'cleo.db-wal');
+  const databaseBytes = bytes(dirs.project) + bytes(dirs.global);
+  const copyBytes =
+    databaseBytes + size(dirs.project, 'config.json') + size(dirs.project, 'project-info.json');
+  createSpaceCheck(root, copyBytes, databaseBytes, { space })(
+    'before-backup',
+    copyBytes + databaseBytes,
+  );
+}
+
 /**
  * Run the benchmark.
- * @param {{ snapshot?: string, space?: typeof import('node:fs').statfsSync, cli?: string, providers: string[], variants: string[], kills: number, repeats: number, claudeModel?: string, codexModel?: string, keep: boolean }} opts
+ * @param {{ snapshot?: string, backupDirs?: {project:string,global:string}, space?: typeof import('node:fs').statfsSync, cli?: string, providers: string[], variants: string[], kills: number, repeats: number, claudeModel?: string, codexModel?: string, keep: boolean }} opts
  */
 export async function runRecallBenchmark(opts) {
   const cli = resolveCli(opts.cli);
@@ -1134,6 +1164,7 @@ export async function runRecallBenchmark(opts) {
       // a newer build could migrate the live store just by opening it.
       snapshot = join(realpathSync(mkdtempSync(join(tmpdir(), 'cleo-brain-store-'))), 'store');
       roots.push(dirname(snapshot));
+      preflightBackup(dirname(snapshot), opts.backupDirs ?? (await backupDirs()), opts.space);
       process.stderr.write('  cleo backup add --destination ' + snapshot + ' --global\n');
       const b = spawnSync(
         'cleo',
