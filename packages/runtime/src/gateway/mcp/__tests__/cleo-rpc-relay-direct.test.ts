@@ -300,6 +300,32 @@ describe('createRelayDirectRpcMailbox', () => {
     expect(unknown.calls.openSenderKeys.length).toBeGreaterThanOrEqual(4);
   });
 
+  it('shares one forced pin refresh per sender across items and polls', async () => {
+    const remote = publishedSigningKey('pin-storm');
+    const { relay, calls } = fakeRelay(
+      Array.from({ length: 5 }, (_, index) => ({
+        seq: index + 1,
+        id: `P${index + 1}`,
+        pub: remote.pub,
+        requiredPub: remote.pub,
+      })),
+    );
+    let forced = 0;
+    const mb = mailbox(relay, undefined, {
+      senderKeys: () => [],
+      refreshSenderKeys: async (force) => {
+        if (force) forced += 1;
+      },
+      pinRefreshIntervalMs: 60_000,
+    });
+    for (let poll = 0; poll < 3; poll += 1) {
+      expect(await mb.list({ limit: 10 })).toEqual([]);
+    }
+    expect(forced).toBe(1);
+    expect(calls.pulls).toHaveLength(3);
+    expect(calls.acks).toEqual([]);
+  });
+
   it('reports the sender key only when sig.key is the relay-authenticated key', async () => {
     const { relay } = fakeRelay([
       { seq: 1, id: 'A' },

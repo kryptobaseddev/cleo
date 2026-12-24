@@ -789,6 +789,84 @@ describe('task/v1 claim mapping', () => {
     }
   });
 
+  it('keeps a replied task/v1 fact when a plain RPC write that started first rolls back', async () => {
+    const env = await createTestDb();
+    let releasePlain = (): void => {};
+    const plainMayFinish = new Promise<void>((resolve) => {
+      releasePlain = resolve;
+    });
+    let markPlainStarted = (): void => {};
+    const plainStarted = new Promise<void>((resolve) => {
+      markPlainStarted = resolve;
+    });
+    try {
+      const outbox = createTaskV1Outbox(env.tempDir);
+      const fixture = adapterFor(
+        async (request) => {
+          if (request.requestId === 'plain-rpc') {
+            const { native } = await bindTasksDomain(env.tempDir);
+            native.exec('BEGIN IMMEDIATE');
+            markPlainStarted();
+            await plainMayFinish;
+            if (native.isTransaction) native.exec('ROLLBACK');
+          }
+          return success(request);
+        },
+        undefined,
+        undefined,
+        'proj-a',
+        undefined,
+        outbox,
+      );
+      const request: CleoRpcRequest = {
+        rpc_id: 'plain-rpc',
+        idempotency_key: 'plain-rpc',
+        gateway: 'mutate',
+        domain: 'tasks',
+        operation: 'claim',
+        params: { taskId: 'T100' },
+        caller: {
+          org_id: 'org-a',
+          project_id: 'proj-a',
+          agent_label: 'worker@host-a',
+          scopes: ['cleo:write'],
+          owner_certified: true,
+        },
+      };
+      const auth = { senderKeyId: 'key-a', senderAddress: 'worker@host-a' };
+      const plain = fixture.handler.handle(request, auth);
+      await plainStarted;
+      // No grant: refused before dispatch, so only the adapter's own queue entry can
+      // keep its outbox write out of the plain write's open transaction.
+      let taskReplied = false;
+      const task = fixture.adapter
+        .handle({ envelope: envelope(intent()), body: 'no grant here', auth })
+        .then((reply) => {
+          taskReplied = true;
+          return reply;
+        });
+      for (let turn = 0; turn < 50; turn += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const overlapped = taskReplied;
+      releasePlain();
+      const [reply, plainResponse] = await Promise.all([task, plain]);
+      expect(plainResponse.status).toBe('ok');
+      expect(reply?.metadata.task).toMatchObject({
+        stage: 'refused',
+        code: 'E_TASK_AUTHORIZATION_REQUIRED',
+        seq: 1,
+      });
+      expect(
+        (await outbox.pending('cleo-rpc')).map((entry) => entry.result.metadata.task.seq),
+      ).toEqual([1]);
+      expect(overlapped).toBe(false);
+    } finally {
+      releasePlain();
+      await env.cleanup();
+    }
+  });
+
   it.each([
     { outcome: 'applied', result: success, expected: { op: 'claim', stage: 'applied' } },
     {

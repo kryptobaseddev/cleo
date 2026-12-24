@@ -43,6 +43,7 @@ import type {
   CleoRpcOpenedMail,
   CleoRpcReplyInput,
 } from './cleo-rpc-listener.js';
+import { NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS } from './nexus-jwks.js';
 import type { AgentMbxTaskModule } from './task-v1.js';
 
 /** A pulled relay item (agentmbx/relay PulledItem). */
@@ -316,6 +317,8 @@ export interface RelayDirectRpcMailboxOptions {
   senderKeys?: (host: string) => readonly string[] | undefined;
   /** Refresh sender keys before a pull; true forces a fetch after a pin miss. Failure leaves the poll unacknowledged. */
   refreshSenderKeys?: (force?: boolean) => Promise<void>;
+  /** Minimum interval between forced refreshes for one unknown sender key. */
+  pinRefreshIntervalMs?: number;
   /** Pull page size (default 50). */
   pullLimit?: number;
   /** Called when acking quarantined mail from list() fails; the error never carries the grant. */
@@ -362,6 +365,11 @@ export function createRelayDirectRpcMailbox(
   let lastGrant: string | null = null;
   let client: RelayDirectClient | null = null;
   const pinRetries = new Map<number, RelayDirectPulledItem>();
+  const forcedPinRefreshAt = new Map<string, number>();
+  const pinRefreshIntervalMs = Math.max(
+    0,
+    o.pinRefreshIntervalMs ?? NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS,
+  );
 
   async function getClient(): Promise<RelayDirectClient> {
     const { grant } = await o.grant();
@@ -410,6 +418,7 @@ export function createRelayDirectRpcMailbox(
     held.clear();
     pending.clear();
     pinRetries.clear();
+    forcedPinRefreshAt.clear();
   }
 
   return {
@@ -431,7 +440,12 @@ export function createRelayDirectRpcMailbox(
         const pinMiss = (result: RelayDirectOpenedItem): boolean =>
           !result.ok && result.reason.startsWith('sender key is not pinned for ');
         if (pinMiss(r) && o.refreshSenderKeys) {
-          await o.refreshSenderKeys(true);
+          const lastForced = forcedPinRefreshAt.get(item.sender_pubkey);
+          const now = Date.now();
+          if (lastForced === undefined || now - lastForced >= pinRefreshIntervalMs) {
+            forcedPinRefreshAt.set(item.sender_pubkey, now);
+            await o.refreshSenderKeys(true);
+          }
           r = await c.openItem(item, { senderKeys: o.senderKeys });
         }
         if (!r.ok) {
@@ -448,6 +462,7 @@ export function createRelayDirectRpcMailbox(
           continue;
         }
         pinRetries.delete(item.seq);
+        forcedPinRefreshAt.delete(item.sender_pubkey);
         const env = r.envelope;
         const sigKey = env.sig && typeof env.sig.key === 'string' ? env.sig.key : null;
         pending.set(item.seq, false);
