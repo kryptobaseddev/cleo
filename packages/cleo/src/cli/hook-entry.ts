@@ -1307,7 +1307,7 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
 
 /**
  * `cleo hook stop` (T13796): the one Stop dispatcher in `./stop-dispatch-entry.ts`.
- * Fail-open: an error prints nothing. A Stop never ends the session (T13913).
+ * Fail-open: checkpoint skips are reported on stderr. A Stop never ends the session (T13913).
  */
 async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./stop-dispatch-entry.js');
@@ -1318,18 +1318,26 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
     return 1;
   }
   if (rest.includes('--refresh-lead-checkpoint')) {
-    const sessionId = io.env.CLEO_SESSION_ID;
-    if (sessionId) {
-      try {
-        const { refreshLeadCrashCheckpoint } = await import(
-          '@cleocode/core/sessions/lead-checkpoint.js'
-        );
-        await refreshLeadCrashCheckpoint(io.env.CLAUDE_PROJECT_DIR || process.cwd(), sessionId, {
-          external: true,
-        });
-      } catch {
-        // The last committed checkpoint remains available to a successor.
+    const projectRoot = io.env.CLAUDE_PROJECT_DIR || io.cwd;
+    try {
+      const { resolveBoundSession } = await import('@cleocode/core/store/session-store.js');
+      const bound = await resolveBoundSession(projectRoot, io.env);
+      if (!bound) {
+        io.writeStderr('[cleo hook] lead checkpoint refresh skipped: no bound session\n');
+        return 0;
       }
+      const { refreshLeadCrashCheckpoint } = await import(
+        '@cleocode/core/sessions/lead-checkpoint.js'
+      );
+      const outcome = await refreshLeadCrashCheckpoint(projectRoot, bound.session.id, {
+        external: true,
+      });
+      if (outcome === 'missing' || outcome === 'not-lead')
+        io.writeStderr(`[cleo hook] lead checkpoint refresh skipped: ${outcome}\n`);
+    } catch (err) {
+      io.writeStderr(
+        `[cleo hook] lead checkpoint refresh skipped: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
     }
     return 0;
   }

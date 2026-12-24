@@ -896,6 +896,39 @@ export interface ResumeProjectAnchors {
   source?: ResumeProjectAnchorResolution;
 }
 
+/** Compact durable recovery facts shown without expanding the normal board to its full checkpoint. */
+export interface ResumeLeadCheckpointRecovery {
+  /** Exact read for every saved field and per-section expansion commands. */
+  read: 'cleo session board --lead --crash-checkpoint';
+  /** Current saved intent, absent when only the automatic seed has run. */
+  intent: { savedNextAction: string; blockers: string[] } | null;
+  /** First three saved entries in each section. */
+  tasks: string[];
+  prs: number[];
+  workers: string[];
+  jobs: string[];
+  mail: { id: string; from: string; subject: string }[];
+  openPrHeads: { number: number; headRefOid: string }[];
+  /** Number of saved entries before this preview's three-item cap. */
+  available: {
+    tasks: number;
+    prs: number;
+    workers: number;
+    jobs: number;
+    mail: number;
+    openPrHeads: number;
+  };
+  /** Entries omitted when the durable snapshot was fitted to its byte budget. */
+  omitted: {
+    tasks: number;
+    prs: number;
+    workers: number;
+    jobs: number;
+    mail: number;
+    openPrHeads: number;
+  };
+}
+
 /** Last-checkpoint timing shown on resume surfaces; it never grants lead authority. */
 export interface ResumeLeadCheckpointAge {
   /** ISO time of the last local checkpoint. */
@@ -912,6 +945,8 @@ export interface ResumeLeadCheckpointAge {
   externalMinutes: number | null;
   /** Human-readable external-fact age. */
   externalText: string | null;
+  /** Bounded saved intent and recovery-item preview. */
+  recovery: ResumeLeadCheckpointRecovery;
 }
 
 /**
@@ -919,7 +954,7 @@ export interface ResumeLeadCheckpointAge {
  * default: whole-store counts and the work to pick up, no PR reads.
  */
 export interface ResumeSummary {
-  /** Last durable lead checkpoint age, when one exists. */
+  /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */
   leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */
   registeredJobs?: SessionRegisteredJobs;

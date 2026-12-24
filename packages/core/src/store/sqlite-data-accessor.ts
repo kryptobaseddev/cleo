@@ -299,6 +299,55 @@ export async function setMetaValue(
   await accessor.setMetaValue(key, value);
 }
 
+/**
+ * Compare and replace one local metadata value without waiting for a write lock.
+ * A null expected value means the key must be absent. Busy stores and existing
+ * in-process transactions are skipped for a later heartbeat.
+ */
+export async function tryCompareAndSetMetaValue(
+  cwd: string | undefined,
+  key: string,
+  expected: unknown,
+  value: unknown,
+): Promise<'written' | 'superseded' | 'locked'> {
+  const db = await getDb(cwd);
+  const native = getNativeTasksDb(cwd);
+  const expectedJson = JSON.stringify(expected ?? null);
+  const json = JSON.stringify(value);
+  return (
+    runHeartbeatWrite(
+      db,
+      native,
+      () => {
+        if (!native) return 'locked' as const;
+        native.exec('BEGIN IMMEDIATE');
+        try {
+          const row = native
+            .prepare('SELECT value FROM main.tasks_schema_meta WHERE key = ?')
+            .get(key) as { value: string } | undefined;
+          let current: unknown = null;
+          try {
+            current = row ? (JSON.parse(row.value) as unknown) : null;
+          } catch {
+            current = null;
+          }
+          if (JSON.stringify(current) !== expectedJson) return 'superseded' as const;
+          assertTwinCollapseWritable(native, 'schema_meta');
+          db.insert(schema.schemaMeta)
+            .values({ key, value: json })
+            .onConflictDoUpdate({ target: schema.schemaMeta.key, set: { value: json } })
+            .run();
+          native.exec('COMMIT');
+          return 'written' as const;
+        } finally {
+          if (native.isTransaction) native.exec('ROLLBACK');
+        }
+      },
+      0,
+    ) ?? 'locked'
+  );
+}
+
 /** Write metadata while the caller owns the transaction. */
 async function writeMetaValue(cwd: string | undefined, key: string, value: unknown): Promise<void> {
   const db = await getDb(cwd);

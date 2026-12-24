@@ -161,6 +161,7 @@ async function sessionBoardOp(
     workers?: boolean;
     lead?: boolean;
     compact?: boolean;
+    crashCheckpoint?: boolean;
   },
 ) {
   const {
@@ -190,6 +191,7 @@ async function sessionBoardOp(
         'workers',
         'lead',
         'compact',
+        'crashCheckpoint',
       ].includes(key),
   );
   if (extra !== undefined) return invalid(`Unsupported project board parameter: ${extra}`);
@@ -211,6 +213,8 @@ async function sessionBoardOp(
     return invalid('compact must be a boolean');
   if (params.lead !== undefined && typeof params.lead !== 'boolean')
     return invalid('lead must be a boolean');
+  if (params.crashCheckpoint !== undefined && typeof params.crashCheckpoint !== 'boolean')
+    return invalid('crashCheckpoint must be a boolean');
   if (params.workers !== undefined && typeof params.workers !== 'boolean')
     return invalid('workers must be a boolean');
   if (params.workers) {
@@ -238,7 +242,29 @@ async function sessionBoardOp(
       cursor,
     );
   }
+  if (params.crashCheckpoint && !params.lead) return invalid('crashCheckpoint requires lead');
   if (params.lead) {
+    if (params.crashCheckpoint) {
+      if (
+        params.jobs ||
+        state !== undefined ||
+        cursor !== undefined ||
+        gitCursor !== undefined ||
+        limit !== undefined ||
+        gitPage !== undefined ||
+        prs !== undefined ||
+        mbx !== undefined ||
+        params.compact !== undefined
+      )
+        return invalid('Use crashCheckpoint with lead alone');
+      const { readLeadCrashCheckpoint } = await import(
+        '@cleocode/core/sessions/lead-checkpoint.js'
+      );
+      return {
+        success: true as const,
+        data: await readLeadCrashCheckpoint(getProjectRoot()),
+      };
+    }
     if (
       params.jobs ||
       state !== undefined ||

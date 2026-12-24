@@ -249,6 +249,21 @@ describe('stopDispatch (T13796)', () => {
     expect(sessionEnds()).toEqual([]);
   });
 
+  it('reports a checkpoint refresh skip when no session can be bound', async () => {
+    const { runHookCli } = await import('../hook-entry.js');
+    const io = {
+      env: {},
+      cwd: stateDir,
+      readStdin: async () => STOP,
+      writeStdout: vi.fn(),
+      writeStderr: vi.fn(),
+    };
+    expect(await runHookCli(['stop', '--refresh-lead-checkpoint'], io)).toBe(0);
+    expect(io.writeStderr).toHaveBeenCalledWith(
+      '[cleo hook] lead checkpoint refresh skipped: no bound session\n',
+    );
+  });
+
   it('session-end runs `cleo session end --quiet`, bounded by its wait (T13890, T13913)', async () => {
     const marker = `cleo-t13913-${process.pid}-${Date.now()}`;
     const spawned = vi.mocked(spawn);

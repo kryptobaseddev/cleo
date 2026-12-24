@@ -17,6 +17,7 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const crashRead = vi.hoisted(() => vi.fn());
 const activeWorkers = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/adapters/orca-execution', () => ({
   OrcaExecutionBackend: class {
@@ -35,6 +36,10 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   readResumeEpicPage: epicRead,
 }));
 
+vi.mock('@cleocode/core/sessions/lead-checkpoint.js', () => ({
+  readLeadCrashCheckpoint: crashRead,
+}));
+
 import { SessionHandler } from '../session.js';
 
 describe('session.board is a read-only project query (T15277)', () => {
@@ -49,6 +54,7 @@ describe('session.board is a read-only project query (T15277)', () => {
   beforeEach(() => {
     read.mockReset().mockResolvedValue(fixture);
     leadRead.mockReset().mockResolvedValue({ authority: 'evidence-only' });
+    crashRead.mockReset().mockResolvedValue({ intent: { savedNextAction: 'Recover' }, mail: [] });
   });
 
   it('T14971 follows an epic cursor without replaying tasks or reconciling sessions', async () => {
@@ -192,6 +198,30 @@ describe('session.board is a read-only project query (T15277)', () => {
       await handler.query('board', {});
       expect(leadRead).toHaveBeenCalledTimes(4);
       expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
+  it('T15649 returns the full crash checkpoint through the shared CLI and MCP read', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    try {
+      await runCommand(sessionCommand, {
+        rawArgs: ['board', '--lead', '--crash-checkpoint'],
+      });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ lead: true, crashCheckpoint: true });
+      expect(await handler.query('board', params)).toMatchObject({
+        success: true,
+        data: { intent: { savedNextAction: 'Recover' }, mail: [] },
+      });
+      expect(crashRead).toHaveBeenCalledExactlyOnceWith('/local-project');
+      expect(leadRead).not.toHaveBeenCalled();
+      expect((await handler.query('board', { crashCheckpoint: true })).success).toBe(false);
+      expect(
+        (await handler.query('board', { lead: true, crashCheckpoint: true, compact: true }))
+          .success,
+      ).toBe(false);
     } finally {
       dispatch.mockRestore();
     }

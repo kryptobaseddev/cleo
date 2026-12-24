@@ -1,8 +1,8 @@
 /**
  * Machine-local lead crash checkpoints (T15649, design slice 6).
  *
- * Intent is written in the task mutation's transaction. Later local and external
- * refreshes preserve that intent and never transfer the lead seat.
+ * Intent is written in the task mutation's transaction. The first ordinary lead
+ * mutation seeds local facts; later refreshes preserve intent and never transfer the seat.
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -12,6 +12,7 @@ import { CleoError } from '../errors.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getSession, resolveBoundSessionId } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
+import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
 
 /** Schema-metadata key holding the latest machine-local lead checkpoint. */
@@ -42,12 +43,15 @@ const checkpointSchema = z.object({
   sessionId: text,
   agent: text.nullable(),
   officeEpoch: z.number().int().nonnegative().nullable(),
-  taskId: text,
-  intent: z.object({
-    note: text,
-    savedNextAction: text,
-    blockers: z.array(text),
-  }),
+  taskId: text.nullable(),
+  intent: z
+    .object({
+      note: text.nullable(),
+      noteOmitted: z.literal(true).optional(),
+      savedNextAction: text,
+      blockers: z.array(text),
+    })
+    .nullable(),
   tasks: z.array(
     z.object({
       id: text,
@@ -135,6 +139,9 @@ function fit(checkpoint: LeadCrashCheckpoint): LeadCrashCheckpoint {
     openPrHeads: [...checkpoint.openPrHeads],
     omitted: { ...emptyOmitted(), ...checkpoint.omitted },
   };
+  if (size(fitted) > LEAD_CHECKPOINT_MAX_BYTES && fitted.intent?.note) {
+    fitted.intent = { ...fitted.intent, note: null, noteOmitted: true };
+  }
   for (const key of ['mail', 'openPrHeads', 'jobs', 'workers', 'prs', 'tasks'] as const) {
     while (size(fitted) > LEAD_CHECKPOINT_MAX_BYTES && fitted[key].length > 0) {
       fitted[key].pop();
@@ -261,8 +268,22 @@ export async function readLeadCrashCheckpoint(projectRoot: string, nowMs = Date.
     stored.externalAt === null
       ? null
       : Math.max(0, Math.floor((nowMs - Date.parse(stored.externalAt)) / 60_000));
+  const mailbox = process.env['CLEO_LEAD_MAILBOX'];
   return {
     ...stored,
+    expansion: {
+      tasks: 'cleo list --field /data/tasks',
+      prs: 'cleo session board --prs',
+      workers: 'cleo session board --workers',
+      jobs: 'cleo session job list',
+      mail: mailbox ? `agentmbx inbox ${mailbox}` : 'agentmbx inbox',
+      openPrHeads: 'cleo session board --lead --prs',
+      ...(stored.intent?.noteOmitted && stored.taskId
+        ? {
+            note: `cleo show ${stored.taskId} --recent-notes 1 --field /data/task/notePage`,
+          }
+        : {}),
+    },
     ageMinutes,
     ageText: `the last checkpoint was ${ageMinutes} minutes old`,
     freshness:
@@ -279,6 +300,32 @@ export async function readLeadCrashCheckpoint(projectRoot: string, nowMs = Date.
   };
 }
 
+function assertCheckpointSeat(
+  stored: LeadCrashCheckpoint | null,
+  sessionId: string,
+  allowInitial = false,
+): void {
+  if (
+    stored?.sessionId === sessionId ||
+    (!stored && (allowInitial || process.env['CLEO_AGENT_ROLE'] === 'lead'))
+  )
+    return;
+  // @sync-invariant none:local-only A different session never replaces the recorded lead checkpoint.
+  throw new CleoError(
+    ExitCode.SESSION_UNBOUND,
+    `Session ${sessionId} does not hold the recorded lead checkpoint seat.`,
+    {
+      codeName: 'E_LEAD_SEAT_REQUIRED',
+      fix: 'Run cleo session board --lead to verify the incumbent. Only the recorded lead session may write this checkpoint.',
+      details: {
+        field: 'lead_checkpoint',
+        holderSessionId: stored?.sessionId ?? null,
+        callerSessionId: sessionId,
+      },
+    },
+  );
+}
+
 /** Prepare the intent checkpoint committed by the enclosing task transaction. */
 export async function prepareLeadCrashCheckpoint(
   projectRoot: string,
@@ -293,6 +340,7 @@ export async function prepareLeadCrashCheckpoint(
   const parsed = parseLeadCheckpointNote(note);
   if (!parsed) return null;
   const previous = await readLeadCrashCheckpoint(projectRoot, nowMs);
+  assertCheckpointSeat(previous, sessionId, true);
   const prior = previous?.sessionId === sessionId ? previous : null;
   const empty: LocalFacts = { tasks: [], prs: [], workers: [], jobs: [] };
   const local = await localFacts(projectRoot, prior ?? empty);
@@ -347,7 +395,7 @@ async function defaultExternalReader(): Promise<LeadCheckpointExternalReader> {
   };
 }
 
-/** Refresh a recorded lead's checkpoint without changing its intent or seat. */
+/** Seed or refresh a lead's checkpoint without changing its intent or waiting for a write lock. */
 export async function refreshLeadCrashCheckpoint(
   projectRoot: string,
   sessionId: string,
@@ -357,14 +405,39 @@ export async function refreshLeadCrashCheckpoint(
     nowMs?: number;
     reader?: LeadCheckpointExternalReader;
   } = {},
-): Promise<'missing' | 'not-lead' | 'throttled' | 'refreshed' | 'superseded'> {
+): Promise<'missing' | 'not-lead' | 'throttled' | 'refreshed' | 'superseded' | 'locked'> {
   const accessor = await getTaskAccessor(projectRoot);
   const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
-  if (!stored) return 'missing';
-  if (stored.sessionId !== sessionId || stored.phase === 'ended') return 'not-lead';
+  if (stored?.phase === 'ended') return 'not-lead';
   if ((await getSession(sessionId, projectRoot))?.status !== 'active') return 'not-lead';
+  assertCheckpointSeat(stored, sessionId);
   const nowMs = options.nowMs ?? Date.now();
   const external = options.external === true;
+  if (!stored) {
+    const empty: LocalFacts = { tasks: [], prs: [], workers: [], jobs: [] };
+    const local = await localFacts(projectRoot, empty);
+    const session = await getSession(sessionId, projectRoot);
+    if (!session) return 'not-lead';
+    const seeded = fit({
+      version: 1,
+      phase: 'active',
+      at: new Date(nowMs).toISOString(),
+      externalAt: null,
+      sessionId,
+      agent: session.agentIdentifier ?? session.agentHandle ?? session.agent ?? null,
+      officeEpoch: null,
+      taskId: null,
+      intent: null,
+      ...local.facts,
+      mail: [],
+      openPrHeads: [],
+      omitted: emptyOmitted(),
+      warnings: local.warnings,
+    });
+    if ((await getSession(sessionId, projectRoot))?.status !== 'active') return 'not-lead';
+    const outcome = await tryCompareAndSetMetaValue(projectRoot, LEAD_CHECKPOINT_KEY, null, seeded);
+    return outcome === 'written' ? 'refreshed' : outcome;
+  }
   const previousAt = external ? stored.externalAt : stored.at;
   const throttle = external ? LEAD_EXTERNAL_CHECKPOINT_THROTTLE_MS : LEAD_CHECKPOINT_THROTTLE_MS;
   if (!options.force && previousAt !== null && nowMs - Date.parse(previousAt) < throttle)
@@ -391,13 +464,12 @@ export async function refreshLeadCrashCheckpoint(
     if (heads && mail) next.externalAt = new Date(nowMs).toISOString();
     next.warnings = warnings;
   }
-  let outcome: 'refreshed' | 'superseded' = 'superseded';
-  await accessor.transaction(async (tx) => {
-    const current = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
-    if (!current || JSON.stringify(current) !== JSON.stringify(stored)) return;
-    if ((await getSession(sessionId, projectRoot))?.status !== 'active') return;
-    await tx.setMetaValue(LEAD_CHECKPOINT_KEY, fit(next));
-    outcome = 'refreshed';
-  });
-  return outcome;
+  if ((await getSession(sessionId, projectRoot))?.status !== 'active') return 'not-lead';
+  const outcome = await tryCompareAndSetMetaValue(
+    projectRoot,
+    LEAD_CHECKPOINT_KEY,
+    stored,
+    fit(next),
+  );
+  return outcome === 'written' ? 'refreshed' : outcome;
 }

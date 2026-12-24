@@ -35,7 +35,9 @@ Wait for a confirmed end before replacing that lead.
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
 Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
-reports its age. Age is not death proof, and the snapshot never authorizes takeover.
+reports its age and `checkpointAge.recovery` previews saved intent, work and mail.
+Use `cleo session board --lead --crash-checkpoint` for every saved item and exact
+expansion commands. Age is not death proof, and the snapshot never authorizes takeover.
 
 Orca lead admission records the verified owner terminal and guarded shell PID
 before releasing the first turn. The shell must be Orca's reported process or

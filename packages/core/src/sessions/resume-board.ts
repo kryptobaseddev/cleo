@@ -1306,6 +1306,30 @@ async function readLeadCheckpointAge(
     externalAt: checkpoint.externalAt,
     externalMinutes: checkpoint.externalAgeMinutes,
     externalText: checkpoint.externalAgeText,
+    recovery: {
+      read: 'cleo session board --lead --crash-checkpoint' as const,
+      intent: checkpoint.intent
+        ? {
+            savedNextAction: checkpoint.intent.savedNextAction,
+            blockers: checkpoint.intent.blockers,
+          }
+        : null,
+      tasks: checkpoint.tasks.slice(0, 3).map((task) => task.id),
+      prs: checkpoint.prs.slice(0, 3).map((pr) => pr.number),
+      workers: checkpoint.workers.slice(0, 3).map((worker) => worker.recordId),
+      jobs: checkpoint.jobs.slice(0, 3).map((job) => job.id),
+      mail: checkpoint.mail.slice(0, 3),
+      openPrHeads: checkpoint.openPrHeads.slice(0, 3),
+      available: {
+        tasks: checkpoint.tasks.length,
+        prs: checkpoint.prs.length,
+        workers: checkpoint.workers.length,
+        jobs: checkpoint.jobs.length,
+        mail: checkpoint.mail.length,
+        openPrHeads: checkpoint.openPrHeads.length,
+      },
+      omitted: checkpoint.omitted,
+    },
   };
 }
 
