@@ -399,12 +399,15 @@ export async function listGoneBackgroundJobs(
 
 const jobLookup = { cli: 'cleo session job list', mcp: 'cleo_session_job_list {}' };
 
+/** Most urgent first. */
+const JOB_ORDER: readonly SessionBackgroundJobStatus['state'][] = ['gone', 'unknown', 'running'];
+
 /** Only an explicit target opts a restart hint into the resume view. */
 function harnessJobView(jobs: SessionBackgroundJobStatus[]): ResumeHarnessJobs | undefined {
   const tracked = jobs
     .filter((job) => job.target)
     .reverse()
-    .sort((a, b) => Number(b.state === 'gone') - Number(a.state === 'gone'));
+    .sort((a, b) => JOB_ORDER.indexOf(a.state) - JOB_ORDER.indexOf(b.state));
   if (!tracked.length) return undefined;
   const items = tracked.map((job) => {
     const { id, kind, owner, target, host, remoteId, state, restartHold } = job;

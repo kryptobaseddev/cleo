@@ -138,6 +138,34 @@ describe('lead startup host', () => {
     expect(result.transferAuthorized).toBe(false);
   });
 
+  it('T15643 keeps registered jobs and reports the ones the board left out', async () => {
+    const jobs = {
+      available: true,
+      items: [
+        { id: 'job_1', kind: 'watcher', status: 'gone', needsRearm: true, rearmCommand: './watch' },
+      ],
+      omitted: 0,
+      cli: 'cleo session job list',
+    };
+    const start = (fields: object) =>
+      createLeadStartup(async () => ok({ ...full, ...fields }))(project);
+    const whole = await start({ harnessJobs: jobs });
+    expect(whole.board?.harnessJobs).toEqual(jobs);
+    expect(whole.incomplete).toEqual([]);
+    const next = '3 jobs: cleo session job list';
+    for (const fields of [
+      { harnessJobs: { ...jobs, omitted: 2 } },
+      { harnessJobs: { ...jobs, available: false, items: [] } },
+      { harnessJobs: { unexpected: 'shape' } },
+      { next },
+    ]) {
+      const result = await start(fields);
+      expect(result.incomplete, JSON.stringify(fields)).toEqual(['jobs']);
+      expect(result.board?.roots).toEqual(full.roots);
+    }
+    expect((await start({ next })).board?.next).toBe(next);
+  });
+
   it('names only a declared unresolved index as a gap', async () => {
     for (const index of [undefined, 'resolved', 'missing']) {
       const result = await createLeadStartup(async () => ok({ ...full, index }))(project);

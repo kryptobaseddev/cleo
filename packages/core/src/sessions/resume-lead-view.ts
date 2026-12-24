@@ -5,6 +5,7 @@
 import type {
   ResumeHarnessJobs,
   ResumeLeadHold,
+  ResumeLeadJob,
   ResumeLeadNote,
   ResumeLeadOmission,
   ResumeLeadView,
@@ -30,7 +31,7 @@ export type LeadHoldSource = ResumeLeadHold & { noteNumber?: number };
 export interface LeadViewSource
   extends Omit<
     ResumeLeadView,
-    'holds' | 'directives' | 'inFlight' | 'clipped' | 'omitted' | 'budget'
+    'holds' | 'directives' | 'inFlight' | 'harnessJobs' | 'clipped' | 'omitted' | 'budget'
   > {
   /** The command that prints the handoff note whole. */
   handoffRead: string;
@@ -38,6 +39,8 @@ export interface LeadViewSource
   holds: LeadHoldSource[];
   directives: (LeadNoteSource & { taskId: string })[];
   inFlight: (Omit<ResumeLeadView['inFlight'][number], 'note'> & { note?: LeadNoteSource })[];
+  /** Every registered job, most urgent first. */
+  harnessJobs?: ResumeHarnessJobs;
   /** What the reads behind this view already left out. */
   omitted: ResumeLeadOmission[];
 }
@@ -77,6 +80,48 @@ function cut(text: string, bytes: number): string {
   return `${text.slice(0, end)}…`;
 }
 
+/** Room for the `omitted` entry that counts the jobs left out. */
+const JOB_COUNT_BYTES = 96;
+
+/** Bytes of a job's command or hold reason, and of its shorter fields. */
+const JOB_TEXT_BYTES = 240;
+const JOB_FIELD_BYTES = 80;
+
+/** The first line of a text, cut to `bytes` and marked with an ellipsis when anything is missing. */
+function firstLine(text: string, bytes: number): string {
+  const whole = text.trim();
+  const line = whole.split(/[\r\n\u2028\u2029]/, 1)[0] ?? '';
+  const kept = cut(line, bytes);
+  return kept === line && line !== whole ? `${line}…` : kept;
+}
+
+/** A job as one bounded line. A live one needs no command; a `notice` view names only reads. */
+function jobRow(job: ResumeHarnessJobs['items'][number], readOnly: boolean): ResumeLeadJob {
+  const field = (text?: string) => text && firstLine(text, JOB_FIELD_BYTES);
+  const { kind, status, id, needsRearm, holdReason, rearmCommand } = job;
+  const row = {
+    kind: firstLine(kind, JOB_FIELD_BYTES),
+    owner: field(job.owner),
+    target: field(job.target),
+    status,
+  };
+  if (status === 'live') return row;
+  const command = rearmCommand && firstLine(rearmCommand, JOB_TEXT_BYTES);
+  return {
+    ...row,
+    id,
+    host: field(job.host),
+    remoteId: field(job.remoteId),
+    needsRearm,
+    ...(holdReason && { holdReason: firstLine(holdReason, JOB_TEXT_BYTES) }),
+    ...(command &&
+      !readOnly && {
+        rearmCommand: command,
+        ...(command !== rearmCommand.trim() && { rearmBytes: Buffer.byteLength(rearmCommand) }),
+      }),
+  };
+}
+
 function noteOf({ at, text, read }: LeadNoteSource, bytes: number): ResumeLeadNote {
   const kept = cut(text, bytes);
   // A task note arrives already cut to one line, marked with the same ellipsis.
@@ -110,8 +155,8 @@ interface Kept {
   heads: number;
   holds: readonly LeadHoldSource[];
   blockers: readonly string[];
-  /** Gone and unknown jobs. */
-  jobs: ResumeHarnessJobs['items'];
+  /** Unset until the rest is settled. The jobs left out are then counted. */
+  jobs?: readonly ResumeLeadJob[];
   action: string;
   reason?: string;
   directives: boolean;
@@ -128,7 +173,11 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   };
   omit('blockers', source.blockers.length - blockers.length, source.handoffRead);
   const { harnessJobs } = source;
-  if (harnessJobs) omit('jobs', harnessJobs.items.length - kept.jobs.length, harnessJobs.cli);
+  if (harnessJobs && kept.jobs) {
+    const { available, items, cli } = harnessJobs;
+    if (available) omit('jobs', items.length - kept.jobs.length, cli);
+    else omitted.push({ section: 'jobs', count: null, read: cli });
+  }
   if (!kept.directives) omit('directives', source.directives.length, source.more.lead);
   const hidden = source.inFlight.slice(rows).map((task) => task.id);
   omit(
@@ -155,7 +204,6 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
     blockers,
     ...(kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
     checkpoint: source.checkpoint,
-    ...(harnessJobs && { harnessJobs: { ...harnessJobs, items: kept.jobs } }),
     directives: kept.directives
       ? source.directives.map((d) => ({ taskId: d.taskId, ...noteOf(d, noteBytes) }))
       : [],
@@ -179,6 +227,8 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
       },
     }),
     workers: source.workers,
+    ...(harnessJobs &&
+      kept.jobs?.length && { harnessJobs: { items: [...kept.jobs], cli: harnessJobs.cli } }),
     ...(omitted.length > 0 && { omitted }),
     cursor: source.cursor,
     more: source.more,
@@ -186,12 +236,13 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
 }
 
 /**
- * Shape and fit the view. The action, then every hold, every blocker and every gone
- * or unknown job stay whole while they fit {@link RESUME_LEAD_MAX_BYTES}. PR heads come next.
- * Directives, task notes and list rows give way first. A cut note names the read that
- * returns it, and anything left out is counted in `omitted` with the command that lists it.
+ * Shape and fit the view. The action, then every hold, then every blocker stay
+ * whole while they fit {@link RESUME_LEAD_MAX_BYTES}. PR heads come next.
+ * Directives, task notes and list rows give way first. Registered jobs come last, in the room
+ * the rest left, and may use {@link RESUME_LEAD_MAX_BYTES}: they never cut a directive.
+ * A cut note names the read that returns it, and anything left out is counted in `omitted` with the command that lists it.
  *
- * @param source - The uncut handoff, holds, directives and tasks.
+ * @param source - The uncut handoff, holds, directives, tasks and jobs.
  * @returns The view, never above {@link RESUME_LEAD_MAX_BYTES}.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
@@ -217,50 +268,61 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     heads: 0,
     holds: source.holds,
     blockers: source.blockers,
-    jobs: source.harnessJobs?.items ?? [],
     action: source.savedNextAction,
     reason: source.statusReason,
     directives: true,
   };
-  for (const limit of [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
+  const rows = source.harnessJobs?.items.map((job) => jobRow(job, !!source.notice)) ?? [];
+  // The rest is settled, so jobs take what it left. A PR list that fits whole stays whole.
+  const withJobs = (settled: Kept, limit: number): ResumeLeadView => {
+    if (!source.harnessJobs) return done(settled, limit);
+    if (fits({ ...settled, jobs: rows }, limit)) return done({ ...settled, jobs: rows }, limit);
+    let shown: readonly ResumeLeadJob[] = [];
+    for (const row of rows) {
+      const next = [...shown, row];
+      if (!fits({ ...settled, jobs: next }, RESUME_LEAD_MAX_BYTES)) break;
+      shown = next;
+    }
+    return done({ ...settled, jobs: shown }, RESUME_LEAD_MAX_BYTES);
+  };
+  // Held back with or without jobs, so their count costs no hold, blocker, directive or task.
+  const most = RESUME_LEAD_MAX_BYTES - JOB_COUNT_BYTES;
+  for (const [limit, room] of [
+    [RESUME_LEAD_BYTES, RESUME_LEAD_BYTES],
+    [RESUME_LEAD_MAX_BYTES, most],
+  ] as const) {
     for (const step of [...STEPS, BARE])
-      if (fits({ ...whole, step, heads }, limit)) return done({ ...whole, step }, limit);
-    if (fits({ ...whole, step: BARE }, limit)) return done({ ...whole, step: BARE }, limit);
+      if (fits({ ...whole, step, heads }, room)) return withJobs({ ...whole, step, heads }, limit);
+    if (fits({ ...whole, step: BARE }, room)) return withJobs({ ...whole, step: BARE }, limit);
   }
 
-  // Only hand-written notes or many lost jobs can get here. Settle the action first, then add what fits.
-  const limit = RESUME_LEAD_MAX_BYTES;
+  // Only hand-written notes can get here. Settle the action first, then add what fits.
   const bare: Kept = {
     ...whole,
     step: BARE,
     holds: [],
     blockers: [],
-    jobs: [],
     reason: source.statusReason && cut(source.statusReason, 1200),
   };
   let kept = bare;
   for (const bytes of [Number.POSITIVE_INFINITY, 4096, 2048, 1024]) {
     const action = cut(source.savedNextAction, bytes);
     kept = { ...bare, action };
-    if (fits(kept, limit)) break;
+    if (fits(kept, most)) break;
     kept = { ...kept, directives: false };
-    if (fits(kept, limit)) break;
+    if (fits(kept, most)) break;
   }
   for (const hold of source.holds) {
-    if (size(hold) > limit) continue;
+    if (size(hold) > most) continue;
     const next = { ...kept, holds: [...kept.holds, hold] };
-    if (fits(next, limit)) kept = next;
+    if (fits(next, most)) kept = next;
   }
   for (const blocker of source.blockers) {
-    if (size(blocker) > limit) continue;
+    if (size(blocker) > most) continue;
     const next = { ...kept, blockers: [...kept.blockers, blocker] };
-    if (fits(next, limit)) kept = next;
+    if (fits(next, most)) kept = next;
   }
-  for (const job of source.harnessJobs?.items ?? []) {
-    const next = { ...kept, jobs: [...kept.jobs, job] };
-    if (fits(next, limit)) kept = next;
-  }
-  return done(kept, limit);
+  return withJobs(kept, RESUME_LEAD_MAX_BYTES);
 }
 
 /**

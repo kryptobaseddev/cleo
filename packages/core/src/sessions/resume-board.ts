@@ -1904,23 +1904,8 @@ async function leadResumeView(
         },
       }),
     workers: { recorded: workers, read: 'cleo session board --workers' },
-    ...(jobs?.available && {
-      harnessJobs: {
-        // Gone first. While another session leads, the view names only reads.
-        items: jobs.items
-          .filter((job) => job.status !== 'live')
-          .map((job) => (notice ? { ...job, rearmCommand: undefined } : job)),
-        live: jobs.items.filter((job) => job.status === 'live').length,
-        cli: jobs.cli,
-      },
-    }),
-    omitted: [
-      ...unshown,
-      ...fromSessions.omitted,
-      ...(jobs && !jobs.available
-        ? [{ section: 'jobs' as const, count: null, read: jobs.cli }]
-        : []),
-    ],
+    harnessJobs: jobs,
+    omitted: [...unshown, ...fromSessions.omitted],
     cursor: board.recheckCursor,
     more: {
       // The flags the cursor was bound to.

@@ -784,6 +784,24 @@ export interface ResumeLeadHold {
   text: string;
 }
 
+/** One registered job in the lead resume (T15643). Every text is one bounded line; a cut one ends in `…`. */
+export interface ResumeLeadJob {
+  kind: string;
+  owner?: string;
+  target?: string;
+  status: 'live' | 'gone' | 'unknown';
+  /** A live job stops at `status`. */
+  id?: string;
+  host?: string;
+  remoteId?: string;
+  needsRearm?: boolean;
+  /** Redacted. Never run it when `rearmBytes` is set. */
+  rearmCommand?: string;
+  /** UTF-8 bytes of the whole command, set when `rearmCommand` shows only its start. */
+  rearmBytes?: number;
+  holdReason?: string;
+}
+
 /** Something the lead resume left out, with the command that lists it (T15646). */
 export interface ResumeLeadOmission {
   section:
@@ -802,7 +820,7 @@ export interface ResumeLeadOmission {
     | 'sessionBlockers'
     /** Ended sessions not checked for a STOP or HOLD. */
     | 'sessions'
-    /** Gone or unknown registered jobs. */
+    /** Registered jobs. */
     | 'jobs';
   /** How many; null when the source could not be read. */
   count: number | null;
@@ -897,11 +915,11 @@ export interface ResumeLeadView {
     failed: number;
   };
   /**
-   * Jobs registered against a task or PR (T15643). `items` holds each gone and then each
-   * unknown one, whole; `live` counts the rest and `cli` lists them all. A `notice`
-   * withholds every re-arm command. Nothing here runs a command.
+   * Jobs registered against a task or PR (T15643): gone, then unknown, then live. They use
+   * only the room the rest of the view left. Rows without room are counted in `omitted`.
+   * A `notice` withholds every re-arm command. Nothing here runs a command.
    */
-  harnessJobs?: Pick<ResumeHarnessJobs, 'items' | 'cli'> & { live: number };
+  harnessJobs?: { items: ResumeLeadJob[]; cli: string };
   /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
   workers: { recorded: number | null; read: string };
   /** Everything that did not fit or was not checked. Absent when the view is whole. */
