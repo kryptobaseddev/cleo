@@ -835,13 +835,14 @@ export async function readResumeLead(
     const terse = { ...essential, guidance: undefined };
     if (fits(terse)) return terse;
 
-    // Keep the exact root identifiers, notes and paging selectors. Only
-    // advertise the extra lookup command when some note is actually withheld.
-    const compactSources = {
+    // Keep the exact root identifiers, notes and paging selectors. Even
+    // when a root is withheld, the lookup hint must yield to a real hold.
+    const untitled = {
       ...terse,
       roots: terse.roots.map((row) => ({ ...row, title: undefined })),
-      withheldRead: terse.roots.some((row) => row.withheld) ? terse.withheldRead : undefined,
     };
+    if (untitled.roots.some((row) => row.withheld) && fits(untitled)) return untitled;
+    const compactSources = { ...untitled, withheldRead: undefined };
     if (fits(compactSources)) return compactSources;
 
     // The cursor digest includes the complete live listing, even when

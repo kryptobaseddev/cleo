@@ -1401,6 +1401,11 @@ describe('project anchors beyond recent sessions', () => {
         ['1. __STOP__ d', '__STOP__ d'],
         ['- [ ] STOP changes', 'STOP changes'],
         ['- hold: the tag', 'hold: the tag'],
+        ['Stop: no deploys', 'Stop: no deploys'],
+        [
+          'Done. HOLD on, do not merge PR 5 until signoff',
+          'HOLD on, do not merge PR 5 until signoff',
+        ],
         ['CI is red. HOLD the tag', 'HOLD the tag'],
         ['Stop-gap docs. “STOP” now', '“STOP” now'],
         ['Hold music playing.\n[HOLD: reason]', '[HOLD: reason]'],
@@ -1414,6 +1419,10 @@ describe('project anchors beyond recent sessions', () => {
         'I stopped the job.',
         'Fixed the non-STOP path.',
         'STOPPED cleanly.',
+        'Stop hook fixed.',
+        'Fixed it. Stop hook now runs.',
+        'Done. Stop the server.',
+        'Done. stop the server.',
         'Hold on, this passed.',
         'Stop-gap documentation. Deploy when ready.',
         'Stop loss note',
@@ -1432,6 +1441,7 @@ describe('project anchors beyond recent sessions', () => {
         '☐ STOP changes',
         'Done. STOP, wait for review.',
         'Review. **HOLD** this deploy.',
+        'HOLD on, do not merge PR 5 until signoff',
         'HOLD music service deploy',
         'STOP-gap release until signoff',
       ];
@@ -1470,6 +1480,50 @@ describe('project anchors beyond recent sessions', () => {
       expect(
         prioritizeHandoffs([...notes.map((note) => ({ note })), { note: actual }], 1)[0]?.note,
       ).toBe(actual);
+    });
+
+    it('T15683 keeps a real STOP and cursor despite four long ordinary status notes', async () => {
+      const accessor = await getTaskAccessor(root);
+      const stop = 'STOP: wait for signoff';
+      const prose = ['Fixed it. Stop hook now runs.', 'Done. Stop the server.'];
+      for (let i = 0; i <= 4; i++) {
+        const note = i ? prose[i % 2] + 'x'.repeat(1900) : stop;
+        await accessor.upsertSingleSession({
+          ...session('ses_crowd_' + i, 'ended'),
+          handoffJson: JSON.stringify({ note }),
+        });
+      }
+      const board = await read();
+      expect(board.recentSessionHolds).toEqual([
+        { sessionId: 'ses_crowd_0', endedAt: PAST, note: stop },
+      ]);
+      expect(board.recheckCursor).toMatch(/^lead\./);
+    });
+
+    it('T15683 omits lookup help before a hold even with a withheld root', async () => {
+      note('T9003', 'x'.repeat(9000));
+      const before = await refused();
+      const row = { sessionId: 'ses_withheld', endedAt: PAST, note: 'STOP: keep the lead' };
+      const roots = before.roots.map((r) => ({ ...r, title: undefined }));
+      const withHint = {
+        ...before,
+        roots,
+        recentSessionHolds: [row],
+        localOrca: undefined,
+        guidance: undefined,
+      };
+      expect(before.withheldRead).toBeTruthy();
+      row.note += 'x'.repeat(8192 + 40 - Buffer.byteLength(JSON.stringify(withHint)));
+      await (await getTaskAccessor(root)).upsertSingleSession({
+        ...session(row.sessionId, 'ended'),
+        handoffJson: JSON.stringify({ note: row.note }),
+      });
+      const board = await refused();
+      expect(board.recentSessionHolds).toEqual([row]);
+      expect(board.roots).toEqual(roots);
+      expect(board.roots[2]).toMatchObject({ id: 'T9003', withheld: true, beforeNote: 1 });
+      expect(board.withheldRead).toBeUndefined();
+      expect(board.recheckCursor).toBeNull();
     });
 
     it('T15683 drops titles and unused lookup help before paging out an exact-fit STOP', async () => {

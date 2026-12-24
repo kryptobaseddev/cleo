@@ -552,16 +552,16 @@ export function sessionHoldStart(text: string): number | null {
   for (const match of text.matchAll(directive)) {
     const word = match[1]!;
     const rest = text.slice(match.index + match[0].length);
+    // Match standing directives: capitals or an explicit colon. Sentence
+    // case alone can describe a Stop hook. "HOLD on, do not merge" is a hold.
+    const capitals = word === word.toUpperCase();
+    if (!capitals && !/^[\t\p{Zs}]*:/u.test(rest)) continue;
     const hold = word.toUpperCase() === 'HOLD';
-    if (hold && /^[\t\p{Zs}]+on[,!.]/iu.test(rest)) continue;
 
     // Treat compound nouns as prose unless an explicit capitalized command
     // names a deployment or condition in the same sentence. Prefer a visible
     // hold in that ambiguous case. A later sentence is evaluated separately.
-    if (
-      (hold ? holdNoun : stopNoun).test(rest) &&
-      !(word === word.toUpperCase() && releaseCondition.test(rest))
-    )
+    if ((hold ? holdNoun : stopNoun).test(rest) && !(capitals && releaseCondition.test(rest)))
       continue;
     return match.index + (listPrefix.exec(match[0])?.[0].length ?? 0);
   }
