@@ -102,7 +102,7 @@ describe('session.board is a read-only project query (T15277)', () => {
 
   it('T15592 shares the optional workers probe and cursor validation between CLI and MCP', async () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
-    activeWorkers.mockResolvedValue(null);
+    activeWorkers.mockResolvedValue('orca-timeout');
     try {
       await handler.query('board', {});
       await handler.query('board', { lead: true });
@@ -129,7 +129,7 @@ describe('session.board is a read-only project query (T15277)', () => {
       expect(params).toEqual({ workers: true });
       expect(await handler.query('board', params)).toMatchObject({
         success: true,
-        data: { coverage: 'unavailable', workers: null },
+        data: { coverage: 'unavailable', gaps: ['orca-timeout'], workers: null },
       });
       expect(activeWorkers).toHaveBeenCalledExactlyOnceWith('/local-project');
       const cursor = 'workers.' + 'a'.repeat(43);
@@ -215,7 +215,14 @@ describe('session.board is a read-only project query (T15277)', () => {
         success: true,
         data: { intent: { savedNextAction: 'Recover' }, mail: [] },
       });
-      expect(crashRead).toHaveBeenCalledExactlyOnceWith('/local-project');
+      expect(crashRead).toHaveBeenCalledExactlyOnceWith(
+        '/local-project',
+        expect.any(Number),
+        false,
+      );
+      await handler.query('board', { ...params, cursor: 'previous' });
+      expect(crashRead).toHaveBeenLastCalledWith('/local-project', expect.any(Number), true);
+      expect((await handler.query('board', { ...params, cursor: 'other' })).success).toBe(false);
       expect(leadRead).not.toHaveBeenCalled();
       expect((await handler.query('board', { crashCheckpoint: true })).success).toBe(false);
       expect(

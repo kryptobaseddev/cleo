@@ -303,17 +303,26 @@ export async function setMetaValue(
  * Compare and replace one local metadata value without waiting for a write lock.
  * A null expected value means the key must be absent. Busy stores and existing
  * in-process transactions are skipped for a later heartbeat.
+ *
+ * @param cwd - Project directory.
+ * @param key - Metadata key to replace.
+ * @param expected - Value the key must still hold.
+ * @param value - Replacement value.
+ * @param options - `also`: further keys written in the same transaction;
+ *   `busyTimeoutMs`: lock wait. @defaultValue 0
+ * @returns Whether the value was written, replaced by another writer, or skipped on a lock.
  */
 export async function tryCompareAndSetMetaValue(
   cwd: string | undefined,
   key: string,
   expected: unknown,
   value: unknown,
+  options: { also?: Readonly<Record<string, unknown>>; busyTimeoutMs?: number } = {},
 ): Promise<'written' | 'superseded' | 'locked'> {
   const db = await getDb(cwd);
   const native = getNativeTasksDb(cwd);
   const expectedJson = JSON.stringify(expected ?? null);
-  const json = JSON.stringify(value);
+  const writes = Object.entries({ ...options.also, [key]: value });
   return (
     runHeartbeatWrite(
       db,
@@ -333,17 +342,20 @@ export async function tryCompareAndSetMetaValue(
           }
           if (JSON.stringify(current) !== expectedJson) return 'superseded' as const;
           assertTwinCollapseWritable(native, 'schema_meta');
-          db.insert(schema.schemaMeta)
-            .values({ key, value: json })
-            .onConflictDoUpdate({ target: schema.schemaMeta.key, set: { value: json } })
-            .run();
+          for (const [metaKey, metaValue] of writes) {
+            const json = JSON.stringify(metaValue);
+            db.insert(schema.schemaMeta)
+              .values({ key: metaKey, value: json })
+              .onConflictDoUpdate({ target: schema.schemaMeta.key, set: { value: json } })
+              .run();
+          }
           native.exec('COMMIT');
           return 'written' as const;
         } finally {
           if (native.isTransaction) native.exec('ROLLBACK');
         }
       },
-      0,
+      options.busyTimeoutMs ?? 0,
     ) ?? 'locked'
   );
 }

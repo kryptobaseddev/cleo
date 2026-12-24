@@ -8,7 +8,7 @@ TypeScript build.
 ## Architecture gates
 
 44 of the `lint-*.mjs` and `check-*.mjs` scripts here are the SSoT and
-architecture gates. The table in [`AGENTS.md`](../AGENTS.md) ("SSoT &
+architecture gates. The table in [`AGENTS-REFERENCE.md`](../AGENTS-REFERENCE.md) ("SSoT &
 Architectural Gates") is the reference for each one: script, baseline file and
 rule. This README does not repeat it.
 
@@ -16,7 +16,7 @@ rule. This README does not repeat it.
   `cleo check arch --strict` is zero-tolerance.
 - CI runs each gate as a step of the `Repo Lints` job in
   `.github/workflows/ci.yml` (`Arch Gates (node)` / `Arch Gates (installed)`).
-- Gate 20 (`lint-arch-gate-parity.mjs`) keeps the AGENTS.md table, the gate list
+- Gate 20 (`lint-arch-gate-parity.mjs`) keeps the AGENTS-REFERENCE.md table, the gate list
   bundled in `cleo check arch` (`packages/cleo/src/cli/commands/check.ts`) and
   the CI steps in agreement, so add a new gate in all three places.
 

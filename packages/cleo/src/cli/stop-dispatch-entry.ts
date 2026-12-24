@@ -124,7 +124,7 @@ export interface StopDispatchDeps {
   /** The ask-enforce hook's stdout for this Stop (empty when it does not answer). */
   readonly askEnforce: (input: string) => Promise<string>;
   /** Start a detached lead-checkpoint refresh without delaying the Stop answer. */
-  readonly refreshCheckpoint?: () => void;
+  readonly refreshCheckpoint?: (input: string) => void;
   /** One diagnostic line to stderr (a deadline hit). */
   readonly warn?: (line: string) => void;
 }
@@ -254,7 +254,7 @@ export async function stopDispatch(
   deps: StopDispatchDeps,
 ): Promise<{ readonly stdout: string; readonly tickAbandoned?: true }> {
   try {
-    deps.refreshCheckpoint?.();
+    deps.refreshCheckpoint?.(stdin);
   } catch {
     // Crash recovery is best-effort and never holds or blocks the turn.
   }
@@ -394,8 +394,14 @@ export function processStopDispatchDeps(
     provider === 'codex' && !stopInsideCleoProject(input, env);
   return {
     provider,
-    ...(env.CLEO_AGENT_ROLE === 'lead'
-      ? { refreshCheckpoint: () => refreshLeadCheckpointDetached(provider, env) }
+    // Without a declared role the child reads it from the session record; a declared worker never asks.
+    ...(!env.CLEO_AGENT_ROLE || env.CLEO_AGENT_ROLE === 'lead'
+      ? {
+          refreshCheckpoint: (input) => {
+            if (env.CLEO_AGENT_ROLE === 'lead' || stopInsideCleoProject(input, env))
+              refreshLeadCheckpointDetached(provider, env);
+          },
+        }
       : {}),
     askEnforce: async (input) => {
       if (outside(input)) return '';

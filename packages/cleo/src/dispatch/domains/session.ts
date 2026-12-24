@@ -248,7 +248,7 @@ async function sessionBoardOp(
       if (
         params.jobs ||
         state !== undefined ||
-        cursor !== undefined ||
+        (cursor !== undefined && cursor !== 'previous') ||
         gitCursor !== undefined ||
         limit !== undefined ||
         gitPage !== undefined ||
@@ -256,13 +256,13 @@ async function sessionBoardOp(
         mbx !== undefined ||
         params.compact !== undefined
       )
-        return invalid('Use crashCheckpoint with lead alone');
+        return invalid('Use crashCheckpoint with lead alone, or with cursor=previous');
       const { readLeadCrashCheckpoint } = await import(
         '@cleocode/core/sessions/lead-checkpoint.js'
       );
       return {
         success: true as const,
-        data: await readLeadCrashCheckpoint(getProjectRoot()),
+        data: await readLeadCrashCheckpoint(getProjectRoot(), Date.now(), cursor === 'previous'),
       };
     }
     if (
@@ -275,6 +275,13 @@ async function sessionBoardOp(
       return invalid(
         'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
       );
+    if (cursor?.startsWith('holds.')) {
+      const { readSessionHoldPage } = await import('@cleocode/core/sessions/handoff.js');
+      const page = await readSessionHoldPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : invalid('Restart the session hold read with --cursor holds.first');
+    }
     if (cursor !== undefined && !/^lead\.[A-Za-z0-9_-]{43}$/.test(cursor))
       return invalid('Pass recheckCursor from the retained lead board or omit cursor');
     const { readResumeLead } = await import('@cleocode/core/sessions/resume-board.js');
@@ -307,6 +314,7 @@ async function sessionBoardOp(
         incumbent: board.incumbent,
         prCheck: board.prCheck,
         actionPrStatus: board.actionPrStatus,
+        ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
       },
     };
   }
@@ -710,6 +718,19 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         await sessionEndStale(projectRoot, { stale: params.stale, apply: params.apply === true }),
         'end',
       );
+    }
+    if (params.continuation) {
+      const { continuationInputError } = await import('@cleocode/core/sessions/handoff.js');
+      const problem = continuationInputError(params.continuation);
+      if (problem) {
+        return lafsError(
+          // @sync-invariant none:input-shape Refuse before session end releases the writer's claims.
+          'E_VALIDATION',
+          problem,
+          'end',
+          'The session is still open. Keep full instructions in task notes and pass their task IDs with --ref.',
+        );
+      }
     }
     // End the session first (T140: pass sessionSummary for structured ingestion)
     const endResult = await coreOps.end(params);

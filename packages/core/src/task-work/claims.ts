@@ -186,8 +186,9 @@ export interface SessionHeartbeatResult {
  * The ONE activity heartbeat a bound session's successful mutation triggers
  * (T12540 · T12502): refresh the session's `lastActivity` (throttled to once
  * per `SESSION_ACTIVITY_THROTTLE_MS`), extend its claim leases, and refresh a
- * recorded lead's crash checkpoint when its own minute throttle expires. An
- * active lead's first mutation seeds an empty-intent checkpoint.
+ * lead's crash checkpoint: at once when a claim, PR, worker or job changed, else
+ * when its own minute throttle expires. An active lead's first mutation seeds an
+ * empty-intent checkpoint, or takes the seat of a holder that ended or died.
  * Activity and claims are best-effort, cheap in the common case (an indexed
  * read, no write lock), and skip rather than wait on a contended lock; a failure
  * of one never stops the other. Checkpoint code loads only for that lead session.
@@ -250,12 +251,7 @@ export async function heartbeatProjectSession(
   }
   try {
     const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
-    const checkpointAt = checkpoint ? Date.parse(checkpoint.at) : Number.NaN;
-    if (
-      (checkpoint?.sessionId === sessionId &&
-        (!Number.isFinite(checkpointAt) || nowMs - checkpointAt >= 60_000)) ||
-      (!checkpoint && process.env['CLEO_AGENT_ROLE'] === 'lead')
-    ) {
+    if (checkpoint?.sessionId === sessionId || process.env['CLEO_AGENT_ROLE'] === 'lead') {
       const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
       await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs });
     }

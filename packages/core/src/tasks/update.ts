@@ -27,7 +27,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
-import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
+import type { PreparedLeadCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -132,7 +132,7 @@ export interface UpdateTaskOptions {
   depends?: string[];
   addDepends?: string[];
   removeDepends?: string[];
-  notes?: string;
+  notes?: TasksUpdateQueryParams['notes'];
   /** Save the note as a lead action, bound to a current linked PR receipt. */
   checkpointPr?: number;
   /** Bind to a distinct unclaimed task on the same project board. */
@@ -277,7 +277,7 @@ function withRemoved(values: string[] | undefined, removed: string[]): string[] 
 function applyCollectionOps(
   target: Task,
   options: UpdateTaskOptions,
-  note: string | undefined,
+  notes: readonly string[],
 ): void {
   if (options.labels !== undefined) target.labels = [...options.labels];
   if (options.addLabels?.length) target.labels = withAdded(target.labels, options.addLabels);
@@ -316,7 +316,7 @@ function applyCollectionOps(
     target.relates = (target.relates ?? []).filter((r) => !toRemove.has(r.taskId));
   }
 
-  if (note !== undefined) target.notes = [...(target.notes ?? []), note];
+  if (notes.length) target.notes = [...(target.notes ?? []), ...notes];
 }
 
 /**
@@ -329,13 +329,13 @@ function rebaseTaskUpdate(
   staged: Task,
   changes: readonly string[],
   options: UpdateTaskOptions,
-  note: string | undefined,
+  notes: readonly string[],
 ): Task {
   const next: Task = { ...current };
   for (const change of new Set(changes)) {
     for (const field of SCALAR_FIELDS_BY_CHANGE[change] ?? []) copyTaskField(next, staged, field);
   }
-  applyCollectionOps(next, options, note);
+  applyCollectionOps(next, options, notes);
   return next;
 }
 
@@ -361,6 +361,24 @@ export async function updateTask(
     options.checkpointPr !== undefined ||
     options.checkpointTask !== undefined ||
     options.checkpointBlockers !== undefined;
+  const notes = Array.isArray(options.notes)
+    ? [...options.notes]
+    : options.notes === undefined
+      ? []
+      : [options.notes];
+  // The checkpoint validator names the eligible roots and the offending field.
+  if (
+    !checkpoint &&
+    options.notes !== undefined &&
+    (!notes.length || notes.some((note) => typeof note !== 'string' || !note.trim()))
+  ) {
+    // @sync-invariant none:input-shape Refuse the complete batch before changing the task.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'Provide one or more nonblank notes.');
+  }
+  if (checkpoint && notes.length !== 1) {
+    // @sync-invariant none:input-shape Each checkpoint binds exactly one action.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'A checkpoint requires exactly one note.');
+  }
   if (checkpoint && options.status !== undefined) {
     // @sync-invariant none:input-shape A checkpoint is independent of task and claim transitions.
     throw new CleoError(ExitCode.VALIDATION_ERROR, 'Save a checkpoint separately from --status.');
@@ -415,11 +433,11 @@ export async function updateTask(
 
   await requireActiveSession('tasks.update', cwd);
 
-  let durableCheckpoint: LeadCrashCheckpoint | null = null;
+  let durableCheckpoint: PreparedLeadCheckpoint | null = null;
   if (checkpoint) {
     const { prepareLeadCheckpoint } = await import('../sessions/resume-board.js');
-    const notes = await prepareLeadCheckpoint(resolveOrCwd(cwd), options);
-    if (!notes) {
+    const action = await prepareLeadCheckpoint(resolveOrCwd(cwd), { ...options, notes: notes[0] });
+    if (!action) {
       // @sync-invariant none:input-shape Missing checkpoint evidence must not fall back to a plain note.
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
@@ -429,11 +447,11 @@ export async function updateTask(
         },
       );
     }
+    notes[0] = action;
     const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-    durableCheckpoint = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, notes);
+    durableCheckpoint = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
     options = {
       ...options,
-      notes,
       expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
     };
   }
@@ -630,19 +648,13 @@ export async function updateTask(
   if (options.addDepends?.length) changes.push('depends');
   if (options.removeDepends?.length) changes.push('depends');
 
-  const timestampedNote =
-    options.notes === undefined
-      ? undefined
-      : `${new Date()
-          .toISOString()
-          .replace('T', ' ')
-          .replace(/\.\d+Z$/, ' UTC')}: ${options.notes}`;
-
-  applyCollectionOps(task, options, timestampedNote);
+  const stamp = now.replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+  const timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
+  applyCollectionOps(task, options, timestampedNotes);
 
   validateDependencyWaiver(options.priority, options.dependsWaiver, task.depends ?? []);
 
-  if (timestampedNote !== undefined) changes.push('notes');
+  if (timestampedNotes.length) changes.push('notes');
 
   if (options.acceptance !== undefined) {
     task.acceptance = options.acceptance;
@@ -896,7 +908,7 @@ export async function updateTask(
         },
       );
     }
-    written = rebaseTaskUpdate(current, task, changes, options, timestampedNote);
+    written = rebaseTaskUpdate(current, task, changes, options, timestampedNotes);
     written.updatedAt = nextTaskVersion(current, now);
     // T13474: the resulting labels hold at most one known gate profile, and a
     // profile is never added over recorded code evidence.
@@ -947,8 +959,8 @@ export async function updateTask(
     await tx.upsertSingleTask(written);
 
     if (durableCheckpoint) {
-      const { LEAD_CHECKPOINT_KEY } = await import('../sessions/lead-checkpoint.js');
-      await tx.setMetaValue(LEAD_CHECKPOINT_KEY, durableCheckpoint);
+      const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+      await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint);
     }
 
     // T13474: every gate profile change is audited in the same write.

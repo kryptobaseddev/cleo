@@ -50,10 +50,13 @@ import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
 import { getLogger } from '../logger.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { loadNodeSqliteDrizzle } from '../store/drizzle-node-sqlite.js';
+import { type CleoDbSnapshotHandle, openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import { tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
-import { getDb } from '../store/sqlite.js';
+import { getDb, getDbPath } from '../store/sqlite.js';
 import { claimFromColumns, isLiveClaim } from '../store/task-claim.js';
+import { assertStorePathIsNotWorktreeResident } from '../store/worktree-isolation-guard.js';
 
 /**
  * A fresh adapter instance id, assigned before spawn so the record and the
@@ -908,19 +911,31 @@ export async function settleOrcaWorkerResource(
  *
  * @param cwd - Project root.
  * @param strict - True refuses incomplete ownership before cleanup. A passive
- *   reader may instead collect unreadable record IDs and skip only those rows.
+ *   reader may instead collect unreadable record IDs on a read-only snapshot.
  * @returns All worker records, open and stopped.
  */
 export async function listWorkerRecords(
   cwd?: string,
   strict: boolean | ((recordId: string) => void) = false,
 ): Promise<WorkerRecord[]> {
-  const db = await getDb(cwd);
-  const rows = await db
-    .select()
-    .from(tasksAgentInstances)
-    .where(eq(tasksAgentInstances.agentType, 'executor'))
-    .all();
+  // A passive board must see committed WAL rows without starting migrations or recovery.
+  let snapshot: CleoDbSnapshotHandle | undefined;
+  if (typeof strict === 'function') {
+    const path = getDbPath(cwd);
+    assertStorePathIsNotWorktreeResident('tasks', path);
+    snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
+  }
+  let rows: AgentInstanceRow[];
+  try {
+    const db = snapshot ? loadNodeSqliteDrizzle()({ client: snapshot.db }) : await getDb(cwd);
+    rows = db
+      .select()
+      .from(tasksAgentInstances)
+      .where(eq(tasksAgentInstances.agentType, 'executor'))
+      .all();
+  } finally {
+    snapshot?.close();
+  }
   const records: WorkerRecord[] = [];
   for (const row of rows) {
     let meta: WorkerMetadata | null;

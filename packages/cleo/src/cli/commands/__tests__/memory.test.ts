@@ -279,6 +279,12 @@ describe('explicit memory-use front door (T15117)', () => {
     ).rejects.toThrow(/--include-partial cannot be combined/);
   });
 
+  it('rejects conflicting partial match flags', async () => {
+    await expect(
+      runMemory(['find', 'fixture', '--exact-only', '--include-partial']),
+    ).rejects.toThrow(/--include-partial cannot be combined with --exact-only/);
+  });
+
   it('forwards partial lesson queries through CLI and dispatch (T15579)', async () => {
     const { observeGlobalBrain } = await import('@cleocode/core/memory/global-brain');
     const { id } = await observeGlobalBrain({
@@ -288,9 +294,9 @@ describe('explicit memory-use front door (T15117)', () => {
     });
     const query = 'How do I recover the deployment ledger after a failed rollout?';
     const args = ['find', query, '--type', 'lesson', '--compact'];
-    const strict = JSON.parse(await runMemory(args));
+    const strict = JSON.parse(await runMemory([...args, '--exact-only']));
     expect(strict.data).toMatchObject({ results: [], partialMatches: { included: false } });
-    const expanded = JSON.parse(await runMemory([...args, '--include-partial']));
+    const expanded = JSON.parse(await runMemory(args));
     expect(expanded.data.results).toMatchObject([{ id, scope: 'global', partial: true }]);
     const adapter = await new MemoryHandler().query('find', {
       query,
@@ -301,13 +307,47 @@ describe('explicit memory-use front door (T15117)', () => {
     expect(adapter.data).toEqual(expanded.data);
   });
 
+  it('answers default questions from the project when the main brain is unreadable (T15659)', async () => {
+    await (await getBrainAccessor(project)).addObservation({
+      id: 'O-ledger',
+      type: 'lesson',
+      title: 'Keep a separate deployment ledger',
+      narrative: 'The ledger records each rollout for rollback.',
+      sourceType: 'manual',
+    });
+    _resetDualScopeDbCache();
+    const blocked = join(dir, 'unavailable');
+    writeFileSync(blocked, '');
+    vi.stubEnv('CLEO_HOME', blocked);
+    const fix = expect.stringContaining('cleo doctor repair-store --global --dry-run');
+    for (const args of [
+      ['find', 'which ledger rollout'],
+      ['find', 'which ledger rollout', '--type', 'lesson'],
+    ]) {
+      expect(JSON.parse(await runMemory(args))).toMatchObject({
+        success: true,
+        data: { results: [{ id: 'O-ledger' }], unavailableScopes: ['global'], fix },
+      });
+    }
+    const previous = process.exitCode;
+    try {
+      // A requested partial search still refuses; the refusal's fix is asserted in core.
+      await expect(
+        runMemory(['find', 'which ledger rollout', '--include-partial']),
+      ).rejects.toThrow('process.exit unexpectedly called with "1"');
+    } finally {
+      process.exitCode = previous;
+    }
+  });
+
   it('exposes the same partial search switch through CLI and memory dispatch (T15269)', async () => {
     const query = 'fixture nonexistentword';
     const base = ['find', query, '--type', 'observation', '--compact'];
-    const strict = JSON.parse(await runMemory(base));
+    const strict = JSON.parse(await runMemory([...base, '--exact-only']));
     expect(strict.data).toMatchObject({ results: [], partialMatches: { included: false } });
-    const expanded = JSON.parse(await runMemory([...base, '--include-partial']));
+    const expanded = JSON.parse(await runMemory(base));
     expect(expanded.data.results).toMatchObject([{ id: 'O-local', partial: true }]);
+    expect(JSON.parse(await runMemory([...base, '--include-partial'])).data).toEqual(expanded.data);
     const handler = new MemoryHandler();
     const adapter = await handler.query('find', {
       query,

@@ -229,10 +229,15 @@ describe('durable worker records (T14359)', () => {
       .set({ metadataJson: JSON.stringify({ kind: 'worker', instanceId: 'corrupt', [field]: {} }) })
       .where(eq(tasksAgentInstances.id, bad.recordId))
       .run();
+    const writer = vi
+      .spyOn(await import('../../store/sqlite.js'), 'getDb')
+      .mockRejectedValue(new Error('guarded store'));
     const gap = vi.fn();
     expect((await listWorkerRecords(env.tempDir, gap)).map((record) => record.recordId)).toEqual([
       peer.recordId,
     ]);
+    expect(writer).not.toHaveBeenCalled();
+    writer.mockRestore();
     expect(gap).toHaveBeenCalledExactlyOnceWith(bad.recordId);
     await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(/corrupt Orca/);
     await expect(listWorkerRecords(env.tempDir)).rejects.toThrow(/corrupt Orca/);

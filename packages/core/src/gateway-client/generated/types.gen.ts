@@ -2585,6 +2585,10 @@ export type QueryMemoryFindData = {
          */
         includePartial?: boolean;
         /**
+         * Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall
+         */
+        allowIncomplete?: boolean;
+        /**
          * Return each hit as id, type, title, date and its fetch command only
          */
         compact?: boolean;
@@ -5673,7 +5677,7 @@ export type MutateTasksUpdateData = {
         status?: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled';
         priority?: 'low' | 'medium' | 'high' | 'critical';
         phase?: string;
-        notes?: string;
+        notes?: string | Array<string>;
         checkpointPr?: number;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;
@@ -8747,6 +8751,92 @@ export type QueryMemoryLessonsResponses = {
 };
 
 export type QueryMemoryLessonsResponse = QueryMemoryLessonsResponses[keyof QueryMemoryLessonsResponses];
+
+export type MutateMemoryLessonReplaceData = {
+    body: {
+        /**
+         * Current lesson to replace
+         */
+        id: string;
+        /**
+         * Why the new rule applies
+         */
+        text: string;
+        /**
+         * The new one-line rule
+         */
+        title: string;
+        /**
+         * Store holding the lesson: project or global (found by id when omitted)
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/lesson.replace';
+};
+
+export type MutateMemoryLessonReplaceResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryLessonReplaceResponse = MutateMemoryLessonReplaceResponses[keyof MutateMemoryLessonReplaceResponses];
+
+export type MutateMemoryLessonRetireData = {
+    body: {
+        /**
+         * Current lesson to retire
+         */
+        id: string;
+        /**
+         * Why it no longer applies; kept in the audit log
+         */
+        reason: string;
+        /**
+         * Store holding the lesson: project or global (found by id when omitted)
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/lesson.retire';
+};
+
+export type MutateMemoryLessonRetireResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryLessonRetireResponse = MutateMemoryLessonRetireResponses[keyof MutateMemoryLessonRetireResponses];
 
 export type QueryMemoryWatchData = {
     body?: {

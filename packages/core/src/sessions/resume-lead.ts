@@ -806,6 +806,50 @@ const observation = z.object({
     .nullable(),
 });
 
+const incumbentSession = z.object({
+  key: z.string(),
+  state: z.literal('live'),
+  liveness: z.object({
+    authoritative: z.literal(true),
+    scope: z.literal('native'),
+    session: z.object({ session_id: z.string().min(1) }),
+  }),
+});
+
+/**
+ * Whether this harness session is the live local incumbent `session board --lead`
+ * reports. Any missing, foreign or unreadable evidence is `false`. Read-only.
+ *
+ * @param root - Project root.
+ * @param harnessSessionId - The caller's provider session id.
+ * @param runner - AgentMBX runner (tests).
+ * @returns `true` only when AgentMBX names this session as the live lead.
+ * @task T15649
+ */
+export async function isLeadIncumbent(
+  root: string,
+  harnessSessionId: string,
+  runner?: MbxRunner,
+): Promise<boolean> {
+  try {
+    const project = readPortableProjectId(root);
+    if (project.status !== 'valid') return false;
+    const { runnerOf } = await import('../orchestrate/agentmbx.js');
+    const result = await runnerOf(runner)(['lead', 'state', '--project', root, '--json'], {
+      timeoutMs: 1500,
+    });
+    if (result.missing || result.exitCode !== 0) return false;
+    const parsed = incumbentSession.safeParse(JSON.parse(result.stdout));
+    return (
+      parsed.success &&
+      parsed.data.key === project.projectId &&
+      parsed.data.liveness.session.session_id === harnessSessionId
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Read a fresh observation only for a matching portable project. No cache or lease. */
 export async function observeLead(root: string, expected: string | null, runner?: MbxRunner) {
   const unknown = (reason: string) => ({ state: 'unknown' as const, reason });

@@ -900,8 +900,14 @@ export interface ResumeProjectAnchors {
 export interface ResumeLeadCheckpointRecovery {
   /** Exact read for every saved field and per-section expansion commands. */
   read: 'cleo session board --lead --crash-checkpoint';
-  /** Current saved intent, absent when only the automatic seed has run. */
-  intent: { savedNextAction: string; blockers: string[] } | null;
+  /**
+   * Current saved intent, absent when only the automatic seed has run. When the
+   * lead board already shows it, `shownAt` points there instead of repeating it.
+   */
+  intent:
+    | { savedNextAction: string; blockers: string[] }
+    | { shownAt: '/handoff/data' | '/roots' }
+    | null;
   /** First three saved entries in each section. */
   tasks: string[];
   prs: number[];
@@ -945,8 +951,10 @@ export interface ResumeLeadCheckpointAge {
   externalMinutes: number | null;
   /** Human-readable external-fact age. */
   externalText: string | null;
-  /** Bounded saved intent and recovery-item preview. */
-  recovery: ResumeLeadCheckpointRecovery;
+  /** Seat transfer that made the current holder, when one happened. */
+  transfer?: { from: string; to: string; reason: 'session-ended' | 'process-dead'; at: string };
+  /** Bounded saved intent and recovery-item preview; only its read when the board has no room. */
+  recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
 }
 
 /**
@@ -1062,6 +1070,19 @@ export interface ResumeBoard {
     /** A legacy title that cannot be shown intact requires a fetch. */
     rule: string | null;
     _next: { fetch: string };
+  };
+  /** First page only. Up to two project decisions and two lessons linked to the task or its epic. */
+  taskMemory?: {
+    taskId: string;
+    matches: Array<{
+      id: string;
+      type: 'decision' | 'lesson';
+      /** Long or multiline text requires a fetch to avoid clipping a condition. */
+      title: string | null;
+      proposed: boolean;
+      superseded: boolean;
+      _next: { fetch: string };
+    }>;
   };
   /** Whole-board counts. */
   summary: ResumeSummary;

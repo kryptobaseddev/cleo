@@ -1332,7 +1332,7 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
       const outcome = await refreshLeadCrashCheckpoint(projectRoot, bound.session.id, {
         external: true,
       });
-      if (outcome === 'missing' || outcome === 'not-lead')
+      if (outcome === 'not-lead' || outcome === 'seat-held')
         io.writeStderr(`[cleo hook] lead checkpoint refresh skipped: ${outcome}\n`);
     } catch (err) {
       io.writeStderr(

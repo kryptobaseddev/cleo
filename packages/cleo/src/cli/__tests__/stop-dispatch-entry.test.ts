@@ -131,11 +131,13 @@ describe('stopDispatch (T13796)', () => {
     const d = deps({ started: true, status: 0, stdout: '' });
     const refreshCheckpoint = vi.fn();
     expect(await stopDispatch(STOP, {}, { ...d.deps, refreshCheckpoint })).toEqual({ stdout: '' });
-    expect(refreshCheckpoint).toHaveBeenCalledOnce();
-    expect(processStopDispatchDeps('kimi', { CLEO_AGENT_ROLE: 'lead' }).refreshCheckpoint).toEqual(
-      expect.any(Function),
-    );
-    expect(processStopDispatchDeps('kimi', {}).refreshCheckpoint).toBeUndefined();
+    expect(refreshCheckpoint).toHaveBeenCalledExactlyOnceWith(STOP);
+    // A missing role is resolved from the session record by the detached child.
+    for (const env of [{ CLEO_AGENT_ROLE: 'lead' }, {}])
+      expect(processStopDispatchDeps('kimi', env).refreshCheckpoint).toEqual(expect.any(Function));
+    expect(
+      processStopDispatchDeps('kimi', { CLEO_AGENT_ROLE: 'worker' }).refreshCheckpoint,
+    ).toBeUndefined();
   });
 
   it('an ask-enforce step that throws fails open to no answer', async () => {
