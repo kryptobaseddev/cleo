@@ -1403,10 +1403,15 @@ describe('project anchors beyond recent sessions', () => {
         '[HOLD: reason]',
         '**Stop**: x',
         '**Hold**: x',
-        '- [ ] stop',
-        '☐ Hold',
-        '1) hold',
-        '1️⃣ Stop',
+        '- [ ] STOP',
+        '- [ ] STOP: x',
+        '☐ Hold: keep the lead',
+        '1) HOLD',
+        '1️⃣ STOP',
+        'Hold v2026.12.19 until QA signs off',
+        'Stop file.ts pending signoff',
+        'Hold 1.5 unless confirmed',
+        'Hold v1.2; awaiting QA.',
         '"Stop"',
         '(hold)',
         'Done. STOP, wait for review.\n- HOLD: PR 4',
@@ -1425,7 +1430,6 @@ describe('project anchors beyond recent sessions', () => {
         'Hold pending review.',
         'Status! Stop awaiting approval.',
         'Ready? Hold unless approved.',
-        'Hold before launch.',
       ])
         expect(isSessionHold(text), text).toBe(true);
       for (const text of [
@@ -1442,6 +1446,16 @@ describe('project anchors beyond recent sessions', () => {
         "don't stop",
         'Hold on, this passed.',
         'Stop hook fixed. Tests pending.',
+        'Stop hook now runs before commit.',
+        '1. Stop hook fixed.',
+        '2) Hold music fixed',
+        '1. Stop-gap applied',
+        '- [ ] Stop-loss calc',
+        '1. STOP-gap release until signoff',
+        'Hold before launch.',
+        'Stop hook runs? Tests pending.',
+        'Stop hook runs! Tests pending.',
+        'Stop hook runs.\nTests pending.',
         'Hold music fixed',
         'HOLD music service deploy',
         'HOLD-MUSIC sample',
@@ -1455,6 +1469,20 @@ describe('project anchors beyond recent sessions', () => {
         'Stop the server.\nHold on',
       ])
         expect(isSessionHold(text), text).toBe(false);
+
+      for (const prefix of ['1. ', '2) ', '- ', '* ', '- [ ] ', '☐ ', '1️⃣ ']) {
+        for (const text of [
+          'Stop hook fixed.',
+          'HOLD music fixed',
+          'STOP-gap',
+          'Stop-loss',
+          'Hold on',
+          'stop',
+        ])
+          expect(isSessionHold(prefix + text), prefix + text).toBe(false);
+        for (const text of ['HOLD', 'stop: wait', 'Hold all changes.', 'Stop v1.2 until QA.'])
+          expect(isSessionHold(prefix + text), prefix + text).toBe(true);
+      }
     });
 
     it('T15683 recovers and ranks marked holds from notes and next steps verbatim', async () => {
@@ -1506,12 +1534,21 @@ describe('project anchors beyond recent sessions', () => {
       ).toBe(actual);
     });
 
-    it('T15683 keeps a real STOP and cursor despite four long ordinary status notes', async () => {
+    it('T15683 keeps a real STOP and cursor despite long prose and numbered status notes', async () => {
       const accessor = await getTaskAccessor(root);
       const stop = 'STOP: wait for signoff';
-      const prose = ['Fixed it. Stop hook now runs.', 'Done. Stop the server.'];
-      for (let i = 0; i <= 4; i++) {
-        const note = i ? prose[i % 2] + 'x'.repeat(1900) : stop;
+      const prose = [
+        'Fixed it. Stop hook now runs.',
+        'Done. Stop the server.',
+        '1. Stop hook fixed.',
+        '2) Hold music fixed.',
+        '- [ ] Stop-loss calc.',
+        '1. STOP-gap release until signoff.',
+      ];
+      for (const [i, note] of [
+        stop,
+        ...prose.map((line) => line + ' ' + 'x'.repeat(1900)),
+      ].entries()) {
         await accessor.upsertSingleSession({
           ...session('ses_crowd_' + i, 'ended'),
           handoffJson: JSON.stringify({ note }),

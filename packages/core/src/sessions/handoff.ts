@@ -540,22 +540,25 @@ function written(row: HandoffEvidence) {
 // All hold readers use this one rule. Only consider a directive at a line
 // or sentence boundary. Preserve the original text, including its markup.
 const directive =
-  /(?:^|[.!?;](?=[\t\p{Zs}]))((?:[\t\p{Zs}*#>_+•☐"'“‘([-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\[[\t\p{Zs}]\]|\d+[.)]|\d\ufe0f?\u20e3)*)(STOP|HOLD)_{0,2}(?![\p{L}\p{N}_])/gimu;
+  /^((?:[\t\p{Zs}*#>_+•☐"'“‘([-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\[[\t\p{Zs}]\]|\d+[.)]|\d\ufe0f?\u20e3)*)(STOP|HOLD)_{0,2}(?![\p{L}\p{N}_])/iu;
 const stopNoun = /^[\t\p{Zs}-]+(?:gaps?|loss(?:es)?)\b/iu;
 const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
-const releaseCondition = /^[^.!?;\r\n]*\b(?:until|pending|awaiting|unless|before)\b/iu;
+// A period inside a version, path or decimal does not end an instruction.
+const sentenceEnd = /[.!?](?=\s|$)|[\r\n\u2028\u2029]/u;
+const releaseCondition = /\b(?:until|pending|awaiting|unless)\b/iu;
 
 /** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
 export function isSessionHold(text: string): boolean {
-  for (const match of text.matchAll(directive)) {
+  for (const sentence of text.split(sentenceEnd)) {
+    const match = directive.exec(sentence);
+    if (!match) continue;
     const prefix = match[1]!;
     const word = match[2]!;
-    const rest = text.slice(match.index + match[0].length);
-    // Explicit markers work in any case. A word in ordinary prose, such
-    // as "Fixed it. Stop hook now runs.", has none of these markers.
+    const rest = sentence.slice(match[0].length);
+    // List markers are decoration, never a reason to classify the line.
+    // Only punctuation paired with the keyword makes it explicit.
     if (
       /^(?:\*\*)?[\t\p{Zs}]*:/u.test(rest) ||
-      /(?:☐|\[[\t\p{Zs}]\]|\d+[.)]|\u20e3)/u.test(prefix) ||
       (prefix.endsWith('[') && rest.startsWith(']')) ||
       (prefix.endsWith('(') && rest.startsWith(')')) ||
       (/["'“‘]$/u.test(prefix) && /^["'”’]/u.test(rest))
