@@ -1022,6 +1022,7 @@ export async function sessionEnd(
     // keeps its typed code and remedy.
     // T15661: a typed refusal (E_SESSION_AMBIGUOUS) keeps its code, fix and details too.
     if (err instanceof CleoError) {
+      // @sync-invariant none:local-only passes a refusal through; no session was written
       return cleoErrorToEngineResult(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
     }
     return (

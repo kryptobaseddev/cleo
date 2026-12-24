@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
+import { engineError } from '@cleocode/contracts/engine-result.js';
 import { Cleo } from '@cleocode/core';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import { sessionStatus } from '@cleocode/core/sessions';
