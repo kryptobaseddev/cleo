@@ -24,6 +24,7 @@ import {
   encodeObservationMergeLinks,
   scanBrokenDecisionLinks,
   scanDeclaredDecisionReplacements,
+  scanObservationSupersedeEdges,
   scanQuestionableDecisionLinks,
   scanSimilarityOnlyDecisionPairs,
 } from '../../memory/supersede-repair.js';
@@ -758,6 +759,97 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
       clock.mockRestore();
     }
   });
+
+  it('keeps a repair the deadline interrupted in the remaining count, and the next run applies it', async () => {
+    insertTwoRepairs();
+    const db = getBrainNativeDb(root)!;
+    const now = Date.now.bind(Date);
+    const jobs = db.prepare(
+      "SELECT COUNT(*) AS n FROM main.background_jobs WHERE operation = 'doctor.knowledge'",
+    );
+    // Time runs out once the first repair is prepared and committed, before it is applied.
+    let late = false;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => {
+      late ||= !db.isTransaction && Boolean(jobs.get()?.n);
+      return now() + (late ? 60000 : 0);
+    });
+    try {
+      const report = await fixKnowledge(root, 'supersede-repair-worker', now() + 30000);
+      expect(report.receipts).toEqual([]);
+      expect(report.withheld).toEqual([]);
+      expect(report.health.coverage).toMatchObject({
+        maintenanceState: 'pending',
+        nextAction: 'cleo doctor knowledge --fix --actor <agent> --budget-ms 30000',
+      });
+      expect(report.health.coverage.reasons.join(' ')).toContain('2 automatic repair(s) remain;');
+    } finally {
+      clock.mockRestore();
+    }
+    const next = await fixKnowledge(root, 'supersede-repair-worker', Date.now() + 30000);
+    expect(next.receipts.map((receipt) => receipt.state)).toEqual(['repaired', 'repaired']);
+  });
+
+  it('applies its repairs in a large store when less than the default budget is left', async () => {
+    insertTwoRepairs();
+    const db = getBrainNativeDb(root)!;
+    db.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2099)
+      INSERT INTO main.brain_observations (id, type, title, narrative)
+        SELECT printf('O-%05d', i), 'discovery', 'Note ' || i, 'Finding ' || i FROM n`);
+    const start = Date.now();
+    const jobs = db.prepare(
+      "SELECT COUNT(*) AS n FROM main.background_jobs WHERE operation = 'doctor.knowledge'",
+    );
+    // A stopped clock with 30 s left at first, and 1.9 s once a repair is prepared.
+    const clock = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => start + (jobs.get()?.n ? 28100 : 0));
+    try {
+      const report = await fixKnowledge(root, 'supersede-repair-worker', start + 30000);
+      expect(report.withheld).toEqual([]);
+      expect(report.receipts.map((receipt) => receipt.state)).toEqual(['repaired', 'repaired']);
+    } finally {
+      clock.mockRestore();
+    }
+  }, 60000);
+
+  it('stays within its budget with thousands of supersedes edges', async () => {
+    const db = getBrainNativeDb(root)!;
+    // 6000 current observations; 8000 edges end at the last 1200 of them.
+    db.exec(`
+      BEGIN;
+      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 5999)
+      INSERT INTO main.brain_observations (id, type, title, narrative)
+        SELECT printf('O-%05d', i), 'discovery', 'Note ' || i, 'Finding ' || i FROM n;
+      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 7999)
+      INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight, provenance)
+        SELECT 'observation:source-' || i, printf('observation:O-%05d', 4800 + i % 1200),
+               'supersedes', 0.9, 'observer-reflector' FROM n;
+      COMMIT;`);
+    const budgetMs = 2500;
+    const startedAt = performance.now();
+    const { health } = await runKnowledgeDoctor(root, { dryRun: true, budgetMs });
+    const elapsedMs = performance.now() - startedAt;
+    const finding = health.findings.find((entry) =>
+      entry.id.startsWith('supersede-observation-edges:'),
+    );
+    expect(finding?.description).toMatch(/^1200 current observation/);
+    expect(finding?.affectedRecordIds).toHaveLength(25);
+    expect(finding?.affectedRecordIds[0]).toBe('O-04800');
+    expect(elapsedMs).toBeLessThan(budgetMs + 500);
+
+    let tick = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => tick++);
+    try {
+      expect(scanObservationSupersedeEdges(db, 10)).toMatchObject({
+        totalCurrentObservations: 10,
+        scanned: 10,
+        total: 1200,
+      });
+    } finally {
+      clock.mockRestore();
+    }
+  }, 60000);
 
   it('lists the 100 most similar pairs and reports the full count', async () => {
     for (let index = 0; index < 16; index++)

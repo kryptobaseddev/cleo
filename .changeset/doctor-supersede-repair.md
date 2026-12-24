@@ -22,5 +22,6 @@ each other. Every repair has a dry run, a receipt and a rollback.
   that receipt.
 - `cleo briefing` and `cleo focus` no longer repair anything. They report
   `pendingRepairs` with the command that applies them.
-- The look-alike check stops at its time budget and says how many decisions it
-  scanned. It lists the 100 closest pairs and reports the full count.
+- The look-alike check and the inferred-edge check stop at the time budget and
+  say how much they scanned. The 100 closest look-alike pairs are listed, with
+  the full count.

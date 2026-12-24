@@ -120,6 +120,10 @@ export interface ObservationSupersedeEdgeScan {
   totalCurrentObservations: number;
   /** Bounded sorted sample of affected observation IDs. */
   sampleIds: string[];
+  /** Distinct edge targets checked before the deadline. */
+  scanned: number;
+  /** All distinct edge targets; more than `scanned` when the deadline stopped the scan. */
+  total: number;
 }
 
 /** One duplicate group of empty session-summary observations. */
@@ -601,11 +605,13 @@ export function scanSimilarityOnlyDecisionPairs(
  * extractor-inferred `supersedes` graph edges.
  *
  * These edges come from automatic extraction and are flagged for review only,
- * never retired automatically.
+ * never retired automatically. Each distinct target is looked up by primary
+ * key, so the cost follows the edges and not edges times observations.
  *
  * @param db - Open project database handle.
+ * @param deadlineAt - Epoch milliseconds at which the scan stops (default: never).
  * @param sampleLimit - Maximum observation IDs returned in `sampleIds` (default 25).
- * @returns Exact count and bounded sample of affected observations.
+ * @returns Affected observations found, a bounded sample, and how many edge targets were checked.
  * @example
  * ```ts
  * const edgeScan = scanObservationSupersedeEdges(db);
@@ -613,36 +619,32 @@ export function scanSimilarityOnlyDecisionPairs(
  */
 export function scanObservationSupersedeEdges(
   db: DatabaseSync,
+  deadlineAt = Number.POSITIVE_INFINITY,
   sampleLimit = 25,
 ): ObservationSupersedeEdgeScan {
-  const countRow = db
+  const targets = db
     .prepare(
-      `SELECT COUNT(DISTINCT o.id) AS total
-       FROM main.brain_page_edges e
-       JOIN main.brain_observations o ON ('observation:' || o.id) = e.to_id
-       WHERE e.edge_type = 'supersedes'
-         AND o.invalid_at IS NULL
-         AND o.superseded_by IS NULL`,
+      `SELECT DISTINCT substr(to_id, 13) AS id
+       FROM main.brain_page_edges
+       WHERE edge_type = 'supersedes' AND substr(to_id, 1, 12) = 'observation:'
+       ORDER BY id`,
     )
-    .get() as { total: number } | undefined;
-  const totalCurrentObservations = typeof countRow?.total === 'number' ? countRow.total : 0;
-  if (totalCurrentObservations === 0) {
-    return { totalCurrentObservations: 0, sampleIds: [] };
+    .all();
+  const readCurrent = db.prepare(
+    `SELECT id FROM main.brain_observations
+     WHERE id = ? AND invalid_at IS NULL AND superseded_by IS NULL`,
+  );
+  const sampleIds: string[] = [];
+  let totalCurrentObservations = 0;
+  let scanned = 0;
+  for (const { id } of targets) {
+    if (Date.now() >= deadlineAt) break;
+    scanned++;
+    if (typeof id !== 'string' || !readCurrent.get(id)) continue;
+    totalCurrentObservations++;
+    if (sampleIds.length < sampleLimit) sampleIds.push(id);
   }
-  const sampleIds = db
-    .prepare(
-      `SELECT DISTINCT o.id AS id
-       FROM main.brain_page_edges e
-       JOIN main.brain_observations o ON ('observation:' || o.id) = e.to_id
-       WHERE e.edge_type = 'supersedes'
-         AND o.invalid_at IS NULL
-         AND o.superseded_by IS NULL
-       ORDER BY o.id
-       LIMIT ?`,
-    )
-    .all(Math.max(1, sampleLimit))
-    .flatMap((row) => (typeof row.id === 'string' ? [row.id] : []));
-  return { totalCurrentObservations, sampleIds };
+  return { totalCurrentObservations, sampleIds, scanned, total: targets.length };
 }
 
 /** Observation columns that decide whether a session summary holds content of its own. */

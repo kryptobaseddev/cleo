@@ -1491,10 +1491,12 @@ async function executePreparedKnowledgeRepair(
       const originalAssessment = assessmentBytes(db);
       const assessment = await readKnowledgeIndexAssessment(root);
       const repairModule = await loadSupersedeRepair();
-      const report = await runKnowledgeDoctor(root, {
-        dryRun: true,
-        budgetMs: context.remainingMs(),
-      });
+      const report = await assessKnowledge(
+        root,
+        { dryRun: true, budgetMs: context.remainingMs() },
+        context.deadlineAt,
+        true,
+      );
       context.assertActive();
       if (
         report.health.coverage.maintenanceState === 'pending' ||
@@ -2392,13 +2394,14 @@ async function repairAutomatically(
   ) => Promise<KnowledgeRepairReceipt>,
   proposalId?: string,
 ): Promise<KnowledgeDoctorResult> {
-  const assess = (scope: Pick<KnowledgeDoctorOptions, 'taskId' | 'decisionId'>) =>
-    runKnowledgeDoctor(projectRoot, {
-      ...scope,
-      dryRun: true,
-      budgetMs: Math.max(0, deadline - Date.now()),
-    });
-  const result = await assess({ taskId: options.taskId, decisionId: options.decisionId });
+  const assess = (scope: KnowledgeDoctorOptions, repairsOnly: boolean) =>
+    assessKnowledge(
+      projectRoot,
+      { ...scope, dryRun: true, budgetMs: Math.max(0, deadline - Date.now()) },
+      deadline,
+      repairsOnly,
+    );
+  const result = await assess({ taskId: options.taskId, decisionId: options.decisionId }, false);
   result.dryRun = false;
   const withheldIds = new Set(result.withheld?.map((entry) => entry.proposalId));
   const offered = result.proposals.filter((proposal) => !withheldIds.has(proposal.id));
@@ -2419,13 +2422,14 @@ async function repairAutomatically(
   ) {
     const { findingId } = queue[0];
     const proposal = report.proposals.find((entry) => entry.findingId === findingId);
-    queue.shift();
     // An earlier repair can settle a later finding; then nothing is left to apply.
     if (proposal) {
       try {
         applied.push(await apply(proposal, report));
       } catch (error) {
         if (!(error instanceof Error)) throw error;
+        // Out of time, not refused: this repair stays in the queue and is reported as remaining.
+        if (Date.now() >= deadline) break;
         refusal ??= error;
         result.withheld?.push({
           proposalId: proposal.id,
@@ -2437,9 +2441,10 @@ async function repairAutomatically(
         if (finding) finding.state = 'failed';
       }
     }
-    if (queue.length > 0) report = await assess({});
+    queue.shift();
+    if (queue.length > 0) report = await assess({}, true);
   }
-  if (refusal && applied.length === 0) throw refusal;
+  if (refusal && applied.length === 0 && queue.length === 0) throw refusal;
   result.receipts.push(...applied);
   settleReceipts(result);
   const { coverage } = result.health;
@@ -2449,6 +2454,9 @@ async function repairAutomatically(
   const command = 'cleo doctor knowledge --fix --actor <agent> --budget-ms 30000';
   if (queue.length > 0)
     unfinished.push(`${queue.length} automatic repair(s) remain; run ${command} to continue.`);
+  // Too little time even to assess: the default budget would end the same way.
+  if (coverage.maintenanceState === 'pending' && result.proposals.length === 0)
+    coverage.nextAction = command;
   if (unfinished.length > 0) {
     coverage.maintenanceState = 'pending';
     coverage.nextAction = queue.length > 0 ? command : 'cleo doctor knowledge';
@@ -2526,6 +2534,20 @@ export async function runKnowledgeDoctor(
         throw new KnowledgeRepairError('E_REPAIR_STORE', 'Project knowledge store is unavailable.');
       return applyProposal(db, proposal, report, projectRoot, repairModule);
     });
+  return assessKnowledge(projectRoot, options, deadline);
+}
+
+/**
+ * Run one assessment, or the sourced proposal or rollback in `options`.
+ * `repairsOnly` skips the review-only scans, which no repair depends on, so the
+ * assessments around each repair leave the budget to the repairs.
+ */
+async function assessKnowledge(
+  projectRoot: string,
+  options: KnowledgeDoctorOptions,
+  deadline: number,
+  repairsOnly = false,
+): Promise<KnowledgeDoctorResult> {
   const coverage = await assessKnowledgeCoverage(
     projectRoot,
     undefined,
@@ -2583,7 +2605,9 @@ export async function runKnowledgeDoctor(
         'SELECT (SELECT COUNT(*) FROM main.brain_decisions) + (SELECT COUNT(*) FROM main.brain_observations) AS total',
       )
       .get();
+    // A repair already under way is bounded by its deadline, not by this guard for default reads.
     if (
+      !repairsOnly &&
       !options.proposal &&
       !options.rollback &&
       (options.budgetMs ?? 2000) <= 2000 &&
@@ -2657,23 +2681,30 @@ export async function runKnowledgeDoctor(
       state.decisions,
       history.released,
     );
-    // Half the time left at most, so the review-only scan never costs the repairs their turn.
+    // Half the time left at most, so the review-only scans never cost the repairs their turn.
+    const reviewUntil = repairsOnly ? 0 : Date.now() + Math.max(0, deadline - Date.now()) / 2;
+    const observationEdges = repairModule.scanObservationSupersedeEdges(db, reviewUntil);
     const similarity = repairModule.scanSimilarityOnlyDecisionPairs(
       state.decisions,
       declaredReplacements,
-      Date.now() + Math.max(0, deadline - Date.now()) / 2,
+      reviewUntil,
     );
     // Building and printing the report is outside the budget, so its size is capped.
     const similarityPairs = [...similarity.pairs]
       .sort((left, right) => right.score - left.score)
       .slice(0, MAX_LISTED_SIMILARITY_PAIRS);
-    const partialSimilarity =
-      similarity.scanned < similarity.total
+    const partialScans = [
+      ...(similarity.scanned < similarity.total
         ? [
             `Similarity check stopped at its time budget: scanned ${similarity.scanned} of ${similarity.total} current decisions. Run cleo doctor knowledge --budget-ms 30000 for the rest.`,
           ]
-        : [];
-    const observationEdges = repairModule.scanObservationSupersedeEdges(db);
+        : []),
+      ...(observationEdges.scanned < observationEdges.total
+        ? [
+            `Observation edge check stopped at its time budget: scanned ${observationEdges.scanned} of ${observationEdges.total} supersedes targets. Run cleo doctor knowledge --budget-ms 30000 for the rest.`,
+          ]
+        : []),
+    ];
     const emptySessionSummaries = repairModule.scanEmptySessionSummaryDuplicates(db);
     const semanticReasons: string[] = [
       ...brokenLinks.map((item) => item.reason),
@@ -2697,7 +2728,7 @@ export async function runKnowledgeDoctor(
     result.health.semantics = {
       status: semanticReasons.length ? 'findings' : 'unavailable',
       reasons: [
-        ...partialSimilarity,
+        ...partialScans,
         ...(semanticReasons.length
           ? semanticReasons
           : [
