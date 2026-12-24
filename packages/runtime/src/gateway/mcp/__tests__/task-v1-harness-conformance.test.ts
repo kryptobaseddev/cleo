@@ -6,14 +6,17 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import {
   TASK_V1_CONFORMANCE_SCENARIOS,
   TASK_V1_CONFORMANCE_VERSION,
   type TaskV1HarnessConformanceReport,
   type TaskV1Meta,
 } from '@cleocode/contracts/task-v1.js';
-import { resolveAgentMbxBin } from '@cleocode/core/orchestrate/agentmbx';
+import {
+  type AgentMbxCoreOpener,
+  createAgentMbxCoreTransport,
+  resolveAgentMbxBin,
+} from '@cleocode/core/orchestrate/agentmbx';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
 import {
   createTestDb,
@@ -34,7 +37,7 @@ import type { CleoRpcListenerMailbox, CleoRpcListenerStats } from '../cleo-rpc-l
 import { startCleoRpcHostListener } from '../cleo-rpc-listener.js';
 import type { AgentMbxTaskModule, TaskV1Codec } from '../task-v1.js';
 import { createTaskV1RpcAdapter, taskV1CodecFrom } from '../task-v1.js';
-import { createTaskV1ProjectionEmitter } from '../task-v1-emitter.js';
+import { createTaskV1ResultReporter } from '../task-v1-emitter.js';
 
 const DRIVER = join(import.meta.dirname, 'task-v1-harness-driver.mts');
 const LISTENER_DRIVER = join(import.meta.dirname, 'task-v1-listener-driver.mts');
@@ -339,7 +342,11 @@ function grantFor(
 ): string {
   const now = Date.now();
   const operation =
-    task.op === 'handoff' || task.op === 'release' ? 'tasks.unclaim' : 'tasks.claim';
+    task.op === 'done'
+      ? 'tasks.complete'
+      : task.op === 'handoff' || task.op === 'release'
+        ? 'tasks.unclaim'
+        : 'tasks.claim';
   return signGrant({
     iss: 'https://nexus.fixture',
     iat: Math.floor(now / 1000),
@@ -388,6 +395,7 @@ async function openSignedMailbox() {
   if (!choice.ok) throw new Error(choice.reason);
   const module = (await import(choice.specifier)) as AgentMbxTaskModule & {
     openNode(): SignedNode & { host: string; registerAgent(name: string): unknown };
+    openMailbox: AgentMbxCoreOpener;
     taskAddress(task: string): string;
   };
   const node = module.openNode();
@@ -443,6 +451,7 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
     await seedTasks(env.accessor, [
       { id: 'T100', title: 'Harness target', status: 'pending', priority: 'medium' },
       { id: 'T101', title: 'Crash recovery target', status: 'pending', priority: 'medium' },
+      { id: 'T102', title: 'Completion target', status: 'pending', priority: 'medium' },
     ]);
     await session(env, SES_HOST, 'host-daemon');
     await session(env, SES_REMOTE, 'remote-worker');
@@ -588,6 +597,19 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       resolveSession: () => SES_REMOTE,
       isSessionLive: () => true,
     });
+    signed.node.registerAgent('orchestrator');
+    signed.node.bindSession({
+      agent: 'orchestrator',
+      cli: 'claude',
+      session_id: 'ses-orchestrator',
+      pid: process.pid,
+    });
+    const groupStore = new DatabaseSync(join(mbxHome, 'mbx.db'));
+    groupStore
+      .prepare("UPDATE sessions SET task = 'T100' WHERE session_id = 'ses-orchestrator'")
+      .run();
+    groupStore.close();
+
     const outbox = createTaskV1Outbox(env.tempDir);
     const adapter = createTaskV1RpcAdapter({
       codec: taskV1CodecFrom(signed.module as AgentMbxTaskModule) as TaskV1Codec,
@@ -598,6 +620,12 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       allowedSenderKeyIds: () => [...trustedKeys],
       verifyMutationGrant: async (grant: CleoRpcMutationGrant) => verifyGrant(grant),
       replayStore: createTaskV1ReplayStore(env.tempDir),
+      outbox,
+      reportResult: createTaskV1ResultReporter({
+        codec: taskV1CodecFrom(signed.module as AgentMbxTaskModule) as TaskV1Codec,
+        taskAddress: (task) => signed!.module.taskAddress(task),
+        transport: createAgentMbxCoreTransport(signed.module.openMailbox),
+      }),
     });
     const listenerLog: unknown[] = [];
     const drain = () =>
@@ -615,7 +643,7 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
     await harness.claim(firstSession);
     const peerId: HarnessId = hostId === 'claude-code' ? 'opencode' : 'claude-code';
     peer = await HarnessProcess.start(peerId, processEnv, env.tempDir);
-    await expect(peer.claim(`ses-${peerId}-held`)).rejects.toThrow();
+    await expect(peer.claim(`ses-${peerId}-held`)).rejects.toThrow('IDENTITY_REQUEST_FAILED');
 
     const firstTask = signed.module.buildTaskMetadata({
       op: 'claim',
@@ -637,83 +665,6 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       sessionId: SES_REMOTE,
       epoch: 1,
     });
-    report.scenarios['authorized-completion'] = 'pass';
-
-    signed.node.registerAgent('orchestrator');
-    signed.node.bindSession({
-      agent: 'orchestrator',
-      cli: 'claude',
-      session_id: 'ses-orchestrator',
-      pid: process.pid,
-    });
-    const groupStore = new DatabaseSync(join(mbxHome, 'mbx.db'));
-    groupStore
-      .prepare("UPDATE sessions SET task = 'T100' WHERE session_id = 'ses-orchestrator'")
-      .run();
-    groupStore.close();
-    const reportRequest: DispatchRequest = {
-      gateway: 'mutate',
-      domain: 'tasks',
-      operation: 'claim',
-      params: { taskId: 'T100' },
-      source: 'cli',
-      requestId: 'orchestrator-report',
-    };
-    const reportResponse: DispatchResponse = {
-      meta: {
-        gateway: 'mutate',
-        domain: 'tasks',
-        operation: 'claim',
-        timestamp: new Date().toISOString(),
-        duration_ms: 1,
-        source: 'cli',
-        requestId: reportRequest.requestId,
-      },
-      success: true,
-      data: {
-        taskId: 'T100',
-        agentId: `${MAILBOX}@${HOST}`,
-        claim: {
-          agentId: `${MAILBOX}@${HOST}`,
-          sessionId: SES_REMOTE,
-          leaseExpiresAt: '2099-01-01T00:00:00.000Z',
-          epoch: 1,
-        },
-      },
-    };
-    const emit = createTaskV1ProjectionEmitter({
-      codec: taskV1CodecFrom(signed.module as AgentMbxTaskModule) as TaskV1Codec,
-      taskAddress: (task) => signed!.module.taskAddress(task),
-      outbox,
-      project: PROJECT,
-      transport: {
-        send: async (input) => {
-          const sent = await signed!.node.send(
-            {
-              from: 'cleo-rpc',
-              to: [input.to],
-              subject: input.subject,
-              body: input.body,
-              kind: input.kind ?? 'status',
-              reply_to: input.replyTo ?? '',
-              needs_reply: input.needsReply ?? false,
-              metadata: input.metadata ?? {},
-            },
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            { key: input.idempotencyKey ?? 'orchestrator-report' },
-          );
-          return {
-            ok: true,
-            value: { id: 'id' in sent ? sent.id : sent.envelope.id, duplicate: false },
-          };
-        },
-        inbox: async () => ({ ok: true, value: [] }),
-      },
-    });
-    await emit(reportRequest, reportResponse);
     expect(latestTaskResult(signed, 'orchestrator')).toMatchObject({
       task: 'T100',
       op: 'claim',
@@ -721,6 +672,60 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       epoch: 1,
     });
     report.scenarios['orchestrator-reporting'] = 'pass';
+
+    signed.node.registerAgent('completion-orchestrator');
+    signed.node.bindSession({
+      agent: 'completion-orchestrator',
+      cli: 'claude',
+      session_id: 'ses-completion-orchestrator',
+      pid: process.pid,
+    });
+    const completionGroupStore = new DatabaseSync(join(mbxHome, 'mbx.db'));
+    completionGroupStore
+      .prepare("UPDATE sessions SET task = 'T102' WHERE session_id = 'ses-completion-orchestrator'")
+      .run();
+    completionGroupStore.close();
+    const completionClaim = signed.module.buildTaskMetadata({
+      op: 'claim',
+      stage: 'intent',
+      task: 'T102',
+      seq: 80,
+      epoch: 0,
+      expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+    }).task;
+    expect(
+      (
+        await harness.send(
+          completionClaim,
+          grantFor(completionClaim, taskParams(completionClaim), 'owner'),
+        )
+      ).ok,
+    ).toBe(true);
+    expect((await drain()).replied).toBe(1);
+    const done = signed.module.buildTaskMetadata({
+      op: 'done',
+      stage: 'intent',
+      task: 'T102',
+      seq: 81,
+      epoch: 1,
+      expires_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+    }).task;
+    expect((await harness.send(done, grantFor(done, taskParams(done), 'owner'))).ok).toBe(true);
+    expect((await drain()).replied).toBe(1);
+    expect(latestTaskResult(signed)).toMatchObject({
+      task: 'T102',
+      op: 'done',
+      stage: 'applied',
+      epoch: 1,
+    });
+    expect((await env.accessor.loadSingleTask('T102'))?.status).toBe('done');
+    expect(latestTaskResult(signed, 'completion-orchestrator')).toMatchObject({
+      task: 'T102',
+      op: 'done',
+      stage: 'applied',
+      epoch: 1,
+    });
+    report.scenarios['authorized-completion'] = 'pass';
 
     await harness.release(firstSession);
     await peer.claim(`ses-${peerId}-handoff`);

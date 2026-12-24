@@ -55,6 +55,7 @@ import {
   createNexusHostGrantSource,
   createNexusOrgSenderPolicy,
   createRelayDirectRpcMailbox,
+  createTaskV1ResultReporter,
   createTaskV1RpcAdapter,
   describeListenerError,
   exposedOperations,
@@ -493,6 +494,7 @@ async function loadAgentMbxRelay(): Promise<AgentMbxRelayModule> {
 
 /** The part of the `agentmbx/core` module the listener uses. */
 interface AgentMbxCoreModule extends AgentMbxTaskModule {
+  taskAddress(task: string): string;
   openMailbox(opts: { as?: string; cli?: string; session?: string }): AgentMbxRpcCoreMailbox & {
     close(): void;
   };
@@ -712,6 +714,15 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       }),
   });
 
+  const reportResult = core
+    ? createTaskV1ResultReporter({
+        as: cfg.as,
+        taskAddress: (task) => core.taskAddress(task),
+        transport: (
+          await import('@cleocode/core/orchestrate/agentmbx')
+        ).createAgentMbxCoreTransport(core.openMailbox),
+      })
+    : undefined;
   const taskHandler = taskModule
     ? createTaskV1RpcAdapter({
         codec: taskV1CodecFrom(taskModule),
@@ -728,6 +739,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
         allowedSenderKeyIds: wiring.allowedSenderKeyIds,
         verifyMutationGrant: nexus.verifyMutationGrant,
         ...(taskReplayStore ? { replayStore: taskReplayStore } : {}),
+        ...(reportResult ? { reportResult } : {}),
       })
     : undefined;
 

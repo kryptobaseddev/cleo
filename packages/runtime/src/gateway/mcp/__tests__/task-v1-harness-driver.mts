@@ -1,8 +1,8 @@
 import { realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { createMbxRpcClient } from '@cleocode/core/orchestrate/agentmbx-rpc';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createAgentMbxClient } from '@cleocode/core/orchestrate/agentmbx';
 import { createAdapter as createClaudeAdapter } from '../../../../../adapters/dist/providers/claude-code/index.js';
 import { createAdapter as createCodexAdapter } from '../../../../../adapters/dist/providers/codex/index.js';
 import { createAdapter as createKimiAdapter } from '../../../../../adapters/dist/providers/kimi/index.js';
@@ -52,11 +52,30 @@ const agentmbxRoot = dirname(dirname(realpathSync(process.env.CLEO_AGENTMBX_BIN 
 const sdkRoot = join(agentmbxRoot, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client');
 const { Client } = await import(pathToFileURL(join(sdkRoot, 'index.js')).href);
 const { StdioClientTransport } = await import(pathToFileURL(join(sdkRoot, 'stdio.js')).href);
+const { mcpConfiguredCmd, runSetup } = await import(
+  pathToFileURL(join(agentmbxRoot, 'src', 'setup.ts')).href
+);
+const harnessHome = process.env.HOME;
+if (!harnessHome) throw new Error(`${hostId} needs HOME for its native MCP configuration`);
+const setupRows = runSetup(
+  {
+    home: harnessHome,
+    cmd: [process.execPath, process.env.CLEO_AGENTMBX_BIN ?? 'agentmbx'],
+    which: (binary) => (binary === cli ? binary : null),
+    useClis: false,
+  },
+  { mode: 'install', only: [cli] },
+);
+const setupErrors = setupRows.filter((row) => row.action === 'error');
+if (setupErrors.length > 0) throw new Error(`${hostId} MCP setup failed: ${JSON.stringify(setupErrors)}`);
+const configured = mcpConfiguredCmd(harnessHome, cli);
+if (!configured?.length) throw new Error(`${hostId} has no configured mbx MCP command`);
+const [configuredCommand, ...configuredArgs] = configured;
 const mcpClient = new Client({ name: `task-v1-${hostId}`, version: '1' });
 await mcpClient.connect(
   new StdioClientTransport({
-    command: process.env.CLEO_AGENTMBX_BIN ?? 'agentmbx',
-    args: ['mcp'],
+    command: configuredCommand,
+    args: [...configuredArgs, 'mcp'],
     env: {
       ...process.env,
       CLAUDE_CODE_SESSION_ID: nativeSession,
@@ -88,9 +107,21 @@ if (
     `MCP native session mismatch: ${JSON.stringify({ structured: whoami.structuredContent, content: whoami.content })}`,
   );
 }
-const client = createAgentMbxClient();
 const boundSession = harnessSession;
+const rpc = createMbxRpcClient();
 const emit = (value: unknown) => process.stdout.write(`${JSON.stringify(value)}\n`); // stdout-write-allowed: JSONL protocol from an isolated test driver
+const emitRpcResult = async (
+  id: string,
+  call: Parameters<typeof rpc.call>[0],
+): Promise<void> => {
+  const result = await rpc.call(call);
+  emit({
+    id,
+    ok: result.ok,
+    value: result.ok ? result.data : null,
+    warning: result.ok ? null : `${result.code}: ${result.message}`,
+  });
+};
 emit({ type: 'ready', pid: process.pid, hostId, session: boundSession });
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -98,20 +129,31 @@ for await (const line of createInterface({ input: process.stdin })) {
   try {
     if (command.action === 'claim') {
       if (!command.session) throw new Error('claim requires a session');
-      const result = await client.claim(mailbox, { cli, session: boundSession });
-      emit({ id: command.id, ok: result.ok, value: result.ok ? result.value : null, warning: result.ok ? null : result.warning });
+      await emitRpcResult(command.id, {
+        verb: 'identity.claim',
+        args: {
+          name: mailbox,
+          cli,
+          session: boundSession,
+          wait_ms: 5000,
+        },
+      });
       continue;
     }
     if (command.action === 'release') {
       if (!command.session) throw new Error('release requires a session');
-      const result = await client.release({ cli, session: boundSession });
-      emit({ id: command.id, ok: result.ok, value: result.ok ? result.value : null, warning: result.ok ? null : result.warning });
+      await emitRpcResult(command.id, {
+        verb: 'identity.release',
+        args: { cli, session: boundSession, wait_ms: 5000 },
+      });
       continue;
     }
     if (command.action === 'status') {
       if (!command.session) throw new Error('status requires a session');
-      const result = await client.status({ cli, session: boundSession });
-      emit({ id: command.id, ok: result.ok, value: result.ok ? result.value : null, warning: result.ok ? null : result.warning });
+      await emitRpcResult(command.id, {
+        verb: 'status',
+        args: { cli, session: boundSession },
+      });
       continue;
     }
     if (command.action === 'send') {
@@ -136,7 +178,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     if (command.action === 'stop') {
-      await client.close();
+      await rpc.close?.();
       await mcpClient.close();
       await adapter.dispose();
       emit({ id: command.id, ok: true });

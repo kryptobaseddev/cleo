@@ -292,6 +292,7 @@ function adapterFor(
   expectedTaskProject = 'proj-a',
   verifyOverride?: MutationGrantVerifier,
   outbox: TaskV1Outbox = memoryOutbox(),
+  reportResult?: (result: TaskV1ResultMessage) => Promise<void>,
   audited = false,
 ) {
   const gateway = gatewayWith(result);
@@ -375,6 +376,7 @@ function adapterFor(
       allowedSenderKeyIds: ['key-a', 'key-b'],
       verifyMutationGrant,
       ...(replayStore ? { replayStore } : {}),
+      ...(reportResult ? { reportResult } : {}),
     }),
   };
 }
@@ -519,6 +521,45 @@ describe('task/v1 claim mapping', () => {
     expect((await adapter.handle(input))?.metadata.task.stage).toBe('applied');
     expect((await adapter.handle(input))?.metadata.task.stage).toBe('applied');
     expect(calls).toHaveLength(1);
+  });
+
+  it('reports both the initial result and its durable replay', async () => {
+    const { store } = memoryReplayStore();
+    const reported: TaskV1ResultMessage[] = [];
+    const reportResult = async (result: TaskV1ResultMessage) => {
+      reported.push(result);
+    };
+    const first = adapterFor(
+      success,
+      store,
+      undefined,
+      'proj-a',
+      undefined,
+      undefined,
+      reportResult,
+    );
+    const input = {
+      envelope: envelope(intent()),
+      body: grantBody(intent()),
+      auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+    };
+    await first.adapter.handle(input);
+    const restarted = adapterFor(
+      success,
+      store,
+      undefined,
+      'proj-a',
+      undefined,
+      undefined,
+      reportResult,
+    );
+    await restarted.adapter.handle(input);
+    expect(reported.map((result) => result.metadata.task)).toEqual([
+      expect.objectContaining({ op: 'claim', stage: 'applied', seq: 1 }),
+      expect.objectContaining({ op: 'claim', stage: 'applied', seq: 1 }),
+    ]);
+    expect(first.calls).toHaveLength(1);
+    expect(restarted.calls).toHaveLength(0);
   });
 
   it('replays one durable result after an adapter restart with one gateway call', async () => {

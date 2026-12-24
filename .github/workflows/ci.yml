@@ -1799,6 +1799,22 @@ jobs:
 
           if [[ $RC -ne 0 ]]; then exit $RC; fi
           exit $ARC
+      - name: "Task/v1 Harness Conformance (T15475): Check out pinned AgentMBX"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: kryptobaseddev/agentmbx
+          ref: 87585632af3aaf317b62d09d0afd00819584e603
+          path: .agentmbx-conformance
+      - name: "Task/v1 Harness Conformance (T15475): Build the real provider fixture"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        working-directory: .agentmbx-conformance
+        run: npm ci && npm run build
+      - name: "Task/v1 Harness Conformance (T15475): Run all provider MCP paths"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        env:
+          CLEO_TEST_AGENTMBX_BIN: ${{ github.workspace }}/.agentmbx-conformance/bin/agentmbx.js
+        run: pnpm exec vitest run packages/runtime/src/gateway/mcp/__tests__/task-v1-harness-conformance.test.ts
       # T14670: the BUILT `cleo review verdict` (stub gh, sandbox store) must exit
       # in bounded time and leave no defunct children, inline and with the BRAIN
       # writer thread.

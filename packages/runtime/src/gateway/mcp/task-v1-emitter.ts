@@ -38,6 +38,36 @@ export interface TaskV1ProjectionEmitterOptions {
   project?: string;
 }
 
+/** Dependencies of {@link createTaskV1ResultReporter}. */
+export interface TaskV1ResultReporterOptions {
+  /** Resolve the live task group address. */
+  taskAddress: (task: string) => string;
+  /** Signed transport used for the group report. */
+  transport: AgentMbxTransport;
+  /** Bare authority mailbox; defaults to cleo-rpc. */
+  as?: string;
+}
+
+/** Report an actual inbound result to its orchestrator group with retry-safe identity. */
+export function createTaskV1ResultReporter(
+  options: TaskV1ResultReporterOptions,
+): (result: TaskV1ResultMessage) => Promise<void> {
+  return async (result) => {
+    const task = result.metadata.task;
+    const sent = await options.transport.send({
+      as: options.as ?? 'cleo-rpc',
+      to: options.taskAddress(task.task),
+      subject: result.subject,
+      body: result.body,
+      kind: kindOf(result.kind),
+      needsReply: result.needsReply,
+      idempotencyKey: `orchestrator:${task.task}:${task.seq}`,
+      metadata: result.metadata,
+    });
+    if (!sent.ok) throw new Error(sent.warning);
+  };
+}
+
 function kindOf(value: string): MbxKind {
   if (['message', 'request', 'reply', 'status', 'decision', 'alert', 'task'].includes(value)) {
     return value as MbxKind;
