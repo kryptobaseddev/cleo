@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   containsSecret,
   redact,
+  redactCommand,
   redactJsonText,
   redactSecretFields,
   redactWithFlag,
@@ -258,6 +259,60 @@ describe('audit secrets outside secret-named fields (T13860)', () => {
       `cleo service connect --token ${R} --provider github`,
     ],
     ['cleo service connect --token=xyz9', `cleo service connect --token=${R}`],
+  ])('redacts an argv token flag in %s', (argv, expected) => {
+    expect(redactSecretFields({ argv })).toEqual({ argv: expected });
+  });
+
+  it('redacts ownerCaller objects and keyMaterial/signingKey/privateKey fields (T15383)', () => {
+    const input = {
+      title: 'Fix auth',
+      severity: 'P1',
+      ownerCaller: {
+        password: 'super-secret-owner-password',
+        session: { id: 'ses_1', name: 'owner', token: 'scrypt$v1$deadbeef$cafebabe' },
+      },
+      signingKey: 'raw-signing-key-hex',
+      keyMaterial: { seed: 'abcdef' },
+      privateKey: 'pem-body',
+    };
+    const scrubbed = redactSecretFields(input);
+    const serialized = JSON.stringify(scrubbed);
+    expect(serialized).not.toContain('super-secret-owner-password');
+    expect(serialized).not.toContain('scrypt$v1$deadbeef$cafebabe');
+    expect(serialized).not.toContain('raw-signing-key-hex');
+    expect(serialized).not.toContain('abcdef');
+    expect(serialized).not.toContain('pem-body');
+    expect(scrubbed).toEqual({
+      title: 'Fix auth',
+      severity: 'P1',
+      ownerCaller: R,
+      signingKey: R,
+      keyMaterial: R,
+      privateKey: R,
+    });
+  });
+});
+
+describe('audit text keeps ordinary prose that looks like a command (T15643)', () => {
+  it.each([
+    'Authorization: header dropped on redirect; hold release until T12 lands',
+    'fix(Cookie: banner) and X-Api-Key: docs',
+    'foreign_keys=OFF',
+    'key=createdAt',
+    'tokens=5000',
+    'monkey=1',
+    'PWD=/srv/app',
+  ])('keeps %s', (text) => {
+    const json = JSON.stringify({ title: text, note: text });
+    expect(redactJsonText(json)).toBe(json);
+    expect(redactJsonText(text)).toBe(text);
+  });
+});
+
+describe('redactCommand (registered job commands, T15643)', () => {
+  const R = '[REDACTED]';
+
+  it.each([
     ['watch --token "x" --once', `watch --token ${R} --once`],
     ["watch --token='a b'", `watch --token=${R}`],
     ['HCLOUD_TOKEN=a watch', `HCLOUD_TOKEN=${R} watch`],
@@ -318,10 +373,36 @@ describe('audit secrets outside secret-named fields (T13860)', () => {
     ['curl -H "Cookie: a=1; b=2" host', `curl -H "Cookie: ${R}" host`],
     ['curl -H "Cookie: $A; b=2" host', `curl -H "Cookie: ${R}" host`],
     ['bash -c "curl -H \\"Cookie: a=1; b=2\\" host"', `bash -c "curl -H \\"Cookie: ${R}\\" host"`],
+    ['MYSQL_PWD=x watch', 'MYSQL_PWD=[REDACTED] watch'],
+    ['PGPASS=x watch', 'PGPASS=[REDACTED] watch'],
+    ['SSHPASS=x watch', 'SSHPASS=[REDACTED] watch'],
+    ['DB_PASS=x watch', 'DB_PASS=[REDACTED] watch'],
+    ['SMTP_PASS=x watch', 'SMTP_PASS=[REDACTED] watch'],
+    ['GH_PAT=x watch', 'GH_PAT=[REDACTED] watch'],
+    ['DB_PASS_2=x watch', 'DB_PASS_2=[REDACTED] watch'],
+    ['dbPass=x watch', 'dbPass=[REDACTED] watch'],
+    ['DATABASE_URL=x watch', 'DATABASE_URL=[REDACTED] watch'],
+    ['curl -H "X-Auth-Token: x y" host', 'curl -H "X-Auth-Token: [REDACTED]" host'],
+    ['curl -H "X-Vault-Token: x y" host', 'curl -H "X-Vault-Token: [REDACTED]" host'],
+    ['curl -H "Api-Key: x y" host', 'curl -H "Api-Key: [REDACTED]" host'],
+    ['curl -H "x-client-secret: x y" host', 'curl -H "x-client-secret: [REDACTED]" host'],
+    ['curl -H "Session-Key: x y" host', 'curl -H "Session-Key: [REDACTED]" host'],
+    ['curl -H "Set-Cookie2: x y" host', 'curl -H "Set-Cookie2: [REDACTED]" host'],
+    ['X-Auth-Token: x', 'X-Auth-Token: [REDACTED]'],
+    ['X-Vault-Token: x', 'X-Vault-Token: [REDACTED]'],
+    ['Api-Key: x', 'Api-Key: [REDACTED]'],
+    ['curl -HX-Auth-Token:x host', 'curl -HX-Auth-Token:[REDACTED] host'],
+    ["curl --header 'Service-Auth:x' host", "curl --header 'Service-Auth:[REDACTED]' host"],
+    [
+      'login --client-secret x --db-pass y',
+      'login --client-secret [REDACTED] --db-pass [REDACTED]',
+    ],
+    ['login --token \\\n  x', 'login --token \\\n  [REDACTED]'],
+    [`DB_PASS=\${X:-literal} watch`, 'DB_PASS=[REDACTED] watch'],
+    ['python -c "API_KEY = \'longsecret\'"', 'python -c "API_KEY = [REDACTED]"'],
   ])('scrubs credentials in %s without changing the other arguments', (argv, expected) => {
-    const scrubbed = redactSecretFields({ argv });
-    expect(scrubbed).toEqual({ argv: expected });
-    expect(redactSecretFields(scrubbed)).toEqual(scrubbed);
+    expect(redactCommand(argv)).toBe(expected);
+    expect(redactCommand(expected)).toBe(expected);
   });
 
   it.each([
@@ -349,36 +430,13 @@ describe('audit secrets outside secret-named fields (T13860)', () => {
     'curl -H Authorization:$AUTH host',
     'GIT_AUTHOR_NAME=me KEYWORDS=a TOKENIZERS_PARALLELISM=false watch',
     'cleo add --idempotency-key=a --max-tokens=5',
+    'MYSQL_PWD=$MYSQL_PWD GH_PAT=$(op read x) DB_PASS="$P" watch',
+    'curl -H "X-Auth-Token: $T" -H "X-Vault-Token: $(op read x)" -H "Api-Key: $K" host',
+    'PATH=/bin PATTERN=a PASSIVE=1 watch',
+    "gh api x --jq '.[] | {key: .id, token: .n}'",
+    'docker run -v secrets:/run/secrets auth-service:latest',
+    'login --no-token watch',
   ])('keeps the secret-free command %s runnable (T15643)', (argv) => {
-    expect(redactSecretFields({ argv })).toEqual({ argv });
-  });
-
-  it('redacts ownerCaller objects and keyMaterial/signingKey/privateKey fields (T15383)', () => {
-    const input = {
-      title: 'Fix auth',
-      severity: 'P1',
-      ownerCaller: {
-        password: 'super-secret-owner-password',
-        session: { id: 'ses_1', name: 'owner', token: 'scrypt$v1$deadbeef$cafebabe' },
-      },
-      signingKey: 'raw-signing-key-hex',
-      keyMaterial: { seed: 'abcdef' },
-      privateKey: 'pem-body',
-    };
-    const scrubbed = redactSecretFields(input);
-    const serialized = JSON.stringify(scrubbed);
-    expect(serialized).not.toContain('super-secret-owner-password');
-    expect(serialized).not.toContain('scrypt$v1$deadbeef$cafebabe');
-    expect(serialized).not.toContain('raw-signing-key-hex');
-    expect(serialized).not.toContain('abcdef');
-    expect(serialized).not.toContain('pem-body');
-    expect(scrubbed).toEqual({
-      title: 'Fix auth',
-      severity: 'P1',
-      ownerCaller: R,
-      signingKey: R,
-      keyMaterial: R,
-      privateKey: R,
-    });
+    expect(redactCommand(argv)).toBe(argv);
   });
 });

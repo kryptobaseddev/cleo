@@ -80,15 +80,8 @@ const JSON_PASSWORD_RE =
  * `ANTHROPIC_API_KEY=sk-ant-…` or `TOKEN="abc123"`. The variable name is
  * preserved; only the value is replaced.
  */
-const ENV_NAMES =
-  'ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|NPM_TOKEN|AWS_(?:SECRET_)?ACCESS_KEY(?:_ID)?|GCP_(?:SERVICE_ACCOUNT_)?KEY|AZURE_(?:CLIENT_SECRET|ACCESS_KEY)|DATABASE_URL|REDIS_URL|SECRET(?:_KEY)?|API_(?:KEY|TOKEN|SECRET)|AUTH_(?:TOKEN|SECRET)|PRIVATE_KEY|ACCESS_(?:TOKEN|KEY)|BEARER_TOKEN|JWT_SECRET|ENCRYPTION_KEY|SIGNING_KEY|WEBHOOK_SECRET';
-const ENV_ASSIGNMENT_RE = new RegExp(
-  String.raw`\b(${ENV_NAMES})(\s*=\s*)['"]?[^\s'"]{8,}['"]?`,
-  'gi',
-);
-
-/** The label of an {@link ENV_ASSIGNMENT_RE} assignment, without its value. */
-const ENV_LABEL_RE = new RegExp(String.raw`\b(?:${ENV_NAMES})\s*=\s*`, 'gi');
+const ENV_ASSIGNMENT_RE =
+  /\b(ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|NPM_TOKEN|AWS_(?:SECRET_)?ACCESS_KEY(?:_ID)?|GCP_(?:SERVICE_ACCOUNT_)?KEY|AZURE_(?:CLIENT_SECRET|ACCESS_KEY)|DATABASE_URL|REDIS_URL|SECRET(?:_KEY)?|API_(?:KEY|TOKEN|SECRET)|AUTH_(?:TOKEN|SECRET)|PRIVATE_KEY|ACCESS_(?:TOKEN|KEY)|BEARER_TOKEN|JWT_SECRET|ENCRYPTION_KEY|SIGNING_KEY|WEBHOOK_SECRET)(\s*=\s*)['"]?[^\s'"]{8,}['"]?/gi;
 
 /**
  * Paths that look like secrets — `.env` files, PEM/key files, SSH private
@@ -246,6 +239,123 @@ const SECRET_FIELD_RE =
  */
 const SECRET_OBJECT_FIELD_RE = /(?:owner[_-]?caller|credentials?|key[_-]?material)$/i;
 
+/**
+ * Credential shapes in free text that keep their label and lose only the
+ * secret (T13860): a GitHub-style `Authorization: token <t>` or `Authorization: Basic <b64>` header (T13863), URL
+ * userinfo passwords (`scheme://user:<p>@host`) and `--token <t>` /
+ * `--token=<t>` argv flags. Re-applying them to their own output is a no-op.
+ */
+const LABELLED_SECRETS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(authorization:\s*(?:token|basic)\s+)[^\s"',]+/gi, `$1${REDACTED}`],
+  [/\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)[^\s@/]+@/gi, `$1${REDACTED}@`],
+  [
+    /(--(?:token|password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token)(?:=|\s+))[^\s"']+/gi,
+    `$1${REDACTED}`,
+  ],
+];
+
+/**
+ * Scrub credential SHAPES from a string under a non-secret field: the known
+ * token patterns, env assignments and {@link LABELLED_SECRETS}, never the
+ * secret-path patterns. Audit text is immutable once synced, so a path-shaped
+ * false positive (`process.env`, `.env.example`, `id_rsa`) would mangle it
+ * forever (T13859).
+ */
+function scrubCredentialShapes(content: string): string {
+  let result = content;
+  for (const pattern of SIMPLE_PATTERNS) {
+    pattern.lastIndex = 0;
+    result = result.replace(pattern, REDACTED);
+  }
+  ENV_ASSIGNMENT_RE.lastIndex = 0;
+  result = result.replace(
+    ENV_ASSIGNMENT_RE,
+    (_match, varName: string, eq: string) => `${varName}${eq}${REDACTED}`,
+  );
+  for (const [pattern, replacement] of LABELLED_SECRETS) {
+    pattern.lastIndex = 0;
+    result = result.replace(pattern, replacement);
+  }
+  return result;
+}
+
+/** Sibling fields that name the secret a `value` field holds: `{key, value}`, `{name, value}`. */
+const SECRET_NAME_SIBLINGS = ['key', 'name'] as const;
+
+/**
+ * Redact a parsed JSON value: every string under a secret-named field becomes
+ * `[REDACTED]` (at any depth), and so does a `value` whose sibling `key` or
+ * `name` names a secret (`{key: 'cloud.apiToken', value}`,
+ * `{name: 'Authorization', value}`). Every other string leaf has only its
+ * credential shapes scrubbed. Numbers and booleans are kept, so
+ * `hasCredentials: true` survives. Returns the input object itself when
+ * nothing changed.
+ *
+ * @param value - Parsed JSON value to scrub.
+ * @returns The scrubbed value.
+ *
+ * @example
+ * ```ts
+ * redactSecretFields({ provider: 'github', token: 'abc123' });
+ * // → { provider: 'github', token: '[REDACTED]' }
+ * ```
+ */
+export function redactSecretFields(value: JsonLike): JsonLike {
+  if (typeof value === 'string') return scrubCredentialShapes(value);
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const next = value.map(redactSecretFields);
+    return next.some((v, i) => v !== value[i]) ? next : value;
+  }
+  const namesSecret = SECRET_NAME_SIBLINGS.some((k) => {
+    const sibling = value[k];
+    return typeof sibling === 'string' && SECRET_FIELD_RE.test(sibling);
+  });
+  let changed = false;
+  const next: { [key: string]: JsonLike } = {};
+  for (const [key, child] of Object.entries(value)) {
+    const secret = SECRET_FIELD_RE.test(key) || (key === 'value' && namesSecret);
+    const collapseObject =
+      child !== null && typeof child === 'object' && SECRET_OBJECT_FIELD_RE.test(key);
+    const scrubbed =
+      collapseObject || (typeof child === 'string' && secret)
+        ? REDACTED
+        : redactSecretFields(child);
+    if (scrubbed !== child) changed = true;
+    next[key] = scrubbed;
+  }
+  return changed ? next : value;
+}
+
+/**
+ * Redact a serialized JSON payload with {@link redactSecretFields}; text that
+ * is not JSON has only its credential shapes scrubbed. Returns the input
+ * string unchanged (byte for byte) when nothing was redacted, and is
+ * idempotent: redacting its own output changes nothing.
+ *
+ * @param text - JSON text (or plain text) to scrub.
+ * @returns The scrubbed text.
+ *
+ * @example
+ * ```ts
+ * redactJsonText('{"token":"abc123"}'); // → '{"token":"[REDACTED]"}'
+ * ```
+ */
+export function redactJsonText(text: string): string {
+  let parsed: JsonLike;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return scrubCredentialShapes(text);
+  }
+  const scrubbed = redactSecretFields(parsed);
+  return scrubbed === parsed ? text : JSON.stringify(scrubbed);
+}
+
+// ---------------------------------------------------------------------------
+// Shell commands — registered jobs (T15643)
+// ---------------------------------------------------------------------------
+
 /** Shell units by opener: the closer, then the characters that can open a unit inside. */
 const SHELL_UNITS: { readonly [opener: string]: readonly [string, string] } = {
   "'": ["'", ''],
@@ -385,20 +495,23 @@ function curlLogins(text: string): number[] {
   return [...starts].sort((a, b) => a - b);
 }
 
-/** Options whose next shell word is a credential (T13860). */
-const SECRET_FLAG_RE =
-  /--(?:token|password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token)(?:=|\s+)/gi;
+/** Words that mark a variable as a credential. Author, keyword, keyboard and tokenizer names do not. */
+const SECRET_WORD_RE =
+  /secret|pass(?:word|wd|phrase)|token(?!iz)|credential|key(?!word|board)|auth(?!or(?!iz))|^(?:database|redis)_url$/i;
 
-/** Variable names that hold a credential. Author, keyword, keyboard and tokenizer names do not. */
-const SECRET_ENV_NAME_RE =
-  /secret|pass(?:word|wd|phrase)|token(?!iz)|credential|key(?!word|board)|auth(?!or(?!iz))/i;
+/** PASS, PWD and PAT count only as a whole segment of a name or at its end, as in DB_PASS_2 or SSHPASS. */
+const SECRET_SEGMENT_RE = /(?:^|[_-])(?:pass|pwd|pat)\d*(?:[_-]|$)|(?:pass|pwd|pat)\d*$/i;
 
-/** Offsets just past each `NAME=` whose variable or long option names a credential (T15643). */
-function secretAssignments(text: string): number[] {
-  return [...text.matchAll(/(?<![\w-])([\w-]+)\+?=(?!>)/g)]
-    .filter(([, name = '']) =>
-      (name.startsWith('--') ? SECRET_FIELD_RE : SECRET_ENV_NAME_RE).test(name),
-    )
+/** True when a variable or long option name says its value is a credential. */
+function namesCredential(name: string): boolean {
+  const words = name.startsWith('--') ? SECRET_FIELD_RE : SECRET_WORD_RE;
+  return words.test(name) || SECRET_SEGMENT_RE.test(name);
+}
+
+/** Offsets just past each label whose captured name is a credential's. */
+function credentialValues(text: string, label: RegExp): number[] {
+  return [...text.matchAll(label)]
+    .filter(([, name = '']) => namesCredential(name))
     .map((match) => match.index + match[0].length);
 }
 
@@ -420,12 +533,27 @@ function assignmentEnd(text: string, from: number): number {
   return end < 0 ? shellWordEnd(text, from) : end;
 }
 
-/** A credential header with the quote that opens it, if any, and the space after its colon. */
-const SECRET_HEADER_RE =
-  /(\\?["'])?(?<![\w-])(?:[\w-]{1,32}-)?(?:authorization|private-token|x-api-key|cookie):([ \t]*)/gi;
+/** A possible header: the quote that opens it, if any, its name and the space after its colon. */
+const HEADER_RE = /(\\?["'])?(?<![\w$-])([\w-]+):([ \t]*)/g;
 
 /** Schemes followed by one credential word. The scheme stays readable. */
 const HEADER_SCHEME_RE = /(?:token|basic|bearer|api-?key)[ \t]+/iy;
+
+/**
+ * True when a {@link HEADER_RE} match is a header that carries a credential.
+ * Names such as `key` also appear in jq filters, image tags and mounts, so
+ * they count only as an `X-` header, after a header option or where a header starts.
+ */
+function isSecretHeader(text: string, match: RegExpMatchArray): boolean {
+  const [, quote, name = '', space] = match;
+  const at = match.index ?? 0;
+  if (!/auth|token|key|secret|cookie/i.test(name)) return false;
+  if (/(?:authorization|private-token|api-key|cookie)$|^x-/i.test(name)) return true;
+  const before = text.slice(Math.max(0, at - 64), at);
+  if (/^-\w*H/.test(name) || /(?:^|\s)(?:-\w*H|--(?:proxy-)?header)[\s=]*$/.test(before))
+    return true;
+  return Boolean(space && (quote || /(?:^|[\r\n]|\\n)[ \t]*$/.test(before)));
+}
 
 /** True when a header value holds only references, optionally as `name=$VALUE` cookie pairs. */
 function isHeaderReference(value: string): boolean {
@@ -448,9 +576,9 @@ function isHeaderReference(value: string): boolean {
 function redactHeaders(text: string): string {
   let result = '';
   let done = 0;
-  for (const match of text.matchAll(SECRET_HEADER_RE)) {
-    const [label, quote, space] = match;
-    if (match.index < done) continue;
+  for (const match of text.matchAll(HEADER_RE)) {
+    const [label, quote, , space] = match;
+    if (match.index < done || !isSecretHeader(text, match)) continue;
     let start = match.index + label.length;
     HEADER_SCHEME_RE.lastIndex = start;
     const scheme = HEADER_SCHEME_RE.exec(text)?.[0] ?? '';
@@ -469,15 +597,24 @@ function redactHeaders(text: string): string {
 }
 
 /**
- * Scrub credential SHAPES from a string under a non-secret field: the known
- * token patterns, env assignments, credential options and headers, never the
- * secret-path patterns. Variable references and command substitutions stay
- * verbatim, so a stored command still runs (T15643). Audit text is immutable
- * once synced, so a path-shaped false positive (`process.env`,
- * `.env.example`, `id_rsa`) would mangle it forever (T13859).
+ * Scrub credentials from a stored shell command (T15643).
+ *
+ * Covers variables, long options and headers named like a credential, URL
+ * passwords and curl logins. `$VAR` and `$(...)` references stay verbatim, so a
+ * command without literal secrets still runs.
+ *
+ * @remarks Only for commands. These rules also match ordinary prose such as
+ * `key=createdAt`, so audit text uses {@link redactJsonText}.
+ * @param command - Shell command to scrub.
+ * @returns The scrubbed command. Scrubbing it again changes nothing.
+ *
+ * @example
+ * ```ts
+ * redactCommand('DB_PASS=x watch --token $TOKEN'); // → 'DB_PASS=[REDACTED] watch --token $TOKEN'
+ * ```
  */
-function scrubCredentialShapes(content: string): string {
-  let result = content;
+export function redactCommand(command: string): string {
+  let result = command;
   for (const pattern of SIMPLE_PATTERNS) {
     pattern.lastIndex = 0;
     result = result.replace(pattern, REDACTED);
@@ -488,81 +625,18 @@ function scrubCredentialShapes(content: string): string {
       isReference(password) ? match : `${label}${REDACTED}@`,
   );
   result = redactHeaders(result);
-  result = redactWords(result, labelEnds(result, SECRET_FLAG_RE));
-  result = redactWords(result, secretAssignments(result), isReference, 1, assignmentEnd);
+  const options = /(?<![\w-])(--(?!no-)[\w-]+)(?:\s|\\\n)+(?!--)/g;
+  result = redactWords(result, credentialValues(result, options));
+  const assignments = /(?<![\w-])([\w-]+)\+?=(?!>)/g;
+  result = redactWords(
+    result,
+    credentialValues(result, assignments),
+    isReference,
+    1,
+    assignmentEnd,
+  );
   result = redactWords(result, curlLogins(result), isLoginReference);
-  return redactWords(result, labelEnds(result, ENV_LABEL_RE), isReference, 8);
-}
-
-/** Sibling fields that name the secret a `value` field holds: `{key, value}`, `{name, value}`. */
-const SECRET_NAME_SIBLINGS = ['key', 'name'] as const;
-
-/**
- * Redact a parsed JSON value: every string under a secret-named field becomes
- * `[REDACTED]` (at any depth), and so does a `value` whose sibling `key` or
- * `name` names a secret (`{key: 'cloud.apiToken', value}`,
- * `{name: 'Authorization', value}`). Every other string leaf has only its
- * credential shapes scrubbed. Numbers and booleans are kept, so
- * `hasCredentials: true` survives. Returns the input object itself when
- * nothing changed.
- *
- * @param value - Parsed JSON value to scrub.
- * @returns The scrubbed value.
- *
- * @example
- * ```ts
- * redactSecretFields({ provider: 'github', token: 'abc123' });
- * // → { provider: 'github', token: '[REDACTED]' }
- * ```
- */
-export function redactSecretFields(value: JsonLike): JsonLike {
-  if (typeof value === 'string') return scrubCredentialShapes(value);
-  if (value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) {
-    const next = value.map(redactSecretFields);
-    return next.some((v, i) => v !== value[i]) ? next : value;
-  }
-  const namesSecret = SECRET_NAME_SIBLINGS.some((k) => {
-    const sibling = value[k];
-    return typeof sibling === 'string' && SECRET_FIELD_RE.test(sibling);
-  });
-  let changed = false;
-  const next: { [key: string]: JsonLike } = {};
-  for (const [key, child] of Object.entries(value)) {
-    const secret = SECRET_FIELD_RE.test(key) || (key === 'value' && namesSecret);
-    const collapseObject =
-      child !== null && typeof child === 'object' && SECRET_OBJECT_FIELD_RE.test(key);
-    const scrubbed =
-      collapseObject || (typeof child === 'string' && secret)
-        ? REDACTED
-        : redactSecretFields(child);
-    if (scrubbed !== child) changed = true;
-    next[key] = scrubbed;
-  }
-  return changed ? next : value;
-}
-
-/**
- * Redact a serialized JSON payload with {@link redactSecretFields}; text that
- * is not JSON has only its credential shapes scrubbed. Returns the input
- * string unchanged (byte for byte) when nothing was redacted, and is
- * idempotent: redacting its own output changes nothing.
- *
- * @param text - JSON text (or plain text) to scrub.
- * @returns The scrubbed text.
- *
- * @example
- * ```ts
- * redactJsonText('{"token":"abc123"}'); // → '{"token":"[REDACTED]"}'
- * ```
- */
-export function redactJsonText(text: string): string {
-  let parsed: JsonLike;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return scrubCredentialShapes(text);
-  }
-  const scrubbed = redactSecretFields(parsed);
-  return scrubbed === parsed ? text : JSON.stringify(scrubbed);
+  // Code run by the command may assign with spaces, as in python -c.
+  const spaced = /(?<![\w-])([\w-]+)\s+=\s*/g;
+  return redactWords(result, credentialValues(result, spaced), isReference, 8);
 }

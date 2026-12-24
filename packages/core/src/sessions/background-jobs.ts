@@ -36,7 +36,7 @@ import {
   boundedExecOptions,
   resolveStableDeviceIdPath,
 } from '@cleocode/paths';
-import { redactJsonText } from '@cleocode/utils';
+import { redactCommand, redactJsonText } from '@cleocode/utils';
 import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
@@ -296,9 +296,9 @@ export async function registerBackgroundJob(
     host: host && redactJsonText(host),
     machineId: kind !== 'remote' && isLocalHost(host) ? localMachineId() : null,
     remoteId: remoteId && redactJsonText(remoteId),
-    command: redactJsonText(input.command.trim()),
+    command: redactCommand(input.command.trim()),
     purpose: redactJsonText(input.purpose.trim()),
-    restartHint: redactJsonText(input.restartHint.trim()),
+    restartHint: redactCommand(input.restartHint.trim()),
     pid: input.pid ?? null,
     sessionId: input.sessionId,
     registeredAt: new Date().toISOString(),
@@ -373,8 +373,8 @@ export async function listBackgroundJobs(
     probeBackgroundJob(
       {
         ...job,
-        command: redactJsonText(job.command),
-        restartHint: redactJsonText(job.restartHint),
+        command: redactCommand(job.command),
+        restartHint: redactCommand(job.restartHint),
       },
       probe,
     ),

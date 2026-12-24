@@ -11,6 +11,6 @@ prs: [3513]
 `cleo resume` and on the lead board, which marks the ones that need a manual
 re-arm. CLEO never runs the command.
 
-Stored commands and audit text now redact the value of any variable whose name
-contains a credential word, and `Authorization`, `Private-Token`, `X-Api-Key`
-and `Cookie` header values. Plain `$VAR` and `$(...)` references stay as written.
+Stored job commands redact the value of any variable, option or header named like
+a credential, such as `DB_PASS`, `--client-secret` or `X-Auth-Token`. Plain `$VAR`
+and `$(...)` references stay as written. Audit text redaction is unchanged.
