@@ -98,8 +98,8 @@ validated paired citation-count/timestamp usage; protected edits conflict. Legac
 require exact images. Recovery records actual before/after images, not byte restoration
 of old usage. Prepared rollback still guards the full current image; later reads require
 fresh preparation. Unrelated changes survive. Stale proposals need reassessment. `--resolve FILE`
-applies reviewed input through the same lifecycle; `--fix --actor AGENT` handles bounded
-confirmed stubs. `cleo doctor repair` retains its separate database-recovery semantics.
+applies reviewed input through the same lifecycle; `--fix --actor AGENT` applies every automatic repair, each with its own receipt, and lists skipped ones in `withheld`.
+Briefing and focus never repair; they report `pendingRepairs` with that command. `cleo doctor repair` retains its separate database-recovery semantics.
 
 <!-- thin-pointer: full protocol is in CLEO-INJECTION.md (T9148) -->
 The always-loaded core is `~/.cleo/templates/CLEO-INJECTION.md`; reference sections ship in the

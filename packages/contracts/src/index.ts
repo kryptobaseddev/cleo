@@ -1023,6 +1023,7 @@ export type {
   KnowledgeRepairState,
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
+  KnowledgeWithheldRepair,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
