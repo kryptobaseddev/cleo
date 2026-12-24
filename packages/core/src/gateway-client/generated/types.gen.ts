@@ -5685,6 +5685,7 @@ export type MutateTasksUpdateData = {
         checkpointPr?: number;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;
+        retireHandoff?: boolean;
         labels?: Array<string>;
         addLabels?: Array<string>;
         removeLabels?: Array<string>;
@@ -5764,6 +5765,10 @@ export type MutateTasksUpdateResponses = {
              * Post-mutation task status (add/update/complete).
              */
             status?: string;
+            /**
+             * What happened to the saved lead handoff: saved, kept, replaced or retired. Absent when the task has none.
+             */
+            handoff?: string;
             [key: string]: unknown;
         };
         /**

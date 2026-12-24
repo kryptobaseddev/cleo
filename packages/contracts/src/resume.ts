@@ -726,7 +726,8 @@ export interface ProjectHandoff {
 
 /**
  * Exact evidence for a host to retain with the lead board and its recheck cursor.
- * The latest continuation note stores `{leadHandoff: <this value>}`. The other
+ * The continuation stores `{leadHandoff: <this value>}` in a note. Later plain
+ * notes never displace it. Only a new checkpoint or `--retire-handoff` does. The other
  * declared root stores `{openPRs: [{number, head, receiptId}, ...]}` with one
  * matching PR. With checkpointPr, the other root instead supplies its current
  * pr.link audit receipt. A later receipt or a changed queue invalidates the
@@ -825,8 +826,8 @@ export interface ResumeLeadView {
   /** The saved instruction, verbatim. */
   savedNextAction: string;
   /**
-   * `checked`: the saved evidence still matches. `superseded`: newer notes follow
-   * the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
+   * `checked`: the saved evidence still matches. `superseded`: it is held or
+   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
    */
   status: 'checked' | 'superseded' | 'unconfirmed';
   /** Why the action is not `checked`, and how to check it. */
@@ -965,6 +966,23 @@ export interface ResumeProjectAnchorResolution {
   decision?: ResumeProjectAnchorDecision;
 }
 
+/** A HOLD or STOP saved in the lead handoff or written after it. It outranks the saved action. */
+export interface ResumeHandoffHold extends ResumeLeadHold {
+  /** The open anchor root that carries the note. */
+  taskId: string;
+  /** Reads the full note: `cleo show <taskId> --recent-notes 1 --before-note <beforeNote>`. */
+  beforeNote: number;
+  /** The hold itself, cut like task intent. */
+  text: string;
+}
+
+/** Holds in or after the saved handoff. `total` also counts those not quoted. */
+export interface ResumeLeadHolds {
+  total: number;
+  /** Newest first. */
+  notes: ResumeHandoffHold[];
+}
+
 /** Read declared roots and the possibly unconfirmed incumbent observation without changing sessions or claims. */
 export interface ResumeLeadRead {
   cli: 'cleo session board --lead';
@@ -1023,6 +1041,13 @@ export interface ResumeProjectAnchors {
       actionPrStatus?: ActionPrStatus;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
+      /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
+       * `held` means a HOLD or STOP outranks it. Never follow the saved action. */
+      handoffState?: 'current' | 'drifted' | 'held';
+      /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
+      holds?: ResumeLeadHolds;
+      /** Newest of the plain notes after the saved handoff in text. They can add holds. */
+      laterNote?: { count: number; at: string | null; text: string };
       /** Passive verification of a structured checkpoint. A preview never grants authority. */
       lead?: ResumeLeadRead;
       /** Read the same note after an append. Refresh the board if notePage.total has changed. */
