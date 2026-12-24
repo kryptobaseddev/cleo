@@ -781,7 +781,7 @@ describe('fitLeadView', () => {
     })),
   });
 
-  it('T15643: jobs never cut a directive or hide a task, and what is left out is counted', () => {
+  it('T15643: job rows never cut a directive or hide a task, and what is left out is counted', () => {
     let counted = 0;
     // Every size of standing directive, across both ceilings.
     for (let length = 100; length <= 6000; length += 100) {
@@ -791,7 +791,14 @@ describe('fitLeadView', () => {
         prs: { state: 'live' as const, heads: [{ number: 1, headRefOid: HEAD }] },
         blockers: ['b'.repeat(length)],
       };
-      const without = fitLeadView(source(over));
+      // Same room as any view that owes a job count, but no job row.
+      const without = fitLeadView(
+        source({ ...over, harnessJobs: { ...jobs(0)!, available: false } }),
+      );
+      const plain = fitLeadView(source(over));
+      // That count takes at most 96 bytes, so only a view this close to the ceiling can differ.
+      if (plain.budget.bytes <= 8192 - 48 - 96)
+        expect(without.directives, String(length)).toEqual(plain.directives);
       for (const harnessJobs of [
         jobs(10),
         jobs(60, { status: 'gone', rearmCommand: `./start ${'x'.repeat(400)}` }),
@@ -815,6 +822,30 @@ describe('fitLeadView', () => {
       }
     }
     expect(counted).toBeGreaterThan(0);
+  });
+
+  it('T15643: with no jobs, a 7.5 KB STOP fills the whole ceiling and prints verbatim', () => {
+    const over = {
+      blockers: [],
+      directives: [],
+      inFlight: [],
+      prs: { state: 'live' as const, heads: [] },
+    };
+    const stop = (length: number) => [
+      { taskId: 'T4010', noteNumber: 3, at: AT, text: `STOP. ${'x'.repeat(length)}` },
+    ];
+    // The fitter keeps 48 bytes for `budget`, so this is the largest hold it ever printed.
+    const room = 8192 - 48 - fitLeadView(source({ ...over, holds: stop(0) })).budget.bytes;
+    expect(room).toBeGreaterThan(7000);
+    for (const harnessJobs of [undefined, jobs(0)]) {
+      const view = fitLeadView(source({ ...over, holds: stop(room), harnessJobs }));
+      expect(view.budget).toEqual({ bytes: 8144, limitBytes: 8192 });
+      expect(view.holds).toEqual([{ taskId: 'T4010', at: AT, text: `STOP. ${'x'.repeat(room)}` }]);
+      expect(view).not.toHaveProperty('omitted');
+      const past = fitLeadView(source({ ...over, holds: stop(room + 1), harnessJobs }));
+      expect(past.holds).toEqual([]);
+      expect(past.omitted).toMatchObject([{ section: 'holds', count: 1 }]);
+    }
   });
 
   it('T15643: ten unknown workers use the second ceiling instead of cutting a 900 byte directive', () => {

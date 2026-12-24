@@ -80,7 +80,7 @@ function cut(text: string, bytes: number): string {
   return `${text.slice(0, end)}…`;
 }
 
-/** Room for the `omitted` entry that counts the jobs left out. */
+/** Room for the `omitted` entry that counts the jobs left out, kept only when there is one to print. */
 const JOB_COUNT_BYTES = 96;
 
 /** Bytes of a job's command or hold reason, and of its shorter fields. */
@@ -239,7 +239,8 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
  * Shape and fit the view. The action, then every hold, then every blocker stay
  * whole while they fit {@link RESUME_LEAD_MAX_BYTES}. PR heads come next.
  * Directives, task notes and list rows give way first. Registered jobs come last, in the room
- * the rest left, and may use {@link RESUME_LEAD_MAX_BYTES}: they never cut a directive.
+ * the rest left, and may use {@link RESUME_LEAD_MAX_BYTES}. Their rows never cut a directive, but
+ * go before PR heads when the head list does not fit whole.
  * A cut note names the read that returns it, and anything left out is counted in `omitted` with the command that lists it.
  *
  * @param source - The uncut handoff, holds, directives, tasks and jobs.
@@ -285,8 +286,9 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     }
     return done({ ...settled, jobs: shown }, RESUME_LEAD_MAX_BYTES);
   };
-  // Held back with or without jobs, so their count costs no hold, blocker, directive or task.
-  const most = RESUME_LEAD_MAX_BYTES - JOB_COUNT_BYTES;
+  // With no job to show, a hold may fill the whole ceiling. An unreadable registry still owes its gap.
+  const owed = rows.length > 0 || source.harnessJobs?.available === false;
+  const most = RESUME_LEAD_MAX_BYTES - (owed ? JOB_COUNT_BYTES : 0);
   for (const [limit, room] of [
     [RESUME_LEAD_BYTES, RESUME_LEAD_BYTES],
     [RESUME_LEAD_MAX_BYTES, most],

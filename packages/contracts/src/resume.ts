@@ -915,8 +915,10 @@ export interface ResumeLeadView {
     failed: number;
   };
   /**
-   * Jobs registered against a task or PR (T15643): gone, then unknown, then live. They use
-   * only the room the rest of the view left. Rows without room are counted in `omitted`.
+   * Jobs registered against a task or PR (T15643): gone, then unknown, then live. Rows go
+   * after holds, blockers, directives, tasks and a PR head list that fits whole. When that
+   * list does not fit, jobs go first and the heads they displace are counted in `omitted`,
+   * as are jobs without room.
    * A `notice` withholds every re-arm command. Nothing here runs a command.
    */
   harnessJobs?: { items: ResumeLeadJob[]; cli: string };
