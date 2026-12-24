@@ -108,7 +108,8 @@ them: `cleo show <id> --holds --field /data/task/notePage` prints them all in fu
 `olderNotes.read` the newest 20 (`--before-note <number>` ends the page at that note).
 A lead's `show` prints each criterion CLEO recognises as a hold and five others;
 `moreAcceptance` counts the rest and names the `--full` command. In these views
-`_withheld` names prose fields and sums the others under `*`. A lead keeps them after `cleo start` and in a task worktree;
+`_withheld` names prose fields and sums the others under `*`. A lead keeps them after `cleo start` and in a task worktree,
+but only in a session it opened with `cleo session start`: one CLEO opened by itself never leads.
 `CLEO_AGENT_ROLE=worker` turns them off.
 
 For a retained Orca attempt, copy its exact `workers[].recordId` from

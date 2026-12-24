@@ -1655,19 +1655,47 @@ export function isChildSession(
   return !!(session.spawnedBySessionId || session.parentSessionId);
 }
 
-/** Recovery when the session's parent could not be read at its start (T15649). */
-export const UNKNOWN_PARENT_FIX =
-  "Run 'cleo session end', then 'cleo session start', to look it up again.";
+/**
+ * Note that marks a session CLEO started implicitly (T14996), so an explicit
+ * `cleo session start` in the same terminal supersedes it instead of being
+ * refused.
+ */
+export const IMPLICIT_SESSION_NOTE = '[implicit-start]';
 
 /**
- * Recovery when another live session holds the harness or the seat (T15649).
+ * True when CLEO started `session` implicitly for an unbound mutation. Any process in the
+ * harness may have caused it, so it never takes the lead seat or starts a goal (T15649).
  *
- * @param sessionId - The other session.
- * @returns The two commands that settle which session leads.
+ * @param session - The session row.
+ * @returns Whether it carries {@link IMPLICIT_SESSION_NOTE}.
+ * @task T14996
+ */
+export function isImplicitSession(session: Pick<Session, 'notes'>): boolean {
+  return session.notes?.includes(IMPLICIT_SESSION_NOTE) ?? false;
+}
+
+/**
+ * The exact commands that let the lead hold the seat again (T15649).
+ *
+ * @param options - `other`: the live session in the way; `restart`: this session cannot lead,
+ *   so a new one must start under the lead's name; `lead`: that name, when known.
+ * @returns The recovery, for a refusal.
  * @task T15649
  */
-export function sharedHarnessFix(sessionId: string): string {
-  return `If this is the lead's own new session, run 'cleo session resume ${sessionId}' to continue in that one, or 'cleo session end --session ${sessionId}' to let this one take the seat.`;
+export function leadSessionFix(options: {
+  other?: Pick<Session, 'id' | 'notes'> | null;
+  restart: boolean;
+  lead?: string;
+}): string {
+  const { other, restart, lead } = options;
+  const start = `'cleo session end', then 'cleo session start --agent ${lead ?? '<lead>'}'`;
+  const named = restart && !lead ? " 'cleo session board --lead' shows the lead's name." : '';
+  if (!other) return `If this is the lead, run ${start}.${named}`;
+  const end = `'cleo session end --session ${other.id}'${restart ? `, then ${start}` : ''}`;
+  // An implicit session cannot lead either, so there is nothing to continue in.
+  return isImplicitSession(other)
+    ? `If this is the lead, run ${end}.${named}`
+    : `If this is the lead, run 'cleo session resume ${other.id}' to continue in that session, or lead from a new one: run ${end}.${named}`;
 }
 
 /** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
@@ -1688,6 +1716,7 @@ export interface HarnessOwner {
  * @param own - The caller's existing session: only an older one can own its harness. A child
  *   whose parent ended yields to any session that is not a child, and to an older such child.
  * @param leadName - With `own`: an ended parent's child counts only under this name.
+ * @param keys - The caller's identity keys (defaults to the live terminal's).
  * @returns The owner, or `null` when no other live session shares the provider id.
  * @throws When the bindings cannot be read: an unknown owner is not the same as none.
  * @task T15649
@@ -1696,8 +1725,9 @@ export async function findHarnessOwner(
   cwd?: string,
   own?: Pick<Session, 'id' | 'startedAt' | 'parentSessionId'>,
   leadName?: string,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
 ): Promise<HarnessOwner | null> {
-  const provider = splitTerminalKeys(resolveTerminalKeys()).provider?.key;
+  const provider = splitTerminalKeys(keys).provider?.key;
   if (!provider) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
@@ -1735,6 +1765,28 @@ export async function findHarnessOwner(
     }
     return owner;
   });
+}
+
+/**
+ * What a session about to start records as its parent (T15649): the harness's owner, or its
+ * own id when that could not be read, because an unknown owner may be the lead.
+ *
+ * @param sessionId - The new session.
+ * @param cwd - Working directory for DB resolution.
+ * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @returns The parent to store, and the owner found, or `'unknown'`.
+ * @task T15649
+ */
+export async function resolveHarnessParent(
+  sessionId: string,
+  cwd?: string,
+  keys?: readonly TerminalKey[],
+): Promise<{ parentSessionId: string | null; owner: HarnessOwner | 'unknown' | null }> {
+  const owner = await findHarnessOwner(cwd, undefined, undefined, keys).catch(
+    () => 'unknown' as const,
+  );
+  if (owner === 'unknown') return { parentSessionId: sessionId, owner };
+  return { parentSessionId: owner && !owner.adopted ? owner.session.id : null, owner };
 }
 
 /**
@@ -1937,7 +1989,9 @@ export async function ensureAgentSession(
         taskWork: { taskId: null, setAt: null },
         startedAt: now,
         agent: agentId,
-        parentSessionId: parent?.id ?? null,
+        // An ended session may have freed the shared key while the harness's owner lives (T15649).
+        parentSessionId:
+          parent?.id ?? (await resolveHarnessParent(id, scope.worktreeRoot, keys)).parentSessionId,
       },
       scope.worktreeRoot,
     );

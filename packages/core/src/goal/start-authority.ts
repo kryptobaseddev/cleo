@@ -20,6 +20,7 @@ import {
   getSession,
   getSessionOwnerAuth,
   isChildSession,
+  isImplicitSession,
   resolveBoundSession,
 } from '../store/session-store.js';
 
@@ -36,7 +37,7 @@ export type GoalStartDecision =
     }
   | {
       readonly allowed: false;
-      readonly reason: 'worker' | 'unbound' | 'adopted' | 'unknown';
+      readonly reason: 'worker' | 'unbound' | 'adopted' | 'implicit' | 'unknown';
       readonly sessionId: string | null;
       readonly taskId: string | null;
       readonly harnessSessionId: string | null;
@@ -149,6 +150,9 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
 
   // An agent that only adopted a human's tab has none of that session's standing.
   if (bound.adopted) return { allowed: false, reason: 'adopted', ...refused };
+
+  // T15649: any process in the harness may have made CLEO start it, so it proves no role.
+  if (isImplicitSession(session)) return { allowed: false, reason: 'implicit', ...refused };
 
   const authority = await recordedAuthority(projectRoot, session);
   if (authority) return { allowed: true, authority, harnessSessionId };
