@@ -94,13 +94,33 @@ describe('long goal continuations (T15711)', () => {
     stdout: JSON.stringify({ decision: 'block', reason }),
   });
 
+  type TickFixture = {
+    passed: number;
+    note: string;
+    total?: number;
+    steps?: number;
+    verdict?: string[];
+    blocker?: string;
+    claim?: boolean;
+  };
+
   // Exercise the released tick's own clipping on a disposable goal only.
-  function realTick(passed: number, note: string): TickRun {
+  function realTick({
+    passed,
+    note,
+    total = 329,
+    steps = 2,
+    verdict = ['Review required', 'STOP. Fix the build.'],
+    blocker = 'STOP. No release.',
+    claim = false,
+  }: TickFixture): TickRun {
     const core = createRequire(new URL('../../../../core/package.json', import.meta.url));
     const cli = join(dirname(core.resolve('@cleocode/goal/tick')), 'cli.js');
     const dir = join(stateDir, '.opencode', 'goals', 'demo');
     mkdirSync(dir, { recursive: true });
-    const ids = Array.from({ length: 329 }, (_, i) => `C${i + 1}`);
+    const ids = Array.from({ length: total }, (_, i) => `C${i + 1}`);
+    // The failed claim produces a fresh, multi-line host verdict from real missing-file checks.
+    const detail = claim ? ' Verify the release artifact.'.repeat(8) : '';
     const yaml = [
       'schema: goal/v1',
       'id: demo',
@@ -110,9 +130,11 @@ describe('long goal continuations (T15711)', () => {
       'non_goals: [deployment]',
       'criteria:',
       ...ids.map(
-        (id) => `  - {id: ${id}, statement: Check ${id}, check: {kind: file, path: proof.txt}}`,
+        (id) =>
+          `  - {id: ${id}, statement: Check ${id}${detail}, check: {kind: file, path: proof.txt}}`,
       ),
-      'plan: [{id: S1, title: Build}, {id: S2, title: Review}]',
+      'plan:',
+      ...Array.from({ length: steps }, (_, i) => `  - {id: S${i + 1}, title: Step ${i + 1}}`),
       'budget: {turns: 80}',
     ].join('\n');
     writeFileSync(join(dir, 'goal.yaml'), yaml);
@@ -149,13 +171,9 @@ describe('long goal continuations (T15711)', () => {
         ),
         steps: { S1: 'done', S2: 'active' },
         progress: { at: 1, turn: 22, note },
-        verdict: {
-          at: 1,
-          turn: 22,
-          passed: false,
-          lines: ['Review required', 'STOP. Fix the build.'],
-        },
-        blocker: { key: 'review', count: 1, reason: 'STOP. No release.', lastTurn: 22 },
+        claim: claim ? { at: 1, turn: 22, summary: 'Ready for review', evidence: {} } : undefined,
+        verdict: claim ? undefined : { at: 1, turn: 22, passed: false, lines: verdict },
+        blocker: { key: 'review', count: 1, reason: blocker, lastTurn: 22 },
       }),
     );
     const stdout = execFileSync(process.execPath, [cli, 'tick'], {
@@ -167,40 +185,128 @@ describe('long goal continuations (T15711)', () => {
     return { started: true, status: 0, stdout };
   }
 
-  it.each([
-    { passed: 329, note: 'STOP. Await review.' },
-    { passed: 131, note: 'STOP. Await review.' + ' Please wait.'.repeat(180) },
-    { passed: 131, note: 'deploy '.repeat(800) + 'STOP.' },
-  ])('dispatches the real clipped tick with $passed/329 proven', async ({ passed, note }) => {
-    const run = realTick(passed, note);
-    const original = JSON.parse(run.stdout).reason;
-    expect(original).toContain(`(${passed}/329 proven)`);
+  async function dispatchTick(fixture: TickFixture) {
+    const { passed, total = 329 } = fixture;
+    const run = realTick(fixture);
+    const original: string = JSON.parse(run.stdout).reason;
+    expect(original).toContain(`(${passed}/${total} proven)`);
     expect(original).toContain('Criteria omitted: ');
-    if (passed < 329) expect(original).not.toContain('Criteria omitted: 0 ');
+    if (passed < total) expect(original).not.toContain('Criteria omitted: 0 ');
+    const holds = original.split('\n').filter((line) => /\b(?:STOP|HOLD)\b/.test(line));
+    const reasons: string[] = [];
     for (const provider of STOP_DISPATCH_PROVIDERS) {
       const d = deps(run);
       const hooks = { ...d.deps, provider };
       const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
-      const reason =
+      const reason: string =
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
-      expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+      expect(reason).toContain('Budget: turns 23/80');
+      expect(reason).toContain(`${passed}/${total} proven`);
+      expect(reason).toContain('cleo-goal status --json');
+      expect(reason.endsWith('</goal_status>')).toBe(true);
+      const lines = reason.split('\n');
+      for (const hold of holds) expect(lines, provider).toContain(hold);
+      if (holds.join('\n').length <= MAX_REASON_CHARS)
+        expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+      reasons.push(reason);
+      d.runTick.mockResolvedValueOnce({ started: true, status: null, stdout: '' });
+      expect((await stopDispatch(STOP, {}, hooks)).stdout).toContain(
+        `Last known run 2a63e611a001, turn 23, ${passed}/${total} proven, active stage S2`,
+      );
+    }
+    return { original, reasons, holds };
+  }
+
+  it.each([
+    { passed: 329, note: 'STOP. Await review.' },
+    { passed: 131, note: 'STOP. Await review.' + ' Please wait.'.repeat(180) },
+  ])('dispatches the real clipped tick with $passed/329 proven', async ({ passed, note }) => {
+    const { reasons } = await dispatchTick({ passed, note });
+    for (const reason of reasons) {
       expect(reason).toContain('Plan: S1 done · S2 active');
       expect(reason).toContain(
         'HOST VERDICT (turn 22):\n  Review required\n  STOP. Fix the build.',
       );
       expect(reason).toContain('Reported blocker "review" ×1: STOP. No release.');
-      expect(reason).toContain('cleo-goal status --json');
       if (passed === 329) expect(reason).toContain('Criteria: ✓ C1–C329\n');
-      if (note.length > MAX_REASON_CHARS) {
-        expect(reason).toContain('STOP. Goal context omitted.');
-        expect(reason).not.toContain('deploy');
-      } else {
-        expect(reason).toContain(`Last progress (turn 22): ${note}`);
-      }
-      d.runTick.mockResolvedValueOnce({ started: true, status: null, stdout: '' });
-      expect((await stopDispatch(STOP, {}, hooks)).stdout).toContain(
-        `Last known run 2a63e611a001, turn 23, ${passed}/329 proven, active stage S2`,
-      );
+      expect(reason).toContain(`Last progress (turn 22): ${note}`);
+    }
+  });
+
+  it('names the clipped HOST VERDICT from a real failed 329-check claim', async () => {
+    const { original, reasons } = await dispatchTick({
+      passed: 0,
+      claim: true,
+      note: 'HOLD until all checks pass.',
+    });
+    expect(original).toContain('HOST VERDICT (turn 23):');
+    expect(original).toContain('C1 FAILED [host]');
+    expect(original.length).toBeGreaterThan(MAX_REASON_CHARS);
+    for (const reason of reasons) {
+      expect(reason).toContain('C1 FAILED [host]');
+      expect(reason).toMatch(/Omitted: .*HOST VERDICT/);
+    }
+  });
+
+  it('keeps the release STOP after a 3600-character verdict', async () => {
+    const { original, reasons } = await dispatchTick({
+      passed: 131,
+      note: 'Ready for review.',
+      verdict: ['v'.repeat(3600)],
+    });
+    expect(original.length).toBeGreaterThan(MAX_REASON_CHARS);
+    for (const reason of reasons) {
+      expect(reason).toContain('STOP. No release.');
+      if (!reason.includes('v'.repeat(3600))) expect(reason).toMatch(/Omitted: .*HOST VERDICT/);
+    }
+  });
+
+  it('preserves a 6000-character STOP in progress, verdict and blocker above the cap', async () => {
+    const note = 'STOP. '.padEnd(6000, 'x');
+    const { holds } = await dispatchTick({
+      passed: 600,
+      total: 1000,
+      note,
+      verdict: [note],
+      blocker: note,
+    });
+    expect(holds).toHaveLength(3);
+  });
+
+  it('shortens a 150-step plan before the verdict or any of four distinct holds', async () => {
+    const { original, reasons, holds } = await dispatchTick({
+      passed: 200,
+      steps: 150,
+      note: 'STOP. Await review.'.padEnd(540, 'a'),
+      verdict: [
+        'Review required',
+        'HOLD: wait for owner.'.padEnd(540, 'b'),
+        '  STOP. Wait for CI.'.padEnd(540, 'c'),
+      ],
+      blocker: 'HOLD: pending release.'.padEnd(540, 'd'),
+    });
+    expect(original).toContain('S150 pending');
+    expect(original.length).toBeGreaterThan(MAX_REASON_CHARS);
+    expect(holds).toHaveLength(4);
+    for (const reason of reasons) {
+      expect(reason).toMatch(/Omitted: .*Plan/);
+      expect(reason).toContain('S2 active');
+      expect(reason).toContain('HOST VERDICT (turn 22):\n  Review required');
+    }
+  });
+
+  it('retains the entire progress line when only its final word is STOP', async () => {
+    const note = 'deploy '.repeat(800) + 'STOP.';
+    const { reasons } = await dispatchTick({ passed: 131, note });
+    for (const reason of reasons) expect(reason).toContain(`Last progress (turn 22): ${note}`);
+  });
+
+  it('omits oversized progress without a hold instead of issuing a partial action', async () => {
+    const { reasons } = await dispatchTick({ passed: 131, note: 'deploy '.repeat(800) + 'now.' });
+    for (const reason of reasons) {
+      expect(reason).not.toContain('deploy');
+      expect(reason).toMatch(/Omitted: .*Last progress/);
+      expect(reason).toContain('Plan: S1 done · S2 active');
     }
   });
 
@@ -217,6 +323,21 @@ describe('long goal continuations (T15711)', () => {
       'STOP. Goal runtime truncated the continuation. Read cleo-goal status --json and confirm run 2a63e611a001 before acting.',
     );
     expect(got.progress).toBeUndefined();
+
+    const visible = 'STOP. No release until owner review.';
+    const prefix = clipped.replace('Continue the goal.', visible).slice(0, MAX_REASON_CHARS);
+    for (const provider of STOP_DISPATCH_PROVIDERS) {
+      const result = parseTick(block(prefix), provider);
+      if (result.kind !== 'block') throw new Error('Expected a continuation');
+      const reply = JSON.parse(result.answer);
+      const reason =
+        provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+      expect(reason.split('\n')).toContain(visible);
+      expect(reason).toContain('STOP. Goal runtime truncated the continuation.');
+      expect(reason).toContain('cleo-goal status --json');
+      expect(reason).not.toMatch(/\d+\/\d+ proven/);
+      expect(result.progress).toBeUndefined();
+    }
   });
 
   it.each(
@@ -238,7 +359,7 @@ describe('long goal continuations (T15711)', () => {
 
   it('keeps plan and progress ahead of oversized prose and refuses partial actions', () => {
     for (const long of ['prose '.repeat(900), '']) {
-      const progress = long ? tail : tail.replace('STOP.', 'deploy '.repeat(800) + 'STOP.');
+      const progress = long ? tail : tail.replace('STOP.', 'deploy '.repeat(800) + 'now.');
       const got = parseTick(block(`${header}\n${long}\nCriteria: · C1  · C2\n${progress}`));
       if (got.kind !== 'block') throw new Error('Expected a continuation');
       const reason = JSON.parse(got.answer).reason;

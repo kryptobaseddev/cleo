@@ -18,7 +18,7 @@
  *    Stop JSON. The tick MUST write only JSON to stdout.
  * 2. `{"decision":"block","reason":…}` on its stdout: a live goal continues the
  *    turn. CLEO renders the block in the provider's protocol using only
- *    the reason (capped at {@link MAX_REASON_CHARS}). Other fields are dropped.
+ *    the reason. Goal safety instructions can exceed {@link MAX_REASON_CHARS}.
  * 3. `{"final":false}`: a live goal that is not finished but does not
  *    continue the turn (paused, waiting on the owner). Only a bounded
  *    `systemMessage`, when supplied, reaches the harness.
@@ -85,7 +85,7 @@ export const ASK_ENFORCE_DEADLINE_MS = 5_000;
  */
 export const SESSION_END_WAIT_MS = 20_000;
 
-/** Longest block reason forwarded to the harness. */
+/** Display budget for block reasons. Never truncate a goal STOP or HOLD to meet it. */
 export const MAX_REASON_CHARS = 4000;
 
 /** Longest tick stdout read. */
@@ -158,7 +158,7 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
   // Never relay arbitrary hook controls from the tick.
   if (answer.decision === 'block' && typeof answer.reason === 'string') {
     const continuation = goalContinuation(answer.reason);
-    const reason = (continuation?.reason ?? answer.reason).slice(0, MAX_REASON_CHARS);
+    const reason = continuation?.reason ?? answer.reason.slice(0, MAX_REASON_CHARS);
     const progress = continuation?.progress;
     return { kind: 'block', answer: blockAnswer(reason, provider), ...(progress && { progress }) };
   }
@@ -199,6 +199,60 @@ function compactMarks(marks: readonly string[]): string {
   return parts.join('  ');
 }
 
+// Keep even a quoted STOP or HOLD inside prose, with its full line and indentation.
+// Only session code decides whether a line creates a standing directive.
+const protectedText = /(?:^|[^\p{L}\p{N}])(?:STOP|HOLD)(?![\p{L}\p{N}])/iu;
+
+function overflowGoal(reason: string, totals: string, read: string, stage?: string): string {
+  const [header, ...body] = reason.trimEnd().split(/\r?\n/);
+  body.pop(); // closing tag
+  const omitted = new Set<string>(['Individual marks']);
+  let field = 'Instructions';
+  const lines = body.map((line) => {
+    const label =
+      /^(Plan|Last progress|HOST VERDICT|Reported blocker|Budget warning|Budget|Criteria|Context was compacted)(?=:| \(turn | "| omitted:|\.)/.exec(
+        line,
+      )?.[1];
+    if (label) field = label;
+    if (label === 'Budget' || protectedText.test(line) || label === 'HOST VERDICT')
+      return { line, name: '' };
+    const name = field === 'Criteria' ? 'Individual marks' : field;
+    omitted.add(name);
+    return { line, name };
+  });
+  const render = () =>
+    [
+      header,
+      `STOP. Goal context omitted. ${totals} proven. Omitted: ${[...omitted].join(', ')}. ${read}`,
+      ...(stage && omitted.has('Plan') ? [`Plan: ${stage} active (partial)`] : []),
+      ...lines.filter(({ name }) => !omitted.has(name)).map(({ line }) => line),
+      '</goal_status>',
+    ].join('\n');
+  // Offer space to the verdict before the restorable plan. Never cut an
+  // action mid-sentence. Mandatory text alone may exceed the display budget.
+  for (const name of [
+    'HOST VERDICT',
+    'Reported blocker',
+    'Last progress',
+    'Plan',
+    'Budget warning',
+    'Context was compacted',
+  ]) {
+    if (!omitted.delete(name) || render().length <= MAX_REASON_CHARS) continue;
+    omitted.add(name);
+    if (name === 'HOST VERDICT') {
+      let room = MAX_REASON_CHARS - render().length;
+      for (const entry of lines) {
+        if (entry.name !== name) continue;
+        room -= entry.line.length + 1;
+        if (room < 0) break;
+        entry.name = '';
+      }
+    }
+  }
+  return render();
+}
+
 // Count the original marks. Only the counters go into the timeout cache.
 function goalContinuation(reason: string) {
   const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
@@ -212,7 +266,10 @@ function goalContinuation(reason: string) {
       reason.length === MAX_REASON_CHARS &&
       /^Budget: .+\r?\n(?:Budget warning: .+\r?\n)?Criteria: [✓✗◐⚠⚖·] [\w.-]+/m.test(reason)
     ) {
-      return { reason: `STOP. Goal runtime truncated the continuation. ${read}` };
+      const visible = reason.split(/\r?\n/).filter((line) => protectedText.test(line));
+      return {
+        reason: [`STOP. Goal runtime truncated the continuation. ${read}`, ...visible].join('\n'),
+      };
     }
     return;
   }
@@ -257,29 +314,10 @@ function goalContinuation(reason: string) {
         : summary;
     reason = reason.replace(/^Criteria: .+$/m, () => `Criteria: ${shown}`);
     if (reason.length > MAX_REASON_CHARS) {
-      // Even after folding, long prose can hide a later stop order. Never
-      // present a clipped action as complete or let a partial one authorize work.
-      const end = '\n</goal_status>';
-      // Keep multi-line instructions together, including indented verdict lines.
-      const lines = reason.split(
-        /\r?\n(?=Plan: |Last progress \(turn |HOST VERDICT \(turn |Reported blocker "|Budget: |Budget warning: |Criteria: |Criteria omitted: |Context was compacted\.|<\/goal_status>)/,
-      );
-      reason = `${header[0]}\nSTOP. Goal context omitted. ${passed}/${total} proven. ${read}`;
-      for (const field of [
-        /^Plan: /,
-        /^Last progress \(turn \d+\): /,
-        /^HOST VERDICT \(turn \d+\):/,
-        /^Reported blocker "/,
-        /^Budget: /,
-        /^Criteria omitted: /,
-        /^Criteria: /,
-      ]) {
-        const line = lines.find((item) => field.test(item));
-        if (line && reason.length + line.length + 1 + end.length <= MAX_REASON_CHARS)
-          reason += `\n${line}`;
-      }
-      reason += end;
+      reason = overflowGoal(reason, `${passed}/${total}`, read, stage);
     }
+  } else {
+    reason = reason.slice(0, MAX_REASON_CHARS);
   }
   return { reason, progress };
 }
