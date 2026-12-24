@@ -477,7 +477,7 @@ async function whyNotLead(projectRoot: string, session: Session): Promise<LeadRe
   if (session.parentSessionId && !name)
     return {
       why: `it was started inside the harness of session ${session.parentSessionId} without the lead's name`,
-      fix: `If this is the lead, run cleo session end, then cleo session start --agent ${lead}.`,
+      fix: `If this is the lead, run 'cleo session end', then 'cleo session start --agent ${lead}'.`,
     };
   return harnessDoubt(projectRoot, session, lead);
 }

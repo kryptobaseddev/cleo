@@ -707,10 +707,10 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(drainWarnings()).toContainEqual(
       expect.objectContaining({
         code: 'W_LEAD_SEAT_UNVERIFIED',
-        message: expect.stringContaining('cleo session end, then cleo session start'),
+        message: expect.stringContaining("'cleo session end', then 'cleo session start'"),
       }),
     );
-    const recovery = 'Run cleo session end, then cleo session start';
+    const recovery = "Run 'cleo session end', then 'cleo session start'";
     await expectNoStanding(child, 'could not read which session owns its harness', recovery);
     // The lead it hid stays findable, and its end does not settle the unknown parent.
     await end(child);

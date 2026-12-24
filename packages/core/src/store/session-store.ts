@@ -1644,7 +1644,7 @@ export function isChildSession(
 
 /** Recovery when the session's parent could not be read at its start (T15649). */
 export const UNKNOWN_PARENT_FIX =
-  'Run cleo session end, then cleo session start, to look it up again.';
+  "Run 'cleo session end', then 'cleo session start', to look it up again.";
 
 /**
  * Recovery when another live session holds the harness or the seat (T15649).
@@ -1654,7 +1654,7 @@ export const UNKNOWN_PARENT_FIX =
  * @task T15649
  */
 export function sharedHarnessFix(sessionId: string): string {
-  return `If this is the lead's own new session, run cleo session resume ${sessionId} to continue in that one, or cleo session end --session ${sessionId} to let this one take the seat.`;
+  return `If this is the lead's own new session, run 'cleo session resume ${sessionId}' to continue in that one, or 'cleo session end --session ${sessionId}' to let this one take the seat.`;
 }
 
 /** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
