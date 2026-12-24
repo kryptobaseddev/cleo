@@ -74,6 +74,7 @@ import {
   handoffCuts,
   prioritizeHandoffs,
   readHandoffWindow,
+  readSessionHoldPage,
   selectHandoffWorkstreams,
 } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
@@ -800,51 +801,31 @@ export async function readResumeLead(
   prs = false,
   compact = false,
 ) {
-  const accessor = await getTaskAccessor(projectRoot);
+  await getTaskAccessor(projectRoot);
   const board = await readLeadSnapshot(projectRoot, mbx, prs, compact);
-  // A session may have ended with an explicit stop after the checkpoint.
-  // Preserve that independent source without promoting it to a task action.
-  const window = await readHandoffWindow(accessor).catch(() => null);
-  const holds = window?.rows.flatMap(({ session, handoff, note, continuation }) => {
-    const stop = note && /^\s*(?:STOP|HOLD)\b/im.test(note);
-    // A normalized preview can silently shorten an older stored blocker.
-    // Keep whole strings or refer the reader to the source instead.
-    const raw = handoff?.continuation?.blockers;
-    const blockers =
-      Array.isArray(raw) && raw.some((item) => typeof item === 'string' && item.trim())
-        ? raw.filter((item) => typeof item === 'string' && item.trim())
-        : continuation?.blockers;
-    if (!stop && !blockers?.length) return [];
-    return [
-      {
-        sessionId: session.id,
-        ...(stop && { note }),
-        ...(blockers?.length && { blockers }),
-      },
-    ];
-  });
-  const unreadable = !window || window.rows.some(({ handoff }) => !handoff);
-  if (!unreadable && holds?.length === 0) return board;
-  if (!unreadable && holds) {
-    const withHolds = { ...board, recentSessionHolds: holds };
-    // Reserve the same heartbeat width as the checkpoint. A recheck must
-    // never reuse a board after a different session recorded a new hold.
-    const age =
-      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined;
-    if (Buffer.byteLength(JSON.stringify(withHolds)) <= leadByteLimit(age)) {
-      if (board.recheckCursor) {
-        withHolds.recheckCursor =
-          'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, holds]), 'base64url');
-      }
-      return withHolds;
-    }
+  const page = await readSessionHoldPage(projectRoot).catch(() => null);
+  const recovery = 'cleo session board --lead --cursor holds.first' as const;
+  if (page) {
+    const { holds, nextCursor } = page;
+    const incomplete = nextCursor !== null || holds.some((row) => row.unreadable);
+    if (!incomplete && !holds.length) return board;
+    const age = board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : null;
+    const withHolds = {
+      ...board,
+      recentSessionHolds: holds,
+      ...(incomplete && { sessionHoldsIncomplete: page.next ?? recovery }),
+      recheckCursor:
+        !incomplete && board.recheckCursor
+          ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, holds]), 'base64url')
+          : null,
+    };
+    if (Buffer.byteLength(JSON.stringify(withHolds)) <= leadByteLimit(age)) return withHolds;
   }
-  // Replace only the generic guidance. Never trim a hold or displace a
-  // root, an instruction, a PR revision or its source to make space.
+  // Never clip a blocker or displace a root to fit optional session history.
   return {
     ...board,
     guidance: undefined,
-    recentSessionHolds: 'cleo briefing inject --section projectHandoff --full' as const,
+    recentSessionHolds: recovery,
     recheckCursor: null,
   };
 }

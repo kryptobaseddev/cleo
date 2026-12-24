@@ -17,6 +17,7 @@ import { estimateTokens } from '@cleocode/lafs';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compactResumeBoard } from '../../dispatch/mvi-projection.js';
+import { readSessionHoldPage } from '../handoff.js';
 
 /** Every row-returning accessor read: its name, its argument and how many rows came back. */
 const reads: { method: string; arg: unknown; rows: number }[] = [];
@@ -1195,6 +1196,59 @@ describe('project anchors beyond recent sessions', () => {
       expect(await refused()).toMatchObject({ recentSessionHolds: expected });
     });
 
+    it('T15637 pages past fifty later endings without losing an old STOP or confirming a cursor', async () => {
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_old_stop', 'ended'),
+        endedAt: '2025-01-01T00:00:00.000Z',
+        handoffJson: JSON.stringify({ nextAction: 'HOLD: wait for the owner' }),
+      });
+      for (let i = 0; i < 50; i++)
+        await accessor.upsertSingleSession(session('ses_later_' + i, 'ended'));
+      const first = await read();
+      expect(first.recheckCursor).toBeNull();
+      const cmd = 'sessionHoldsIncomplete' in first ? first.sessionHoldsIncomplete : undefined;
+      expect(cmd).toMatch(/^cleo session board --lead --cursor holds\./);
+      const next = await readSessionHoldPage(root, cmd?.split(' ').at(-1));
+      expect(next?.holds).toContainEqual({
+        sessionId: 'ses_old_stop',
+        endedAt: '2025-01-01T00:00:00.000Z',
+        note: 'HOLD: wait for the owner',
+      });
+      expect(next?.nextCursor).toBeNull();
+      expect(await readSessionHoldPage(root, 'holds.invented')).toBeNull();
+    });
+
+    it('T15637 retains marked up notes, named corrupt sources and long debrief holds but skips generated blockers', async () => {
+      const accessor = await getTaskAccessor(root);
+      const long = 'Wait for ' + 'δ'.repeat(740);
+      await accessor.upsertSingleSession({
+        ...session('ses_debrief', 'ended'),
+        handoffJson: JSON.stringify({ note: '**STOP** public delivery' }),
+        debriefJson: JSON.stringify({ handoff: { continuation: { blockers: [long] } } }),
+      });
+      for (const flag of [
+        { orphan: { reason: 'harness-gone' } },
+        { generatedContinuation: true },
+      ]) {
+        await accessor.upsertSingleSession({
+          ...session('ses_auto_' + Object.keys(flag)[0], 'ended'),
+          handoffJson: JSON.stringify({ ...flag, continuation: { blockers: ['T002 is blocked'] } }),
+        });
+      }
+      const board = await read();
+      expect(board).toMatchObject({
+        recentSessionHolds: [
+          {
+            sessionId: 'ses_debrief',
+            endedAt: PAST,
+            note: '**STOP** public delivery',
+            blockers: [long],
+          },
+        ],
+      });
+    });
+
     it('T15637 never confirms a previously cached board on an unreadable handoff', async () => {
       const accessor = await getTaskAccessor(root);
       const original = await read();
@@ -1204,7 +1258,8 @@ describe('project anchors beyond recent sessions', () => {
         handoffJson: '{',
       });
       expect(await read()).toMatchObject({
-        recentSessionHolds: 'cleo briefing inject --section projectHandoff --full',
+        recentSessionHolds: [{ sessionId: 'ses_unreadable', unreadable: true, endedAt: PAST }],
+        sessionHoldsIncomplete: 'cleo session board --lead --cursor holds.first',
         recheckCursor: null,
         roots: original.roots,
         leadTransfer: { authorized: false },
@@ -1224,12 +1279,15 @@ describe('project anchors beyond recent sessions', () => {
       });
       const board = await read();
       expect(board).toMatchObject({
-        recentSessionHolds: 'cleo briefing inject --section projectHandoff --full',
+        recentSessionHolds: 'cleo session board --lead --cursor holds.first',
         recheckCursor: null,
       });
       expect(board.roots).toEqual(original.roots);
       expect(board.handoff).toEqual(original.handoff);
       expect(JSON.stringify(board)).not.toMatch(/Private text|Do not release/);
+      expect((await readSessionHoldPage(root))?.holds).toMatchObject([
+        { sessionId: 'ses_big', blockers: ['Do not release ' + 'Δ'.repeat(5000)] },
+      ]);
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       const host = createLeadStartup(async () => ({ success: true, data: board }));
       expect((await host({ projectRoot: root, projectId: board.projectId! })).incomplete).toContain(
