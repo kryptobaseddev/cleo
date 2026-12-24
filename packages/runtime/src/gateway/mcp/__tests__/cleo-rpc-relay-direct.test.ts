@@ -258,7 +258,6 @@ describe('createRelayDirectRpcMailbox', () => {
     const fetches: string[] = [];
     const nexus = createNexusCleoRpcVerifiers({
       nexusApiUrl: 'https://api.example.dev',
-      minRefreshIntervalMs: 0,
       fetch: async (url) => {
         fetches.push(url);
         return { ok: true, status: 200, text: async () => JSON.stringify({ keys: [current.row] }) };

@@ -532,10 +532,10 @@ export function createNexusCleoRpcVerifiers(
   };
 
   /** Fetch the key set unless one was fetched within the rate-limit gap. Single-flight. */
-  const refresh = (): Promise<boolean> => {
+  const refresh = (force = false): Promise<boolean> => {
     if (inflight) return inflight;
     const t = now();
-    if (lastAttempt !== null && t - lastAttempt < minGap) return Promise.resolve(false);
+    if (!force && lastAttempt !== null && t - lastAttempt < minGap) return Promise.resolve(false);
     lastAttempt = t;
     inflight = load()
       .catch((error: unknown) => {
@@ -741,7 +741,7 @@ export function createNexusCleoRpcVerifiers(
       forOrg?: { orgId: string; host?: string },
       force = false,
     ): Promise<string[]> {
-      if (force) await refresh();
+      if (force) await refresh(true);
       const out = new Set<string>();
       for (const [kid, key] of await loadedKeys()) {
         const binding = bindings.get(kid);

@@ -228,7 +228,10 @@ export function createAudit(): Middleware {
     // T15383: redact secret-bearing params (password, token, secret, keyMaterial,
     // ownerCaller, etc.) through the shared redaction helper BEFORE creating the
     // audit entry, Pino log, or SQLite tasks_audit_log row (even on failure).
-    const safeParams = redactAuditParams(req.params || {});
+    const safeParams = redactAuditParams({
+      ...(req.idempotencyKey === undefined ? {} : { idempotencyKey: req.idempotencyKey }),
+      ...(req.params || {}),
+    });
     const safeError = response.error?.message ? redactJsonText(response.error.message) : undefined;
     const entry: AuditEntry = {
       timestamp: new Date().toISOString(),

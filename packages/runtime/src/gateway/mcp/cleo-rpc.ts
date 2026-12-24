@@ -1637,12 +1637,13 @@ export function createCleoRpcHandler(
       }
     },
   };
-  return {
+  const queued: CleoRpcHandler = {
     ...handler,
     handle(envelope, auth) {
       const parsed = parseCleoRpcRequest(envelope);
       if (!parsed.ok || parsed.request.gateway === 'query') return handler.handle(envelope, auth);
-      return withCleoRpcWriteQueue(handler, () => handler.handle(envelope, auth));
+      return withCleoRpcWriteQueue(queued, () => handler.handle(envelope, auth));
     },
   };
+  return queued;
 }

@@ -15,7 +15,8 @@ import { bindTasksDomain, getNativeTasksDb } from '@cleocode/core/store/sqlite.j
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
 import { createTaskV1Outbox, type TaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
 import { addBatchTasks } from '@cleocode/core/tasks/add-batch.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { createAudit } from '../../../../../cleo/src/dispatch/middleware/audit.js';
 import {
   type CleoRpcMutationGrant,
   type CleoRpcRequest,
@@ -291,6 +292,7 @@ function adapterFor(
   expectedTaskProject = 'proj-a',
   verifyOverride?: MutationGrantVerifier,
   outbox: TaskV1Outbox = memoryOutbox(),
+  audited = false,
 ) {
   const gateway = gatewayWith(result);
   const verifyMutationGrant =
@@ -341,15 +343,23 @@ function adapterFor(
           : {}),
       };
     });
-  const handler = createCleoRpcHandler(gateway.handler, {
-    expectedOrgId: 'org-a',
-    expectedProjectId: 'proj-a',
-    expectedOwnerId: 'owner-1',
-    allowedSenderKeyIds: ['key-a', 'key-b'],
-    verifyMutationGrant,
-    resolveSession: () => 'ses_remote',
-    isSessionLive: () => true,
-  });
+  const handler = createCleoRpcHandler(
+    audited
+      ? {
+          handle: (request: DispatchRequest) =>
+            createAudit()(request, () => gateway.handler.handle(request)),
+        }
+      : gateway.handler,
+    {
+      expectedOrgId: 'org-a',
+      expectedProjectId: 'proj-a',
+      expectedOwnerId: 'owner-1',
+      allowedSenderKeyIds: ['key-a', 'key-b'],
+      verifyMutationGrant,
+      resolveSession: () => 'ses_remote',
+      isSessionLive: () => true,
+    },
+  );
   return {
     calls: gateway.calls,
     handler,
@@ -779,13 +789,24 @@ describe('task/v1 claim mapping', () => {
     }
   });
 
-  it('recovers an expired applied intent through the real store and audit', async () => {
+  it.each([
+    { outcome: 'applied', result: success, expected: { op: 'claim', stage: 'applied' } },
+    {
+      outcome: 'refused',
+      result: claimed,
+      expected: { op: 'claim', stage: 'refused', code: 'E_TASK_CLAIMED' },
+    },
+  ])('recovers an expired $outcome intent through the real RPC audit path', async ({
+    result,
+    expected,
+  }) => {
     const env = await createTestDb();
     try {
+      vi.spyOn(process, 'cwd').mockReturnValue(env.tempDir);
       const store = createTaskV1ReplayStore(env.tempDir);
       const outbox = createTaskV1Outbox(env.tempDir);
       crashAfterCommit(outbox);
-      const first = adapterFor(success, store, undefined, 'proj-a', undefined, outbox);
+      const first = adapterFor(result, store, undefined, 'proj-a', undefined, outbox, true);
       const input = {
         envelope: envelope(intent()),
         body: grantBody(intent()),
@@ -803,34 +824,8 @@ describe('task/v1 claim mapping', () => {
           "UPDATE tasks_task_operation_results SET ledger_applied_at = '2026-12-22T00:00:00.000Z'",
         )
         .run();
-      native
-        .prepare(
-          `INSERT INTO tasks_audit_log
-             (id, timestamp, action, task_id, actor, request_id, after_json, success)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          'audit-expired-applied',
-          '2026-12-22T00:00:00.000Z',
-          'claim',
-          'T100',
-          'worker@host-a',
-          input.envelope.id,
-          JSON.stringify(
-            success({
-              gateway: 'mutate',
-              domain: 'tasks',
-              operation: 'claim',
-              params: { taskId: 'T100' },
-              source: 'mcp',
-              requestId: input.envelope.id,
-            }),
-          ),
-          1,
-        );
-
       const restarted = adapterFor(
-        success,
+        result,
         store,
         undefined,
         'proj-a',
@@ -839,10 +834,7 @@ describe('task/v1 claim mapping', () => {
         },
         outbox,
       );
-      expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject({
-        op: 'claim',
-        stage: 'applied',
-      });
+      expect((await restarted.adapter.handle(input))?.metadata.task).toMatchObject(expected);
       expect(restarted.calls).toHaveLength(0);
     } finally {
       vi.restoreAllMocks();
