@@ -16,3 +16,11 @@ each other. Every repair has a dry run, a receipt and a rollback.
   replacement, look-alike decisions, and extractor-inferred observation edges.
 - An agent can remove a wrong link with a reviewed source; the pair is then not
   proposed again.
+- `--fix` now applies every automatic repair in one run and returns the full
+  report: one receipt per repair in `receipts`, and repairs it skipped, such as
+  a rolled-back one, in `withheld`. It used to apply one repair and return only
+  that receipt.
+- `cleo briefing` and `cleo focus` no longer repair anything. They report
+  `pendingRepairs` with the command that applies them.
+- The look-alike check stops at its time budget and says how many decisions it
+  scanned.

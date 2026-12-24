@@ -104,6 +104,16 @@ export interface SimilarityOnlyDecisionPair {
   score: number;
 }
 
+/** Similarity-only pairs and how many current decisions the scan reached. */
+export interface SimilarityOnlyDecisionScan {
+  /** Pairs flagged for review, sorted by id. */
+  pairs: SimilarityOnlyDecisionPair[];
+  /** Current decisions compared with each other before the deadline. */
+  scanned: number;
+  /** All current decisions; more than `scanned` when the deadline stopped the scan. */
+  total: number;
+}
+
 /** Summary of still-current observations targeted by extractor-inferred `supersedes` edges. */
 export interface ObservationSupersedeEdgeScan {
   /** Total distinct current observations on the older (`to_id`) side of a `supersedes` edge. */
@@ -524,20 +534,23 @@ export function scanDeclaredDecisionReplacements(
  * explicit ID reference or declared replacement wording.
  *
  * Similarity-only pairs are flagged for review only and never changed
- * automatically.
+ * automatically. Decisions are compared in ID order, so a scan that stops at
+ * its deadline has compared every pair among the first `scanned` of them.
  *
  * @param decisions - All rows from `main.brain_decisions`.
  * @param declared - Declared pairs already surfaced for agent resolution.
- * @returns Deterministically sorted similarity-only pairs.
+ * @param deadlineAt - Epoch milliseconds at which the scan stops (default: never).
+ * @returns Sorted similarity-only pairs and how much of the store they cover.
  * @example
  * ```ts
- * const similar = scanSimilarityOnlyDecisionPairs(decisions, declared);
+ * const { pairs, scanned, total } = scanSimilarityOnlyDecisionPairs(decisions, declared);
  * ```
  */
 export function scanSimilarityOnlyDecisionPairs(
   decisions: readonly DecisionSupersedeRow[],
   declared: readonly DeclaredDecisionReplacement[] = [],
-): SimilarityOnlyDecisionPair[] {
+  deadlineAt = Number.POSITIVE_INFINITY,
+): SimilarityOnlyDecisionScan {
   const declaredKeys = new Set<string>();
   for (const pair of declared) {
     declaredKeys.add(`${pair.previousId}:${pair.successorId}`);
@@ -545,35 +558,42 @@ export function scanSimilarityOnlyDecisionPairs(
   }
   const current = decisions
     .filter((row) => row.invalid_at === null && row.superseded_by === null)
-    .sort((left, right) => left.id.localeCompare(right.id))
-    .map((row) => ({
-      row,
-      tokens: contentTokens(row.decision),
-      fullText: `${row.decision}\n${row.rationale}`,
-    }));
+    .sort((left, right) => left.id.localeCompare(right.id));
+  const mentions = (row: DecisionSupersedeRow, id: string): boolean =>
+    new RegExp(`\\b${escapeRegExp(id)}\\b`).test(`${row.decision}\n${row.rationale}`);
+  // Earlier decisions by token: only pairs that share a word are ever compared.
+  const earlierByToken = new Map<string, Array<{ row: DecisionSupersedeRow; size: number }>>();
   const pairs: SimilarityOnlyDecisionPair[] = [];
-  for (let i = 0; i < current.length; i++) {
-    const left = current[i]!;
-    if (left.tokens.size < SIMILARITY_MIN_TOKENS) continue;
-    for (let j = i + 1; j < current.length; j++) {
-      const right = current[j]!;
-      if (right.tokens.size < SIMILARITY_MIN_TOKENS) continue;
-      if (declaredKeys.has(`${left.row.id}:${right.row.id}`)) continue;
-      const mentionsOther =
-        new RegExp(`\\b${escapeRegExp(right.row.id)}\\b`).test(left.fullText) ||
-        new RegExp(`\\b${escapeRegExp(left.row.id)}\\b`).test(right.fullText);
-      if (mentionsOther) continue;
-      const score = jaccardOverlap(left.tokens, right.tokens);
-      if (score >= SIMILARITY_FLAG_THRESHOLD) {
-        pairs.push({
-          olderId: left.row.id,
-          newerId: right.row.id,
-          score: Number(score.toFixed(3)),
-        });
+  let scanned = 0;
+  for (const right of current) {
+    if (Date.now() >= deadlineAt) break;
+    scanned++;
+    const tokens = contentTokens(right.decision);
+    if (tokens.size < SIMILARITY_MIN_TOKENS) continue;
+    const entry = { row: right, size: tokens.size };
+    const shared = new Map<typeof entry, number>();
+    for (const token of tokens) {
+      const earlier = earlierByToken.get(token);
+      if (!earlier) {
+        earlierByToken.set(token, [entry]);
+        continue;
       }
+      for (const left of earlier) shared.set(left, (shared.get(left) ?? 0) + 1);
+      earlier.push(entry);
+    }
+    for (const [left, count] of shared) {
+      const score = count / (left.size + tokens.size - count);
+      if (score < SIMILARITY_FLAG_THRESHOLD) continue;
+      if (declaredKeys.has(`${left.row.id}:${right.id}`)) continue;
+      if (mentions(left.row, right.id) || mentions(right, left.row.id)) continue;
+      pairs.push({ olderId: left.row.id, newerId: right.id, score: Number(score.toFixed(3)) });
     }
   }
-  return pairs;
+  pairs.sort(
+    (left, right) =>
+      left.olderId.localeCompare(right.olderId) || left.newerId.localeCompare(right.newerId),
+  );
+  return { pairs, scanned, total: current.length };
 }
 
 /**

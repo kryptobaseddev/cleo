@@ -28,6 +28,7 @@ import {
   scanSimilarityOnlyDecisionPairs,
 } from '../../memory/supersede-repair.js';
 import { generateProjectHash } from '../../nexus/hash.js';
+import { computeBriefing } from '../../sessions/briefing.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../../store/memory-sqlite.js';
 import { getNexusDb } from '../../store/nexus-sqlite.js';
@@ -35,6 +36,7 @@ import { closeAllDatabases, getDb } from '../../store/sqlite.js';
 import {
   applyPreparedKnowledgeRepair,
   createKnowledgeRepairInvocation,
+  fixKnowledge,
   inspectPreparedKnowledgeRepair,
   prepareKnowledgeRepair,
   prepareKnowledgeRollback,
@@ -647,6 +649,138 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
     expect(rows()).toEqual(before);
   });
 
+  /** Two retired decisions with structural defects, and two empty session summaries. */
+  function insertTwoRepairs() {
+    const retired = { invalidAt: '2026-10-28 03:33:01', outcome: 'superseded' };
+    insertDecision('D1', 'Probe the deployed commit.', 'Self-linked.', {
+      supersededBy: 'D1',
+      ...retired,
+    });
+    insertDecision('D2', 'Cut releases weekly.', 'Self-linked too.', {
+      supersededBy: 'D2',
+      ...retired,
+    });
+    for (const [id, session] of [
+      ['O-1', 'ses_1'],
+      ['O-2', 'ses_2'],
+    ] as const)
+      insertObservation(
+        id,
+        'Session summary: 0 completed, 0 created (global)',
+        `Session ${session} ended after 12 min (scope: global). Tasks completed: none. Tasks created: none.`,
+      );
+  }
+  /** Every memory row and every retained repair record. */
+  const memoryRows = () => [
+    decisionRows(),
+    getBrainNativeDb(root)!.prepare('SELECT * FROM main.brain_observations ORDER BY id').all(),
+    getBrainNativeDb(root)!
+      .prepare("SELECT * FROM main._nexus_meta WHERE key LIKE 'knowledge%' ORDER BY key")
+      .all(),
+  ];
+
+  it('changes no row on a briefing, before or after a rollback, and names the repair command', async () => {
+    insertTwoRepairs();
+    const before = memoryRows();
+    const briefing = await computeBriefing(root);
+    expect(memoryRows()).toEqual(before);
+    expect(briefing.knowledgeHealth?.pendingRepairs).toEqual({
+      count: 2,
+      command: 'cleo doctor knowledge --fix --actor <agent>',
+    });
+
+    const fixed = await fixKnowledge(root, 'supersede-repair-worker', Date.now() + 30000);
+    await rollbackJob(fixed.receipts.at(-1)!.id, 'rollback-before-briefing');
+    const rolledBack = memoryRows();
+    const later = await computeBriefing(root);
+    expect(later.knowledgeHealth?.structure.status).not.toBe('failed');
+    expect(memoryRows()).toEqual(rolledBack);
+  });
+
+  it('applies every automatic repair in one durable run, each with its own receipt and rollback', async () => {
+    insertTwoRepairs();
+    const before = memoryRows().slice(0, 2);
+    const fixed = await fixKnowledge(root, 'supersede-repair-worker', Date.now() + 30000);
+    expect(fixed.receipts.map((receipt) => [receipt.action?.operation, receipt.state])).toEqual([
+      ['knowledge.repair-supersede-links', 'repaired'],
+      ['knowledge.merge-empty-session-summaries', 'repaired'],
+    ]);
+    expect(fixed.withheld).toEqual([]);
+    expect((await assess()).proposals).toEqual([]);
+    for (const [index, receipt] of [...fixed.receipts].reverse().entries())
+      await rollbackJob(receipt.id, `rollback-each-${index}`);
+    expect(memoryRows().slice(0, 2)).toEqual(before);
+  });
+
+  it('skips a rolled-back repair, lists its receipt and still applies the others', async () => {
+    insertTwoRepairs();
+    const [links] = (await assess()).proposals;
+    const { receipt } = await applyJob(links!);
+    await rollbackJob(receipt.id, 'rollback-links');
+    const retired = decisionRows();
+
+    for (const fix of [
+      () => fixKnowledge(root, 'supersede-repair-worker', Date.now() + 30000),
+      // The merge changed the store, so the withheld proposal now has a new id.
+      () => runKnowledgeDoctor(root, { fix: true, budgetMs: 10000 }),
+    ]) {
+      const report = await fix();
+      expect(report.withheld).toMatchObject([
+        { receipt: { id: receipt.id }, reason: expect.stringContaining('was rolled back') },
+      ]);
+      expect(decisionRows()).toEqual(retired);
+    }
+    // A defect found later is repaired; the rolled-back rows stay as the caller left them.
+    insertDecision('D3', 'Sign every tag.', 'Self-linked.', { supersededBy: 'D3' });
+    const later = await fixKnowledge(root, 'supersede-repair-worker', Date.now() + 30000);
+    expect(later.receipts.map((entry) => entry.action?.arguments.decisionIds)).toEqual([['D3']]);
+    expect(decisionRows().slice(0, 2)).toEqual(retired);
+  });
+
+  it('says how many repairs remain when the budget ends between two of them', async () => {
+    insertTwoRepairs();
+    const now = Date.now.bind(Date);
+    const applied = getBrainNativeDb(root)!.prepare(
+      "SELECT COUNT(*) AS n FROM main._nexus_meta WHERE key LIKE 'knowledge_repair:%'",
+    );
+    const clock = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => now() + (applied.get()?.n ? 60000 : 0));
+    try {
+      const report = await runKnowledgeDoctor(root, { fix: true, budgetMs: 10000 });
+      expect(report.receipts).toHaveLength(1);
+      expect(report.health.coverage.maintenanceState).toBe('pending');
+      expect(report.health.coverage.reasons.join(' ')).toContain(
+        '1 automatic repair(s) remain; run cleo doctor knowledge --fix --actor <agent>',
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('stops the similarity scan at its deadline and reports what it covered', async () => {
+    const rows = Array.from({ length: 40 }, (_, index) => ({
+      id: `D${100 + index}`,
+      decision: `Scheduled garbage collection found worktrees holding unmerged commits batch${index}`,
+      rationale: 'Why',
+      invalid_at: null,
+      superseded_by: null,
+      supersedes: null,
+      confirmation_state: 'accepted',
+    }));
+    expect(scanSimilarityOnlyDecisionPairs(rows)).toMatchObject({ scanned: 40, total: 40 });
+    expect(scanSimilarityOnlyDecisionPairs(rows).pairs).toHaveLength((40 * 39) / 2);
+    let tick = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => tick++);
+    try {
+      const partial = scanSimilarityOnlyDecisionPairs(rows, [], 10);
+      expect(partial).toMatchObject({ scanned: 10, total: 40 });
+      expect(partial.pairs).toHaveLength((10 * 9) / 2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('validates pure scanner and link-codec edge cases deterministically', () => {
     expect(encodeObservationMergeLinks([{ id: 'O-2', survivorId: 'O-3' }])).toEqual(['O-2->O-3']);
     expect(decodeObservationMergeLinks(['O-1->O-1']).ok).toBe(false);
@@ -741,7 +875,7 @@ describe('memory supersede-repair job via cleo doctor knowledge (T15660)', () =>
         },
       ],
       [],
-    );
+    ).pairs;
     expect(sim).toHaveLength(1);
     expect(sim[0]?.olderId).toBe('D1');
     expect(sim[0]?.newerId).toBe('D2');
