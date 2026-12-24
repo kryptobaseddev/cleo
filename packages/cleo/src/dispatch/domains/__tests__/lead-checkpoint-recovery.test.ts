@@ -216,6 +216,14 @@ esac
         include: 'debrief',
       });
       expect(JSON.parse(shown.content[0]!.text)).toMatchObject({ success: true, data: expected });
+      // The CLI constructs a continuation even with no flags. Closing
+      // a resumed session must preserve its write-once handoff.
+      cli(['session', 'resume', other.id]);
+      expect(cli(['session', 'end', '--session', other.id])).toMatchObject({
+        sessionId: other.id,
+        ended: true,
+      });
+      expect(cli(['session', 'show', other.id, '--include', 'debrief'])).toMatchObject(expected);
     }
     const initial = await callTool(gateway, 'cleo_session_board', {
       mbx: false,
