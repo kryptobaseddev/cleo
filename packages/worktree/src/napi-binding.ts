@@ -368,6 +368,8 @@ export const REQUIRED_WORKTREE_NAPI_BINDINGS = [
   'provisionWorktree',
   'integrateWorktree',
   'tryLockFile',
+  // Detached leads on macOS must verify the kernel start time before launch.
+  ...(process.platform === 'darwin' ? (['readProcessBsdInfo'] as const) : []),
 ] as const;
 
 /** Modules built by {@link createTestFallbackNativeModule}, not a real addon. */
