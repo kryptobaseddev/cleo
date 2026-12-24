@@ -135,6 +135,28 @@ export const CONTINUATION_KEYS: readonly (keyof SessionContinuation)[] = [
   'refs',
 ];
 
+/** Reject explicit instructions that normalization would silently discard before ending a session. */
+export function continuationInputError(input: Partial<SessionContinuation>): string | null {
+  for (const key of CONTINUATION_KEYS) {
+    const items = input[key];
+    if (items === undefined) continue;
+    if (!Array.isArray(items)) return `${key} must be a list of strings.`;
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (typeof item !== 'string') return `${key} must contain only strings.`;
+      const text = item.trim();
+      if (!text) continue;
+      // Next actions have a per-step truncation receipt. No other field has one.
+      if (key !== 'nextActions' && text.length > CONTINUATION_MAX_CHARS)
+        return `${key} contains an item longer than ${CONTINUATION_MAX_CHARS} characters.`;
+      seen.add(text);
+      if (seen.size > CONTINUATION_MAX_ITEMS)
+        return `${key} contains more than ${CONTINUATION_MAX_ITEMS} distinct items.`;
+    }
+  }
+  return null;
+}
+
 /**
  * Normalize a structured session continuation (T14959): trim each item, drop
  * empty and repeated ones, and bound every list ({@link CONTINUATION_MAX_ITEMS}

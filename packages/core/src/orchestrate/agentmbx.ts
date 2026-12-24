@@ -164,9 +164,16 @@ export interface AgentMbxClient {
   /** The identity a provider session holds. */
   status(session: MbxSession): Promise<MbxOutcome<MbxIdentityStatus>>;
   /** Live holder of a registered mailbox in this project, or null. */
-  holder(name: string, projectRoot: string): Promise<MbxOutcome<Required<MbxSession> | null>>;
+  holder(
+    name: string,
+    projectRoot: string,
+    purpose?: 'release',
+  ): Promise<MbxOutcome<Required<MbxSession> | null>>;
   /** Release the mailbox a provider session holds (a lead's exit or reap, T14363). */
-  release(session: Required<MbxSession>): Promise<MbxOutcome<MbxIdentityStatus>>;
+  release(
+    session: Required<MbxSession>,
+    expectedName?: string,
+  ): Promise<MbxOutcome<MbxIdentityStatus>>;
   /** Close the RPC connection when this client created or received one. */
   close?(): Promise<void>;
 }
@@ -630,7 +637,7 @@ export function createAgentMbxClient(
       );
       return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
     },
-    async release(session) {
+    async release(session, expectedName) {
       const r = await call(
         [
           'identity',
@@ -645,7 +652,30 @@ export function createAgentMbxClient(
           args: { ...sessionRpcArgs(session), wait_ms: MBX_WAIT_MS },
         },
       );
-      return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
+      if (!r.ok) return r;
+      // AgentMBX also sets detached on a real release. Only the lease receipt proves it.
+      const receipt = asRecord(parseJson(r.value));
+      const target = asRecord(receipt?.['target']);
+      const result = asRecord(receipt?.['result']);
+      if (
+        receipt?.['action'] !== 'release' ||
+        receipt['status'] !== 'completed' ||
+        target?.['cli'] !== session.cli ||
+        target['session_id'] !== session.session ||
+        !str(target, 'agent').trim() ||
+        (expectedName !== undefined && target['agent'] !== expectedName) ||
+        result === null ||
+        result['agent'] !== target['agent'] ||
+        result['released'] !== true ||
+        result['co_use']
+      ) {
+        return {
+          ok: false,
+          warning:
+            'AgentMBX did not confirm mailbox release for this provider session. Check the holder before retrying.',
+        };
+      }
+      return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
     },
     async status(session) {
       const r = await call(
@@ -654,7 +684,7 @@ export function createAgentMbxClient(
       );
       return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
     },
-    async holder(name, projectRoot) {
+    async holder(name, projectRoot, purpose) {
       if (!MBX_NAME.test(name))
         return { ok: false, warning: `invalid AgentMBX mailbox name: ${name}` };
       const project = resolve(projectRoot);
@@ -664,19 +694,49 @@ export function createAgentMbxClient(
       });
       if (!r.ok) return r;
       const rows = asRecord(parseJson(r.value))?.['identities'];
-      const row = (Array.isArray(rows) ? rows : [])
-        .map(asRecord)
-        .find(
-          (row) =>
-            str(row, 'name') === name &&
-            row?.['state'] === 'held' &&
-            row?.['registered'] === true &&
-            row?.['retired'] === false,
-        );
-      const holder = asRecord(row?.['holder']);
+      const invalid = {
+        ok: false,
+        warning: 'AgentMBX returned incomplete mailbox holder evidence.',
+      } as const;
+      if (!Array.isArray(rows) || rows.some((row) => !str(asRecord(row), 'name'))) return invalid;
+      const matches = rows.map(asRecord).filter((row) => str(row, 'name') === name);
+      if (!matches.length) {
+        // A project filter can omit a registered identity. Never release a global match.
+        if (purpose === 'release') {
+          const all = await call(['identity', 'list', '--all', '--json'], {
+            verb: 'identity.list',
+            args: { all: true },
+          });
+          if (!all.ok) return all;
+          const identities = asRecord(parseJson(all.value))?.['identities'];
+          if (
+            !Array.isArray(identities) ||
+            identities.some((item) => {
+              const agent = str(asRecord(item), 'name');
+              return !agent || agent === name;
+            })
+          )
+            return invalid;
+        }
+        return { ok: true, value: null };
+      }
+      const row = matches[0];
+      if (matches.length !== 1 || row?.['registered'] !== true || row['retired'] !== false)
+        return invalid;
+      if (row['state'] === 'available' && row['claimable'] === true)
+        return { ok: true, value: null };
+      const holder = asRecord(row['holder']);
       const cli = str(holder, 'cli');
       const session = str(holder, 'session_id');
-      return { ok: true, value: cli && session ? { cli, session } : null };
+      if (
+        row['state'] !== 'held' ||
+        !cli ||
+        !session ||
+        cli !== cli.trim() ||
+        session !== session.trim()
+      )
+        return invalid;
+      return { ok: true, value: { cli, session } };
     },
   };
 }
