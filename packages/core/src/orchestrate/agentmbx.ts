@@ -420,13 +420,14 @@ function provesRelease(
   const target = asRecord(receipt?.['target']);
   const result = asRecord(receipt?.['result']);
   return (
+    result !== null &&
     receipt?.['action'] === 'release' &&
     receipt['status'] === 'completed' &&
     target?.['cli'] === session.cli &&
     target['session_id'] === session.session &&
     str(target, 'agent').trim() !== '' &&
     (expectedName === undefined || target['agent'] === expectedName) &&
-    result?.['agent'] === target['agent'] &&
+    result['agent'] === target['agent'] &&
     result['released'] === true &&
     !result['co_use']
   );
