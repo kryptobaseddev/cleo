@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Gate 42 — every refusal on the task close, cancel, verify, done, review,
- * docs-link and docs-update paths carries a runnable fix (T14299, T14663).
+ * docs-link, docs-update and session-end paths carries a runnable fix (T14299,
+ * T14663, T15648).
  *
  * A refusal is a `new CleoError(code, message, options)`, an
  * `engineError(code, message, options)` or a `lafsError(code, message, op,
@@ -83,6 +84,23 @@ export const REFUSAL_PATHS = [
     functions: ['update'],
   },
   { path: 'docs-update', file: 'packages/core/src/docs/docs-update.ts', results: true },
+  // `cleo session end`: the handler, the end itself, its releases and its commit (T15648).
+  {
+    path: 'session-end',
+    file: 'packages/cleo/src/dispatch/domains/session.ts',
+    functions: ['end'],
+  },
+  {
+    path: 'session-end',
+    file: 'packages/core/src/session/engine-ops.ts',
+    functions: ['sessionEnd', 'endResolvedSession'],
+  },
+  { path: 'session-end', file: 'packages/core/src/sessions/session-end-release.ts' },
+  {
+    path: 'session-end',
+    file: 'packages/core/src/store/session-store.ts',
+    functions: ['commitSessionEnd'],
+  },
   {
     path: 'memory-find',
     file: 'packages/core/src/memory/engine-compat.ts',
@@ -104,6 +122,10 @@ export const PINNED = {
   'packages/core/src/tasks/review-verdict.ts': 0,
   'packages/cleo/src/dispatch/domains/docs.ts': 0,
   'packages/core/src/docs/docs-update.ts': 0,
+  'packages/cleo/src/dispatch/domains/session.ts': 0,
+  'packages/core/src/session/engine-ops.ts': 0,
+  'packages/core/src/sessions/session-end-release.ts': 0,
+  'packages/core/src/store/session-store.ts': 0,
   'packages/core/src/memory/engine-compat.ts': 0,
 };
 

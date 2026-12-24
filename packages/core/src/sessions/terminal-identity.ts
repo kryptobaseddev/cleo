@@ -121,6 +121,12 @@ export interface TerminalKeySource {
    * value is the caller's own only when its nearest harness is one of these.
    */
   readonly programs?: readonly string[];
+  /**
+   * AgentMBX's `--cli` name for this harness (T15648), whose session id there is
+   * this variable's value. Absent when AgentMBX has none: it answers "unbound"
+   * for a name it does not know, so that answer would prove nothing.
+   */
+  readonly mailboxCli?: string;
 }
 
 /**
@@ -143,6 +149,7 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
     origin: 'claude-code',
     resumable: true,
     programs: ['claude'],
+    mailboxCli: 'claude',
   },
   {
     envVar: 'CODEX_THREAD_ID',
@@ -150,6 +157,7 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
     origin: 'codex',
     resumable: true,
     programs: ['codex'],
+    mailboxCli: 'codex',
   },
   {
     envVar: 'GEMINI_SESSION_ID',
@@ -180,6 +188,7 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
     origin: 'kimi',
     resumable: true,
     programs: ['kimi', 'kimi-code'],
+    mailboxCli: 'kimi',
   },
   {
     envVar: 'OPENCODE_SESSION_ID',
@@ -187,6 +196,7 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
     origin: 'opencode',
     resumable: true,
     programs: ['opencode'],
+    mailboxCli: 'opencode',
   },
   {
     envVar: 'ANTIGRAVITY_CONVERSATION_ID',
@@ -194,6 +204,7 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
     origin: 'antigravity',
     resumable: true,
     programs: ['agy'],
+    mailboxCli: 'agy',
   },
   { envVar: 'TMUX_PANE', kind: 'multiplexer', origin: 'tmux', qualifierEnvVar: 'TMUX' },
   {
