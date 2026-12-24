@@ -42,6 +42,21 @@ const board = observation.extend({
   source: z.string().nullish(),
   index: z.string().nullish(),
   withheldRead: z.string().optional(),
+  sessionHoldsIncomplete: z.string().optional(),
+  recentSessionHolds: z
+    .union([
+      z.array(
+        z.object({
+          sessionId: z.string().min(1),
+          endedAt: z.string().min(1),
+          unreadable: z.boolean().optional(),
+          note: z.string().optional(),
+          blockers: z.array(z.string()).optional(),
+        }),
+      ),
+      z.literal('cleo session board --lead --cursor holds.first'),
+    ])
+    .optional(),
   continuation: z.string().min(1).nullable(),
   open: z.record(z.string(), z.number().int().nonnegative()),
   handoff: z.discriminatedUnion('success', [
@@ -54,10 +69,24 @@ const board = observation.extend({
   ]),
   handoffState: z.enum(['current', 'drifted', 'held']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
+  historicalBlockers: z.array(z.string()).optional(),
+  next: z.literal('cleo session board').optional().catch(undefined),
+  mcp: z.literal('cleo_session_board').optional().catch(undefined),
+  // Retain the fixed passive worker lookup only. A changed or unrecognized
+  // hint must not discard the checkpoint or inject a command into the host.
+  localOrca: z
+    .object({
+      cli: z.literal('cleo session board --workers'),
+      mcp: z.literal('cleo_session_board'),
+      params: z.object({ workers: z.literal(true) }),
+    })
+    .optional()
+    .catch(undefined),
   openPrHeads: z
     .array(
       z.object({
         number: z.number().int().positive(),
+        linkedRoot: z.string().min(1).optional(),
         headRefOid: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
       }),
     )
@@ -115,6 +144,8 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
+  if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
+    incomplete.push('session holds');
   if (
     data.prCheck.state !== 'live' ||
     data.prCheck.headsOmitted ||
@@ -179,6 +210,15 @@ export function createLeadStartup(read: ReadBoard) {
         value = board.parse(reply.data);
       }
       if (current !== generation || value.projectId !== projectId) return unavailable;
+      // A linked revision can point only to a separately resolved project root.
+      for (const { linkedRoot } of value.openPrHeads ?? []) {
+        if (
+          linkedRoot &&
+          (linkedRoot === value.continuation ||
+            !value.roots.some((root) => root.id === linkedRoot && root.status === 'resolved'))
+        )
+          return unavailable;
+      }
       // A consumer may manipulate its copy while composing model context.
       if (value.recheckCursor) retained = { root: projectRoot, value: structuredClone(value) };
       return projectEvidence(value);
