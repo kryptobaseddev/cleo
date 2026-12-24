@@ -974,6 +974,66 @@ describe('T15551 project lesson on cold resume', () => {
     expect((await computeResumeBoard(root, { ...options, cursor })).projectLesson).toBeUndefined();
   });
 
+  it('budgets decisions and lessons for a live focus outside the page and flags their status', async () => {
+    vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+    const tasks = await getTaskAccessor(root);
+    await tasks.setMetaValue('focus_state:ses_live', { currentTask: 'T9005' });
+    const brain = await getBrainAccessor(root);
+    for (const id of ['D1', 'D2', 'D3']) {
+      await brain.addDecision({
+        id,
+        type: 'process',
+        decision: id === 'D3' ? 'x'.repeat(300) : 'Check the rollback plan',
+        rationale: 'Details stay in BRAIN',
+        confidence: 'high',
+        contextTaskId: 'T9005',
+        confirmationState: id === 'D3' ? 'proposed' : 'accepted',
+        createdAt: AT,
+      });
+    }
+    await brain.updateDecision('D1', { supersededBy: 'D2', confirmationState: 'superseded' });
+    await add('O-1', 'First task lesson');
+    await brain.addLink({
+      memoryType: 'observation',
+      memoryId: 'O-1',
+      taskId: 'T9005',
+      linkType: 'applies_to',
+    });
+    await add('O-2', 'Check T9005 before deployment');
+    await add('O-3', 'T9000 epic guidance');
+    await add('O-4', 'Unrelated T90050');
+    const { board } = await computeFittedResumeBoard(root, options);
+    expect(board.taskMemory?.taskId).toBe('T9005');
+    expect(board.taskMemory?.matches).toMatchObject([
+      { id: 'D2', type: 'decision', proposed: false, superseded: false },
+      { id: 'D3', type: 'decision', title: null, proposed: true, superseded: false },
+      { id: 'O-2', type: 'lesson', proposed: false, superseded: false },
+      {
+        id: 'O-1',
+        type: 'lesson',
+        proposed: false,
+        superseded: false,
+        _next: { fetch: 'cleo memory fetch O-1' },
+      },
+    ]);
+    expect(JSON.stringify(board.taskMemory)).not.toContain('stay in BRAIN');
+    const cursor = board.tasks?.coverage.nextCursor;
+    expect(cursor).toBeTruthy();
+    expect((await computeResumeBoard(root, { ...options, cursor })).taskMemory).toBeUndefined();
+
+    getNativeTasksDb(root)!
+      .prepare("UPDATE brain_observations SET invalid_at = ? WHERE id = 'O-2'")
+      .run(AT);
+    await brain.updateDecision('D3', { confirmationState: 'superseded' });
+    const refreshed = await computeResumeBoard(root, options);
+    expect(refreshed.taskMemory?.matches).toMatchObject([
+      { id: 'D2' },
+      { id: 'D3', superseded: true },
+      { id: 'O-1' },
+      { id: 'O-3' },
+    ]);
+  });
+
   it('omits absent lessons and never clips legacy rules into misleading directives', async () => {
     expect((await computeResumeBoard(root, options)).projectLesson).toBeUndefined();
     await add('O-legacy', 'Release ' + 'x'.repeat(200) + ' only when approved');

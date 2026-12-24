@@ -13,11 +13,15 @@ Use CLI (`cleo`) for all memory operations.
 1. `cleo briefing` (or `cleo memory digest`) gives the live project memory summary.
    The file bridge (`.cleo/memory-bridge.md`) is a legacy opt-in
    (`brain.memoryBridge.mode = "file"`); do not assume it was loaded.
-2. For the task at hand, search:
+2. On its first page, `cleo resume` can show `taskMemory` for the focused task,
+   open continuation or first listed task. It includes up to two decisions and
+   two lessons from the project. Check `proposed` and `superseded` before acting.
+   Fetch the cited entry to inspect its full text.
+3. For the task at hand, search:
    - `cleo memory find "session task decision" --limit 10`
-3. Check for anti-patterns to avoid:
+4. Check for anti-patterns to avoid:
    - `cleo memory find "mistake error avoid warning" --limit 5`
-4. If results are relevant, fetch details:
+5. If results are relevant, fetch details:
    - `cleo memory fetch O-xxx O-yyy`
 
 ## Tier 1: During Work (run when topic-relevant)
@@ -30,7 +34,9 @@ Use CLI (`cleo`) for all memory operations.
 ### Before Repeating Work
 
 - `cleo memory find "{current-topic}" --limit 10`
-- Avoid re-doing work that's already been completed
+- The CLI marks fallback hits with `partial: true` by default. Use
+  `cleo memory find "{current-topic}" --exact-only` to omit them. Pattern type,
+  confidence and actionable filters keep their existing strict searches.
 - `cleo memory find "{current-topic}"` also searches the docs store, ranked
   with the BRAIN hits (a full-text index, so it is fast); `--no-docs` leaves
   docs out, `--type doc` searches docs alone, and `--type <brain-type> --docs`

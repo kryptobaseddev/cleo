@@ -279,6 +279,12 @@ describe('explicit memory-use front door (T15117)', () => {
     ).rejects.toThrow(/--include-partial cannot be combined/);
   });
 
+  it('rejects conflicting partial match flags', async () => {
+    await expect(
+      runMemory(['find', 'fixture', '--exact-only', '--include-partial']),
+    ).rejects.toThrow(/--include-partial cannot be combined with --exact-only/);
+  });
+
   it('forwards partial lesson queries through CLI and dispatch (T15579)', async () => {
     const { observeGlobalBrain } = await import('@cleocode/core/memory/global-brain');
     const { id } = await observeGlobalBrain({
@@ -288,9 +294,9 @@ describe('explicit memory-use front door (T15117)', () => {
     });
     const query = 'How do I recover the deployment ledger after a failed rollout?';
     const args = ['find', query, '--type', 'lesson', '--compact'];
-    const strict = JSON.parse(await runMemory(args));
+    const strict = JSON.parse(await runMemory([...args, '--exact-only']));
     expect(strict.data).toMatchObject({ results: [], partialMatches: { included: false } });
-    const expanded = JSON.parse(await runMemory([...args, '--include-partial']));
+    const expanded = JSON.parse(await runMemory(args));
     expect(expanded.data.results).toMatchObject([{ id, scope: 'global', partial: true }]);
     const adapter = await new MemoryHandler().query('find', {
       query,
@@ -304,10 +310,11 @@ describe('explicit memory-use front door (T15117)', () => {
   it('exposes the same partial search switch through CLI and memory dispatch (T15269)', async () => {
     const query = 'fixture nonexistentword';
     const base = ['find', query, '--type', 'observation', '--compact'];
-    const strict = JSON.parse(await runMemory(base));
+    const strict = JSON.parse(await runMemory([...base, '--exact-only']));
     expect(strict.data).toMatchObject({ results: [], partialMatches: { included: false } });
-    const expanded = JSON.parse(await runMemory([...base, '--include-partial']));
+    const expanded = JSON.parse(await runMemory(base));
     expect(expanded.data.results).toMatchObject([{ id: 'O-local', partial: true }]);
+    expect(JSON.parse(await runMemory([...base, '--include-partial'])).data).toEqual(expanded.data);
     const handler = new MemoryHandler();
     const adapter = await handler.query('find', {
       query,

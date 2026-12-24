@@ -223,7 +223,11 @@ const findCommand = defineCommand({
     'include-partial': {
       type: 'boolean',
       description:
-        'Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.',
+        'Include marked partial matches and lesson suggestions (default except with pattern or learning filters).',
+    },
+    'exact-only': {
+      type: 'boolean',
+      description: 'Exclude partial matches and lesson suggestions.',
     },
     compact: {
       type: 'boolean',
@@ -264,17 +268,17 @@ const findCommand = defineCommand({
       return;
     }
 
-    if (
-      args['include-partial'] &&
-      (args['pattern-type'] !== undefined ||
-        args['min-confidence'] !== undefined ||
-        args.actionable)
-    ) {
+    const filtered =
+      args['pattern-type'] !== undefined || args['min-confidence'] !== undefined || args.actionable;
+    if (args['include-partial'] && (args['exact-only'] || filtered)) {
+      // @sync-invariant none:input-shape incompatible search flags
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
-        '--include-partial cannot be combined with --pattern-type, --min-confidence or --actionable. Omit --include-partial to keep those filters.',
+        '--include-partial cannot be combined with --exact-only, --pattern-type, --min-confidence or --actionable. Omit --include-partial to keep those filters.',
       );
     }
+    const includePartial =
+      !filtered && !args['exact-only'] && !negatedFlag(args, 'include-partial');
 
     if (memType === 'lesson') {
       // T14321: lessons are observations in either brain, matched on rule and why.
@@ -286,7 +290,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           lessons: true,
-          ...(args['include-partial'] === true && { includePartial: true }),
+          includePartial,
           compact: args.compact === true,
         },
         { command: 'memory', operation: 'memory.find' },
@@ -296,7 +300,7 @@ const findCommand = defineCommand({
       !args.history &&
       !args.docs &&
       !args.compact &&
-      !args['include-partial']
+      !includePartial
     ) {
       await dispatchFromCli(
         'query',
@@ -314,7 +318,7 @@ const findCommand = defineCommand({
       !args.history &&
       !args.docs &&
       !args.compact &&
-      !args['include-partial']
+      !includePartial
     ) {
       await dispatchFromCli(
         'query',
@@ -338,7 +342,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           includeHistory: args.history,
-          ...(args['include-partial'] === true && { includePartial: true }),
+          includePartial,
           // T14197: docs are a default source of an untyped, agent-free search.
           ...findTables(
             memType,
