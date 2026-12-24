@@ -946,7 +946,10 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     incumbent.liveness?.authoritative &&
     incumbent.liveness.heartbeat_age_s !== null &&
     incumbent.liveness.scope === 'native';
+  // Declared once, so every projection carries the same optional type.
+  const unlisted: Pick<ResumeStaleHandoff, 'openPrHeads'> = {};
   const result = {
+    ...unlisted,
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
@@ -1254,7 +1257,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
       result.staleHandoff = record;
       openPrHeads = listed;
       const board = fit(refusal);
-      if (board && (!live || 'openPrHeads' in board)) return board;
+      if (board && (!live || board.openPrHeads)) return board;
     }
     return fit(refusal) ?? incomplete();
   }

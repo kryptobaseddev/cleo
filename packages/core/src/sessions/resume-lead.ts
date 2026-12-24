@@ -764,7 +764,7 @@ async function labelStalePreview(
     ...stale,
     ...(board.prCheck.state === 'live' && {
       savedQueue: board.prCheck.savedQueue,
-      ...('openPrHeads' in board && board.openPrHeads
+      ...(board.openPrHeads
         ? previewHeads(board.openPrHeads)
         : { openPrCount: board.prCheck.open }),
       ...(board.recheckCursor && { recheckCursor: board.recheckCursor }),
