@@ -80,7 +80,7 @@ function cut(text: string, bytes: number): string {
   return `${text.slice(0, end)}…`;
 }
 
-/** Room for the `omitted` entry that counts the jobs left out, kept only when there is one to print. */
+/** Room beyond {@link RESUME_LEAD_MAX_BYTES} for the `omitted` entry that counts the jobs left out, and nothing else. */
 const JOB_COUNT_BYTES = 96;
 
 /** Bytes of a job's command or hold reason, and of its shorter fields. */
@@ -239,12 +239,13 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
  * Shape and fit the view. The action, then every hold, then every blocker stay
  * whole while they fit {@link RESUME_LEAD_MAX_BYTES}. PR heads come next.
  * Directives, task notes and list rows give way first. Registered jobs come last, in the room
- * the rest left, and may use {@link RESUME_LEAD_MAX_BYTES}. Their rows never cut a directive, but
- * go before PR heads when the head list does not fit whole.
+ * the rest left under {@link RESUME_LEAD_MAX_BYTES}. They never cut a hold, blocker, directive or
+ * task, but go before PR heads when the head list does not fit whole. Only the count of jobs left
+ * out may pass that ceiling, by at most {@link JOB_COUNT_BYTES}.
  * A cut note names the read that returns it, and anything left out is counted in `omitted` with the command that lists it.
  *
  * @param source - The uncut handoff, holds, directives, tasks and jobs.
- * @returns The view, never above {@link RESUME_LEAD_MAX_BYTES}.
+ * @returns The view, never above the ceiling in its `budget`.
  */
 export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   const heads = source.prs.heads?.length ?? 0;
@@ -284,21 +285,18 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       if (!fits({ ...settled, jobs: next }, RESUME_LEAD_MAX_BYTES)) break;
       shown = next;
     }
-    return done({ ...settled, jobs: shown }, RESUME_LEAD_MAX_BYTES);
+    const kept = { ...settled, jobs: shown };
+    const max = RESUME_LEAD_MAX_BYTES;
+    return done(kept, fits(kept, max) ? max : max + JOB_COUNT_BYTES);
   };
-  // With no job to show, a hold may fill the whole ceiling. An unreadable registry still owes its gap.
-  const owed = rows.length > 0 || source.harnessJobs?.available === false;
-  const most = RESUME_LEAD_MAX_BYTES - (owed ? JOB_COUNT_BYTES : 0);
-  for (const [limit, room] of [
-    [RESUME_LEAD_BYTES, RESUME_LEAD_BYTES],
-    [RESUME_LEAD_MAX_BYTES, most],
-  ] as const) {
+  for (const limit of [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
     for (const step of [...STEPS, BARE])
-      if (fits({ ...whole, step, heads }, room)) return withJobs({ ...whole, step, heads }, limit);
-    if (fits({ ...whole, step: BARE }, room)) return withJobs({ ...whole, step: BARE }, limit);
+      if (fits({ ...whole, step, heads }, limit)) return withJobs({ ...whole, step, heads }, limit);
+    if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
   }
 
   // Only hand-written notes can get here. Settle the action first, then add what fits.
+  const limit = RESUME_LEAD_MAX_BYTES;
   const bare: Kept = {
     ...whole,
     step: BARE,
@@ -310,21 +308,21 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   for (const bytes of [Number.POSITIVE_INFINITY, 4096, 2048, 1024]) {
     const action = cut(source.savedNextAction, bytes);
     kept = { ...bare, action };
-    if (fits(kept, most)) break;
+    if (fits(kept, limit)) break;
     kept = { ...kept, directives: false };
-    if (fits(kept, most)) break;
+    if (fits(kept, limit)) break;
   }
   for (const hold of source.holds) {
-    if (size(hold) > most) continue;
+    if (size(hold) > limit) continue;
     const next = { ...kept, holds: [...kept.holds, hold] };
-    if (fits(next, most)) kept = next;
+    if (fits(next, limit)) kept = next;
   }
   for (const blocker of source.blockers) {
-    if (size(blocker) > most) continue;
+    if (size(blocker) > limit) continue;
     const next = { ...kept, blockers: [...kept.blockers, blocker] };
-    if (fits(next, most)) kept = next;
+    if (fits(next, limit)) kept = next;
   }
-  return withJobs(kept, RESUME_LEAD_MAX_BYTES);
+  return withJobs(kept, limit);
 }
 
 /**

@@ -930,7 +930,10 @@ export interface ResumeLeadView {
   cursor: string | null;
   /** The longer reads: every root note, and the full board. */
   more: { lead: string; board: string };
-  /** Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to. */
+  /**
+   * Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to:
+   * 4096, 8192, or 8288 when only the count of jobs left out passes 8192.
+   */
   budget: { bytes: number; limitBytes: number };
 }
 

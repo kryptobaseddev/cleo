@@ -781,7 +781,7 @@ describe('fitLeadView', () => {
     })),
   });
 
-  it('T15643: job rows never cut a directive or hide a task, and what is left out is counted', () => {
+  it('T15643: jobs never cut a directive or hide a task, and what is left out is counted', () => {
     let counted = 0;
     // Every size of standing directive, across both ceilings.
     for (let length = 100; length <= 6000; length += 100) {
@@ -791,14 +791,7 @@ describe('fitLeadView', () => {
         prs: { state: 'live' as const, heads: [{ number: 1, headRefOid: HEAD }] },
         blockers: ['b'.repeat(length)],
       };
-      // Same room as any view that owes a job count, but no job row.
-      const without = fitLeadView(
-        source({ ...over, harnessJobs: { ...jobs(0)!, available: false } }),
-      );
-      const plain = fitLeadView(source(over));
-      // That count takes at most 96 bytes, so only a view this close to the ceiling can differ.
-      if (plain.budget.bytes <= 8192 - 48 - 96)
-        expect(without.directives, String(length)).toEqual(plain.directives);
+      const without = fitLeadView(source(over));
       for (const harnessJobs of [
         jobs(10),
         jobs(60, { status: 'gone', rearmCommand: `./start ${'x'.repeat(400)}` }),
@@ -809,8 +802,9 @@ describe('fitLeadView', () => {
         expect(view.directives, String(length)).toEqual(without.directives);
         expect(view.inFlight.map(({ id }) => id)).toEqual(without.inFlight.map(({ id }) => id));
         expect(view.blockers).toEqual(without.blockers);
-        expect(bytes(view)).toBeLessThanOrEqual(8192);
         const shown = view.harnessJobs?.items.length ?? 0;
+        // Only the job count has room past the ceiling. A job row never does.
+        expect(bytes(view)).toBeLessThanOrEqual(shown ? 8192 : 8192 + 96);
         const left = view.omitted?.find((entry) => entry.section === 'jobs');
         if (!harnessJobs.available) expect(left?.count).toBeNull();
         else expect(shown + (left?.count ?? 0)).toBe(harnessJobs.items.length);
@@ -845,6 +839,44 @@ describe('fitLeadView', () => {
       const past = fitLeadView(source({ ...over, holds: stop(room + 1), harnessJobs }));
       expect(past.holds).toEqual([]);
       expect(past.omitted).toMatchObject([{ section: 'holds', count: 1 }]);
+    }
+  });
+
+  it.each([
+    ['one job', jobs(1), 1],
+    ['an unreadable registry', { ...jobs(0)!, available: false }, null],
+  ])('T15643: with %s, a STOP and a directive that need the last 96 bytes stay whole', (_, harnessJobs, count) => {
+    const over = {
+      blockers: [],
+      directives: [],
+      inFlight: [],
+      prs: { state: 'live' as const, heads: [] },
+    };
+    const stop = (length: number) => ({
+      holds: [{ taskId: 'T4010', noteNumber: 3, at: AT, text: `STOP. ${'x'.repeat(length)}` }],
+    });
+    // One directive at its 1600-byte maximum, beside a STOP that takes the rest.
+    const directed = (length: number) => ({
+      ...stop(length),
+      directives: [{ taskId: 'T1', at: AT, text: 'd'.repeat(1600), read: 'cleo show T1' }],
+    });
+    for (const fill of [stop, directed]) {
+      const room = 8192 - 48 - fitLeadView(source({ ...over, ...fill(0) })).budget.bytes;
+      for (const spare of [0, 1, 40, 95, 96]) {
+        const evidence = { ...over, ...fill(room - spare) };
+        const plain = fitLeadView(source(evidence));
+        const view = fitLeadView(source({ ...evidence, harnessJobs }));
+        expect(plain.budget.bytes).toBe(8192 - 48 - spare);
+        expect(view.holds).toEqual([
+          { taskId: 'T4010', at: AT, text: `STOP. ${'x'.repeat(room - spare)}` },
+        ]);
+        expect(view.directives).toEqual(plain.directives);
+        if (fill === directed) expect(view.directives[0]?.text).toBe('d'.repeat(1600));
+        expect(view.omitted).toEqual([{ section: 'jobs', count, read: 'cleo session job list' }]);
+        expect(leadViewIncomplete(view)).toContain('jobs');
+        expect(bytes(view)).toBeLessThanOrEqual(view.budget.limitBytes);
+        expect(view.budget.limitBytes).toBeLessThanOrEqual(8192 + 96);
+      }
     }
   });
 
