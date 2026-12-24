@@ -36,7 +36,9 @@ Use CLI (`cleo`) for all memory operations.
 - `cleo memory find "{current-topic}" --limit 10`
 - The CLI marks fallback hits with `partial: true` by default. Use
   `cleo memory find "{current-topic}" --exact-only` to omit them. Pattern type,
-  confidence and actionable filters keep their existing strict searches.
+  confidence and actionable filters keep their existing strict searches. If a
+  brain cannot be read, the default returns the other one's hits with
+  `unavailableScopes` and a `fix`; an explicit `--include-partial` refuses.
 - `cleo memory find "{current-topic}"` also searches the docs store, ranked
   with the BRAIN hits (a full-text index, so it is fast); `--no-docs` leaves
   docs out, `--type doc` searches docs alone, and `--type <brain-type> --docs`

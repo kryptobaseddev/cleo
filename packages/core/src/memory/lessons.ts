@@ -122,10 +122,10 @@ export function readTaskMemoryPreview(
            context_task_id AS task, context_epic_id AS epic, created_at,
            confirmation_state = 'proposed' AS proposed,
            superseded_by IS NOT NULL OR confirmation_state = 'superseded' AS superseded
-         FROM main.brain_decisions WHERE invalid_at IS NULL`
+         FROM main.brain_decisions WHERE (invalid_at IS NULL OR superseded_by IS NOT NULL)`
         : `SELECT id, title, title || ' ' || COALESCE(narrative, '') AS body,
            NULL AS task, NULL AS epic, created_at, 0 AS proposed, superseded_by IS NOT NULL AS superseded
-         FROM main.brain_observations WHERE type = 'lesson' AND invalid_at IS NULL`;
+         FROM main.brain_observations WHERE type = 'lesson' AND (invalid_at IS NULL OR superseded_by IS NOT NULL)`;
     const rows = db
       .prepare(`
       WITH candidates AS (${source}), links AS (

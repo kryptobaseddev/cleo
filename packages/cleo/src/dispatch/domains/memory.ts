@@ -177,6 +177,7 @@ export class MemoryHandler implements DomainHandler {
                 agent: paramString(params, 'agent'),
                 lessons: paramBool(params, 'lessons'),
                 includePartial: paramBool(params, 'includePartial'),
+                allowIncomplete: paramBool(params, 'allowIncomplete'),
                 compact: paramBool(params, 'compact'),
               },
               projectRoot,

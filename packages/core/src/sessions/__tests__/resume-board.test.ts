@@ -1052,7 +1052,12 @@ describe('T15551 project lesson on cold resume', () => {
     getNativeTasksDb(root)!
       .prepare("UPDATE brain_observations SET invalid_at = ? WHERE id = 'O-2'")
       .run(AT);
-    await brain.updateDecision('D3', { confirmationState: 'superseded' });
+    // Storing a replacement also closes the old decision; it stays listed as superseded.
+    await brain.updateDecision('D3', {
+      confirmationState: 'superseded',
+      supersededBy: 'D2',
+      invalidAt: AT,
+    });
     const refreshed = await computeResumeBoard(root, options);
     expect(refreshed.taskMemory?.matches).toMatchObject([
       { id: 'D2' },

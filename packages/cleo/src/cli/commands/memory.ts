@@ -274,11 +274,17 @@ const findCommand = defineCommand({
       // @sync-invariant none:input-shape incompatible search flags
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
-        '--include-partial cannot be combined with --exact-only, --pattern-type, --min-confidence or --actionable. Omit --include-partial to keep those filters.',
+        '--include-partial cannot be combined with --exact-only, --pattern-type, --min-confidence or --actionable.',
+        { fix: 'Omit --include-partial to keep those filters.' },
       );
     }
     const includePartial =
       !filtered && !args['exact-only'] && !negatedFlag(args, 'include-partial');
+    // T15659: only a requested partial search refuses when a store cannot be read.
+    const partial = {
+      includePartial,
+      ...(includePartial && !args['include-partial'] && { allowIncomplete: true }),
+    };
 
     if (memType === 'lesson') {
       // T14321: lessons are observations in either brain, matched on rule and why.
@@ -290,7 +296,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           lessons: true,
-          includePartial,
+          ...partial,
           compact: args.compact === true,
         },
         { command: 'memory', operation: 'memory.find' },
@@ -342,7 +348,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           includeHistory: args.history,
-          includePartial,
+          ...partial,
           // T14197: docs are a default source of an untyped, agent-free search.
           ...findTables(
             memType,

@@ -307,6 +307,39 @@ describe('explicit memory-use front door (T15117)', () => {
     expect(adapter.data).toEqual(expanded.data);
   });
 
+  it('answers default questions from the project when the main brain is unreadable (T15659)', async () => {
+    await (await getBrainAccessor(project)).addObservation({
+      id: 'O-ledger',
+      type: 'lesson',
+      title: 'Keep a separate deployment ledger',
+      narrative: 'The ledger records each rollout for rollback.',
+      sourceType: 'manual',
+    });
+    _resetDualScopeDbCache();
+    const blocked = join(dir, 'unavailable');
+    writeFileSync(blocked, '');
+    vi.stubEnv('CLEO_HOME', blocked);
+    const fix = expect.stringContaining('cleo doctor repair-store --global --dry-run');
+    for (const args of [
+      ['find', 'which ledger rollout'],
+      ['find', 'which ledger rollout', '--type', 'lesson'],
+    ]) {
+      expect(JSON.parse(await runMemory(args))).toMatchObject({
+        success: true,
+        data: { results: [{ id: 'O-ledger' }], unavailableScopes: ['global'], fix },
+      });
+    }
+    const previous = process.exitCode;
+    try {
+      // A requested partial search still refuses; the refusal's fix is asserted in core.
+      await expect(
+        runMemory(['find', 'which ledger rollout', '--include-partial']),
+      ).rejects.toThrow('process.exit unexpectedly called with "1"');
+    } finally {
+      process.exitCode = previous;
+    }
+  });
+
   it('exposes the same partial search switch through CLI and memory dispatch (T15269)', async () => {
     const query = 'fixture nonexistentword';
     const base = ['find', query, '--type', 'observation', '--compact'];
