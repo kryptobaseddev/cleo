@@ -918,7 +918,7 @@ async function readLeadBoard(
         refresh,
         sources,
         fitDirectives(records.all, fit, records.unreadable),
-        fit.otherBytes === 0,
+        fit.detail === 'text',
       ),
       holds,
     );

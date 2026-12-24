@@ -549,6 +549,25 @@ describe('automatic task-note holds (T15688)', () => {
     expect(board.directives).not.toHaveProperty('omitted');
   });
 
+  it('does not charge a full page of task holds against the standing rule allowance', async () => {
+    const rule = { taskId: 'T2', text: 'Do not send without owner signoff' };
+    await addLeadDirective(root, rule);
+    const notes = Array.from(
+      { length: 7 },
+      (_, i) => `HOLD job ${i} pending ${'review '.repeat(44)}QA`,
+    );
+    expect(Buffer.byteLength(JSON.stringify(notes))).toBeGreaterThan(DIRECTIVE_BUDGET_BYTES);
+    await (await getTaskAccessor(root)).upsertSingleTask({ ...task('T3'), notes });
+    const board = await readResumeLead(root, false);
+    expect(board.directives?.current).toContainEqual(expect.objectContaining(rule));
+    expect(board.directives?.current.map((row) => row.text)).toEqual([
+      rule.text,
+      ...notes.toReversed(),
+    ]);
+    expect(board.directives?.omitted).toBeUndefined();
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+  });
+
   it('keeps a scoped owner instruction and new STOP when recovered holds overflow', async () => {
     const rule = { taskId: 'T2', text: 'Do not send without owner signoff' };
     await addLeadDirective(root, rule);

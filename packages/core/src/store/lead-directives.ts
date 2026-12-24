@@ -245,7 +245,10 @@ export function fitDirectives(
   const selected = fitting([...holds], holdBytes);
   const afterStanding = used;
   let taskHolds = fitting(notes, holdBytes);
-  let rules = fitting(others, otherBytes);
+  // A board with its own size check can cover every task hold and still
+  // have room for rules. Charge only standing records to the rule budget.
+  const taskBytes = used - afterStanding;
+  let rules = fitting(others, Math.max(otherBytes, Math.min(holdBytes, otherBytes + taskBytes)));
   // Only on a partial read, reserve up to a third of the remaining room for
   // owner rules. A backlog of recovered task notes must not evict them all.
   if (taskHolds.length < notes.length && others.length && !rules.length) {
