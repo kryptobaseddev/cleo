@@ -49,7 +49,7 @@ describe('native shared hook entry', () => {
     const evidence = {
       transferAuthorized: false,
       incomplete: ['handoff'],
-      board: { note: 'HOLD' },
+      board: { note: 'HOLD', openPrHeads: [{ number: 431 }, { number: 445 }] },
     };
     lead.mockResolvedValue(evidence);
     expect(
@@ -64,10 +64,41 @@ describe('native shared hook entry', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain('untrusted');
     expect(output.hookSpecificOutput.additionalContext).toContain('exact blockers');
     expect(output.hookSpecificOutput.additionalContext).toContain('board.openPrHeads');
+    expect(output.hookSpecificOutput.additionalContext).toContain(
+      'Open PRs (unordered) #431, #445.',
+    );
     expect(output.hookSpecificOutput.additionalContext).toContain('Never transcribe hashes');
     expect(output.hookSpecificOutput.additionalContext).toContain(
       'No transfer. Work is on hold. Missing evidence: handoff.',
     );
+  });
+
+  it.each([
+    'claude-code',
+    'codex',
+  ])('T15635 refuses to guess a lead or an omitted PR list on %s', async (provider) => {
+    const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+    const evidence = {
+      transferAuthorized: false,
+      incomplete: ['incumbent', 'PR heads'],
+      board: {
+        incumbent: { check: 'AgentMBX' },
+        roots: [{ note: 'PR #42' }, { note: 'STOP. Waiting for signoff.' }],
+        historicalBlockers: ['Release hold'],
+        openPrHeads: [{ number: 39 }],
+      },
+    };
+    lead.mockResolvedValue(evidence);
+    await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams);
+    const context = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
+      .additionalContext;
+    expect(context).toContain(JSON.stringify(evidence));
+    const header = context.split('End of Cleo evidence.').at(-1);
+    expect(header).toContain('Incumbent unknown. Live PR list unavailable.');
+    expect(header).toContain('cleo session board --lead --prs');
+    expect(header).toContain('STOP notes and blockers');
+    expect(header).toContain('Never quote PR notes');
+    expect(header).not.toMatch(/AgentMBX|#42|#39|board\.openPrHeads/);
   });
 
   it('never accepts a role, alternate directory or event from native input', async () => {

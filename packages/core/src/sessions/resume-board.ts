@@ -1165,19 +1165,19 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
-  const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
-    // An optional discovery hint must never evict a note, PR head or cursor.
-    const hint = <T extends object>(board: T) => {
-      const expanded = {
-        ...board,
-        localOrca: {
-          cli: 'cleo session board --workers',
-          mcp: 'cleo_session_board',
-          params: { workers: true },
-        },
-      };
-      return fits(expanded) ? expanded : board;
+  // An optional discovery hint must never evict a note, PR head or cursor.
+  const hint = <T extends object>(board: T) => {
+    const expanded = {
+      ...board,
+      localOrca: {
+        cli: 'cleo session board --workers',
+        mcp: 'cleo_session_board',
+        params: { workers: true },
+      },
     };
+    return fits(expanded) ? expanded : board;
+  };
+  const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
     if (live) {
       const listed = { ...bind(handoff, visibleRoots, true), openPrHeads: live.nodes };
       if (fits(listed)) return hint(listed);
@@ -1246,15 +1246,15 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
         openPrHeads: heads,
         historicalBlockers: saved.blockers,
       };
-      if (fits(remaining)) return remaining;
+      if (fits(remaining)) return hint(remaining);
       const terse = { ...remaining, roots: roots.map((row) => ({ ...row, title: undefined })) };
-      if (fits(terse)) return terse;
+      if (fits(terse)) return hint(terse);
       // The complete original note already includes every blocker. Do not
       // omit a live head to repeat blockers or add optional link annotations.
       const listed = { ...terse, historicalBlockers: undefined };
-      if (fits(listed)) return listed;
+      if (fits(listed)) return hint(listed);
       const bare = { ...listed, leadTransfer: refused.leadTransfer, openPrHeads: live.nodes };
-      return fits(bare) ? bare : refused;
+      return fits(bare) ? hint(bare) : refused;
     }
     // The target can still be open after another PR merged or changed.
     // Preserve the live heads and pinned sources for reconciliation.
