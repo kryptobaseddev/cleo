@@ -79,6 +79,17 @@ export function parseLeadCheckpointNote(note: string) {
 }
 
 /**
+ * Mark a typed checkpoint note whose author could not be verified as the project lead
+ * (T15649). The mark sits beside the handoff, so every reader still parses the note.
+ *
+ * @param note - A note from {@link linkedCheckpointNote}.
+ * @returns The same note with `unverified: true`.
+ */
+export function markUnverified(note: string): string {
+  return JSON.stringify({ ...JSON.parse(note), unverified: true });
+}
+
+/**
  * The newest valid typed handoff among one task's notes, with its 1-based position. It
  * must parse whole and name `taskId` as its own root, so a malformed or misplaced one is
  * an ordinary note. Its evidence is not checked against the live sources here.

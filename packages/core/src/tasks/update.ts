@@ -449,7 +449,11 @@ export async function updateTask(
     }
     notes[0] = action;
     const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-    durableCheckpoint = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
+    const prepared = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
+    if (prepared === 'unverified') {
+      const { markUnverified } = await import('../sessions/resume-lead.js');
+      notes[0] = markUnverified(action);
+    } else durableCheckpoint = prepared;
     options = {
       ...options,
       expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,

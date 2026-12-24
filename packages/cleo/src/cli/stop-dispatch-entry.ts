@@ -39,7 +39,15 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
@@ -378,29 +386,75 @@ async function runGoal(
   return command === null ? null : deps.runTick(command, input, remaining);
 }
 
+/** Typed prefix of the warning for a session end that is not confirmed (T15648). */
+export const SESSION_NOT_ENDED = 'E_SESSION_NOT_ENDED';
+
 /**
  * `cleo hook session-end` (T13913): the provider's real session end ends the
  * CLEO session with `cleo session end --quiet` through the running CLI,
  * detached, waited for at most `waitMs` ({@link SESSION_END_WAIT_MS}), its
  * output kept off the harness's streams. A Stop never calls this.
  *
+ * A refused end leaves the session and its claims active, so it warns with
+ * {@link SESSION_NOT_ENDED}, the failed step and its fix (T15648).
+ *
  * @param warn - Receives a diagnostic line (failed or overrunning session end).
  * @param waitMs - Longest wait (tests shorten it).
- * @returns Resolves on exit or at the deadline; never rejects.
+ * @returns Whether the session ended (or there was none); false when it was
+ *   refused or is still running at the deadline. Never rejects.
  */
-export function sessionEndHook(
+export async function sessionEndHook(
   warn: (line: string) => void,
   waitMs: number = SESSION_END_WAIT_MS,
-): Promise<void> {
+): Promise<boolean> {
   const cli = process.argv[1];
-  return runBounded(
+  let dir: string | null = null;
+  let fd: number | 'ignore' = 'ignore';
+  let release: (dir: string) => void = () => {};
+  try {
+    const scratch = await import('@cleocode/core/paths.js');
+    dir = scratch.allocateScratch({ owner: 'hook/session-end', purpose: 'answer' });
+    fd = openSync(join(dir, 'answer.json'), 'w', 0o600);
+    release = scratch.releaseScratch;
+  } catch {
+    // Without the answer the warning still names the exit code.
+  }
+  const lines: string[] = [];
+  const ended = await runBounded(
     cli ? process.execPath : 'cleo',
     [...(cli ? [cli] : []), 'session', 'end', '--quiet'],
     waitMs,
     'session end',
-    warn,
+    (line) => lines.push(line),
     SESSION_END_BENIGN_EXITS,
+    fd,
   );
+  if (typeof fd === 'number') closeSync(fd);
+  if (!ended) {
+    const answer = dir === null ? '' : refusalOf(join(dir, 'answer.json'));
+    for (const line of lines) warn(line);
+    warn(
+      `[cleo hook] ${SESSION_NOT_ENDED}: ${answer || "the CLEO session may still be active and hold its claims. Check with 'cleo session list --status active', then run 'cleo session end --session <id>'."}\n`,
+    );
+  }
+  if (dir !== null) release(dir);
+  return ended;
+}
+
+/** The refusal in a `cleo session end` answer as one line with its fix, or '' when there is none. */
+function refusalOf(path: string): string {
+  try {
+    const answer = JSON.parse(readFileSync(path, 'utf8')) as HookJsonValue;
+    const error = isRecord(answer) ? answer.error : undefined;
+    if (error === undefined || !isRecord(error) || typeof error.message !== 'string') return '';
+    const fix = typeof error.fix === 'string' ? ` Fix: ${error.fix}` : '';
+    const { details } = error;
+    const active = details !== undefined && isRecord(details) && details.ended === false;
+    const state = active ? ' The CLEO session is still active and keeps its claims.' : '';
+    return `${error.message.replace(/\.$/, '')}.${state}${fix}`;
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -531,7 +585,8 @@ export const SESSION_END_BENIGN_EXITS: readonly number[] = [
  * @param label - Name used in the warning.
  * @param warn - Receives the diagnostic line.
  * @param benignExits - Non-zero exit codes that are expected and get no warning.
- * @returns Resolves on exit or at the deadline, whichever comes first.
+ * @param stdout - Descriptor that receives its stdout. @defaultValue none
+ * @returns On exit or at the deadline, whichever comes first: whether it ended with 0 or a benign exit.
  */
 export function runBounded(
   command: string,
@@ -540,36 +595,41 @@ export function runBounded(
   label: string,
   warn: (line: string) => void,
   benignExits: readonly number[] = [],
-): Promise<void> {
+  stdout: number | 'ignore' = 'ignore',
+): Promise<boolean> {
   return new Promise((done) => {
     const started = Date.now();
     let settled = false;
-    const child = spawn(command, [...args], { detached: true, stdio: 'ignore' });
+    const child = spawn(command, [...args], {
+      detached: true,
+      stdio: ['ignore', stdout, 'ignore'],
+    });
     const timer = setTimeout(() => {
       settled = true;
       child.unref();
       warn(
         `[cleo hook] ${label} still running after ${Date.now() - started} ms; left to finish in the background\n`,
       );
-      done();
+      done(false);
     }, waitMs);
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       warn(`[cleo hook] ${label} failed after ${Date.now() - started} ms: ${err.message}\n`);
-      done();
+      done(false);
     });
     child.on('exit', (code, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (code !== 0 && (code === null || !benignExits.includes(code))) {
+      const ok = code !== null && (code === 0 || benignExits.includes(code));
+      if (!ok) {
         warn(
           `[cleo hook] ${label} failed after ${Date.now() - started} ms (${signal ?? `exit ${code}`})\n`,
         );
       }
-      done();
+      done(ok);
     });
   });
 }
