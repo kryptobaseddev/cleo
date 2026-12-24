@@ -29,7 +29,7 @@ import {
   worktreeKeyFor,
 } from '../sessions/terminal-identity.js';
 import { rowToSession } from './converters.js';
-import { noteSessionStatusWritten } from './db-helpers.js';
+import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
@@ -240,7 +240,19 @@ export async function updateSession(
     if (updates.debriefJson !== undefined) updateRow.debriefJson = updates.debriefJson;
     if (updates.handoffJson !== undefined) updateRow.handoffJson = updates.handoffJson;
 
-    db.update(schema.sessions).set(updateRow).where(eq(schema.sessions.id, sessionId)).run();
+    if (updates.status === 'ended' || updates.status === 'orphaned') {
+      // Reserve the writer before reading claims. A deferred read transaction
+      // cannot wait for a competing WAL writer when upgraded to a write.
+      const release = (tx: Pick<typeof db, 'select' | 'update'>) => {
+        const stats = sessionStatsAtEnd(tx, { ...existing, ...updates });
+        if (stats?.claimsAtEnd) updateRow.statsJson = JSON.stringify(stats);
+        tx.update(schema.sessions).set(updateRow).where(eq(schema.sessions.id, sessionId)).run();
+      };
+      if (getNativeTasksDb(scope.worktreeRoot)?.isTransaction) release(db);
+      else db.transaction(release, { behavior: 'immediate' });
+    } else {
+      db.update(schema.sessions).set(updateRow).where(eq(schema.sessions.id, sessionId)).run();
+    }
     // T14133/T14151: a session that ended gives back its spawn's agent-session
     // lease, after its write commits (now, outside a transaction).
     if (updates.status !== undefined) {
@@ -481,7 +493,7 @@ export async function endSession(
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
     const session = await getSession(sessionId, scope.worktreeRoot);
-    if (!session) return null;
+    if (!session || session.status === 'ended') return session;
 
     const updates: Partial<Session> = {
       status: 'ended',

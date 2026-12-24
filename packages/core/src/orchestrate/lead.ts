@@ -38,7 +38,6 @@ import type { SigningBrokerServerHandle } from '../identity/signing-broker.js';
 import { getCleoDir, getProjectRoot } from '../paths.js';
 import { readProjectInfoAtDirectory } from '../project-scope.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { endSession } from '../store/session-store.js';
 import {
   type AgentMbxClient,
   createAgentMbxClient,
@@ -50,6 +49,7 @@ import {
 } from './agentmbx.js';
 import { isLeadWorkerV1Enabled } from './isolation-policy.js';
 import {
+  endLeadSession,
   isLeadAlive,
   type LeadProcess,
   type LeadRecord,
@@ -452,13 +452,15 @@ export async function orchestrateLead(
     }
   };
   /** Give back what the lead held: mailbox, CLEO session (the epic claim), record, broker. */
-  const settle = async (endLeadSession: boolean): Promise<void> => {
+  const settle = async (shouldEnd: boolean): Promise<void> => {
     await closeLeadBroker();
     const held = state.record;
     if (held === null) return;
     await client.release({ cli: LEAD_PROVIDER_CLI, session: sessionId });
-    if (endLeadSession) {
-      await endSession(held.cleoSessionId, 'lead exited', root).catch(() => undefined);
+    if (shouldEnd) {
+      const ended = await endLeadSession(held.cleoSessionId, 'lead exited', root).catch(() => null);
+      // A later reaper still needs the record when the store was unavailable.
+      if (ended?.status !== 'ended') return;
     }
     removeLeadRecord(root, epicId);
   };

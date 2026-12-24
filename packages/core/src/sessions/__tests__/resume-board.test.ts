@@ -1440,6 +1440,23 @@ describe('project anchors beyond recent sessions', () => {
           [false, 'Review #430, then PR431'],
           [false, 'Compare #430 with #431'],
           [false, 'Review owner/repo#430'],
+          [false, 'Verify /owner/repo#430'],
+          [false, 'Verify /owner/repo PR #430'],
+          [false, 'Bind T4318 AC1 then merge #431'],
+          [false, 'Check #AC431'],
+          [false, 'Review PR AC431'],
+          [false, 'Verify /api/ready for AC1 then merge 431'],
+          [false, 'Check AC1 and other/repo#430'],
+          [false, 'Check /other/repo #430'],
+          [false, 'Get /repos/other/repo/pulls'],
+          [false, 'Verify /api/ready/owner/repo #430'],
+          [false, 'Verify /owner/repo/pull/430'],
+          [false, 'Verify //other/repo'],
+          [false, 'Check https://github.com/owner/repo/pull/430'],
+          [false, 'Verify /api/ready. Then merge owner/repo#430'],
+          [false, 'Verify /api/ready. Then merge #431'],
+          [false, 'Check /api/ready --repo other/repo'],
+          [false, 'Check /api/ready. Then run gh pr view -R other/repo 430'],
           [false, 'Read https://example.org/repo/pull/430'],
           [false, 'Review #430 and 3 test shards'],
           [true, 'Run gh pr list and triage'],
@@ -1520,6 +1537,22 @@ describe('project anchors beyond recent sessions', () => {
           if (!allowed) continue;
           await save(target, render(text));
           expect((await read()).handoff.success, text).toBe(true);
+        }
+      });
+
+      it.each([
+        '#430: bind T4333 verdicts, deploy, verify /api/ready.',
+        '#430: bind T4318 verdicts (AC1 met; AC2 and AC3 Refs) once PR CI is green at fe3ed439, merge, deploy, verify /api/ready.',
+      ])('T15619 keeps a local readiness check with the exact target and holds: %s', async (action) => {
+        await link();
+        await save(430, action);
+        expect((await read()).handoff).toMatchObject({
+          success: true,
+          data: { savedNextAction: action, blockers: saved.blockers },
+        });
+        for (const latest of await previews()) {
+          expect(latest?.text).toContain(action);
+          expect(latest?.reportedBlockers).toEqual(saved.blockers);
         }
       });
 
