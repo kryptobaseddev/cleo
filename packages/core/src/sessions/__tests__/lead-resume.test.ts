@@ -406,6 +406,70 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     });
   });
 
+  const stopText = (i: number) =>
+    `STOP merging lane ${i} until its independent review is recorded and CI is green.`;
+  const addStops = async (from: number, to: number) => {
+    for (let i = from; i < to; i++)
+      await captureSessionHolds(root, `ses_${i}`, { note: stopText(i) });
+  };
+
+  it('shows 45 STOPs whole on the lead board with --prs and a matching handoff (T15642)', async () => {
+    await addStops(0, 45);
+    const board = await readResumeLead(root, false, true);
+    expect(bytes(board)).toBeLessThanOrEqual(8192);
+    expect(board.directives?.current.map((d) => d.text)).toEqual(
+      Array.from({ length: 45 }, (_, i) => stopText(i)),
+    );
+    expect(board.directives).not.toHaveProperty('omitted');
+    // Every note is still on the board, so the handoff stays current and the cursor holds.
+    expect(board).toMatchObject({
+      handoffState: 'current',
+      handoff: { success: true, data: { savedNextAction: ACTION, blockers: BLOCKERS } },
+      prCheck: { state: 'live', savedQueue: 'matches' },
+      recheckCursor: expect.stringMatching(/^lead\./),
+    });
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(board.recheckCursor);
+    // Past that, notes and the handoff give way before a STOP does.
+    await addStops(45, 75);
+    const tight = await readResumeLead(root, false, true);
+    expect(bytes(tight)).toBeLessThanOrEqual(8192);
+    expect(tight.directives?.current.map((d) => d.text)).toEqual(
+      Array.from({ length: 75 }, (_, i) => stopText(i)),
+    );
+  });
+
+  it('calls the board and resume partial, with no cursor, when a STOP does not fit (T15642)', async () => {
+    await addStops(0, 45);
+    for (let i = 45; i < 70; i++)
+      await captureSessionHolds(root, `ses_${i}`, { note: `${stopText(i)} ${'x'.repeat(200)}` });
+    const board = await readResumeLead(root, false, true);
+    expect(bytes(board)).toBeLessThanOrEqual(8192);
+    const shown = board.directives?.current.length ?? 0;
+    expect(shown).toBeGreaterThan(15);
+    expect(board).toMatchObject({
+      handoffState: 'partial',
+      handoff: { success: false, error: { fix: 'cleo session directive list' } },
+      leadTransfer: { next: expect.stringContaining('directives.omitted.read') },
+      directives: { omitted: { holds: 70 - shown, read: 'cleo session directive list' } },
+      recheckCursor: null,
+    });
+    const view = await read();
+    const left = 70 - (view?.holds.length ?? 0);
+    expect(left).toBeGreaterThan(0);
+    expect(view).toMatchObject({
+      savedNextAction: ACTION,
+      status: 'partial',
+      statusReason: expect.stringContaining(`${left} STOP or HOLD did not fit`),
+      cursor: null,
+    });
+    expect(view?.omitted).toContainEqual({
+      section: 'holds',
+      count: left,
+      read: 'cleo session directive list',
+    });
+    expect(leadViewIncomplete(view!)).toEqual(expect.arrayContaining(['handoff', 'holds']));
+  });
+
   it('shows every standing directive whole until it is retired (T15642)', async () => {
     const rule = 'Ship stable releases, not only canaries.';
     const { directive } = await addLeadDirective(root, { text: rule });

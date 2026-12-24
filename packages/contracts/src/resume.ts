@@ -833,9 +833,10 @@ export interface ResumeLeadView {
   savedNextAction: string;
   /**
    * `checked`: the saved evidence still matches. `superseded`: it is held or
-   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
+   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched.
+   * `partial`: it matches, but a STOP or HOLD did not fit and `omitted` names its read. See `statusReason`.
    */
-  status: 'checked' | 'superseded' | 'unconfirmed';
+  status: 'checked' | 'partial' | 'superseded' | 'unconfirmed';
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**
@@ -1027,8 +1028,12 @@ export interface LeadDirective {
 
 /** The standing directives a lead reads first, each whole; what did not fit is counted (T15642). */
 export interface ResumeDirectives {
-  /** Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others. */
-  current: Pick<LeadDirective, 'id' | 'taskId' | 'text' | 'supersedes' | 'source' | 'sessionId'>[];
+  /**
+   * Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others.
+   * When room is short every row loses its source, then its id, before any text is left out.
+   */
+  current: (Pick<LeadDirective, 'text'> &
+    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
   /** Present when some current directives did not fit this read: how many, and what lists them. */
   omitted?: { holds: number; others: number; read: 'cleo session directive list' };
   /** Directives another one replaced. */

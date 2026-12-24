@@ -62,8 +62,11 @@ cleo session directive replace <id> "<new text>" --reason "<why>"     # the old 
 cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
 ```
 
-An `add` is never refused for size. A read without room for every directive counts the rest
-(`directives.omitted`, or `omitted[]` in `cleo resume`): run its `read` before acting. A `STOP` or `HOLD`
+An `add` is never refused for size. A read short of room drops each row's source, then its id
+(`list` has both), then the other directives, before any STOP or HOLD. It counts what is left out
+(`directives.omitted`, or `omitted[]` in `cleo resume`): run its `read` before acting. While a
+STOP or HOLD is out of sight, `handoffState` (or `status` in `cleo resume`) is not `current` or
+`checked` but `partial`, and there is no cursor. A `STOP` or `HOLD`
 line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
 
 A hold from a session that ended before directives existed is found by a scan of the newest

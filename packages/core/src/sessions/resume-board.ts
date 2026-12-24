@@ -55,6 +55,7 @@ import type {
   UnownedClaimsReport,
 } from '@cleocode/contracts';
 import type {
+  ResumeDirectives,
   ResumeLeadCheckpoint,
   ResumeLeadHolds,
   ResumeLeadOmission,
@@ -83,7 +84,6 @@ import {
 } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
-import type { readLeadPrHeads } from './resume-lead.js';
 import type { LeadHoldSource } from './resume-lead-view.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
 
@@ -758,9 +758,7 @@ async function readProjectAnchors(
   }
 }
 
-/** Room for STOPs and HOLDs on the lead board: its roots and checks need the other half. */
-const LEAD_HOLD_BYTES = 4096;
-/** The same on the full board, which may be far longer. The briefing's summary keeps the default. */
+/** Room for STOPs and HOLDs on the full board. The briefing's summary keeps the default. */
 const BOARD_HOLD_BYTES = 12_288;
 
 type SessionHoldPage = NonNullable<Awaited<ReturnType<typeof readSessionHoldPage>>>;
@@ -872,17 +870,90 @@ async function readLeadBoard(
   refresh = false,
 ) {
   await getTaskAccessor(projectRoot);
-  const { board, pages, live } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
-  const { readRecordedHolds } = await import('../store/lead-directives.js');
-  const holds = await readRecordedHolds(projectRoot)
-    .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
-    .catch(() => null);
-  return { board: withSessionHolds(board, holds), pages, live, holds };
+  const { fitDirectives, listLeadDirectives, readRecordedHolds } = await import(
+    '../store/lead-directives.js'
+  );
+  const [sources, all, holds] = await Promise.all([
+    readLeadSources(projectRoot, mbx, prs),
+    listLeadDirectives(projectRoot),
+    readRecordedHolds(projectRoot)
+      .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
+      .catch(() => null),
+  ]);
+  /** The board before any directive takes room from its notes. */
+  const plain = () => projectLeadSnapshot(projectRoot, compact, refresh, sources);
+  const project = async (fit: Parameters<typeof fitDirectives>[1]) =>
+    withSessionHolds(
+      await projectLeadSnapshot(
+        projectRoot,
+        compact,
+        refresh,
+        sources,
+        fitDirectives(all, fit),
+        fit.otherBytes === 0,
+      ),
+      holds,
+    );
+  const board = all.length
+    ? await fitLeadDirectives(project)
+    : withSessionHolds(await plain(), holds);
+  return { board, plain, pages: sources.pages, live: sources.live, holds };
+}
+
+/**
+ * The lead board that shows the most with every STOP and HOLD whole (T15642). Rows lose
+ * their source, then their id, then the other directives go, all before one hold text does.
+ * If the texts alone pass the board's limit, the newest that fit stay and the rest are counted.
+ */
+async function fitLeadDirectives(
+  project: (fit: {
+    holdBytes: number;
+    otherBytes?: number;
+    detail?: 'full' | 'id' | 'text';
+  }) => Promise<ReturnType<typeof withSessionHolds>>,
+) {
+  type Board = Awaited<ReturnType<typeof project>>;
+  const all = Number.POSITIVE_INFINITY;
+  const fits = (board: Board) =>
+    Buffer.byteLength(JSON.stringify(board)) <=
+    leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+  // What each attempt leaves out, worst first.
+  const gaps = (board: Board) => [
+    board.directives?.omitted?.others ?? 0,
+    Number('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string'),
+    Number(!board.recheckCursor),
+    board.roots.filter((row) => row.withheld).length,
+    Number(board.prCheck.state === 'live' && Boolean(board.prCheck.headsOmitted)),
+  ];
+  let best: { board: Board; gaps: number[] } | undefined;
+  for (const detail of ['full', 'id', 'text'] as const) {
+    const board = await project({ holdBytes: all, detail });
+    if (!fits(board)) continue;
+    const found = gaps(board);
+    const order = best?.gaps.map((gap, i) => (found[i] ?? 0) - gap).find((gap) => gap !== 0) ?? 0;
+    if (!best || order < 0) best = { board, gaps: found };
+    if (found.every((gap) => gap === 0)) break;
+  }
+  if (best) return best.board;
+  const bare = { otherBytes: 0, detail: 'text' as const };
+  let board = await project({ ...bare, holdBytes: all });
+  if (fits(board)) return board;
+  let [low, high] = [0, 8192];
+  board = await project({ ...bare, holdBytes: low });
+  while (high - low > 16) {
+    const middle = (low + high) >> 1;
+    const next = await project({ ...bare, holdBytes: middle });
+    if (fits(next)) [low, board] = [middle, next];
+    else high = middle;
+  }
+  return board;
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
 function withSessionHolds(
-  board: Awaited<ReturnType<typeof readLeadSnapshot>>['board'],
+  board: Awaited<ReturnType<typeof projectLeadSnapshot>>,
   page: SessionHoldPage | null,
 ) {
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
@@ -937,6 +1008,12 @@ function withSessionHolds(
   // Never clip a blocker or displace a root to fit optional session history.
   return {
     ...board,
+    // The action is not current while a session's hold is out of sight.
+    ...(page?.holds.length &&
+      board.handoffState === 'current' && {
+        handoffState: 'partial' as const,
+        leadTransfer: { ...board.leadTransfer, next: 'Run recentSessionHolds first.' },
+      }),
     guidance: undefined,
     recentSessionHolds: recovery,
     ...(page?.unscannedSessions && { unscannedSessions: page.unscannedSessions }),
@@ -951,42 +1028,15 @@ function leadByteLimit(age?: number | null) {
   return 8192 - (age == null ? 0 : 24 - String(age).length);
 }
 
-/** Read the declared roots, the incumbent and the PR queue once, then project them. */
-async function readLeadSnapshot(
-  projectRoot: string,
-  mbx: boolean,
-  prs: boolean,
-  compact: boolean,
-  refresh: boolean,
-) {
+/** Read the declared roots, the incumbent and the PR queue once. */
+async function readLeadSources(projectRoot: string, mbx: boolean, prs: boolean) {
   const pages = new Map<string, LeadPage | null>();
-  const sources: { live?: Awaited<ReturnType<typeof readLeadPrHeads>> } = {};
-  const board = await projectLeadSnapshot(projectRoot, mbx, prs, compact, refresh, pages, sources);
-  return { board, pages, live: sources.live };
-}
-
-async function projectLeadSnapshot(
-  projectRoot: string,
-  mbx: boolean,
-  prs: boolean,
-  compact: boolean,
-  refresh: boolean,
-  pages: Map<string, LeadPage | null>,
-  sources: { live?: Awaited<ReturnType<typeof readLeadPrHeads>> },
-) {
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
-  const { engineError } = await import('@cleocode/contracts/engine-result.js');
-  const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads, leadActionNumber } =
-    await import('./resume-lead.js');
-  const { readResumeDirectives } = await import('../store/lead-directives.js');
+  const { observeLead, readLeadPrHeads, leadActionNumber } = await import('./resume-lead.js');
   const found: { holds?: ResumeLeadHolds } = {};
-  const [a, directives] = await Promise.all([
-    readProjectAnchors(projectRoot, db, now, pages, found),
-    readResumeDirectives(projectRoot, LEAD_HOLD_BYTES),
-  ]);
-  const { holds } = found;
+  const a = await readProjectAnchors(projectRoot, db, now, pages, found);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const lead = continuation ? pages.get(continuation) : undefined;
@@ -995,7 +1045,38 @@ async function projectLeadSnapshot(
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
     prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
   ]);
-  sources.live = live;
+  return {
+    pages,
+    db,
+    now,
+    projectId,
+    a,
+    holds: found.holds,
+    continuation,
+    target,
+    observation,
+    live,
+  };
+}
+
+/**
+ * Project the lead board from one read of its sources, so it can be tried at several sizes.
+ *
+ * @param directives - The standing directives this attempt shows.
+ * @param lean - Drop optional titles and guidance: hold texts need the room.
+ */
+async function projectLeadSnapshot(
+  projectRoot: string,
+  compact: boolean,
+  refresh: boolean,
+  sources: Awaited<ReturnType<typeof readLeadSources>>,
+  directives?: ResumeDirectives,
+  lean = false,
+) {
+  const { pages, db, now, projectId, a, holds, continuation, target, observation, live } = sources;
+  const { engineError } = await import('@cleocode/contracts/engine-result.js');
+  const { compareLeadQueue, readLeadHandoff } = await import('./resume-lead.js');
+  const unseen = directives?.omitted?.holds ?? 0;
   const unchecked =
     observation.state === 'skipped' ||
     (observation.state === 'unknown' && observation.reason === 'disabled');
@@ -1036,7 +1117,7 @@ async function projectLeadSnapshot(
       {
         id,
         status: r.status,
-        title: r.task?.title.slice(0, 72),
+        title: lean ? undefined : r.task?.title.slice(0, 72),
         ...(page === null && { unreadable: true as const }),
         ...(page
           ? {
@@ -1084,7 +1165,9 @@ async function projectLeadSnapshot(
           : 'You cannot assume the lead role from this read. The incumbent is unconfirmed.',
       next: holds
         ? 'Held. Quote and obey holds.notes first. The saved action is drifted: never follow it.'
-        : 'Unverified. See roots[].note.',
+        : unseen
+          ? 'Partial. Run directives.omitted.read and obey every STOP or HOLD first.'
+          : 'Unverified. See roots[].note.',
       reviewHoldsOn: undefined as string[] | undefined,
     },
     // Part of the base projection, so an oversized note is withheld before a directive is.
@@ -1093,17 +1176,29 @@ async function projectLeadSnapshot(
     // @sync-invariant none:local-only An incomplete passive read has no action to retain.
     handoff: engineError<ResumeLeadCheckpoint>(
       'E_VALIDATION',
-      holds ? 'Held by a STOP or HOLD note.' : 'Incomplete evidence.',
+      holds
+        ? 'Held by a STOP or HOLD note.'
+        : unseen
+          ? `${unseen} STOP or HOLD did not fit.`
+          : 'Incomplete evidence.',
       {
         fix: holds
           ? 'Resolve every hold, then save a new checkpoint or use --retire-handoff.'
-          : history
-            ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
-            : 'Refresh and verify all lead sources.',
+          : unseen
+            ? 'cleo session directive list'
+            : history
+              ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
+              : 'Refresh and verify all lead sources.',
       },
     ),
     // The saved action still shows when its evidence changed. Verify it before acting.
-    handoffState: (holds && 'held') as 'current' | 'drifted' | 'held' | undefined,
+    // `partial`: a STOP or HOLD is out of sight, so the action cannot be current.
+    handoffState: (holds ? 'held' : unseen ? 'partial' : undefined) as
+      | 'current'
+      | 'drifted'
+      | 'held'
+      | 'partial'
+      | undefined,
     projectId,
     anchors: a.status,
     source: a.source?.status,
@@ -1115,8 +1210,9 @@ async function projectLeadSnapshot(
     // A PR's live state never validates the instruction or grants transfer.
     actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
     recheckCursor: null as string | null,
-    guidance:
-      'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.',
+    guidance: lean
+      ? undefined
+      : 'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.',
     next: 'cleo session board',
     mcp: 'cleo_session_board',
     withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote. Refresh if total changes.',
@@ -1176,11 +1272,7 @@ async function projectLeadSnapshot(
       if (fitNotes()) return;
     }
   };
-  // Root and hold selectors come first. The directives that give way are counted.
-  if (!fitNotes() && directives) {
-    result.directives = await readResumeDirectives(projectRoot);
-    fitNotes();
-  }
+  fitNotes();
   for (const row of roots) {
     if (!row.withheld || (history && row === roots[0])) continue;
     const page = pages.get(row.id);
@@ -1201,7 +1293,7 @@ async function projectLeadSnapshot(
       result.leadTransfer.reviewHoldsOn = review.map((row) => row.id);
       if (!fitNotes()) {
         result.leadTransfer.reviewHoldsOn = undefined;
-        if (!holds) result.leadTransfer.next = 'Review all roots for holds.';
+        if (!holds && !unseen) result.leadTransfer.next = 'Review all roots for holds.';
       }
     }
     return result;
@@ -1221,6 +1313,8 @@ async function projectLeadSnapshot(
   };
   // An unavailable live listing must never fall back to a local-only cursor.
   if (live === null) return incomplete();
+  // Nor may a board that left a STOP or HOLD out offer a current action or a cursor.
+  if (unseen) return listIfFits(incomplete());
   // Only a digest of the evidence travels in the cursor. No server-side cache.
   if (
     !projectId ||
@@ -1677,7 +1771,10 @@ async function leadResumeView(
   notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
-  const { board, pages, live } = read;
+  const { pages, live } = read;
+  // This view carries the directives itself, so their size on the board never decides
+  // whether the saved action still matches.
+  const board = await read.plain();
   const { continuation, prCheck, handoff } = board;
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
@@ -1891,7 +1988,7 @@ async function leadResumeView(
       }),
     workers: { recorded: workers, read: 'cleo session board --workers' },
     omitted: [...unshown, ...fromSessions.omitted],
-    cursor: board.recheckCursor,
+    cursor: read.board.recheckCursor,
     more: {
       // The flags the cursor was bound to.
       lead: `cleo session board --lead${prs ? ' --prs' : ''} --no-mbx`,
