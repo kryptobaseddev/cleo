@@ -1578,6 +1578,51 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
+      it('T15627 uses a complete listing only when the root has no declared queue', async () => {
+        const train = await import('../../tasks/merge-train.js');
+        const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
+        const listing = (revision: string, more = false) =>
+          JSON.stringify({
+            data: {
+              repository: {
+                id: 'repo',
+                p430: { number: 430, state: 'OPEN' },
+                pullRequests: {
+                  totalCount: 1,
+                  pageInfo: { hasNextPage: more },
+                  nodes: [{ number: 430, headRefOid: revision }],
+                },
+              },
+            },
+          });
+        try {
+          await link();
+          await save();
+          expect(gh).not.toHaveBeenCalled();
+          note('T9002', 'Separate hold');
+          for (const incomplete of ['offline', 'malformed', 'partial']) {
+            if (incomplete !== 'offline')
+              gh.mockResolvedValueOnce(incomplete === 'partial' ? listing(head, true) : '{}');
+            const { task } = await save();
+            expect(task.notes?.at(-1)).not.toContain('headsDigest');
+            gh.mockResolvedValueOnce(listing(head));
+            const board = await readResumeLead(root, false, true);
+            expect(board.prCheck).toMatchObject({ state: 'live', savedQueue: 'unknown' });
+            expect(board.leadTransfer.authorized).toBe(false);
+          }
+          gh.mockResolvedValueOnce(listing('f'.repeat(40)));
+          await expect(save()).rejects.toThrow('no longer open');
+          gh.mockResolvedValueOnce(listing(head));
+          await save();
+          gh.mockResolvedValueOnce(listing(head).replace('"repo"', '"another-repo"'));
+          const wrongRepo = await readResumeLead(root, false, true);
+          expect(wrongRepo.prCheck).toMatchObject({ savedQueue: 'differs' });
+          expect(wrongRepo.handoff.success).toBe(false);
+        } finally {
+          gh.mockRestore();
+        }
+      });
+
       it('T15502 rechecks the receipt even if the saved queue still matches', async () => {
         await link();
         await save();
