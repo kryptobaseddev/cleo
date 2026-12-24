@@ -81,6 +81,11 @@ export function currentWriteActorAgent(): string | undefined {
   return actorScope.getStore()?.agent;
 }
 
+/** Session of the dispatched writer, absent on a replay or unbound operation. */
+export function currentWriteActorSession(): string | undefined {
+  return actorScope.getStore()?.session;
+}
+
 /**
  * Resolve the actor an audit row records (T14869).
  *

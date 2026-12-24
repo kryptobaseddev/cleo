@@ -9,13 +9,19 @@
  * @epic T15641
  */
 
+import { hash } from 'node:crypto';
 import type { LeadDirective, ResumeDirectives } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { asc, eq } from 'drizzle-orm';
+import { asc, count, eq, gt, inArray } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
+import { redactContent } from '../memory/redaction.js';
 import { isSessionHold } from '../sessions/handoff.js';
-import { getDb } from './sqlite.js';
+import { checkpointInstructions } from '../sessions/resume-lead.js';
+import { safeParseJson } from './parsers.js';
+import { mintedRowUid, parseStoreTimestamp } from './row-identity.js';
+import { getDb, getNativeTasksDb } from './sqlite.js';
+import { currentWriteActorSession, resolveAuditActor } from './sync/write-actor.js';
 import * as schema from './tasks-schema.js';
 
 /** Bytes the current directives may take on the lead board. Enforced when one is added, never when read. */
@@ -31,7 +37,13 @@ interface Author {
   agent: string | null;
 }
 
-function body(row: Row): { text?: string; reason?: string; source?: string } {
+type Body = Partial<
+  Pick<LeadDirective, 'text' | 'reason' | 'source' | 'beforeNote' | 'recovered'>
+> & {
+  noteDigest?: string;
+};
+
+function body(row: Row): Body {
   try {
     const value: unknown = JSON.parse(row.bodyJson);
     if (typeof value === 'object' && value !== null) return value;
@@ -41,20 +53,30 @@ function body(row: Row): { text?: string; reason?: string; source?: string } {
   return {};
 }
 
-function readAll(db: Reader): LeadDirective[] {
+function readAll(db: Reader, closed?: Set<string>): LeadDirective[] {
   const rows = db
     .select()
     .from(schema.leadRecords)
     .orderBy(asc(schema.leadRecords.createdAt), asc(schema.leadRecords.id))
     .all();
+  const successors = new Map<string, Row[]>();
+  for (const row of rows) {
+    if (!row.supersedes) continue;
+    const list = successors.get(row.supersedes) ?? [];
+    list.push(row);
+    successors.set(row.supersedes, list);
+  }
   return rows
     .filter((row) => row.kind === 'directive')
     .map((row) => {
-      const { text, source } = body(row);
-      const after = rows.filter((next) => next.supersedes === row.id);
+      const { text, source, beforeNote, recovered, noteDigest } = body(row);
+      const after = successors.get(row.id) ?? [];
       const replacedBy = after.filter((next) => next.kind === 'directive');
       const retired = after.some((next) => next.kind === 'retire');
       const closedAt = after[0]?.createdAt;
+      if (closedAt && source === 'task-note' && noteDigest && row.taskId) {
+        closed?.add(`${row.taskId}/${beforeNote}/${noteDigest}`);
+      }
       const reason = after.map((next) => body(next).reason).find(Boolean);
       return {
         id: row.id,
@@ -66,6 +88,7 @@ function readAll(db: Reader): LeadDirective[] {
         ...(reason && { reason }),
         ...(closedAt && { closedAt }),
         ...(source === 'session-end' && { source }),
+        ...(source === 'task-note' && { source, beforeNote, ...(recovered && { recovered }) }),
         sessionId: row.sessionId,
         agent: row.agent,
         createdAt: row.createdAt,
@@ -86,8 +109,9 @@ function boardRows(all: readonly LeadDirective[]): ResumeDirectives['current'] {
     }));
 }
 
+const standing = (d: LeadDirective) => d.source !== 'task-note';
 const bytes = (all: readonly LeadDirective[]): number =>
-  Buffer.byteLength(JSON.stringify(boardRows(all)));
+  Buffer.byteLength(JSON.stringify(boardRows(all.filter(standing))));
 
 /**
  * Every directive with its state, oldest first.
@@ -100,23 +124,56 @@ export async function listLeadDirectives(
   projectRoot: string,
   taskId?: string,
 ): Promise<LeadDirective[]> {
-  const all = readAll(await getDb(projectRoot));
+  const { all } = await readWithTaskHolds(projectRoot);
   return taskId === undefined ? all : all.filter((d) => d.taskId === taskId);
 }
 
 /**
- * The directives part of every lead read: each current one in full, the others counted.
+ * Current directives and a counted view of task holds.
  *
  * @param projectRoot - Project root.
+ * @param closed - Optional index of exact task notes containing closed instructions.
  * @returns The projection, or undefined when no directive was ever recorded.
  */
 export async function readResumeDirectives(
   projectRoot: string,
+  closed?: Set<string>,
 ): Promise<ResumeDirectives | undefined> {
-  const all = await listLeadDirectives(projectRoot);
-  if (!all.length) return undefined;
+  const { all, unreadable } = await readWithTaskHolds(projectRoot, closed);
+  if (!all.length && !unreadable) return undefined;
+  const current = boardRows(all.filter(standing));
+  const captured = all.filter((d) => d.source === 'task-note');
+  // An old store can contain years of holds. Never evict a standing directive
+  // or let a backfill take the space needed for the latest writer's hold.
+  const holds = boardRows(
+    captured.sort(
+      (a, b) =>
+        Number(!!b.recovered) - Number(!!a.recovered) ||
+        a.createdAt.localeCompare(b.createdAt) ||
+        (a.beforeNote ?? 0) - (b.beforeNote ?? 0),
+    ),
+  ).reverse();
+  let omitted = 0;
+  let room = DIRECTIVE_BUDGET_BYTES - Buffer.byteLength(JSON.stringify(current));
+  for (const hold of holds) {
+    const cost = Buffer.byteLength(JSON.stringify(hold)) + 1;
+    if (cost > room) {
+      omitted++;
+      continue;
+    }
+    room -= cost;
+    current.push(hold);
+  }
   return {
-    current: boardRows(all),
+    current,
+    ...((captured.length || unreadable) && {
+      taskHolds: {
+        captured: captured.length,
+        recovered: captured.filter((d) => d.recovered).length,
+        unreadable,
+        omitted,
+      },
+    }),
     superseded: all.filter((d) => d.state === 'superseded').length,
     retired: all.filter((d) => d.state === 'retired').length,
     cli: 'cleo session directive list',
@@ -166,19 +223,20 @@ function insert(
   tx: Pick<Db, 'insert'>,
   author: Author,
   row: { kind: 'directive' | 'retire'; taskId: string | null; supersedes?: string },
-  value: { text?: string; reason?: string; source?: 'session-end' },
+  value: Body,
   at = Date.now(),
+  occurrence?: string,
 ): string {
-  const id = uuidv7();
-  tx.insert(schema.leadRecords)
-    .values({
-      ...row,
-      ...author,
-      id,
-      bodyJson: JSON.stringify(value),
-      createdAt: new Date(at).toISOString(),
-    })
-    .run();
+  const id = occurrence ?? uuidv7();
+  const write = tx.insert(schema.leadRecords).values({
+    ...row,
+    ...author,
+    id,
+    bodyJson: JSON.stringify(value),
+    createdAt: new Date(at).toISOString(),
+  });
+  if (occurrence) write.onConflictDoNothing({ target: schema.leadRecords.id }).run();
+  else write.run();
   return id;
 }
 
@@ -343,6 +401,160 @@ export function sessionHolds(
   return [...new Set([...found, ...kept].map((text) => text.trim()))];
 }
 
+type NoteWriter = Pick<Db, 'insert' | 'delete' | 'select'>;
+const noteColumns = {
+  id: schema.tasks.id,
+  uid: schema.tasks.uid,
+  createdAt: schema.tasks.createdAt,
+  updatedAt: schema.tasks.updatedAt,
+  notesJson: schema.tasks.notesJson,
+};
+
+/** Extract only committed source bytes, keeping malformed histories pending for repair. */
+function extractTaskHolds(
+  tx: NoteWriter,
+  task: Pick<typeof schema.tasks.$inferSelect, keyof typeof noteColumns>,
+  previous?: string | null,
+): boolean {
+  let notes: unknown;
+  try {
+    notes = JSON.parse(task.notesJson ?? '[]');
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(notes)) return false;
+  // An older writer may have left an unprocessed prefix. Never credit the
+  // current agent with a STOP they merely carried forward.
+  const prior = safeParseJson<readonly string[]>(previous);
+  const seen = new Map<string, number>();
+  let complete = true;
+  for (const [i, note] of notes.entries()) {
+    const recovered = previous === undefined || (Array.isArray(prior) && prior[i] === note);
+    if (typeof note !== 'string') {
+      complete = false;
+      continue;
+    }
+    const stamp = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: /.exec(note);
+    const text = stamp ? note.slice(stamp[0].length) : note;
+    const instructions = checkpointInstructions(text) ?? [text];
+    const holds = new Set(instructions.flatMap((item) => sessionHolds(item)));
+    if (!holds.size) continue;
+    // Identity follows the task across renumbering and the occurrence across
+    // edits to unrelated notes. An exact repeat after retirement is a new hold.
+    const owner = task.uid ?? mintedRowUid('project', 'tasks_tasks', [task.id], task.createdAt);
+    const repeat = seen.get(note) ?? 0;
+    seen.set(note, repeat + 1);
+    const date = stamp?.[1]
+      ? Date.parse(stamp[1].replace(' ', 'T') + 'Z')
+      : Date.parse(task.updatedAt ?? task.createdAt);
+    for (const hold of holds) {
+      const id = mintedRowUid(
+        'project',
+        'tasks_lead_records',
+        ['task-note', owner, note, repeat, hold],
+        task.createdAt,
+      );
+      insert(
+        tx,
+        {
+          sessionId: recovered ? null : (currentWriteActorSession() ?? null),
+          agent: recovered ? null : resolveAuditActor(),
+        },
+        { kind: 'directive', taskId: task.id },
+        {
+          source: 'task-note',
+          text: redactContent(hold).content,
+          beforeNote: i + 1,
+          recovered,
+          noteDigest: hash('sha256', note, 'base64url'),
+        },
+        Number.isFinite(date) ? date : 0,
+        id,
+      );
+    }
+  }
+  return complete;
+}
+
+/** Capture the stored task history under the task writer's transaction, including claim-only updates. */
+export function captureTaskHolds(
+  tx: NoteWriter,
+  taskId: string,
+  previous: string | null = null,
+  birth?: string,
+): void {
+  const pending = schema.pendingNoteHolds;
+  const task = tx.select(noteColumns).from(schema.tasks).where(eq(schema.tasks.id, taskId)).get();
+  // Overwrite imports re-key after upsert. Use the replacement birth now,
+  // so the next append cannot recreate a hold under the new task identity.
+  const priorBirth = parseStoreTimestamp(birth);
+  if (
+    task &&
+    birth &&
+    (priorBirth === null || priorBirth !== parseStoreTimestamp(task.createdAt))
+  ) {
+    task.uid = null;
+    previous = null;
+  }
+  if (task && extractTaskHolds(tx, task, previous)) {
+    tx.delete(pending).where(eq(pending.taskId, taskId)).run();
+  }
+}
+
+/** The steady-state read probes an empty index. Only upgrades and bypassed writers need catch-up. */
+async function readWithTaskHolds(projectRoot: string, closed?: Set<string>) {
+  const db = await getDb(projectRoot);
+  const pending = schema.pendingNoteHolds;
+  const native = getNativeTasksDb(projectRoot);
+  // A table rebuild can drop derived triggers. Restore and reseed from the
+  // same idempotent migration before trusting an empty queue.
+  const missingTriggers =
+    native &&
+    native
+      .prepare(
+        "SELECT count(*) AS n FROM sqlite_master WHERE type='trigger' AND name IN ('tasks_note_holds_ai','tasks_note_holds_au')",
+      )
+      .get()?.['n'] !== 2;
+  const backlog = () => db.select({ n: count() }).from(pending).get()?.n ?? 0;
+  if (!missingTriggers && !backlog()) return { all: readAll(db, closed), unreadable: 0 };
+  const { getTaskAccessor } = await import('./data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  if (missingTriggers) {
+    const { resolveCorePackageMigrationsFolder } = await import('./resolve-migrations-folder.js');
+    const { readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const path = join(
+      resolveCorePackageMigrationsFolder('drizzle-cleo-project'),
+      '20261224110000_t15688-pending-note-holds',
+      'migration.sql',
+    );
+    const sql = readFileSync(path, 'utf8');
+    await accessor.transaction(async () => native.exec(sql));
+  }
+  const total = backlog();
+  let after: string | undefined;
+  // A large upgrade must not monopolize the writer lock or chase concurrent
+  // changes forever. Leave unreadable rows queued and count every residual id.
+  for (let left = total; left > 0; left -= 100) {
+    const last: string | undefined = await accessor.transaction(async () => {
+      const page = db
+        .select(noteColumns)
+        .from(pending)
+        .innerJoin(schema.tasks, eq(schema.tasks.id, pending.taskId))
+        .where(after === undefined ? undefined : gt(pending.taskId, after))
+        .orderBy(asc(pending.taskId))
+        .limit(Math.min(100, left))
+        .all();
+      const done = page.filter((task) => extractTaskHolds(db, task)).map((task) => task.id);
+      if (done.length) db.delete(pending).where(inArray(pending.taskId, done)).run();
+      return page.at(-1)?.id;
+    });
+    if (last === undefined) break;
+    after = last;
+  }
+  return { all: readAll(db, closed), unreadable: total ? backlog() : 0 };
+}
+
 /** Stands in for a hold that does not fit the budget. */
 const holdPointer = (sessionId: string): string =>
   `STOP or HOLD written at the end of session ${sessionId}, too long to repeat here. Read it before acting: cleo session show ${sessionId} --include debrief`;
@@ -358,8 +570,7 @@ const holdPointer = (sessionId: string): string =>
 export async function readRecordedHolds(
   projectRoot: string,
 ): Promise<(session: { id: string; endedAt: string }, text: string, item: boolean) => boolean> {
-  const { redactContent } = await import('../memory/redaction.js');
-  const all = await listLeadDirectives(projectRoot);
+  const all = readAll(await getDb(projectRoot)).filter(standing);
   return (session, text, item) => {
     const holds = item ? sessionHolds(null, [text]) : sessionHolds(text);
     return (
@@ -412,7 +623,6 @@ export async function captureSessionHolds(
         ],
   );
   if (!holds.length) return [];
-  const { redactContent } = await import('../memory/redaction.js');
   const root = await defaultRoot(projectRoot);
   const db = await getDb(projectRoot);
   return db.transaction(
@@ -436,7 +646,12 @@ export async function captureSessionHolds(
         const text = room ? whole : pointer;
         // A retired capture stays retired when the same end is retried.
         if (
-          all.some((d) => d.text === text && (d.state === 'current' || d.sessionId === sessionId))
+          all.some(
+            (d) =>
+              standing(d) &&
+              d.text === text &&
+              (d.state === 'current' || d.sessionId === sessionId),
+          )
         )
           return [];
         // One instant each keeps the written order: ids made in the same millisecond do not sort.

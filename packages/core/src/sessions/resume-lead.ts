@@ -72,6 +72,15 @@ function noteValue(note?: string): unknown {
   }
 }
 
+/** Read the authored parts of a checkpoint without inferring an action or closing a prior hold. */
+export function checkpointInstructions(note: string): string[] | undefined {
+  if (!note.includes('"leadHandoff"')) return;
+  const parsed = continuationNote.safeParse(noteValue(note));
+  if (!parsed.success) return;
+  const { savedNextAction, blockers } = parsed.data.leadHandoff;
+  return [savedNextAction, ...blockers];
+}
+
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
 function checkpointDigest(
   action: ResumeLeadCheckpoint,

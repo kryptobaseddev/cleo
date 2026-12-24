@@ -691,6 +691,8 @@ describe('Gate A: two-tier policy', () => {
    */
   const RECOMPUTED_BRAIN = new Set(['brain_memory_trees']);
   const derivedAllowed = (t: string) =>
+    // T15688: the pending index can be reseeded from notes without duplicating or reviving any hold.
+    t === 'tasks_pending_note_holds' ||
     NEXUS_CODE_GRAPH.has(t) ||
     RECOMPUTED_BRAIN.has(t) ||
     AGENT_REGISTRY_JUNCTIONS.has(t) ||

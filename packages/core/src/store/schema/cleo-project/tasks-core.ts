@@ -558,6 +558,13 @@ export const taskV1Outbox = sqliteTable(
   ],
 );
 
+/** Task histories awaiting capture after upgrade, replay or a legacy write (T15688). */
+export const pendingNoteHolds = sqliteTable('tasks_pending_note_holds', {
+  taskId: text('task_id')
+    .primaryKey()
+    .references(() => tasksTasks.id, { onDelete: 'cascade' }),
+});
+
 /**
  * `tasks_lead_records` — append-only lead intent (T15642). A row is never updated:
  * a replacement or a retirement is a new row naming the one it `supersedes`.

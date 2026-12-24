@@ -847,8 +847,12 @@ export interface LeadDirective {
   closedAt?: string;
   /** Why it was replaced or retired, when recorded. */
   reason?: string;
-  /** Set when CLEO captured it from a STOP or HOLD written only at session end. */
-  source?: 'session-end';
+  /** Set when CLEO captured a STOP or HOLD automatically. */
+  source?: 'session-end' | 'task-note';
+  /** One-based position in the task's history when captured. */
+  beforeNote?: number;
+  /** Captured by replaying a history instead of during the original write. */
+  recovered?: boolean;
   /** Session that wrote it. */
   sessionId: string | null;
   /** Agent that wrote it. */
@@ -857,10 +861,24 @@ export interface LeadDirective {
   createdAt: string;
 }
 
-/** The standing directives a lead reads first: every current one in full, the rest counted (T15642). */
+/** Lead visibility into durable task-note holds and recovery gaps. */
+export interface TaskHoldCoverage {
+  /** Captured task-note holds, including explicit retirements. */
+  captured: number;
+  /** Captures recovered on read, counted across restarts. */
+  recovered: number;
+  /** Histories that still need repair before coverage can be established. */
+  unreadable: number;
+  /** Current task holds available in the full listing instead of this view. */
+  omitted: number;
+}
+
+/** Standing directives in full, with a bounded view of automatic task holds. */
 export interface ResumeDirectives {
-  /** Current directives, oldest first. Never trimmed for a size budget. */
+  /** Standing directives first, then whole task holds, newest first. */
   current: Pick<LeadDirective, 'id' | 'taskId' | 'text' | 'supersedes' | 'source' | 'sessionId'>[];
+  /** Coverage of automatic task-note extraction when holds or unreadable notes exist. */
+  taskHolds?: TaskHoldCoverage;
   /** Directives another one replaced. */
   superseded: number;
   /** Directives withdrawn. */

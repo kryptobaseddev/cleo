@@ -397,6 +397,7 @@ async function runMigrationDataImport(
   // order inside the JSON files never fails a foreign key. A reference to a
   // row the import does not hold is dropped with a warning naming it.
   const refs = importReferences(cleoDir, result);
+  const { captureTaskHolds } = await import('./lead-directives.js');
   const pendingEdges: DependencyEdge[] = [];
   native.exec('BEGIN IMMEDIATE');
   native.exec('PRAGMA defer_foreign_keys = ON');
@@ -617,6 +618,7 @@ async function runMigrationDataImport(
           }
           result.tasksImported++;
         }
+        if (task.notes?.length) captureTaskHolds(db, task.id);
         if ((i + 1) % 100 === 0 || i === ordered.length - 1) {
           logger?.logImportProgress(
             'import',

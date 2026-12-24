@@ -89,6 +89,7 @@ import type {
 import type { ArchiveFields } from './db-helpers.js';
 import {
   batchUpdateDependencies,
+  captureWrittenNotes,
   dropEndedSessionLeases,
   flushEndedSessionLeases,
   insertNewTask,
@@ -3030,6 +3031,7 @@ async function createOwnedSqliteDataAccessor(
           .select({
             updatedAt: schema.tasks.updatedAt,
             createdAt: schema.tasks.createdAt,
+            ...(fields.notesJson !== undefined && { notesJson: schema.tasks.notesJson }),
             ...CLAIM_COLUMNS,
           })
           .from(schema.tasks)
@@ -3132,6 +3134,7 @@ async function createOwnedSqliteDataAccessor(
           const { markTaskV1LedgerApplied } = await import('./task-operation-results.js');
           markTaskV1LedgerApplied(nativeDb);
         }
+        await captureWrittenNotes(db, taskId, fields.notesJson, current.notesJson);
         if (fields.labelsJson !== undefined) {
           await updateTaskLabels(db, taskId, parseLabels(fields.labelsJson));
         }
