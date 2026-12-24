@@ -472,6 +472,106 @@ export interface DecisionWriteStep {
   run: (id: string) => void;
 }
 
+/** One decision row's supersede-link correction (T15660). */
+export interface DecisionSupersedeLinkRepair {
+  /** Decision row to correct. */
+  decisionId: string;
+  /** Clear `superseded_by`, which makes the decision current again. */
+  clearSupersededBy: boolean;
+  /** New `supersedes` value; omit to leave the column alone. */
+  supersedes?: string | null;
+}
+
+/** Captured decision supersede fields for exact rollback restoration (T15660). */
+export interface DecisionSupersedeSnapshot {
+  /** Decision identifier. */
+  id: string;
+  /** Previous `invalid_at` timestamp. */
+  invalid_at: string | null;
+  /** Previous `superseded_by` pointer. */
+  superseded_by: string | null;
+  /** Previous `supersedes` pointer. */
+  supersedes: string | null;
+  /** Previous `confirmation_state` value. */
+  confirmation_state: string;
+  /** Previous `outcome`; absent when the repair did not write it. */
+  outcome?: string | null;
+}
+
+/**
+ * Correct decision supersede links inside one savepoint without modifying
+ * decision text, rationale, or `updated_at` (T15660).
+ *
+ * Clearing `superseded_by` also clears `invalid_at` and undoes the markers a
+ * supersede wrote: `outcome` returns from `'superseded'` to the `'pending'`
+ * default, and a `'superseded'` confirmation state returns to `'proposed'`,
+ * since the store cannot prove an earlier acceptance.
+ *
+ * @param nativeDb - Project database handle holding `main.brain_decisions`.
+ * @param repairs - Validated link corrections, at most one per decision.
+ * @example
+ * ```ts
+ * repairDecisionSupersedeLinksNative(nativeDb, [{ decisionId: 'D11208', clearSupersededBy: true }]);
+ * ```
+ */
+export function repairDecisionSupersedeLinksNative(
+  nativeDb: DatabaseSync,
+  repairs: readonly DecisionSupersedeLinkRepair[],
+): void {
+  const clear = nativeDb.prepare(
+    `UPDATE main.brain_decisions
+     SET superseded_by = NULL,
+         invalid_at = NULL,
+         outcome = CASE WHEN outcome = 'superseded' THEN 'pending' ELSE outcome END,
+         confirmation_state = CASE WHEN confirmation_state = 'superseded' THEN 'proposed' ELSE confirmation_state END
+     WHERE id = ?`,
+  );
+  const point = nativeDb.prepare('UPDATE main.brain_decisions SET supersedes = ? WHERE id = ?');
+  inSavepoint(nativeDb, 'decision_supersede_link_repair', () => {
+    for (const repair of repairs) {
+      if (repair.clearSupersededBy) clear.run(repair.decisionId);
+      if (repair.supersedes !== undefined) point.run(repair.supersedes, repair.decisionId);
+    }
+  });
+}
+
+/**
+ * Restore captured decision supersede columns inside one savepoint (T15660).
+ *
+ * `outcome` is put back only where the repair changed it and nothing has
+ * recorded a real outcome since.
+ *
+ * @param nativeDb - Project database handle holding `main.brain_decisions`.
+ * @param snapshots - Prior decision column images captured before mutation.
+ * @example
+ * ```ts
+ * restoreDecisionSupersedeSnapshotsNative(nativeDb, snapshots);
+ * ```
+ */
+export function restoreDecisionSupersedeSnapshotsNative(
+  nativeDb: DatabaseSync,
+  snapshots: readonly DecisionSupersedeSnapshot[],
+): void {
+  const restore = nativeDb.prepare(
+    `UPDATE main.brain_decisions
+     SET invalid_at = ?, superseded_by = ?, supersedes = ?, confirmation_state = ?,
+         outcome = CASE WHEN ? = 'superseded' AND outcome = 'pending' THEN 'superseded' ELSE outcome END
+     WHERE id = ?`,
+  );
+  inSavepoint(nativeDb, 'decision_supersede_restore', () => {
+    for (const row of snapshots) {
+      restore.run(
+        row.invalid_at,
+        row.superseded_by,
+        row.supersedes,
+        row.confirmation_state,
+        row.outcome ?? null,
+        row.id,
+      );
+    }
+  });
+}
+
 /** Tables the contradiction detector penalises (T13060). */
 export const CONTRADICTION_PENALTY_TABLES = [
   'brain_observations',

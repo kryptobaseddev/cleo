@@ -340,7 +340,9 @@ describe('doctor knowledge executable dispatch', () => {
   it('refuses rollback after conflicting affected-row changes and preserves the committed receipt', () => {
     const repaired = invoke(['--fix', '--actor', 'cli-test']);
     expect(repaired.status, repaired.stderr + repaired.stdout).toBe(0);
-    const receipt = JSON.parse(repaired.stdout).data;
+    const { receipts } = JSON.parse(repaired.stdout).data;
+    expect(receipts).toHaveLength(1);
+    const [receipt] = receipts;
     expect(receipt.state).toBe('repaired');
     getBrainNativeDb(root)
       ?.prepare(
