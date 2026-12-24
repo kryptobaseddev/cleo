@@ -860,77 +860,44 @@ export async function observeLead(
 }
 
 /**
- * Select compact CLI output only for a live epic lead or the bound provider
- * holding this project's native lead seat. This read grants no authority.
- * An unconfirmed holder keeps the normal output.
+ * Whether `providerSession` holds this project's native lead seat, by one
+ * `agentmbx lead state` call. This read grants no authority.
+ *
+ * @param root - Project root.
+ * @param origin - Harness that exported the provider session id.
+ * @param providerSession - The caller's provider session id.
+ * @returns True only for a live, authoritative, native seat held by that session.
  */
-export async function holdsLeadSeat(root: string, sessionId: string): Promise<boolean> {
-  try {
-    const { resolveBoundSession, listSessionBindingKeys } = await import(
-      '../store/session-store.js'
-    );
-    const bound = await resolveBoundSession(root, undefined, { readOnly: true });
-    if (
-      !bound ||
-      bound.adopted ||
-      bound.session.id !== sessionId ||
-      bound.session.status !== 'active'
-    )
-      return false;
-
-    const { hasLeadRecords } = await import('../orchestrate/lead-records-dir.js');
-    if (hasLeadRecords(root)) {
-      const { listLeadRecords, isLeadAlive } = await import('../orchestrate/lead-records.js');
-      const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
-      if (record) return isLeadAlive(record);
-    }
-
-    // A child can inherit the provider's environment without holding its seat.
-    if (bound.session.spawnedBySessionId || bound.session.parentSessionId) return false;
-    // The seat check runs another program. Spare it when the session says it is not a lead: it
-    // declares another role, or declares none and works on a started task or in a task worktree.
-    const role = process.env['CLEO_AGENT_ROLE']?.trim();
-    const claimsLead = role === 'lead' || role === 'orchestrator';
-    if (!claimsLead && (role || bound.session.taskWork?.taskId)) return false;
-    const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
-    const provider = TERMINAL_KEY_SOURCES.find(
-      (s) => s.kind === 'provider' && process.env[s.envVar],
-    );
-    if (!provider) return false;
-    const id = process.env[provider.envVar];
-    if (!id) return false;
-    const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId);
-    if (!claimsLead && keys?.some((key) => key.kind === 'worktree')) return false;
-    if (!keys?.some((key) => key.kind === 'provider' && key.key === `env:${provider.envVar}=${id}`))
-      return false;
-    const project = readPortableProjectId(root);
-    if (project.status !== 'valid') return false;
-    const seen: { holder?: SeatSession } = {};
-    const seat = await observeLead(root, project.projectId, undefined, 3000, (session) => {
-      seen.holder = session;
+export async function holdsNativeSeat(
+  root: string,
+  origin: string,
+  providerSession: string,
+): Promise<boolean> {
+  const project = readPortableProjectId(root);
+  if (project.status !== 'valid') return false;
+  const seen: { holder?: SeatSession } = {};
+  const seat = await observeLead(root, project.projectId, undefined, 3000, (session) => {
+    seen.holder = session;
+  });
+  if ('reason' in seat && seat.reason === 'timeout') {
+    const { pushWarning } = await import('../output.js');
+    pushWarning({
+      // @sync-invariant none:input-shape the warning only reports a skipped output default; nothing is rejected
+      code: 'W_LEAD_SEAT_TIMEOUT',
+      message:
+        'The lead seat check (agentmbx lead state) timed out after 3 s, so this read uses the ' +
+        'normal output, not the compact lead view. Run it again for the compact view.',
     });
-    if ('reason' in seat && seat.reason === 'timeout') {
-      const { pushWarning } = await import('../output.js');
-      pushWarning({
-        // @sync-invariant none:input-shape the warning only reports a skipped output default; nothing is rejected
-        code: 'W_LEAD_SEAT_TIMEOUT',
-        message:
-          'The lead seat check (agentmbx lead state) timed out after 3 s, so this read uses the ' +
-          'normal output, not the compact lead view. Run it again for the compact view.',
-      });
-      return false;
-    }
-    if (
-      seat.state !== 'live' ||
-      !seat.head ||
-      !seat.liveness?.authoritative ||
-      seat.liveness.scope !== 'native' ||
-      seat.liveness.heartbeat_age_s === null
-    )
-      return false;
-    const { harnessOfMbxCli } = await import('../orchestrate/agentmbx.js');
-    return seen.holder?.session_id === id && harnessOfMbxCli(seen.holder.cli) === provider.origin;
-  } catch {
     return false;
   }
+  if (
+    seat.state !== 'live' ||
+    !seat.head ||
+    !seat.liveness?.authoritative ||
+    seat.liveness.scope !== 'native' ||
+    seat.liveness.heartbeat_age_s === null
+  )
+    return false;
+  const { harnessOfMbxCli } = await import('../orchestrate/agentmbx.js');
+  return seen.holder?.session_id === providerSession && harnessOfMbxCli(seen.holder.cli) === origin;
 }

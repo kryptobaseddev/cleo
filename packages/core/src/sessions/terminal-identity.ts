@@ -51,11 +51,12 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { join } from 'node:path';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
 import { boundedExecOptions, getCleoStateDir } from '@cleocode/paths';
+import { resolveCleoDir } from '../paths.js';
 import { isPidAlive } from '../store/pid-alive.js';
 import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
 
@@ -1146,4 +1147,84 @@ function resolveAnchor(
   }
   liveAnchors.set(memoKey, anchor);
   return anchor;
+}
+
+/**
+ * Directory holding a project's lead records (`<cleoDir>/leads`).
+ *
+ * @param projectRoot - Project root.
+ * @returns The directory path.
+ * @task T14363
+ */
+export function leadRecordsDir(projectRoot: string): string {
+  return join(resolveCleoDir(projectRoot), 'leads');
+}
+
+/**
+ * Whether any lead record may exist, without loading `lead-records.ts` and its
+ * reaper, AgentMBX and worktree imports (gate 39).
+ *
+ * @param projectRoot - Project root.
+ * @returns True when the lead records directory exists.
+ * @task T14363
+ */
+export function hasLeadRecords(projectRoot: string): boolean {
+  return existsSync(leadRecordsDir(projectRoot));
+}
+
+/**
+ * Whether the calling terminal is a live epic lead, or the bound provider
+ * holding this project's native lead seat. It selects the compact lead output
+ * and grants no authority; an unconfirmed holder keeps the normal output.
+ *
+ * Every bound CLI read runs this, so it lives in a module those reads already
+ * load. The seat reader and its zod schemas load only for a session that may
+ * hold the seat (gate 39).
+ *
+ * @param root - Project root.
+ * @param sessionId - CLEO session the caller claims.
+ * @returns True only for a confirmed lead.
+ * @task T15671
+ */
+export async function holdsLeadSeat(root: string, sessionId: string): Promise<boolean> {
+  try {
+    const { resolveBoundSession, listSessionBindingKeys } = await import(
+      '../store/session-store.js'
+    );
+    const bound = await resolveBoundSession(root, undefined, { readOnly: true });
+    if (
+      !bound ||
+      bound.adopted ||
+      bound.session.id !== sessionId ||
+      bound.session.status !== 'active'
+    )
+      return false;
+
+    if (hasLeadRecords(root)) {
+      const { listLeadRecords, isLeadAlive } = await import('../orchestrate/lead-records.js');
+      const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
+      if (record) return isLeadAlive(record);
+    }
+
+    // A child can inherit the provider's environment without holding its seat.
+    if (bound.session.spawnedBySessionId || bound.session.parentSessionId) return false;
+    // The seat check runs another program. Spare it when the session says it is not a lead: it
+    // declares another role, or declares none and works on a started task or in a task worktree.
+    const role = process.env['CLEO_AGENT_ROLE']?.trim();
+    const claimsLead = role === 'lead' || role === 'orchestrator';
+    if (!claimsLead && (role || bound.session.taskWork?.taskId)) return false;
+    const provider = TERMINAL_KEY_SOURCES.find(
+      (s) => s.kind === 'provider' && process.env[s.envVar],
+    );
+    const id = provider && process.env[provider.envVar];
+    if (!id) return false;
+    const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId);
+    if (!claimsLead && keys?.some((key) => key.kind === 'worktree')) return false;
+    if (!keys?.some((key) => key.kind === 'provider' && key.key === `env:${provider.envVar}=${id}`))
+      return false;
+    const { holdsNativeSeat } = await import('./resume-lead.js');
+    return await holdsNativeSeat(root, provider.origin, id);
+  } catch {
+    return false;
+  }
 }

@@ -20,7 +20,8 @@ import {
 } from '../../orchestrate/agentmbx.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { drainWarnings } from '../../output.js';
-import { holdsLeadSeat, observeLead } from '../../sessions/resume-lead.js';
+import { observeLead } from '../../sessions/resume-lead.js';
+import { holdsLeadSeat } from '../../sessions/terminal-identity.js';
 import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import {

@@ -119,7 +119,7 @@ async function leadFullView(req: DispatchRequest, op: string): Promise<string | 
   )
     return;
 
-  const { holdsLeadSeat } = await import('@cleocode/core/sessions/resume-lead');
+  const { holdsLeadSeat } = await import('@cleocode/core/sessions/terminal-identity');
   if (!(await holdsLeadSeat(getProjectRoot(), req.sessionId))) return;
   if (op === 'orchestrate.status') return 'cleo orchestrate status --all';
   const { shellQuote } = await import('@cleocode/core/lib/shell-quote');

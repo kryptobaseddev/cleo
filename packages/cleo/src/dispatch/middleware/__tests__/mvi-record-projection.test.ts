@@ -3,7 +3,7 @@
  * (T9922 / Saga T9855 / E8.3).
  */
 
-import * as lead from '@cleocode/core/sessions/resume-lead';
+import * as lead from '@cleocode/core/sessions/terminal-identity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setFieldContext } from '../../../cli/field-context.js';
 import { resetProjectionOptOut, setProjectionOptOut } from '../../../cli/projection-context.js';
