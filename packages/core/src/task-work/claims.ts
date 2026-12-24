@@ -16,6 +16,7 @@ import { execFileSync } from 'node:child_process';
 import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import { and, eq, gt, inArray, or } from 'drizzle-orm';
+import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
@@ -184,10 +185,11 @@ export interface SessionHeartbeatResult {
 /**
  * The ONE activity heartbeat a bound session's successful mutation triggers
  * (T12540 · T12502): refresh the session's `lastActivity` (throttled to once
- * per `SESSION_ACTIVITY_THROTTLE_MS`) and extend its claim leases. Both halves
- * are best-effort, cheap in the common case (an indexed read, no write lock),
- * and skip rather than wait on a contended lock; a failure of one never stops
- * the other.
+ * per `SESSION_ACTIVITY_THROTTLE_MS`), extend its claim leases, and refresh a
+ * recorded lead's crash checkpoint when its own minute throttle expires.
+ * Activity and claims are best-effort, cheap in the common case (an indexed
+ * read, no write lock), and skip rather than wait on a contended lock; a failure
+ * of one never stops the other. Checkpoint code loads only for that lead session.
  *
  * @param projectRoot - Project root.
  * @param sessionId - The session that just did work.
@@ -207,8 +209,9 @@ export async function heartbeatProjectSession(
   const activityTouched = await touchSessionActivity(sessionId, projectRoot, nowMs).catch(
     () => false,
   );
+  const accessor = await getTaskAccessor(projectRoot);
   const leasesRenewed = await renewClaimsForSession(
-    await getTaskAccessor(projectRoot),
+    accessor,
     sessionId,
     new Date(nowMs).toISOString(),
   );
@@ -243,6 +246,19 @@ export async function heartbeatProjectSession(
     }
   } catch {
     // Best-effort: without a recorded process the worker ends with its session.
+  }
+  try {
+    const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
+    const checkpointAt = checkpoint ? Date.parse(checkpoint.at) : Number.NaN;
+    if (
+      checkpoint?.sessionId === sessionId &&
+      (!Number.isFinite(checkpointAt) || nowMs - checkpointAt >= 60_000)
+    ) {
+      const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+      await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs });
+    }
+  } catch {
+    // The next mutation retries; transactional intent remains durable.
   }
   return { activityTouched, leasesRenewed };
 }

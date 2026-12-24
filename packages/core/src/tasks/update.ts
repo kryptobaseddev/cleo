@@ -27,6 +27,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
+import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -414,6 +415,7 @@ export async function updateTask(
 
   await requireActiveSession('tasks.update', cwd);
 
+  let durableCheckpoint: LeadCrashCheckpoint | null = null;
   if (checkpoint) {
     const { prepareLeadCheckpoint } = await import('../sessions/resume-board.js');
     const notes = await prepareLeadCheckpoint(resolveOrCwd(cwd), options);
@@ -427,6 +429,8 @@ export async function updateTask(
         },
       );
     }
+    const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+    durableCheckpoint = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, notes);
     options = {
       ...options,
       notes,
@@ -941,6 +945,11 @@ export async function updateTask(
           );
 
     await tx.upsertSingleTask(written);
+
+    if (durableCheckpoint) {
+      const { LEAD_CHECKPOINT_KEY } = await import('../sessions/lead-checkpoint.js');
+      await tx.setMetaValue(LEAD_CHECKPOINT_KEY, durableCheckpoint);
+    }
 
     // T13474: every gate profile change is audited in the same write.
     if (gateProfileOf(current) !== gateProfileOf(written)) {

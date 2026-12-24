@@ -1317,6 +1317,22 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
     io.writeStderr(USAGE);
     return 1;
   }
+  if (rest.includes('--refresh-lead-checkpoint')) {
+    const sessionId = io.env.CLEO_SESSION_ID;
+    if (sessionId) {
+      try {
+        const { refreshLeadCrashCheckpoint } = await import(
+          '@cleocode/core/sessions/lead-checkpoint.js'
+        );
+        await refreshLeadCrashCheckpoint(io.env.CLAUDE_PROJECT_DIR || process.cwd(), sessionId, {
+          external: true,
+        });
+      } catch {
+        // The last committed checkpoint remains available to a successor.
+      }
+    }
+    return 0;
+  }
   const deps = entry.processStopDispatchDeps(provider, io.env);
   try {
     const answer = await entry.stopDispatch(await io.readStdin(), io.env, deps);

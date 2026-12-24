@@ -72,6 +72,12 @@ function noteValue(note?: string): unknown {
   }
 }
 
+/** Parse a complete typed lead checkpoint note without reading or changing project state. */
+export function parseLeadCheckpointNote(note: string) {
+  const parsed = continuationNote.safeParse(noteValue(note));
+  return parsed.success ? parsed.data : null;
+}
+
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
 function checkpointDigest(
   action: ResumeLeadCheckpoint,

@@ -803,6 +803,7 @@ export async function readResumeLead(
   await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
+  const checkpointAge = await readLeadCheckpointAge(projectRoot, Date.parse(now));
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
@@ -923,6 +924,7 @@ export async function readResumeLead(
       },
     ),
     projectId,
+    checkpointAge,
     anchors: a.status,
     source: a.source?.status,
     index: a.index?.status,
@@ -1283,6 +1285,30 @@ export async function readResumeLead(
 }
 
 /** Whole-store counts and classified open counts, plus project-owned source references. */
+async function readLeadCheckpointAge(
+  projectRoot: string,
+  nowMs: number,
+): Promise<ResumeSummary['leadCheckpoint']> {
+  const stored = await (await getTaskAccessor(projectRoot)).getMetaValue<unknown>(
+    'lead_checkpoint',
+  );
+  if (stored === null) return undefined;
+  const checkpoint = await (await import('./lead-checkpoint.js')).readLeadCrashCheckpoint(
+    projectRoot,
+    nowMs,
+  );
+  if (!checkpoint) return undefined;
+  return {
+    at: checkpoint.at,
+    minutes: checkpoint.ageMinutes,
+    text: checkpoint.ageText,
+    freshness: checkpoint.freshness,
+    externalAt: checkpoint.externalAt,
+    externalMinutes: checkpoint.externalAgeMinutes,
+    externalText: checkpoint.externalAgeText,
+  };
+}
+
 async function summarize(
   projectRoot: string,
   db: DatabaseSync,
@@ -1309,6 +1335,7 @@ async function summarize(
     totals.all += n;
   }
   return {
+    leadCheckpoint: await readLeadCheckpointAge(projectRoot, Date.parse(now)),
     projectAnchors: await readProjectAnchors(projectRoot, db, now),
     totals,
     open,

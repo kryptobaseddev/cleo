@@ -127,6 +127,17 @@ describe('stopDispatch (T13796)', () => {
     expect(await stopDispatch(STOP, {}, w.deps)).toEqual({ stdout: warn });
   });
 
+  it('starts a lead checkpoint refresh without delaying or replacing the Stop answer', async () => {
+    const d = deps({ started: true, status: 0, stdout: '' });
+    const refreshCheckpoint = vi.fn();
+    expect(await stopDispatch(STOP, {}, { ...d.deps, refreshCheckpoint })).toEqual({ stdout: '' });
+    expect(refreshCheckpoint).toHaveBeenCalledOnce();
+    expect(processStopDispatchDeps('kimi', { CLEO_AGENT_ROLE: 'lead' }).refreshCheckpoint).toEqual(
+      expect.any(Function),
+    );
+    expect(processStopDispatchDeps('kimi', {}).refreshCheckpoint).toBeUndefined();
+  });
+
   it('an ask-enforce step that throws fails open to no answer', async () => {
     const d = deps({ started: true, status: 0, stdout: '' }, async () => {
       throw new Error('classifier missing');

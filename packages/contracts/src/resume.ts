@@ -896,11 +896,31 @@ export interface ResumeProjectAnchors {
   source?: ResumeProjectAnchorResolution;
 }
 
+/** Last-checkpoint timing shown on resume surfaces; it never grants lead authority. */
+export interface ResumeLeadCheckpointAge {
+  /** ISO time of the last local checkpoint. */
+  at: string;
+  /** Whole minutes since the local checkpoint. */
+  minutes: number;
+  /** Human-readable checkpoint age. */
+  text: string;
+  /** Freshness label; age alone never establishes holder liveness. */
+  freshness: 'fresh' | 'aging' | 'stale';
+  /** ISO time of the last successful external-fact refresh. */
+  externalAt: string | null;
+  /** Whole minutes since the external-fact refresh. */
+  externalMinutes: number | null;
+  /** Human-readable external-fact age. */
+  externalText: string | null;
+}
+
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts and the work to pick up, no PR reads.
  */
 export interface ResumeSummary {
+  /** Last durable lead checkpoint age, when one exists. */
+  leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */
   registeredJobs?: SessionRegisteredJobs;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
