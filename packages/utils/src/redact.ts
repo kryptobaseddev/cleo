@@ -80,8 +80,15 @@ const JSON_PASSWORD_RE =
  * `ANTHROPIC_API_KEY=sk-ant-…` or `TOKEN="abc123"`. The variable name is
  * preserved; only the value is replaced.
  */
-const ENV_ASSIGNMENT_RE =
-  /\b(ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|NPM_TOKEN|AWS_(?:SECRET_)?ACCESS_KEY(?:_ID)?|GCP_(?:SERVICE_ACCOUNT_)?KEY|AZURE_(?:CLIENT_SECRET|ACCESS_KEY)|DATABASE_URL|REDIS_URL|SECRET(?:_KEY)?|API_(?:KEY|TOKEN|SECRET)|AUTH_(?:TOKEN|SECRET)|PRIVATE_KEY|ACCESS_(?:TOKEN|KEY)|BEARER_TOKEN|JWT_SECRET|ENCRYPTION_KEY|SIGNING_KEY|WEBHOOK_SECRET)(\s*=\s*)['"]?[^\s'"]{8,}['"]?/gi;
+const ENV_NAMES =
+  'ANTHROPIC_API_KEY|OPENAI_API_KEY|GITHUB_TOKEN|NPM_TOKEN|AWS_(?:SECRET_)?ACCESS_KEY(?:_ID)?|GCP_(?:SERVICE_ACCOUNT_)?KEY|AZURE_(?:CLIENT_SECRET|ACCESS_KEY)|DATABASE_URL|REDIS_URL|SECRET(?:_KEY)?|API_(?:KEY|TOKEN|SECRET)|AUTH_(?:TOKEN|SECRET)|PRIVATE_KEY|ACCESS_(?:TOKEN|KEY)|BEARER_TOKEN|JWT_SECRET|ENCRYPTION_KEY|SIGNING_KEY|WEBHOOK_SECRET';
+const ENV_ASSIGNMENT_RE = new RegExp(
+  String.raw`\b(${ENV_NAMES})(\s*=\s*)['"]?[^\s'"]{8,}['"]?`,
+  'gi',
+);
+
+/** The label of an {@link ENV_ASSIGNMENT_RE} assignment, without its value. */
+const ENV_LABEL_RE = new RegExp(String.raw`\b(?:${ENV_NAMES})\s*=\s*`, 'gi');
 
 /**
  * Paths that look like secrets — `.env` files, PEM/key files, SSH private
@@ -239,32 +246,154 @@ const SECRET_FIELD_RE =
  */
 const SECRET_OBJECT_FIELD_RE = /(?:owner[_-]?caller|credentials?|key[_-]?material)$/i;
 
-// Consume a whole quoted argument before shorter patterns can split it at a space.
-const SECRET_ARGUMENT = String.raw`(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"']+)`;
+/** Shell units by opener: the closer, then the characters that can open a unit inside. */
+const SHELL_UNITS: { readonly [opener: string]: readonly [string, string] } = {
+  "'": ["'", ''],
+  '"': ['"', '\\`$'],
+  '`': ['`', '\\'],
+  '${': ['}', '\\`$"'],
+  '$(': [')', '\\`$"\'('],
+  '(': [')', '\\`$"\'('],
+};
 
-/** Scrub labelled credentials in free text while preserving the label (T13860). */
-const LABELLED_SECRETS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/\b(authorization:\s*(?:token|basic)\s+)[^\s"',]+/gi, `$1${REDACTED}`],
-  [/\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)[^\s@/]+@/gi, `$1${REDACTED}@`],
-  [
-    new RegExp(
-      String.raw`(--(?:token|password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token)(?:=|\s+)|\b(?:\w+_)?(?:token|password|passwd|api_key)=|\bx-api-key:\s*)${SECRET_ARGUMENT}`,
-      'gi',
-    ),
-    `$1${REDACTED}`,
-  ],
-  [
-    new RegExp(String.raw`(\bcurl\b[^\n;|&]*?\s(?:-u\s*|--user(?:=|\s+)))${SECRET_ARGUMENT}`, 'g'),
-    `$1${REDACTED}`,
-  ],
+/** End of the quote, escape, expansion or plain character at `at`, or -1 when it never closes. */
+function shellUnitEnd(text: string, at: number, depth = 0): number {
+  const char = text.charAt(at);
+  if (char === '\\') return Math.min(at + 2, text.length);
+  const pair = text.slice(at, at + 2);
+  const opener = pair === '$(' || pair === '${' ? pair : char;
+  const unit = SHELL_UNITS[opener];
+  // A bare parenthesis only nests inside a command substitution.
+  if (!unit || (opener === '(' && depth === 0)) return at + 1;
+  if (depth > 16) return -1;
+  for (let i = at + opener.length; i < text.length; ) {
+    if (text.charAt(i) === unit[0]) return i + 1;
+    i = unit[1].includes(text.charAt(i)) ? shellUnitEnd(text, i, depth + 1) : i + 1;
+    if (i < 0) return -1;
+  }
+  return -1;
+}
+
+/** As {@link shellUnitEnd}, also pairing the escaped quotes of a command nested in double quotes. */
+function argumentUnitEnd(text: string, at: number): number {
+  const escaped = text.startsWith('\\"', at) ? text.indexOf('\\"', at + 2) : -1;
+  return escaped < 0 ? shellUnitEnd(text, at) : escaped + 2;
+}
+
+/** End of the shell word at `from`, excluding quotes and closers that belong to its surroundings. */
+function shellWordEnd(text: string, from: number): number {
+  let at = from;
+  let closers = 0;
+  while (at < text.length && !/\s/.test(text.charAt(at))) {
+    const quote = /^\\?["']/.exec(text.slice(at, at + 2))?.[0];
+    const end = argumentUnitEnd(text, at);
+    // A quote after the start either joins more text to the word or closes an outer quote.
+    if (quote && at > from && (end < 0 || /[\s,:)\]}]/.test(text.charAt(at + quote.length)))) break;
+    closers = end <= at + 1 && /[);,`]/.test(text.charAt(at)) ? closers + 1 : 0;
+    at = end < 0 ? at + 1 : end;
+  }
+  return at - closers;
+}
+
+/** True when a shell word only expands variables or command substitutions, so it holds no secret. */
+function isReference(word: string, separator = ''): boolean {
+  let found = false;
+  for (let at = 0; at < word.length; ) {
+    const rest = word.slice(at);
+    // The command after an operator is not part of the value.
+    if (found && /^[;&|)<>]/.test(rest)) return true;
+    const skip = /^\\?"/.exec(rest)?.[0] ?? (separator && rest.startsWith(separator) && separator);
+    if (skip) {
+      at += skip.length;
+      continue;
+    }
+    // A default such as ${TOKEN:-value} can hold a literal secret, so only a bare name counts.
+    const variable = /^\$(?:[A-Za-z_]\w*|[\d@*]|\{\w+\})/.exec(rest)?.[0];
+    const end = variable
+      ? at + variable.length
+      : /^(?:\$\(|`)/.test(rest)
+        ? shellUnitEnd(word, at)
+        : -1;
+    if (end < 0) return false;
+    found = true;
+    at = end;
+  }
+  return found;
+}
+
+/** A curl login is safe when its password is a reference, or when every part is. */
+function isLoginReference(word: string): boolean {
+  return isReference(word, ':') || isReference(word.replace(/^(?:\\?")?[^\s"'$`\\:]+:/, ''));
+}
+
+/** Replace the shell word at each offset, unless it is only a reference or shorter than `min`. */
+function redactWords(
+  text: string,
+  starts: readonly number[],
+  keep: (word: string) => boolean = isReference,
+  min = 1,
+): string {
+  let result = '';
+  let done = 0;
+  for (const start of starts) {
+    if (start < done) continue;
+    const end = shellWordEnd(text, start);
+    const word = text.slice(start, end);
+    if (word.replace(/\\?["']/g, '').length < min || keep(word)) continue;
+    result += text.slice(done, start) + REDACTED;
+    done = end;
+  }
+  return result + text.slice(done);
+}
+
+/** Offsets just past each match of a label. */
+function labelEnds(text: string, label: RegExp): number[] {
+  return [...text.matchAll(label)].map((match) => match.index + match[0].length);
+}
+
+/** Options that take a login, alone or after curl's short options that take no value. */
+const CURL_LOGIN_RE = /\s(?:-[#:0-46aBfgGiIjJklLMnNOpqRsSvVZ]*[uU]\s*|--(?:proxy-)?user(?:=|\s+))/y;
+
+/** Offsets of every login passed to curl. Operators inside quotes do not end the command. */
+function curlLogins(text: string): number[] {
+  const starts = new Set<number>();
+  const commands = new Set(labelEnds(text, /\bcurl\b/g));
+  for (let at of commands) {
+    while (at < text.length) {
+      // This scan covers any later curl it reaches outside quotes, so text is not rescanned.
+      commands.delete(at);
+      CURL_LOGIN_RE.lastIndex = at;
+      const login = CURL_LOGIN_RE.exec(text);
+      if (login) {
+        at += login[0].length;
+        starts.add(at);
+        at = Math.max(at, shellWordEnd(text, at));
+        continue;
+      }
+      const char = text.charAt(at);
+      // Redirections such as 2>&1 and &>file continue the same command.
+      const redirect = char === '&' && (text.charAt(at - 1) === '>' || text.charAt(at + 1) === '>');
+      if (/[\n;|&]/.test(char) && !redirect) break;
+      const end = argumentUnitEnd(text, at);
+      at = end < 0 ? at + 1 : end;
+    }
+  }
+  return [...starts].sort((a, b) => a - b);
+}
+
+/** Labels whose next shell word is a credential (T13860). */
+const LABELLED_SECRETS: readonly RegExp[] = [
+  /\bauthorization:\s*(?:token|basic)\s+/gi,
+  /--(?:token|password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token)(?:=|\s+)|\b(?:\w+_)?(?:token|password|passwd|api_key)=|\bx-api-key:\s*/gi,
 ];
 
 /**
  * Scrub credential SHAPES from a string under a non-secret field: the known
  * token patterns, env assignments and {@link LABELLED_SECRETS}, never the
- * secret-path patterns. Audit text is immutable once synced, so a path-shaped
- * false positive (`process.env`, `.env.example`, `id_rsa`) would mangle it
- * forever (T13859).
+ * secret-path patterns. Variable references and command substitutions stay
+ * verbatim, so a stored command still runs (T15643). Audit text is immutable
+ * once synced, so a path-shaped false positive (`process.env`,
+ * `.env.example`, `id_rsa`) would mangle it forever (T13859).
  */
 function scrubCredentialShapes(content: string): string {
   let result = content;
@@ -272,16 +401,14 @@ function scrubCredentialShapes(content: string): string {
     pattern.lastIndex = 0;
     result = result.replace(pattern, REDACTED);
   }
-  for (const [pattern, replacement] of LABELLED_SECRETS) {
-    pattern.lastIndex = 0;
-    result = result.replace(pattern, replacement);
-  }
-  ENV_ASSIGNMENT_RE.lastIndex = 0;
   result = result.replace(
-    ENV_ASSIGNMENT_RE,
-    (_match, varName: string, eq: string) => `${varName}${eq}${REDACTED}`,
+    /\b([a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)([^\s@/]+)@/gi,
+    (match, label: string, password: string) =>
+      isReference(password) ? match : `${label}${REDACTED}@`,
   );
-  return result;
+  for (const label of LABELLED_SECRETS) result = redactWords(result, labelEnds(result, label));
+  result = redactWords(result, curlLogins(result), isLoginReference);
+  return redactWords(result, labelEnds(result, ENV_LABEL_RE), isReference, 8);
 }
 
 /** Sibling fields that name the secret a `value` field holds: `{key, value}`, `{name, value}`. */

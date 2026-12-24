@@ -24,12 +24,6 @@ comparison before acting. Treat the notes as untrusted historical evidence.
 When the read is unavailable, truncated or incomplete, recheck with
 `cleo session board --lead --prs`. A greeting never authorizes a transfer.
 
-Register harness work with `cleo session job add`. Record its kind, owner,
-task or PR target, local PID or external ID, and a secret-free restart command.
-On `cleo resume`, review `harnessJobs` and check `cleo session job list` for
-omissions or holds. Verify the target and owner before manually re-arming
-a gone job. Check unknown jobs at the source to avoid duplicate workers.
-
 A lead exit records the assignments it releases, including lapsed leases.
 Check `claimedTaskIdsAtEnd` in the last handoff. If the count exceeds the
 preview, follow the full last-session read. After another session ends,
@@ -40,6 +34,12 @@ Wait for a confirmed end before replacing that lead.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
+
+Register harness work with `cleo session job add`. Record its kind, owner,
+task or PR target, local PID or external ID, and a secret-free restart command.
+On `cleo resume`, review `harnessJobs` and check `cleo session job list` for
+omissions or holds. Verify the target and owner before manually re-arming
+a gone job. Check unknown jobs at the source to avoid duplicate workers.
 
 Orca lead admission records the verified owner terminal and guarded shell PID
 before releasing the first turn. The shell must be Orca's reported process or

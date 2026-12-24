@@ -267,10 +267,53 @@ describe('audit secrets outside secret-named fields (T13860)', () => {
     ["curl -fsS -u 'me:some pass' host", `curl -fsS -u ${R} host`],
     ['curl -H "X-Api-Key: abc" host', `curl -H "X-Api-Key: ${R}" host`],
     ['git push -u origin main', 'git push -u origin main'],
+    ['curl -su me:pass host', `curl -su ${R} host`],
+    ['curl -sSume:pass host', `curl -sSu${R} host`],
+    ['curl -U a:b --user c:d host', `curl -U ${R} --user ${R} host`],
+    ['curl -o fubar -Hu:x host', 'curl -o fubar -Hu:x host'],
+    ['curl "https://h/?a=1&b=2;c" -u me:pass', `curl "https://h/?a=1&b=2;c" -u ${R}`],
+    ["curl 'https://h/?a=1&b=2' -su 'me:p w'", `curl 'https://h/?a=1&b=2' -su ${R}`],
+    [
+      'bash -c "curl \\"https://h/?a&b\\" -u me:pass" && echo "ok"',
+      `bash -c "curl \\"https://h/?a&b\\" -u ${R}" && echo "ok"`,
+    ],
+    ['curl host 2>&1 -u me:pass', `curl host 2>&1 -u ${R}`],
+    ['curl host \\\n  -u me:pass', `curl host \\\n  -u ${R}`],
+    ['curl -u me:"pass word" host', `curl -u ${R} host`],
+    ['curl -u "$USER:literal" host', `curl -u ${R} host`],
+    ['curl -u literalkey: host', `curl -u ${R} host`],
+    [`watch --token "\${TOKEN:-literal value}"`, `watch --token ${R}`],
+    ["watch --token '$ecret'", `watch --token ${R}`],
+    [
+      'TOKEN=$(curl -u me:pass "https://h/?a&b") watch',
+      `TOKEN=$(curl -u ${R} "https://h/?a&b") watch`,
+    ],
+    ['TOKEN=$(fetch --token abc) watch', `TOKEN=$(fetch --token ${R}) watch`],
+    ['TOKEN=$PREFIX-literal watch', `TOKEN=${R} watch`],
   ])('scrubs credentials in %s without changing the other arguments', (argv, expected) => {
     const scrubbed = redactSecretFields({ argv });
     expect(scrubbed).toEqual({ argv: expected });
     expect(redactSecretFields(scrubbed)).toEqual(scrubbed);
+  });
+
+  it.each([
+    'watch --token "$HCLOUD_TOKEN"',
+    `watch --token=\${HCLOUD_TOKEN} --once`,
+    'TOKEN=$(op read x) watch',
+    'TOKEN="$(op read "op://vault/my item/field")" watch',
+    'GITHUB_TOKEN="$OTHER_GITHUB_TOKEN" watch',
+    'SECRET_KEY=$(cat ~/.config/key-file); watch',
+    'PASSWORD=`pass show ci` watch',
+    'curl -su "$USER:$PASS" host',
+    'curl -u me:"$PASS" host',
+    'curl -u "me:$(op read x)" host',
+    'curl -u $KEY: host',
+    'curl -H "X-Api-Key: $KEY" "https://h"',
+    'curl -H "Authorization: token $GITHUB_TOKEN" https://h',
+    'curl https://me:$PASS@host/x',
+    'bash -c "watch --token \\"$TOK\\"" && echo "ok"',
+  ])('keeps the secret-free command %s runnable (T15643)', (argv) => {
+    expect(redactSecretFields({ argv })).toEqual({ argv });
   });
 
   it('redacts ownerCaller objects and keyMaterial/signingKey/privateKey fields (T15383)', () => {

@@ -1262,6 +1262,88 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    describe('T15643 jobs never displace lead evidence', () => {
+      const addJobs = async () => {
+        const { registerBackgroundJob } = await import('../background-jobs.js');
+        for (let i = 0; i < 5; i++)
+          await registerBackgroundJob(
+            root,
+            {
+              sessionId: 'lead',
+              target: 'T9001',
+              command: 'watch',
+              purpose: 'CI',
+              restartHint: 'watch 42 --until-merged',
+            },
+            { bootAtMs: () => 0, isAlive: () => false },
+          );
+      };
+      const bytes = (board: object) => Buffer.byteLength(JSON.stringify(board));
+      const evidence = ({
+        harnessJobs: _jobs,
+        recheckCursor: _cursor,
+        guidance: _guidance,
+        localOrca: _hint,
+        ...board
+      }: Awaited<ReturnType<typeof read>> & { localOrca?: object }) => ({
+        ...board,
+        roots: board.roots.map((row) => ({ ...row, title: undefined })),
+      });
+      const counted = (board: Awaited<ReturnType<typeof read>>) => {
+        expect(bytes(board)).toBeLessThanOrEqual(8192);
+        expect(board.harnessJobs?.cli).toBe('cleo session job list');
+        expect((board.harnessJobs?.items.length ?? 0) + (board.harnessJobs?.omitted ?? 0)).toBe(5);
+      };
+
+      it('keeps a valid handoff beside a 5500-byte secondary root and five gone jobs', async () => {
+        note('T9003', 'x'.repeat(5500));
+        const before = await read();
+        expect(before.handoff).toEqual({ success: true, data: saved });
+        await addJobs();
+        const board = await read();
+        expect(evidence(board)).toEqual(evidence(before));
+        expect(board.recheckCursor).toBeTruthy();
+        expect(board.recheckCursor).not.toBe(before.recheckCursor);
+        expect((await read()).recheckCursor).toBe(board.recheckCursor);
+        counted(board);
+      });
+
+      it('keeps the checkpoint history beside a 5200-byte secondary root', async () => {
+        note(
+          'T9001',
+          stamp + JSON.stringify({ leadHandoff: saved }),
+          'Hold the release.',
+          'Wait for QA.',
+        );
+        note('T9003', 'x'.repeat(5200));
+        const before = await read();
+        expect(before.roots[0]?.history?.historicalCheckpoint).toContain('leadHandoff');
+        expect(before.roots[0]?.history?.interveningNotes).toEqual(['Hold the release.']);
+        await addJobs();
+        const board = await read();
+        expect(evidence(board)).toEqual(evidence(before));
+        counted(board);
+      });
+
+      it('prints the count and lookup at every size up to a full board', async () => {
+        const plain = new Map<number, Awaited<ReturnType<typeof read>>>();
+        const sizes = Array.from({ length: 45 }, (_, i) => 5400 + i * 30);
+        for (const size of sizes) {
+          note('T9003', 'x'.repeat(size));
+          plain.set(size, await read());
+        }
+        // The sweep must cross a board with less room than the shortest job view.
+        expect([...plain.values()].some((board) => bytes(board) > 8192 - 86)).toBe(true);
+        await addJobs();
+        for (const [size, before] of plain) {
+          note('T9003', 'x'.repeat(size));
+          const board = await read();
+          expect(evidence(board)).toEqual(evidence(before));
+          counted(board);
+        }
+      });
+    });
+
     it('T15595 compact retains ordinary notes and noncanonical checkpoint bytes exactly', async () => {
       const compact = () => readResumeLead(root, false, false, true);
       // The field order differs from the parsed value. Never normalize the source.

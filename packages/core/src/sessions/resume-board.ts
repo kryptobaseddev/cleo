@@ -800,6 +800,54 @@ export async function readResumeLead(
   prs = false,
   compact = false,
 ) {
+  const board = await readLeadEvidence(projectRoot, mbx, prs, compact);
+  const limit = leadByteLimit(board.incumbent);
+  const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
+  // Jobs only spend what the finished evidence left. The budget never evicts
+  // the handoff, a hold, the checkpoint history or a cursor.
+  const room = limit - size(board) - ',"harnessJobs":'.length;
+  const { harnessJobs } = await readRegisteredJobs(
+    projectRoot,
+    [],
+    Math.max(1, Math.min(900, room)),
+  );
+  if (harnessJobs) {
+    board.harnessJobs = harnessJobs;
+    // With no room for a row the view is only a count and its lookup. Titles,
+    // then the fixed guidance (longer than that view), always make room for it.
+    if (size(board) > limit) board.roots = board.roots.map((row) => ({ ...row, title: undefined }));
+    if (size(board) > limit) board.guidance = undefined;
+    // A job that stopped since the last read must make the retained board stale.
+    if (board.recheckCursor)
+      board.recheckCursor = `lead.${hash('sha256', JSON.stringify([board.recheckCursor, harnessJobs]), 'base64url')}`;
+  }
+  // An optional discovery hint must never evict a note, PR head, job or cursor.
+  const hinted = {
+    ...board,
+    localOrca: {
+      cli: 'cleo session board --workers',
+      mcp: 'cleo_session_board',
+      params: { workers: true },
+    },
+  };
+  return board.recheckCursor && size(hinted) <= limit ? hinted : board;
+}
+
+/**
+ * Budget every projection for the same heartbeat width. A nonnegative JSON
+ * number needs at most 24 bytes ("0.00000" and 17 significant digits). Keep
+ * the actual age in the reply and check expiry as usual.
+ */
+function leadByteLimit(incumbent: {
+  state: string;
+  liveness?: { heartbeat_age_s: number | null } | null;
+}) {
+  const age = incumbent.state === 'live' ? incumbent.liveness?.heartbeat_age_s : undefined;
+  return 8192 - (age == null ? 0 : 24 - String(age).length);
+}
+
+/** The lead evidence before any optional addition: notes, holds, handoff, history and PR heads. */
+async function readLeadEvidence(projectRoot: string, mbx: boolean, prs: boolean, compact: boolean) {
   await getTaskAccessor(projectRoot);
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
@@ -935,17 +983,15 @@ export async function readResumeLead(
     actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
     recheckCursor: null as string | null,
     guidance:
-      'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.',
+      'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.' as
+        | string
+        | undefined,
     next: 'cleo session board',
     mcp: 'cleo_session_board',
     withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote. Refresh if total changes.',
     incumbent,
   };
-  // Budget every projection for the same heartbeat width. A nonnegative
-  // JSON number needs at most 24 bytes ("0.00000" and 17 significant
-  // digits). Keep the actual age in the reply and check expiry as usual.
-  const age = incumbent.state === 'live' ? incumbent.liveness?.heartbeat_age_s : undefined;
-  const limit = 8192 - (age == null ? 0 : 24 - String(age).length);
+  const limit = leadByteLimit(incumbent);
   const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
   // Keep every reference. Prefer the continuation, then declared order.
   // Oversized notes are omitted whole, with the exact one-note page cursor.
@@ -969,12 +1015,6 @@ export async function readResumeLead(
       delete row.note;
       row.withheld = true;
     }
-  }
-  // Only spend the bytes left after the continuation and other source notes.
-  const remaining = limit - Buffer.byteLength(JSON.stringify(result)) - ',"harnessJobs":'.length;
-  if (remaining > 0) {
-    const { harnessJobs } = await readRegisteredJobs(projectRoot, [], Math.min(900, remaining));
-    if (harnessJobs && fits({ ...result, harnessJobs })) result.harnessJobs = harnessJobs;
   }
   // Without a usable checkpoint any visible or withheld source can carry a hold.
   // Preserve every note and selector before repeating IDs in the guidance.
@@ -1134,31 +1174,19 @@ export async function readResumeLead(
     return { ...projected, recheckCursor };
   };
   const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
-    // An optional discovery hint must never evict a note, PR head or cursor.
-    const hint = <T extends object>(board: T) => {
-      const expanded = {
-        ...board,
-        localOrca: {
-          cli: 'cleo session board --workers',
-          mcp: 'cleo_session_board',
-          params: { workers: true },
-        },
-      };
-      return fits(expanded) ? expanded : board;
-    };
     if (live) {
       const listed = { ...bind(handoff, visibleRoots, true), openPrHeads: live.nodes };
-      if (fits(listed)) return hint(listed);
+      if (fits(listed)) return listed;
       // Prefer exact live revisions to optional titles. Keep the original
       // titles if even that cannot fit the entire list. Never trim a note.
       if (visibleRoots.some((row) => row.title !== undefined)) {
         const terse = visibleRoots.map((row) => ({ ...row, title: undefined }));
         const compact = { ...bind(handoff, terse, true), openPrHeads: live.nodes };
-        if (fits(compact)) return hint(compact);
+        if (fits(compact)) return compact;
       }
     }
     const board = bind(handoff, visibleRoots);
-    return fits(board) ? hint(board) : null;
+    return fits(board) ? board : null;
   };
   if (live && typed.success) {
     const saved = typed.data;
