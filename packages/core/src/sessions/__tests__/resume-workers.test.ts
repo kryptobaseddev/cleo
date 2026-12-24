@@ -455,6 +455,99 @@ describe('T15592 local active Orca evidence', () => {
     });
   });
 
+  it('keeps released finished workers visible, newest first and bounded', async () => {
+    const released = (i: number, runtimeId = 'local-1') => {
+      const dispatchId = 'ctx_' + i;
+      const saved = { ...record(root, dispatchId, 'T' + i), recordId: 'record-' + i };
+      saved.execution.context.runtimeId = runtimeId;
+      const releasedAt = '2026-12-24T04:' + (10 + i) + ':00.000Z';
+      const { runId, orcaTaskId } = saved.execution;
+      return {
+        ...saved,
+        resourceRelease: { dispatchId, releasedAt, receipt: 'private', receiptDigest: 'private' },
+        report: {
+          manifestId: 'manifest-' + i,
+          ingestedAt: releasedAt,
+          event: {
+            dispatchId,
+            runId,
+            orcaTaskId,
+            runtimeId,
+            outcome: 'succeeded',
+            reportPath: 'reports/' + i + '.md',
+            body: 'private-message',
+          },
+        },
+      };
+    };
+    const finished = (i: number) => ({
+      dispatchId: 'ctx_' + i,
+      runId: 'run_one',
+      taskId: 'T' + i,
+      recordId: 'record-' + i,
+      lastReport: {
+        manifestId: 'manifest-' + i,
+        ingestedAt: '2026-12-24T04:' + (10 + i) + ':00.000Z',
+        outcome: 'succeeded',
+        reportPath: 'reports/' + i + '.md',
+      },
+    });
+    // An Orca restart changes the runtime, but the saved release still proves the exit.
+    records.mockResolvedValue([released(0), released(1, 'prior-runtime')]);
+    const result = await read(page());
+    expect(result).toMatchObject({
+      data: {
+        coverage: 'complete',
+        reconciliation: { finished: [finished(1), finished(0)], missing: [], unverifiable: [] },
+      },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/private|finishedOmitted/);
+    const cursor = cursorOf(result);
+    records.mockResolvedValue(Array.from({ length: 12 }, (_, i) => released(i)));
+    expect(await read(page(), cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    expect(await read(page())).toMatchObject({
+      data: {
+        coverage: 'complete',
+        reconciliation: {
+          finished: Array.from({ length: 10 }, (_, i) => finished(11 - i)),
+          finishedOmitted: { count: 2, command: 'cleo orchestrate status --field /data/workers' },
+          missing: [],
+        },
+      },
+    });
+  });
+
+  it('reports a live dispatch from a lost start whose worktree is no longer linked', async () => {
+    const path = '/unlinked/lost';
+    const lost = record(path, 'ctx_lost', 'T200');
+    Object.assign(lost.execution, { dispatchId: null, runId: null, orcaTaskId: null });
+    records.mockResolvedValue([lost]);
+    const worker = row('ctx_lost', path);
+    worker.projection.liveness.verdict = 'live';
+    // Another project's unlinked workspace stays out of this board.
+    const snapshot = page(worker, row('ctx_foreign', '/unlinked/foreign'));
+    const seen = (worktree: string) => ({
+      data: {
+        coverage: 'partial',
+        workers: [
+          {
+            dispatchId: 'ctx_lost',
+            binding: 'unbound',
+            bindingReason: 'possible-lost-start',
+            worktree,
+            liveness: 'live',
+          },
+        ],
+        reconciliation: { new: [], unverifiable: ['ctx_lost'] },
+        recheckCursor: null,
+      },
+    });
+    expect(await read(snapshot)).toMatchObject(seen('unlinked'));
+    // An unreadable worktree list cannot prove that the worktree is unlinked.
+    worktrees.mockReturnValue([]);
+    expect(await read(snapshot)).toMatchObject(seen('unknown'));
+  });
+
   it('shows a retired dispatch that is still live, even in an unlinked worktree', async () => {
     const path = '/linked/retired';
     const worker = row('ctx_one', path);

@@ -30,7 +30,10 @@ function workspacePath(id: string) {
   return isAbsolute(path) ? path : null;
 }
 
-/** Keep the manifest pointer, never worker prose, mail, or a report path. */
+/** Newest released finished workers to list; the rest are counted. */
+const RELEASED_LIMIT = 10;
+
+/** Keep the manifest pointer, never worker prose or mail. Only finished workers add the path. */
 function lastReport(
   report: OrcaWorkerReport | undefined,
   { dispatchId, runId, orcaTaskId }: Pick<OrcaAttempt, 'dispatchId' | 'runId' | 'orcaTaskId'>,
@@ -159,13 +162,6 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       a.orcaTaskId === orcaTaskId &&
       (!path || path === saved.worktree);
     if (saved && !match && !conflicts.has(dispatchId)) conflicts.set(dispatchId, 'spawn-mismatch');
-    if (!match && (p.workspace.kind !== 'folder_or_worktree' || !path)) {
-      gaps.add('unknown-workspace');
-      return;
-    }
-    // A known workspace with no task binding is still a fully observed
-    // dispatch. Its binding and workspace both participate in the cursor.
-    if (!match && path !== root && (!path || !(await linkedWorkspace(path)))) return;
     const conflict = conflicts.get(dispatchId);
     // A shared workspace never binds a task, but it rules out calling the dispatch new.
     const possible =
@@ -177,6 +173,15 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
           (!attempt.runId || attempt.runId === runId) &&
           (!attempt.orcaTaskId || attempt.orcaTaskId === orcaTaskId),
       );
+    if (!match && !possible && (p.workspace.kind !== 'folder_or_worktree' || !path)) {
+      gaps.add('unknown-workspace');
+      return;
+    }
+    // A known workspace with no task binding is still a fully observed
+    // dispatch. Its binding and workspace both participate in the cursor.
+    const linkedPath = match || path === root || (path !== null && (await linkedWorkspace(path)));
+    // A saved spawn already ties its workspace to this project, linked or not.
+    if (!linkedPath && !possible) return;
     const unbound = recordGap ?? (possible ? 'possible-lost-start' : 'missing-spawn-record');
     return {
       dispatchId,
@@ -193,6 +198,9 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
             lastReport: lastReport(saved.report, a, _meta.runtimeId, gaps),
           }
         : { binding: conflict === 'ambiguous-binding' ? 'ambiguous' : 'unbound' }),
+      ...(!linkedPath && {
+        worktree: path && !gaps.has('worktrees-unavailable') ? 'unlinked' : 'unknown',
+      }),
       provider: p.provider.id,
       process: p.stage.worker,
       dispatch: p.stage.dispatch,
@@ -231,18 +239,29 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   const absenceProven = !gaps.size;
   const missing = [];
   const finished = [];
+  const released = [];
   for (const [dispatchId, record] of current) {
-    if (record.resourceRelease || counts.has(dispatchId)) continue;
-    const { execution, recordId, taskId } = record;
-    if (execution?.context.runtimeId !== _meta.runtimeId) {
+    if (counts.has(dispatchId)) continue;
+    const { execution, recordId, taskId, resourceRelease } = record;
+    // A release receipt proves the exit, even after Orca restarts under a new runtime.
+    const runtimeId = resourceRelease ? execution?.context.runtimeId : _meta.runtimeId;
+    if (!execution || !runtimeId || execution.context.runtimeId !== runtimeId) {
       unverifiable.add(dispatchId);
       continue;
     }
     const assignment = { dispatchId, runId: execution.runId, taskId, recordId };
-    const report = lastReport(record.report, execution, _meta.runtimeId, gaps);
-    if (report) finished.push({ ...assignment, lastReport: report });
-    else missing.push(assignment);
+    const report = lastReport(record.report, execution, runtimeId, gaps);
+    if (report) {
+      const reportPath = record.report?.event.reportPath;
+      const entry = { ...assignment, lastReport: { ...report, reportPath } };
+      if (resourceRelease) released.push({ entry, releasedAt: resourceRelease.releasedAt });
+      else finished.push(entry);
+    } else if (!resourceRelease) missing.push(assignment);
   }
+  // Released workers accumulate for the life of the store, so only the newest are listed.
+  released.sort((a, b) => b.releasedAt.localeCompare(a.releasedAt));
+  finished.push(...released.slice(0, RELEASED_LIMIT).map(({ entry }) => entry));
+  const omitted = Math.max(0, released.length - RELEASED_LIMIT);
   if (lost.length) gaps.add('missing-dispatch-id');
   const reconciliation = {
     new: recordGap
@@ -252,6 +271,13 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
         ),
     missing: absenceProven ? missing : null,
     finished: absenceProven ? finished : null,
+    ...(absenceProven &&
+      omitted && {
+        finishedOmitted: {
+          count: omitted,
+          command: 'cleo orchestrate status --field /data/workers',
+        },
+      }),
     retired: workers.flatMap((w) => (w.binding === 'retired' ? [w.dispatchId] : [])),
     unverifiable: [...unverifiable].sort(),
     unverifiableRecords: lost.map(({ record: { recordId, taskId } }) => ({
