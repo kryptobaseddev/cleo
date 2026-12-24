@@ -61,7 +61,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { timingsFromVitestReport } from './ci-duration-shards.mjs';
+import { resultsFromVitestReport, timingsFromVitestReport } from './ci-duration-shards.mjs';
 
 /** Label of the issues that make up the quarantine. */
 export const LABEL = 'flaky-quarantine';
@@ -892,9 +892,13 @@ async function runCommand(/** @type {string[]} */ argv) {
   const firstReport = path.join(work, 'first.json');
   const firstRun = await runVitest(command, vitestArgs, firstReport, log);
   // T14369: per-file durations for the duration-balanced shards (ci-duration-shards.mjs).
+  // T14484: beside them, each file's outcome from the same report, which the
+  // merge sweep reads to prove a typed test gate's file ran green.
   if (timingsOut && existsSync(firstReport)) {
-    const files = timingsFromVitestReport(readFileSync(firstReport, 'utf8'), repoRoot);
-    writeFileSync(timingsOut, `${JSON.stringify({ files })}\n`);
+    const raw = readFileSync(firstReport, 'utf8');
+    const files = timingsFromVitestReport(raw, repoRoot);
+    const results = resultsFromVitestReport(raw, repoRoot);
+    writeFileSync(timingsOut, `${JSON.stringify({ files, results })}\n`);
   }
 
   if (firstRun.hung) return reportHang(firstRun.hangReport);

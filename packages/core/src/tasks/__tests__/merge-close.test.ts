@@ -38,7 +38,7 @@ import type {
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readProjectInfoAtDirectorySync } from '../../project-scope.js';
+import { readProjectInfoAtDirectorySync, worktreeScope } from '../../project-scope.js';
 import { CURRENT_HEAD_STAND_IN_OPEN, defaultFlakeFixProof } from '../../release/ci-evidence.js';
 import { getActiveSessionInfo } from '../../sessions/session-enforcement.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
@@ -89,6 +89,7 @@ import {
 } from '../merge-close.js';
 import { reqAdd } from '../req.js';
 import { REVIEW_VERDICT_ACTION } from '../review-verdict.js';
+import { proveTypedGatesByCi, readTestResultsArtifacts } from '../typed-gate-ci.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -3962,4 +3963,102 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
     expect(outcome.sig, stderr).toBe(signal);
     expect(existsSync(lockPath())).toBe(false);
   }, 30_000);
+});
+
+describe('the sweep proves a typed test gate from a merged CI results artifact (T14484)', () => {
+  async function fixture(download: 'ok' | 'fails') {
+    writeFileSync(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({
+        evidence: { ciSatisfies: true, ciChecks: { jobs: { tests: ['Unit Tests*'] } } },
+      }),
+    );
+    const id = await seedTask(['merged code ships']);
+    await reqAdd(
+      root,
+      id,
+      {
+        kind: 'test',
+        command: 'pnpm',
+        args: ['exec', 'vitest', 'run', 'packages/x/src/a.test.ts'],
+        expect: 'exit0',
+        req: 'CI-1',
+        description: 'the merged test file',
+      },
+      env.accessor,
+    );
+    const merged = pr(60, `Closes: ${id} AC1,AC2`);
+    const sha = merged.mergeCommitSha!;
+    // The artifact exactly as a unit shard uploads it: `gh run download` puts each in its own directory.
+    const artifacts = join(root, 'artifacts');
+    const shard = join(artifacts, 'test-timings-ubuntu-latest-24.16.0-1');
+    mkdirSync(shard, { recursive: true });
+    writeFileSync(
+      join(shard, 'test-timings.json'),
+      JSON.stringify({
+        files: { 'packages/x/src/a.test.ts': 120 },
+        results: { 'packages/x/src/a.test.ts': { status: 'passed', passed: 3, failed: 0 } },
+      }),
+    );
+    const { deps, calls } = fakeDeps([merged]);
+    const seen: Array<ReadonlyMap<string, string> | undefined> = [];
+    const swept = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        typedGateCiProof: (storeRoot, repoRoot, task, mergeSha) =>
+          proveTypedGatesByCi(task, storeRoot, repoRoot, mergeSha, {
+            fetchChecks: async () => ({
+              ok: true,
+              checks: [
+                {
+                  id: 1,
+                  name: 'Unit Tests (ubuntu-latest, shard 1)',
+                  source: 'check-run',
+                  status: 'completed',
+                  conclusion: 'success',
+                  headSha: sha,
+                  runId: 9,
+                },
+              ],
+            }),
+            fetchTestResults: async () =>
+              download === 'ok'
+                ? { ok: true, artifacts: readTestResultsArtifacts(artifacts) }
+                : { ok: false, reason: 'HTTP 410: artifact expired' },
+          }),
+        record: async (...args) => {
+          const proven = worktreeScope.getStore()?.typedGateCiProven;
+          seen.push(proven);
+          return proven?.size
+            ? deps.record(...args)
+            : { ok: false, reason: 'typed gate CI-1 not run' };
+        },
+      },
+    );
+    return { id, swept, calls, seen };
+  }
+
+  it('closes the task with the proof from the artifact in the sweep scope', async () => {
+    const { id, swept, calls, seen } = await fixture('ok');
+    expect(seen.map((p) => (p ? [...p] : null))).toEqual([
+      [
+        [
+          `${id}#CI-1`,
+          'packages/x/src/a.test.ts: 3 passing in "Unit Tests (ubuntu-latest, shard 1)" on merge6000000',
+        ],
+      ],
+    ]);
+    expect(calls.complete).toEqual([id]);
+    expect(swept.prs[0]?.outcomes[0]?.action).toBe('closed');
+  });
+
+  it('waits, naming the failed download, when the artifact cannot be read', async () => {
+    const { swept, calls } = await fixture('fails');
+    expect(calls.complete).toEqual([]);
+    expect(waitingOn(swept)).toBe(
+      "typed gate CI-1 not run (typed gates not proven by CI: downloading run 9's test results failed (HTTP 410: artifact expired))",
+    );
+  });
 });

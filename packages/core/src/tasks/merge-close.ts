@@ -210,6 +210,17 @@ export interface MergeCloseDeps {
   ): Promise<StepResult>;
   /** Complete the task, as `cleo done --pr` does after recording. */
   complete(storeRoot: string, taskId: string, prNumber: number): Promise<StepResult>;
+  /**
+   * The task's typed test gates the merge commit's green test jobs ran, keyed
+   * by task and requirement with each proof, and why CI could not be read
+   * (T14484); consulted only with `evidence.ciSatisfies` on. Unset: none is proven.
+   */
+  typedGateCiProof?(
+    storeRoot: string,
+    root: string,
+    task: Task,
+    mergeSha: string,
+  ): Promise<{ proven: ReadonlyMap<string, string>; problems: readonly string[] }>;
   /** Open issues carrying a label (one `gh` call), or null when `gh` failed. */
   listLabelledIssues(
     root: string,
@@ -1727,9 +1738,20 @@ async function applyDirective(
     };
   if (open)
     return { ...base, action: 'closed', reason: 'would close once it merges with green CI' };
+  // T14484: with evidence.ciSatisfies on, a typed test gate whose test file the
+  // merge commit's green CI ran stands on that run; no local run is owed.
+  const { readCiSatisfies } = await import('../release/ci-evidence.js');
+  const ciProof =
+    pr.mergeCommitSha && deps.typedGateCiProof && readCiSatisfies(storeRoot)
+      ? await deps.typedGateCiProof(storeRoot, root, task, pr.mergeCommitSha)
+      : { proven: new Map<string, string>(), problems: [] };
+  const typedGateCiProven = ciProof.proven;
+  // A failed CI read leaves the gate waiting; the reason says why it was not proven.
+  const ciProblems = ciProof.problems.length > 0 ? ` (${ciProof.problems.join('; ')})` : '';
   const gateScope = {
     ...captureProjectScope(storeRoot, worktreeScope.getStore()),
     typedGateCommit: pr.mergeCommitSha ?? undefined,
+    ...(typedGateCiProven.size > 0 ? { typedGateCiProven } : {}),
   };
   const recorded = await worktreeScope.run(gateScope, () =>
     deps.record(storeRoot, taskId, pr.number, [...union], dryRun),
@@ -1742,9 +1764,12 @@ async function applyDirective(
       return { ...base, action: 'refused', reason: `${wait.reason}: ${recorded.reason}` };
     if (wait !== null)
       return { ...base, action: 'waiting', reason: wait.reason, reran: wait.reran, ciWait: true };
-    return { ...base, action: 'waiting', reason: recorded.reason };
+    return { ...base, action: 'waiting', reason: `${recorded.reason}${ciProblems}` };
   }
-  if (dryRun) return { ...base, action: 'closed' };
+  if (dryRun) {
+    const note = advisoryTypedNote(task);
+    return { ...base, action: 'closed', ...(note ? { reason: note } : {}) };
+  }
   const completed = await worktreeScope.run(gateScope, () =>
     deps.complete(storeRoot, taskId, pr.number),
   );
@@ -1755,9 +1780,39 @@ async function applyDirective(
       return { ...base, action: 'already', reason: `${taskId} was completed meanwhile.` };
     return { ...base, action: 'waiting', reason: completed.reason };
   }
-  await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, audit);
-  const flake = flakeStandInReason(await accessor.loadSingleTask(taskId));
-  return { ...base, action: 'closed', ...(flake ? { reason: flake } : {}) };
+  await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, {
+    ...audit,
+    ...(typedGateCiProven.size > 0 ? { typedGateCi: Object.fromEntries(typedGateCiProven) } : {}),
+  });
+  const closedTask = await accessor.loadSingleTask(taskId);
+  const reason = [flakeStandInReason(closedTask), advisoryTypedNote(closedTask)]
+    .filter((r): r is string => r !== null)
+    .join('; ');
+  return { ...base, action: 'closed', ...(reason ? { reason } : {}) };
+}
+
+/**
+ * The advisory typed gates a closed task left without a pass (T14484): they
+ * never block the sweep, and the closed outcome still reports them.
+ *
+ * @param task - The task as stored after completion.
+ * @returns The note, or null when every advisory gate passed (or there is none).
+ * @task T14484
+ */
+export function advisoryTypedNote(
+  task: Pick<Task, 'acceptance' | 'verification'> | null,
+): string | null {
+  const results = task?.verification?.gateResults ?? [];
+  const open = (task?.acceptance ?? []).flatMap((item, index) =>
+    typeof item !== 'string' &&
+    item.advisory &&
+    !results.some((r) => r.index === index && r.result === 'pass')
+      ? [item.req ?? `AC${index + 1}`]
+      : [],
+  );
+  return open.length > 0
+    ? `advisory typed gate${open.length === 1 ? '' : 's'} ${open.join(', ')} had no current pass and did not block`
+    : null;
 }
 
 /**
@@ -3193,6 +3248,10 @@ function stepOf<T>(r: EngineResult<T>): StepResult {
 
 /** The default {@link MergeCloseDeps}: `gh`, and the `cleo done --pr` record and complete path. */
 export const defaultMergeCloseDeps: MergeCloseDeps = {
+  async typedGateCiProof(storeRoot, root, task, mergeSha) {
+    const { proveTypedGatesByCi } = await import('./typed-gate-ci.js');
+    return proveTypedGatesByCi(task, storeRoot, root, mergeSha);
+  },
   async listMergedPrs(root, since, until) {
     const out = await gh(
       [
