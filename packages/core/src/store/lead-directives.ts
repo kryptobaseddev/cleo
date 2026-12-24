@@ -303,6 +303,7 @@ async function required(value: string | undefined, name: string): Promise<string
   return text;
 }
 
+// @sync-side-effect lead.directive.supersede-current order same-millisecond appends locally without excluding concurrent successors on other devices
 function insert(
   tx: Pick<Db, 'select' | 'insert'>,
   author: Author,
