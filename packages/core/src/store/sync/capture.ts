@@ -63,8 +63,13 @@ import {
   healSyncSchema,
   putSyncMeta,
   streamStarted,
+  syncSchemaPending,
 } from './schema.js';
-import { canonicalizeStoreTimestamps, timestampColumns } from './timestamps.js';
+import {
+  canonicalizeStoreTimestamps,
+  settledTimestampCanon,
+  timestampColumns,
+} from './timestamps.js';
 import {
   atomicDdl,
   CAPTURE_TRIGGER_PREFIX,
@@ -770,6 +775,21 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
 /** `_sync_meta` key prefix recording that a table has had capture triggers (T13810). */
 export const COVERED_KEY_PREFIX = 'covered:';
 
+/** Sync-set tables of this store with no `covered:` marker yet. Read-only. */
+function uncoveredTables(db: DatabaseSync, scope: TableScope): string[] {
+  if (!hasTable(db, '_sync_meta')) return [];
+  const have = new Set(
+    (
+      db
+        .prepare("SELECT substr(key, ?) AS t FROM _sync_meta WHERE key LIKE 'covered:%'")
+        .all(COVERED_KEY_PREFIX.length + 1) as Array<{ t: string }>
+    ).map((r) => r.t),
+  );
+  return syncSetTables(scope).filter(
+    (t) => !have.has(t) && hasTable(db, t) && captureTableDef(db, scope, t) !== undefined,
+  );
+}
+
 /**
  * Notice a sync-set table that has capture triggers for the first time on a
  * store whose stream already started (T13810): a table that joins the journal
@@ -797,17 +817,7 @@ export function noteCoveredTables(
   scope: TableScope,
   hadTriggers: ReadonlySet<string> = new Set(),
 ): string[] {
-  if (!hasTable(db, '_sync_meta')) return [];
-  const have = new Set(
-    (
-      db
-        .prepare("SELECT substr(key, ?) AS t FROM _sync_meta WHERE key LIKE 'covered:%'")
-        .all(COVERED_KEY_PREFIX.length + 1) as Array<{ t: string }>
-    ).map((r) => r.t),
-  );
-  const fresh = syncSetTables(scope).filter(
-    (t) => !have.has(t) && hasTable(db, t) && captureTableDef(db, scope, t) !== undefined,
-  );
+  const fresh = uncoveredTables(db, scope);
   if (fresh.length === 0) return [];
   const started = streamStarted(db);
   const stamp = new Date().toISOString();
@@ -1003,17 +1013,31 @@ export type CaptureOpenResult =
   | { readonly capture: 'off'; readonly dropped: string[] }
   | { readonly capture: 'on'; readonly report: CaptureInstallReport; readonly conn: string };
 
+/** The outbox tables {@link syncCaptureOpenPass} re-creates when one is missing. */
+const CAPTURE_OUTBOX_TABLES = ['_sync_capture', '_sync_frame', '_sync_undo', '_sync_meta'];
+
 /**
- * Whether {@link syncCaptureOpenPass} would only read on this store: capture
- * is off and no capture trigger is present (T14210: the open-time at-head
- * read). Read-only.
+ * Whether {@link syncCaptureOpenPass} would only read on this store (T14210:
+ * the open-time at-head read). With capture off: no capture trigger is
+ * present. With it on (T15633), each step it runs has nothing to do: every
+ * sync schema folder is applied, every outbox table exists, the timestamp
+ * rewrite is settled, the live triggers equal the generated ones and every
+ * sync-set table is recorded as covered. Read-only.
  *
  * @param db - The store.
+ * @param scope - Its scope.
  * @returns True when the capture step writes nothing.
  * @task T14210
  */
-export function captureOpenPassReadOnly(db: DatabaseSync): boolean {
-  return !readSyncFlags(db)['sync.capture'] && liveCaptureTriggers(db).size === 0;
+export function captureOpenPassReadOnly(db: DatabaseSync, scope: TableScope): boolean {
+  if (!readSyncFlags(db)['sync.capture']) return liveCaptureTriggers(db).size === 0;
+  if (syncSchemaPending(db) || !CAPTURE_OUTBOX_TABLES.every((t) => hasTable(db, t))) return false;
+  if (settledTimestampCanon(db, scope) === null) return false;
+  const drift = captureTriggerDrift(db, scope);
+  return (
+    drift.missing.length + drift.differing.length + drift.extra.length === 0 &&
+    uncoveredTables(db, scope).length === 0
+  );
 }
 
 /**
@@ -1035,9 +1059,7 @@ export function syncCaptureOpenPass(
   ensureSyncSchema(db, { root: options.schemaRoot });
   // §2.3a rule 9: a missing outbox table with triggers present breaks every
   // captured write; re-create it before anything else writes.
-  healSyncSchema(db, ['_sync_capture', '_sync_frame', '_sync_undo', '_sync_meta'], {
-    root: options.schemaRoot,
-  });
+  healSyncSchema(db, CAPTURE_OUTBOX_TABLES, { root: options.schemaRoot });
   // §1.8: a store whose capture went on before S3c gets its one-time
   // timestamp rewrite here, with capture suspended, before the reinstall.
   canonicalizeStoreTimestamps(db, scope);

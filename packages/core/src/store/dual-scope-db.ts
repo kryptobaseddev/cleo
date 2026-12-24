@@ -105,8 +105,12 @@ import {
 import { rowUidFillEnabled } from './row-identity-flag.js';
 import { withSchemaSnapshot } from './sqlite-native.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
-import { captureOpenPassReadOnly, syncCaptureOpenPass } from './sync/capture.js';
-import { anySyncFlagOn } from './sync/flags.js';
+import {
+  captureOpenPassReadOnly,
+  captureRemintsPending,
+  syncCaptureOpenPass,
+} from './sync/capture.js';
+import { anySyncFlagOn, readSyncFlags } from './sync/flags.js';
 import { prepareRowIdentityUnderCapture } from './sync/identity-fill.js';
 import { syncMigrationHooks } from './sync/migration-hooks.js';
 import { auditScrubPending } from './sync/schema.js';
@@ -1134,20 +1138,22 @@ async function migrateScopeSchema(
  * - no row-identity schema to heal ({@link identityWorkOnOpen}) and no
  *   unscoped brain FTS update trigger;
  * - project: every owned trigger matches its owned DDL ({@link verifyOwnedTriggers});
- * - a live-sync open: the capture step only reads, no audit scrub is pending
- *   and every sync flag is off;
- * - the identity fill has nothing pending ({@link rowIdentityFillPending}).
+ * - a live-sync open: the capture step only reads ({@link captureOpenPassReadOnly}),
+ *   no audit scrub is pending, and every sync flag is off or the replica bind
+ *   only reads (`syncOpenPassSettled`, T15633);
+ * - the identity fill has nothing pending ({@link rowIdentityFillPending})
+ *   and, with capture on, no re-mint is due ({@link captureRemintsPending}).
  *
  * The writer-version check, the per-connection uid triggers and function, and
  * the exodus assessment run in the pass itself on both paths. Any doubt, or a
  * throw, answers false. Read-only.
  */
-function openSchemaAtHead(
+async function openSchemaAtHead(
   scope: DualScope,
   nativeDb: DatabaseSync,
   migrationsFolder: string,
-  syncMode: StoreSyncMode,
-): boolean {
+  sync: { readonly mode: StoreSyncMode; readonly dbPath: string },
+): Promise<boolean> {
   try {
     if (
       !hasTriggerSuspendTable(nativeDb) ||
@@ -1159,14 +1165,19 @@ function openSchemaAtHead(
     if (identityWorkOnOpen(nativeDb, scope)) return false;
     if (unscopedBrainFtsUpdateTriggers(nativeDb).length > 0) return false;
     if (scope === 'project' && verifyOwnedTriggers(nativeDb).length > 0) return false;
-    if (
-      syncMode !== 'off' &&
-      (!captureOpenPassReadOnly(nativeDb) || auditScrubPending(nativeDb) || anySyncFlagOn(nativeDb))
-    )
-      return false;
+    if (sync.mode !== 'off') {
+      if (!captureOpenPassReadOnly(nativeDb, scope) || auditScrubPending(nativeDb)) return false;
+      if (anySyncFlagOn(nativeDb)) {
+        const { syncOpenPassSettled } = await import('./sync/replica.js');
+        if (!syncOpenPassSettled(nativeDb, { dbPath: sync.dbPath, scope, mode: 'live' }))
+          return false;
+      }
+    }
     if (rowUidFillEnabled() && ROW_IDENTITY[scope].length > 0) {
       registerRowUidFunction(nativeDb, scope);
       if (rowIdentityFillPending(nativeDb, scope).length > 0) return false;
+      if (readSyncFlags(nativeDb)['sync.capture'] && captureRemintsPending(nativeDb, scope))
+        return false;
     }
     return true;
   } catch {
@@ -1733,7 +1744,12 @@ export async function openDualScopeDbAtPath(
       // a schema another writer changed while this open waited for it.
       const handle =
         (await withSchemaSnapshot(nativeDb, async () =>
-          openSchemaAtHead(scope, nativeDb, migrationsFolder, syncMode) ? coldOpen() : undefined,
+          (await openSchemaAtHead(scope, nativeDb, migrationsFolder, {
+            mode: syncMode,
+            dbPath: normalizedPath,
+          }))
+            ? coldOpen()
+            : undefined,
         )) ??
         (await withColdOpenLease(scope, nativeDb, () => withSchemaSnapshot(nativeDb, coldOpen), {
           execution,

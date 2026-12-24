@@ -116,6 +116,42 @@ export function ambiguousTimestamps(db: DatabaseSync, scope: TableScope): Column
 }
 
 /**
+ * What {@link canonicalizeStoreTimestamps} answers on a store it would not
+ * write, or null when its one-time rewrite is due. Both markers are written
+ * once and never removed, so the answer holds without the write lock.
+ * Read-only.
+ *
+ * @param db - The store.
+ * @param scope - Its scope.
+ * @returns The settled report, or null when the rewrite is due.
+ * @task T15633
+ */
+export function settledTimestampCanon(
+  db: DatabaseSync,
+  scope: TableScope,
+): TimestampCanonReport | null {
+  if (Object.keys(SYNC_TIMESTAMP_COLUMNS[scope]).length === 0) {
+    return { status: 'skipped', reason: `no timestamp columns in ${scope}` };
+  }
+  if (!hasTable(db, ROW_IDENTITY_META_TABLE)) {
+    return { status: 'skipped', reason: `${ROW_IDENTITY_META_TABLE} is absent` };
+  }
+  // Without the C2 flag table no trigger can be suspended, and a capture
+  // trigger (which reads it) cannot exist either.
+  if (!hasTriggerSuspendTable(db)) {
+    return { status: 'skipped', reason: 'cleo_trigger_suspend is absent' };
+  }
+  if (metaValue(db, TIMESTAMP_CANON_MARKER) !== undefined) return { status: 'already' };
+  if (metaValue(db, ROW_IDENTITY_SYNCED_KEY) !== undefined) {
+    return {
+      status: 'refused',
+      reason: `${ROW_IDENTITY_SYNCED_KEY} exists: timestamps are canonical on the wire only`,
+    };
+  }
+  return null;
+}
+
+/**
  * The one-time rewrite (§1.8): every accepted legacy value in
  * {@link SYNC_TIMESTAMP_COLUMNS}, except {@link CANON_EXCLUDED_COLUMNS},
  * becomes canonical. Refused values stay as they are and are counted.
@@ -132,24 +168,14 @@ export function canonicalizeStoreTimestamps(
   db: DatabaseSync,
   scope: TableScope,
 ): TimestampCanonReport {
+  // T15633: every open asks; a settled store answers without the write lock.
+  const settled = settledTimestampCanon(db, scope);
+  if (settled !== null) return settled;
   const tables = Object.entries(SYNC_TIMESTAMP_COLUMNS[scope]);
-  if (tables.length === 0) return { status: 'skipped', reason: `no timestamp columns in ${scope}` };
-  if (!hasTable(db, ROW_IDENTITY_META_TABLE)) {
-    return { status: 'skipped', reason: `${ROW_IDENTITY_META_TABLE} is absent` };
-  }
-  // Without the C2 flag table no trigger can be suspended, and a capture
-  // trigger (which reads it) cannot exist either.
-  if (!hasTriggerSuspendTable(db)) {
-    return { status: 'skipped', reason: 'cleo_trigger_suspend is absent' };
-  }
   const run = (): TimestampCanonReport => {
-    if (metaValue(db, TIMESTAMP_CANON_MARKER) !== undefined) return { status: 'already' };
-    if (metaValue(db, ROW_IDENTITY_SYNCED_KEY) !== undefined) {
-      return {
-        status: 'refused',
-        reason: `${ROW_IDENTITY_SYNCED_KEY} exists: timestamps are canonical on the wire only`,
-      };
-    }
+    // Another process may have run it while this one waited for the lock.
+    const raced = settledTimestampCanon(db, scope);
+    if (raced !== null) return raced;
     const rewritten: Record<string, number> = {};
     const ambiguous: Record<string, number> = {};
     withTriggersSuspended(db, ['capture', 'side-effect'], 'forward', () => {
