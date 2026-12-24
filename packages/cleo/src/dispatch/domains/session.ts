@@ -744,6 +744,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(endResult.error?.code ?? 'E_INTERNAL'),
         endResult.error?.message ?? 'Unknown error',
         'end',
+        // Keep the typed error's next step (e.g. E_SESSION_AMBIGUOUS names its fix).
+        endResult.error?.fix,
+        endResult.error?.details as Record<string, unknown> | undefined,
       );
     }
 

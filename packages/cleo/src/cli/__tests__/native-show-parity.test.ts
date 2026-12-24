@@ -1272,9 +1272,9 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           expectedSessionId: sesWorktree,
         },
         {
-          label: 'Claude Code beats Codex + tmux + iTerm',
+          label: 'Claude Code beats tmux + iTerm',
           cwd: bindProject,
-          env: { ...claudeEnv, ...codexEnv, ...tmuxEnv, ...itermEnv },
+          env: { ...claudeEnv, ...tmuxEnv, ...itermEnv },
           expectedSessionId: sesClaude,
         },
         {
@@ -1354,6 +1354,18 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         ...adoptEnv,
       });
       expect(adoptSpy.status, 'provider adoption over human tab must fall back').toBe(91);
+
+      // T15661: two provider ids mean nested harnesses. Only Node's ancestry walk
+      // tells whose is whose, and here nothing proves it: no bound session.
+      const nestedEnv = { ...claudeEnv, ...codexEnv };
+      const nestedSpy = runNativeWithFallbackSpy(bindProject, fixtureHome, ['show', activeTaskId], {
+        CLEO_NATIVE: '1',
+        ...nestedEnv,
+      });
+      expect(nestedSpy.status, 'nested harness ids must fall back').toBe(91);
+      const nestedNode = runNode(bindProject, fixtureHome, ['show', activeTaskId], nestedEnv);
+      const nestedMeta = (JSON.parse(nestedNode.stdout) as { meta: { sessionId?: string } }).meta;
+      expect(nestedMeta.sessionId, 'an unproven harness names no session').toBeUndefined();
 
       // AC4: A session with a recorded `harness:` process-anchored binding row
       // MUST fall back so Node runs crash-resume / process-liveness checks.
