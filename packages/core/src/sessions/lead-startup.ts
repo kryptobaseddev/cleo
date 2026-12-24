@@ -30,6 +30,7 @@ const observation = z.object({
   prCheck: z.looseObject({ state: z.string() }),
   actionPrStatus: z.string(),
   leadTransfer: z.looseObject({ authorized: z.literal(false) }).optional(),
+  holds: z.looseObject({ total: z.number(), notes: z.array(z.unknown()) }).optional(),
 });
 const checkpoint = z.looseObject({
   sourceTaskIds: z.tuple([z.string(), z.string()]),
@@ -73,6 +74,7 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
+  handoffState: z.enum(['current', 'drifted', 'held']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
   next: z.literal('cleo session board').optional().catch(undefined),
