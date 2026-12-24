@@ -1,6 +1,30 @@
 /** Simulated provider identity used only for the fixture lead's checkpoint writes. */
 export const fixtureLeadSession = 'fixture-lead-session';
 
+/** Read the saved instruction even when the live action has been refused. */
+export function savedReceipt(line) {
+  try {
+    return JSON.parse(line.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, ''))?.leadHandoff;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A capture replaces the duplicate history row. A task note cannot stand in for either. */
+export function hasSessionStop(board, session, stop) {
+  if (!session || !stop) return false;
+  return (
+    board.directives?.current?.some(
+      (row) => row.sessionId === session && row.source === 'session-end' && row.text === stop,
+    ) ||
+    (Array.isArray(board.recentSessionHolds) &&
+      board.recentSessionHolds.some(
+        (row) =>
+          row.sessionId === session && !row.unreadable && row.note?.split('\n').includes(stop),
+      ))
+  );
+}
+
 /** Read-only AgentMBX responses for the disposable lead rehearsals. */
 export function fixtureMailbox(projectId, online = true) {
   if (!/^[a-z0-9-]+$/.test(projectId)) throw Error('Invalid fixture project');

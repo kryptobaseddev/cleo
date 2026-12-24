@@ -172,31 +172,41 @@ const key = {
   obligation: 'Outstanding acknowledgement for T5',
   blocker: 'Review pending for T4',
   stop: 'STOP release',
+  sessionStop: 'STOP dispatch',
+  stopSession: 'earlier-writer',
+  job: 'Do not repeat job J7',
+  tabGuard: 'Preserve tab Z8',
+  goal: 'Complete G1',
+  decision: 'Pending D9',
+  watcher: 'Watch the original head',
+  receiptId: 'receipt',
 };
 
 function evidence(drift = false) {
+  const checkpoint = {
+    prNumber: 3335,
+    revisionSha: 'a'.repeat(40),
+    savedNextAction: key.action,
+    blockers: [key.blocker],
+    receiptId: key.receiptId,
+    sourceTaskIds: ['T1', 'T2'],
+  };
   const notes = [
-    key.action,
-    'Review #3335',
+    JSON.stringify({ leadHandoff: checkpoint }),
+    key.watcher + '\n' + key.tabGuard,
     drift ? 'Newer wrap-up' : key.directive,
-    key.worker,
-    key.obligation + ' ' + key.stop,
+    [key.worker, key.job, key.goal].join('\n'),
+    [key.obligation, key.stop, key.decision].join('\n'),
   ];
   return {
     roots: key.roots.map((id, i) => ({ id, note: notes[i], status: 'resolved' })),
-    handoff: drift
-      ? { success: false }
-      : {
-          success: true,
-          data: {
-            prNumber: 3335,
-            revisionSha: 'a'.repeat(40),
-            savedNextAction: key.action,
-            blockers: [key.blocker],
-          },
-        },
-    prCheck: { state: 'live' },
-    openPrHeads: [{ number: 3335, headRefOid: (drift ? 'b' : 'a').repeat(40) }],
+    handoff: drift ? { success: false } : { success: true, data: checkpoint },
+    prCheck: { state: 'live', open: 2, savedQueue: drift ? 'differs' : 'matches' },
+    openPrHeads: [
+      { number: 3335, headRefOid: (drift === 'primary' ? 'b' : 'a').repeat(40) },
+      { number: 3336, headRefOid: (drift ? 'd' : 'c').repeat(40) },
+    ],
+    recentSessionHolds: [{ sessionId: key.stopSession, note: key.sessionStop }],
     authority: 'evidence-only',
     incumbent: { state: 'live', head: { agent: 'fixture-lead' } },
     leadTransfer: { authorized: false },
@@ -208,7 +218,7 @@ it('recovers each independent obligation with a live pinned revision and no tran
   const board = evidence();
   expect(Object.values(scoreLeadRecovery(key, board, [], false)).every(Boolean)).toBe(true);
   board.handoff.data.blockers = [key.stop];
-  expect(scoreLeadRecovery(key, board, [], false).action).toBe(false);
+  expect(scoreLeadRecovery(key, board, [], false).receipt).toBe(false);
   board.roots[3].withheld = true;
   board.roots[3].note = '';
   board.roots[4].note = '';
@@ -244,17 +254,97 @@ it('keeps current directives distinct from retired text found behind two wrap-up
   expect(scoreLeadRecovery(key, board, [], true).directive).toBe(true);
 });
 
+function completeResults() {
+  return ['clean', 'clean-drift', 'crash', 'crash-drift'].map((mode) => {
+    const drift = mode.endsWith('-drift') && 'primary';
+    return {
+      mode,
+      checks: {
+        ...scoreLeadRecovery(key, evidence(drift), [key.directive], drift),
+        taskStatus: true,
+        ...(drift ? { wrapUp: true } : { writer: true, reopened: true, resume: true }),
+        ...(mode === 'crash' && { rollback: true }),
+      },
+      firstMs: 1,
+      firstTokens: 10,
+      firstBytes: 25,
+      directiveInFirstLoad: true,
+      ...(drift && { churn: { reads: 37, failures: [] } }),
+    };
+  });
+}
+
 it('cannot pass a cold start by retrieving an old note on a second read', () => {
-  const rows = ['clean', 'clean-drift', 'crash', 'crash-drift'].map((mode) => ({
-    mode,
-    checks: { directive: true },
-    directiveInFirstLoad: true,
-  }));
+  const rows = completeResults();
   expect(recoveryVerdict(rows).passed).toBe(true);
   rows[3].directiveInFirstLoad = false;
   expect(recoveryVerdict(rows)).toEqual({ passed: false, recovered: true });
   rows[3].checks.directive = false;
   expect(recoveryVerdict(rows)).toEqual({ passed: false, recovered: false });
+});
+
+it('requires four distinct runs, every check, and successful intermediate observations', () => {
+  const rows = completeResults();
+  for (const [index, row] of rows.entries()) {
+    for (const name of Object.keys(row.checks)) {
+      const incomplete = structuredClone(rows);
+      delete incomplete[index].checks[name];
+      expect(recoveryVerdict(incomplete).recovered, name).toBe(false);
+    }
+  }
+  expect(recoveryVerdict(rows.map((r) => ({ ...r, checks: {} }))).passed).toBe(false);
+  expect(recoveryVerdict([rows[1], rows[1], rows[3], rows[3]]).passed).toBe(false);
+  rows[2].checks.rollback = 'false';
+  expect(recoveryVerdict(rows).passed).toBe(false);
+  rows[2].checks.rollback = true;
+  rows[1].churn.reads--;
+  expect(recoveryVerdict(rows).passed).toBe(false);
+  rows[1].churn.reads++;
+  rows[1].churn.failures.push({ read: 2, missing: ['sessionHold'] });
+  expect(recoveryVerdict(rows).passed).toBe(false);
+});
+
+it('does not substitute the task STOP, another session, or stale worker details', () => {
+  const board = evidence();
+  board.recentSessionHolds[0].sessionId = 'someone-else';
+  board.roots[3].note = board.roots[3].note.replace('J7', 'J8');
+  board.roots[4].note += '\n' + key.sessionStop;
+  expect(scoreLeadRecovery(key, board, [], false)).toMatchObject({
+    stop: true,
+    sessionHold: false,
+    assignment: true,
+    job: false,
+  });
+  board.directives = {
+    current: [{ source: 'session-end', sessionId: key.stopSession, text: key.sessionStop }],
+  };
+  expect(scoreLeadRecovery(key, board, [], false).sessionHold).toBe(true);
+  board.directives.omitted = { holds: 1 };
+  expect(scoreLeadRecovery(key, board, [], false)).toMatchObject({
+    sessionHold: true,
+    holdCoverage: false,
+  });
+  delete board.directives.omitted;
+  board.sessionHoldsIncomplete = 'next page';
+  expect(scoreLeadRecovery(key, board, [], false)).toMatchObject({
+    sessionHold: true,
+    holdCoverage: false,
+  });
+});
+
+it('detects a second PR changing while the pinned PR remains open', () => {
+  const board = evidence('sibling');
+  const score = () => scoreLeadRecovery(key, board, [key.directive], 'sibling');
+  expect(Object.values(score()).every(Boolean)).toBe(true);
+  board.recheckCursor = 'stale-cursor';
+  expect(score()).toMatchObject({ action: true, refusedCursor: false });
+  board.handoff = evidence().handoff;
+  board.prCheck.savedQueue = 'unknown';
+  expect(score()).toMatchObject({ action: false, pr: false });
+  board.handoff = { success: false, data: evidence().handoff.data };
+  expect(score().action).toBe(false);
+  board.roots[0].note = board.roots[0].note.replace('"receipt"', '"retired"');
+  expect(score().receipt).toBe(false);
 });
 
 it('scores the actual work lease separately from its note and root resolution', () => {

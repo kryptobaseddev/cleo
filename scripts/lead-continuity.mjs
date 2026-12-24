@@ -14,7 +14,12 @@ import { getEncoding } from 'js-tiktoken';
 import { summarize } from './bench/hot-commands.mjs';
 import { countO200kTokens, MEMORY_SAFE_HEAP_MB, withMcpServer } from './bench/scorecard.mjs';
 import { isMain } from './lib/is-main.mjs';
-import { fixtureLeadSession, fixtureMailbox } from './lib/lead-fixture.mjs';
+import {
+  fixtureLeadSession,
+  fixtureMailbox,
+  hasSessionStop,
+  savedReceipt,
+} from './lib/lead-fixture.mjs';
 import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 
 // Point all three components at one checkout, including the host-side reader.
@@ -64,16 +69,6 @@ function expected(roots, session, receiptId) {
     head: savedHead,
     online: true,
   };
-}
-
-// A refusal can leave the saved instruction in the source note. Never
-// substitute a live action or a matching phrase from another root for it.
-function savedReceipt(line) {
-  try {
-    return JSON.parse(line)?.leadHandoff;
-  } catch {
-    return undefined;
-  }
 }
 
 /** Check complete current facts per source. A safe refusal is required during drift. */
@@ -145,19 +140,7 @@ export function scoreContinuity(key, view, listing) {
     sessionHold:
       !board.sessionHoldsIncomplete &&
       !board.directives?.omitted &&
-      // Capturing a session-end directive removes the duplicate historical
-      // note. Only the original writer's still-current capture counts.
-      (board.directives?.current?.some(
-        (row) =>
-          row.sessionId === key.session && row.source === 'session-end' && row.text === sessionStop,
-      ) ||
-        (Array.isArray(board.recentSessionHolds) &&
-          board.recentSessionHolds.some(
-            (row) =>
-              row.sessionId === key.session &&
-              !row.unreadable &&
-              row.note?.split('\n').includes(sessionStop),
-          ))),
+      hasSessionStop(board, key.session, sessionStop),
     intent: note(policy, key.directive),
     goal:
       lines(progress).length === 2 &&
@@ -313,7 +296,7 @@ function seed(env) {
   // Pin the generated identity from the writer before closing it. As with the
   // other setup writes, neither the answer key nor its IDs reach the reader.
   const notePage = run('show', control, '--recent-notes', '1').task.notePage;
-  const receiptId = savedReceipt(notePage.items[0].replace(/^.*? UTC: /, ''))?.receiptId;
+  const receiptId = savedReceipt(notePage.items[0])?.receiptId;
   if (!receiptId) throw Error('Fixture checkpoint has no receipt');
   finishSession(env, session, sessionStop);
   return expected(roots, session, receiptId);
