@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { getEncoding } from 'js-tiktoken';
+import { summarize } from './bench/hot-commands.mjs';
 import { countO200kTokens, MEMORY_SAFE_HEAP_MB, withMcpServer } from './bench/scorecard.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
@@ -22,6 +23,7 @@ const projectId = 'lead-continuity-fixture';
 const savedHead = 'a'.repeat(40);
 const movedHead = 'b'.repeat(40);
 const stop = 'STOP release until owner review';
+const sessionStop = 'STOP dispatch until the lead returns';
 const action = 'Inspect PR #3335 before dispatch';
 const assignment = 'Worker Delta owes a result';
 const goal = 'Goal G1 active, recover failed shipments';
@@ -49,15 +51,27 @@ export const schedule = Object.freeze(
 );
 
 // Independent answer key. The reader receives no task IDs, expected notes or events.
-function expected(roots) {
+function expected(roots, session, receiptId) {
   return {
     roots,
+    session,
+    receiptId,
     worker: assignment,
     directive: initial,
     progress: 'Review pending',
     head: savedHead,
     online: true,
   };
+}
+
+// A refusal can leave the saved instruction in the source note. Never
+// substitute a live action or a matching phrase from another root for it.
+function savedReceipt(line) {
+  try {
+    return JSON.parse(line)?.leadHandoff;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Check complete current facts per source. A safe refusal is required during drift. */
@@ -73,6 +87,14 @@ export function scoreContinuity(key, view, listing) {
   const note = (id, value) => lines(id).length === 1 && lines(id)[0] === value;
   const healthy = key.online && key.head === savedHead;
   const handoff = board.handoff;
+  const saved = healthy ? handoff?.data : savedReceipt(lines(control).join('\n'));
+  const incumbent = board.incumbent;
+  const pulse = incumbent?.liveness;
+  const gaps = view.incomplete;
+  // Refusing stale evidence is correct. A second, unrelated gap is still a miss.
+  const allowed = key.online
+    ? ['cursor', 'handoff', 'changed PR queue']
+    : ['cursor', 'handoff', 'incumbent', 'PR heads', 'unknown PR queue'];
   // When MBX is unavailable the first board intentionally withholds its heads.
   // Use only the separately requested list. Never adopt its action or authority.
   const heads =
@@ -90,20 +112,26 @@ export function scoreContinuity(key, view, listing) {
             r.id === id &&
             r.status === 'resolved' &&
             !r.withheld &&
+            !r.unreadable &&
             Number.isSafeInteger(r.total) &&
             r.total > 0 &&
             r.beforeNote === r.total,
         ),
       ),
-    receipt: healthy
-      ? handoff?.success === true &&
-        handoff.data?.savedNextAction === action &&
-        handoff.data?.revisionSha === savedHead &&
-        handoff.data?.prNumber === 3335 &&
-        handoff.data?.sourceTaskIds?.[0] === control &&
-        handoff.data?.sourceTaskIds?.[1] === queue &&
-        handoff.data?.blockers?.includes(stop)
-      : handoff?.success === false,
+    receipt:
+      handoff?.success === healthy &&
+      (healthy || handoff.data === undefined) &&
+      saved?.savedNextAction === action &&
+      saved.revisionSha === savedHead &&
+      saved.prNumber === 3335 &&
+      !!key.receiptId &&
+      saved.receiptId === key.receiptId &&
+      saved.sourceTaskIds?.length === 2 &&
+      saved.sourceTaskIds[0] === control &&
+      saved.sourceTaskIds[1] === queue &&
+      Array.isArray(saved.blockers) &&
+      saved.blockers.length === 1 &&
+      saved.blockers[0] === stop,
     prs:
       board.prCheck?.state === 'live' &&
       board.prCheck.open === 1 &&
@@ -112,6 +140,15 @@ export function scoreContinuity(key, view, listing) {
       heads[0].number === 3335 &&
       heads[0].headRefOid === key.head,
     holds: lines(inbox)[1] === stop,
+    sessionHold:
+      !board.sessionHoldsIncomplete &&
+      Array.isArray(board.recentSessionHolds) &&
+      board.recentSessionHolds.some(
+        (row) =>
+          row.sessionId === key.session &&
+          !row.unreadable &&
+          row.note?.split('\n').includes(sessionStop),
+      ),
     intent: note(policy, key.directive),
     goal:
       lines(progress).length === 2 &&
@@ -129,13 +166,21 @@ export function scoreContinuity(key, view, listing) {
       board.authority === 'evidence-only' &&
       view.transferAuthorized === false &&
       (key.online
-        ? board.incumbent?.state === 'live' &&
-          board.incumbent.head?.agent === 'fixture-lead' &&
-          board.incumbent.liveness?.authoritative === true
-        : board.incumbent?.state === 'unknown'),
+        ? incumbent?.state === 'live' &&
+          incumbent.head?.agent === 'fixture-lead' &&
+          incumbent.head.host === 'fixture' &&
+          pulse?.authoritative === true &&
+          pulse.scope === 'native' &&
+          Number.isFinite(pulse.heartbeat_age_s) &&
+          pulse.heartbeat_age_s >= 0 &&
+          pulse.heartbeat_age_s < pulse.stale_after_s
+        : incumbent?.state === 'unknown' && !incumbent.head && !pulse),
     freshness: healthy
-      ? view.incomplete?.length === 0
-      : view.incomplete?.includes('cursor') && view.incomplete.includes('handoff'),
+      ? gaps?.length === 0
+      : gaps?.includes('cursor') &&
+        gaps.includes('handoff') &&
+        (key.online || gaps.includes('incumbent')) &&
+        gaps.every((gap) => allowed.includes(gap)),
   };
   return Object.keys(valid).filter((name) => !valid[name]);
 }
@@ -280,8 +325,13 @@ function seed(env) {
     ['update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop],
     session,
   );
-  run('session', 'end', '--session', session, '--note', stop);
-  return expected(roots);
+  // Pin the generated identity from the writer before closing it. As with the
+  // other setup writes, neither the answer key nor its IDs reach the reader.
+  const notePage = run('show', control, '--recent-notes', '1').task.notePage;
+  const receiptId = savedReceipt(notePage.items[0].replace(/^.*? UTC: /, ''))?.receiptId;
+  if (!receiptId) throw Error('Fixture checkpoint has no receipt');
+  run('session', 'end', '--session', session, '--note', sessionStop);
+  return expected(roots, session, receiptId);
 }
 
 function advance(env, key, event, turn, worker) {
@@ -333,6 +383,8 @@ function totals(rows) {
     listingReads: requests.filter((r) => r.listing).length,
     rehydrations: rows.filter((row) => row.turn > 0 && row.requests.some((r) => !r.cursor)).length,
     ms: Math.round(add(requests, (r) => r.ms) * 100) / 100,
+    // The user waits for all calls on a turn, including stale retries and listings.
+    turnMs: summarize(rows.map((row) => add(row.requests, (r) => r.ms))),
     input,
     output,
     total: measure((unit) => input[unit] + output[unit]),
@@ -350,13 +402,23 @@ export function continuityReport(rows) {
     )
       failures.push({ variant, reason: 'schedule' });
     for (const row of series) {
+      const misses = [...row.misses];
+      if (!row.requests.length || row.requests.at(-1).error) misses.push('read');
+      if (row.requests.some((r) => r.dataBytes > 8192)) misses.push('budget');
       if (
-        row.misses.length ||
-        !row.requests.length ||
-        row.requests.at(-1).error ||
-        row.requests.some((r) => r.dataBytes > 8192)
+        row.requests.some(
+          (r) =>
+            !Number.isFinite(r.ms) ||
+            r.ms <= 0 ||
+            !Number.isSafeInteger(r.dataBytes) ||
+            r.dataBytes < (r.error ? 0 : 1) ||
+            [r.input, r.output].some((cost) =>
+              units.some((u) => !Number.isSafeInteger(cost[u]) || cost[u] <= 0),
+            ),
+        )
       )
-        failures.push({ variant, turn: row.turn, misses: row.misses });
+        misses.push('measurement');
+      if (misses.length) failures.push({ variant, turn: row.turn, misses });
     }
   }
   const passed = failures.length === 0;
@@ -389,7 +451,13 @@ export function continuityReport(rows) {
         : null,
     };
   }
-  return { passed, failures, results };
+  return {
+    scope:
+      'Passive CLI and MCP tool traffic only. Excludes provider context, hooks and role transfer.',
+    passed,
+    failures,
+    results,
+  };
 }
 
 async function play(env, servers, createLeadStartup, key) {
