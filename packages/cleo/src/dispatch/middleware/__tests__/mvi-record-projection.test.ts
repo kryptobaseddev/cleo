@@ -382,7 +382,11 @@ describe('lead CLI defaults (T15671)', () => {
       fullView: 'cleo focus T9922 --full',
       blockers: ['T2'],
       identity: data.identity,
-      coverage: { status: 'partial', _withheld: { capabilities: expect.any(Number) } },
+      // Named fields are summed, never dropped: the marker still carries their bytes.
+      coverage: {
+        status: 'partial',
+        _withheld: { '*': Buffer.byteLength(JSON.stringify(data.coverage.capabilities)) },
+      },
     });
     setProjectionOptOut(true);
     expect((await read()).data).toEqual(data);

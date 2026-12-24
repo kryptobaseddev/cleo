@@ -513,6 +513,8 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       'show T1 --full',
       'done --from-merge 12 --dry-run',
       'find $HOME a\\b $(id)',
+      'show T1 --holds --field /data/task/notePage',
+      'show T1 --recent-notes 20 --before-note 25 --field /data/task/notePage',
       'add Finding --type task --parent=T300 --acceptance Fixed',
       'add Finding --type task --parent=T301 --acceptance Fixed',
       'add Finding --type task --parent=T302 --acceptance Fixed',
