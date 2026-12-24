@@ -1243,6 +1243,38 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15706 binds the lead question to the retained board across cold readers', async () => {
+      execFileSync('git', ['init', '-q', root]);
+      const { refreshLeadCrashCheckpoint } = await import('../lead-checkpoint.js');
+      const { recordOwnerWait } = await import('../owner-wait.js');
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      const env = { CLEO_SESSION_ID: 'ses_live' };
+      const event = { provider: 'claude-code', phase: 'pending', callId: 'toolu_abc' } as const;
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      const before = await read();
+      expect(before).toMatchObject({ checkpointAge: { ownerWait: { state: 'unknown' } } });
+      expect(await recordOwnerWait(root, env, event)).toBe(true);
+      await closeAllDatabases();
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      const waiting = await read();
+      expect(waiting).toMatchObject({
+        checkpointAge: {
+          ownerWait: { provider: 'claude-code', state: 'pending', since: expect.any(String), count: 1 },
+        },
+      });
+      expect(waiting.recheckCursor).toBeTruthy();
+      expect(waiting.recheckCursor).not.toBe(before.recheckCursor);
+      expect((await read()).recheckCursor).toBe(waiting.recheckCursor);
+      expect(Buffer.byteLength(JSON.stringify(waiting))).toBeLessThanOrEqual(8192);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      await recordOwnerWait(root, env, { ...event, phase: 'interrupted' });
+      const after = await read();
+      expect(after).toMatchObject({ checkpointAge: { ownerWait: { state: 'interrupted' } } });
+      expect(after.recheckCursor).not.toBe(waiting.recheckCursor);
+      expect(after.leadTransfer.authorized).toBe(false);
+    });
+
     it('T15637 keeps written session holds separate from a checkpoint across a later worker and a cold host read', async () => {
       const { createLeadStartup } = await import('../lead-startup.js');
       const accessor = await getTaskAccessor(root);

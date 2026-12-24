@@ -1281,22 +1281,43 @@ function providerArg(rest: readonly string[]): string | undefined {
 
 // A native question is observable before Stop. Only a matching tool from
 // a bound harness is eligible. Never read an identity from stdin.
-async function observeQuestion(stdin:string, io:HookIo, tool:string|null) {
+async function observeQuestion(stdin: string, io: HookIo, tool: string | null) {
   if (!tool || !stdin.includes('"hook_event_name"')) return false;
-  let input: Record<string,unknown>;
-  try { input=JSON.parse(stdin); } catch { return false; }
-  if (!input || typeof input.hook_event_name!=='string' || !['PreToolUse','PostToolUse','PostToolUseFailure','PermissionDenied'].includes(input.hook_event_name)) return false;
-  if (input.tool_name!==tool || typeof input.tool_use_id!=='string' || input.agent_id ||
+  let input: Record<string, unknown>;
+  try {
+    input = JSON.parse(stdin);
+  } catch {
+    return false;
+  }
+  if (
+    !input ||
+    typeof input.hook_event_name !== 'string' ||
+    !['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied'].includes(
+      input.hook_event_name,
+    )
+  )
+    return false;
+  if (
+    input.tool_name !== tool ||
+    typeof input.tool_use_id !== 'string' ||
+    input.agent_id ||
     (!io.env.CLEO_SESSION_ID && !io.env.CLAUDE_CODE_SESSION_ID) ||
-    (io.env.CLAUDE_CODE_SESSION_ID && input.session_id!==io.env.CLAUDE_CODE_SESSION_ID)) return true;
+    (io.env.CLAUDE_CODE_SESSION_ID && input.session_id !== io.env.CLAUDE_CODE_SESSION_ID)
+  )
+    return true;
   const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
-  await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd,io.env,{
-    provider:'claude-code',
-    callId:input.tool_use_id,
-    phase: input.hook_event_name==='PreToolUse' ? 'pending' :
-      input.hook_event_name==='PostToolUse' ? 'returned' :
-        input.is_interrupt===true ? 'interrupted':'failed',
-  }).catch(()=>undefined);
+  await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd, io.env, {
+    provider: 'claude-code',
+    callId: input.tool_use_id,
+    phase:
+      input.hook_event_name === 'PreToolUse'
+        ? 'pending'
+        : input.hook_event_name === 'PostToolUse'
+          ? 'returned'
+          : input.is_interrupt === true
+            ? 'interrupted'
+            : 'failed',
+  }).catch(() => undefined);
   return true;
 }
 
@@ -1314,8 +1335,13 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
   }
   try {
     const lookup = await entry.caampAskToolLookup();
-    const stdin=await io.readStdin();
-    if (provider==='claude-code' && await observeQuestion(stdin,io,lookup.toolFor(provider))) return 0;
+    const stdin = await io.readStdin();
+    if (
+      provider === 'claude-code' &&
+      stdin.includes('"tool_use_id"') &&
+      (await observeQuestion(stdin, io, lookup.toolFor(provider)))
+    )
+      return 0;
     const answer = await entry.askEnforceHook(provider, stdin, io.env, lookup);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
     if (answer.stderr !== '') io.writeStderr(answer.stderr);

@@ -19,7 +19,7 @@
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { updateJsonConfigFile } from '@cleocode/caamp';
+import { getProviderAskTool, updateJsonConfigFile } from '@cleocode/caamp';
 import { PROVIDER_NATIVE_EVENT_MAPS } from '@cleocode/caamp/hooks';
 import type { AdapterHookProvider } from '@cleocode/contracts';
 import {
@@ -58,9 +58,43 @@ export const NATIVE_OBSERVE_HOOK_COMMAND =
 export const NATIVE_NEXUS_HOOK_COMMAND =
   'cleo nexus analyze --incremental --json > /dev/null 2>&1 && cleo observe "NEXUS re-indexed after $TOOL_NAME on $TOOL_INPUT_file_path" --title "nexus-post-check" --quiet # cleo-hook';
 
+// A passive observer. Never pass a hook response back to the tool permission
+// channel, even on a machine still running an older CLEO.
+export const NATIVE_OWNER_WAIT_COMMAND =
+  'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null 2>&1; exit 0 # cleo-owner-wait';
+
+function installQuestionObservers(hooks: Record<string, unknown>) {
+  const matcher = getProviderAskTool(PROVIDER_ID).toolName;
+  if (!matcher) return false;
+  let changed = false;
+  for (const event of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied']) {
+    const entries = hooks[event];
+    if (
+      Array.isArray(entries) &&
+      entries.some(
+        (entry) =>
+          isPlainObject(entry) &&
+          entry.matcher === matcher &&
+          Array.isArray(entry.hooks) &&
+          entry.hooks.some(
+            (item: unknown) => isPlainObject(item) && item.command === NATIVE_OWNER_WAIT_COMMAND,
+          ),
+      )
+    )
+      continue;
+    appendHookEntry(hooks, event, {
+      matcher,
+      hooks: [{ type: 'command', command: NATIVE_OWNER_WAIT_COMMAND, timeout: 5 }],
+    });
+    changed = true;
+  }
+  return changed;
+}
+
 /** Every command {@link ClaudeCodeHookProvider.registerNativeHooks} writes, and alone may remove. */
 const NATIVE_HOOK_COMMANDS: ReadonlySet<string> = new Set([
   NATIVE_STOP_HOOK_COMMAND,
+  NATIVE_OWNER_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
@@ -225,7 +259,8 @@ export class ClaudeCodeHookProvider implements AdapterHookProvider {
       // T13796: one Stop hook, folding in the separate ask-enforce and old session-end hooks.
       const stopChanged = applyStopDispatch(hooks, 'claude-code', true);
       const endChanged = applySessionEndHook(hooks, true);
-      if (!fresh) return stopChanged || endChanged;
+      const waitChanged = installQuestionObservers(hooks);
+      if (!fresh) return stopChanged || endChanged || waitChanged;
       appendHookEntry(hooks, 'PostToolUse', {
         matcher: 'Write|Edit',
         hooks: [

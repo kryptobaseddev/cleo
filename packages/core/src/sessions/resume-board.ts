@@ -810,7 +810,18 @@ export async function readResumeLead(
   await getTaskAccessor(projectRoot);
   const board = await readLeadEvidence(projectRoot, mbx, prs, compact, refresh);
   const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow()));
-  if (!saved) return board;
+  const wait = saved?.ownerWait ?? { state: 'unknown' as const };
+  // Bind changes to the observed native question independently of the ticking
+  // checkpoint age. Never create a cursor for a board that lacked one.
+  const recheckCursor =
+    board.recheckCursor && wait.state !== 'unknown'
+      ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
+      : board.recheckCursor;
+  const ceiling = leadByteLimit(
+    board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+  );
+  const withWait = { ...board, ownerWait: wait, recheckCursor };
+  if (!saved) return Buffer.byteLength(JSON.stringify(withWait)) <= ceiling ? withWait : board;
   const { recovery, ...age } = saved;
   let checkpointAge: ResumeLeadCheckpointAge = saved;
   if ('intent' in recovery && recovery.intent && 'savedNextAction' in recovery.intent) {
@@ -825,15 +836,18 @@ export async function readResumeLead(
     if (shownAt) checkpointAge = { ...age, recovery: { ...recovery, intent: { shownAt } } };
   }
   // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
-  const limit =
-    leadByteLimit(
-      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
-    ) - 144;
+  const limit = ceiling - 144;
   for (const entry of [checkpointAge, { ...age, recovery: { read: recovery.read } }]) {
-    const placed = { ...board, checkpointAge: entry };
+    const placed = { ...board, recheckCursor, checkpointAge: entry };
     if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
   }
-  return board;
+  if (Buffer.byteLength(JSON.stringify(withWait)) <= ceiling) return withWait;
+  // An omitted wait must never be reusable as a negative observation.
+  if (wait.state === 'unknown') return board;
+  const compactWait = { ...withWait, guidance: undefined, recheckCursor: null };
+  return Buffer.byteLength(JSON.stringify(compactWait)) <= ceiling
+    ? compactWait
+    : { ...board, recheckCursor: null };
 }
 
 /** The lead board's own evidence: sources, handoff, holds and the cursor that binds them. */
@@ -1410,7 +1424,12 @@ async function readLeadCheckpointAge(
     nowMs,
   );
   if (!checkpoint) return undefined;
+  const { readOwnerWait } = await import('./owner-wait.js');
+  const ownerWait = await readOwnerWait(projectRoot, checkpoint.sessionId).catch(() => ({
+    state: 'unknown' as const,
+  }));
   return {
+    ownerWait,
     at: checkpoint.at,
     minutes: checkpoint.ageMinutes,
     text: checkpoint.ageText,
