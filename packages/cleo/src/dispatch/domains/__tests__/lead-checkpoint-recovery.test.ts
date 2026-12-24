@@ -267,7 +267,20 @@ esac
       const recentSessionHolds = [
         { sessionId: expect.any(String), endedAt: expect.any(String), note: historicalStop },
       ];
-      expect(first.data.recentSessionHolds).toEqual(recentSessionHolds);
+      // The session-end STOP is a standing directive now (T15642). Every view
+      // shows it there once. The dated history read is unchanged.
+      const directives = {
+        current: [
+          {
+            id: expect.any(String),
+            text: historicalStop,
+            source: 'session-end',
+            sessionId: expect.any(String),
+          },
+        ],
+      };
+      expect(first.data).toMatchObject({ directives });
+      expect(first.data).not.toHaveProperty('recentSessionHolds');
       const page = cli(['session', 'board', '--lead', '--cursor', 'holds.first']);
       expect(page).toMatchObject({ holds: recentSessionHolds, nextCursor: null });
       expect((await read('holds.first')).data).toEqual(page);
@@ -338,7 +351,7 @@ esac
         expect(JSON.parse(line ?? 'null'), provider + ' ' + context.slice(0, 130)).toMatchObject({
           transferAuthorized: false,
           board: {
-            recentSessionHolds,
+            directives,
             ...(provider === 'codex' && {
               incumbent: { state: 'live', head: { agent: 'fixture-lead' } },
             }),
@@ -346,7 +359,7 @@ esac
         });
       }
       const captured = {
-        recentSessionHolds,
+        directives,
         leadTransfer,
         authority: 'evidence-only',
         handoff: {
@@ -374,7 +387,15 @@ esac
         prCheck: { state: 'live', open: 2, savedQueue: 'differs' },
       };
       expect(cli([...route.cli.split(' ').slice(1), '--no-mbx', '--prs'])).toMatchObject(changed);
-      expect(await read()).toMatchObject({ success: true, data: changed });
+      expect(await read()).toMatchObject({ success: true, data: { ...changed, directives } });
+      // Once retired it leaves the board, and the history read still has it.
+      const { id } = first.data.directives.current[0];
+      const lead = cli(['session', 'start', '--name', 'Lead', '--agent', 'lead']) as Session;
+      cli(['session', 'directive', 'retire', id, '--reason', 'Review passed'], lead.id);
+      const retired = await read();
+      expect(retired).toMatchObject({ success: true, data: { directives: { current: [] } } });
+      expect(JSON.stringify(retired.data)).not.toContain(historicalStop);
+      expect(cli(['session', 'board', '--lead', '--cursor', 'holds.first'])).toEqual(page);
       return;
     }
     expect(first).toMatchObject({
