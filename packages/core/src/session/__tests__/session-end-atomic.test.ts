@@ -432,8 +432,11 @@ describe('session end mailbox (T15648)', () => {
 
   // One mailbox object across both calls: absence is observed, never proof of a release.
   it.each<[now: string, gone: (box: ReturnType<typeof agentmbx>) => void]>([
-    ['held by a successor', (box) => void (box.holder = { cli: 'claude', session_id: 's2' })],
-    ['available', (box) => void (box.held = false)],
+    [
+      'held by a successor',
+      (box) => Object.assign(box, { holder: { cli: 'claude', session_id: 's2' } }),
+    ],
+    ['available', (box) => Object.assign(box, { held: false })],
   ])('reports a mailbox now %s as absent, unverified after a co-use receipt', async (_now, gone) => {
     const answer = {
       ...RECEIPT,

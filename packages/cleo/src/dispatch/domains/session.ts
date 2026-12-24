@@ -685,6 +685,19 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         'end',
       );
     }
+    if (params.continuation) {
+      const { continuationInputError } = await import('@cleocode/core/sessions/handoff.js');
+      const problem = continuationInputError(params.continuation);
+      if (problem) {
+        return lafsError(
+          // @sync-invariant none:input-shape Refuse before session end releases the writer's claims.
+          'E_VALIDATION',
+          problem,
+          'end',
+          'The session is still open. Keep full instructions in task notes and pass their task IDs with --ref.',
+        );
+      }
+    }
     // T15648: core saves, releases, commits and reads back. An error names the failed step.
     const result = await coreOps.end(params);
     if (result.success) {

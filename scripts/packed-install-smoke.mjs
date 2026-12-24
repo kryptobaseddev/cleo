@@ -1814,6 +1814,22 @@ syncBuiltinESMExports();
     writeFileSync(join(root, 'version.txt'), version + '\n');
     assertPackedVersion(version, expected);
     manifest.coverage.cliVersion = 'verified';
+    // Exercise the installed flag parser and dispatch without contacting the host's Orca.
+    const workers = JSON.parse(
+      await runInstalled(process.execPath, [binary, 'session', 'board', '--workers'], {
+        cwd: env.CLEO_ROOT,
+        env: { ...env, ORCA_CLI_COMMAND: join(root, 'absent-orca') },
+        timeout: 30_000,
+        systemdControl,
+      }),
+    );
+    if (
+      !workers.success ||
+      workers.data?.source !== 'orca' ||
+      workers.data.coverage !== 'unavailable'
+    )
+      throw new Error('Installed cleo session board --workers did not report unavailable Orca.');
+    manifest.coverage.workerBoard = 'verified-installed-flag';
     if (process.platform !== 'win32') {
       // T15072: postinstall must have installed the single-process launcher, and
       // an exec of the bin (how users run cleo, through its shebang) must work.
