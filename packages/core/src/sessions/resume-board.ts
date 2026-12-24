@@ -840,7 +840,11 @@ async function readLeadBoard(
   refresh = false,
 ) {
   await getTaskAccessor(projectRoot);
-  const { board: snapshot, pages, live } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
+  const {
+    board: snapshot,
+    pages,
+    live,
+  } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
   const coverage = snapshot.directives?.taskHolds;
   const board =
     coverage?.unreadable || coverage?.omitted ? { ...snapshot, recheckCursor: null } : snapshot;
@@ -1557,23 +1561,23 @@ async function leadResumeView(
   const { holds: taskHolds, retired } = rootHolds(recorded, sourceIds);
   // The session scan leaves out a hold that is a directive now, so the view takes it from here.
   const visible = new Set(board.directives?.current.map((row) => row.id));
-  const other = recorded.filter((d) =>
-    d.source === 'task-note' && d.state === 'current' && (!d.taskId || !sourceIds.has(d.taskId)),
+  const other = recorded.filter(
+    (d) =>
+      d.source === 'task-note' && d.state === 'current' && (!d.taskId || !sourceIds.has(d.taskId)),
   );
   const hidden = other.filter((d) => !visible.has(d.id)).length;
   const standing = [
     ...recorded.filter((d) => d.state === 'current' && d.source !== 'task-note'),
     ...other.filter((d) => visible.has(d.id)).reverse(),
-  ]
-    .map(
-      ({ id, taskId, sessionId, createdAt, text }): LeadHoldSource => ({
-        directiveId: id,
-        ...(taskId && { taskId }),
-        ...(sessionId && { sessionId }),
-        at: createdAt,
-        text,
-      }),
-    );
+  ].map(
+    ({ id, taskId, sessionId, createdAt, text }): LeadHoldSource => ({
+      directiveId: id,
+      ...(taskId && { taskId }),
+      ...(sessionId && { sessionId }),
+      at: createdAt,
+      text,
+    }),
+  );
   const fromSessions = sessionHolds(read.holds);
   const unreadable = board.directives?.taskHolds?.unreadable;
   if (hidden || unreadable) {

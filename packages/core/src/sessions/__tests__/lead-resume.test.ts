@@ -469,7 +469,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     // A valid checkpoint retires the hold on its own root, and the view counts it.
     await updateTask({ taskId: 'T4009', notes: ACTION, checkpointPr: 334 }, root);
     const retired = await read();
-    expect((await readResumeLead(root, false)).directives?.current.map((hold) => hold.taskId)).toEqual(['T4010']);
+    expect(
+      (await readResumeLead(root, false)).directives?.current.map((hold) => hold.taskId),
+    ).toEqual(['T4010']);
     expect(retired?.holds.map((hold) => hold.taskId)).toEqual(['T4010']);
     expect(retired?.omitted).toContainEqual({
       section: 'retiredHolds',

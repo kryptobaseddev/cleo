@@ -481,7 +481,13 @@ function extractTaskHolds(
           tx,
           { sessionId: null, agent: null },
           { kind: 'retire', taskId: task.id, supersedes: id },
-          { reason: 'Superseded by the typed checkpoint on ' + task.id + ' at note ' + checkpoint.noteNumber },
+          {
+            reason:
+              'Superseded by the typed checkpoint on ' +
+              task.id +
+              ' at note ' +
+              checkpoint.noteNumber,
+          },
           Number.isFinite(at) ? at : 0,
           mintedRowUid('project', 'tasks_lead_records', ['task-checkpoint', id], task.createdAt),
         );
