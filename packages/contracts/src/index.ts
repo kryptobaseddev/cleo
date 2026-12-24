@@ -2614,6 +2614,7 @@ export type {
 } from './results.js';
 export type {
   ImplicitSessionStart,
+  LeadDirective,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
@@ -2623,6 +2624,7 @@ export type {
   ResumeBudgetFit,
   ResumeClaim,
   ResumeCoverage,
+  ResumeDirectives,
   ResumeEpicRollup,
   ResumeEvidence,
   ResumeFailedClose,

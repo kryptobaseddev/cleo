@@ -49,6 +49,30 @@ cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-r
 Without `--pid` a job is reported gone only after a reboot. The registry is
 `.cleo/background-jobs.json`, machine-local and never committed.
 
+### Standing directives
+
+A lasting instruction belongs in a directive, not only in a task note. `cleo resume`,
+`cleo session board --lead` and the lead hooks show current directives whole, every STOP
+and HOLD first, whatever is noted later.
+
+```bash
+cleo session directive add "Ship stable releases, not only canaries"   # --task T123 picks the root
+cleo session directive list                                           # with ids and states
+cleo session directive replace <id> "<new text>" --reason "<why>"     # the old one stays listed as superseded
+cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
+```
+
+An `add` is never refused for size. A read short of room drops each row's source, then its id
+(`list` has both), then the other directives, before any STOP or HOLD. It counts what is left out
+(`directives.omitted`, or `omitted[]` in `cleo resume`): run its `read` before acting. While a
+STOP or HOLD is out of sight, `handoffState` (or `status` in `cleo resume`) is not `current` or
+`checked` but `partial`, and there is no cursor. A `STOP` or `HOLD`
+line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
+
+A hold from a session that ended before directives existed is found by a scan of the newest
+50 ended sessions. When more exist, the lead board gives their count (`unscannedSessions`)
+and the command that reads on (`sessionHoldsIncomplete`).
+
 ### STOP (nothing required)
 
 ```bash
