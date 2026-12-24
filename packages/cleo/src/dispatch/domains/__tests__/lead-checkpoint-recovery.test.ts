@@ -341,6 +341,59 @@ esac
       });
       expect(ended).toMatchObject({ success: true, data: { sessionId, ended: true } });
       readEnd(sessionId);
+
+      // Exercise orchestrate.handoff with the real session operations, keeping
+      // the successor in this non-git fixture.
+      const { orchestrateHandoff } = await import('@cleocode/core/orchestrate/handoff-ops');
+      const { sessionStatus, sessionEnd, sessionContextInject } = await import(
+        '@cleocode/core/session/engine-ops'
+      );
+      mkdirSync(join(root, 'protocols'), { recursive: true });
+      writeFileSync(join(root, 'protocols', 'implementation.md'), '# Implementation protocol\n');
+      const predecessor = cli(['session', 'start', '--agent', 'orchestrator']) as Session;
+      cli(['update', 'T802', '--files', 'src/review.ts'], predecessor.id);
+      cli(['claim', 'T803'], predecessor.id);
+      vi.stubEnv('CLEO_SESSION_ID', predecessor.id);
+      const instructions = { note: 'Hold release Δ\nAwait review.', nextAction: 'Verify T803' };
+      const inputs = {
+        taskId: 'T802',
+        protocolType: 'implementation',
+        noWorktree: true,
+        ...instructions,
+      };
+      const operations = { sessionStatus, sessionEnd, sessionContextInject };
+      expect(await orchestrateHandoff(inputs, operations, root)).toMatchObject({
+        success: true,
+        data: {
+          predecessorSessionId: predecessor.id,
+          endedSessionId: predecessor.id,
+          steps: {
+            contextInject: { status: 'completed' },
+            sessionEnd: { status: 'completed' },
+            spawn: { status: 'completed' },
+          },
+        },
+      });
+      expect(cli(['session', 'handoff', '--full'])).toMatchObject({
+        handoff: { ...instructions, sessionId: predecessor.id, claimedTaskIdsAtEnd: ['T803'] },
+      });
+      checkClaim(false);
+      readNotes();
+
+      // An actual end followed by resume must not let a replacement overwrite the debrief.
+      cli(['session', 'resume', sessionId]);
+      cli(['claim', 'T803'], sessionId);
+      vi.stubEnv('CLEO_SESSION_ID', sessionId);
+      expect(await orchestrateHandoff(inputs, operations, root)).toMatchObject({
+        success: false,
+        error: { code: 'E_ALREADY_EXISTS', details: { sessionId, ended: false } },
+      });
+      expect(cli(['session', 'show', sessionId, '--full'])).toMatchObject({ status: 'active' });
+      expect(cli(['session', 'show', sessionId, '--include', 'debrief', '--full'])).toMatchObject({
+        handoff,
+      });
+      checkClaim(true);
+      readNotes();
       return;
     }
 
@@ -609,7 +662,7 @@ it(
 );
 
 it(
-  'T15651 checks notes, updates, claim release, session end and every continuation field from fresh processes',
+  'T15651 checks notes, updates, claim release, session end, continuation and orchestrate.handoff from fresh processes',
   () => checkRecovery('roundtrip'),
   90000,
 );

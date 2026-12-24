@@ -217,9 +217,12 @@ export async function orchestrateHandoff(
     );
   }
 
-  activeSessionId = preflight.data.session.id;
+  const session = preflight.data.session;
+  activeSessionId = session.id;
   const hasInstructions = params.note !== undefined || params.nextAction !== undefined;
-  if (hasInstructions && preflight.data.session.handoffJson != null) {
+  // End may have moved the only copy into the debrief before this session resumed.
+  const { readDebriefHandoff } = await import('../sessions/handoff.js');
+  if (hasInstructions && (session.handoffJson != null || readDebriefHandoff(session))) {
     // @sync-invariant session.handoff.append-only a resumed predecessor already has a write-once handoff
     return engineError('E_ALREADY_EXISTS', 'This session already has a handoff and remains open.', {
       details: { sessionId: activeSessionId, ended: false, handoffVerified: false },

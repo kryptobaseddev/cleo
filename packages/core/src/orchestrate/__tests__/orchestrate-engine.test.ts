@@ -19,10 +19,12 @@ import {
   orchestrateStatus,
   orchestrateValidate,
   orchestrateWaves,
-  sessionComputeHandoff,
+  sessionComputeDebrief,
   sessionContextInject,
+  sessionDebriefShow,
   sessionEnd,
   sessionHandoff,
+  sessionResume,
   sessionShow,
   sessionStart,
   sessionStatus,
@@ -549,25 +551,55 @@ describe('Orchestrate Engine', () => {
            assert.deepEqual(result.data.handoff.claimedTaskIdsAtEnd, ['T103']);`);
     }, 65000);
 
-    it('T15640 refuses to replace a saved handoff before ending the session', async () => {
+    it('T15640 refuses a replacement before ending a resumed session or releasing its claim', async () => {
       const started = await sessionStart(TEST_ROOT, { scope: 'epic:T100', name: 'resumed' });
       if (!started.success) throw new Error(started.error.message);
       const { id } = started.data;
-      const original = await sessionComputeHandoff(TEST_ROOT, id, { note: 'Keep this' });
-      expect(original.success).toBe(true);
-      const end = vi.fn(sessionEnd);
-      const result = await orchestrateHandoff(
-        { taskId: 'T102', protocolType: 'implementation', note: 'Replacement', noWorktree: true },
-        { sessionStatus, sessionEnd: end, sessionContextInject },
-        TEST_ROOT,
-      );
-      expect(result).toMatchObject({
-        success: false,
-        error: { code: 'E_ALREADY_EXISTS', details: { sessionId: id, ended: false } },
+      const original = {
+        note: 'Keep this',
+        continuation: { nextActions: ['Review T103'], blockers: ['Wait for approval'] },
+      };
+      const ended = await sessionEnd(TEST_ROOT, original.note, { sessionId: id, ...original });
+      if (!ended.success) throw new Error(ended.error.message);
+      if (!('handoffVerified' in ended.data && ended.data.handoffVerified)) {
+        expect((await sessionComputeDebrief(TEST_ROOT, id, original)).success).toBe(true);
+      }
+      const resumed = await sessionResume(TEST_ROOT, id);
+      if (!resumed.success) throw new Error(resumed.error.message);
+      const { getTaskAccessor } = await import('../../store/data-accessor.js');
+      const store = await getTaskAccessor(TEST_ROOT);
+      const claim = await store.claimTask('T103', {
+        sessionId: id,
+        agentId: null,
+        mode: 'acquire',
       });
-      expect(end).not.toHaveBeenCalled();
-      const { getHandoff } = await import('../../sessions/handoff.js');
-      expect(await getHandoff(TEST_ROOT, id)).toMatchObject({ note: 'Keep this' });
+      expect(claim?.sessionId).toBe(id);
+      const end = vi.fn(sessionEnd);
+      const spawn = vi.spyOn(await import('../spawn-ops.js'), 'orchestrateSpawn');
+      try {
+        const result = await orchestrateHandoff(
+          { taskId: 'T102', protocolType: 'implementation', note: 'Replacement', noWorktree: true },
+          { sessionStatus, sessionEnd: end, sessionContextInject },
+          TEST_ROOT,
+        );
+        expect(result).toMatchObject({
+          success: false,
+          error: { code: 'E_ALREADY_EXISTS', details: { sessionId: id, ended: false } },
+        });
+        expect(end).not.toHaveBeenCalled();
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        spawn.mockRestore();
+      }
+      expect((await store.loadSingleTask('T103'))?.claim).toEqual(claim);
+      expect(await sessionStatus(TEST_ROOT)).toMatchObject({
+        success: true,
+        data: { session: { id, status: 'active', debriefJson: resumed.data.debriefJson } },
+      });
+      expect(await sessionDebriefShow(TEST_ROOT, id)).toMatchObject({
+        success: true,
+        data: { handoff: original },
+      });
     });
 
     it('T15640 keeps an uncertain commit receipt without advising a second end', async () => {
