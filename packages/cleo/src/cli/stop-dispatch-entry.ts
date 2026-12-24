@@ -176,7 +176,7 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
     const continuation = goalContinuation(answer.reason);
     const reason = continuation?.reason ?? answer.reason.slice(0, MAX_REASON_CHARS);
     const progress = continuation?.progress;
-    const omitted = continuation?.omitted ?? false;
+    const omitted = !!continuation && 'omitted' in continuation && continuation.omitted;
     const recovery =
       continuation?.runId &&
       (omitted || (provider === 'codex' && Buffer.byteLength(reason) > CODEX_REASON_TOKENS))
