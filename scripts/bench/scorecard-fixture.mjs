@@ -912,6 +912,8 @@ function bulkSeedSyntheticDb(dbPath, dataset) {
  *   blobs?: string,
  *   targets?: Partial<typeof SYNTHETIC_FIXTURE_SPEC.targets>,
  *   heapCapMb?: number,
+ *   syntheticSpec?: typeof SYNTHETIC_FIXTURE_SPEC,
+ *   startTask?: boolean,
  * }} opts
  * @returns {{
  *   root: string,
@@ -971,7 +973,7 @@ export function createScorecardSandbox(opts) {
     };
   }
 
-  const dataset = generateSyntheticDataset();
+  const dataset = generateSyntheticDataset(opts.syntheticSpec);
   const root = makeSandboxRoot();
   try {
     const env = sandboxEnvironment(root);
@@ -1118,7 +1120,8 @@ export function createScorecardSandbox(opts) {
     ).trim();
     assert.equal(taskId, dataset.targets.taskId, 'task ID must match pinned synthetic target');
 
-    runBootstrapCli(opts.cli, ['start', taskId], project, env, heapCapMb);
+    if (opts.startTask !== false)
+      runBootstrapCli(opts.cli, ['start', taskId], project, env, heapCapMb);
 
     // Attach all synthetic canonical docs through the real CLI blob store.
     for (const doc of dataset.docs) {

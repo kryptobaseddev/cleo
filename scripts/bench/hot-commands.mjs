@@ -81,6 +81,8 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statfsSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -308,8 +310,11 @@ function modulesByPackage(urls) {
 }
 
 /** Copy, cloning on APFS / reflink filesystems. */
-function cloneFile(src, dst) {
+function cloneFile(src, dst, nativeClone) {
   mkdirSync(dirname(dst), { recursive: true });
+  // Node can make a full copy despite COPYFILE_FICLONE on APFS. macOS cp
+  // requests clonefile directly. Never hard-link a writable store.
+  if (nativeClone && spawnSync('/bin/cp', ['-c', resolve(src), dst]).status === 0) return;
   copyFileSync(src, dst, constants.COPYFILE_FICLONE);
 }
 
@@ -339,7 +344,8 @@ export function sandboxEnv(sandbox) {
   const { root, home } = sandbox;
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith('CLEO_') || key.startsWith('CLAUDE_')) delete env[key];
+    if (key.startsWith('CLEO_') || key.startsWith('CLAUDE_') || key.startsWith('GIT_'))
+      delete env[key];
   }
   delete env.NODE_OPTIONS;
   return {
@@ -359,12 +365,12 @@ export function sandboxEnv(sandbox) {
 }
 
 /**
- * Build the sandbox from a \`cleo backup add --destination <dir> --global\` directory.
+ * Stage exactly one private copy. Reflinks are an optimization, never a space
+ * guarantee. Charge every byte even on a volume that currently supports them.
  * @param {string} snapshot
- * @param {string | undefined} blobs - source .cleo/blobs/blobs directory
- * @param {{ realHome?: string, repoRoot?: string }} [opts] - test seams: the HOME
- *   whose paths are fenced out, and the checkout the identity files come from
- * @returns {{ root: string, home: string, project: string, blobsCopied: number, pathsRewritten: number }}
+ * @param {string | undefined} blobs
+ * @param {{ realHome?: string, repoRoot?: string, inlineEnd?: boolean,
+ *   space?: typeof statfsSync }} [opts] - space is injectable for pressure tests
  */
 export function buildSandbox(snapshot, blobs, opts = {}) {
   const realHome = opts.realHome ?? homedir();
@@ -374,13 +380,104 @@ export function buildSandbox(snapshot, blobs, opts = {}) {
     throw new Error(
       'no cleo.db.snapshot-* in ' + snapshot + ': run cleo backup add --destination <dir> --global',
     );
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-hot-bench-')));
+  const root = mkdtempSync(join(tmpdir(), 'cleo-hot-bench-'));
+  try {
+    return populateSandbox(
+      realpathSync(root),
+      snapshot,
+      projectDb,
+      blobs,
+      realHome,
+      repoRoot,
+      opts,
+    );
+  } catch (error) {
+    // The caller cannot clean up a root it never received, even with --keep.
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function populateSandbox(root, snapshot, projectDb, blobs, realHome, repoRoot, opts) {
   const home = join(root, 'home');
   const project = join(root, 'project');
+  const dotCleo = join(project, '.cleo');
+  const files = [[projectDb, join(dotCleo, 'cleo.db')]];
+  const globalDb = snapshotFile(join(snapshot, 'global'), 'cleo.db.snapshot-');
+  const globalCopy = join(home, '.cleo', 'cleo.db');
+  if (globalDb) files.push([globalDb, globalCopy]);
+  const extras = [
+    ['config.json.snapshot-', 'config.json'],
+    ['project-info.json.snapshot-', 'project-info.json'],
+    ['blobs.manifest.db.snapshot-', 'blobs/manifest.db'],
+    ['attachments.index.db.snapshot-', 'attachments/index.db'],
+  ];
+  for (const [prefix, dest] of extras) {
+    const f = snapshotFile(snapshot, prefix);
+    if (f) files.push([f, join(dotCleo, dest)]);
+  }
+  // Identity files are tracked in git: take them from this checkout.
+  for (const f of ['project.json', 'project-id', 'project-context.json']) {
+    const src = join(repoRoot, '.cleo', f);
+    if (existsSync(src)) files.push([src, join(dotCleo, f)]);
+  }
+  let blobsCopied = 0;
+  const listing = snapshotFile(snapshot, 'docs-bytes.json.snapshot-');
+  if (blobs && listing) {
+    for (const f of JSON.parse(readFileSync(listing, 'utf8')).files ?? []) {
+      if (
+        !/^(?:blobs\/blobs|attachments)\//.test(f.path) ||
+        f.path.includes('\\') ||
+        f.path.split('/').includes('..')
+      )
+        throw new Error('Invalid document path in snapshot');
+      const src = join(blobs, f.path.split('/').pop());
+      if (!existsSync(src)) continue;
+      files.push([src, join(dotCleo, f.path)]);
+      blobsCopied++;
+    }
+  }
+  let copyBytes = 0;
+  let databaseBytes = 0;
+  const volume = statSync(root).dev;
+  const plan = files.map(([src, dst]) => {
+    const { size, dev } = statSync(src);
+    copyBytes += size;
+    if (dst.endsWith('.db')) databaseBytes += size;
+    // Keep the many small document blobs in process.
+    return {
+      src,
+      dst,
+      nativeClone: process.platform === 'darwin' && volume === dev && size >= 16 * 1024 * 1024,
+    };
+  });
+  // Allow for setup and journal writes. An inline session-end rehearsal also
+  // needs space for VACUUM output, its scratch file and a potential full WAL.
+  const reserveBytes = 64 * 1024 * 1024 + (opts.inlineEnd ? 3 * databaseBytes : 0);
+  const checkSpace = (phase, stagingBytes = 0) => {
+    const { bavail, bsize } = (opts.space ?? statfsSync)(root);
+    const availableBytes = bavail * bsize;
+    const requiredBytes = reserveBytes + stagingBytes;
+    const details = { phase, availableBytes, requiredBytes, copyBytes, databaseBytes };
+    if (availableBytes < requiredBytes) {
+      const code = 'E_SANDBOX_DISK_SPACE';
+      throw Object.assign(new Error(JSON.stringify({ code, ...details })), { code, ...details });
+    }
+    return details;
+  };
+  // A cold first open can write a migration snapshot and the legacy
+  // pre-Cleo backup before the writer even starts the end transaction.
+  const migrationBytes = opts.inlineEnd ? 2 * databaseBytes : 0;
+  checkSpace('before-copy', copyBytes + migrationBytes);
   mkdirSync(home, { recursive: true });
   mkdirSync(join(root, 'tmp'), { recursive: true });
-  spawnSync('git', ['init', '-q', project]);
-  spawnSync('git', [
+  const git = (args) => {
+    const result = spawnSync('git', args, { cwd: root, env: sandboxEnv({ root, home }) });
+    if (result.status !== 0)
+      throw result.error ?? new Error('Failed to prepare sandbox git checkout');
+  };
+  git(['init', '-q', project]);
+  git([
     '-C',
     project,
     '-c',
@@ -393,46 +490,12 @@ export function buildSandbox(snapshot, blobs, opts = {}) {
     '-m',
     'bench',
   ]);
-  const dotCleo = join(project, '.cleo');
-  cloneFile(projectDb, join(dotCleo, 'cleo.db'));
-  const extras = [
-    ['config.json.snapshot-', 'config.json'],
-    ['project-info.json.snapshot-', 'project-info.json'],
-    ['blobs.manifest.db.snapshot-', 'blobs/manifest.db'],
-    ['attachments.index.db.snapshot-', 'attachments/index.db'],
-  ];
-  for (const [prefix, dest] of extras) {
-    const f = snapshotFile(snapshot, prefix);
-    if (f) cloneFile(f, join(dotCleo, dest));
-  }
-  // Identity files are tracked in git: take them from this checkout.
-  for (const f of ['project.json', 'project-id', 'project-context.json']) {
-    const src = join(repoRoot, '.cleo', f);
-    if (existsSync(src)) cloneFile(src, join(dotCleo, f));
-  }
-  const globalDb = snapshotFile(join(snapshot, 'global'), 'cleo.db.snapshot-');
-  let pathsRewritten = 0;
-  if (globalDb) {
-    const copy = join(home, '.cleo', 'cleo.db');
-    cloneFile(globalDb, copy);
-    pathsRewritten = fenceGlobalPaths(copy, readProjectId(dotCleo), {
-      root,
-      project,
-      home,
-      realHome,
-    });
-  }
-  let blobsCopied = 0;
-  const listing = snapshotFile(snapshot, 'docs-bytes.json.snapshot-');
-  if (blobs && listing) {
-    for (const f of JSON.parse(readFileSync(listing, 'utf8')).files ?? []) {
-      const src = join(blobs, f.path.split('/').pop());
-      if (!existsSync(src)) continue;
-      cloneFile(src, join(dotCleo, f.path));
-      blobsCopied++;
-    }
-  }
-  return { root, home, project, blobsCopied, pathsRewritten };
+  for (const { src, dst, nativeClone } of plan) cloneFile(src, dst, nativeClone);
+  checkSpace('after-copy', migrationBytes);
+  const pathsRewritten = globalDb
+    ? fenceGlobalPaths(globalCopy, readProjectId(dotCleo), { root, project, home, realHome })
+    : 0;
+  return { root, home, project, blobsCopied, pathsRewritten, checkSpace };
 }
 
 /**

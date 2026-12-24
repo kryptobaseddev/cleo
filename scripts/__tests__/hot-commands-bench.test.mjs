@@ -1,6 +1,6 @@
 /** Pure helpers of the hot-commands benchmark (T15058). */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -67,6 +67,105 @@ describe('hot-commands bench helpers', () => {
 });
 
 describe('hot-commands bench isolation', () => {
+  it.each([
+    'before-copy',
+    'after-copy',
+  ])('refuses disk pressure %s and cleans only its copy', (phase) => {
+    const snap = tempDir('hc-external-');
+    const repo = tempDir('hc-source-');
+    const src = join(snap, 'cleo.db.snapshot-1');
+    const global = join(snap, 'global', 'cleo.db.snapshot-1');
+    mkdirSync(join(snap, 'global'));
+    writeFileSync(src, 'project');
+    writeFileSync(global, 'global');
+    writeFileSync(join(snap, 'config.json.snapshot-1'), '{}');
+    let root;
+    let calls = 0;
+    const space = (dir) => {
+      root = dir;
+      calls++;
+      const copied = existsSync(join(dir, 'project', '.cleo', 'cleo.db'));
+      expect(copied).toBe(calls === 2);
+      return { bavail: phase === 'after-copy' && !copied ? 1e9 : 1, bsize: 2 };
+    };
+    expect(() => buildSandbox(snap, undefined, { repoRoot: repo, inlineEnd: true, space })).toThrow(
+      expect.objectContaining({
+        code: 'E_SANDBOX_DISK_SPACE',
+        phase,
+        copyBytes: 15,
+        databaseBytes: 13,
+        requiredBytes: 64 * 1024 * 1024 + 65 + (phase === 'before-copy' ? 15 : 0),
+        availableBytes: 2,
+      }),
+    );
+    expect(calls).toBe(phase === 'before-copy' ? 1 : 2);
+    expect(existsSync(root)).toBe(false);
+    expect(readFileSync(src, 'utf8')).toBe('project');
+    expect(readFileSync(global, 'utf8')).toBe('global');
+    expect(existsSync(repo)).toBe(true);
+  });
+
+  it('keeps a large same-volume copy independent of the source backup', () => {
+    const snap = tempDir('hc-large-');
+    const original = join(snap, 'cleo.db.snapshot-1');
+    const bytes = Buffer.alloc(16 * 1024 * 1024, 7);
+    writeFileSync(original, bytes);
+    const copy = buildSandbox(snap, undefined, { repoRoot: snap });
+    cleanup.push(copy.root);
+    const staged = join(copy.project, '.cleo', 'cleo.db');
+    expect(readFileSync(staged).equals(bytes)).toBe(true);
+    writeFileSync(staged, 'changed');
+    expect(readFileSync(original).equals(bytes)).toBe(true);
+  });
+
+  it('rechecks headroom before an inline end and counts only staged blob bytes', () => {
+    const snap = tempDir('hc-input-');
+    const blobs = tempDir('hc-blobs-');
+    writeFileSync(join(snap, 'cleo.db.snapshot-1'), 'project');
+    writeFileSync(join(blobs, 'kept'), 'bytes');
+    writeFileSync(
+      join(snap, 'docs-bytes.json.snapshot-1'),
+      JSON.stringify({
+        files: [{ path: 'blobs/blobs/kept' }, { path: 'blobs/blobs/absent' }],
+      }),
+    );
+    let bavail = 1e9;
+    const copy = buildSandbox(snap, blobs, {
+      inlineEnd: true,
+      repoRoot: snap,
+      space: () => ({ bavail, bsize: 1 }),
+    });
+    cleanup.push(copy.root);
+    expect(copy.blobsCopied).toBe(1);
+    const ready = copy.checkSpace('before-end');
+    expect(ready).toMatchObject({ copyBytes: 12, databaseBytes: 7 });
+    bavail = ready.requiredBytes;
+    expect(copy.checkSpace('before-end').availableBytes).toBe(bavail);
+    bavail--;
+    expect(() => copy.checkSpace('before-end')).toThrow(
+      expect.objectContaining({ code: 'E_SANDBOX_DISK_SPACE', phase: 'before-end' }),
+    );
+    expect(readFileSync(join(blobs, 'kept'), 'utf8')).toBe('bytes');
+  });
+
+  it('cleans a partially staged copy on a non-space failure', () => {
+    const snap = tempDir('hc-external-');
+    const repo = tempDir('hc-repo-');
+    mkdirSync(join(repo, '.cleo'));
+    writeFileSync(join(repo, '.cleo', 'project.json'), '{invalid');
+    mkdirSync(join(snap, 'global'));
+    writeFileSync(join(snap, 'cleo.db.snapshot-1'), 'project');
+    writeFileSync(join(snap, 'global', 'cleo.db.snapshot-1'), 'global');
+    let root;
+    const space = (dir) => {
+      root = dir;
+      return { bavail: 1e9, bsize: 1 };
+    };
+    expect(() => buildSandbox(snap, undefined, { repoRoot: repo, space })).toThrow(SyntaxError);
+    expect(existsSync(root)).toBe(false);
+    expect(readFileSync(join(repo, '.cleo', 'project.json'), 'utf8')).toBe('{invalid');
+  });
+
   it('fences the copied registry and every env path inside the temp root', () => {
     const snap = tempDir('hc-snap-');
     const repo = tempDir('hc-repo-');
