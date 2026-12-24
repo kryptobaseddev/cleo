@@ -668,7 +668,6 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
     return lafsSuccess(sessionData, 'start');
   },
 
-  // SSoT-EXEMPT: post-end process teardown — unbindSession and refreshMemoryBridge — ADR-058
   end: async (params: SessionOps['end'][0]) => {
     const projectRoot = getProjectRoot();
     // T14708: bulk-end stale sessions. Not the caller's own session end, so

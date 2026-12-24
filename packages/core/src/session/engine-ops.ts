@@ -1178,27 +1178,32 @@ async function endResolvedSession(
       });
     }
   } catch (err) {
-    const typed = exodusRefusalToEngineResult(err);
-    if (typed) return typed;
+    const refusal = exodusRefusalToEngineResult<SessionEndResult>(err);
+    const typed = refusal && !refusal.success ? refusal.error : null;
     const fix =
-      err instanceof CleoError && err.fix
+      typed?.fix ??
+      (err instanceof CleoError && err.fix
         ? err.fix
         : step === 'commit.verify'
           ? `cleo session show ${sessionId} --include debrief`
-          : `cleo session end --session ${sessionId}`;
+          : `cleo session end --session ${sessionId}`);
     // @sync-invariant none:local-only reports which step of the end failed; the commit is all or nothing
-    return engineError('E_INTERNAL', `Session end failed at ${step}: ${endFailureCause(err)}`, {
-      fix,
-      details: {
-        sessionId,
-        failedStep: step,
-        // A failed read after the commit proves neither outcome.
-        ended: step === 'commit.verify' ? 'unknown' : false,
-        saved: !['prepare', 'save', 'save.verify'].includes(step),
-        ...(mailbox && { mailbox }),
-        ...(seatReleased !== null && { seatReleased }),
+    return engineError(
+      typed?.code ?? 'E_INTERNAL',
+      `Session end failed at ${step}: ${typed?.message ?? endFailureCause(err)}`,
+      {
+        fix,
+        details: {
+          sessionId,
+          failedStep: step,
+          // A failed read after the commit proves neither outcome.
+          ended: step === 'commit.verify' ? 'unknown' : false,
+          saved: !['prepare', 'save', 'save.verify'].includes(step),
+          ...(mailbox && { mailbox }),
+          ...(seatReleased !== null && { seatReleased }),
+        },
       },
-    });
+    );
   }
 
   const memoryPrompt = await afterSessionEnd(projectRoot, session, debrief, {
