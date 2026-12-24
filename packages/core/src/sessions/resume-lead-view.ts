@@ -114,7 +114,11 @@ interface Kept {
   directives: boolean;
 }
 
-function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget'> {
+function build(
+  source: LeadViewSource,
+  kept: Kept,
+  includeQueue = false,
+): Omit<ResumeLeadView, 'budget'> {
   const { step, holds, blockers } = kept;
   const [noteBytes, taskBytes, rows] = step;
   const { heads = [], ...prs } = source.prs;
@@ -123,6 +127,10 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   const omit = (section: ResumeLeadOmission['section'], count: number, read: string) => {
     if (count > 0) omitted.push({ section, count, read });
   };
+  if (prs.savedPrQueue && !includeQueue) {
+    omit('savedPrQueue', prs.savedPrQueue.entries.length, source.handoffRead);
+    delete prs.savedPrQueue;
+  }
   omit('blockers', source.blockers.length - blockers.length, source.handoffRead);
   if (!kept.directives) omit('directives', source.directives.length, source.more.lead);
   const hidden = source.inFlight.slice(rows).map((task) => task.id);
@@ -202,6 +210,16 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
         const middle = (count + above) >> 1;
         if (fits({ ...kept, heads: middle }, limitBytes)) count = middle;
         else above = middle;
+      }
+    }
+    // Keep every fitted hold and live head. Replace the exact note read with
+    // the complete historical queue only when it fits as one unit.
+    if (source.prs.savedPrQueue) {
+      const complete = build(source, { ...kept, heads: count }, true);
+      const bytes = size(complete);
+      if (bytes + 48 <= RESUME_LEAD_MAX_BYTES) {
+        const limit = bytes + 48 <= limitBytes ? limitBytes : RESUME_LEAD_MAX_BYTES;
+        return { ...complete, budget: { bytes, limitBytes: limit } };
       }
     }
     const view = build(source, { ...kept, heads: count });

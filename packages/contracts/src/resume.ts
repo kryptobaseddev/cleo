@@ -824,6 +824,7 @@ export interface ResumeLeadOmission {
     | 'retiredHolds'
     | 'tasks'
     | 'prHeads'
+    | 'savedPrQueue'
     | 'adoptedClaims'
     | 'releasedClaims'
     /** Blockers ended sessions recorded, which are not STOP or HOLD notes. */
@@ -906,6 +907,8 @@ export interface ResumeLeadView {
     open?: number;
     /** The live queue against the saved one. */
     savedQueue?: 'unknown' | 'differs' | 'matches';
+    /** Ordered historical evidence from the saved action, never permission to act. */
+    savedPrQueue?: ResumeLeadHandoff['savedPrQueue'];
     heads?: { number: number; headRefOid: string }[];
   };
   /** The recorded lead. An observation, never the reader's authority. */

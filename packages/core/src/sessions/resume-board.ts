@@ -883,7 +883,9 @@ async function readLeadBoard(
       const previousHolds = 'recentSessionHolds' in board ? board.recentSessionHolds : undefined;
       const nextHolds =
         'recentSessionHolds' in referenced ? referenced.recentSessionHolds : undefined;
-      if (referenced.handoff.success && referenced.recheckCursor) board = referenced;
+      // A paged session hold deliberately clears the cursor. The complete
+      // root evidence is still preferable to a copy that hides a root STOP.
+      if (referenced.handoff.success) board = referenced;
       else if (
         !board.handoff.success &&
         !board.recheckCursor &&
@@ -891,7 +893,6 @@ async function readLeadBoard(
         board.roots
           .slice(1)
           .every((row, i) => !row.note || referenced.roots[i + 1]?.note === row.note) &&
-        (!Array.isArray(previousHolds) || Array.isArray(nextHolds)) &&
         (referenced.roots.some((row, i) => row.note && board.roots[i]?.withheld) ||
           (typeof previousHolds === 'string' && Array.isArray(nextHolds)))
       )
@@ -1880,6 +1881,7 @@ async function leadResumeView(
     prs: {
       state: prCheck.state,
       ...(prCheck.state === 'live' && { open: prCheck.open, savedQueue: prCheck.savedQueue }),
+      ...(!('kind' in saved) && saved.savedPrQueue && { savedPrQueue: saved.savedPrQueue }),
       ...(live && {
         heads: live.nodes.map(({ number, headRefOid }) => ({ number, headRefOid })),
       }),

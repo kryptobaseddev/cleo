@@ -2440,6 +2440,66 @@ describe('project anchors beyond recent sessions', () => {
         });
 
         it.each([
+          ['listing', 40, 0, 5000, 2500],
+          ['listing', 40, 0, 5000, 4200],
+          ['listing', 40, 9000, 5000, 2500],
+          ['listing', 40, 9000, 5000, 4200],
+          ['declared', 15, 0, 5000, 2500],
+          ['declared', 15, 0, 5000, 4200],
+          ['declared', 25, 9000, 5000, 2500],
+          ['declared', 25, 9000, 5000, 4200],
+          ['declared', 40, 0, 1500, 2500],
+          ['declared', 40, 0, 1500, 4200],
+          ['declared', 40, 9000, 5000, 2500],
+        ] as const)('retains the root STOP with %s %i heads, %i bytes of background and %i/%i byte root and session holds', async (source, count, sourceBytes, rootBytes, sessionBytes) => {
+          const train = await import('../../tasks/merge-train.js');
+          const items = Array.from({ length: count }, (_, i) => ({
+            number: 430 + i,
+            head,
+            ...(source === 'declared' && { disposition: 'HOLD ' + i }),
+          }));
+          const payload = JSON.parse(listing());
+          Object.assign(payload.data.repository.pullRequests, {
+            totalCount: count,
+            nodes: items.map(({ number, head }) => ({ number, headRefOid: head })),
+          });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            await link();
+            const detail = 'x'.repeat(sourceBytes);
+            if (source === 'declared')
+              note('T9002', stamp + JSON.stringify({ detail, openPRs: items }));
+            else note('T9002', detail || 'Review before acting');
+            const rootStop = 'STOP '.padEnd(rootBytes, 'x');
+            const sessionStop = 'STOP '.padEnd(sessionBytes, 'y');
+            note('T9003', rootStop);
+            await (await getTaskAccessor(root)).upsertSingleSession({
+              ...session('ses_hold', 'ended'),
+              endedAt: '2026-12-21T12:00:01.000Z',
+              handoffJson: JSON.stringify({ note: sessionStop }),
+            });
+            await save();
+            for (const compact of [false, true]) {
+              gh.mockClear();
+              const board = await readResumeLead(root, false, true, compact);
+              expect(gh).toHaveBeenCalledTimes(1);
+              expect(board.roots[2]?.note).toBe(rootStop);
+              expect(board.handoff.success).toBe(sourceBytes === 0);
+              expect(board.leadTransfer.authorized).toBe(false);
+              if ('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string') {
+                expect(board.recentSessionHolds).toBe(
+                  'cleo session board --lead --cursor holds.first',
+                );
+                expect(board.recheckCursor).toBeNull();
+              } else expect(board).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
+              expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            }
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it.each([
           ['root', 40, 5000],
           ['session', 25, 4200],
           ['session', 15, 5400],
@@ -2514,6 +2574,13 @@ describe('project anchors beyond recent sessions', () => {
             const latest = task.notes?.at(-1);
             expect(latest).toContain(JSON.stringify(declared));
             expect(latest).not.toContain('unrelated source text');
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const resumed = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(resumed).toMatchObject({
+              prs: { savedPrQueue: declared },
+              transferAuthorized: false,
+            });
+            expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThanOrEqual(8192);
             for (const [revision, expected] of [
               [other, 'matches'],
               ['d'.repeat(40), 'differs'],
@@ -2589,7 +2656,10 @@ describe('project anchors beyond recent sessions', () => {
             },
           });
           queue({ number: 430, head, disposition: disposition.repeat(400) });
-          await expect(save()).rejects.toThrow(/checkpoint is \d+ bytes and the limit is 5120/);
+          await expect(save()).rejects.toMatchObject({
+            message: expect.stringMatching(/checkpoint is \d+ bytes and the limit is 5120/),
+            fix: expect.stringContaining('openPRs[].disposition'),
+          });
           const previous = await refused();
           expect(previous.roots[0]?.note).toBe(task.notes?.at(-1));
           expect(previous.recheckCursor).toBeNull();

@@ -431,7 +431,7 @@ export async function linkedCheckpointNote(
       });
       // Declared dispositions are part of the instruction. Never downgrade
       // them silently to a heads-only checksum.
-      return boundedCheckpoint(packed, [source.identity.sourceTaskIds[1]]);
+      return boundedCheckpoint(packed, [source.identity.sourceTaskIds[1]], true);
     }
   }
   // Old OPEN links can outlive a merge. Never reconstruct a queue from them.
@@ -475,7 +475,7 @@ function checkpointBytes(note: string) {
 }
 
 /** Refuse an oversized checkpoint by its size, never as a failed binding (T15702). */
-function boundedCheckpoint(note: string, roots: readonly string[]) {
+function boundedCheckpoint(note: string, roots: readonly string[], declared = false) {
   const bytes = checkpointBytes(note);
   if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return note;
   // @sync-invariant none:input-shape Refuse before appending a checkpoint.
@@ -485,8 +485,14 @@ function boundedCheckpoint(note: string, roots: readonly string[]) {
     {
       codeName: 'E_CHECKPOINT_TOO_LARGE',
       // Holds stay in the typed note, where every board read shows them.
-      fix: `Run cleo update ${roots.length === 1 ? roots[0] : `<${roots.join('|')}>`} --note "<full context>" first. Then save a short checkpoint: --note names the next action, that task ID and the UTC time of its note, with one --blocker for every hold.`,
-      details: { field: 'notes', bytes, limitBytes: MAX_CHECKPOINT_NOTE_BYTES },
+      fix: declared
+        ? `Check openPRs[].disposition and the declared queue size on ${roots[0]}. Keep every hold. Shortening --note alone cannot reduce the saved queue.`
+        : `Run cleo update ${roots.length === 1 ? roots[0] : `<${roots.join('|')}>`} --note "<full context>" first. Then save a short checkpoint: --note names the next action, that task ID and the UTC time of its note, with one --blocker for every hold.`,
+      details: {
+        field: declared ? 'openPRs' : 'notes',
+        bytes,
+        limitBytes: MAX_CHECKPOINT_NOTE_BYTES,
+      },
     },
   );
 }
