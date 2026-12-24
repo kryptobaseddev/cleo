@@ -85,7 +85,11 @@ export const REFUSAL_PATHS = [
   },
   { path: 'docs-update', file: 'packages/core/src/docs/docs-update.ts', results: true },
   // `cleo session end`: the handler, the end itself, its releases and its commit (T15648).
-  { path: 'session-end', file: 'packages/cleo/src/dispatch/domains/session.ts', functions: ['end'] },
+  {
+    path: 'session-end',
+    file: 'packages/cleo/src/dispatch/domains/session.ts',
+    functions: ['end'],
+  },
   {
     path: 'session-end',
     file: 'packages/core/src/session/engine-ops.ts',
