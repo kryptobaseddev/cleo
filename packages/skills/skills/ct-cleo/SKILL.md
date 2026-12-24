@@ -103,7 +103,7 @@ confirmed stubs. `cleo doctor repair` retains its separate database-recovery sem
 
 <!-- thin-pointer: full protocol is in CLEO-INJECTION.md (T9148) -->
 The always-loaded core is `~/.cleo/templates/CLEO-INJECTION.md`; reference sections ship in the
-package's `CLEO-REFERENCE.md` (T12580). Emit any section with: `cleo briefing inject --section <name>`
+package's `CLEO-REFERENCE.md` (T12580), a project's own in its root `AGENTS-REFERENCE.md` (T15669). Emit any section with: `cleo briefing inject --section <name>`
 
 Core: `session-start` · `work-loop` · `triggers` · `session-commands` · `output-contract`
 · `error-handling` · `pre-complete-gate` · `rules` · `escalation`. On demand: `task-creation`
