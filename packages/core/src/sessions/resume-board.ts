@@ -823,19 +823,11 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ) {
-  const { board } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
-  const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow()));
-  const wait = saved?.ownerWait ?? { state: 'unknown' as const };
-  // Bind changes to the observed native question independently of the ticking
-  // checkpoint age. Never create a cursor for a board that lacked one.
-  const recheckCursor =
-    board.recheckCursor && wait.state !== 'unknown'
-      ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
-      : board.recheckCursor;
+  const { board, saved, wait } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
   const ceiling = leadByteLimit(
     board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
   );
-  const withWait = { ...board, ownerWait: wait, recheckCursor };
+  const withWait = { ...board, ownerWait: wait };
   if (!saved) return Buffer.byteLength(JSON.stringify(withWait)) <= ceiling ? withWait : board;
   const { recovery, ...age } = saved;
   let checkpointAge: ResumeLeadCheckpointAge = saved;
@@ -854,7 +846,7 @@ export async function readResumeLead(
   // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
   const limit = ceiling - 144;
   for (const entry of [checkpointAge, { ...age, recovery: { read: recovery.read } }]) {
-    const placed = { ...board, recheckCursor, checkpointAge: entry };
+    const placed = { ...board, checkpointAge: entry };
     if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
   }
   if (Buffer.byteLength(JSON.stringify(withWait)) <= ceiling) return withWait;
@@ -875,9 +867,24 @@ async function readLeadBoard(
   refresh = false,
 ) {
   await getTaskAccessor(projectRoot);
-  const { board, pages, live } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
+  const {
+    board: snapshot,
+    pages,
+    live,
+  } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
   const holds = await readSessionHoldPage(projectRoot).catch(() => null);
-  return { board: withSessionHolds(board, holds), pages, live, holds };
+  const board = withSessionHolds(snapshot, holds);
+  const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow())).catch(
+    () => undefined,
+  );
+  const wait = saved?.ownerWait ?? { state: 'unknown' as const };
+  // Bind changes to the observed native question independently of the ticking
+  // checkpoint age. Never create a cursor for a board that lacked one.
+  const recheckCursor =
+    board.recheckCursor && wait.state !== 'unknown'
+      ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
+      : board.recheckCursor;
+  return { board: { ...board, recheckCursor }, pages, live, holds, saved, wait };
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
@@ -1723,6 +1730,7 @@ async function leadResumeView(
     checkpoint: {
       taskId: continuation,
       savedAt: splitNote(handoffNote, isoOf).at,
+      ownerWait: read.wait,
       ...('kind' in saved
         ? { task: { id: target, status: saved.taskStatus } }
         : {

@@ -1249,6 +1249,11 @@ describe('project anchors beyond recent sessions', () => {
       const { recordOwnerWait } = await import('../owner-wait.js');
       const { closeAllDatabases } = await import('../../store/sqlite.js');
       vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(1, true, 'fixture-lead'));
       const env = { CLEO_SESSION_ID: 'ses_live' };
       const event = { provider: 'claude-code', phase: 'pending', callId: 'toolu_abc' } as const;
       expect(await refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
@@ -1260,12 +1265,25 @@ describe('project anchors beyond recent sessions', () => {
       const waiting = await read();
       expect(waiting).toMatchObject({
         checkpointAge: {
-          ownerWait: { provider: 'claude-code', state: 'pending', since: expect.any(String), count: 1 },
+          ownerWait: {
+            provider: 'claude-code',
+            state: 'pending',
+            since: expect.any(String),
+            count: 1,
+          },
         },
       });
       expect(waiting.recheckCursor).toBeTruthy();
       expect(waiting.recheckCursor).not.toBe(before.recheckCursor);
       expect((await read()).recheckCursor).toBe(waiting.recheckCursor);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const resumed = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(resumed).toMatchObject({
+        checkpoint: { ownerWait: { state: 'pending', count: 1 } },
+        transferAuthorized: false,
+        cursor: waiting.recheckCursor,
+      });
+      expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThanOrEqual(8192);
       expect(Buffer.byteLength(JSON.stringify(waiting))).toBeLessThanOrEqual(8192);
       vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
       await recordOwnerWait(root, env, { ...event, phase: 'interrupted' });
@@ -2829,7 +2847,7 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
-    const liveMailbox = (age: number, authoritative = true) => ({
+    const liveMailbox = (age: number, authoritative = true, holder?: string) => ({
       missing: false,
       exitCode: 0,
       stderr: '',
@@ -2843,6 +2861,7 @@ describe('project anchors beyond recent sessions', () => {
           state: 'active',
           authoritative,
           scope: 'native',
+          ...(holder ? { session: { session_id: holder } } : {}),
           heartbeat_age_s: age,
           stale_after_s: 600,
         },

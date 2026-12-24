@@ -846,6 +846,8 @@ export interface ResumeLeadView {
     taskId: string;
     /** When it was saved (ISO-8601). */
     savedAt: string | null;
+    /** Native tool lifecycle for the last recorded lead. Never approval. */
+    ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
     /** The checkpoint PR with its saved head and live state, for a PR handoff. */
     pr?: { number: number; head: string; state: ActionPrStatus };
     /** The checkpoint task and its saved status, for a task handoff. */
@@ -1099,7 +1101,12 @@ export interface ResumeLeadCheckpointAge {
     | { state: 'unknown' }
     | { state: 'pending'; provider: string; sessionId: string; since: string; count: number }
     | { state: 'interrupted'; provider: string; sessionId: string; since: string }
-    | { state: 'returned' | 'interrupted' | 'failed'; provider: string; sessionId: string; at: string };
+    | {
+        state: 'returned' | 'interrupted' | 'failed';
+        provider: string;
+        sessionId: string;
+        at: string;
+      };
   /** Seat transfer that made the current holder, when one happened. */
   transfer?: { from: string; to: string; reason: 'session-ended' | 'process-dead'; at: string };
   /** Bounded saved intent and recovery-item preview; only its read when the board has no room. */

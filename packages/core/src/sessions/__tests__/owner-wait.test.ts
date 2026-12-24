@@ -42,11 +42,42 @@ beforeEach(async () => {
   execFileSync('git', ['init', '-q', root]);
   await mkdir(join(root, '.cleo'));
   await identity('owner-wait-test-a');
+  const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+  for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+  const mbx = await import('../../orchestrate/agentmbx.js');
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+    missing: false,
+    exitCode: 0,
+    stderr: '',
+    stdout: JSON.stringify({
+      key: 'owner-wait-test-a',
+      state: 'live',
+      epoch: 1,
+      evidence: null,
+      head: {
+        agent: 'lead',
+        host: 'local',
+        exp: '2099-01-01T00:00:00.000Z',
+        kind: 'owner',
+        authority: 'owner',
+      },
+      liveness: {
+        state: 'active',
+        authoritative: true,
+        scope: 'native',
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { session_id: 'fixture-lead' },
+      },
+    }),
+  }));
   await seed();
 });
 
 afterEach(async () => {
   await closeAllDatabases();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await rm(root, { recursive: true, force: true });
 });
@@ -92,6 +123,9 @@ describe('T15699 owner wait lifecycle', () => {
     vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
     expect(await recordOwnerWait(root, env, start)).toBe(false);
     vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'other');
+    expect(await recordOwnerWait(root, env, start)).toBe(false);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
     await recordOwnerWait(root, env, start);
     expect(await readOwnerWait(root, null)).toEqual({ state: 'unknown' });
     expect(await readOwnerWait(root, 'other')).toEqual({ state: 'unknown' });
