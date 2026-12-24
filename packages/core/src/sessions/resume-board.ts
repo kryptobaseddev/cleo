@@ -907,19 +907,17 @@ async function readLeadBoard(
   // Fit the complete set of holds before spending any bytes on an optional
   // queue copy. Both projections use this same immutable observation.
   const evidence: QueueEvidence = {};
-  const project = async (queueReference: boolean) =>
-    withSessionHolds(
-      await projectLeadSnapshot(input, compact, refresh, queueReference, evidence),
-      holds,
-    );
-  let board = await project(false);
+  const project = (queueReference: boolean) =>
+    projectLeadSnapshot(input, compact, refresh, queueReference, evidence);
+  const original = await project(false);
+  let board = withSessionHolds(original, holds);
   // A saved queue duplicates the declared source or records a listing without
   // dispositions. Spend space on that copy only after all holds and the cursor.
   // Reuse the same observations. Never replace a refusal with an unchecked read.
   if (!board.recheckCursor || !board.handoff.success) {
     const note = input.continuation && input.pages.get(input.continuation)?.note;
     if (note?.includes(',"savedPrQueue":')) {
-      const referenced = await project(true);
+      const referenced = withSessionHolds(await project(true), holds);
       const previousHolds = 'recentSessionHolds' in board ? board.recentSessionHolds : undefined;
       const nextHolds =
         'recentSessionHolds' in referenced ? referenced.recentSessionHolds : undefined;
@@ -946,10 +944,11 @@ async function readLeadBoard(
       ) {
         // A smaller first row can admit an earlier source that crowds out
         // a later STOP. Retry the session page with the original roots fixed.
-        const [first, ...rest] = board.roots;
+        const [first, ...rest] = original.roots;
         const fixed = withSessionHolds(
           {
-            ...board,
+            ...original,
+            recheckCursor: null,
             roots: [{ ...first, note: undefined, queueRead: evidence.read }, ...rest],
           },
           holds,
