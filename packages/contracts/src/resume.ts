@@ -1030,7 +1030,8 @@ export interface LeadDirective {
 export interface ResumeDirectives {
   /**
    * Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others.
-   * When room is short, omit timestamps, then sources, then ids before leaving out text.
+   * Briefings reserve the author sessions that fit without timestamps. Extra
+   * whole holds take priority over ids. Optional fields return newest first.
    */
   current: (Pick<LeadDirective, 'text'> &
     Partial<

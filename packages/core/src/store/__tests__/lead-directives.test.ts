@@ -35,6 +35,7 @@ import {
   addLeadDirective,
   captureSessionHolds,
   DIRECTIVE_BUDGET_BYTES,
+  fitDirectives,
   listLeadDirectives,
   readRecordedHolds,
   readResumeDirectives,
@@ -236,7 +237,10 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
       bytes(original.map((row, i) => ({ ...row, createdAt: all[i]!.createdAt }))),
     ).toBeGreaterThan(DIRECTIVE_BUDGET_BYTES);
     const brief = (await computeResumeSummary(root)).projectAnchors.directives;
-    expect(brief?.current).toEqual(original);
+    expect(brief?.current.map(({ createdAt: _time, ...row }) => row)).toEqual(original);
+    expect(brief?.current.at(-1)?.createdAt).toBe(all.at(-1)?.createdAt);
+    expect(brief?.current[0]?.createdAt).toBeUndefined();
+    expect(bytes(brief?.current)).toBeLessThanOrEqual(DIRECTIVE_BUDGET_BYTES);
     expect(brief?.omitted).toBeUndefined();
     expect((await readResumeDirectives(root, 8192))?.current[0]?.createdAt).toBe(all[0]?.createdAt);
     await captureSessionHolds(root, sessionId, { continuation: { blockers: stops.slice(9) } });
@@ -245,10 +249,71 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     expect(board.directives?.current.map((row) => row.text)).toEqual(stops);
     expect(board.directives?.current.every((row) => row.sessionId === sessionId)).toBe(true);
     const lean = await readResumeDirectives(root, bytes(stops.map((text) => ({ text }))) + 1);
-    expect(lean?.current).toEqual(stops.map((text) => ({ text })));
+    expect(lean?.current.some((row) => !row.id)).toBe(true);
+    expect(
+      lean?.current.filter((row) => row.sessionId === sessionId).length,
+    ).toBeGreaterThanOrEqual(original.length);
+    expect(lean?.omitted).toMatchObject({
+      holds: stops.length - (lean?.current.length ?? 0),
+      read: 'cleo session directive list',
+    });
+    expect(lean?.current.map((row) => row.text)).toEqual(stops.slice(-(lean?.current.length ?? 0)));
     expect(
       (await listLeadDirectives(root)).every((row) => row.createdAt && row.sessionId === sessionId),
     ).toBe(true);
+  });
+
+  it.each([
+    86, 400,
+  ])('T15716 keeps the source baseline through every %i-byte briefing cutoff', async (width) => {
+    const stops = Array.from({ length: 30 }, (_, i) =>
+      ('STOP release ' + i + ' Δ').padEnd(width - 1, 'x'),
+    );
+    await captureSessionHolds(root, 'ses_20261224202800_868802', {
+      continuation: { blockers: stops },
+    });
+    const rows = await listLeadDirectives(root);
+    for (let n = 1; n <= stops.length; n++) {
+      const input = rows.slice(0, n);
+      const baseline = fitDirectives(input, {
+        holdBytes: DIRECTIVE_BUDGET_BYTES,
+        detail: 'source',
+      })!;
+      const actual = fitDirectives(input, { holdBytes: DIRECTIVE_BUDGET_BYTES })!;
+      expect(Buffer.byteLength(JSON.stringify(actual.current))).toBeLessThanOrEqual(
+        DIRECTIVE_BUDGET_BYTES,
+      );
+      expect(actual.current.filter((row) => row.sessionId).length).toBeGreaterThanOrEqual(
+        baseline.current.length,
+      );
+      const ids = actual.current.flatMap((row) => (row.id ? [row.id] : []));
+      expect(ids).toEqual(input.slice(n - ids.length).map((row) => row.id));
+      if (width === 86 && n === 15) {
+        expect(actual.current).toHaveLength(15);
+        expect(ids.length).toBeGreaterThan(0);
+        expect(ids.length).toBeLessThan(15);
+      }
+      if ((width === 86 && n === 10) || (width === 400 && n === 4)) {
+        expect(ids).toHaveLength(n);
+      }
+      expect(actual.current.map((row) => row.text)).toEqual(
+        stops.slice(n - actual.current.length, n),
+      );
+      expect(actual.omitted?.holds ?? 0).toBe(n - actual.current.length);
+    }
+  });
+
+  it('T15716 never loses an author or capture time to fit an ordinary rule', async () => {
+    const blockers = Array.from({ length: 7 }, (_, i) => ('STOP release ' + i).padEnd(86, 'x'));
+    await captureSessionHolds(root, 'ses_20261224202800_868802', { continuation: { blockers } });
+    const first = await readResumeDirectives(root);
+    expect(first?.current).toHaveLength(7);
+    expect(first?.current.every((row) => row.id && row.sessionId && row.createdAt)).toBe(true);
+    await addLeadDirective(root, { text: 'Ordinary rule. '.repeat(20).trim() });
+    expect(await readResumeDirectives(root)).toMatchObject({
+      current: first?.current,
+      omitted: { holds: 0, others: 1, read: 'cleo session directive list' },
+    });
   });
 
   it('stay in full on the board, resume and the hook evidence behind 30 later notes', async () => {

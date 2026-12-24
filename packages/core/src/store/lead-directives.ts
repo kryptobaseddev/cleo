@@ -135,19 +135,7 @@ export async function readResumeDirectives(
   projectRoot: string,
   holdBytes = DIRECTIVE_BUDGET_BYTES,
 ): Promise<ResumeDirectives | undefined> {
-  const all = await listLeadDirectives(projectRoot);
-  let best: ResumeDirectives | undefined;
-  for (const detail of DIRECTIVE_DETAILS) {
-    const next = fitDirectives(all, { holdBytes, detail });
-    if (!next?.omitted) return next;
-    if (
-      !best?.omitted ||
-      next.omitted.holds < best.omitted.holds ||
-      (next.omitted.holds === best.omitted.holds && next.omitted.others < best.omitted.others)
-    )
-      best = next;
-  }
-  return best;
+  return fitDirectives(await listLeadDirectives(projectRoot), { holdBytes });
 }
 
 /** How much of each directive a read shows, richest first. The text is always whole. */
@@ -169,7 +157,7 @@ export function fitDirectives(
 ): ResumeDirectives | undefined {
   if (!all.length) return undefined;
   const { holdBytes, otherBytes = DIRECTIVE_BUDGET_BYTES, detail = 'full' } = fit;
-  const rows = boardRows(all).map((row) => {
+  const rows: ResumeDirectives['current'] = boardRows(all).map((row) => {
     if (detail === 'full') return row;
     const { createdAt: _time, ...source } = row;
     if (detail === 'source') return source;
@@ -181,18 +169,51 @@ export function fitDirectives(
     if (isSessionHold(row.text)) holds.push(row);
     else others.push(row);
   }
+  type Row = ResumeDirectives['current'][number];
+  const shown = new Map<Row, Row>();
+  const cost = (row: Row) => Buffer.byteLength(JSON.stringify(row)) + 1;
   let used = 2;
-  const fitting = (from: typeof rows, limit: number) =>
-    from.filter((row) => {
-      const cost = Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (used + cost > limit) return false;
-      used += cost;
-      return true;
-    });
-  const shown = new Set([...fitting(holds, holdBytes), ...fitting(others, otherBytes)]);
+  const put = (row: Row, value: Row, limit: number) => {
+    const previous = shown.get(row);
+    const total = used + cost(value) - (previous ? cost(previous) : 0);
+    if (total > limit) return;
+    shown.set(row, value);
+    used = total;
+  };
+  if (fit.detail) {
+    // The board tries explicit detail levels against its complete envelope.
+    for (const row of holds) put(row, row, holdBytes);
+  } else {
+    // A briefing has its own byte cap. Reserve the authors the source-only
+    // projection could show before admitting extra whole STOPs. Identifiers
+    // are recoverable from the ledger and must not displace that text.
+    let reserved = 2;
+    const sources = holds.map(({ createdAt: _time, ...source }) => source);
+    for (const [i, row] of holds.entries()) {
+      const size = cost(sources[i]!);
+      if (reserved + size > holdBytes) continue;
+      reserved += size;
+      put(row, { text: row.text, ...(row.sessionId && { sessionId: row.sessionId }) }, holdBytes);
+    }
+    for (const row of holds) if (!shown.has(row)) put(row, { text: row.text }, holdBytes);
+    // Restore fields newest first. A timestamp or ordinary rule must not
+    // displace an author. Each pass is linear, including on an oversized list.
+    for (const row of holds) {
+      const visible = shown.get(row);
+      if (visible) put(row, { id: row.id, ...visible }, holdBytes);
+    }
+    for (const row of holds) {
+      const visible = shown.get(row);
+      if (visible && row.sessionId && !visible.sessionId)
+        put(row, { ...visible, sessionId: row.sessionId }, holdBytes);
+    }
+    for (const [i, row] of holds.entries()) if (shown.has(row)) put(row, sources[i]!, holdBytes);
+    for (const row of holds) if (shown.has(row)) put(row, row, holdBytes);
+  }
+  for (const row of others) put(row, row, otherBytes);
   const missing = (from: typeof rows) => from.filter((row) => !shown.has(row)).length;
   return {
-    current: rows.filter((row) => shown.has(row)),
+    current: rows.flatMap((row) => shown.get(row) ?? []),
     ...(shown.size < rows.length && {
       omitted: {
         holds: missing(holds),
