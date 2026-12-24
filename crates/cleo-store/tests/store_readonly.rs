@@ -675,7 +675,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
     assert!(is_command_string_shell("/bin/bash -lc 'cleo show T1'"));
     assert!(!is_command_string_shell("-zsh"));
     assert_eq!(
-        classify_ancestor_anchor(20, &|pid| match pid {
+        classify_ancestor_anchor(20, &[], &|pid| match pid {
             20 => Some(ProcessRow {
                 ppid: 10,
                 command: "bash".to_owned(),
@@ -691,7 +691,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         AncestorKind::Harness
     );
     assert_eq!(
-        classify_ancestor_anchor(20, &|pid| match pid {
+        classify_ancestor_anchor(20, &[], &|pid| match pid {
             20 => Some(ProcessRow {
                 ppid: 10,
                 command: "bash".to_owned(),
@@ -706,6 +706,31 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         }),
         AncestorKind::Shell
     );
+
+    // T15661: the launcher's own shell is skipped, a script shell is not.
+    // T15662: a shared harness server names no single agent.
+    let under = |harness: &str, launcher_pids: &[u32]| {
+        classify_ancestor_anchor(20, launcher_pids, &|pid| match pid {
+            20 => Some(ProcessRow {
+                ppid: 10,
+                command: "dash".to_owned(),
+                args: Some("/bin/dash /opt/homebrew/bin/cleo show T1".to_owned()),
+            }),
+            10 => Some(ProcessRow {
+                ppid: 1,
+                command: "harness".to_owned(),
+                args: Some(harness.to_owned()),
+            }),
+            _ => None,
+        })
+    };
+    assert_eq!(under("kimi-code", &[]), AncestorKind::Shell);
+    for harness in ["kimi-code", "opencode --standalone", "agy --resume x"] {
+        assert_eq!(under(harness, &[20]), AncestorKind::Harness, "{harness}");
+    }
+    for server in ["opencode serve --service", "agy server run"] {
+        assert_eq!(under(server, &[20]), AncestorKind::None, "{server}");
+    }
 
     Ok(())
 }

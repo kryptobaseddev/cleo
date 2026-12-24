@@ -117,10 +117,11 @@ export interface TerminalKeySource {
  * commands they run. Only variables whose export is documented upstream are
  * listed: `CLAUDE_CODE_SESSION_ID` (Claude Code), `CODEX_THREAD_ID` (Codex CLI,
  * `codex-rs/core/src/exec_env.rs`), `GEMINI_SESSION_ID` (Gemini CLI; its docs
- * name it for the hook environment) and `CURSOR_CONVERSATION_ID` (Cursor /
- * Grok Bot agent runs; observed, see its row). The CAAMP provider definitions carry no
- * session-id variable for any provider, and none is known for Kimi, so none is
- * invented here; add a row once one is confirmed.
+ * name it for the hook environment), `CURSOR_CONVERSATION_ID` (Cursor /
+ * Grok Bot agent runs; observed, see its row), `KIMI_CODE_SESSION_ID`,
+ * `OPENCODE_SESSION_ID` and `ANTIGRAVITY_CONVERSATION_ID` (see their rows). The
+ * CAAMP provider definitions carry no session-id variable for any provider; add
+ * a row once one is confirmed.
  */
 export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
   { envVar: 'CLAUDE_CODE_SESSION_ID', kind: 'provider', origin: 'claude-code', resumable: true },
@@ -133,6 +134,19 @@ export const TERMINAL_KEY_SOURCES: readonly TerminalKeySource[] = [
   // on the Mac mini, 2026-12-13): without this row `session resume` bound only
   // the dying shell and the next `cleo claim` was refused E_SESSION_UNBOUND.
   { envVar: 'CURSOR_CONVERSATION_ID', kind: 'provider', origin: 'cursor-agent' },
+  // T15661 / T15662: each of these harnesses sets its own conversation id on
+  // every shell command it runs (read from the shipped binaries, 2026-12-24)
+  // and can resume that conversation (`kimi --session`, `opencode --session`,
+  // `agy --conversation`). OpenCode and Antigravity can run tools in one
+  // server shared by several agents, so only this id tells those agents apart.
+  { envVar: 'KIMI_CODE_SESSION_ID', kind: 'provider', origin: 'kimi', resumable: true },
+  { envVar: 'OPENCODE_SESSION_ID', kind: 'provider', origin: 'opencode', resumable: true },
+  {
+    envVar: 'ANTIGRAVITY_CONVERSATION_ID',
+    kind: 'provider',
+    origin: 'antigravity',
+    resumable: true,
+  },
   { envVar: 'TMUX_PANE', kind: 'multiplexer', origin: 'tmux', qualifierEnvVar: 'TMUX' },
   {
     envVar: 'ZELLIJ_PANE_ID',
@@ -232,12 +246,12 @@ export const PPID_CHAIN_MAX_DEPTH = 12 as const;
  * `ps -o args= -p <pid>` while it runs a tool call), after confirming it is
  * single-agent.
  *
- * Deliberately NOT listed:
- * - `opencode`: `opencode serve` / `opencode web` run one server process that
- *   hosts many sessions and clients (`opencode attach`, `opencode run
- *   --attach`, `GET /session/status` for all sessions; opencode.ai/docs/server),
- *   and tools run in that server process.
- * - `goose`: collides with pressly/goose, the database migration tool.
+ * `opencode` and `agy` (Antigravity) host one agent as a terminal app, but
+ * several in their server modes; those are excluded by
+ * {@link SHARED_SERVER_MODES}. `kimi-code` is the process title Kimi Code sets.
+ *
+ * Deliberately NOT listed: `goose`, which collides with pressly/goose, the
+ * database migration tool.
  */
 export const KNOWN_HARNESSES: ReadonlySet<string> = new Set([
   'claude',
@@ -245,9 +259,44 @@ export const KNOWN_HARNESSES: ReadonlySet<string> = new Set([
   'aider',
   'gemini',
   'kimi',
+  'kimi-code',
   'cursor-agent',
   'amp',
+  'opencode',
+  'agy',
 ]);
+
+/**
+ * Command-line words that make a {@link KNOWN_HARNESSES} program a server
+ * several agents share (T15662), e.g. `opencode serve --service`. Such a
+ * process identifies nobody by itself: one key for all its agents would let one
+ * agent take another's session. Under a provider key, which names the one
+ * agent, it is still recorded as the process that agent runs in. Any matching
+ * word counts, so a prompt containing one fails safe (no key).
+ */
+const SHARED_SERVER_MODES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['opencode', new Set(['serve', 'web', 'acp'])],
+  ['agy', new Set(['server', 'acp', 'agentview', '--hub'])],
+]);
+
+/** Whether `program` run as `args` may host several agents; unreadable args count as yes. */
+function isSharedServer(program: string, args: string | null): boolean {
+  const modes = SHARED_SERVER_MODES.get(program);
+  return modes !== undefined && (args === null || args.split(/\s+/).some((t) => modes.has(t)));
+}
+
+/**
+ * Variable in which `bin/launcher.sh` hands the CLI its own pid, followed by
+ * any it inherited from an enclosing `cleo` (T15661). That shell waits for one
+ * command, so it is never the caller, though its command line looks like a
+ * long-lived script shell's.
+ */
+export const LAUNCHER_PIDS_ENV = 'CLEO_LAUNCHER_PIDS' as const;
+
+/** The launcher pids in `env` ({@link LAUNCHER_PIDS_ENV}); anything malformed is dropped. */
+function launcherPidsOf(env: NodeJS.ProcessEnv): ReadonlySet<number> {
+  return new Set((env[LAUNCHER_PIDS_ENV] ?? '').split(/\s+/).filter(Boolean).map(Number));
+}
 
 /**
  * Language runtimes whose program name is the script or module they run
@@ -283,6 +332,10 @@ export const ANCESTOR_WRAPPERS: ReadonlySet<string> = new Set([
   'corepack',
   'mise',
   'cleo',
+  // The native client; it stays the parent of the node CLI it falls back to (T15661).
+  'cleo-warm',
+  // OpenCode's terminal daemon, between its server and each shell (T15662).
+  'opencode-pty',
 ]);
 
 /**
@@ -519,6 +572,7 @@ export function readProcessRow(pid: number): ProcessRow | null {
  * @param readRow - Process-table reader.
  * @param agentId - `CLEO_AGENT_ID`, when set.
  * @param hint - Predicted anchor row ({@link parseHint}), or `null`.
+ * @param context - What else is known about the caller.
  * @returns The anchor and its row, or `null`.
  * @task T14744
  */
@@ -527,6 +581,7 @@ export function resolveAncestorHinted(
   readRow: ProcessRowLookup,
   agentId: string | null,
   hint: ProcessRow | null,
+  context: AncestorContext = {},
 ): { anchor: AncestorAnchor; row: ProcessRow } | null {
   const rows = new Map<number, ProcessRow | null>();
   const row = (pid: number): ProcessRow | null => {
@@ -540,6 +595,7 @@ export function resolveAncestorHinted(
     (pid) => row(pid)?.entry ?? null,
     (pid) => row(pid)?.args ?? null,
     agentId,
+    context,
   );
   const anchorRow = anchor ? rows.get(anchor.entry.pid) : null;
   return anchor && anchorRow ? { anchor, row: anchorRow } : null;
@@ -630,6 +686,7 @@ function writeHarnessHint(providerKey: string, anchor: AncestorAnchor): void {
  * @param readRow - Process-table reader.
  * @param agentId - `CLEO_AGENT_ID`, when set.
  * @param providerKey - The provider terminal key, or `null`.
+ * @param launcherPids - See {@link AncestorContext.launcherPids}.
  * @returns The anchor, or `null`.
  * @task T14744
  */
@@ -638,9 +695,13 @@ export function resolveLiveAnchor(
   readRow: ProcessRowLookup,
   agentId: string | null,
   providerKey: string | null,
+  launcherPids: ReadonlySet<number> = new Set(),
 ): AncestorAnchor | null {
   const hint = providerKey === null ? null : parseHint(readHarnessHints()[hintId(providerKey)]);
-  const found = resolveAncestorHinted(ppid, readRow, agentId, hint);
+  const found = resolveAncestorHinted(ppid, readRow, agentId, hint, {
+    launcherPids,
+    hasProvider: providerKey !== null,
+  });
   if (providerKey !== null && found?.anchor.type === 'harness' && found.row !== hint) {
     writeHarnessHint(providerKey, found.anchor);
   }
@@ -760,6 +821,14 @@ export interface AncestorAnchor {
   readonly type: 'shell' | 'harness' | 'host';
 }
 
+/** What {@link resolveAncestor} cannot read from the process table (T15661, T15662). */
+export interface AncestorContext {
+  /** Pids of CLEO's own launcher shells ({@link LAUNCHER_PIDS_ENV}). */
+  readonly launcherPids?: ReadonlySet<number>;
+  /** A provider key names the agent, so a server it shares may be recorded as its process. */
+  readonly hasProvider?: boolean;
+}
+
 /**
  * Walk to the nearest ancestor that identifies ONE caller across its `cleo`
  * calls (T12864).
@@ -767,10 +836,13 @@ export interface AncestorAnchor {
  * From `cleo`'s parent upwards, by program name ({@link programName}):
  *
  * - wrappers ({@link ANCESTOR_WRAPPERS}) are skipped;
+ * - CLEO's own launcher shell ({@link LAUNCHER_PIDS_ENV}) is skipped;
  * - a shell that is not a command-string shell ({@link isCommandStringShell})
  *   is long-lived — one per terminal tab, CI step or script: `shell`;
  * - a command-string shell (`bash -c`) is skipped;
- * - a {@link KNOWN_HARNESSES} process is `harness`;
+ * - a {@link KNOWN_HARNESSES} process is `harness`, unless it is a server
+ *   several agents share ({@link SHARED_SERVER_MODES}) and no provider key
+ *   names the agent;
  * - any other process ends the walk: it may host SEVERAL agents (a node or
  *   python orchestrator, an IDE extension host, a daemon spawning `cleo`
  *   directly), so it identifies nobody — unless `agentId` (`CLEO_AGENT_ID`)
@@ -784,6 +856,7 @@ export interface AncestorAnchor {
  * @param lookupProcess - Process-table reader.
  * @param lookupArgs - Command-line reader.
  * @param agentId - `CLEO_AGENT_ID`, when set.
+ * @param context - What else is known about the caller.
  * @returns The anchor, or `null`.
  * @task T12864
  */
@@ -792,6 +865,7 @@ export function resolveAncestor(
   lookupProcess: ProcessLookup,
   lookupArgs: ProcessArgsLookup,
   agentId: string | null = null,
+  context: AncestorContext = {},
 ): AncestorAnchor | null {
   let pid = ppid;
   for (let depth = 0; depth < PPID_CHAIN_MAX_DEPTH; depth++) {
@@ -803,9 +877,13 @@ export function resolveAncestor(
     if (INIT_PROCESSES.has(program) || INIT_PROCESSES.has(entry.command)) return null;
     if (OWNER_PROCESS_SHELLS.has(program)) {
       if (args === null) return null;
-      if (!isCommandStringShell(args)) return { entry, program, type: 'shell' };
+      if (!context.launcherPids?.has(entry.pid) && !isCommandStringShell(args)) {
+        return { entry, program, type: 'shell' };
+      }
     } else if (!ANCESTOR_WRAPPERS.has(program)) {
-      if (KNOWN_HARNESSES.has(program)) return { entry, program, type: 'harness' };
+      if (KNOWN_HARNESSES.has(program) && (context.hasProvider || !isSharedServer(program, args))) {
+        return { entry, program, type: 'harness' };
+      }
       return agentId ? { entry, program, type: 'host' } : null;
     }
     pid = entry.ppid;
@@ -1102,8 +1180,8 @@ const LIVE_ANCHOR_MEMO_MAX = 64;
 
 /**
  * Memoised ancestor anchors of the live process, by parent pid, the caller's
- * start time ({@link CALLER_START_KEY}, '' in a direct process) and
- * `CLEO_AGENT_ID` ('' = unset). Bounded: the oldest entry goes first.
+ * start time ({@link CALLER_START_KEY}, '' in a direct process),
+ * `CLEO_AGENT_ID` ('' = unset) and whether a provider key names the agent. Bounded: the oldest entry goes first.
  */
 const liveAnchors = new Map<string, AncestorAnchor | null>();
 
@@ -1125,21 +1203,29 @@ function resolveAnchor(
     options.ppid === undefined &&
     options.lookupProcess === undefined &&
     options.lookupArgs === undefined;
+  const launcherPids = launcherPidsOf(options.env ?? process.env);
   if (!live) {
     return resolveAncestor(
       options.ppid ?? process.ppid,
       options.lookupProcess ?? readProcessEntry,
       options.lookupArgs ?? readProcessArgs,
       agentId,
+      { launcherPids, hasProvider: providerKey !== null },
     );
   }
   // Keyed by the parent pid and its start time as well: the warm CLI daemon
   // (T15090) runs many callers in one process and presents each caller's pid
   // as process.ppid, and a recycled pid must not reuse an earlier caller's anchor.
   const callerStart = Reflect.get(globalThis, CALLER_START_KEY);
-  const memoKey = `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:${agentId ?? ''}`;
+  const memoKey = `${process.ppid}:${typeof callerStart === 'string' ? callerStart : ''}:${agentId ?? ''}:${providerKey === null ? '' : 'provider'}`;
   if (liveAnchors.has(memoKey)) return liveAnchors.get(memoKey) ?? null;
-  const anchor = resolveLiveAnchor(process.ppid, readProcessRow, agentId, providerKey);
+  const anchor = resolveLiveAnchor(
+    process.ppid,
+    readProcessRow,
+    agentId,
+    providerKey,
+    launcherPids,
+  );
   if (liveAnchors.size >= LIVE_ANCHOR_MEMO_MAX) {
     const oldest = liveAnchors.keys().next().value;
     if (oldest !== undefined) liveAnchors.delete(oldest);

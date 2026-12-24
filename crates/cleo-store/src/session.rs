@@ -20,7 +20,8 @@
 //!    - `agent` (`<provider|worktree>|agent:<CLEO_AGENT_ID>`)
 //!    - `worktree` (`worktree:<realpath>`)
 //!    - `provider` (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
-//!      `GEMINI_SESSION_ID`, `CURSOR_CONVERSATION_ID`)
+//!      `GEMINI_SESSION_ID`, `CURSOR_CONVERSATION_ID`, `KIMI_CODE_SESSION_ID`,
+//!      `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`)
 //!    - `pane` (`TMUX_PANE`, `ZELLIJ_PANE_ID`, `WEZTERM_PANE`)
 //!    - `tab` (`WT_SESSION`, `ITERM_SESSION_ID`, `TERM_SESSION_ID`,
 //!      `KITTY_WINDOW_ID`, `GNOME_TERMINAL_SCREEN`, `KONSOLE_DBUS_SESSION`,
@@ -78,7 +79,7 @@ struct TerminalKeySource {
 
 /// Exact mirror of `TERMINAL_KEY_SOURCES` in
 /// `packages/core/src/sessions/terminal-identity.ts`, in precedence order.
-const TERMINAL_KEY_SOURCES: [TerminalKeySource; 16] = [
+const TERMINAL_KEY_SOURCES: [TerminalKeySource; 19] = [
     TerminalKeySource {
         env_var: "CLAUDE_CODE_SESSION_ID",
         kind: TerminalKeyKind::Provider,
@@ -96,6 +97,21 @@ const TERMINAL_KEY_SOURCES: [TerminalKeySource; 16] = [
     },
     TerminalKeySource {
         env_var: "CURSOR_CONVERSATION_ID",
+        kind: TerminalKeyKind::Provider,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "KIMI_CODE_SESSION_ID",
+        kind: TerminalKeyKind::Provider,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "OPENCODE_SESSION_ID",
+        kind: TerminalKeyKind::Provider,
+        qualifiers: &[],
+    },
+    TerminalKeySource {
+        env_var: "ANTIGRAVITY_CONVERSATION_ID",
         kind: TerminalKeyKind::Provider,
         qualifiers: &[],
     },
@@ -162,15 +178,33 @@ const TERMINAL_KEY_SOURCES: [TerminalKeySource; 16] = [
 ];
 
 /// Exact mirror of `KNOWN_HARNESSES` in `terminal-identity.ts`.
-const KNOWN_HARNESSES: [&str; 7] = [
+const KNOWN_HARNESSES: [&str; 10] = [
     "claude",
     "codex",
     "aider",
     "gemini",
     "kimi",
+    "kimi-code",
     "cursor-agent",
     "amp",
+    "opencode",
+    "agy",
 ];
+
+/// Mirror of `isSharedServer` (`SHARED_SERVER_MODES`) in `terminal-identity.ts`:
+/// a harness program running as a server several agents share (T15662).
+fn is_shared_server(program: &str, args: Option<&str>) -> bool {
+    let modes: &[&str] = match program {
+        "opencode" => &["serve", "web", "acp"],
+        "agy" => &["server", "acp", "agentview", "--hub"],
+        _ => return false,
+    };
+    args.is_none_or(|a| a.split_whitespace().any(|t| modes.contains(&t)))
+}
+
+/// `LAUNCHER_PIDS_ENV` in `terminal-identity.ts`: the pids of CLEO's own
+/// launcher shells, which are never the caller (T15661).
+const LAUNCHER_PIDS_ENV: &str = "CLEO_LAUNCHER_PIDS";
 
 /// Exact mirror of `OWNER_PROCESS_SHELLS` in `terminal-identity.ts`.
 const OWNER_PROCESS_SHELLS: [&str; 12] = [
@@ -189,9 +223,10 @@ const OWNER_PROCESS_SHELLS: [&str; 12] = [
 ];
 
 /// Exact mirror of `ANCESTOR_WRAPPERS` in `terminal-identity.ts`.
-const ANCESTOR_WRAPPERS: [&str; 21] = [
+const ANCESTOR_WRAPPERS: [&str; 23] = [
     "env", "timeout", "gtimeout", "nohup", "nice", "time", "xargs", "stdbuf", "sudo", "doas",
     "npm", "npm-cli", "npx", "npx-cli", "pnpm", "pnpx", "yarn", "bunx", "corepack", "mise", "cleo",
+    "cleo-warm", "opencode-pty",
 ];
 
 /// Exact mirror of `INIT_PROCESSES` in `terminal-identity.ts`.
@@ -406,9 +441,14 @@ pub fn is_command_string_shell(args: &str) -> bool {
 
 /// Classify the caller's ancestor anchor (when `CLEO_AGENT_ID` is unset) using
 /// an injectable process-row reader so tests can exercise every branch
-/// deterministically.
+/// deterministically. `launcher_pids` are CLEO's own launcher shells, which are
+/// skipped (T15661).
 #[must_use]
-pub fn classify_ancestor_anchor<F>(start_ppid: u32, read_row: &F) -> AncestorKind
+pub fn classify_ancestor_anchor<F>(
+    start_ppid: u32,
+    launcher_pids: &[u32],
+    read_row: &F,
+) -> AncestorKind
 where
     F: Fn(u32) -> Option<ProcessRow>,
 {
@@ -436,11 +476,14 @@ where
             let Some(ref args) = row.args else {
                 return AncestorKind::None;
             };
-            if !is_command_string_shell(args) {
+            if !launcher_pids.contains(&pid) && !is_command_string_shell(args) {
                 return AncestorKind::Shell;
             }
         } else if !ANCESTOR_WRAPPERS.contains(&program.as_str()) {
-            if KNOWN_HARNESSES.contains(&program.as_str()) {
+            // Reached only without a provider key, so a shared server names nobody.
+            if KNOWN_HARNESSES.contains(&program.as_str())
+                && !is_shared_server(&program, row.args.as_deref())
+            {
                 return AncestorKind::Harness;
             }
             return AncestorKind::None;
@@ -537,7 +580,12 @@ pub fn detect_live_ancestor_anchor() -> AncestorKind {
     #[cfg(unix)]
     {
         let ppid = std::os::unix::process::parent_id();
-        classify_ancestor_anchor(ppid, &read_live_process_row)
+        let launcher_pids: Vec<u32> = std::env::var(LAUNCHER_PIDS_ENV)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .collect();
+        classify_ancestor_anchor(ppid, &launcher_pids, &read_live_process_row)
     }
     #[cfg(not(unix))]
     {

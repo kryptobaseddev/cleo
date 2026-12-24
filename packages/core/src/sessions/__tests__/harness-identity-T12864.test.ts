@@ -282,12 +282,15 @@ describe('harness-ancestor key (T12864)', () => {
     expect(b).toBe(`harness:main:900@${T} #900#agent=agent-b`);
   });
 
-  it('HIGH-1: a known harness title (claude, codex, amp, cursor-agent) gets a key; opencode and goose do not', () => {
+  it('HIGH-1: a known harness title gets a key; a shared opencode / agy server and goose do not', () => {
     for (const [pid, title] of [
       [910, 'claude'],
       [911, 'codex exec'],
       [914, 'node /usr/local/lib/node_modules/@sourcegraph/amp/bin/amp'],
       [915, 'cursor-agent -p'],
+      [916, 'kimi-code   '],
+      [917, '/Users/dev/.opencode/bin/opencode --standalone'],
+      [918, 'agy --dangerously-skip-permissions'],
     ] as const) {
       sim.table[pid] = proc(pid, 50, 'x', title);
       call(pid);
@@ -297,12 +300,59 @@ describe('harness-ancestor key (T12864)', () => {
     // (pressly/goose, the migration tool): no key, the caller stays unidentified.
     for (const [pid, title] of [
       [912, '/usr/local/bin/opencode serve'],
+      [919, 'agy --add-dir /w server run'],
       [913, 'goose up'],
     ] as const) {
       sim.table[pid] = proc(pid, 50, 'x', title);
       call(pid);
       expect(resolveTerminalKeys()).toEqual([]);
     }
+  });
+
+  it('T15662: two agents on one OpenCode server get separate keys, each recording the server', () => {
+    sim.table[930] = proc(930, 1, 'opencode', '/usr/local/bin/opencode serve --service');
+    sim.table[931] = proc(931, 930, 'opencode-pty', '/x/opencode-pty daemon --name n');
+    const keysOf = (id: string): string[] => {
+      sim.env = { OPENCODE_SESSION_ID: id };
+      call(931);
+      return resolveTerminalKeys().map((k) => k.key);
+    };
+    const a = keysOf('ses_a');
+    const b = keysOf('ses_b');
+    expect(a).toEqual([
+      'env:OPENCODE_SESSION_ID=ses_a',
+      `harness:opencode:930@${T} #930|env:OPENCODE_SESSION_ID=ses_a`,
+    ]);
+    expect(b.filter((k) => a.includes(k))).toEqual([]);
+  });
+
+  it('T15661: the launcher shells CLEO names are skipped, any other script shell is not', () => {
+    const viaLauncher = (host: number): number => {
+      const shell = nextPid++;
+      const launcher = nextPid++;
+      sim.table[shell] = proc(shell, host, 'bash', "bash -c 'cleo start T1'");
+      sim.table[launcher] = proc(launcher, shell, 'dash', '/bin/dash /opt/bin/cleo start T1');
+      sim.ppid = launcher;
+      return launcher;
+    };
+    const outer = viaLauncher(100);
+    sim.env = { CLEO_LAUNCHER_PIDS: String(outer) };
+    expect(liveKey()).toBe(`harness:kimi:100@${T} #100`);
+    // cleo run by cleo: the launcher prepends its pid, so both are skipped.
+    const node = nextPid++;
+    sim.table[node] = proc(node, outer, 'node', 'node /opt/bin/cleo.js run -- cleo show T1');
+    const inner = viaLauncher(node);
+    sim.env = { CLEO_LAUNCHER_PIDS: `${inner} ${outer}` };
+    expect(liveKey()).toBe(`harness:kimi:100@${T} #100`);
+    // A script shell CLEO did not name is still the caller.
+    const script = viaLauncher(100);
+    expect(liveKey()).toBe(`proc:${script}@${T} #${script}`);
+  });
+
+  it('T15661: the native client between the launcher and node is skipped', () => {
+    sim.table[940] = proc(940, 100, 'cleo-warm', '/opt/x/bin/cleo-warm current');
+    sim.ppid = 940;
+    expect(liveKey()).toBe(`harness:kimi:100@${T} #100`);
   });
 
   it('HIGH-1 direct exec: a non-harness runtime spawning cleo without a shell is NOT skipped to the human shell', () => {
