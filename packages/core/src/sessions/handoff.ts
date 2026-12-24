@@ -532,7 +532,7 @@ function written(row: HandoffEvidence) {
 // Match a directive at a line boundary, including Markdown and emoji markers.
 // Preserve the original source verbatim when surfacing it.
 const holdNote =
-  /^(?:[\t \p{Zs}*#>_+\-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)])*(?:HOLD|STOP)(?:\b|__(?=\W|$))/imu;
+  /^(?:[\t \p{Zs}*#>_+-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\d+[.)])*(?:HOLD|STOP)(?:\b|__(?=\W|$))/imu;
 function evidenceClass(row: HandoffEvidence) {
   if (
     (!row.generatedContinuation && row.continuation?.blockers.length) ||
@@ -803,7 +803,8 @@ export async function readSessionHoldPage(
         if (typeof text === 'string' && holdNote.test(text) && open(text, true)) notes.add(text);
       const raw = source.continuation?.blockers;
       if (Array.isArray(raw))
-        for (const item of raw) if (typeof item === 'string' && item.trim() && open(item, true)) blockers.add(item);
+        for (const item of raw)
+          if (typeof item === 'string' && item.trim() && open(item, true)) blockers.add(item);
     }
     if (!unreadable && !notes.size && !blockers.size) return [];
     return [

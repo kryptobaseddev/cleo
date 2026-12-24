@@ -322,7 +322,7 @@ export async function retireLeadDirective(
 // A line or sentence that opens with STOP or HOLD in capitals, or with "stop:" / "hold:".
 // List, heading and quote marks before it are dropped; emphasis and emoji stay with the text.
 const HOLD =
-  /(?:^(?:[\t \p{Zs}#>+\-]|\*[ \t]+|\d+[.)])*|[.!?;][ \t]+)((?:[ *_\u200d\ufe0f]|\p{Extended_Pictographic}|\p{Emoji_Modifier})*(?:(?:STOP|HOLD)(?!_?[\p{L}\p{N}])|(?:[Ss]top|[Hh]old)[ \t]*:))/mu;
+  /(?:^(?:[\t \p{Zs}#>+-]|\*[ \t]+|\d+[.)])*|[.!?;][ \t]+)((?:[ *_]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier})*(?:(?:STOP|HOLD)(?!_?[\p{L}\p{N}])|(?:[Ss]top|[Hh]old)[ \t]*:))/mu;
 
 /**
  * The STOP and HOLD instructions in session-end text: each paragraph of the
