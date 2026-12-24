@@ -77,16 +77,20 @@ function diagnosticStatus(check: unknown) {
 
 /**
  * Keep what routes a lead: id, title, status, priority, type, parent and where
- * the query matched. The match reason only explains its kind, and a kind equal
- * to the page's search type repeats it.
+ * the query matched. The match reason only explains its kind. A kind equal to the
+ * page's search type and terms equal to its whole query repeat the page.
  */
-function leadRow(row: Row, searchType: unknown): Row {
+function leadRow(row: Row, page: Row): Row {
   const { kind, scope, match, ...rest } = row;
   const { reason, ...found } = isRecord(match) ? match : {};
   const dropped = [kind, scope, reason];
-  if (found.kind === searchType) {
+  if (found.kind === page.searchType) {
     dropped.push(found.kind);
     delete found.kind;
+  }
+  if (Array.isArray(found.terms) && found.terms.join(' ') === page.query) {
+    dropped.push(found.terms);
+    delete found.terms;
   }
   const marker = isRecord(row[WITHHELD_KEY]) ? row[WITHHELD_KEY] : {};
   return {
@@ -102,7 +106,23 @@ function leadRow(row: Row, searchType: unknown): Row {
   };
 }
 
-function leadShow(data: Row, task: Row, fullView: string): Row {
+/** Leave out the zero relation counts and the empty dependency lists; both mean none. */
+function withoutEmpty(record: unknown): unknown {
+  if (!isRecord(record)) return record;
+  return Object.fromEntries(
+    Object.entries(record).filter(
+      ([, value]) => value !== 0 && !(Array.isArray(value) && value.length === 0),
+    ),
+  );
+}
+
+function leadShow(data: Row, shown: Row, fullView: string): Row {
+  const task = {
+    ...shown,
+    ...(shown.relationCounts !== undefined && {
+      relationCounts: withoutEmpty(shown.relationCounts),
+    }),
+  };
   const view = isRecord(data.view) ? data.view : {};
   const { acRows, ...rest } = data;
   if (!Array.isArray(acRows))
@@ -148,7 +168,7 @@ export function compactLeadRead(data: unknown, operation: string, fullView: stri
         hoistListWithheld(
           data,
           path,
-          rows.map((row) => leadRow(row, data.searchType)),
+          rows.map((row) => leadRow(row, data)),
         ),
       ),
       fullView,
@@ -169,7 +189,7 @@ export function compactLeadRead(data: unknown, operation: string, fullView: stri
       coverage: diagnosticStatus(coverage),
       knowledgeHealth: health,
       blockers,
-      readyWave: data.readyWave,
+      readyWave: Array.isArray(data.readyWave) ? data.readyWave.map(withoutEmpty) : data.readyWave,
       ...leadNotes(data.recentNotes),
       _truncated: data._truncated,
       _truncatedFields: data._truncatedFields,

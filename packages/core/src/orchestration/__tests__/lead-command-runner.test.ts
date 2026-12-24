@@ -228,6 +228,7 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       expect(await asks()).toEqual({ held: false, calls: 0 });
       vi.stubEnv('CLEO_AGENT_ROLE', undefined);
       expect(await asks()).toEqual({ held: true, calls: 1 });
+      await seedTasks(db.accessor, [{ id: 'T1', title: 'Started work', type: 'task' }]);
       const session = (await db.accessor.loadSessions()).find((s) => s.id === sessionId);
       if (!session) throw new Error('bound session missing');
       await db.accessor.upsertSingleSession({

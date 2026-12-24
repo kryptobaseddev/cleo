@@ -401,7 +401,10 @@ describe('lead CLI defaults (T15671)', () => {
       '{"leadHandoff":{"savedNextAction":"x","blockers":["owner approval"]}}',
     ].map((note) => stamp + note);
     const ordinary = ['CI is green', '{"leadHandoff":{"blockers":[]}}'].map((n) => stamp + n);
-    const readyWave = [{ id: 'T5', title: 'Next', priority: 'high', depends: [] }];
+    const readyWave = [
+      { id: 'T5', title: 'Next', priority: 'high', depends: ['T1'] },
+      { id: 'T6', title: 'Free', priority: 'high' },
+    ];
     // The old order lost these trailing fields to the token ceiling first.
     const read = () =>
       project(focus, () =>
@@ -410,7 +413,7 @@ describe('lead CLI defaults (T15671)', () => {
             identity: { id: 'T9922' },
             brainContext: 'long '.repeat(5000),
             blockers: [],
-            readyWave,
+            readyWave: readyWave.map((row) => ({ depends: [], ...row })),
             recentNotes: [...holds, ...ordinary],
           }),
         ),
@@ -462,12 +465,12 @@ describe('lead CLI defaults (T15671)', () => {
     process.argv = ['node', 'cleo', 'find', 'lead'];
     const find = { ...makeRequest('tasks', 'find', {}), sessionId: 'lead' };
     const { data } = await project(find, async () =>
-      makeSuccessResponse({ results: rows, searchType: 'lexical' }),
+      makeSuccessResponse({ results: rows, searchType: 'lexical', query: 'lead' }),
     );
     const size = (value: string) => Buffer.byteLength(value);
     expect(data).toMatchObject({
       results: [
-        { id: 'T9922', status: 'pending', match: { fields: ['title'], terms: ['lead'] } },
+        { id: 'T9922', status: 'pending', match: { fields: ['title'] } },
         // A match kind that differs from the page's search type stays on its row.
         { match: { kind: 'fuzzy' } },
       ],
@@ -475,7 +478,8 @@ describe('lead CLI defaults (T15671)', () => {
     expect(data).toHaveProperty('_withheld', {
       'results/*/*':
         2 * (size(reason) + size('feature') + 24 + size(JSON.stringify(FULL_TASK.verification))) +
-        size('lexical'),
+        size('lexical') +
+        2 * size('["lead"]'),
       'results/*/acceptance': 2 * size(JSON.stringify(FULL_TASK.acceptance)),
       'results/*/description': 2 * size(FULL_TASK.description),
     });
