@@ -332,7 +332,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'Return every note recognised as a hold, whole, in task.notePage. A note left out can still be a hold in other words.',
+          'Return every note that is or may be a hold, whole, in task.notePage. No note is marked as holding nothing yet, so this is every note.',
       },
     ] satisfies ParamDef[],
     mcpExposed: true,

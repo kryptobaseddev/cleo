@@ -257,7 +257,7 @@ export type QueryTasksShowData = {
          */
         beforeNote?: number;
         /**
-         * Return every note recognised as a hold, whole, in task.notePage. A note left out can still be a hold in other words.
+         * Return every note that is or may be a hold, whole, in task.notePage. No note is marked as holding nothing yet, so this is every note.
          */
         holds?: boolean;
     };

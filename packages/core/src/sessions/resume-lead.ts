@@ -943,25 +943,13 @@ const seatHolder = z.object({
  * @param root - Project root.
  * @param expected - The declared project id.
  * @param runner - Replaces the AgentMBX CLI (tests).
- * @param timeoutMs - Limit for the AgentMBX call.
  * @returns The observation, and `held`, false whenever it cannot be proven.
  */
-export async function observeLeadSeat(
-  root: string,
-  expected: string | null,
-  runner?: MbxRunner,
-  timeoutMs?: number,
-) {
+export async function observeLeadSeat(root: string, expected: string | null, runner?: MbxRunner) {
   let raw: unknown;
-  const incumbent = await observeLead(
-    root,
-    expected,
-    runner,
-    (state) => {
-      raw = state;
-    },
-    timeoutMs,
-  );
+  const incumbent = await observeLead(root, expected, runner, (state) => {
+    raw = state;
+  });
   const holder = seatHolder.safeParse(raw);
   const { CLEO_AGENT_ROLE: role, CLEO_AGENT_ID: agent } = process.env;
   if (
@@ -988,7 +976,6 @@ export async function observeLead(
   expected: string | null,
   runner?: MbxRunner,
   onState?: (state: unknown) => void,
-  timeoutMs = 1500,
 ) {
   const unknown = (reason: string) => ({ state: 'unknown' as const, reason });
   try {
@@ -997,7 +984,7 @@ export async function observeLead(
     const { runnerOf } = await import('../orchestrate/agentmbx.js');
     const run = runnerOf(runner);
     const disabled = !runner && process.env['CLEO_AGENTMBX_DISABLE'] === '1';
-    const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs });
+    const result = await run(['lead', 'state', '--project', root, '--json'], { timeoutMs: 1500 });
     if (result.missing) return unknown(disabled ? 'disabled' : 'unavailable');
     if (result.exitCode !== 0) return unknown(result.exitCode === null ? 'timeout' : 'unavailable');
     const raw = JSON.parse(result.stdout);

@@ -350,13 +350,10 @@ export async function taskShowOperation(
     }
     const shown = await readTaskForShow(projectRoot, params);
     if (!shown.success) return shown;
-    const { isLeadHoldNote } = await import('../sessions/lead-read.js');
-    const all = shown.data.task.notes ?? [];
-    shown.data.task.notePage = {
-      items: all.filter(isLeadHoldNote),
-      total: all.length,
-      nextBeforeNote: null,
-    };
+    // A note no rule recognises may still be a hold, and nothing marks a note as none yet,
+    // so no note may be left out.
+    const items = shown.data.task.notes ?? [];
+    shown.data.task.notePage = { items, total: items.length, nextBeforeNote: null };
     return shown;
   }
   if (!paged) return readTaskForShow(projectRoot, params);

@@ -886,8 +886,9 @@ export async function readResumeLead(
       board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
     ) - 144;
   const pointer = { ...age, recovery: { read: recovery.read } };
-  // A held action is never followed, so the preview does not repeat it.
-  for (const entry of board.handoffState === 'held' ? [pointer] : [checkpointAge, pointer]) {
+  // An action under a STOP or HOLD, shown or not, is never followed, so the preview omits it.
+  const held = board.handoffState === 'held' || board.handoffState === 'partial';
+  for (const entry of held ? [pointer] : [checkpointAge, pointer]) {
     const placed = { ...board, checkpointAge: entry };
     if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
   }

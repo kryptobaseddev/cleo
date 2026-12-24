@@ -1439,6 +1439,9 @@ function resolveAnchor(
 /** How long one session's seat answer is reused: about one lead turn. */
 const LEAD_SEAT_TTL_MS = 60_000;
 
+/** The time `observeLead` gives the AgentMBX call; a slower no is not trusted or kept. */
+const LEAD_SEAT_LIMIT_MS = 1500;
+
 /** Seat answers by caller ({@link holdsLeadSeat}). The warm CLI daemon serves many callers. */
 const leadSeats = new Map<string, { readonly held: boolean; readonly until: number }>();
 
@@ -1469,10 +1472,9 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
     const bound = await resolveBoundSession(root, undefined, { readOnly: true });
     if (bound?.session.id !== sessionId || bound.session.status !== 'active') return false;
 
-    // `isLeadSession` alone decides. It refuses these three as well; asking here first saves
-    // its modules and the AgentMBX call. A started task or a worktree says nothing: a lead
-    // that takes a task is still the lead.
-    if (bound.session.spawnedBySessionId || bound.session.parentSessionId) return false;
+    // `isLeadSession` alone decides, child sessions included. It refuses these two callers as
+    // well; asking here first saves its modules and the AgentMBX call. A started task or a
+    // worktree says nothing: a lead that takes a task is still the lead.
     const { CLEO_AGENT_ROLE: role, CLEO_AGENT_ID: agent } = process.env;
     if (role === 'worker' || role === 'subagent') return false;
     const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
@@ -1483,22 +1485,18 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
     const caller = JSON.stringify([root, sessionId, own, role, agent]);
     const known = leadSeats.get(caller);
     if (known && known.until > Date.now()) return known.held;
-    let timedOut = false;
     const { isLeadSession } = await import('./lead-checkpoint.js');
-    const held = await isLeadSession(root, bound.session, {
-      timeoutMs: 3000,
-      onTimeout: () => {
-        timedOut = true;
-      },
-    });
-    if (timedOut) {
+    const asked = performance.now();
+    const held = await isLeadSession(root, bound.session);
+    // The check says no both when it refuses and when it ran out of time.
+    if (!held && performance.now() - asked >= LEAD_SEAT_LIMIT_MS) {
       const { pushWarning } = await import('../output.js');
       pushWarning({
         // @sync-invariant none:input-shape the warning only reports a skipped output default; nothing is rejected
         code: 'W_LEAD_SEAT_TIMEOUT',
         message:
-          'The lead seat check (agentmbx lead state) timed out after 3 s, so this read uses the ' +
-          'normal output, not the compact lead view. Run it again for the compact view.',
+          'The lead seat check (agentmbx lead state) did not confirm the lead within 1.5 s, so this ' +
+          'read uses the normal output. If you hold the seat, run it again for the compact view.',
       });
       return false;
     }

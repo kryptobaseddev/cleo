@@ -1196,7 +1196,13 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
     {
       verb: ['show'],
       positionals: 50,
-      flags: { '--history': 'boolean', '--relations': 'boolean' },
+      flags: {
+        '--history': 'boolean',
+        '--relations': 'boolean',
+        '--recent-notes': 'value',
+        '--before-note': 'value',
+        '--holds': 'boolean',
+      },
     },
     {
       verb: ['find'],

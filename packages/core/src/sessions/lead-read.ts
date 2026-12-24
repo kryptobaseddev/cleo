@@ -85,9 +85,9 @@ function firstLine(note: string, chars: number): string {
 
 /**
  * The newest {@link LEAD_ROWS} notes and the newest {@link LEAD_HOLDS} recognised
- * holds, whole. Every other note is listed by number and first line, a hold marked
- * `[hold]`. No rule recognises every hold ("no clearance to restart"), so the rest
- * are counted as unclassified, never as holding nothing. When the list would take
+ * holds, whole. Every other note is listed by number and first line, marked `[hold]`,
+ * or `[hold?]` when no rule recognises it. No rule knows every hold ("no clearance to
+ * restart"), so an unclassified note counts as a hold. When the list would take
  * more room than the notes, the notes are printed instead.
  */
 function leadNotes(notes: unknown, id: unknown): Row {
@@ -101,26 +101,21 @@ function leadNotes(notes: unknown, id: unknown): Row {
   const listed = rows.filter((row) => !whole.has(row));
   const last = listed.at(-1);
   if (!last || !id) return { recentNotes: notes };
-  // A row also spends about 14 bytes on its number, quotes and marks.
-  const room = Math.floor(FIRST_LINES_BYTES / listed.length) - 14;
+  // A row also spends about 20 bytes on its number, quotes and marks.
+  const room = Math.floor(FIRST_LINES_BYTES / listed.length) - 20;
   const chars = Math.max(20, Math.min(80, room));
-  const listedHolds = listed.filter(({ hold }) => hold).length;
   const page = `--recent-notes ${Math.min(20, last.number)} --before-note ${last.number}`;
   const view = {
     recentNotes: rows.filter((row) => whole.has(row)).map(({ text }) => text),
     notesState: 'partial',
     olderNotes: {
-      holds: { whole: holds.length - listedHolds, listed: listedHolds },
-      unclassified: {
-        whole: whole.size - (holds.length - listedHolds),
-        listed: listed.length - listedHolds,
-      },
+      holds: { whole: whole.size, listed: listed.length, unclassified: rows.length - holds.length },
       readHolds: `cleo show ${id} --holds --field /data/task/notePage`,
       read: `cleo show ${id} ${page} --field /data/task/notePage`,
       firstLines: Object.fromEntries(
         listed.map(({ number, text, hold }) => [
           number,
-          (hold ? '[hold] ' : '') + firstLine(text, chars),
+          `${hold ? '[hold]' : '[hold?]'} ${firstLine(text, chars)}`,
         ]),
       ),
     },

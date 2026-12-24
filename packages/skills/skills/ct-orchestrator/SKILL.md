@@ -102,10 +102,10 @@ Lead `find` and `list` return five rows by default. Follow `data.fullView` for t
 same filters and all rows, or for full details on `show` and `focus`. A lead's `focus`
 keeps three ready tasks (`moreReady` counts the rest), the newest five notes and the newest
 ten notes CLEO recognises as a hold, in full. When `notesState` is `partial`,
-`olderNotes.firstLines` lists every other note by number and first line, `[hold]` first when
-it is one. `cleo show <id> --holds --field /data/task/notePage` prints every recognised hold
-in full. Notes counted as `unclassified` can still ask you to wait: `olderNotes.read` prints
-the newest 20, and `--before-note <number>` the note with that number.
+`olderNotes.firstLines` lists every other note by number and first line: `[hold]` is a
+recognised hold, `[hold?]` a note no rule recognises. Treat both as holds until you have read
+them: `cleo show <id> --holds --field /data/task/notePage` prints them all in full, and
+`olderNotes.read` the newest 20 (`--before-note <number>` ends the page at that note).
 A lead's `show` prints each criterion CLEO recognises as a hold and five others;
 `moreAcceptance` counts the rest and names the `--full` command. In these views
 `_withheld` names prose fields and sums the others under `*`. A lead keeps them after `cleo start` and in a task worktree;

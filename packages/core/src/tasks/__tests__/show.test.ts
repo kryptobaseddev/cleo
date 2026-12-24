@@ -89,13 +89,18 @@ describe('showTask', () => {
       }
     });
 
-    it('returns every recognised hold whole, and the count of all notes (T15671)', async () => {
-      const hold = `HOLD T3 ${'why '.repeat(500)}`;
-      const notes = [hold, 'CI is green', 'Do not merge PR 77 until QA signs off'];
+    it('returns every note that may be a hold, whole (T15671)', async () => {
+      const notes = [
+        `HOLD T3 ${'why '.repeat(500)}`,
+        // Real T15098 notes that no hold rule recognises.
+        'no clearance to restart',
+        'Wait for #3507 before rebasing and publishing',
+        'Axiom PR freeze retained',
+      ];
       await seedTasks(accessor, [{ id: taskId, notes }]);
       expect(await taskShowOperation(env.tempDir, { taskId, holds: true })).toMatchObject({
         success: true,
-        data: { task: { notes, notePage: { items: [hold, notes[2]], total: 3 } } },
+        data: { task: { notePage: { items: notes, total: 4, nextBeforeNote: null } } },
       });
       expect(
         await taskShowOperation(env.tempDir, { taskId, holds: true, recentNotes: 1 }),

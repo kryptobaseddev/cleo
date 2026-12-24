@@ -428,15 +428,14 @@ describe('lead CLI defaults (T15671)', () => {
       recentNotes: [...holds, ...newest],
       notesState: 'partial',
       olderNotes: {
-        holds: { whole: 10, listed: 1 },
-        unclassified: { whole: 5, listed: 4 },
+        holds: { whole: 15, listed: 5, unclassified: 9 },
         readHolds: 'cleo show T9922 --holds --field /data/task/notePage',
         read: 'cleo show T9922 --recent-notes 5 --before-note 5 --field /data/task/notePage',
         firstLines: {
-          1: 'no clearance to restart',
-          2: 'Wait for #3507 before rebasing and publishing',
-          3: 'Axiom PR freeze retained',
-          4: `${'x'.repeat(80)}…`,
+          1: '[hold?] no clearance to restart',
+          2: '[hold?] Wait for #3507 before rebasing and publishing',
+          3: '[hold?] Axiom PR freeze retained',
+          4: `[hold?] ${'x'.repeat(80)}…`,
           5: '[hold] STOP: do not merge PR 77',
         },
       },
@@ -489,9 +488,8 @@ describe('lead CLI defaults (T15671)', () => {
     expect(data).toMatchObject({
       recentNotes: [note, ...ordinary.slice(1)],
       olderNotes: {
-        holds: { whole: 1, listed: 0 },
-        unclassified: { whole: 5, listed: 1 },
-        firstLines: { 2: `CI is green ${'x'.repeat(68)}…` },
+        holds: { whole: 6, listed: 1, unclassified: 6 },
+        firstLines: { 2: `[hold?] CI is green ${'x'.repeat(68)}…` },
       },
     });
   });
@@ -509,7 +507,7 @@ describe('lead CLI defaults (T15671)', () => {
     );
     const long = await read(history);
     expect(long).toMatchObject({
-      olderNotes: { holds: { whole: 10, listed: 67 }, unclassified: { whole: 3, listed: 150 } },
+      olderNotes: { holds: { whole: 13, listed: 217, unclassified: 153 } },
     });
     expect(Buffer.byteLength(JSON.stringify(long))).toBeLessThan(16_000);
     // The list would cost more than these notes do.

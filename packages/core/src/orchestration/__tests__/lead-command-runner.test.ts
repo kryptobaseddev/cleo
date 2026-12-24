@@ -20,6 +20,7 @@ import {
 } from '../../orchestrate/agentmbx.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { drainWarnings } from '../../output.js';
+import { compactLeadRead } from '../../sessions/lead-read.js';
 import { observeLead } from '../../sessions/resume-lead.js';
 import { holdsLeadSeat, resetLeadSeats } from '../../sessions/terminal-identity.js';
 import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
@@ -130,6 +131,23 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
     expect(literal).toMatchObject({ allowed: true, stdout: 'fake-cleo find $HOME a\\b $(id)\n' });
   });
 
+  it('runs both note commands a lead focus prints (T15671)', async () => {
+    const recentNotes = Array.from({ length: 30 }, (_, i) => `note ${i} ${'x'.repeat(200)}`);
+    const view = compactLeadRead({ identity: { id: 'T1' }, recentNotes }, 'focus.show', 'full');
+    const { olderNotes } = view as { olderNotes: { readHolds: string; read: string } };
+    for (const [command, flag] of [
+      [olderNotes.readHolds, '--holds'],
+      [olderNotes.read, '--recent-notes 20 --before-note 25'],
+    ] as const) {
+      expect(command).toContain(flag);
+      expect(await runLeadCommand(command.split(' '), { env })).toMatchObject({
+        allowed: true,
+        exitCode: 0,
+        stdout: `fake-${command}\n`,
+      });
+    }
+  });
+
   it('requires the native project seat and its exact provider binding', async () => {
     const db = await createTestDb();
     // Each step changes the seat's state, so none may reuse the last answer.
@@ -201,7 +219,10 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       expect(await holdsLeadSeat(db.tempDir, 'ses_20260930000000_ffffaa')).toBe(false);
       expect(JSON.stringify(await observeLead(db.tempDir, id))).not.toContain('holder');
       drainWarnings();
-      run.mockResolvedValueOnce({ missing: false, exitCode: null, stdout: '', stderr: '' });
+      run.mockImplementationOnce(async () => {
+        await new Promise((done) => setTimeout(done, 1600));
+        return { missing: false, exitCode: null, stdout: '', stderr: '' };
+      });
       expect(await fresh(sessionId)).toBe(false);
       expect(drainWarnings()).toMatchObject([{ code: 'W_LEAD_SEAT_TIMEOUT' }]);
       // A timeout proves nothing, so the next read asks again.
@@ -248,6 +269,17 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       await bindTerminalToSession(sessionId, db.tempDir, [
         { key: 'worktree:/wt/T1', source: 'cwd', kind: 'worktree' },
       ]);
+      expect(await asks()).toEqual({ held: true, calls: 1 });
+      // The lead's second session keeps the seat once its parent ended (T15649).
+      if (!session) throw new Error('the seat session is gone');
+      const parentSessionId = 'ses_20260930000000_eeeeaa';
+      await db.accessor.upsertSingleSession({
+        ...session,
+        id: parentSessionId,
+        status: 'ended',
+        endedAt: new Date().toISOString(),
+      });
+      await db.accessor.upsertSingleSession({ ...session, parentSessionId, agentHandle: 'leader' });
       expect(await asks()).toEqual({ held: true, calls: 1 });
       // No harness session id: nothing to match against the seat, so no call.
       vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
