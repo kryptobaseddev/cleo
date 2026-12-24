@@ -186,12 +186,16 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       run.mockClear();
       expect(await fresh(sessionId)).toBe(true);
       expect(run).toHaveBeenCalledTimes(1);
-      // The same caller reuses the answer; another session or agent asks for itself.
+      // The same caller reuses the answer; a changed role asks again.
       expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
       expect(run).toHaveBeenCalledTimes(1);
-      vi.stubEnv('CLEO_AGENT_ID', 'other');
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
       expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
       expect(run).toHaveBeenCalledTimes(2);
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+      // Another agent in the same terminal does not hold this session at all.
+      vi.stubEnv('CLEO_AGENT_ID', 'other');
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
       vi.stubEnv('CLEO_AGENT_ID', undefined);
       expect(await holdsLeadSeat(db.tempDir, 'ses_20260930000000_ffffaa')).toBe(false);
       expect(JSON.stringify(await observeLead(db.tempDir, id))).not.toContain('holder');
