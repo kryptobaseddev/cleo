@@ -38,7 +38,8 @@ Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.tex
 reports its age and `checkpointAge.recovery` previews saved intent, work and mail.
 Use `cleo session board --lead --crash-checkpoint` for every saved item and exact
 expansion commands. Age is not death proof, and the snapshot never authorizes takeover.
-Only a lead session writes the checkpoint. It passes to the next lead once the holder's
+Only the verified project lead (the `board --lead` incumbent) writes the checkpoint. An epic
+lead never does, whatever `CLEO_AGENT_ROLE` says. It passes to the next lead once the holder's
 session ended or its process is proven dead: `transfer` records from, to, reason and time,
 and `--crash-checkpoint --cursor previous` reads the old holder's last checkpoint. A live
 or unproven holder refuses, and the refused note stays in your own session's notes.

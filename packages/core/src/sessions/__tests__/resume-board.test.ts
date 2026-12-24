@@ -1837,8 +1837,6 @@ describe('project anchors beyond recent sessions', () => {
         );
       };
       beforeEach(() => {
-        // Only a lead session saves a checkpoint.
-        vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
         note('T9001', 'Historical lead note. Zero open PRs.');
         queue({ number: 430, head });
       });

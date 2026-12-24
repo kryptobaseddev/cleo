@@ -2,13 +2,14 @@
  * Machine-local lead crash checkpoints (T15649, design slice 6).
  *
  * Intent is written in the task mutation's transaction. The first ordinary lead
- * mutation seeds local facts; later refreshes preserve intent. Only a lead session
- * takes the seat: when it is empty, or once its holder ended or is proven dead.
+ * mutation seeds local facts; later refreshes preserve intent. Only the verified
+ * project lead takes the seat: when it is empty, or once its holder ended or is proven dead.
  * A transfer is recorded in the checkpoint and keeps the old holder's last one.
  */
 
 import type { DataAccessor, Session, TransactionAccessor } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { desc, isNotNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
@@ -23,8 +24,7 @@ import {
 import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
-import { isSpawnedWorkerSession } from './retire-worker-session.js';
-import { resolveTerminalKeys } from './terminal-identity.js';
+import { isChildSession } from './retire-worker-session.js';
 
 /** Schema-metadata key holding the latest machine-local lead checkpoint. */
 export const LEAD_CHECKPOINT_KEY = 'lead_checkpoint';
@@ -40,6 +40,8 @@ export const LEAD_CHECKPOINT_THROTTLE_MS = 60_000;
 export const LEAD_EXTERNAL_CHECKPOINT_THROTTLE_MS = 5 * 60_000;
 /** Maximum serialized checkpoint size, matching the lead-board budget. */
 export const LEAD_CHECKPOINT_MAX_BYTES = 8192;
+/** Shortest action a full checkpoint keeps, in characters. The whole action stays on the task. */
+const MIN_ACTION_CHARS = 500;
 /** Room a stored checkpoint leaves for the ages and expansion commands a read adds. */
 const READ_RESERVE_BYTES = 1024;
 
@@ -180,6 +182,14 @@ function fit(checkpoint: LeadCrashCheckpoint): LeadCrashCheckpoint {
   if (size(fitted) > budget && fitted.intent?.note) {
     fitted.intent = { ...fitted.intent, note: null, noteOmitted: true };
   }
+  // The task keeps the whole action, but nothing else keeps the board state: trim the action first.
+  const excess = size(fitted) - budget;
+  if (excess > 0 && fitted.intent?.noteOmitted) {
+    const action = Array.from(fitted.intent.savedNextAction);
+    // Every character is at least one byte, and the ellipsis takes three.
+    const kept = Math.max(MIN_ACTION_CHARS, action.length - excess - 3);
+    if (kept < action.length) fitted.intent.savedNextAction = action.slice(0, kept).join('') + '…';
+  }
   for (const key of ['mail', 'openPrHeads', 'jobs', 'workers', 'prs', 'tasks'] as const) {
     while (size(fitted) > budget && fitted[key].length > 0) {
       fitted[key].pop();
@@ -197,13 +207,17 @@ function fit(checkpoint: LeadCrashCheckpoint): LeadCrashCheckpoint {
   return fitted;
 }
 
+function clipNote(note: string): string {
+  return note.length > 240 ? note.slice(0, 239) + '…' : note;
+}
+
 function latestNote(json: string | null): string | null {
   if (!json) return null;
   try {
     const notes = JSON.parse(json) as unknown;
     if (!Array.isArray(notes)) return null;
     const last = notes.at(-1);
-    return typeof last === 'string' ? (last.length > 240 ? last.slice(0, 239) + '…' : last) : null;
+    return typeof last === 'string' ? clipNote(last) : null;
   } catch {
     return null;
   }
@@ -375,30 +389,39 @@ export async function readLeadCrashCheckpoint(
   };
 }
 
+/** What {@link leadStanding} proved. `unverifiable`: this machine has no AgentMBX to ask. */
+type LeadStanding = 'lead' | 'not-lead' | 'unverifiable';
+
+async function leadStanding(projectRoot: string, session: Session): Promise<LeadStanding> {
+  // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
+  if (isChildSession(session)) return 'not-lead';
+  const { observeLeadSeat } = await import('./resume-lead.js');
+  const { incumbent, held } = await observeLeadSeat(
+    projectRoot,
+    readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
+  );
+  if (held) return 'lead';
+  return incumbent.state === 'unknown' && ['disabled', 'unavailable'].includes(incumbent.reason)
+    ? 'unverifiable'
+    : 'not-lead';
+}
+
 /**
- * Whether the calling session has the lead role: its declared `CLEO_AGENT_ROLE`, else its
- * lead record, else the live incumbent `session board --lead` reports for this harness.
- * A declared worker, or a spawned session without either lead mark, is never one.
+ * Whether the calling session is the project's lead: the live incumbent that
+ * `cleo session board --lead` reports, in its own session. `CLEO_AGENT_ROLE=lead` and a
+ * lead record prove nothing here, because an epic lead has both. A worker, a spawned
+ * session and a session with a parent are never the project lead.
  *
- * The one shared lead-session check: reuse it instead of testing the role again.
+ * The one shared project-lead check: reuse it instead of testing the role again.
  *
- * @param projectRoot - Project whose lead records and incumbent are read.
- * @param session - The caller's own session. The role and harness come from this process,
- *   so another session's record gives a wrong answer.
- * @returns `true` for a lead. It proves the role only, never the seat or any authorization.
+ * @param projectRoot - Project whose incumbent is read from AgentMBX.
+ * @param session - The caller's own session. The harness id comes from this process, so
+ *   another session's record gives a wrong answer.
+ * @returns `true` only when AgentMBX names this session as the live lead.
  * @task T15649
  */
 export async function isLeadSession(projectRoot: string, session: Session): Promise<boolean> {
-  const role = process.env['CLEO_AGENT_ROLE']?.trim();
-  if (role) return role === 'lead';
-  const { listLeadRecords } = await import('../orchestrate/lead-records.js');
-  if (listLeadRecords(projectRoot).some((record) => record.cleoSessionId === session.id))
-    return true;
-  if (isSpawnedWorkerSession(session)) return false;
-  const provider = resolveTerminalKeys().find((key) => key.kind === 'provider');
-  if (!provider) return false;
-  const { isLeadIncumbent } = await import('./resume-lead.js');
-  return isLeadIncumbent(projectRoot, provider.key.slice(`env:${provider.source}=`.length));
+  return (await leadStanding(projectRoot, session)) === 'lead';
 }
 
 /** Decide whether a session may write the checkpoint, and whether that transfers the seat. */
@@ -408,10 +431,12 @@ async function resolveSeat(
   session: Session,
   nowMs: number,
 ): Promise<
-  { allowed: true; transfer?: SeatTransfer } | { allowed: false; reason: 'not-lead' | 'seat-held' }
+  | { allowed: true; transfer?: SeatTransfer }
+  | { allowed: false; reason: 'not-lead' | 'unverifiable' | 'seat-held' }
 > {
   if (stored?.sessionId === session.id) return { allowed: true };
-  if (!(await isLeadSession(projectRoot, session))) return { allowed: false, reason: 'not-lead' };
+  const standing = await leadStanding(projectRoot, session);
+  if (standing !== 'lead') return { allowed: false, reason: standing };
   if (!stored) return { allowed: true };
   const ended =
     stored.phase === 'ended' ||
@@ -473,20 +498,31 @@ export async function prepareLeadCrashCheckpoint(
   const stored = parseCheckpoint(await accessor.getMetaValue<unknown>(LEAD_CHECKPOINT_KEY));
   try {
     const seat = await resolveSeat(projectRoot, stored, session, nowMs);
+    // Without AgentMBX nobody can prove the lead. The task note still saves, as it did
+    // before checkpoints, and the empty seat stays empty.
+    if (!seat.allowed && seat.reason === 'unverifiable' && !stored) {
+      pushWarning({
+        // @sync-invariant none:local-only The typed task note is saved. Only the machine-local copy is skipped.
+        code: 'W_LEAD_SEAT_UNVERIFIED',
+        message:
+          'No crash checkpoint was saved: AgentMBX is unavailable, so the project lead cannot be verified. Your note is saved on the task.',
+      });
+      return null;
+    }
     if (!seat.allowed) {
       const holder = stored?.sessionId ?? null;
       // @sync-invariant none:local-only Only a lead session writes the checkpoint, and never over a live holder.
       throw new CleoError(
         ExitCode.SESSION_UNBOUND,
-        seat.reason === 'not-lead'
-          ? `Session ${sessionId} is not a lead session, so it cannot take the lead checkpoint seat.`
-          : `Session ${holder} still holds the lead checkpoint seat, and nothing proves it ended.`,
+        seat.reason === 'seat-held'
+          ? `Session ${holder} still holds the lead checkpoint seat, and nothing proves it ended.`
+          : `Session ${sessionId} is not the verified project lead, so it cannot take the lead checkpoint seat.`,
         {
           codeName: 'E_LEAD_SEAT_REQUIRED',
           fix:
-            seat.reason === 'not-lead'
-              ? 'Run cleo session board --lead to verify the incumbent, and save the checkpoint from that lead session.'
-              : `Run cleo session board --lead to verify the incumbent. The next lead can save once session ${holder} has ended or its process is gone.`,
+            seat.reason === 'seat-held'
+              ? `Run cleo session board --lead to verify the incumbent. The next lead can save once session ${holder} has ended or its process is gone.`
+              : 'Run cleo session board --lead to verify the incumbent, and save the checkpoint from that lead session.',
           details: {
             field: 'lead_checkpoint',
             holderSessionId: holder,
@@ -515,7 +551,7 @@ export async function prepareLeadCrashCheckpoint(
         },
         ...local.facts,
         tasks: local.facts.tasks.map((task) =>
-          task.id === taskId ? { ...task, latestNote: note } : task,
+          task.id === taskId ? { ...task, latestNote: clipNote(note) } : task,
         ),
         mail: stored?.mail ?? [],
         openPrHeads: stored?.openPrHeads ?? [],
@@ -650,7 +686,7 @@ export async function refreshLeadCrashCheckpoint(
   if (session?.status !== 'active') return 'not-lead';
   if (stored?.phase === 'ended' && stored.sessionId === sessionId) return 'not-lead';
   const seat = await resolveSeat(projectRoot, stored, session, nowMs);
-  if (!seat.allowed) return seat.reason;
+  if (!seat.allowed) return seat.reason === 'seat-held' ? 'seat-held' : 'not-lead';
 
   const due = (at: string | null | undefined, throttle: number): boolean =>
     options.force === true || !at || nowMs - Date.parse(at) >= throttle;

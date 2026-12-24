@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
+import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
@@ -128,7 +129,9 @@ beforeEach(async () => {
   for (const key of ['CLEO_AGENT_ROLE', 'CLEO_AGENT_ID', 'CLEO_SESSION'])
     vi.stubEnv(key, undefined);
   for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
-  // The lowest-precedence provider key, so a test can put another harness over it.
+  // The one provider key set, with no ancestry: the harness that runs this
+  // suite must not decide whose id it is (T15661).
+  vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
   vi.stubEnv('GEMINI_SESSION_ID', HARNESS);
   vi.stubEnv('PATH', root);
   vi.spyOn(process.stderr, 'write').mockImplementation((text) => {
@@ -229,6 +232,7 @@ describe('who may start a goal (D001)', () => {
     ['CLAUDE_CODE_SESSION_ID', 'claude-1'],
     ['CODEX_THREAD_ID', 'thread-1'],
   ])('ties the goal to the harness session in %s, not the CLEO session', async (envVar, id) => {
+    vi.stubEnv('GEMINI_SESSION_ID', undefined);
     vi.stubEnv(envVar, id);
     expect((await startAs(LEAD)).success).toBe(true);
     expect(harnessSessions()).toEqual([id]);
@@ -283,6 +287,45 @@ describe('who may start a goal (D001)', () => {
     expect(await startAs(ROOT)).toMatchObject({
       success: true,
       data: { actor: { role: 'orchestrator' }, delegation: { kind: 'agent-role' } },
+    });
+  });
+
+  it('the verified project lead starts without a declared role, and its child does not', async () => {
+    const state = {
+      key: 'goal-project',
+      epoch: 1,
+      state: 'live',
+      evidence: null,
+      head: {
+        agent: 'the-lead',
+        host: 'box',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'gemini', session_id: HARNESS },
+      },
+    };
+    writeFileSync(
+      join(root, '.cleo', 'project.json'),
+      formatProjectManifest({ schemaVersion: 1, id: 'goal-project', name: 'Goal fixture' }),
+    );
+    writeFileSync(join(root, 'agentmbx'), `#!/bin/sh\necho '${JSON.stringify(state)}'\n`, {
+      mode: 0o755,
+    });
+    vi.stubEnv('CLEO_AGENTMBX_BIN', join(root, 'agentmbx'));
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    await seed('ses_child', undefined, undefined, { parentSessionId: ROOT });
+    await expectRefused('ses_child', 'cleo');
+    expect(await startAs(ROOT)).toMatchObject({
+      success: true,
+      data: { actor: { sessionId: ROOT, role: 'lead' }, delegation: { kind: 'project-lead' } },
     });
   });
 
@@ -348,6 +391,8 @@ describe('who may start a goal (D001)', () => {
     await bindTerminalToSession(id, root, [
       { key: 'env:TERM_SESSION_ID=tab-1', source: 'TERM_SESSION_ID', kind: 'terminal' },
     ]);
+    // One harness only: a second (the default Gemini id) leaves the caller unbound.
+    vi.stubEnv('GEMINI_SESSION_ID', undefined);
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-1');
     vi.stubEnv('CLEO_AGENT_ROLE', 'orchestrator');
     vi.stubEnv('CLEO_SESSION_ID', undefined);
