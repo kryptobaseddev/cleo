@@ -130,44 +130,50 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
         undefined,
         native,
       ) as Session;
-      const hook = spawnSync(
-        process.execPath,
-        [
-          resolve(import.meta.dirname, '../../../../bin/cleo.js'),
-          'hook',
-          'ask-enforce',
-          '--provider',
-          'claude-code',
-        ],
-        {
-          cwd: root,
-          encoding: 'utf8',
-          timeout: 30000,
-          env: {
-            ...native,
-            PATH: process.env.PATH,
-            HOME: home,
-            CLEO_HOME: home,
-            CLEO_AGENTMBX_DISABLE: '1',
-            CLEO_DISABLE_AUTO_SYNC: '1',
-            CLEO_DAEMON_DISABLE: '1',
-            CLEO_STEWARD_UNIT_DISABLE: '1',
-            CLEO_WARM: '0',
-            CLEO_SESSION_ID: session.id,
+      const sendHook = (sessionId: string, event: string, tool: string, offline: boolean) => {
+        const hook = spawnSync(
+          process.execPath,
+          [
+            resolve(import.meta.dirname, '../../../../bin/cleo.js'),
+            'hook',
+            'ask-enforce',
+            '--provider',
+            'claude-code',
+          ],
+          {
+            cwd: root,
+            encoding: 'utf8',
+            timeout: 30000,
+            env: {
+              CLAUDE_CODE_SESSION_ID: sessionId,
+              CLEO_AGENTMBX_BIN: binary,
+              PATH: process.env.PATH,
+              HOME: home,
+              CLEO_HOME: home,
+              CLEO_AGENTMBX_DISABLE: offline ? '1' : '0',
+              CLEO_DISABLE_AUTO_SYNC: '1',
+              CLEO_DAEMON_DISABLE: '1',
+              CLEO_STEWARD_UNIT_DISABLE: '1',
+              CLEO_WARM: '0',
+              CLEO_SESSION_ID: session.id,
+            },
+            input: JSON.stringify({
+              hook_event_name: event,
+              tool_name: 'AskUserQuestion',
+              session_id: sessionId,
+              tool_use_id: tool,
+            }),
           },
-          input: JSON.stringify({
-            hook_event_name: 'PreToolUse',
-            tool_name: 'AskUserQuestion',
-            session_id: 'lead-session',
-            tool_use_id: 'first-private-id',
-          }),
-        },
-      );
-      expect(hook.status, hook.stderr).toBe(0);
-      const board = cli(['session', 'board', '--lead'], undefined, undefined, {
-        CLEO_AGENTMBX_BIN: binary,
-        CLEO_AGENTMBX_DISABLE: '0',
-      });
+        );
+        expect(hook.status, hook.stderr).toBe(0);
+      };
+      sendHook('lead-session', 'PreToolUse', 'first-private-id', true);
+      const readWait = () =>
+        cli(['session', 'board', '--lead'], undefined, undefined, {
+          CLEO_AGENTMBX_BIN: binary,
+          CLEO_AGENTMBX_DISABLE: '0',
+        });
+      const board = readWait();
       expect(board).toMatchObject({
         ownerWait: {
           state: 'unknown',
@@ -180,6 +186,15 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
         leadTransfer: { authorized: false },
       });
       expect(JSON.stringify(board)).not.toContain('first-private-id');
+      sendHook('lead-session', 'PreToolUse', 'same', false);
+      const pending = { ownerWait: { state: 'pending', sessionId: session.id, count: 1 } };
+      expect(readWait()).toMatchObject(pending);
+      sendHook('nested-session', 'Interrupt', 'same', false);
+      sendHook('nested-session', 'PreToolUse', 'same', true);
+      sendHook('nested-session', 'PostToolUse', 'same', true);
+      expect(readWait()).toMatchObject(pending);
+      sendHook('lead-session', 'PostToolUse', 'same', true);
+      expect(readWait()).toMatchObject({ ownerWait: { state: 'returned', sessionId: session.id } });
       return;
     }
 

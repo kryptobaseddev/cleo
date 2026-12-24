@@ -1300,13 +1300,12 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
     return false;
   if (
     input.agent_id ||
-    (!io.env.CLEO_SESSION_ID && !io.env.CLAUDE_CODE_SESSION_ID) ||
-    (io.env.CLAUDE_CODE_SESSION_ID && input.session_id !== io.env.CLAUDE_CODE_SESSION_ID)
+    !io.env.CLAUDE_CODE_SESSION_ID ||
+    input.session_id !== io.env.CLAUDE_CODE_SESSION_ID
   )
     return true;
   if (boundary) {
     // No tool id in these events. Only the bound main conversation can close a wait.
-    if (!io.env.CLAUDE_CODE_SESSION_ID) return true;
     const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
     await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd, io.env, {
       provider: 'claude-code',

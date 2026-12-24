@@ -229,6 +229,35 @@ describe('T15699 owner wait lifecycle', () => {
     expect(await readCurrentOwnerWait(root)).toEqual({ state: 'unknown' });
   });
 
+  it('isolates a nested harness with the same CLEO session, even on an outage and a reused tool id', async () => {
+    const lead = { ...env, HOME: root, CLAUDE_CODE_SESSION_ID: 'fixture-lead' };
+    const child = { ...lead, CLAUDE_CODE_SESSION_ID: 'nested' };
+    const boundary = { provider: 'claude-code', phase: 'interrupted' } as const;
+    expect(await recordOwnerWait(root, lead, start)).toBe(true);
+    const pending = await readCurrentOwnerWait(root);
+    expect(pending).toMatchObject({ state: 'pending', count: 1, sessionId: id });
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'nested');
+    expect(await recordOwnerWait(root, child, boundary)).toBe(false);
+    expect(await readCurrentOwnerWait(root)).toEqual(pending);
+    const seat = vi.mocked((await import('../../orchestrate/agentmbx.js')).runnerOf);
+    const live = seat();
+    seat.mockImplementation(() => {
+      throw new Error('offline');
+    });
+    expect(await recordOwnerWait(root, child, start)).toBe(true);
+    expect(await recordOwnerWait(root, child, { ...start, phase: 'returned' })).toBe(true);
+    expect(await recordOwnerWait(root, child, { ...start, callId: 'second' })).toBe(true);
+    expect(await recordOwnerWait(root, child, boundary)).toBe(true);
+    await closeAllDatabases();
+    seat.mockReturnValue(live);
+    expect(await readCurrentOwnerWait(root)).toEqual(pending);
+    expect(existsSync(join(root, '.cache', 'cleo', 'owner-wait', 'fixture-lead'))).toBe(true);
+    expect(existsSync(join(root, '.cache', 'cleo', 'owner-wait', 'nested'))).toBe(false);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+    expect(await recordOwnerWait(root, lead, { ...start, phase: 'returned' })).toBe(true);
+    expect(await readCurrentOwnerWait(root)).toMatchObject({ state: 'returned' });
+  });
+
   it('does not replay a previous answer when the next native start cannot reach the seat', async () => {
     await recordOwnerWait(root, env, start);
     await recordOwnerWait(root, env, { ...start, phase: 'returned' });

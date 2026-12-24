@@ -606,6 +606,8 @@ describe('runHookCli', () => {
       expect(await runHookCli(['ask-enforce'], c.io)).toBe(0);
       expect([c.out, c.err]).toEqual([[], []]);
     }
+    const inherited = capture(JSON.stringify(event), { CLEO_SESSION_ID: 'inherited' });
+    expect(await runHookCli(['ask-enforce'], inherited.io)).toBe(0);
     expect(recordWait).toHaveBeenCalledTimes(1);
   });
 

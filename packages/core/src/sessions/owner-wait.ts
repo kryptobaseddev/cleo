@@ -21,6 +21,10 @@ const call = z
   .object({
     provider,
     id: z.string().regex(/^[a-f0-9]{64}$/),
+    native: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     phase,
     generation: z.number().int().nonnegative(),
     unverified: z.literal(true).optional(),
@@ -88,10 +92,12 @@ export async function recordOwnerWait(
     return false;
   const proof = event.phase === 'pending' ? await classifyLeadSession(root, session) : undefined;
   if (proof === 'rejected') return false;
-  const native =
-    proof === 'unverified'
-      ? await (await import('./resume-lead.js')).callerWaitIdentity(projectId)
-      : proof?.waitSeat.native;
+  // A nested harness can inherit CLEO_SESSION_ID, even on a terminal
+  // callback for which the lease need not be online. Bind every transition
+  // to the native session, independent of the provider's tool call id.
+  const native = await (await import('./resume-lead.js')).callerWaitIdentity(projectId, env);
+  if (!native || (proof && proof !== 'unverified' && proof.waitSeat.native !== native))
+    return false;
 
   const generation = session.resumeCount ?? 0;
   const accessor = await getTaskAccessor(root);
@@ -115,7 +121,7 @@ export async function recordOwnerWait(
       // Even the first ask during a mailbox outage supersedes an earlier
       // answer in another CLEO session of this harness. Only a verified
       // reader can select it, and missing lease evidence stays unknown.
-      if (native && proof)
+      if (proof)
         await tx.setMetaValue('owner_wait_native:' + native, {
           sessionId: session.id,
           lease: proof === 'unverified' ? null : proof.waitSeat.lease,
@@ -125,13 +131,14 @@ export async function recordOwnerWait(
           env,
           items.some(
             (item) =>
+              item.native === native &&
               item.provider === event.provider &&
               item.generation === generation &&
               item.phase === 'pending',
           ),
         );
     };
-    const existing = event.callId && items.find((row) => row.id === id);
+    const existing = event.callId && items.find((row) => row.native === native && row.id === id);
     if (
       existing &&
       (existing.phase !== 'pending' ||
@@ -149,6 +156,7 @@ export async function recordOwnerWait(
       let changed = false;
       for (const item of items) {
         if (
+          item.native === native &&
           item.provider === event.provider &&
           item.generation === generation &&
           item.phase === 'pending'
@@ -168,6 +176,7 @@ export async function recordOwnerWait(
     const row = {
       provider: event.provider,
       id,
+      native,
       phase: event.phase,
       ...(proof === 'unverified' && { unverified: true as const }),
       generation,
@@ -196,16 +205,15 @@ export async function readCurrentOwnerWait(root: string, seat?: WaitSeat | null)
       const latest = await accessor.getMetaValue<unknown>('owner_wait_native:' + seat.native);
       if (latest != null) {
         const found = selection.parse(latest);
-        if (found.lease === seat.lease) return await readOwnerWait(root, found.sessionId);
+        if (found.lease === seat.lease)
+          return await readOwnerWait(root, found.sessionId, seat.native);
         if (found.lease === null) {
-          const wait = await readOwnerWait(root, found.sessionId);
+          const wait = await readOwnerWait(root, found.sessionId, seat.native);
           if ('reason' in wait && wait.reason === 'unverified-start') return wait;
         }
         return { state: 'unknown' } as const;
       }
-      // A store from the earlier build has only the lease-bound pointer.
-      const id = await accessor.getMetaValue<unknown>('owner_wait_seat:' + seat.lease);
-      if (typeof id === 'string') return await readOwnerWait(root, id);
+      // Pre-digest observations cannot identify the native caller.
     }
   } catch {
     // An unreadable wait never hides the checkpoint or proves an answer.
@@ -214,7 +222,11 @@ export async function readCurrentOwnerWait(root: string, seat?: WaitSeat | null)
 }
 
 /** Read a bounded summary from the exact selected seat. Absence is unknown. */
-export async function readOwnerWait(root: string, sessionId: string | null) {
+export async function readOwnerWait(
+  root: string,
+  sessionId: string | null,
+  selectedNative?: string,
+) {
   const unknown = { state: 'unknown' } as const;
   if (!sessionId) return unknown;
   const projectId = readDeclaredProjectIdentity(root)?.projectId;
@@ -226,10 +238,14 @@ export async function readOwnerWait(root: string, sessionId: string | null) {
   if (!found.success) return unknown;
   const session = await getSession(sessionId, root);
   if (!session) return unknown;
-  const pending = found.data.filter(
+  const native =
+    selectedNative ?? (await (await import('./resume-lead.js')).callerWaitIdentity(projectId));
+  if (!native) return unknown;
+  const own = found.data.filter((row) => row.native === native);
+  const pending = own.filter(
     (row) => row.phase === 'pending' && row.generation === (session.resumeCount ?? 0),
   );
-  const current = pending[0] ?? found.data.at(-1);
+  const current = pending[0] ?? own.at(-1);
   if (!current) return unknown;
   const { provider, at, phase } = current;
   const source = { provider, sessionId };

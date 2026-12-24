@@ -937,11 +937,14 @@ function nativeWaitIdentity(project: string | null, id: string) {
 }
 
 /** Correlate only one unambiguous native harness, never a tab, worker name or task. */
-export async function callerWaitIdentity(project: string | null) {
+export async function callerWaitIdentity(
+  project: string | null,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+) {
   const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
   const own = new Set<string>();
   for (const { kind, envVar } of TERMINAL_KEY_SOURCES) {
-    const value = process.env[envVar];
+    const value = env[envVar] ?? process.env[envVar];
     if (kind === 'provider' && value) own.add(value);
   }
   const [id] = own;
