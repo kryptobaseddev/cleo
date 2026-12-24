@@ -70,7 +70,7 @@ const queueNote = z.object({
       number,
       head: revision,
       receiptId: receipt.optional(),
-      disposition: nonblank.optional(),
+      disposition: nonblank.optional().catch(undefined),
     }),
   ),
 });

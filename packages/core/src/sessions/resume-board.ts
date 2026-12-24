@@ -803,8 +803,13 @@ export async function readResumeLead(
   refresh = false,
 ) {
   await getTaskAccessor(projectRoot);
-  const board = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
-  const page = await readSessionHoldPage(projectRoot).catch(() => null);
+  return readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
+}
+
+function includeSessionHolds(
+  board: Awaited<ReturnType<typeof projectLeadSnapshot>>,
+  page: Awaited<ReturnType<typeof readSessionHoldPage>> | null,
+) {
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
   if (page) {
     const { holds, nextCursor } = page;
@@ -869,6 +874,24 @@ function leadByteLimit(age?: number | null) {
   return 8192 - (age == null ? 0 : 24 - String(age).length);
 }
 
+async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact: boolean) {
+  const [prefix, suffix, ...more] = note.split(JSON.stringify(data));
+  // Parsing tolerates extra outer fields. Only share the writer's exact wrapper.
+  const { isoOf } = await import('./resume-intent.js');
+  const stamp = prefix?.match(/^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: \{"leadHandoff":$/)?.[1];
+  if (
+    prefix &&
+    (prefix === '{"leadHandoff":' ||
+      (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
+    suffix &&
+    ((compact && suffix === '}') ||
+      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?\}$/.test(suffix)) &&
+    !more.length
+  ) {
+    return { prefix, suffix };
+  }
+}
+
 async function readLeadSnapshot(
   projectRoot: string,
   mbx: boolean,
@@ -876,13 +899,30 @@ async function readLeadSnapshot(
   compact: boolean,
   refresh: boolean,
 ) {
+  const input = await leadInputs(projectRoot, mbx, prs);
+  const page = await readSessionHoldPage(projectRoot).catch(() => null);
+  const project = async (queueReference: boolean) =>
+    includeSessionHolds(await projectLeadSnapshot(input, compact, refresh, queueReference), page);
+  const full = await project(false);
+  // A saved queue duplicates the declared source or records a listing without
+  // dispositions. Spend space on that copy only after all holds and the cursor.
+  // Reuse the same observations. Never replace a refusal with an unchecked read.
+  if (!full.recheckCursor || !full.handoff.success) {
+    const note = input.continuation && input.pages.get(input.continuation)?.note;
+    if (note?.includes(',"savedPrQueue":')) {
+      const referenced = await project(true);
+      if (referenced.handoff.success && referenced.recheckCursor) return referenced;
+    }
+  }
+  return full;
+}
+
+async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
-  const { engineError } = await import('@cleocode/contracts/engine-result.js');
-  const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads, leadActionNumber } =
-    await import('./resume-lead.js');
+  const { observeLead, readLeadPrHeads, leadActionNumber } = await import('./resume-lead.js');
   const a = await readProjectAnchors(projectRoot, db, now, pages);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
@@ -891,6 +931,28 @@ async function readLeadSnapshot(
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
     prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
   ]);
+  return {
+    projectRoot,
+    projectId,
+    a,
+    continuation,
+    pages,
+    target,
+    observation,
+    live,
+    open: stateCounts(db, now).open,
+  };
+}
+
+async function projectLeadSnapshot(
+  input: Awaited<ReturnType<typeof leadInputs>>,
+  compact: boolean,
+  refresh: boolean,
+  queueReference: boolean,
+) {
+  const { projectRoot, projectId, a, continuation, pages, target, observation, live, open } = input;
+  const { engineError } = await import('@cleocode/contracts/engine-result.js');
+  const { compareLeadQueue, readLeadHandoff } = await import('./resume-lead.js');
   const unchecked =
     observation.state === 'skipped' ||
     (observation.state === 'unknown' && observation.reason === 'disabled');
@@ -951,6 +1013,7 @@ async function readLeadSnapshot(
               }),
               withheld: true as true | undefined,
               note: undefined as string | undefined,
+              queueRead: undefined as { count: number; cli: string } | undefined,
               noteParts: undefined as
                 | { prefix: string; jsonPointer: '/handoff/data'; suffix: string }
                 | undefined,
@@ -1001,7 +1064,7 @@ async function readLeadSnapshot(
     anchors: a.status,
     source: a.source?.status,
     index: a.index?.status,
-    open: stateCounts(db, now).open,
+    open,
     continuation,
     roots,
     prCheck,
@@ -1033,6 +1096,12 @@ async function readLeadSnapshot(
   fitNotes();
   for (const row of roots) {
     if (!row.withheld) continue;
+    // The alternative is returned only if the whole writer envelope is
+    // authenticated below and every other note fits without abbreviation.
+    if (queueReference && row.id === continuation) {
+      delete row.withheld;
+      continue;
+    }
     const page = pages.get(row.id);
     if (!page || page.note.length > limit) continue;
     row.note = page.note;
@@ -1227,6 +1296,7 @@ async function readLeadSnapshot(
       a.sha256,
       live,
       visible.map((r) => r.task?.status),
+      ...(queueReference ? [notes.get(continuation)] : []),
       { ...projected, incumbent: role },
     ]);
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
@@ -1330,6 +1400,33 @@ async function readLeadSnapshot(
       return fit(conflict) ?? incomplete();
     }
   }
+  if (queueReference) {
+    const first = roots[0];
+    if (
+      !typed.success ||
+      'kind' in typed.data ||
+      !typed.data.savedPrQueue ||
+      first?.id !== continuation ||
+      !first.beforeNote
+    )
+      return incomplete();
+    const original = notes.get(continuation);
+    if (!original || !(await checkpointParts(original, typed.data, false))) return incomplete();
+    const { savedPrQueue, ...action } = typed.data;
+    first.queueRead = {
+      count: savedPrQueue.entries.length,
+      cli: `cleo show ${continuation} --recent-notes 1 --before-note ${first.beforeNote}`,
+    };
+    const checked = { ...typed, data: action };
+    return (
+      fit(checked) ??
+      fit(
+        checked,
+        roots.map((row) => ({ ...row, title: undefined })),
+      ) ??
+      incomplete()
+    );
+  }
   const complete = fit(typed);
   // Prefer an exact reference for compact reads. On ordinary reads use
   // the same lossless representation only when the full text did not fit.
@@ -1337,19 +1434,9 @@ async function readLeadSnapshot(
   // both literal pieces and the value they reference. Keep all other notes.
   const first = roots[0];
   if ((!complete || compact) && typed.success && first?.id === continuation && first.note) {
-    const [prefix, suffix, ...more] = first.note.split(JSON.stringify(typed.data));
-    // Parsing tolerates extra outer fields. Only share the writer's exact wrapper.
-    const { isoOf } = await import('./resume-intent.js');
-    const stamp = prefix?.match(/^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC: \{"leadHandoff":$/)?.[1];
-    if (
-      prefix &&
-      (prefix === '{"leadHandoff":' ||
-        (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
-      suffix &&
-      ((compact && suffix === '}') ||
-        /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?\}$/.test(suffix)) &&
-      !more.length
-    ) {
+    const parts = await checkpointParts(first.note, typed.data, compact);
+    if (parts) {
+      const { prefix, suffix } = parts;
       const shared = [
         {
           ...first,

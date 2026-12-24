@@ -2379,6 +2379,76 @@ describe('project anchors beyond recent sessions', () => {
           });
         const live = () => readResumeLead(root, false, true);
 
+        it.each([
+          ['listing', 25, 5500],
+          ['listing', 40, 4500],
+          ['declared', 10, 5500],
+          ['declared', 25, 3500],
+          ['declared', 40, 1500],
+        ] as const)('preserves the cursor and all roots for %s of %i with a %i byte hold', async (source, count, bytes) => {
+          const train = await import('../../tasks/merge-train.js');
+          const items = Array.from({ length: count }, (_, i) => ({ number: 430 + i, head }));
+          const payload = JSON.parse(listing());
+          payload.data.repository.pullRequests.totalCount = count;
+          payload.data.repository.pullRequests.nodes = items.map((row) => ({
+            number: row.number,
+            headRefOid: row.head,
+          }));
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            await link();
+            if (source === 'declared') queue(...items);
+            else note('T9002', 'Review before acting');
+            const hold = 'STOP '.padEnd(bytes, 'x');
+            note('T9003', hold);
+            const { task } = await save();
+            expect(task.notes?.at(-1)).toContain('"savedPrQueue"');
+            gh.mockClear();
+            const board = await live();
+            expect(gh).toHaveBeenCalledTimes(1);
+            expect(board.handoff).toMatchObject({
+              success: true,
+              data: { savedNextAction: saved.savedNextAction, blockers: saved.blockers },
+            });
+            expect(board.leadTransfer.authorized).toBe(false);
+            expect(board.roots[2]?.note).toBe(hold);
+            expect(board.roots[1]?.note).toBeTruthy();
+            expect(board.prCheck).toMatchObject({ savedQueue: 'matches' });
+            expect(board.recheckCursor).toBeTruthy();
+            expect((await live()).recheckCursor).toBe(board.recheckCursor);
+            expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            expect(board.roots[0]?.queueRead).toEqual({
+              count,
+              cli: 'cleo show T9001 --recent-notes 1 --before-note 2',
+            });
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it.each([
+          null,
+          '  ',
+          { state: 'unknown' },
+        ])('retains other entries when disposition %j is unusable', async (invalid) => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          try {
+            await link();
+            queue(rows[0]!, { number: 430, head, disposition: invalid });
+            await save();
+            const board = await live();
+            expect(board.handoff).toMatchObject({
+              success: true,
+              data: { savedPrQueue: declared },
+            });
+            expect(board.prCheck).toMatchObject({ savedQueue: 'matches' });
+            expect(board.roots[1]?.note).toContain(JSON.stringify(invalid));
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
         it('keeps ordered dispositions on a withheld source and detects a moved secondary head', async () => {
           const train = await import('../../tasks/merge-train.js');
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
