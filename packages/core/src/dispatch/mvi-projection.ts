@@ -1473,6 +1473,7 @@ export function historicalHandoffPreview(
   const prior = project['workstreams'].find(
     (row) =>
       isRecord(row) &&
+      row['generatedContinuation'] !== true &&
       typeof row['sessionId'] === 'string' &&
       typeof row['endedAt'] === 'string' &&
       Date.parse(row['endedAt']) < end &&
@@ -1520,6 +1521,7 @@ export function historicalHandoffPreview(
   for (const row of project['workstreams']) {
     if (
       !isRecord(row) ||
+      row['generatedContinuation'] === true ||
       typeof row['sessionId'] !== 'string' ||
       !row['sessionId'] ||
       typeof row['endedAt'] !== 'string' ||

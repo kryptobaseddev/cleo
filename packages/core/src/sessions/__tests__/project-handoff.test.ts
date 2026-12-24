@@ -384,6 +384,44 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       }
     });
 
+    it.each([
+      'lastTask',
+      'blockers',
+      'epics',
+    ])('T15615 protects distinct global stops under pressure from %s', async (kind) => {
+      const accessor = await getTaskAccessor(root);
+      const plain = { orphan: undefined, openBlockers: [], continuation: undefined };
+      const holds = ['HOLD for the owner', 'STOP awaiting review'];
+      for (let i = 0; i < 2; i++) {
+        const instruction =
+          kind === 'blockers' ? { continuation: { blockers: [holds[i]] } } : { note: holds[i] };
+        await accessor.upsertSingleSession(
+          closed(i, { ...plain, ...instruction, lastTask: kind === 'lastTask' ? 'T654' : null }),
+        );
+      }
+      for (let i = 2; i < 24; i++) {
+        const id = 'T' + (600 + i);
+        const epic = { type: 'epic', epicId: id, rootTaskId: id } as const;
+        await accessor.upsertSingleSession(
+          closed(
+            i,
+            { ...plain, note: 'Update ' + i, lastTask: id },
+            kind === 'epics' ? { scope: epic } : {},
+          ),
+        );
+      }
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const view of [
+        board.continuity,
+        board.projectHandoff.workstreams,
+        (await getProjectHandoff(root)).workstreams,
+      ]) {
+        expect(view.map((row) => row.continuation?.blockers?.[0] ?? row.note)).toEqual(
+          expect.arrayContaining(holds),
+        );
+      }
+    });
+
     it('preserves epic instructions and an unattributed task hold through newer activity', async () => {
       const accessor = await getTaskAccessor(root);
       const scope = { type: 'epic', rootTaskId: 'T900', epicId: 'T900' } as const;

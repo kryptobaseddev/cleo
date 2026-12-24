@@ -515,7 +515,7 @@ function written(row: HandoffEvidence) {
   );
 }
 
-const holdNote = /^\s*HOLD(?:\b|:)/i;
+const holdNote = /^\s*(?:HOLD|STOP)\b/i;
 function evidenceClass(row: HandoffEvidence) {
   if (
     (!row.generatedContinuation && row.continuation?.blockers.length) ||
@@ -526,7 +526,11 @@ function evidenceClass(row: HandoffEvidence) {
 }
 
 /** Keep each scope's newest stop, then each newest instruction, before repeat holds. @internal */
-export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[], latestPr?: T) {
+export function prioritizeHandoffs<T extends HandoffEvidence>(
+  rows: T[],
+  limit: number,
+  latestPr?: T,
+) {
   const holds = new Map<string, T>();
   const projectHolds = new Map<string, T>();
   const instructions = new Map<string, T>();
@@ -537,20 +541,27 @@ export function prioritizeHandoffs<T extends HandoffEvidence>(rows: T[], latestP
       : row.lastTask
         ? 'task:' + row.lastTask
         : 'global';
-    // Global HOLD notes have no task identity. Give distinct stops a turn
-    // without reserving another slot for every copy of the same note.
-    const hold = row.note?.trim();
-    if (key === 'global' && hold && holdNote.test(hold) && !projectHolds.has(hold))
-      projectHolds.set(hold, row);
-    const latest = evidenceClass(row) === 'holds' ? holds : instructions;
+    // A last task is incidental for an unscoped stop. Preserve distinct
+    // written instructions, including blocker-only stops on the same task.
+    const isHold = evidenceClass(row) === 'holds';
+    if (!row.epicId && isHold) {
+      const signature = JSON.stringify([row.note?.trim(), row.continuation?.blockers]);
+      if (!projectHolds.has(signature)) projectHolds.set(signature, row);
+    }
+    const latest = isHold ? holds : instructions;
     if (!latest.has(key)) latest.set(key, row);
   }
   // Cover each affected scope before a burst of repeated holds from any one.
   const priority = new Map<T, number>();
-  for (const row of instructions.values()) {
-    const plainTaskNote =
-      !row.epicId && row.lastTask && !row.nextAction && !row.continuation?.nextActions.length;
-    priority.set(row, projectHolds.size && plainTaskNote ? 3 : 1);
+  for (const [key, row] of instructions) {
+    const plainNote =
+      key !== 'global' &&
+      !holds.has(key) &&
+      !row.nextAction &&
+      !row.continuation?.nextActions.length;
+    // When the stops alone exceed the window, protect one instruction per
+    // scope before repeat stops, and let the cut counts disclose overflow.
+    priority.set(row, projectHolds.size && projectHolds.size <= limit && plainNote ? 3 : 1);
   }
   for (const row of projectHolds.values()) priority.set(row, 2);
   for (const row of holds.values()) priority.set(row, 0);
@@ -623,6 +634,7 @@ export function selectHandoffWorkstreams(
   if (work.length > limit) {
     prioritizeHandoffs(
       work,
+      limit,
       work.find((row) => row.sessionId === latestPrSessionId),
     );
     // The single-slot preview must still disclose a structured stop.

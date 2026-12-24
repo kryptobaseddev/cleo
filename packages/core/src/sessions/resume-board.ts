@@ -2155,7 +2155,7 @@ async function readContinuity(
   }
   if (notes.length > 5) {
     const latestPr = notes.find((entry) => entry.id === latestPrSessionId);
-    const kept = new Set(prioritizeHandoffs([...notes], latestPr).slice(0, 5));
+    const kept = new Set(prioritizeHandoffs([...notes], 5, latestPr).slice(0, 5));
     return notes.filter((row) => kept.has(row));
   }
   if (notes.length) return notes;
