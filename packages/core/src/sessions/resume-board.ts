@@ -68,6 +68,7 @@ import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/pat
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import type { DirectiveDetail } from '../store/lead-directives.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
@@ -906,14 +907,14 @@ async function readLeadBoard(
 
 /**
  * The lead board that shows the most with every STOP and HOLD whole (T15642). Rows lose
- * their source, then their id, then the other directives go, all before one hold text does.
+ * timestamps, then sources, then ids. Other directives give way before a hold text does.
  * If the texts alone pass the board's limit, the newest that fit stay and the rest are counted.
  */
 async function fitLeadDirectives(
   project: (fit: {
     holdBytes: number;
     otherBytes?: number;
-    detail?: 'full' | 'id' | 'text';
+    detail?: DirectiveDetail;
   }) => Promise<ReturnType<typeof withSessionHolds>>,
 ) {
   type Board = Awaited<ReturnType<typeof project>>;
@@ -932,7 +933,8 @@ async function fitLeadDirectives(
     Number(board.prCheck.state === 'live' && Boolean(board.prCheck.headsOmitted)),
   ];
   let best: { board: Board; gaps: number[] } | undefined;
-  for (const detail of ['full', 'id', 'text'] as const) {
+  const { DIRECTIVE_DETAILS } = await import('../store/lead-directives.js');
+  for (const detail of DIRECTIVE_DETAILS) {
     const board = await project({ holdBytes: all, detail });
     if (!fits(board)) continue;
     const found = gaps(board);

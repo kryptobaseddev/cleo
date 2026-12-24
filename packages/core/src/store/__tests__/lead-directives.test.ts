@@ -216,6 +216,41 @@ describe('lead history replay (T15725)', () => {
 });
 
 describe('standing directives on every lead read (T15642 AC1)', () => {
+  it('T15716 fits all nine original STOPs in a briefing and retains session identities before timestamps on the board', async () => {
+    const sessionId = 'ses_20261224202800_868802';
+    const stops = Array.from({ length: 26 }, (_, i) =>
+      ('STOP release ' + i + ' until review. ').padEnd(86, 'x'),
+    );
+    await captureSessionHolds(root, sessionId, { continuation: { blockers: stops.slice(0, 9) } });
+    const all = await listLeadDirectives(root);
+    const original = all.map(({ id, taskId, text, source, sessionId }) => ({
+      id,
+      taskId,
+      text,
+      source,
+      sessionId,
+    }));
+    const bytes = (rows: unknown) => Buffer.byteLength(JSON.stringify(rows));
+    expect(bytes(original)).toBeLessThanOrEqual(DIRECTIVE_BUDGET_BYTES);
+    expect(
+      bytes(original.map((row, i) => ({ ...row, createdAt: all[i]!.createdAt }))),
+    ).toBeGreaterThan(DIRECTIVE_BUDGET_BYTES);
+    const brief = (await computeResumeSummary(root)).projectAnchors.directives;
+    expect(brief?.current).toEqual(original);
+    expect(brief?.omitted).toBeUndefined();
+    expect((await readResumeDirectives(root, 8192))?.current[0]?.createdAt).toBe(all[0]?.createdAt);
+    await captureSessionHolds(root, sessionId, { continuation: { blockers: stops.slice(9) } });
+    const board = await readResumeLead(root, false);
+    expect(bytes(board)).toBeLessThanOrEqual(8192);
+    expect(board.directives?.current.map((row) => row.text)).toEqual(stops);
+    expect(board.directives?.current.every((row) => row.sessionId === sessionId)).toBe(true);
+    const lean = await readResumeDirectives(root, bytes(stops.map((text) => ({ text }))) + 1);
+    expect(lean?.current).toEqual(stops.map((text) => ({ text })));
+    expect(
+      (await listLeadDirectives(root)).every((row) => row.createdAt && row.sessionId === sessionId),
+    ).toBe(true);
+  });
+
   it('stay in full on the board, resume and the hook evidence behind 30 later notes', async () => {
     const first = `Ship stable releases, not only canaries. ${'Keep this. '.repeat(60)}End.`;
     await addLeadDirective(root, { text: first });

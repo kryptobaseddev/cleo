@@ -1030,7 +1030,7 @@ export interface LeadDirective {
 export interface ResumeDirectives {
   /**
    * Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others.
-   * When room is short every row loses its source, then its id, before any text is left out.
+   * When room is short, omit timestamps, then sources, then ids before leaving out text.
    */
   current: (Pick<LeadDirective, 'text'> &
     Partial<

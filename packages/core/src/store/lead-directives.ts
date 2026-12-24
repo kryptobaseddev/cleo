@@ -135,11 +135,24 @@ export async function readResumeDirectives(
   projectRoot: string,
   holdBytes = DIRECTIVE_BUDGET_BYTES,
 ): Promise<ResumeDirectives | undefined> {
-  return fitDirectives(await listLeadDirectives(projectRoot), { holdBytes });
+  const all = await listLeadDirectives(projectRoot);
+  let best: ResumeDirectives | undefined;
+  for (const detail of DIRECTIVE_DETAILS) {
+    const next = fitDirectives(all, { holdBytes, detail });
+    if (!next?.omitted) return next;
+    if (
+      !best?.omitted ||
+      next.omitted.holds < best.omitted.holds ||
+      (next.omitted.holds === best.omitted.holds && next.omitted.others < best.omitted.others)
+    )
+      best = next;
+  }
+  return best;
 }
 
 /** How much of each directive a read shows, richest first. The text is always whole. */
-export type DirectiveDetail = 'full' | 'id' | 'text';
+export const DIRECTIVE_DETAILS = ['full', 'source', 'id', 'text'] as const;
+export type DirectiveDetail = (typeof DIRECTIVE_DETAILS)[number];
 
 /**
  * {@link readResumeDirectives} over directives already read, for a caller that tries more
@@ -156,9 +169,12 @@ export function fitDirectives(
 ): ResumeDirectives | undefined {
   if (!all.length) return undefined;
   const { holdBytes, otherBytes = DIRECTIVE_BUDGET_BYTES, detail = 'full' } = fit;
-  const rows = boardRows(all).map((row) =>
-    detail === 'full' ? row : { ...(detail === 'id' && { id: row.id }), text: row.text },
-  );
+  const rows = boardRows(all).map((row) => {
+    if (detail === 'full') return row;
+    const { createdAt: _time, ...source } = row;
+    if (detail === 'source') return source;
+    return { ...(detail === 'id' && { id: row.id }), text: row.text };
+  });
   const holds: typeof rows = [];
   const others: typeof rows = [];
   for (const row of rows.toReversed()) {
