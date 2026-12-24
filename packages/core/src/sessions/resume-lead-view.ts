@@ -136,6 +136,17 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   const omit = (section: ResumeLeadOmission['section'], count: number, read: string) => {
     if (count > 0) omitted.push({ section, count, read });
   };
+  const unseen = omitted.reduce(
+    (n, row) => n + (row.section === 'holds' ? (row.count ?? 0) : 0),
+    0,
+  );
+  // A saved action never reads as checked while a STOP or HOLD is out of sight (T15642).
+  const reason = [
+    unseen > 0 && `${unseen} STOP or HOLD did not fit. Run omitted[].read before acting.`,
+    kept.reason,
+  ]
+    .filter(Boolean)
+    .join(' ');
   omit('blockers', source.blockers.length - blockers.length, source.handoffRead);
   if (!kept.directives) omit('directives', source.directives.length, source.more.lead);
   const hidden = source.inFlight.slice(rows).map((task) => task.id);
@@ -157,8 +168,8 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   return {
     ...(source.notice && { notice: source.notice }),
     savedNextAction: kept.action,
-    status: source.status,
-    ...(kept.reason && { statusReason: kept.reason }),
+    status: unseen > 0 && source.status === 'checked' ? 'partial' : source.status,
+    ...(reason && { statusReason: reason }),
     holds: holds.map(({ noteNumber: _, rule: _rule, ...hold }) => {
       const { directiveId, text } = hold;
       if (!kept.brief || !directiveId) return hold;
@@ -191,7 +202,7 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
     }),
     workers: source.workers,
     ...(omitted.length > 0 && { omitted }),
-    cursor: source.cursor,
+    cursor: unseen > 0 ? null : source.cursor,
     more: source.more,
   };
 }

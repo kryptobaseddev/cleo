@@ -44,7 +44,7 @@ const board = observation.extend({
   withheldRead: z.string().optional(),
   directives: z
     .looseObject({
-      current: z.array(z.looseObject({ id: z.string(), text: z.string() })),
+      current: z.array(z.looseObject({ id: z.string().optional(), text: z.string() })),
       omitted: z.looseObject({ read: z.string() }).optional(),
     })
     .optional(),
@@ -74,7 +74,7 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
-  handoffState: z.enum(['current', 'drifted', 'held']).optional(),
+  handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
   next: z.literal('cleo session board').optional().catch(undefined),

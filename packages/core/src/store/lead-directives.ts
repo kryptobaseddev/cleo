@@ -118,9 +118,30 @@ export async function readResumeDirectives(
   projectRoot: string,
   holdBytes = DIRECTIVE_BUDGET_BYTES,
 ): Promise<ResumeDirectives | undefined> {
-  const all = await listLeadDirectives(projectRoot);
+  return fitDirectives(await listLeadDirectives(projectRoot), { holdBytes });
+}
+
+/** How much of each directive a read shows, richest first. The text is always whole. */
+export type DirectiveDetail = 'full' | 'id' | 'text';
+
+/**
+ * {@link readResumeDirectives} over directives already read, for a caller that tries more
+ * than one size.
+ *
+ * @param all - Every directive, oldest first.
+ * @param fit - Room for STOPs and HOLDs, room for the total once other directives are
+ *   added, and which fields each row keeps.
+ * @returns The projection, or undefined when no directive was ever recorded.
+ */
+export function fitDirectives(
+  all: readonly LeadDirective[],
+  fit: { holdBytes: number; otherBytes?: number; detail?: DirectiveDetail },
+): ResumeDirectives | undefined {
   if (!all.length) return undefined;
-  const rows = boardRows(all);
+  const { holdBytes, otherBytes = DIRECTIVE_BUDGET_BYTES, detail = 'full' } = fit;
+  const rows = boardRows(all).map((row) =>
+    detail === 'full' ? row : { ...(detail === 'id' && { id: row.id }), text: row.text },
+  );
   const newest = rows.toReversed();
   const holds = newest.filter((row) => isSessionHold(row.text));
   const others = newest.filter((row) => !holds.includes(row));
@@ -132,7 +153,7 @@ export async function readResumeDirectives(
       used += cost;
       return true;
     });
-  const shown = new Set([...fitting(holds, holdBytes), ...fitting(others, DIRECTIVE_BUDGET_BYTES)]);
+  const shown = new Set([...fitting(holds, holdBytes), ...fitting(others, otherBytes)]);
   const missing = (from: typeof rows) => from.filter((row) => !shown.has(row)).length;
   return {
     current: rows.filter((row) => shown.has(row)),

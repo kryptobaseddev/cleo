@@ -187,11 +187,10 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     const board = await readResumeLead(root, false);
     expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
     const shown = board.directives?.current.map((d) => d.text) ?? [];
-    // Whole STOPs only, the newest of them, before any other directive.
-    expect(shown.length).toBeGreaterThan(10);
-    expect(shown).toEqual(Array.from({ length: 45 }, (_, i) => stop(i)).slice(-shown.length));
+    // Every STOP whole, before any other directive.
+    expect(shown).toEqual(Array.from({ length: 45 }, (_, i) => stop(i)));
     expect(board.directives?.omitted).toEqual({
-      holds: 45 - shown.length,
+      holds: 0,
       others: 4,
       read: 'cleo session directive list',
     });
