@@ -74,6 +74,7 @@ import {
   handoffCuts,
   prioritizeHandoffs,
   readHandoffWindow,
+  readSessionHoldPage,
   selectHandoffWorkstreams,
 } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
@@ -800,55 +801,105 @@ export async function readResumeLead(
   prs = false,
   compact = false,
 ) {
-  const board = await readLeadEvidence(projectRoot, mbx, prs, compact);
-  const limit = leadByteLimit(board.incumbent);
+  const board = await readLeadWithHolds(projectRoot, mbx, prs, compact);
   const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
-  // Jobs only spend what the finished evidence left. The budget never evicts
-  // the handoff, a hold, the checkpoint history or a cursor.
-  const room = limit - size(board) - ',"harnessJobs":'.length;
+  const limit = leadByteLimit(
+    board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+  );
+  // Jobs only spend what the finished evidence left. They never evict the
+  // handoff, a hold, a note, the checkpoint history or a cursor.
+  const room = limit - size({ ...board, localOrca: undefined }) - ',"harnessJobs":'.length;
   const { harnessJobs } = await readRegisteredJobs(
     projectRoot,
     [],
     Math.max(1, Math.min(900, room)),
   );
-  if (harnessJobs) {
-    board.harnessJobs = harnessJobs;
-    // With no room for a row the view is only a count and its lookup. Titles,
-    // then the fixed guidance (longer than that view), always make room for it.
-    if (size(board) > limit) board.roots = board.roots.map((row) => ({ ...row, title: undefined }));
-    if (size(board) > limit) board.guidance = undefined;
-    // A job that stopped since the last read must make the retained board stale.
-    if (board.recheckCursor)
-      board.recheckCursor = `lead.${hash('sha256', JSON.stringify([board.recheckCursor, harnessJobs]), 'base64url')}`;
-  }
-  // An optional discovery hint must never evict a note, PR head, job or cursor.
-  const hinted = {
+  if (!harnessJobs) return board;
+  const { recheckCursor } = board;
+  const withJobs = {
     ...board,
-    localOrca: {
-      cli: 'cleo session board --workers',
-      mcp: 'cleo_session_board',
-      params: { workers: true },
-    },
+    harnessJobs,
+    // A job that stopped since the last read must make the retained board stale.
+    recheckCursor:
+      recheckCursor &&
+      `lead.${hash('sha256', JSON.stringify([recheckCursor, harnessJobs]), 'base64url')}`,
   };
-  return board.recheckCursor && size(hinted) <= limit ? hinted : board;
+  // With no room for a row the view is only a count and its lookup. Drop the
+  // worker hint, the titles, then the fixed guidance to print it.
+  if (size(withJobs) <= limit) return withJobs;
+  const unhinted = { ...withJobs, localOrca: undefined };
+  if (size(unhinted) <= limit) return unhinted;
+  const terse = { ...unhinted, roots: board.roots.map((row) => ({ ...row, title: undefined })) };
+  if (size(terse) <= limit) return terse;
+  const bare = { ...terse, guidance: undefined };
+  if (size(bare) <= limit) return bare;
+  // Shorter than the two board pointers it replaces, so it fits any board.
+  const count = harnessJobs.available ? `${harnessJobs.omitted} jobs` : 'Jobs unreadable';
+  return {
+    ...bare,
+    harnessJobs: undefined,
+    next: `${count}: ${harnessJobs.cli}`,
+    mcp: undefined,
+  };
 }
 
-/**
- * Budget every projection for the same heartbeat width. A nonnegative JSON
- * number needs at most 24 bytes ("0.00000" and 17 significant digits). Keep
- * the actual age in the reply and check expiry as usual.
- */
-function leadByteLimit(incumbent: {
-  state: string;
-  liveness?: { heartbeat_age_s: number | null } | null;
-}) {
-  const age = incumbent.state === 'live' ? incumbent.liveness?.heartbeat_age_s : undefined;
+/** The lead snapshot with the recent written session holds that fit beside it. */
+async function readLeadWithHolds(
+  projectRoot: string,
+  mbx: boolean,
+  prs: boolean,
+  compact: boolean,
+) {
+  await getTaskAccessor(projectRoot);
+  const board = await readLeadSnapshot(projectRoot, mbx, prs, compact);
+  const page = await readSessionHoldPage(projectRoot).catch(() => null);
+  const recovery = 'cleo session board --lead --cursor holds.first' as const;
+  if (page) {
+    const { holds, nextCursor } = page;
+    const unreadable = holds.some((row) => row.unreadable);
+    const incomplete = nextCursor !== null || unreadable;
+    if (!incomplete && !holds.length) return board;
+    const age = board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : null;
+    const withHolds = {
+      ...board,
+      recentSessionHolds: holds,
+      ...(incomplete && { sessionHoldsIncomplete: page.next ?? recovery }),
+      recheckCursor:
+        // The cursor covers the visible page and its boundary. Never imply
+        // that the reader has inspected the separately paged historical holds.
+        !unreadable && board.recheckCursor
+          ? 'lead.' +
+            hash('sha256', JSON.stringify([board.recheckCursor, holds, nextCursor]), 'base64url')
+          : null,
+    };
+    const limit = leadByteLimit(age);
+    const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
+    if (fits(withHolds)) return withHolds;
+
+    // The snapshot may have had room for worker discovery before the
+    // session evidence arrived. Keep the bound cursor and every source first.
+    const { localOrca, ...essential } = { localOrca: undefined, ...withHolds };
+    if (localOrca && fits(essential)) return essential;
+    const terse = { ...essential, guidance: undefined };
+    if (fits(terse)) return terse;
+  }
+  // Never clip a blocker or displace a root to fit optional session history.
+  return {
+    ...board,
+    guidance: undefined,
+    recentSessionHolds: recovery,
+    recheckCursor: null,
+  };
+}
+
+// Budget every projection for the same heartbeat width. A nonnegative
+// JSON number needs at most 24 bytes ("0.00000" and 17 significant
+// digits). Keep the actual age in the reply and check expiry as usual.
+function leadByteLimit(age?: number | null) {
   return 8192 - (age == null ? 0 : 24 - String(age).length);
 }
 
-/** The lead evidence before any optional addition: notes, holds, handoff, history and PR heads. */
-async function readLeadEvidence(projectRoot: string, mbx: boolean, prs: boolean, compact: boolean) {
-  await getTaskAccessor(projectRoot);
+async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean, compact: boolean) {
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
@@ -983,15 +1034,15 @@ async function readLeadEvidence(projectRoot: string, mbx: boolean, prs: boolean,
     actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
     recheckCursor: null as string | null,
     guidance:
-      'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.' as
-        | string
-        | undefined,
+      'Historical notes. Recheck same flags, cursor=recheckCursor. Verify reviews, CI and deploy.',
     next: 'cleo session board',
     mcp: 'cleo_session_board',
     withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote. Refresh if total changes.',
     incumbent,
   };
-  const limit = leadByteLimit(incumbent);
+  const limit = leadByteLimit(
+    incumbent.state === 'live' ? incumbent.liveness?.heartbeat_age_s : undefined,
+  );
   const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
   // Keep every reference. Prefer the continuation, then declared order.
   // Oversized notes are omitted whole, with the exact one-note page cursor.
@@ -1173,20 +1224,32 @@ async function readLeadEvidence(projectRoot: string, mbx: boolean, prs: boolean,
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
+  // An optional discovery hint must never evict a note, PR head or cursor.
+  const hint = <T extends object>(board: T) => {
+    const expanded = {
+      ...board,
+      localOrca: {
+        cli: 'cleo session board --workers',
+        mcp: 'cleo_session_board',
+        params: { workers: true },
+      },
+    };
+    return fits(expanded) ? expanded : board;
+  };
   const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
     if (live) {
       const listed = { ...bind(handoff, visibleRoots, true), openPrHeads: live.nodes };
-      if (fits(listed)) return listed;
+      if (fits(listed)) return hint(listed);
       // Prefer exact live revisions to optional titles. Keep the original
       // titles if even that cannot fit the entire list. Never trim a note.
       if (visibleRoots.some((row) => row.title !== undefined)) {
         const terse = visibleRoots.map((row) => ({ ...row, title: undefined }));
         const compact = { ...bind(handoff, terse, true), openPrHeads: live.nodes };
-        if (fits(compact)) return compact;
+        if (fits(compact)) return hint(compact);
       }
     }
     const board = bind(handoff, visibleRoots);
-    return fits(board) ? board : null;
+    return fits(board) ? hint(board) : null;
   };
   if (live && typed.success) {
     const saved = typed.data;
@@ -1207,6 +1270,16 @@ async function readLeadEvidence(projectRoot: string, mbx: boolean, prs: boolean,
         },
       );
       const refused = incomplete();
+      // The open target moved. Expose the new revision for inspection,
+      // without reviving the old instruction, its review or its cursor.
+      if (!task && result.actionPrStatus === 'verified-open' && prCheck.state === 'live') {
+        const observed = {
+          ...refused,
+          prCheck: { ...prCheck, headsOmitted: undefined },
+          openPrHeads: live.nodes,
+        };
+        if (fits(observed)) return observed;
+      }
       if (task || result.actionPrStatus !== 'merged' || prCheck.state !== 'live') return refused;
 
       // Preserve the refusal and null cursor. A remaining link can guide inspection,
@@ -1232,15 +1305,15 @@ async function readLeadEvidence(projectRoot: string, mbx: boolean, prs: boolean,
         openPrHeads: heads,
         historicalBlockers: saved.blockers,
       };
-      if (fits(remaining)) return remaining;
+      if (fits(remaining)) return hint(remaining);
       const terse = { ...remaining, roots: roots.map((row) => ({ ...row, title: undefined })) };
-      if (fits(terse)) return terse;
+      if (fits(terse)) return hint(terse);
       // The complete original note already includes every blocker. Do not
       // omit a live head to repeat blockers or add optional link annotations.
       const listed = { ...terse, historicalBlockers: undefined };
-      if (fits(listed)) return listed;
+      if (fits(listed)) return hint(listed);
       const bare = { ...listed, leadTransfer: refused.leadTransfer, openPrHeads: live.nodes };
-      return fits(bare) ? bare : refused;
+      return fits(bare) ? hint(bare) : refused;
     }
     // The target can still be open after another PR merged or changed.
     // Preserve the live heads and pinned sources for reconciliation.
@@ -2184,7 +2257,15 @@ async function readContinuity(
   });
   const notes: ResumeSessionNote[] = [];
   const activity = new Map<string, ResumeSessionNote>();
-  for (const { session, handoff, note, continuation, hint, recoveredActivity } of rows) {
+  for (const {
+    session,
+    handoff,
+    note,
+    continuation,
+    hint,
+    recoveredActivity,
+    generatedContinuation,
+  } of rows) {
     if (!note && !continuation && !hint) continue;
     const entry: ResumeSessionNote = {
       ...marker(session),
@@ -2195,6 +2276,7 @@ async function readContinuity(
       note,
       continuation,
       ...(recoveredActivity && { recoveredActivity: true }),
+      ...(generatedContinuation && { generatedContinuation: true }),
       ...(hint && !continuation?.nextActions.length && { nextAction: hint }),
       ...((hint || continuation?.nextActions.length) && { actionPrStatus: 'unknown' as const }),
     };
@@ -2216,7 +2298,7 @@ async function readContinuity(
   }
   if (notes.length > 5) {
     const latestPr = notes.find((entry) => entry.id === latestPrSessionId);
-    const kept = new Set(prioritizeHandoffs([...notes], latestPr).slice(0, 5));
+    const kept = new Set(prioritizeHandoffs([...notes], 5, latestPr).slice(0, 5));
     return notes.filter((row) => kept.has(row));
   }
   if (notes.length) return notes;

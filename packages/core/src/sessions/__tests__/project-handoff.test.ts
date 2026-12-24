@@ -14,7 +14,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing } from '../briefing.js';
 import { readBriefingRecoverySection } from '../briefing-recovery.js';
-import { getLastHandoff, getProjectHandoff, PROJECT_HANDOFF_SESSION_WINDOW } from '../handoff.js';
+import {
+  getLastHandoff,
+  getProjectHandoff,
+  PROJECT_HANDOFF_SESSION_WINDOW,
+  prioritizeHandoffs,
+} from '../handoff.js';
 import { computeResumeBoard } from '../resume-board.js';
 
 let root: string;
@@ -307,6 +312,148 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       );
     };
 
+    it('T15615 keeps ordered steps before 25 newer generated claim actions in all three views', async () => {
+      const accessor = await getTaskAccessor(root);
+      const scope = { type: 'epic', rootTaskId: 'T800', epicId: 'T800' } as const;
+      const steps = ['Check the pending review', 'Verify the owner hold'];
+      await accessor.upsertSingleSession(
+        closed(
+          0,
+          {
+            lastTask: 'T801',
+            continuation: { nextActions: steps },
+            orphan: undefined,
+          },
+          { scope },
+        ),
+      );
+      for (let i = 1; i <= 25; i++) {
+        const id = 'T' + (900 + i);
+        const action = 'continue ' + id + ' (task): cleo claim adopt ses_event' + i;
+        const at = new Date(Date.UTC(2026, 1, 1, 0, i)).toISOString();
+        await accessor.upsertSingleSession(
+          closed(
+            i,
+            {
+              orphan: { reason: 'harness-gone', closedAt: at, claims: [id] },
+              lastTask: id,
+              generatedContinuation: true,
+              nextAction: action,
+              continuation: { nextActions: [action], prHeads: ['#41@aaaaaaa'] },
+            },
+            { agentIdentifier: 'worker-' + i },
+          ),
+        );
+      }
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      const full = await getProjectHandoff(root, undefined, true);
+      for (const view of [board.continuity, board.projectHandoff.workstreams, full.workstreams]) {
+        expect(view).toContainEqual(
+          expect.objectContaining({
+            epicId: 'T800',
+            continuation: expect.objectContaining({ nextActions: steps }),
+          }),
+        );
+        expect(view).toContainEqual(
+          expect.objectContaining({
+            generatedContinuation: true,
+            continuation: expect.objectContaining({
+              nextActions: [expect.stringContaining('cleo claim adopt')],
+            }),
+          }),
+        );
+      }
+      expect(board.projectHandoff.cut).toMatchObject({ instructions: 0, holds: 0 });
+      expect(full.history?.filter((row) => row.generatedContinuation)).toHaveLength(25);
+    });
+
+    it.each([
+      5, 10, 20,
+    ])('T15615 reserves only one ordinary note when distinct holds overflow %i rows', (limit) => {
+      for (const count of [limit + 1, 2 * limit, 4 * limit]) {
+        const notes = Array.from({ length: 22 }, (_, i) => ({
+          note: 'Updated ' + i,
+          lastTask: 'T' + (600 + i),
+        }));
+        const holds = Array.from({ length: count }, (_, i) => ({ note: 'HOLD ' + i }));
+        const view = prioritizeHandoffs([...notes, ...holds], limit).slice(0, limit);
+        expect(view).toContain(notes[0]);
+        expect(view.filter((row) => row.note.startsWith('HOLD'))).toEqual(
+          holds.slice(0, limit - 1),
+        );
+      }
+    });
+
+    it('T15615 ranks a plain update by its own content when the same task has a hold', () => {
+      const notes = ['T600', 'T601'].map((lastTask) => ({ lastTask, note: 'Update ' + lastTask }));
+      const holds = ['T600', 'T601', 'T600', 'T601'].map((lastTask, i) => ({
+        lastTask,
+        note: 'HOLD ' + i,
+      }));
+      const view = prioritizeHandoffs([...notes, ...holds], 5).slice(0, 5);
+      expect(view).toEqual([...holds, notes[0]]);
+    });
+
+    it('T15615 keeps distinct unscoped HOLDs ahead of 22 task notes without promoting repeated copies', async () => {
+      const accessor = await getTaskAccessor(root);
+      const plain = { orphan: undefined, continuation: undefined, openBlockers: [] };
+      const holds = ['HOLD until release approval', 'HOLD: wait for inventory'];
+      for (let i = 0; i < 8; i++)
+        await accessor.upsertSingleSession(closed(i, { ...plain, note: holds[i === 0 ? 0 : 1] }));
+      for (let i = 8; i < 30; i++)
+        await accessor.upsertSingleSession(
+          closed(i, { ...plain, lastTask: 'T' + (600 + i), note: 'Updated ' + i }),
+        );
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const view of [
+        board.continuity,
+        board.projectHandoff.workstreams,
+        (await getProjectHandoff(root)).workstreams,
+      ]) {
+        expect(view.map((row) => row.note)).toEqual(expect.arrayContaining(holds));
+        expect(view.filter((row) => row.note === holds[1])).toHaveLength(1);
+        expect(view.some((row) => row.note === 'Updated 29')).toBe(true);
+      }
+    });
+
+    it.each([
+      'lastTask',
+      'blockers',
+      'epics',
+    ])('T15615 protects distinct global stops under pressure from %s', async (kind) => {
+      const accessor = await getTaskAccessor(root);
+      const plain = { orphan: undefined, openBlockers: [], continuation: undefined };
+      const holds = ['HOLD for the owner', 'STOP awaiting review'];
+      for (let i = 0; i < 2; i++) {
+        const instruction =
+          kind === 'blockers' ? { continuation: { blockers: [holds[i]] } } : { note: holds[i] };
+        await accessor.upsertSingleSession(
+          closed(i, { ...plain, ...instruction, lastTask: kind === 'lastTask' ? 'T654' : null }),
+        );
+      }
+      for (let i = 2; i < 24; i++) {
+        const id = 'T' + (600 + i);
+        const epic = { type: 'epic', epicId: id, rootTaskId: id } as const;
+        await accessor.upsertSingleSession(
+          closed(
+            i,
+            { ...plain, note: 'Update ' + i, lastTask: id },
+            kind === 'epics' ? { scope: epic } : {},
+          ),
+        );
+      }
+      const board = await computeResumeBoard(root, { prs: false, mbx: false });
+      for (const view of [
+        board.continuity,
+        board.projectHandoff.workstreams,
+        (await getProjectHandoff(root)).workstreams,
+      ]) {
+        expect(view.map((row) => row.continuation?.blockers?.[0] ?? row.note)).toEqual(
+          expect.arrayContaining(holds),
+        );
+      }
+    });
+
     it('preserves epic instructions and an unattributed task hold through newer activity', async () => {
       const accessor = await getTaskAccessor(root);
       const scope = { type: 'epic', rootTaskId: 'T900', epicId: 'T900' } as const;
@@ -562,9 +709,13 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       const board = await computeResumeBoard(root, { prs: false, mbx: false });
       expect(board.continuity[0]?.note).toBe('Rerun the checks');
       expect(board.projectHandoff.workstreams[0]?.note).toBe('Rerun the checks');
-      expect(board.projectHandoff.cut).toMatchObject({ holds: 15, instructions: 1 });
-      expect(board.continuity.map((row) => row.id)).toEqual(
-        expect.arrayContaining(['ses_lead', 'ses_epic', 'ses_worker']),
+      // Nine distinct stops and the latest plain instruction fit. The
+      // three seed notes and older status update remain in history.
+      expect(board.projectHandoff.cut).toMatchObject({ holds: 12, instructions: 4 });
+      expect(board.continuity.filter((row) => row.continuation?.blockers.length)).toHaveLength(4);
+      const full = await getProjectHandoff(root, undefined, true);
+      expect(full.history?.map((row) => row.sessionId)).toEqual(
+        expect.arrayContaining(['ses_lead', 'ses_epic', 'ses_worker', 'ses_event21']),
       );
       expect(board.continuity).toContainEqual(expect.objectContaining({ id: 'ses_event20' }));
       expect(board.projectHandoff.full).toContain('--full');

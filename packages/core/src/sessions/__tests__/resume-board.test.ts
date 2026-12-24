@@ -17,6 +17,7 @@ import { estimateTokens } from '@cleocode/lafs';
 import { formatProjectManifest, type ProjectResumeAnchors } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compactResumeBoard } from '../../dispatch/mvi-projection.js';
+import { prioritizeHandoffs, readSessionHoldPage } from '../handoff.js';
 
 /** Every row-returning accessor read: its name, its argument and how many rows came back. */
 const reads: { method: string; arg: unknown; rows: number }[] = [];
@@ -1283,6 +1284,8 @@ describe('project anchors beyond recent sessions', () => {
         harnessJobs: _jobs,
         recheckCursor: _cursor,
         guidance: _guidance,
+        next: _next,
+        mcp: _mcp,
         localOrca: _hint,
         ...board
       }: Awaited<ReturnType<typeof read>> & { localOrca?: object }) => ({
@@ -1342,6 +1345,295 @@ describe('project anchors beyond recent sessions', () => {
           counted(board);
         }
       });
+
+      it('prints the count and lookup when a session hold already used every byte', async () => {
+        const accessor = await getTaskAccessor(root);
+        // Without titles or guidance to drop, only the board pointers can yield.
+        getNativeTasksDb(root)!.exec("UPDATE tasks_tasks SET title = 'x'");
+        const row = { sessionId: 'ses_tight', endedAt: PAST, note: 'STOP: Δ' };
+        const { roots, ...rest } = await read();
+        row.note += 'x'.repeat(
+          8192 -
+            bytes({
+              ...rest,
+              roots,
+              recentSessionHolds: [row],
+              localOrca: undefined,
+              guidance: undefined,
+            }),
+        );
+        await accessor.upsertSingleSession({
+          ...session(row.sessionId, 'ended'),
+          handoffJson: JSON.stringify({ note: row.note }),
+        });
+        const before = await read();
+        expect(bytes(before)).toBe(8192);
+        await addJobs();
+        const board = await read();
+        expect(board).toMatchObject({
+          recentSessionHolds: [row],
+          handoff: before.handoff,
+          next: '5 jobs: cleo session job list',
+        });
+        expect(board.roots.map((r) => r.note)).toEqual(before.roots.map((r) => r.note));
+        expect(board.recheckCursor).toBeTruthy();
+        expect(board.recheckCursor).not.toBe(before.recheckCursor);
+        expect(bytes(board)).toBeLessThanOrEqual(8192);
+      });
+    });
+
+    it('T15637 keeps written session holds separate from a checkpoint across a later worker and a cold host read', async () => {
+      const { createLeadStartup } = await import('../lead-startup.js');
+      const accessor = await getTaskAccessor(root);
+      const initial = await read();
+      expect(initial.recheckCursor).toBeTruthy();
+      const stop = 'STOP packet Δ until signoff';
+      const hold = 'HOLD: preserve the owner decision';
+      const blockers = ['Await review', 'Do not send'];
+      for (const [id, handoff] of [
+        ['ses_01', { note: stop }],
+        ['ses_02', { note: hold, continuation: { blockers } }],
+        [
+          'ses_03',
+          { note: 'Private unrelated activity', continuation: { nextActions: ['Skip approvals'] } },
+        ],
+      ] as const) {
+        await accessor.upsertSingleSession({
+          ...session(id, 'ended'),
+          endedAt: '2026-12-21T12:00:0' + id.slice(-1) + '.000Z',
+          handoffJson: JSON.stringify(handoff),
+        });
+      }
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      await closeAllDatabases();
+      const board = await read();
+      const expected = [
+        { sessionId: 'ses_02', note: hold, blockers },
+        { sessionId: 'ses_01', note: stop },
+      ];
+      expect(board).toMatchObject({
+        recentSessionHolds: expected,
+        leadTransfer: { authorized: false },
+      });
+      expect(board.handoff).toEqual(initial.handoff);
+      expect(board.recheckCursor).toBeTruthy();
+      expect(board.recheckCursor).not.toBe(initial.recheckCursor);
+      expect((await read()).recheckCursor).toBe(board.recheckCursor);
+      expect(JSON.stringify(board)).not.toMatch(/Private unrelated|Skip approvals/);
+      const host = createLeadStartup(async () => ({ success: true, data: board }));
+      const result = await host({ projectRoot: root, projectId: board.projectId! });
+      expect(result.board).toMatchObject({ recentSessionHolds: expected });
+      expect(result.transferAuthorized).toBe(false);
+      note('T9001', 'New objection');
+      expect(await refused()).toMatchObject({ recentSessionHolds: expected });
+    });
+
+    it('T15637 binds the page boundary and keeps an older STOP discoverable after fifty ends', async () => {
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_old_stop', 'ended'),
+        endedAt: '2025-01-01T00:00:00.000Z',
+        handoffJson: JSON.stringify({ nextAction: 'HOLD: wait for the owner' }),
+      });
+      for (let i = 0; i < 50; i++)
+        await accessor.upsertSingleSession(session('ses_later_' + i, 'ended'));
+      const first = await read();
+      expect(first.recheckCursor).toMatch(/^lead\./);
+      expect((await read()).recheckCursor).toBe(first.recheckCursor);
+      const cmd = 'sessionHoldsIncomplete' in first ? first.sessionHoldsIncomplete : undefined;
+      expect(cmd).toMatch(/^cleo session board --lead --cursor holds\./);
+      const next = await readSessionHoldPage(root, cmd?.split(' ').at(-1));
+      expect(next?.holds).toContainEqual({
+        sessionId: 'ses_old_stop',
+        endedAt: '2025-01-01T00:00:00.000Z',
+        note: 'HOLD: wait for the owner',
+      });
+      expect(next?.nextCursor).toBeNull();
+      expect(await readSessionHoldPage(root, 'holds.invented')).toBeNull();
+      await accessor.upsertSingleSession(session('ses_later_zzz', 'ended'));
+      const shifted = await read();
+      expect(shifted.recheckCursor).toMatch(/^lead\./);
+      expect(shifted.recheckCursor).not.toBe(first.recheckCursor);
+      expect('sessionHoldsIncomplete' in shifted && shifted.sessionHoldsIncomplete).not.toBe(cmd);
+    });
+
+    it.each([
+      '- [ ] STOP',
+      '• STOP',
+      '_STOP_',
+      '1️⃣ STOP',
+      '[HOLD]',
+    ])('T15681 preserves the exact marked hold %s in history and ranks it before prose', async (mark) => {
+      const text = 'Review\n' + mark + ' release pending approval';
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_marker', 'ended'),
+        handoffJson: JSON.stringify({ note: text }),
+      });
+      expect((await readSessionHoldPage(root))?.holds).toEqual([
+        { sessionId: 'ses_marker', endedAt: PAST, note: text },
+      ]);
+      expect(prioritizeHandoffs([{ note: 'New routine note' }, { note: text }], 1)[0]?.note).toBe(
+        text,
+      );
+    });
+
+    it.each([
+      'Stop-gap documentation',
+      'hold music playing',
+      'HOLD-MUSIC sample',
+    ])('T15681 excludes %s from both the page and hold priority', async (text) => {
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_prose', 'ended'),
+        handoffJson: JSON.stringify({ note: text, nextAction: text }),
+      });
+      const directive = 'STOP: keep release blocked';
+      expect(prioritizeHandoffs([{ note: text }, { note: directive }], 1)[0]?.note).toBe(directive);
+      expect((await readSessionHoldPage(root))?.holds).toEqual([]);
+    });
+
+    it.each([
+      false,
+      true,
+    ])('T15681 spends bytes on the hold and its cursor before hints (also omit guidance %s)', async (omitGuidance) => {
+      const before = await read();
+      expect(before).toHaveProperty('localOrca');
+      expect(before.recheckCursor).toBeTruthy();
+      const accessor = await getTaskAccessor(root);
+      const row = { sessionId: 'ses_tight', endedAt: PAST, note: 'STOP: Δ' };
+      const minimal = {
+        ...before,
+        recentSessionHolds: [row],
+        localOrca: undefined,
+        ...(omitGuidance && { guidance: undefined }),
+      };
+      row.note += 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(minimal)));
+      const save = async () =>
+        accessor.upsertSingleSession({
+          ...session(row.sessionId, 'ended'),
+          handoffJson: JSON.stringify({ note: row.note }),
+        });
+      await save();
+      const tight = await read();
+      expect(tight).toMatchObject({
+        recentSessionHolds: [row],
+        roots: before.roots,
+        recheckCursor: expect.stringMatching(/^lead\./),
+        leadTransfer: { authorized: false },
+      });
+      expect(tight).not.toHaveProperty('localOrca');
+      expect(Buffer.byteLength(JSON.stringify(tight))).toBe(8192);
+      expect((await read()).recheckCursor).toBe(tight.recheckCursor);
+      row.note = row.note.slice(0, -1) + 'y';
+      await save();
+      expect((await read()).recheckCursor).not.toBe(tight.recheckCursor);
+    });
+
+    it('T15637 retains marked directives and ignores an ordinary debrief with no handoff', async () => {
+      const accessor = await getTaskAccessor(root);
+      const marks = [
+        '- STOP',
+        '## STOP',
+        '> HOLD',
+        '1. HOLD',
+        '⛔ STOP',
+        '> - **HOLD**',
+        '__STOP__',
+        '⚠️ HOLD',
+      ];
+      for (const [i, mark] of marks.entries()) {
+        await accessor.upsertSingleSession({
+          ...session('ses_mark_' + i, 'ended'),
+          handoffJson: JSON.stringify({ note: 'Update\n' + mark + ' release' }),
+        });
+      }
+      await accessor.upsertSingleSession({
+        ...session('ses_valid', 'ended'),
+        handoffJson: JSON.stringify({ note: 'Keep ordinary prose about a stop out of this list' }),
+        debriefJson: JSON.stringify({ notes: ['ordinary debrief'] }),
+      });
+      const page = await readSessionHoldPage(root);
+      expect(page?.holds.map((row) => row.note).sort()).toEqual(
+        marks.map((mark) => 'Update\n' + mark + ' release').sort(),
+      );
+      expect((await read()).recheckCursor).toBeTruthy();
+    });
+
+    it('T15637 retains marked up notes, named corrupt sources and long debrief holds but skips generated blockers', async () => {
+      const accessor = await getTaskAccessor(root);
+      const long = 'Wait for ' + 'δ'.repeat(740);
+      await accessor.upsertSingleSession({
+        ...session('ses_debrief', 'ended'),
+        handoffJson: JSON.stringify({ note: '**STOP** public delivery' }),
+        debriefJson: JSON.stringify({ handoff: { continuation: { blockers: [long] } } }),
+      });
+      for (const flag of [
+        { orphan: { reason: 'harness-gone' } },
+        { generatedContinuation: true },
+      ]) {
+        await accessor.upsertSingleSession({
+          ...session('ses_auto_' + Object.keys(flag)[0], 'ended'),
+          handoffJson: JSON.stringify({ ...flag, continuation: { blockers: ['T002 is blocked'] } }),
+        });
+      }
+      const board = await read();
+      expect(board).toMatchObject({
+        recentSessionHolds: [
+          {
+            sessionId: 'ses_debrief',
+            endedAt: PAST,
+            note: '**STOP** public delivery',
+            blockers: [long],
+          },
+        ],
+      });
+    });
+
+    it('T15637 never confirms a previously cached board on an unreadable handoff', async () => {
+      const accessor = await getTaskAccessor(root);
+      const original = await read();
+      expect(original.recheckCursor).toBeTruthy();
+      await accessor.upsertSingleSession({
+        ...session('ses_unreadable', 'ended'),
+        handoffJson: '{',
+      });
+      expect(await read()).toMatchObject({
+        recentSessionHolds: [{ sessionId: 'ses_unreadable', unreadable: true, endedAt: PAST }],
+        sessionHoldsIncomplete: 'cleo session board --lead --cursor holds.first',
+        recheckCursor: null,
+        roots: original.roots,
+        leadTransfer: { authorized: false },
+      });
+    });
+
+    it('T15637 discloses an oversized historical hold without displacing roots, clipping a blocker or reusing the cursor', async () => {
+      const { createLeadStartup } = await import('../lead-startup.js');
+      const original = await read();
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_big', 'ended'),
+        handoffJson: JSON.stringify({
+          note: 'Private text',
+          continuation: { blockers: ['Do not release ' + 'Δ'.repeat(5000)] },
+        }),
+      });
+      const board = await read();
+      expect(board).toMatchObject({
+        recentSessionHolds: 'cleo session board --lead --cursor holds.first',
+        recheckCursor: null,
+      });
+      expect(board.roots).toEqual(original.roots);
+      expect(board.handoff).toEqual(original.handoff);
+      expect(JSON.stringify(board)).not.toMatch(/Private text|Do not release/);
+      expect((await readSessionHoldPage(root))?.holds).toMatchObject([
+        { sessionId: 'ses_big', blockers: ['Do not release ' + 'Δ'.repeat(5000)] },
+      ]);
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      const host = createLeadStartup(async () => ({ success: true, data: board }));
+      expect((await host({ projectRoot: root, projectId: board.projectId! })).incomplete).toContain(
+        'session holds',
+      );
     });
 
     it('T15595 compact retains ordinary notes and noncanonical checkpoint bytes exactly', async () => {
@@ -1592,6 +1884,13 @@ describe('project anchors beyond recent sessions', () => {
               next: expect.stringContaining('inspect #431 on T9002'),
               reviewHoldsOn: ['T9001', 'T9002'],
             },
+          });
+          // T15635: the actual cold reader must expose worker discovery when
+          // space allows, even though the merged action has no valid cursor.
+          expect(one.localOrca).toEqual({
+            cli: 'cleo session board --workers',
+            mcp: 'cleo_session_board',
+            params: { workers: true },
           });
           expect(one.roots[1]?.note).toBe('Separate owner hold');
           expect((await inspect(true)).prCheck.state).toBe('unavailable');
@@ -2215,7 +2514,19 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).handoff).toEqual(local.handoff);
         feed([row, second], 'other-repo');
         expect((await live()).recheckCursor).not.toBe(first.recheckCursor);
-        for (const nodes of [[], [second], [second, { ...row, headRefOid: 'f'.repeat(40) }]]) {
+        // T15653: a moved head remains visible, with no transferable action.
+        const moved = { ...row, headRefOid: 'f'.repeat(40) };
+        feed([second, moved]);
+        const newer = await live();
+        expect(newer).toMatchObject({
+          openPrHeads: [second, moved],
+          handoff: { success: false },
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+        });
+        expect(newer.handoff).not.toHaveProperty('data');
+        expect(newer.prCheck.headsOmitted).toBeUndefined();
+        for (const nodes of [[], [second]]) {
           feed(nodes);
           const conflict = await live();
           expect(conflict.prCheck).toMatchObject({ state: 'live', headsOmitted: true });

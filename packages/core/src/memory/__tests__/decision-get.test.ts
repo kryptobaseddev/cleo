@@ -162,7 +162,11 @@ describe('memory decision-get (T15597)', () => {
   it('names the replacing decision', async () => {
     callAs(SESSION, 'a');
     const id = await store({ confirmationState: 'accepted' });
-    const next = await store({ decision: 'Use Postgres instead', supersedes: id });
+    const next = await store({
+      decision: 'Use Postgres instead',
+      supersedes: id,
+      confirmationState: 'accepted',
+    });
     expect((await memoryDecisionGet({ id }, env.tempDir)).data).toMatchObject({
       confirmationState: 'superseded',
       supersededBy: next,
