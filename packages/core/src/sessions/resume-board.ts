@@ -823,7 +823,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ) {
-  const { board, saved, wait } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
+  const { board, saved, wait } = await readLeadWithWait(projectRoot, mbx, prs, compact, refresh);
   const ceiling = leadByteLimit(
     board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
   );
@@ -858,22 +858,11 @@ export async function readResumeLead(
     : { ...board, recheckCursor: null };
 }
 
-/** The passive lead view with the uncut sources behind it, for a caller that fits them itself. */
-async function readLeadBoard(
-  projectRoot: string,
-  mbx: boolean,
-  prs: boolean,
-  compact: boolean,
-  refresh = false,
-) {
-  await getTaskAccessor(projectRoot);
-  const {
-    board: snapshot,
-    pages,
-    live,
-  } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
-  const holds = await readSessionHoldPage(projectRoot).catch(() => null);
-  const board = withSessionHolds(snapshot, holds);
+/** Apply one owner-wait observation after all source, queue and hold projections. */
+async function readLeadWithWait(...args: Parameters<typeof readLeadBoard>) {
+  const [projectRoot] = args;
+  const read = await readLeadBoard(...args);
+  const { board } = read;
   const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow())).catch(
     () => undefined,
   );
@@ -884,7 +873,21 @@ async function readLeadBoard(
     board.recheckCursor && wait.state !== 'unknown'
       ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
       : board.recheckCursor;
-  return { board: { ...board, recheckCursor }, pages, live, holds, saved, wait };
+  return { ...read, board: { ...board, recheckCursor }, saved, wait };
+}
+
+/** The passive lead view with the uncut sources behind it, for a caller that fits them itself. */
+async function readLeadBoard(
+  projectRoot: string,
+  mbx: boolean,
+  prs: boolean,
+  compact: boolean,
+  refresh = false,
+) {
+  await getTaskAccessor(projectRoot);
+  const { board, pages, live } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
+  const holds = await readSessionHoldPage(projectRoot).catch(() => null);
+  return { board: withSessionHolds(board, holds), pages, live, holds };
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
@@ -1569,7 +1572,7 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  */
 async function leadResumeView(
   projectRoot: string,
-  read: Awaited<ReturnType<typeof readLeadBoard>>,
+  read: Awaited<ReturnType<typeof readLeadWithWait>>,
   prs: boolean,
   incumbent: Awaited<ReturnType<typeof readResumeLead>>['incumbent'],
   notice?: string,
@@ -1831,7 +1834,7 @@ export async function computeLeadContinuity(
     ).catch(() => undefined);
     if (typeof result !== 'symbol') recovery = result;
   }
-  const read = await readLeadBoard(projectRoot, false, prs, false);
+  const read = await readLeadWithWait(projectRoot, false, prs, false);
   return leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
 }
 
