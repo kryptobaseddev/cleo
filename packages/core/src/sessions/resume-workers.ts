@@ -240,6 +240,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   const missing = [];
   const finished = [];
   const released = [];
+  const unreported = [];
   for (const [dispatchId, record] of current) {
     if (counts.has(dispatchId)) continue;
     const { execution, recordId, taskId, resourceRelease } = record;
@@ -256,11 +257,20 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       const entry = { ...assignment, lastReport: { ...report, reportPath } };
       if (resourceRelease) released.push({ entry, releasedAt: resourceRelease.releasedAt });
       else finished.push(entry);
-    } else if (!resourceRelease) missing.push(assignment);
+    } else if (resourceRelease) {
+      // A missing report is never proof of no work, so each one is listed, however many.
+      unreported.push({
+        ...assignment,
+        status: 'released, no report',
+        lastReport: null,
+        command: 'cleo orchestrate worker read ' + recordId,
+      });
+    } else missing.push(assignment);
   }
-  // Released workers accumulate for the life of the store, so only the newest are listed.
+  // Reported releases accumulate for the life of the store, so only the newest are listed.
   released.sort((a, b) => b.releasedAt.localeCompare(a.releasedAt));
-  finished.push(...released.slice(0, RELEASED_LIMIT).map(({ entry }) => entry));
+  // Release receipts stand on their own, so an incomplete Orca inventory does not hide them.
+  const exited = [...unreported, ...released.slice(0, RELEASED_LIMIT).map(({ entry }) => entry)];
   const omitted = Math.max(0, released.length - RELEASED_LIMIT);
   if (lost.length) gaps.add('missing-dispatch-id');
   const reconciliation = {
@@ -270,14 +280,13 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
           current.has(id) || retired.has(id) || bindingReason === 'possible-lost-start' ? [] : [id],
         ),
     missing: absenceProven ? missing : null,
-    finished: absenceProven ? finished : null,
-    ...(absenceProven &&
-      omitted && {
-        finishedOmitted: {
-          count: omitted,
-          command: 'cleo orchestrate status --field /data/workers',
-        },
-      }),
+    finished: absenceProven ? [...finished, ...exited] : exited.length ? exited : null,
+    ...(omitted && {
+      finishedOmitted: {
+        count: omitted,
+        command: 'cleo orchestrate status --field /data/workers',
+      },
+    }),
     retired: workers.flatMap((w) => (w.binding === 'retired' ? [w.dispatchId] : [])),
     unverifiable: [...unverifiable].sort(),
     unverifiableRecords: lost.map(({ record: { recordId, taskId } }) => ({
@@ -288,8 +297,11 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   };
   // A new workspace can reuse an old path. Bind it without disclosing its ID.
   const snapshot = JSON.stringify([root, projectId, _meta.runtimeId, scoped, reconciliation]);
+  const complete = unreported.length
+    ? 'complete, ' + unreported.length + ' without report'
+    : 'complete';
   return {
-    coverage: gaps.size ? 'partial' : 'complete',
+    coverage: gaps.size ? 'partial' : complete,
     gaps: [...gaps],
     workers,
     reconciliation,

@@ -295,7 +295,7 @@ describe('T15592 local active Orca evidence', () => {
     });
   });
 
-  it('rechecks missing assignments and excludes retired, released and foreign workers', async () => {
+  it('rechecks missing assignments and excludes retired and foreign, but not released, workers', async () => {
     const snapshot = page();
     const cursor = cursorOf(await read(snapshot));
     const foreign = record(root, 'ctx_foreign');
@@ -312,10 +312,12 @@ describe('T15592 local active Orca evidence', () => {
     expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
     expect(await read(snapshot)).toMatchObject({
       data: {
+        coverage: 'complete, 1 without report',
         workers: [],
         reconciliation: {
           new: [],
           missing: [{ dispatchId: 'ctx_one', taskId: 'T123' }],
+          finished: [{ dispatchId: 'ctx_released', status: 'released, no report' }],
           unverifiable: ['ctx_old'],
         },
       },
@@ -513,6 +515,50 @@ describe('T15592 local active Orca evidence', () => {
           finishedOmitted: { count: 2, command: 'cleo orchestrate status --field /data/workers' },
           missing: [],
         },
+      },
+    });
+  });
+
+  it('never hides a released worker without a report or calls that coverage complete', async () => {
+    const saved = Array.from({ length: 12 }, (_, i) => ({
+      ...record(root, 'ctx_' + i, 'T' + i),
+      recordId: 'record-' + i,
+      resourceRelease: { dispatchId: 'ctx_' + i, releasedAt: '2026-12-24T04:10:00.000Z' },
+    }));
+    const finished = saved.map(({ recordId, taskId, execution: { dispatchId, runId } }) => ({
+      dispatchId,
+      runId,
+      taskId,
+      recordId,
+      status: 'released, no report',
+      lastReport: null,
+      command: 'cleo orchestrate worker read ' + recordId,
+    }));
+    records.mockResolvedValue(saved);
+    const result = await read(page());
+    // The limit on reported workers never shortens this list.
+    expect(result).toMatchObject({
+      data: {
+        coverage: 'complete, 12 without report',
+        reconciliation: { finished, missing: [] },
+        recheckCursor: expect.stringMatching(/^workers\./),
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('finishedOmitted');
+    // An incomplete Orca inventory cannot hide a release that CLEO already proved.
+    const limited = page();
+    limited.result.page.hasMore = true;
+    expect(await read(limited)).toMatchObject({
+      data: { coverage: 'partial', reconciliation: { finished, missing: null } },
+    });
+    // Another dispatch's report does not count as this worker's report.
+    const event = { dispatchId: 'other', runId: 'run_one', orcaTaskId: 'task_0' };
+    records.mockResolvedValue([{ ...saved[0], report: { event } }]);
+    expect(await read(page())).toMatchObject({
+      data: {
+        coverage: 'partial',
+        gaps: ['report-mismatch'],
+        reconciliation: { finished: [finished[0]] },
       },
     });
   });
