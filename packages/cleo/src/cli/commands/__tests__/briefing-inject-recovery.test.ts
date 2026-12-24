@@ -6,7 +6,7 @@
  * @task T15051
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand } from 'citty';
@@ -66,5 +66,17 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
       tokenBound: null,
       full: 'cleo briefing inject --section projectHandoff --full',
     });
+  });
+
+  it("prints a section of the project's own AGENTS-REFERENCE.md (T15669)", async () => {
+    const reference = join(root, 'AGENTS-REFERENCE.md');
+    writeFileSync(
+      reference,
+      '<!-- CLEO-INJECTION:section=house-rules -->\nproject body\n<!-- /CLEO-INJECTION:section=house-rules -->\n',
+    );
+    await runCommand(briefingCommand, { rawArgs: ['inject', '--section', 'house-rules'] });
+    expect(outputs).toEqual([
+      { section: 'house-rules', source: reference, content: 'project body' },
+    ]);
   });
 });

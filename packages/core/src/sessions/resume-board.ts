@@ -1195,19 +1195,19 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     const recheckCursor = `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
-  const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
-    // An optional discovery hint must never evict a note, PR head or cursor.
-    const hint = <T extends object>(board: T) => {
-      const expanded = {
-        ...board,
-        localOrca: {
-          cli: 'cleo session board --workers',
-          mcp: 'cleo_session_board',
-          params: { workers: true },
-        },
-      };
-      return fits(expanded) ? expanded : board;
+  // An optional discovery hint must never evict a note, PR head or cursor.
+  const hint = <T extends object>(board: T) => {
+    const expanded = {
+      ...board,
+      localOrca: {
+        cli: 'cleo session board --workers',
+        mcp: 'cleo_session_board',
+        params: { workers: true },
+      },
     };
+    return fits(expanded) ? expanded : board;
+  };
+  const fit = (handoff: typeof result.handoff, visibleRoots = roots) => {
     if (live) {
       const listed = { ...bind(handoff, visibleRoots, true), openPrHeads };
       if (fits(listed)) return hint(listed);

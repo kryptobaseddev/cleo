@@ -1588,6 +1588,13 @@ describe('project anchors beyond recent sessions', () => {
               reviewHoldsOn: ['T9001', 'T9002'],
             },
           });
+          // T15635: the actual cold reader must expose worker discovery when
+          // space allows, even though the merged action has no valid cursor.
+          expect(one.localOrca).toEqual({
+            cli: 'cleo session board --workers',
+            mcp: 'cleo_session_board',
+            params: { workers: true },
+          });
           expect(one.roots[1]?.note).toBe('Separate owner hold');
           expect((await inspect(true)).prCheck.state).toBe('unavailable');
           nodes.push({ number: 432, headRefOid: head });

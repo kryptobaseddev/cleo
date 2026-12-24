@@ -675,7 +675,8 @@ const checkArchCommand = defineCommand({
         id: 'gate-20',
         task: 'T12122',
         script: 'scripts/lint-arch-gate-parity.mjs',
-        description: 'The bundled gate list and the AGENTS.md gate table are the same set',
+        description:
+          'The bundled gate list and the AGENTS-REFERENCE.md gate table are the same set',
       },
       {
         // gh#1283: some tables live in BOTH cleo.db scopes, and nexus ATTACHes

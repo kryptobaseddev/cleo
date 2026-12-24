@@ -57,6 +57,89 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('T15635 keeps the worker lookup on a cursor hit and removes it on replacement', async () => {
+    const localOrca = {
+      cli: 'cleo session board --workers',
+      mcp: 'cleo_session_board',
+      params: { workers: true },
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, localOrca, diagnostic: 'private' }))
+      .mockResolvedValueOnce(ok({ ...status, unchanged: true }))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    for (let readNumber = 0; readNumber < 2; readNumber++) {
+      const result = await startup(project);
+      expect(result.board).toHaveProperty('localOrca', localOrca);
+      expect(result.board).not.toHaveProperty('diagnostic');
+      expect(result.transferAuthorized).toBe(false);
+    }
+    expect((await startup(project)).board).not.toHaveProperty('localOrca');
+  });
+
+  it('T15635 keeps merged PR evidence and every hold separate from an action after cursor expiry', async () => {
+    const historicalBlockers = ['Keep release on hold', 'Check packet Δ'];
+    const head = { number: 33, headRefOid: 'd'.repeat(40), linkedRoot: 'T2' };
+    const merged = {
+      ...full,
+      handoff: { success: false, error: { message: 'PR head not open.' } },
+      actionPrStatus: 'merged',
+      next: 'cleo session board',
+      mcp: 'cleo_session_board',
+      historicalBlockers,
+      staleHandoff: { state: 'stale', prNumber: 81, prState: 'merged', handoff: full.handoff.data },
+      openPrHeads: [{ ...head, diagnostic: 'private' }],
+      recheckCursor: null,
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok(full))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ok(merged))
+      .mockResolvedValueOnce(ok({ ...merged, historicalBlockers: [null] }));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    const result = await startup(project);
+    expect(result.board).toMatchObject({
+      historicalBlockers,
+      staleHandoff: merged.staleHandoff,
+      next: 'cleo session board',
+      mcp: 'cleo_session_board',
+      handoff: { success: false },
+    });
+    expect(result.board?.openPrHeads).toEqual([head]);
+    expect(result.board?.roots).toEqual(full.roots);
+    expect(result.incomplete).toEqual(expect.arrayContaining(['handoff', 'cursor']));
+    expect(result.transferAuthorized).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('savedNextAction');
+    expect((await startup(project)).board).toBeNull();
+    expect(read.mock.calls[3]?.[1]).toEqual(query);
+  });
+
+  it.each(['T1', 'T404'])('T15635 refuses a link to an ineligible root %s', async (linkedRoot) => {
+    const data = { ...full, openPrHeads: [{ ...full.openPrHeads[0], linkedRoot }] };
+    const result = await createLeadStartup(async () => ok(data))(project);
+    expect(result.board).toBeNull();
+    expect(result.transferAuthorized).toBe(false);
+  });
+
+  it('T15635 rejects a substituted worker command without hiding other evidence', async () => {
+    const data = {
+      ...full,
+      localOrca: {
+        cli: 'unexpected command',
+        mcp: 'cleo_session_board',
+        params: { workers: true },
+      },
+    };
+    const result = await createLeadStartup(async () => ok(data))(project);
+    expect(result.board?.roots).toEqual(full.roots);
+    expect(result.board?.localOrca).toBeUndefined();
+    expect(result.transferAuthorized).toBe(false);
+  });
+
   it('names only a declared unresolved index as a gap', async () => {
     for (const index of [undefined, 'resolved', 'missing']) {
       const result = await createLeadStartup(async () => ok({ ...full, index }))(project);
