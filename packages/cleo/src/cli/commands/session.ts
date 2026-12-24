@@ -511,6 +511,7 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.workers === true && { workers: true }),
         ...(args.lead === true && { lead: true }),
+        ...(args['crash-checkpoint'] === true && { crashCheckpoint: true }),
         ...(args.compact === true &&
           (args.jobs === true ||
             args.lead === true ||
@@ -1267,6 +1268,11 @@ export const sessionCommand = defineCommand({
           type: 'boolean' as const,
           description:
             'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <refreshCursor> for a replacement on change, or --cursor <recheckCursor> to reject changes.',
+        },
+        'crash-checkpoint': {
+          type: 'boolean' as const,
+          description:
+            'With --lead alone, read the full bounded durable crash checkpoint, its recovery items and exact expansion commands. Add --cursor previous for the last checkpoint of the lead it replaced.',
         },
       },
     }),

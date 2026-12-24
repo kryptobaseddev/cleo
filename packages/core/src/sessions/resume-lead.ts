@@ -72,6 +72,12 @@ function noteValue(note?: string): unknown {
   }
 }
 
+/** Parse a complete typed lead checkpoint note without reading or changing project state. */
+export function parseLeadCheckpointNote(note: string) {
+  const parsed = continuationNote.safeParse(noteValue(note));
+  return parsed.success ? parsed.data : null;
+}
+
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
 function checkpointDigest(
   action: ResumeLeadCheckpoint,
@@ -143,16 +149,15 @@ async function linkedSource(
   notes: ReadonlyMap<string, string>,
   pr: number,
   manifest: string,
-  refuse?: (reason: string) => never,
+  refuse?: (reason: string, fix?: string) => never,
   receipts?: readonly TaskPrLink[],
   mergedReceiptId?: string,
 ) {
   const ids = [...notes.keys()].filter((id) => id !== continuation);
   if (!ids.length) return refuse?.('No separate open root is declared.');
   const { latestPrLinks } = await import('../tasks/pr-link.js');
-  const links = (receipts ?? (await latestPrLinks(projectRoot, ids))).filter(
-    (row) => row.prNumber === pr,
-  );
+  const rows = receipts ?? (await latestPrLinks(projectRoot, ids));
+  const links = rows.filter((row) => row.prNumber === pr);
   const [latest] = links;
   if (!latest) {
     // Only a rejected write needs this diagnostic. Never authorize from a child
@@ -161,10 +166,15 @@ async function linkedSource(
     const other = (await latestPrLinks(projectRoot, undefined, 100)).find(
       (row) => row.prNumber === pr,
     );
+    const open = rows.flatMap((row) =>
+      row.state === 'OPEN' ? `#${row.prNumber} on ${row.taskId}` : [],
+    );
     return refuse(
-      other
+      (other
         ? `The link on ${other.taskId} is outside the eligible roots. A child task or continuation cannot supply the queue receipt.`
-        : 'No receipt for this PR on an eligible root.',
+        : 'No receipt for this PR on an eligible root.') +
+        ` Open linked PRs: ${open.join(', ') || 'none'}.`,
+      `Run cleo review link ${pr} --task ${ids.length === 1 ? ids[0] : `<${ids.join('|')}>`}, or pass --checkpoint-pr with an open linked PR.`,
     );
   }
   if (links.length !== 1)
@@ -325,7 +335,7 @@ export async function linkedCheckpointNote(
     TasksUpdateQueryParams,
     'checkpointPr' | 'checkpointTask' | 'notes' | 'checkpointBlockers'
   >,
-  refuse?: (reason: string) => never,
+  refuse?: (reason: string, fix?: string) => never,
 ) {
   const parsed = z
     .object({
@@ -355,7 +365,8 @@ export async function linkedCheckpointNote(
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
-    return encodeCheckpoint(action, source.digest(action));
+    const roots = [...notes.keys()].filter((id) => id !== continuation);
+    return boundedCheckpoint(encodeCheckpoint(action, source.digest(action)), roots);
   }
   if (!checkpointPr) return;
   const source = await linkedSource(
@@ -382,16 +393,40 @@ export async function linkedCheckpointNote(
       )
         return refuse?.('The linked revision is no longer open. Refresh the PR link.');
       const complete = encodeCheckpoint(leadHandoff, queueDigest, headsDigest(queueDigest, live));
-      if (complete) return complete;
+      if (checkpointBytes(complete) <= MAX_CHECKPOINT_NOTE_BYTES) return complete;
     }
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
-  return (
-    encodeCheckpoint(leadHandoff, queueDigest) ??
-    refuse?.(
-      `The checkpoint for ${source.identity.sourceTaskIds[1]} exceeds the 8192-byte limit. Shorten the note or blockers.`,
-    )
+  return boundedCheckpoint(encodeCheckpoint(leadHandoff, queueDigest), [
+    source.identity.sourceTaskIds[1],
+  ]);
+}
+
+// The lead board shares one copy of the action between the note and the handoff,
+// so the note is charged once. The rest of its 8 KB stays free for the other
+// roots, the holds and the cursor.
+const MAX_CHECKPOINT_NOTE_BYTES = 5120;
+
+/** The JSON bytes the stored note takes, with the UTC stamp tasks.update puts before it. */
+function checkpointBytes(note: string) {
+  return Buffer.byteLength(JSON.stringify(note)) + 'YYYY-MM-DD HH:MM:SS UTC: '.length;
+}
+
+/** Refuse an oversized checkpoint by its size, never as a failed binding (T15702). */
+function boundedCheckpoint(note: string, roots: readonly string[]) {
+  const bytes = checkpointBytes(note);
+  if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return note;
+  // @sync-invariant none:input-shape Refuse before appending a checkpoint.
+  throw new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `The checkpoint is ${bytes} bytes and the limit is ${MAX_CHECKPOINT_NOTE_BYTES}. Nothing was saved.`,
+    {
+      codeName: 'E_CHECKPOINT_TOO_LARGE',
+      // Holds stay in the typed note, where every board read shows them.
+      fix: `Run cleo update ${roots.length === 1 ? roots[0] : `<${roots.join('|')}>`} --note "<full context>" first. Then save a short checkpoint: --note names the next action, that task ID and the UTC time of its note, with one --blocker for every hold.`,
+      details: { field: 'notes', bytes, limitBytes: MAX_CHECKPOINT_NOTE_BYTES },
+    },
   );
 }
 
@@ -400,9 +435,7 @@ function encodeCheckpoint(
   queueDigest: string,
   headsDigest?: string,
 ) {
-  const note = JSON.stringify({ leadHandoff, queueDigest, headsDigest });
-  // Bound writes independently of the reader's optional lossless projection.
-  return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
+  return JSON.stringify({ leadHandoff, queueDigest, headsDigest });
 }
 
 /** Only expose a usable action when both its evidence and explicit target agree. */
@@ -799,6 +832,50 @@ const observation = z.object({
     })
     .nullable(),
 });
+
+const incumbentSession = z.object({
+  key: z.string(),
+  state: z.literal('live'),
+  liveness: z.object({
+    authoritative: z.literal(true),
+    scope: z.literal('native'),
+    session: z.object({ session_id: z.string().min(1) }),
+  }),
+});
+
+/**
+ * Whether this harness session is the live local incumbent `session board --lead`
+ * reports. Any missing, foreign or unreadable evidence is `false`. Read-only.
+ *
+ * @param root - Project root.
+ * @param harnessSessionId - The caller's provider session id.
+ * @param runner - AgentMBX runner (tests).
+ * @returns `true` only when AgentMBX names this session as the live lead.
+ * @task T15649
+ */
+export async function isLeadIncumbent(
+  root: string,
+  harnessSessionId: string,
+  runner?: MbxRunner,
+): Promise<boolean> {
+  try {
+    const project = readPortableProjectId(root);
+    if (project.status !== 'valid') return false;
+    const { runnerOf } = await import('../orchestrate/agentmbx.js');
+    const result = await runnerOf(runner)(['lead', 'state', '--project', root, '--json'], {
+      timeoutMs: 1500,
+    });
+    if (result.missing || result.exitCode !== 0) return false;
+    const parsed = incumbentSession.safeParse(JSON.parse(result.stdout));
+    return (
+      parsed.success &&
+      parsed.data.key === project.projectId &&
+      parsed.data.liveness.session.session_id === harnessSessionId
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** Read a fresh observation only for a matching portable project. No cache or lease. */
 export async function observeLead(root: string, expected: string | null, runner?: MbxRunner) {

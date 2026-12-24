@@ -273,7 +273,12 @@ function seed(env) {
   note(work, assignment + '\n' + job);
   note(inbox, mail + '\n' + stop);
   note(progress, goal + '\nReview pending');
-  run('update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop);
+  // Only a lead session saves a checkpoint.
+  invoke(
+    { ...env, CLEO_AGENT_ROLE: 'lead' },
+    ['update', control, '--checkpoint-pr', '3335', '--note', action, '--blocker', stop],
+    session,
+  );
   run('session', 'end', '--session', session, '--note', stop);
   return expected(roots);
 }
