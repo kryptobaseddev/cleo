@@ -897,17 +897,28 @@ export function expireSilentOffers(
  * designation is kept, so its designee is the prior designee offered first.
  *
  * @param db - Global store handle.
- * @param input - The scope and the releasing holder.
+ * @param input - The scope, the releasing holder and, to fence a later claim
+ *   by the same agent, the epoch it was held at (T15648).
  * @returns The office record.
- * @throws {CleoError} When the agent is not the holder.
+ * @throws {CleoError} When the agent is not the holder, or not at that epoch.
  */
 export function releaseOffice(
   db: OfficeStoreHandle,
-  input: { scope: OfficeScope; agent: string; now?: Date },
+  input: { scope: OfficeScope; agent: string; expectedEpoch?: number; now?: Date },
 ): OfficeRecord {
   const now = input.now ?? new Date();
   return inTx(db, (tx) => {
     const row = requireRow(tx, input.scope);
+    if (input.expectedEpoch !== undefined && row.epoch !== input.expectedEpoch) {
+      // @sync-invariant none:local-only offices live in the global store and never sync
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${row.id} is at epoch ${row.epoch}, not ${input.expectedEpoch}: it was claimed again.`,
+        {
+          fix: `Run 'cleo office show ${input.scope.kind}'. The newer claim is not released; retry once its holder has let go.`,
+        },
+      );
+    }
     if (row.holder !== input.agent) {
       // @sync-invariant none:local-only offices live in the global store and never sync
       throw new CleoError(ExitCode.VALIDATION_ERROR, `${input.agent} does not hold ${row.id}.`, {

@@ -706,7 +706,7 @@ export interface SessionEndStaleResult {
  */
 export interface SessionEndMailbox {
   state: 'released' | 'not-held' | 'unchecked';
-  /** The mailbox released. */
+  /** The mailbox released (several are comma-separated), or left unproven when `unchecked`. */
   name?: string;
   reason?: string;
 }
@@ -752,7 +752,7 @@ export interface SessionEndResult {
   sessionId: string;
   /** Always `true`: a failed step returns an error instead. */
   ended: boolean;
-  /** The committed handoff and debrief were read back over a new connection and match (T15648). */
+  /** The committed handoff and debrief were read back in a fresh process and match (T15648). */
   handoffVerified?: true;
   /** Tasks whose claims this end released (T15648). */
   claimsReleased?: string[];

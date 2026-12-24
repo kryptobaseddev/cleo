@@ -494,6 +494,43 @@ describe('Orchestrate Engine', () => {
       expect(details.steps.spawn.status).toBe('skipped');
     });
 
+    it('passes an unconfirmed end through as unknown, with the step to resume at (T15648)', async () => {
+      const started = await sessionStart(TEST_ROOT, { scope: 'epic:T100', name: 'unconfirmed' });
+      const sessionId = started.success ? started.data.id : '';
+      const result = await orchestrateHandoff(
+        { taskId: 'T102', protocolType: 'implementation', noWorktree: true },
+        {
+          sessionStatus,
+          sessionContextInject,
+          sessionEnd: async () => ({
+            success: false,
+            error: {
+              code: 'E_INTERNAL',
+              message: 'Session end failed at commit.verify',
+              details: { sessionId, failedStep: 'commit.verify', ended: 'unknown' },
+            },
+          }),
+        },
+        TEST_ROOT,
+      );
+
+      expect(result).toMatchObject({
+        success: false,
+        error: {
+          details: {
+            failedStep: 'session.end',
+            activeSessionId: sessionId,
+            ended: 'unknown',
+            idempotency: { safeRetryFrom: 'session.show' },
+            steps: { spawn: { status: 'skipped' } },
+          },
+          fix: expect.stringMatching(
+            new RegExp(`cleo session show ${sessionId} .*cleo orchestrate spawn T102`),
+          ),
+        },
+      });
+    });
+
     it('should surface partial state when spawn step fails', async () => {
       const startResult = await sessionStart(TEST_ROOT, {
         scope: 'epic:T100',

@@ -268,6 +268,45 @@ describe('stopDispatch (T13796)', () => {
     }
   });
 
+  it('session-end exits 2 with a typed warning when the end is refused, else 0 silently (T15648)', async () => {
+    const spawned = vi.mocked(spawn);
+    const real = (await vi.importActual<typeof import('node:child_process')>('node:child_process'))
+      .spawn;
+    const { runHookCli } = await import('../hook-entry.js');
+    const end = async (script: string) => {
+      spawned.mockImplementationOnce((_command, _args, options) =>
+        real(process.execPath, ['-e', script], options),
+      );
+      const writeStderr = vi.fn();
+      const code = await runHookCli(['session-end', '--provider', 'claude-code'], {
+        env: {},
+        cwd: process.cwd(),
+        readStdin: async () => '',
+        writeStdout: vi.fn(),
+        writeStderr,
+      });
+      return { code, stderr: writeStderr.mock.calls.join('') };
+    };
+    const error = {
+      message: 'Session end failed at mail.release: lead was not released',
+      fix: "Rerun 'cleo session end --session ses_1'",
+      details: { failedStep: 'mail.release', ended: false },
+    };
+    const answer = JSON.stringify(JSON.stringify({ success: false, error }));
+    const refused = await end(`console.log(${answer}); process.exitCode = 1`);
+    expect(refused.code).toBe(2);
+    expect(refused.stderr).toContain(`E_SESSION_NOT_ENDED: ${error.message}`);
+    expect(refused.stderr).toContain('still active and keeps its claims');
+    expect(refused.stderr).toContain(error.fix);
+    // A crash prints no answer: still never silent.
+    expect(await end('process.exit(3)')).toMatchObject({
+      code: 2,
+      stderr: expect.stringContaining('E_SESSION_NOT_ENDED: the CLEO session may still be active'),
+    });
+    expect(await end('')).toEqual({ code: 0, stderr: '' });
+    expect(await end(`process.exit(${ExitCode.SESSION_UNBOUND})`)).toEqual({ code: 0, stderr: '' });
+  });
+
   it('keeps the ask-enforce opt-out: heavy-command mode off (env or config) skips it', async () => {
     const config = (mode: string | undefined) => async () => mode;
     expect(

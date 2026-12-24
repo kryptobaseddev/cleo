@@ -80,6 +80,7 @@ import {
   suspendSession,
   switchSession,
 } from '../sessions/index.js';
+import type { SessionMailboxClaim } from '../sessions/session-end-release.js';
 import { generateSessionId } from '../sessions/session-id.js';
 import { appendSessionJournalEntry } from '../sessions/session-journal.js';
 import type { TerminalKeyKind } from '../sessions/terminal-identity.js';
@@ -1026,7 +1027,12 @@ export async function sessionEnd(
 interface SavedSessionEnd {
   /** The instructions as given, so a rerun with none keeps them. */
   inputs: SessionEndInputs;
-  debrief: DebriefData;
+  /** Absent when the end was interrupted before the debrief was computed. */
+  debrief?: DebriefData;
+  /** Mailboxes whose release was started, for a rerun to prove free. */
+  mailboxes?: readonly SessionMailboxClaim[];
+  /** Epoch of the project office seat when the end began; a later claim is not this session's. */
+  seatEpoch?: number;
 }
 
 /** The instructions one end carries to the next session. */
@@ -1050,11 +1056,13 @@ function endFailureCause(err: unknown): string {
 }
 
 /**
- * End one resolved, active session (T15648): prepare, save, verify the save,
- * release the mailbox and the seat, commit everything at once, verify the
- * commit. The releases live outside `cleo.db`, so they come first, with the
+ * End one resolved, active session (T15648): save the instructions, prepare
+ * the debrief, save it, verify the save, release the mailbox and the seat,
+ * commit everything at once, verify the commit. The instructions are committed
+ * first because only the caller has them; the debrief can be computed again.
+ * The releases live outside `cleo.db`, so they come before the commit, with the
  * content already saved: until the commit the session is honestly active, and
- * rerunning `cleo session end` skips what is already done.
+ * rerunning `cleo session end` skips what is already proven done.
  *
  * @returns `ended: true` only after the committed state was read back; any
  *   failed step is an error whose details name it.
@@ -1069,7 +1077,8 @@ async function endResolvedSession(
   const savedKey = `session_end:${sessionId}`;
   const warnings: string[] = [];
   const endedAt = new Date().toISOString();
-  let step: SessionEndStep = 'prepare';
+  let step: SessionEndStep = 'save';
+  let saved = false;
   let mailbox: SessionEndMailbox | undefined;
   let seatReleased: number | null = null;
   let debrief: DebriefData;
@@ -1086,8 +1095,8 @@ async function endResolvedSession(
     // An end given no instructions keeps the ones this session already saved:
     // in an end that was interrupted, or before it was resumed.
     let kept: HandoffData | null = null;
+    const interrupted = await accessor.getMetaValue<SavedSessionEnd>(savedKey);
     if (!hasEndInputs(inputs)) {
-      const interrupted = await accessor.getMetaValue<SavedSessionEnd>(savedKey);
       kept = interrupted ? null : readSessionHandoff(session);
       inputs = interrupted?.inputs ?? {
         note: kept?.note ?? undefined,
@@ -1096,8 +1105,26 @@ async function endResolvedSession(
       };
       if (hasEndInputs(inputs)) {
         warnings.push('No new instructions were given; kept the ones this session saved before.');
+      } else {
+        // A kill before the first save leaves no trace, so say what is missing.
+        warnings.push(
+          `This session ended without a note. If an earlier end was killed before it saved one, that note is lost: run 'cleo session resume ${sessionId}', then end again with --note.`,
+        );
       }
     }
+    const save = async (next: SavedSessionEnd): Promise<void> => {
+      await accessor.setMetaValue(savedKey, next);
+    };
+    const mailboxes = interrupted?.mailboxes;
+    let seatEpoch = interrupted?.seatEpoch ?? null;
+    /** What a rerun needs to prove or fence the releases. */
+    const releases = () => ({
+      ...(mailboxes && { mailboxes }),
+      ...(seatEpoch !== null && { seatEpoch }),
+    });
+    await save({ inputs, ...releases() });
+    saved = true;
+    step = 'prepare';
     debrief = await computeDebrief(projectRoot, {
       sessionId,
       ...inputs,
@@ -1124,27 +1151,32 @@ async function endResolvedSession(
       warnings.push(`Jobs to re-arm could not be listed: ${endFailureCause(err)}`);
     }
 
+    const { readSessionSeat, releaseSessionMailbox, releaseSessionSeat } = await import(
+      '../sessions/session-end-release.js'
+    );
+    const seatAgent = session.agentHandle ?? session.agentIdentifier;
+    step = 'seat.release';
+    seatEpoch ??= await readSessionSeat(projectRoot, seatAgent);
+
     step = 'save';
-    const saved: SavedSessionEnd = { inputs, debrief };
-    await accessor.setMetaValue(savedKey, saved);
+    const content = { inputs, debrief };
+    const complete: SavedSessionEnd = { ...content, ...releases() };
+    await save(complete);
     step = 'save.verify';
-    if (readSessionEnd(sessionId, savedKey, projectRoot).savedJson !== JSON.stringify(saved)) {
+    if (readSessionEnd(sessionId, savedKey, projectRoot).savedJson !== JSON.stringify(complete)) {
       // @sync-invariant none:local-only the saved copy is a machine-local meta row
       throw new CleoError(ExitCode.GENERAL_ERROR, 'the saved handoff did not read back the same', {
         fix: `cleo session end --session ${sessionId}`,
       });
     }
 
-    const { releaseSessionMailbox, releaseSessionSeat } = await import(
-      '../sessions/session-end-release.js'
-    );
     step = 'mail.release';
-    mailbox = await releaseSessionMailbox(projectRoot, sessionId);
+    mailbox = await releaseSessionMailbox(projectRoot, session, {
+      pending: mailboxes,
+      save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
+    });
     step = 'seat.release';
-    seatReleased = await releaseSessionSeat(
-      projectRoot,
-      session.agentHandle ?? session.agentIdentifier,
-    );
+    seatReleased = await releaseSessionSeat(projectRoot, seatAgent, seatEpoch);
 
     step = 'commit';
     committed = await accessor.transaction(() =>
@@ -1198,7 +1230,8 @@ async function endResolvedSession(
           failedStep: step,
           // A failed read after the commit proves neither outcome.
           ended: step === 'commit.verify' ? 'unknown' : false,
-          saved: !['prepare', 'save', 'save.verify'].includes(step),
+          // The instructions are committed, so a rerun keeps them.
+          saved,
           ...(mailbox && { mailbox }),
           ...(seatReleased !== null && { seatReleased }),
         },

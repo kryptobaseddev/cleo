@@ -49,10 +49,13 @@ export interface HandoffFailureDetails {
   failedStep: 'session.context.inject' | 'session.end' | 'orchestrate.spawn';
   activeSessionId: string | null;
   endedSessionId: string | null;
+  /** `unknown` when `session.end` could not confirm its commit: read the session before retrying (T15648). */
+  ended?: 'unknown';
   idempotency: {
     key: string | null;
     policy: 'non-idempotent';
-    safeRetryFrom: 'start' | 'orchestrate.spawn';
+    /** `session.show`: read the session first; its status decides which step to resume. */
+    safeRetryFrom: 'start' | 'session.show' | 'orchestrate.spawn';
     reason: string;
   };
   steps: HandoffState;
@@ -150,7 +153,7 @@ export async function orchestrateHandoff(
   const idempotency = {
     key: params.idempotencyKey ?? null,
     policy: 'non-idempotent' as const,
-    safeRetryFrom: 'start' as 'start' | 'orchestrate.spawn',
+    safeRetryFrom: 'start' as HandoffFailureDetails['idempotency']['safeRetryFrom'],
     reason:
       'session.end and orchestrate.spawn mutate state and may be executed independently on retry',
   };
@@ -246,6 +249,26 @@ export async function orchestrateHandoff(
     steps.sessionEnd.message = endResult.error?.message;
     steps.spawn.status = 'skipped';
     steps.spawn.message = 'Blocked by session.end failure';
+    const detail = endResult.error?.details;
+    if (detail && typeof detail === 'object' && 'ended' in detail && detail.ended === 'unknown') {
+      // The commit may have landed, so a retry from the start could be refused or end another session.
+      idempotency.safeRetryFrom = 'session.show';
+      return engineError(
+        endResult.error?.code ?? 'E_GENERAL',
+        endResult.error?.message ?? 'Could not confirm that the predecessor session ended',
+        {
+          details: {
+            failedStep: 'session.end',
+            activeSessionId,
+            endedSessionId,
+            ended: 'unknown',
+            idempotency,
+            steps,
+          } satisfies HandoffFailureDetails,
+          fix: `Run 'cleo session show ${activeSessionId} --include debrief'. If its status is ended, resume at step 3: 'cleo orchestrate spawn ${params.taskId}'. If it is active, rerun the handoff.`,
+        },
+      );
+    }
     return failWithStep(
       endResult.error?.code ?? 'E_GENERAL',
       endResult.error?.message ?? 'Failed to end predecessor session',

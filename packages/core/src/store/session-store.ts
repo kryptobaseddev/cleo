@@ -10,9 +10,11 @@
  * @task T1609 insertHandoffEntry — write-once INSERT path for handoff data
  */
 
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import type { DataAccessor, Session, SessionLoadFilter } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { boundedExecOptions } from '@cleocode/paths';
 import { and, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, notLike, or } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
@@ -33,7 +35,6 @@ import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
-import { getDbSyncConstructor } from './sqlite-native.js';
 import { taskClaimLeaseMs } from './task-claim.js';
 import * as schema from './tasks-schema.js';
 import { runHeartbeatWrite } from './with-retry.js';
@@ -514,16 +515,33 @@ export interface SessionEndOnDisk {
   claims: number;
   /** The content saved before the end, as raw JSON. */
   savedJson: string | null;
+  /** Process that read this; never the one that wrote it. */
+  readerPid: number;
 }
 
+/** What {@link readSessionEnd} runs in its own process: argv is database, session id, saved key. */
+const READ_SESSION_END = `
+const { DatabaseSync } = require('node:sqlite');
+const [path, sessionId, savedKey] = process.argv.slice(1);
+const db = new DatabaseSync(path, { readOnly: true });
+const row = db.prepare(\`SELECT s.status AS status, s.handoff_json AS handoffJson, s.debrief_json AS debriefJson,
+  (SELECT count(*) FROM main.tasks_tasks t WHERE t.claimed_by_session = s.id) AS claims,
+  (SELECT m.value FROM main.tasks_schema_meta m WHERE m.key = ?) AS savedJson
+  FROM main.tasks_sessions s WHERE s.id = ?\`).get(savedKey, sessionId);
+db.close();
+process.stdout.write(JSON.stringify({ ...row, readerPid: process.pid }));
+`;
+
 /**
- * Read a session's end back over a NEW read-only connection (T15648), so the
- * answer is what any other process would read, never this connection's view.
+ * Read a session's end back in a FRESH process (T15648), so the answer is what
+ * a successor will read: committed state only, with nothing shared with the
+ * process that wrote it.
  *
  * @param sessionId - The session.
  * @param savedKey - `tasks_schema_meta` key of the content saved before the end.
  * @param cwd - Project root.
  * @returns The committed state.
+ * @throws When the reader fails or the session has no row.
  * @task T15648
  */
 export function readSessionEnd(
@@ -532,28 +550,27 @@ export function readSessionEnd(
   cwd?: string,
 ): SessionEndOnDisk {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  const DatabaseSync = getDbSyncConstructor();
-  const native = new DatabaseSync(getDbPath(scope.worktreeRoot), { readOnly: true });
-  try {
-    const row = native
-      .prepare(
-        `SELECT s.status AS status, s.handoff_json AS handoff, s.debrief_json AS debrief,
-                (SELECT count(*) FROM main.tasks_tasks t WHERE t.claimed_by_session = s.id) AS claims,
-                (SELECT m.value FROM main.tasks_schema_meta m WHERE m.key = ?) AS saved
-           FROM main.tasks_sessions s WHERE s.id = ?`,
-      )
-      .get(savedKey, sessionId);
-    const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
-    return {
-      status: text(row?.['status']),
-      handoffJson: text(row?.['handoff']),
-      debriefJson: text(row?.['debrief']),
-      claims: Number(row?.['claims'] ?? 0),
-      savedJson: text(row?.['saved']),
-    };
-  } finally {
-    native.close();
-  }
+  const out = execFileSync(
+    process.execPath,
+    ['-e', READ_SESSION_END, getDbPath(scope.worktreeRoot), sessionId, savedKey],
+    boundedExecOptions({
+      encoding: 'utf8',
+      timeout: 30_000,
+      maxBuffer: 256 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      // A clean environment: no NODE_OPTIONS preload of the caller runs in the reader.
+      env: { PATH: process.env['PATH'], SystemRoot: process.env['SystemRoot'] },
+    }),
+  );
+  const row: Partial<SessionEndOnDisk> = JSON.parse(out);
+  return {
+    status: row.status ?? null,
+    handoffJson: row.handoffJson ?? null,
+    debriefJson: row.debriefJson ?? null,
+    claims: row.claims ?? 0,
+    savedJson: row.savedJson ?? null,
+    readerPid: row.readerPid ?? process.pid,
+  };
 }
 
 /**
@@ -574,6 +591,29 @@ export async function readProviderBinding(key: string, cwd?: string): Promise<st
       .where(eq(sessionTerminalBindings.bindingKey, key))
       .get();
     return row?.sessionId ?? null;
+  });
+}
+
+/**
+ * Every terminal key recorded to a session (T15648).
+ *
+ * @param sessionId - The session.
+ * @param cwd - Project root.
+ * @returns The keys and their kinds.
+ * @task T15648
+ */
+export async function listSessionBindings(
+  sessionId: string,
+  cwd?: string,
+): Promise<{ key: string; kind: string }[]> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const db = await getDb(scope.worktreeRoot);
+    return db
+      .select({ key: sessionTerminalBindings.bindingKey, kind: sessionTerminalBindings.keyKind })
+      .from(sessionTerminalBindings)
+      .where(eq(sessionTerminalBindings.sessionId, sessionId))
+      .all();
   });
 }
 
