@@ -466,8 +466,8 @@ async function readCheckpointSource(
       source.digest(saved) === parsed.data.queueDigest
     )
       return engineSuccess(saved);
-    // @sync-invariant none:local-only Stale evidence is never a current action.
     return {
+      // @sync-invariant none:local-only Stale evidence is never a current action.
       ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Task checkpoint source changed.', {
         fix: 'Recheck the target, claim and queue.',
       }),
@@ -499,8 +499,8 @@ async function readCheckpointSource(
         ? engineSuccess(saved)
         : { ...engineSuccess(saved), unboundQueue: queue };
     }
-    // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
     return {
+      // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
       ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Checkpoint source changed.', {
         fix: 'Recheck the queue and PR link before saving a new action.',
       }),
@@ -518,8 +518,8 @@ async function readCheckpointSource(
     matches[0]?.receiptId !== saved.receiptId ||
     matches[0].head !== saved.revisionSha
   )
-    // @sync-invariant none:local-only Conflicting evidence disables the passive view only.
     return {
+      // @sync-invariant none:local-only Conflicting evidence disables the passive view only.
       ...engineError<ResumeLeadCheckpoint>('E_VALIDATION', 'Handoff mismatch.', {
         fix: 'Reconcile sources, PR head and receipt.',
       }),
