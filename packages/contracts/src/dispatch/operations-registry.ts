@@ -1275,7 +1275,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.',
+          'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.',
       },
       {
         name: 'workers',

@@ -101,6 +101,10 @@ const board = observation.extend({
       }),
     )
     .optional(),
+  refreshCursor: z
+    .string()
+    .regex(/^refresh\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/)
+    .optional(),
   recheckCursor: z
     .string()
     .regex(/^lead\.[A-Za-z0-9_-]{43}$/)
@@ -136,7 +140,7 @@ export async function readLeadStartup(cwd: string) {
 }
 
 function projectEvidence(value: Board) {
-  const { recheckCursor, ...data } = value;
+  const { recheckCursor, refreshCursor: _refreshCursor, ...data } = value;
   const incomplete: string[] = [];
   if (data.anchors !== 'valid') incomplete.push('anchors');
   if (data.source !== 'resolved') incomplete.push('source');
@@ -186,7 +190,8 @@ function projectEvidence(value: Board) {
 /**
  * Create one reader per host session. Supply the CLI or MCP session.board transport
  * returning the unwrapped LAFS envelope. The same project and options are required
- * for every cursor check. A stale cursor costs one fresh read. On other failures
+ * for every cursor check. Use an advertised refresh cursor to receive a replacement
+ * on drift. Legacy stale cursors cost one fresh read. On other failures
  * the previous snapshot is discarded and the model receives no historical fallback.
  * No read establishes the caller's authority or authorizes an action.
  * @task T15596
@@ -208,12 +213,25 @@ export function createLeadStartup(read: ReadBoard) {
       let value: Board | undefined;
       if (previous?.recheckCursor) {
         const reply = response.parse(
-          await read(projectRoot, { ...query, cursor: previous.recheckCursor }),
+          await read(projectRoot, {
+            ...query,
+            cursor: previous.refreshCursor ?? previous.recheckCursor,
+          }),
         );
         if (reply.success) {
-          const { unchanged: _, ...fresh } = checked.parse(reply.data);
-          value = { ...previous, ...fresh };
-        } else if ((reply.error.codeName ?? reply.error.code) !== 'E_CURSOR_STALE')
+          const check = checked.safeParse(reply.data);
+          if (check.success) {
+            const { unchanged: _, ...fresh } = check.data;
+            value = { ...previous, ...fresh };
+          } else if (previous.refreshCursor) {
+            // Replace the entire snapshot. No old note, hold or cursor can
+            // cross into the new evidence, even if it is a refusal.
+            value = board.parse(reply.data);
+          } else return unavailable;
+        } else if (
+          previous.refreshCursor ||
+          (reply.error.codeName ?? reply.error.code) !== 'E_CURSOR_STALE'
+        )
           return unavailable;
       }
       if (!value) {

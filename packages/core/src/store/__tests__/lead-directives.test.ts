@@ -644,6 +644,7 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
       '- [ ] STOP c',
     ]);
     expect(sessionHolds(null, ['HOLD the tag', 'Waiting on CI'])).toEqual(['HOLD the tag']);
+    expect(sessionHolds('Stop hook fixed.\n\nDone. Stop the server.')).toEqual([]);
     // One detector: what counts as a hold is tested with it, never decided here.
     for (const text of [
       '[STOP] now',
