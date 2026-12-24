@@ -24,6 +24,9 @@ import { join } from 'node:path';
 import type { HeavyCommandPlan, ShellToolInput } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const recordWait = vi.hoisted(()=>vi.fn(async ()=>true));
+vi.mock('@cleocode/core/sessions/owner-wait.js',()=>({recordOwnerWait:recordWait}));
+
 const pressure = vi.hoisted(() => ({ line: null as string | null }));
 vi.mock('@cleocode/core/resources/heavy-command.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('@cleocode/core/resources/heavy-command.js')>();
@@ -566,6 +569,23 @@ describe('runHookCli', () => {
     };
     return { io, out, err };
   };
+
+  it.each([
+    ['PreToolUse','pending'],['PostToolUse','returned'],['PostToolUseFailure','interrupted'],['PermissionDenied','failed']
+  ])('T15699 observes %s silently and never retains the owner payload', async (hook_event_name,phase)=>{
+    recordWait.mockClear();
+    const event={hook_event_name,tool_name:'AskUserQuestion',tool_use_id:'toolu_1',session_id:'fixture',tool_input:{questions:['PRIVATE']},tool_response:{answers:'PRIVATE'},is_interrupt:hook_event_name==='PostToolUseFailure'};
+    const ctx=capture(JSON.stringify(event),{CLAUDE_CODE_SESSION_ID:'fixture'});
+    expect(await runHookCli(['ask-enforce','--provider','claude-code'],ctx.io)).toBe(0);
+    expect(recordWait).toHaveBeenCalledWith(dir,ctx.io.env,{provider:'claude-code',callId:'toolu_1',phase});
+    expect([ctx.out,ctx.err]).toEqual([[],[]]);
+    for(const override of [{session_id:'other'},{tool_name:'Read'},{agent_id:'child'},{tool_use_id:null}]) {
+      const c=capture(JSON.stringify({...event,...override}),{CLAUDE_CODE_SESSION_ID:'fixture'});
+      expect(await runHookCli(['ask-enforce'],c.io)).toBe(0);
+      expect([c.out,c.err]).toEqual([[],[]]);
+    }
+    expect(recordWait).toHaveBeenCalledTimes(1);
+  });
 
   it('rejects an unknown hook or provider with exit 1', async () => {
     const a = capture('');

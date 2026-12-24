@@ -1,0 +1,89 @@
+/**
+ * Provider tool lifecycle evidence for a bound session. An invocation is not
+ * a decision. The reader supplies the confirmed lead session, never a task
+ * owner, the latest worker, a free-text agent name or a prompt transcript.
+ * @task T15699
+ */
+import { hash } from 'node:crypto';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
+import { z } from 'zod';
+import { getProjectRoot } from '../paths.js';
+import { getTaskAccessor } from '../store/data-accessor.js';
+import { getSession, resolveBoundSession } from '../store/session-store.js';
+import { isSpawnedWorkerSession } from './retire-worker-session.js';
+
+const phase = z.enum(['pending','returned','interrupted','failed']);
+const provider = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
+const call = z.object({
+  provider,
+  id: z.string().regex(/^[a-f0-9]{64}$/),
+  phase,
+  generation: z.number().int().nonnegative(),
+  at: z.string().datetime(),
+}).strict();
+const entries = z.array(call);
+
+function waitKey(projectId: string, sessionId: string) {
+  return 'owner_wait:' + hash('sha256', JSON.stringify([projectId, sessionId]));
+}
+
+/**
+ * Record only the provider, a stable opaque correlation ID, lifecycle and time.
+ * An end event can arrive before its start. Keep its marker so late starts and
+ * repeated hook delivery cannot reopen the question or reset its age.
+ */
+export async function recordOwnerWait(
+  cwd: string,
+  env: Readonly<Record<string, string | undefined>>,
+  event: { provider: string; callId: string; phase: z.infer<typeof phase> },
+) {
+  if (!provider.safeParse(event.provider).success || !phase.safeParse(event.phase).success ||
+    !event.callId.trim() || event.callId.length>256 || env.CLEO_AGENT_ROLE==='worker') return false;
+  const root=getProjectRoot(cwd);
+  const projectId=readDeclaredProjectIdentity(root)?.projectId;
+  if (!projectId) return false;
+  const bound=await resolveBoundSession(root,env,{readOnly:true});
+  const session=bound?.session;
+  if (!session || session.status!=='active' || session.parentSessionId || isSpawnedWorkerSession(session) ||
+    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID!==session.id)) return false;
+
+  const generation=session.resumeCount??0;
+  const accessor=await getTaskAccessor(root);
+  const key=waitKey(projectId,session.id);
+  const id=hash('sha256',JSON.stringify([event.provider,event.callId]));
+  return accessor.transaction(async tx=>{
+    const previous=entries.safeParse((await accessor.getMetaValue<unknown>(key))??[]);
+    if(!previous.success) return false;
+    const items=previous.data;
+    const existing=items.find(row=>row.id===id);
+    if(existing && (existing.phase!=='pending' || event.phase==='pending')) return false;
+    // Explicit projection. Never spread a provider payload into the store.
+    const row={provider:event.provider,id,phase:event.phase,generation,at:new Date().toISOString()};
+    if(existing) items.splice(items.indexOf(existing),1);
+    items.push(row);
+    // This is session-local observation metadata. It confers no authority.
+    await tx.setMetaValue(key,items);
+    return true;
+  });
+}
+
+/** Read a bounded summary from the exact selected seat. Absence is unknown. */
+export async function readOwnerWait(root:string, sessionId:string | null) {
+  const unknown={state:'unknown'} as const;
+  if(!sessionId) return unknown;
+  const projectId=readDeclaredProjectIdentity(root)?.projectId;
+  if(!projectId) return unknown;
+  const session=await getSession(sessionId,root);
+  if(!session) return unknown;
+  const accessor=await getTaskAccessor(root);
+  const found=entries.safeParse(await accessor.getMetaValue<unknown>(waitKey(projectId,sessionId)));
+  if(!found.success) return unknown;
+  const pending=found.data.filter(row=>row.phase==='pending' && row.generation===(session.resumeCount??0));
+  const current=pending[0]??found.data.at(-1);
+  if(!current) return unknown;
+  const {provider,at,phase}=current;
+  const source={provider,sessionId};
+  if(phase!=='pending') return {...source,state:phase,at};
+  if(session.status!=='active' || current.generation!==(session.resumeCount??0)) return {...source,state:'interrupted' as const,since:at};
+  return {...source,state:'pending' as const,since:at,count:pending.length};
+}
