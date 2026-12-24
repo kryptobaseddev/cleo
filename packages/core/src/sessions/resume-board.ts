@@ -1167,7 +1167,34 @@ export async function readResumeLead(
           fix: 'Refresh PR and lead notes.',
         },
       );
-      return incomplete();
+      const refused = incomplete();
+      if (task || result.actionPrStatus !== 'merged' || prCheck.state !== 'live') return refused;
+
+      // Preserve the refusal and null cursor. A remaining link can guide inspection,
+      // never inherit the merged action, its CI state or its permissions.
+      const { remainingLeadHeads } = await import('./resume-lead.js');
+      const heads = await remainingLeadHeads(projectRoot, continuation, notes, a.sha256, live);
+      const only = heads.length === 1 ? heads[0] : undefined;
+      const next =
+        only && 'linkedRoot' in only && only.linkedRoot
+          ? `Review holds, then inspect #${only.number} on ${only.linkedRoot}.`
+          : 'Review holds and the live queue. No successor selected.';
+      const remaining = {
+        ...refused,
+        leadTransfer: { ...refused.leadTransfer, next },
+        prCheck: { ...prCheck, headsOmitted: undefined },
+        openPrHeads: heads,
+        historicalBlockers: saved.blockers,
+      };
+      if (fits(remaining)) return remaining;
+      const terse = { ...remaining, roots: roots.map((row) => ({ ...row, title: undefined })) };
+      if (fits(terse)) return terse;
+      // The complete original note already includes every blocker. Do not
+      // omit a live head to repeat blockers or add optional link annotations.
+      const listed = { ...terse, historicalBlockers: undefined };
+      if (fits(listed)) return listed;
+      const bare = { ...listed, leadTransfer: refused.leadTransfer, openPrHeads: live.nodes };
+      return fits(bare) ? bare : refused;
     }
     // The target can still be open after another PR merged or changed.
     // Preserve the live heads and pinned sources for reconciliation.

@@ -3,7 +3,7 @@
  * @task T15426
  */
 import { hash } from 'node:crypto';
-import type { TasksUpdateQueryParams } from '@cleocode/contracts';
+import type { TaskPrLink, TasksUpdateQueryParams } from '@cleocode/contracts';
 import {
   type EngineResult,
   engineError,
@@ -145,11 +145,14 @@ async function linkedSource(
   pr: number,
   manifest: string,
   refuse?: (reason: string) => never,
+  receipts?: readonly TaskPrLink[],
 ) {
   const ids = [...notes.keys()].filter((id) => id !== continuation);
   if (!ids.length) return refuse?.('No separate open root is declared.');
   const { latestPrLinks } = await import('../tasks/pr-link.js');
-  const links = (await latestPrLinks(projectRoot, ids)).filter((row) => row.prNumber === pr);
+  const links = (receipts ?? (await latestPrLinks(projectRoot, ids))).filter(
+    (row) => row.prNumber === pr,
+  );
   const [link] = links;
   if (!link) {
     // Only a rejected write needs this diagnostic. Never authorize from a child
@@ -213,6 +216,42 @@ async function linkedSource(
       ]),
     ciState: link.ciState,
   };
+}
+
+/**
+ * Annotate the complete live set after a merge. A link is evidence for inspection
+ * only. Reuse the checkpoint's root and receipt checks with one shared read.
+ */
+export async function remainingLeadHeads(
+  projectRoot: string,
+  continuation: string,
+  notes: ReadonlyMap<string, string>,
+  manifest: string,
+  live: NonNullable<Awaited<ReturnType<typeof readLeadPrHeads>>>,
+) {
+  const ids = [...notes.keys()].filter((id) => id !== continuation);
+  if (!ids.length || !live.nodes.length || compareLeadQueue(notes, live) === 'differs')
+    return live.nodes;
+  const { latestPrLinks } = await import('../tasks/pr-link.js');
+  const receipts = await latestPrLinks(projectRoot, ids);
+  return Promise.all(
+    live.nodes.map(async (head) => {
+      const source = await linkedSource(
+        projectRoot,
+        continuation,
+        notes,
+        head.number,
+        manifest,
+        undefined,
+        receipts,
+      );
+      const linkedRoot =
+        source?.identity.revisionSha === head.headRefOid
+          ? source.identity.sourceTaskIds[1]
+          : undefined;
+      return { ...head, linkedRoot };
+    }),
+  );
 }
 
 function targetFix(pr?: number) {
