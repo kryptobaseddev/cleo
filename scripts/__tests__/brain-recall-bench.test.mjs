@@ -3,10 +3,10 @@
  * drives real agents and is run by hand; these keep its scoring honest and
  * its control near 0: no answer can be reached without the seeded memory.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   attributeSources,
   buildPrompt,
@@ -18,9 +18,132 @@ import {
   isolationCheck,
   parseAnswers,
   questionsFor,
+  restoreInto,
+  runRecallBenchmark,
   scoreAnswers,
   summarizeRuns,
+  writeCleoShim,
 } from '../bench/brain-recall.mjs';
+
+describe.skipIf(process.platform === 'win32')('BRAIN staging cleanup (T15620)', () => {
+  it.each(['backup', 'staging'])('removes its automatic copy on %s failure', async (phase) => {
+    const root = mkdtempSync(join(tmpdir(), 'recall-auto-'));
+    try {
+      // Nothing in PATH except the stub. No provider or installed CLI runs.
+      vi.stubEnv('TMPDIR', root);
+      vi.stubEnv('PATH', root);
+      writeFileSync(
+        join(root, 'cleo'),
+        `#!/bin/sh
+set -eu
+test "$1 $2 $3" = "backup add --destination"
+/bin/mkdir -p "$4"
+printf backup > "$4/cleo.db.snapshot-1"
+exit ${phase === 'backup' ? 1 : 0}
+`,
+        { mode: 0o755 },
+      );
+      const result = runRecallBenchmark({
+        cli: root,
+        providers: [],
+        variants: [],
+        keep: false,
+        space: () => ({ bavail: 1, bsize: 1 }),
+      });
+      if (phase === 'backup') await expect(result).rejects.toThrow('cleo backup add failed');
+      else
+        await expect(result).rejects.toMatchObject({
+          code: 'E_SANDBOX_DISK_SPACE',
+          phase: 'before-copy',
+          databaseBytes: 6,
+        });
+      expect(readdirSync(root)).toEqual(['cleo']);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves a caller-provided snapshot in place on refusal', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'recall-existing-'));
+    try {
+      vi.stubEnv('TMPDIR', root);
+      const snapshot = join(root, 'source');
+      mkdirSync(snapshot);
+      writeFileSync(join(snapshot, 'cleo.db.snapshot-1'), 'existing');
+      await expect(
+        runRecallBenchmark({
+          cli: root,
+          snapshot,
+          providers: [],
+          variants: [],
+          keep: false,
+          space: () => ({ bavail: 0, bsize: 1 }),
+        }),
+      ).rejects.toMatchObject({ code: 'E_SANDBOX_DISK_SPACE', phase: 'before-copy' });
+      expect(readdirSync(snapshot)).toEqual(['cleo.db.snapshot-1']);
+      expect(readdirSync(root)).toEqual(['source']);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    'before-export',
+    'before-import',
+    'import',
+  ])('cleans restore staging on %s failure', (phase) => {
+    const root = mkdtempSync(join(tmpdir(), 'recall-restore-'));
+    try {
+      vi.stubEnv('TMPDIR', root);
+      const project = join(root, 'project');
+      mkdirSync(project);
+      const calls = [];
+      const sandbox = {
+        root,
+        project,
+        home: join(root, 'home'),
+        copyBytes: 128,
+        checkSpace: (step, bytes) => {
+          calls.push([step, bytes]);
+          if (step === phase) throw new Error('no space');
+        },
+      };
+      const bin = writeCleoShim(sandbox, root);
+      writeFileSync(
+        join(bin, 'cleo.js'),
+        `
+        const fs=require('node:fs');
+        if(process.argv[3]==='export'){
+          fs.writeFileSync(process.argv.at(-1),'bundle');
+        } else {
+          fs.writeFileSync('partial','unpacked');
+          process.exit(1);
+        }
+      `,
+      );
+      expect(() => restoreInto(sandbox, bin, root)).toThrow(
+        phase === 'import' ? 'backup import failed' : 'no space',
+      );
+      expect(calls).toEqual(
+        [
+          ['before-export', 384],
+          ['before-import', 256],
+        ].slice(0, phase === 'before-export' ? 1 : 2),
+      );
+      expect(
+        readdirSync(root).filter(
+          (n) => n.startsWith('cleo-brain-restore-') || n.endsWith('.tar.gz'),
+        ),
+      ).toEqual([]);
+      expect(readdirSync(project)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 const QS = [
   { id: 'a', q: 'port now?', expect: '7419' },

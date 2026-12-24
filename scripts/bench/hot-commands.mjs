@@ -495,7 +495,7 @@ function populateSandbox(root, snapshot, projectDb, blobs, realHome, repoRoot, o
   const pathsRewritten = globalDb
     ? fenceGlobalPaths(globalCopy, readProjectId(dotCleo), { root, project, home, realHome })
     : 0;
-  return { root, home, project, blobsCopied, pathsRewritten, checkSpace };
+  return { root, home, project, blobsCopied, pathsRewritten, copyBytes, checkSpace };
 }
 
 /**

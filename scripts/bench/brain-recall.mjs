@@ -69,6 +69,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -588,68 +589,80 @@ export async function crashBurst(sandbox, bin, kills, scenario) {
 /**
  * The restore variant: export the copy as a bundle and import it into a new
  * empty sandbox.
- * @param {{ root: string, project: string }} sandbox
+ * @param {ReturnType<typeof buildSandbox>} sandbox
  * @param {string} bin
  * @param {string} cli
  */
 export function restoreInto(sandbox, bin, cli) {
   const bundle = join(sandbox.root, 'brain-bench.cleobundle.tar.gz');
-  const t0 = performance.now();
-  const ex = cleo(
-    sandbox,
-    bin,
-    ['backup', 'export', 'brain-bench', '--scope', 'all', '--out', bundle],
-    { timeout: 1_800_000 },
-  );
-  const exportMs = performance.now() - t0;
-  if (ex.status !== 0 || !existsSync(bundle))
-    throw new Error('backup export failed: ' + (ex.stdout + ex.stderr).slice(0, 800));
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-brain-restore-')));
-  const target = { root, home: join(root, 'home'), project: join(root, 'project') };
-  mkdirSync(target.home, { recursive: true });
-  mkdirSync(join(root, 'tmp'), { recursive: true });
-  spawnSync('git', ['init', '-q', target.project]);
-  spawnSync('git', [
-    '-C',
-    target.project,
-    '-c',
-    'user.name=bench',
-    '-c',
-    'user.email=bench@localhost',
-    'commit',
-    '-q',
-    '--allow-empty',
-    '-m',
-    'bench',
-  ]);
-  const tbin = writeCleoShim(target, cli);
-  const t1 = performance.now();
-  const im = cleo(
-    target,
-    tbin,
-    [
-      'backup',
-      'import',
-      bundle,
-      '--force',
-      '--target',
+  // Budget the export, its unpacked contents and the imported copy. Check
+  // again after export because free space on the volume can change.
+  sandbox.checkSpace('before-export', 3 * sandbox.copyBytes);
+  let root;
+  try {
+    const t0 = performance.now();
+    const ex = cleo(
+      sandbox,
+      bin,
+      ['backup', 'export', 'brain-bench', '--scope', 'all', '--out', bundle],
+      { timeout: 1_800_000 },
+    );
+    const exportMs = performance.now() - t0;
+    if (ex.status !== 0 || !existsSync(bundle))
+      throw new Error('backup export failed: ' + (ex.stdout + ex.stderr).slice(0, 800));
+    sandbox.checkSpace('before-import', 2 * sandbox.copyBytes);
+    root = mkdtempSync(join(tmpdir(), 'cleo-brain-restore-'));
+    root = realpathSync(root);
+    const target = { root, home: join(root, 'home'), project: join(root, 'project') };
+    mkdirSync(target.home, { recursive: true });
+    mkdirSync(join(root, 'tmp'), { recursive: true });
+    spawnSync('git', ['init', '-q', target.project]);
+    spawnSync('git', [
+      '-C',
       target.project,
-      '--map',
-      sandbox.project + '=' + target.project,
-    ],
-    { timeout: 1_800_000 },
-  );
-  const importMs = performance.now() - t1;
-  if (im.status !== 0)
-    throw new Error('backup import failed: ' + (im.stdout + im.stderr).slice(0, 800));
-  return {
-    target,
-    bin: tbin,
-    exportMs: Math.round(exportMs),
-    importMs: Math.round(importMs),
-    bundleBytes:
-      Number(spawnSync('stat', ['-f', '%z', bundle], { encoding: 'utf8' }).stdout.trim()) || null,
-  };
+      '-c',
+      'user.name=bench',
+      '-c',
+      'user.email=bench@localhost',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'bench',
+    ]);
+    const tbin = writeCleoShim(target, cli);
+    const t1 = performance.now();
+    const im = cleo(
+      target,
+      tbin,
+      [
+        'backup',
+        'import',
+        bundle,
+        '--force',
+        '--target',
+        target.project,
+        '--map',
+        sandbox.project + '=' + target.project,
+      ],
+      { timeout: 1_800_000 },
+    );
+    const importMs = performance.now() - t1;
+    if (im.status !== 0)
+      throw new Error('backup import failed: ' + (im.stdout + im.stderr).slice(0, 800));
+    return {
+      target,
+      bin: tbin,
+      exportMs: Math.round(exportMs),
+      importMs: Math.round(importMs),
+      bundleBytes: statSync(bundle).size,
+    };
+  } catch (error) {
+    // The caller cannot remove a restore target it never received.
+    if (root) rmSync(root, { recursive: true, force: true });
+    rmSync(bundle, { force: true });
+    throw error;
+  }
 }
 
 /** JSON schema for the structured answer. */
@@ -1109,61 +1122,61 @@ export function summarizeRuns(results) {
 
 /**
  * Run the benchmark.
- * @param {{ snapshot: string, cli?: string, providers: string[], variants: string[], kills: number, repeats: number, claudeModel?: string, codexModel?: string, keep: boolean }} opts
+ * @param {{ snapshot?: string, space?: typeof import('node:fs').statfsSync, cli?: string, providers: string[], variants: string[], kills: number, repeats: number, claudeModel?: string, codexModel?: string, keep: boolean }} opts
  */
 export async function runRecallBenchmark(opts) {
   const cli = resolveCli(opts.cli);
   const roots = [];
-  let snapshot = opts.snapshot;
-  if (!snapshot) {
-    // The backup is taken by the installed cleo, never the CLI under test:
-    // a newer build could migrate the live store just by opening it.
-    snapshot = join(realpathSync(mkdtempSync(join(tmpdir(), 'cleo-brain-store-'))), 'store');
-    roots.push(dirname(snapshot));
-    process.stderr.write('  cleo backup add --destination ' + snapshot + ' --global\n');
-    const b = spawnSync(
-      'cleo',
-      [
-        'backup',
-        'add',
-        '--destination',
-        snapshot,
-        '--global',
-        '--note',
-        'brain-recall benchmark copy',
-      ],
-      { encoding: 'utf8', timeout: 1_800_000 },
-    );
-    if (b.status !== 0)
-      throw new Error(
-        'cleo backup add failed (exit ' + b.status + '): ' + (b.stdout + b.stderr).slice(0, 600),
-      );
-  }
-  const sandbox = buildSandbox(snapshot, undefined);
-  roots.push(sandbox.root);
-  const scenario = buildScenario(opts.seed);
-  const codexModel = opts.providers.includes('codex')
-    ? (opts.codexModel ?? resolveCodexModel())
-    : null;
-  const ask = { ...opts, scenario, codexModel };
-  const bin = writeCleoShim(sandbox, cli);
-  const report = {
-    timestamp: new Date().toISOString(),
-    scoring: 'exact-value-v1',
-    cli,
-    node: process.version,
-    snapshot: opts.snapshot ?? 'taken by this run (cleo backup add --global)',
-    seed: opts.seed,
-    values: scenario.values,
-    models: {
-      claude: opts.claudeModel ?? 'claude default (see results[].model)',
-      codex: codexModel,
-    },
-    providers: opts.providers,
-    variants: {},
-    results: [],
-  };
   try {
+    let snapshot = opts.snapshot;
+    if (!snapshot) {
+      // The backup is taken by the installed cleo, never the CLI under test:
+      // a newer build could migrate the live store just by opening it.
+      snapshot = join(realpathSync(mkdtempSync(join(tmpdir(), 'cleo-brain-store-'))), 'store');
+      roots.push(dirname(snapshot));
+      process.stderr.write('  cleo backup add --destination ' + snapshot + ' --global\n');
+      const b = spawnSync(
+        'cleo',
+        [
+          'backup',
+          'add',
+          '--destination',
+          snapshot,
+          '--global',
+          '--note',
+          'brain-recall benchmark copy',
+        ],
+        { encoding: 'utf8', timeout: 1_800_000 },
+      );
+      if (b.status !== 0)
+        throw new Error(
+          'cleo backup add failed (exit ' + b.status + '): ' + (b.stdout + b.stderr).slice(0, 600),
+        );
+    }
+    const sandbox = buildSandbox(snapshot, undefined, { space: opts.space });
+    roots.push(sandbox.root);
+    const scenario = buildScenario(opts.seed);
+    const codexModel = opts.providers.includes('codex')
+      ? (opts.codexModel ?? resolveCodexModel())
+      : null;
+    const ask = { ...opts, scenario, codexModel };
+    const bin = writeCleoShim(sandbox, cli);
+    const report = {
+      timestamp: new Date().toISOString(),
+      scoring: 'exact-value-v1',
+      cli,
+      node: process.version,
+      snapshot: opts.snapshot ?? 'taken by this run (cleo backup add --global)',
+      seed: opts.seed,
+      values: scenario.values,
+      models: {
+        claude: opts.claudeModel ?? 'claude default (see results[].model)',
+        codex: codexModel,
+      },
+      providers: opts.providers,
+      variants: {},
+      results: [],
+    };
     report.cleoVersion = cleo(sandbox, bin, ['--version']).json?.data?.version ?? null;
     report.agentVersions = Object.fromEntries(
       opts.providers.map((p) => [
@@ -1200,26 +1213,29 @@ export async function runRecallBenchmark(opts) {
       };
       report.results.push(...askAll(r.target, r.bin, 'restore', ask));
     }
+    report.summary = summarizeRuns(report.results);
+    report.controlCheck = checkRecallControl(report.results);
+    return report;
   } finally {
-    if (opts.logDir) {
-      mkdirSync(opts.logDir, { recursive: true });
+    try {
+      if (opts.logDir) {
+        mkdirSync(opts.logDir, { recursive: true });
+        for (const root of roots) {
+          const f = join(root, 'shim-calls.log');
+          if (existsSync(f))
+            writeFileSync(
+              join(opts.logDir, 'shim-calls-' + root.split('/').pop() + '.log'),
+              readFileSync(f, 'utf8'),
+            );
+        }
+      }
+    } finally {
       for (const root of roots) {
-        const f = join(root, 'shim-calls.log');
-        if (existsSync(f))
-          writeFileSync(
-            join(opts.logDir, 'shim-calls-' + root.split('/').pop() + '.log'),
-            readFileSync(f, 'utf8'),
-          );
+        if (!opts.keep) rmSync(root, { recursive: true, force: true });
+        else process.stderr.write('  sandbox kept: ' + root + '\n');
       }
     }
-    for (const root of roots) {
-      if (!opts.keep) rmSync(root, { recursive: true, force: true });
-      else process.stderr.write('  sandbox kept: ' + root + '\n');
-    }
   }
-  report.summary = summarizeRuns(report.results);
-  report.controlCheck = checkRecallControl(report.results);
-  return report;
 }
 
 /** A control run above this recall means the questions leak their answers. */
