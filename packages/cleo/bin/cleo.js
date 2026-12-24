@@ -137,6 +137,8 @@ const warmExitCode = warmClient ? await warmClient.tryWarmCli(args) : null;
 
 if (warmExitCode !== null) {
   process.exitCode = warmExitCode;
+} else if (args[0] === 'goal' && args[1] === 'status' && (await goalStatusAnswered())) {
+  // T15623: answered in this process, without the re-exec or the CLI bootstrap.
 } else if (
   args[0] === 'hook' &&
   (args[1] === 'heavy-command' ||
@@ -180,6 +182,16 @@ if (warmExitCode !== null) {
 } else {
   const { resolveHeapCapMb } = await import('./heap-cap.js');
   await runCliChild(['--max-old-space-size=' + resolveHeapCapMb().mb]);
+}
+
+/** Whether the goal-status fast path printed the answer; if not, the full CLI runs (T15623). */
+async function goalStatusAnswered() {
+  try {
+    const entry = await import(resolve(__dirname, '../dist/cli/goal-status-entry.js'));
+    return await entry.runGoalStatusFast(args.slice(2));
+  } catch {
+    return false;
+  }
 }
 
 /**

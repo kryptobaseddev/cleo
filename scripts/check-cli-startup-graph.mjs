@@ -190,9 +190,10 @@ const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
  * (~205 MB, was ~270), `nexus status` ~645 (~190 MB, was ~275) and `doctor`
  * ~925 (~210 MB, was ~280).
  * `hook-stop-no-goal` (T13830) runs the installed `cleo` binary's Claude Code
- * Stop hook with no goal workspace: ~260 modules (~85 MB), no store and no
- * CORE barrel in the hook process; its synchronous `cleo session end` child
- * is a separate process and is not counted.
+ * Stop hook with no goal workspace: ~25 modules (T15623; ~260 while every turn
+ * loaded CAAMP and the config for ask-enforce), no store and no CORE barrel.
+ * `goal-status-no-goal` (T15623) runs that binary's `cleo goal status`, which
+ * answers without the CLI bootstrap: ~53 modules, no store (was ~400).
  * `describe` covers
  * the `--describe` path, which loads the operation describer through
  * `require(esm)`. Lower each budget in the PR that lowers its count.
@@ -553,7 +554,19 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     expectExit: 0,
-    maxModules: 290,
+    maxModules: 30,
+    maxRssMb: 120,
+  },
+  {
+    // T15623: `bin/cleo.js` answers a plain `cleo goal status` itself; with no
+    // goal it opens no store, loads no barrel and never parses YAML.
+    name: 'goal-status-no-goal',
+    entry: 'bin',
+    args: ['goal', 'status'],
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    expectExit: 0,
+    maxModules: 60,
     maxRssMb: 120,
   },
   {

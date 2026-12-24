@@ -11,6 +11,7 @@ import {
   type AskToolLookup,
   askEnforceHook,
   askEnforceMode,
+  mayBlockTurn,
   parseStopTurn,
   readTranscriptTail,
   scanTranscriptTail,
@@ -176,6 +177,25 @@ describe('askEnforceHook per provider (T13420)', () => {
 
   it('parses nothing from non-JSON stdin', () => {
     expect(parseStopTurn('not json')).toBeNull();
+  });
+});
+
+describe('mayBlockTurn (T15623)', () => {
+  const stop = (extra: object) => JSON.stringify({ last_assistant_message: QUESTION, ...extra });
+
+  it('is false whenever the hook would stay silent, without knowing any ask tool', async () => {
+    expect(await mayBlockTurn(stop({}), {})).toBe(true);
+    // An ask-tool call: only the full lookup can tell, so this pass must not decide.
+    expect(await mayBlockTurn(stop({ tool_calls: ['AskUserQuestion'] }), {})).toBe(true);
+    for (const [stdin, env] of [
+      [stop({ last_assistant_message: 'All tests pass.' }), {}],
+      [stop({ stop_hook_active: true }), {}],
+      [stop({}), { CLEO_ASK_ENFORCE: 'off' }],
+      ['}{', {}],
+    ] as const) {
+      expect(await mayBlockTurn(stdin, env), stdin).toBe(false);
+      expect((await askEnforceHook('claude-code', stdin, env, LOOKUP)).stdout).toBe('');
+    }
   });
 });
 

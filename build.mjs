@@ -565,6 +565,20 @@ const cleoBuildOptions = {
   ],
 };
 
+/**
+ * The `cleo goal status` entry `bin/cleo.js` imports (T15623), bundled in its
+ * own pass: as an entry of {@link cleoBuildOptions} it would move code it shares
+ * with `cli/index.js` into extra chunks that every command loads (gate 39).
+ *
+ * @type {esbuild.BuildOptions}
+ */
+const goalStatusBuildOptions = {
+  ...cleoBuildOptions,
+  entryPoints: [
+    { in: 'packages/cleo/src/cli/goal-status-entry.ts', out: 'cli/goal-status-entry' },
+  ],
+};
+
 // ---------------------------------------------------------------------------
 // 3. @cleocode/adapters — standalone adapter bundle
 // ---------------------------------------------------------------------------
@@ -1259,6 +1273,7 @@ async function build() {
   console.log('\n[build] Wave 8: cleo (esbuild)');
   assertDepsReady('packages/cleo/dist/');
   await esbuild.build(cleoBuildOptions);
+  await esbuild.build(goalStatusBuildOptions);
   await sanitizeSourcemaps('packages/cleo/dist'); // T9184
   // Make CLI entry executable (shebang only works with +x)
   await chmod('packages/cleo/dist/cli/index.js', 0o755);
@@ -1285,8 +1300,10 @@ async function build() {
 }
 
 if (isWatch) {
-  const ctx = await esbuild.context(cleoBuildOptions);
-  await ctx.watch();
+  for (const options of [cleoBuildOptions, goalStatusBuildOptions]) {
+    const ctx = await esbuild.context(options);
+    await ctx.watch();
+  }
   console.log('Watching for changes...');
 } else {
   await build();
