@@ -23,6 +23,7 @@ import type { TaskWorkState } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
+import type { SessionResolveOptions } from '../store/session-store.js';
 
 /**
  * The legacy global focus_state meta key, shared by all agents before T11345.
@@ -85,6 +86,7 @@ export interface FocusStateMetaAccessor {
  * "unbound".
  *
  * @param cwd - Project root for session resolution.
+ * @param options - Set `readOnly` to resolve without recording bindings or crash resumes.
  * @returns The bound session id, or `null` when the caller is unbound.
  * @throws The store error, unless the store lacks the session / binding tables.
  * @example
@@ -93,11 +95,14 @@ export interface FocusStateMetaAccessor {
  * ```
  * @task T12501
  */
-export async function resolveFocusSessionId(cwd?: string): Promise<string | null> {
+export async function resolveFocusSessionId(
+  cwd?: string,
+  options?: SessionResolveOptions,
+): Promise<string | null> {
   // Dynamic: the store module is heavy and this module is imported widely.
   const { resolveBoundSessionId } = await import('../store/session-store.js');
   try {
-    return await resolveBoundSessionId(cwd);
+    return await resolveBoundSessionId(cwd, undefined, options);
   } catch (err) {
     // A store without the session / binding tables cannot bind anyone: the
     // caller is unbound. (An absent store is already `null`, never opened.)

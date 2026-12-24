@@ -61,7 +61,7 @@ import type {
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
-import { readProjectLessonPreview } from '../memory/lessons.js';
+import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -2688,6 +2688,32 @@ async function readResumeBoardSnapshot(
   if (registered.registeredJobs) summary.registeredJobs = registered.registeredJobs;
   const blockers = pageBlockers(db, ids);
   const epics = pageEpics(db, ids);
+  let taskMemory: ResumeBoard['taskMemory'];
+  if (!after && !gitAfter) {
+    taskMemory = await guarded(
+      warnings,
+      'Task memory',
+      async () => {
+        const { readLiveFocus, resolveFocusSessionId } = await import('./focus-state-store.js');
+        const focus = await readLiveFocus(
+          accessor,
+          await resolveFocusSessionId(projectRoot, { readOnly: true }),
+          undefined,
+          {
+            adoptLegacy: false,
+          },
+        );
+        const continuation = summary.projectAnchors.continuation?.task;
+        const taskId = focus.currentTask ?? (continuation?.stateClass ? continuation.id : ids[0]);
+        if (!taskId) return undefined;
+        const epic =
+          epics.get(taskId) ??
+          (!ids.includes(taskId) ? pageEpics(db, [taskId]).get(taskId) : undefined);
+        return readTaskMemoryPreview(db, taskId, epic);
+      },
+      undefined,
+    );
+  }
   const decisionOf = new Map(
     owner.flatMap((q): Array<[string, string]> => (q.taskId ? [[q.taskId, q.decisionId]] : [])),
   );
@@ -2902,6 +2928,7 @@ async function readResumeBoardSnapshot(
     // pointers to each full view outlive the rows they stand for.
     sections,
     ...(projectLesson && { projectLesson }),
+    ...(taskMemory && { taskMemory }),
     summary,
     ...(mail && { mail }),
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit, page.revision), items },

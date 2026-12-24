@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.52.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.53.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -148,7 +148,7 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 
 | Step | Command | ~Tokens |
 |------|---------|---------|
-| Search | `cleo memory find "query"` | 50/hit |
+| Search | `cleo memory find "query"` includes marked partial hits. Use `--exact-only` to exclude them. | 50/hit |
 | Context | `cleo memory timeline <id>` | 200-500 |
 | Details | `cleo memory fetch <id>` | 500/entry |
 | Save | `cleo memory observe "text" --title "title"` | — |

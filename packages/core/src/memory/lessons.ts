@@ -14,7 +14,8 @@
  * @task T13949
  */
 
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
+import type { ResumeBoard } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 
@@ -75,10 +76,14 @@ const CURRENT_LESSONS = `FROM main.brain_observations
 export function readProjectLessonPreview(db: DatabaseSync) {
   const row = db.prepare(`SELECT id, title ${CURRENT_LESSONS}`).get(1);
   if (!row) return undefined;
+  return preview(row);
+}
+
+function preview(row: Record<string, SQLOutputValue>) {
   const id = row.id;
   if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) {
     // @sync-invariant none:input-shape a malformed imported reference cannot form a CLI command
-    throw new Error('Invalid project lesson identifier');
+    throw new Error('Invalid project memory identifier');
   }
   const title = typeof row.title === 'string' ? row.title.trim() : '';
   return {
@@ -86,6 +91,79 @@ export function readProjectLessonPreview(db: DatabaseSync) {
     rule: lessonRuleError(title) ? null : title,
     _next: { fetch: `cleo memory fetch ${id}` },
   };
+}
+
+/**
+ * Read a bounded project preview by explicit context, link or whole task id.
+ *
+ * @remarks Match private incident text in SQLite without returning it to the board.
+ *
+ * @param db - The open project connection.
+ * @param taskId - The live focus, continuation or first task on the board.
+ * @param epicId - Its nearest epic, if known.
+ * @returns Up to two entries of each kind, or undefined without a match.
+ * @example
+ * ```ts
+ * const memory = readTaskMemoryPreview(db, 'T9005', 'T9000');
+ * ```
+ */
+export function readTaskMemoryPreview(
+  db: DatabaseSync,
+  taskId: string,
+  epicId?: string,
+): ResumeBoard['taskMemory'] {
+  const mentions = (id: string | undefined) =>
+    id && /^T[0-9]+$/.test(id) ? `*[^a-zA-Z0-9_]${id}[^a-zA-Z0-9_]*` : null;
+  const matches: NonNullable<ResumeBoard['taskMemory']>['matches'] = [];
+  for (const type of ['decision', 'lesson'] as const) {
+    const source =
+      type === 'decision'
+        ? `SELECT id, decision AS title, decision || ' ' || rationale AS body,
+           context_task_id AS task, context_epic_id AS epic, created_at,
+           confirmation_state = 'proposed' AS proposed,
+           superseded_by IS NOT NULL OR confirmation_state = 'superseded' AS superseded
+         FROM main.brain_decisions WHERE (invalid_at IS NULL OR superseded_by IS NOT NULL)`
+        : `SELECT id, title, title || ' ' || COALESCE(narrative, '') AS body,
+           NULL AS task, NULL AS epic, created_at, 0 AS proposed, superseded_by IS NOT NULL AS superseded
+         FROM main.brain_observations WHERE type = 'lesson' AND (invalid_at IS NULL OR superseded_by IS NOT NULL)`;
+    const rows = db
+      .prepare(`
+      WITH candidates AS (${source}), links AS (
+        SELECT task_id, memory_id FROM main.brain_memory_links
+        WHERE memory_type = :kind AND task_id IN (:task, :epic)
+      ), ranked AS (
+        SELECT id, title, proposed, superseded, created_at,
+          CASE
+            WHEN task = :task OR epic = :task OR id IN (SELECT memory_id FROM links WHERE task_id = :task)
+              OR (' ' || body || ' ') GLOB :taskMention THEN 1
+            WHEN epic = :epic OR task = :epic OR id IN (SELECT memory_id FROM links WHERE task_id = :epic)
+              OR (' ' || body || ' ') GLOB :epicMention THEN 2
+          END AS relevance
+        FROM candidates
+      )
+      SELECT id, title, proposed, superseded FROM ranked WHERE relevance IS NOT NULL
+      ORDER BY superseded, relevance, proposed, created_at DESC, id DESC LIMIT 2
+    `)
+      .all({
+        kind: type === 'decision' ? 'decision' : 'observation',
+        task: taskId,
+        epic: epicId ?? null,
+        taskMention: mentions(taskId),
+        epicMention: mentions(epicId),
+      });
+    for (const row of rows) {
+      const { id, rule, _next } = preview(row);
+      matches.push({
+        id,
+        type,
+        title: rule,
+        proposed: !!row.proposed,
+        superseded: !!row.superseded,
+        _next,
+      });
+    }
+  }
+  return matches.length ? { taskId, matches } : undefined;
 }
 
 /** Read current lessons from one store, newest first. */
