@@ -467,7 +467,7 @@ function populateSandbox(root, snapshot, projectDb, blobs, realHome, repoRoot, o
   };
   // A cold first open can write a migration snapshot and the legacy
   // pre-Cleo backup before the writer even starts the end transaction.
-  const migrationBytes = opts.inlineEnd ? 2 * databaseBytes : 0;
+  const migrationBytes = 2 * databaseBytes;
   checkSpace('before-copy', copyBytes + migrationBytes);
   mkdirSync(home, { recursive: true });
   mkdirSync(join(root, 'tmp'), { recursive: true });

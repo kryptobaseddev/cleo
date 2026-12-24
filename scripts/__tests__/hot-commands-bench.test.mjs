@@ -105,6 +105,29 @@ describe('hot-commands bench isolation', () => {
     expect(existsSync(repo)).toBe(true);
   });
 
+  it('reserves both migration backups on an ordinary cold open without inline end', () => {
+    const snap = tempDir('hc-cold-');
+    const mib = 1024 * 1024;
+    const original = join(snap, 'cleo.db.snapshot-1');
+    writeFileSync(original, Buffer.alloc(32 * mib, 7));
+    let root;
+    const space = (dir) => {
+      root = dir;
+      return { bavail: 96, bsize: mib };
+    };
+    expect(() => buildSandbox(snap, undefined, { repoRoot: snap, space })).toThrow(
+      expect.objectContaining({
+        code: 'E_SANDBOX_DISK_SPACE',
+        phase: 'before-copy',
+        availableBytes: 96 * mib,
+        requiredBytes: 160 * mib,
+      }),
+    );
+    expect(root).toBeDefined();
+    expect(existsSync(root)).toBe(false);
+    expect(existsSync(original)).toBe(true);
+  });
+
   it('keeps a large same-volume copy independent of the source backup', () => {
     const snap = tempDir('hc-large-');
     const original = join(snap, 'cleo.db.snapshot-1');
@@ -157,11 +180,15 @@ describe('hot-commands bench isolation', () => {
     writeFileSync(join(snap, 'cleo.db.snapshot-1'), 'project');
     writeFileSync(join(snap, 'global', 'cleo.db.snapshot-1'), 'global');
     let root;
+    let staged = false;
     const space = (dir) => {
       root = dir;
+      staged = existsSync(join(dir, 'project', '.cleo', 'cleo.db'));
       return { bavail: 1e9, bsize: 1 };
     };
     expect(() => buildSandbox(snap, undefined, { repoRoot: repo, space })).toThrow(SyntaxError);
+    expect(root).toBeDefined();
+    expect(staged).toBe(true);
     expect(existsSync(root)).toBe(false);
     expect(readFileSync(join(repo, '.cleo', 'project.json'), 'utf8')).toBe('{invalid');
   });

@@ -44,18 +44,35 @@ function allocated(dir) {
 }
 
 async function measure(phase, root, run) {
-  const record = { phase, peakBytes: 0, minAvailableBytes: Infinity, samples: 0 };
-  function sample() {
-    const { bavail, bsize } = statfsSync(root);
-    record.minAvailableBytes = Math.min(record.minAvailableBytes, bavail * bsize);
-    record.peakBytes = Math.max(record.peakBytes, allocated(root));
+  const record = {
+    phase,
+    peakBytes: 0,
+    minAvailableBytes: Infinity,
+    minAvailableMemoryBytes: Infinity,
+    minFreeMemoryBytes: Infinity,
+    peakLoad1m: 0,
+    samples: 0,
+  };
+  function sample(dir = root) {
+    // Stage starts before a private copy exists, on the same temporary volume.
+    const disk = statfsSync(dir ?? tmpdir());
+    const host = pressure();
+    record.minAvailableBytes = Math.min(record.minAvailableBytes, disk.bavail * disk.bsize);
+    record.minAvailableMemoryBytes = Math.min(
+      record.minAvailableMemoryBytes,
+      host.availableMemoryBytes,
+    );
+    record.minFreeMemoryBytes = Math.min(record.minFreeMemoryBytes, host.freeMemoryBytes);
+    record.peakLoad1m = Math.max(record.peakLoad1m, host.loadAverage[0]);
+    if (dir) record.peakBytes = Math.max(record.peakBytes, allocated(dir));
     record.samples++;
+    return disk;
   }
   sample();
   const interval = setInterval(sample, 100);
   const start = performance.now();
   try {
-    return await run();
+    return await run(sample);
   } finally {
     clearInterval(interval);
     record.ms = Math.round(performance.now() - start);
@@ -132,13 +149,17 @@ async function replay(source) {
   await measure('backup', source.root, () =>
     read(source.project, source.env, 'backup', 'add', '--destination', destination),
   );
-  const start = performance.now();
-  const copy = buildSandbox(destination, undefined, { repoRoot: source.project, inlineEnd: true });
+  let copy;
   try {
-    phases.push({
-      phase: 'stage',
-      ms: Math.round(performance.now() - start),
-      allocatedBytes: allocated(copy.root),
+    await measure('stage', undefined, (sample) => {
+      // Synchronous staging blocks timers. Sample the private root at both
+      // space checks as well as after setup. Later end checks are separate.
+      copy = buildSandbox(destination, undefined, {
+        repoRoot: source.project,
+        inlineEnd: true,
+        space: (dir) => (copy ? statfsSync(dir) : sample(dir)),
+      });
+      sample(copy.root);
     });
     const env = sandboxEnvironment(copy.root);
     delete env.NODE_OPTIONS;
@@ -213,7 +234,7 @@ async function replay(source) {
       briefingBytes: Buffer.byteLength(JSON.stringify(recovered)),
     };
   } finally {
-    rmSync(copy.root, { recursive: true, force: true });
+    if (copy) rmSync(copy.root, { recursive: true, force: true });
   }
 }
 
