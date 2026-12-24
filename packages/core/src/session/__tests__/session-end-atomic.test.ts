@@ -509,6 +509,58 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toHaveLength(1);
   });
 
+  it.each<[proof: string, receipt: unknown]>([
+    ['empty', {}],
+    ['not JSON', 'locked'],
+    ['another request', { ...RECEIPT, id: '00000000-0000-4000-8000-000000000000' }],
+    ['a completed receipt with no result', { ...RECEIPT, result: undefined }],
+  ])('never releases again while the receipt it knows reads as %s', async (_proof, receipt) => {
+    const box = agentmbx({ answer: { ...RECEIPT, status: 'pending' }, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    box.receipt = receipt;
+    // The original harness still holds it: twice unresolved, with the same id kept.
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await sessionEnd(root)).toMatchObject({
+        ...refused,
+        error: {
+          ...refused.error,
+          details: { mailbox: { state: 'unresolved', receiptId: RECEIPT.id } },
+        },
+      });
+    }
+    expect(box.released).toHaveLength(1);
+  });
+
+  it.each<[verdict: string, answer: { stdout: string; stderr: string; exitCode: number }]>([
+    [
+      'failed',
+      {
+        stdout: JSON.stringify({
+          ...RECEIPT,
+          status: 'failed',
+          result: undefined,
+          error: 'expired',
+        }),
+        stderr: '',
+        exitCode: 1,
+      },
+    ],
+    [
+      'not found',
+      { stdout: '', stderr: 'agentmbx: no identity request with that id', exitCode: 3 },
+    ],
+  ])('releases again once the known request is explicitly %s', async (_verdict, answer) => {
+    agentmbx({ answer: { ...RECEIPT, status: 'pending' }, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    const box = agentmbx();
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    fault.mbx = async (args) =>
+      args[1] === 'result' ? { missing: false, ...answer } : runner(args);
+    expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
+    expect(box.released).toHaveLength(1);
+  });
+
   it('says that nothing can be looked up when AgentMBX returned no receipt id', async () => {
     const box = agentmbx({ answer: '', frees: true });
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);

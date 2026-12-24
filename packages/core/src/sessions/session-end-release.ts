@@ -251,7 +251,9 @@ export async function releaseSessionMailbox(
         const ours = now.value?.cli === cli && now.value.session === id;
         // Absence is no release, and neither is a later claim by this harness: once
         // gone, only the old receipt settles it. A new holder is never touched.
-        if (!ours || claim.absent || (found?.ok && found.value === 'pending')) {
+        // Release again only when that operation was explicitly refused or never recorded.
+        const settled = !found || (found.ok && found.value !== 'pending');
+        if (!ours || claim.absent || !settled) {
           if (!ours && !claim.absent) {
             claims[index] = { ...claim, absent: true };
             await save(claims);

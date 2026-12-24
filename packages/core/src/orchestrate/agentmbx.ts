@@ -182,12 +182,14 @@ export interface AgentMbxClient {
   /**
    * Look up an earlier release by its receipt id (T15648). `proven` only when
    * that receipt shows this mailbox released by this provider session.
+   * `refused` and `missing` are explicit answers that it was not; anything
+   * unreadable is a warning, never an answer.
    */
   releaseReceipt(
     receiptId: string,
     session: Required<MbxSession>,
     expectedName: string,
-  ): Promise<MbxOutcome<'proven' | 'refused' | 'pending'>>;
+  ): Promise<MbxOutcome<'proven' | 'refused' | 'missing' | 'pending'>>;
   /** Close the RPC connection when this client created or received one. */
   close?(): Promise<void>;
 }
@@ -718,14 +720,24 @@ export function createAgentMbxClient(
         return { ok: false, warning: `invalid AgentMBX receipt id: ${receiptId}` };
       // Read directly: a failed or pending receipt is an answer that comes with a non-zero exit.
       const r = await runnerOf(runner)(['identity', 'result', receiptId, '--json']);
+      if (r.exitCode === 3 && r.stderr.includes('no identity request with that id'))
+        return { ok: true, value: 'missing' };
       const receipt = r.missing ? null : asRecord(parseJson(r.stdout));
       if (receipt?.['id'] !== receiptId)
         return { ok: false, warning: `AgentMBX has no readable receipt ${receiptId}` };
       if (receipt['status'] === 'pending') return { ok: true, value: 'pending' };
-      return {
-        ok: true,
-        value: provesRelease(receipt, session, expectedName) ? 'proven' : 'refused',
-      };
+      if (provesRelease(receipt, session, expectedName)) return { ok: true, value: 'proven' };
+      const target = asRecord(receipt['target']);
+      const refused =
+        receipt['status'] === 'failed' || asRecord(receipt['result'])?.['released'] === false;
+      if (
+        receipt['action'] === 'release' &&
+        target?.['cli'] === session.cli &&
+        target['session_id'] === session.session &&
+        refused
+      )
+        return { ok: true, value: 'refused' };
+      return { ok: false, warning: `AgentMBX receipt ${receiptId} proves neither outcome` };
     },
     async status(session) {
       const r = await call(
