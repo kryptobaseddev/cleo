@@ -974,7 +974,18 @@ async function fitLeadDirectives(
   while (high - low > 16) {
     const middle = (low + high) >> 1;
     const next = await project({ ...bare, holdBytes: middle });
-    if (fits(next)) [low, board] = [middle, next];
+    // A partial board already showing the standing holds and backfilled
+    // history shouldn't lose live PR heads for more historical notes.
+    const page = board.directives?.taskHolds;
+    const losesHeads =
+      page &&
+      page.omitted < page.recovered &&
+      board.directives?.omitted?.holds === page.omitted &&
+      board.prCheck.state === 'live' &&
+      !board.prCheck.headsOmitted &&
+      next.prCheck.state === 'live' &&
+      next.prCheck.headsOmitted;
+    if (fits(next) && !losesHeads) [low, board] = [middle, next];
     else high = middle;
   }
   return board;

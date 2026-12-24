@@ -549,6 +549,29 @@ describe('automatic task-note holds (T15688)', () => {
     expect(board.directives).not.toHaveProperty('omitted');
   });
 
+  it('keeps a scoped owner instruction and new STOP when recovered holds overflow', async () => {
+    const rule = { taskId: 'T2', text: 'Do not send without owner signoff' };
+    await addLeadDirective(root, rule);
+    const backlog = Array.from(
+      { length: 80 },
+      (_, i) => `HOLD job ${i} until ${'review '.repeat(30)}`,
+    );
+    getNativeTasksDb(root)
+      ?.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?')
+      .run(JSON.stringify(backlog), 'T2');
+    await (await getTaskAccessor(root)).upsertSingleTask({ ...task('T3'), notes: [stop] });
+    const board = await readResumeLead(root, false);
+    for (const view of [board.directives, await readResumeDirectives(root)]) {
+      expect(view?.current).toContainEqual(expect.objectContaining(rule));
+      expect(view?.current).toContainEqual(expect.objectContaining({ text: stop }));
+      expect(view?.taskHolds?.recovered).toBe(backlog.length);
+      expect(view?.omitted?.holds).toBeGreaterThan(0);
+    }
+    expect(board.recheckCursor).toBeNull();
+    expect(board.handoff.success).toBe(false);
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+  });
+
   it('protects a standing STOP and counts every redacted task hold that does not fit', async () => {
     const rule = 'STOP: wait for owner signoff';
     await addLeadDirective(root, { text: rule });

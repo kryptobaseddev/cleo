@@ -129,7 +129,13 @@ function boardRows(
       sessionId,
     }))
     .map((row) =>
-      detail === 'full' ? row : { ...(detail === 'id' && { id: row.id }), text: row.text },
+      detail === 'full'
+        ? row
+        : {
+            ...(detail === 'id' && { id: row.id }),
+            ...(!row.source && !isSessionHold(row.text) && { taskId: row.taskId }),
+            text: row.text,
+          },
     );
 }
 
@@ -237,8 +243,16 @@ export function fitDirectives(
       return true;
     });
   const selected = fitting([...holds], holdBytes);
-  const taskHolds = fitting(notes, holdBytes);
-  const rules = fitting(others, otherBytes);
+  const afterStanding = used;
+  let taskHolds = fitting(notes, holdBytes);
+  let rules = fitting(others, otherBytes);
+  // Only on a partial read, reserve up to a third of the remaining room for
+  // owner rules. A backlog of recovered task notes must not evict them all.
+  if (taskHolds.length < notes.length && others.length && !rules.length) {
+    used = afterStanding;
+    rules = fitting(others, used + Math.min(DIRECTIVE_BUDGET_BYTES, (holdBytes - used) / 3));
+    taskHolds = fitting(notes, holdBytes);
+  }
   const shown = new Set([...selected, ...rules]);
   const omitted = notes.length - taskHolds.length;
   return {
