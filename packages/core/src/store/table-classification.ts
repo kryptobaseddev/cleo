@@ -1163,14 +1163,6 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     class: 'portable-project',
     status: 'resolved',
     source: 'cleo-dev §F.8',
-    columns: [
-      {
-        column: 'after_json',
-        class: 'local-only',
-        reason:
-          'T14981: exact dispatch responses stay on the origin for replay; peers receive the signed task/v1 fact, not the full response payload',
-      },
-    ],
   },
   tasks_background_jobs: {
     class: 'local-only',

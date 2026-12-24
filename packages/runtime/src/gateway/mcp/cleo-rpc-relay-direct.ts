@@ -314,8 +314,8 @@ export interface RelayDirectRpcMailboxOptions {
   relayPubkey?: string;
   /** Raw public keys pinned for each sending host; required for an authenticated address. */
   senderKeys?: (host: string) => readonly string[] | undefined;
-  /** Refresh rotated sender keys before a pull; a failure leaves the poll unacknowledged. */
-  refreshSenderKeys?: () => Promise<void>;
+  /** Refresh sender keys before a pull; true forces a fetch after a pin miss. Failure leaves the poll unacknowledged. */
+  refreshSenderKeys?: (force?: boolean) => Promise<void>;
   /** Pull page size (default 50). */
   pullLimit?: number;
   /** Called when acking quarantined mail from list() fails; the error never carries the grant. */
@@ -361,6 +361,7 @@ export function createRelayDirectRpcMailbox(
   const replies = new Map<string, string>();
   let lastGrant: string | null = null;
   let client: RelayDirectClient | null = null;
+  const pinRetries = new Map<number, RelayDirectPulledItem>();
 
   async function getClient(): Promise<RelayDirectClient> {
     const { grant } = await o.grant();
@@ -408,6 +409,7 @@ export function createRelayDirectRpcMailbox(
     ackedThrough = 0;
     held.clear();
     pending.clear();
+    pinRetries.clear();
   }
 
   return {
@@ -421,16 +423,31 @@ export function createRelayDirectRpcMailbox(
         return [];
       }
       epoch = page.epoch;
-      for (const item of page.items) {
-        if (item.seq <= cursor) continue;
-        cursor = item.seq;
-        const r = await c.openItem(item, { senderKeys: o.senderKeys });
+      const batch = new Map(pinRetries);
+      for (const item of page.items) batch.set(item.seq, item);
+      for (const item of [...batch.values()].sort((a, b) => a.seq - b.seq)) {
+        cursor = Math.max(cursor, item.seq);
+        let r = await c.openItem(item, { senderKeys: o.senderKeys });
+        const pinMiss = (result: RelayDirectOpenedItem): boolean =>
+          !result.ok && result.reason.startsWith('sender key is not pinned for ');
+        if (pinMiss(r) && o.refreshSenderKeys) {
+          await o.refreshSenderKeys(true);
+          r = await c.openItem(item, { senderKeys: o.senderKeys });
+        }
         if (!r.ok) {
-          // Quarantine: never handed to the listener; acked past once everything before it is done.
-          quarantined += 1;
-          pending.set(item.seq, true);
+          if (pinMiss(r) && o.refreshSenderKeys) {
+            // A newly rotated key may not be published yet: retain the item and never ack it as quarantine.
+            pinRetries.set(item.seq, item);
+            pending.set(item.seq, false);
+          } else {
+            // Permanent quarantine: never handed to the listener; acked after everything before it is done.
+            pinRetries.delete(item.seq);
+            quarantined += 1;
+            pending.set(item.seq, true);
+          }
           continue;
         }
+        pinRetries.delete(item.seq);
         const env = r.envelope;
         const sigKey = env.sig && typeof env.sig.key === 'string' ? env.sig.key : null;
         pending.set(item.seq, false);
@@ -454,7 +471,7 @@ export function createRelayDirectRpcMailbox(
           },
         });
       }
-      // Mail that is all quarantined still gets acked.
+      // Permanent quarantine can ack; an unresolved pin stays pending and retries on the next poll.
       try {
         await flushAcks();
       } catch (err) {

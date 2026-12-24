@@ -50,6 +50,7 @@
  * Spec: Unified MCP Hub architecture v1.3, section 5.1 and rule R5.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { OperationDef } from '@cleocode/contracts';
 import { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js';
@@ -709,6 +710,35 @@ export interface CleoRpcHandler {
   idempotencyEntries(): number;
   /** Live consumed-jti entries (grants + confirm tickets); for diagnostics and tests. */
   consumedJtiEntries(): number;
+}
+
+interface CleoRpcWriteQueue {
+  tail: Promise<void>;
+}
+
+const cleoRpcWriteQueues = new WeakMap<CleoRpcHandler, CleoRpcWriteQueue>();
+const cleoRpcWriteQueueContext = new AsyncLocalStorage<CleoRpcWriteQueue>();
+
+/**
+ * Run one write in the queue shared by a plain RPC handler and its task/v1 adapter.
+ * Nested handler calls reuse the active queue instead of deadlocking behind themselves.
+ */
+export function withCleoRpcWriteQueue<T>(
+  handler: CleoRpcHandler,
+  work: () => Promise<T>,
+): Promise<T> {
+  let queue = cleoRpcWriteQueues.get(handler);
+  if (!queue) {
+    queue = { tail: Promise.resolve() };
+    cleoRpcWriteQueues.set(handler, queue);
+  }
+  if (cleoRpcWriteQueueContext.getStore() === queue) return work();
+  const result = queue.tail.then(() => cleoRpcWriteQueueContext.run(queue, work));
+  queue.tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
 }
 
 /** Result of {@link parseCleoRpcRequest}. */
@@ -1607,16 +1637,12 @@ export function createCleoRpcHandler(
       }
     },
   };
-  let dispatchQueue: Promise<void> = Promise.resolve();
   return {
     ...handler,
     handle(envelope, auth) {
-      const response = dispatchQueue.then(() => handler.handle(envelope, auth));
-      dispatchQueue = response.then(
-        () => undefined,
-        () => undefined,
-      );
-      return response;
+      const parsed = parseCleoRpcRequest(envelope);
+      if (!parsed.ok || parsed.request.gateway === 'query') return handler.handle(envelope, auth);
+      return withCleoRpcWriteQueue(handler, () => handler.handle(envelope, auth));
     },
   };
 }

@@ -65,12 +65,12 @@ describe('task/v1 durable operation results', () => {
     await env.cleanup();
   });
 
-  it('keeps exact replay responses on the origin out of synced capture images', async () => {
+  it('syncs the minimal dispatch authorship projection to peers', async () => {
     const native = getNativeTasksDb(env.tempDir);
     if (!native) throw new Error('test database is not open');
     const def = captureTableDef(native, 'project', 'tasks_audit_log');
-    expect(def?.localOnly?.has('after_json')).toBe(true);
-    expect(def?.columns).not.toContain('after_json');
+    expect(def?.localOnly?.has('after_json')).toBe(false);
+    expect(def?.columns).toContain('after_json');
   });
 
   it('round-trips a result and rejects a conflicting fingerprint', async () => {

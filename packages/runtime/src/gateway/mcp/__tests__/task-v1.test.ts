@@ -352,6 +352,7 @@ function adapterFor(
   });
   return {
     calls: gateway.calls,
+    handler,
     adapter: createTaskV1RpcAdapter({
       codec,
       handler,
@@ -693,6 +694,85 @@ describe('task/v1 claim mapping', () => {
       expect(
         (await outbox.pending('cleo-rpc')).map((entry) => entry.result.metadata.task.seq),
       ).toEqual([1, 2]);
+    } finally {
+      releaseFirst();
+      await env.cleanup();
+    }
+  });
+
+  it('serializes a plain RPC write with a task/v1 write on the same handler', async () => {
+    const env = await createTestDb();
+    let releaseFirst = (): void => {};
+    const firstMayFinish = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let markFirstStarted = (): void => {};
+    const firstStarted = new Promise<void>((resolve) => {
+      markFirstStarted = resolve;
+    });
+    let plainSawOpenTransaction = false;
+    try {
+      const outbox = createTaskV1Outbox(env.tempDir);
+      const fixture = adapterFor(
+        async (request) => {
+          const { native } = await bindTasksDomain(env.tempDir);
+          if (request.requestId === 'msg-key-a-1') {
+            native.exec('BEGIN IMMEDIATE');
+            markFirstStarted();
+            await firstMayFinish;
+            if (native.isTransaction) native.exec('ROLLBACK');
+          } else if (request.requestId === 'plain-rpc') {
+            plainSawOpenTransaction = native.isTransaction;
+          }
+          return success(request);
+        },
+        undefined,
+        undefined,
+        'proj-a',
+        undefined,
+        outbox,
+      );
+      const task = intent();
+      const first = fixture.adapter.handle({
+        envelope: envelope(task),
+        body: grantBody(task),
+        auth: { senderKeyId: 'key-a', senderAddress: 'worker@host-a' },
+      });
+      await firstStarted;
+      let plainFinished = false;
+      const request: CleoRpcRequest = {
+        rpc_id: 'plain-rpc',
+        idempotency_key: 'plain-rpc',
+        gateway: 'mutate',
+        domain: 'tasks',
+        operation: 'claim',
+        params: { taskId: 'T100' },
+        caller: {
+          org_id: 'org-a',
+          project_id: 'proj-a',
+          agent_label: 'worker@host-a',
+          scopes: ['cleo:write'],
+          owner_certified: true,
+        },
+      };
+      const plain = fixture.handler.handle(request, {
+        senderKeyId: 'key-a',
+        senderAddress: 'worker@host-a',
+      });
+      void plain.then(() => {
+        plainFinished = true;
+      });
+      for (let turn = 0; turn < 20; turn += 1)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(plainFinished).toBe(false);
+      releaseFirst();
+      const [reply, plainResponse] = await Promise.all([first, plain]);
+      expect(reply?.metadata.task.seq).toBe(1);
+      expect(plainResponse.status).toBe('ok');
+      expect(plainSawOpenTransaction).toBe(false);
+      expect(
+        (await outbox.pending('cleo-rpc')).map((entry) => entry.result.metadata.task.seq),
+      ).toEqual([1]);
     } finally {
       releaseFirst();
       await env.cleanup();

@@ -624,8 +624,11 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       encKey,
       grant: (force) => grants.get(force),
       senderKeys: (host) => (host === senderHost ? senderPublicKeys : undefined),
-      refreshSenderKeys: async () => {
-        senderPublicKeys = await nexus.getSenderPublicKeys({ orgId: cfg.orgId, host: senderHost });
+      refreshSenderKeys: async (force) => {
+        senderPublicKeys = await nexus.getSenderPublicKeys(
+          { orgId: cfg.orgId, host: senderHost },
+          force === true,
+        );
       },
       ...(rd.relayPubkey ? { relayPubkey: rd.relayPubkey } : {}),
       onAckError: (err) =>

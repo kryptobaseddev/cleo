@@ -248,7 +248,9 @@ export async function updateSession(
       // Reserve the writer before reading claims. A deferred read transaction
       // cannot wait for a competing WAL writer when upgraded to a write.
       const release = (tx: Pick<typeof db, 'select' | 'update'>) => {
-        const stats = sessionStatsAtEnd(tx, { ...existing, ...updates });
+        const endedAt =
+          updates.endedAt === undefined ? existing.endedAt : (updates.endedAt ?? undefined);
+        const stats = sessionStatsAtEnd(tx, { ...existing, ...updates, endedAt });
         if (stats?.claimsAtEnd) updateRow.statsJson = JSON.stringify(stats);
         tx.update(schema.sessions).set(updateRow).where(eq(schema.sessions.id, sessionId)).run();
       };

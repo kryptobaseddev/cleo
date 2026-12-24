@@ -264,8 +264,11 @@ export interface NexusCleoRpcVerifiers {
    * that loaded with no usable keys yields `[]` (nobody is trusted).
    */
   getSenderKeyIds(forOrg?: { orgId: string }): Promise<string[]>;
-  /** Raw base64 public keys authorized for an org and optional `nexus-<slug>` host. */
-  getSenderPublicKeys(forOrg?: { orgId: string; host?: string }): Promise<string[]>;
+  /** Raw base64 public keys authorized for an org and optional `nexus-<slug>` host; force bypasses the cache TTL. */
+  getSenderPublicKeys(
+    forOrg?: { orgId: string; host?: string },
+    force?: boolean,
+  ): Promise<string[]>;
   /**
    * G11: the org binding of the published key an envelope's `sig.key` names (its kid, Nexus fp or AgentMBX fp), or
    * `null` when no published key has that id. Throws {@link CleoRpcKeySourceUnavailableError} like
@@ -734,7 +737,11 @@ export function createNexusCleoRpcVerifiers(
       }
       return [...out];
     },
-    async getSenderPublicKeys(forOrg?: { orgId: string; host?: string }): Promise<string[]> {
+    async getSenderPublicKeys(
+      forOrg?: { orgId: string; host?: string },
+      force = false,
+    ): Promise<string[]> {
+      if (force) await refresh();
       const out = new Set<string>();
       for (const [kid, key] of await loadedKeys()) {
         const binding = bindings.get(kid);

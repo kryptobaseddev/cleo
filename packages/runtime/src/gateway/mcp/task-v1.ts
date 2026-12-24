@@ -28,6 +28,7 @@ import {
   cleoRpcArgsSha256,
   cleoRpcDelegationFailure,
   type MutationGrantVerifier,
+  withCleoRpcWriteQueue,
 } from './cleo-rpc.js';
 
 const projectionSuppression = new AsyncLocalStorage<boolean>();
@@ -1138,16 +1139,10 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
       if (requestId !== undefined) await options.outbox.markSent(requestId, messageId);
     },
   };
-  let dispatchQueue: Promise<void> = Promise.resolve();
   return {
     ...adapter,
     handle(input) {
-      const reply = dispatchQueue.then(() => adapter.handle(input));
-      dispatchQueue = reply.then(
-        () => undefined,
-        () => undefined,
-      );
-      return reply;
+      return withCleoRpcWriteQueue(handler, () => adapter.handle(input));
     },
   };
 }
