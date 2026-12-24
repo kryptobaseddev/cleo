@@ -74,6 +74,7 @@ import {
   handoffCuts,
   prioritizeHandoffs,
   readHandoffWindow,
+  readSessionHoldPage,
   selectHandoffWorkstreams,
 } from './handoff.js';
 import type { OrphanProbeOptions } from './orphan-recovery.js';
@@ -801,6 +802,46 @@ export async function readResumeLead(
   compact = false,
 ) {
   await getTaskAccessor(projectRoot);
+  const board = await readLeadSnapshot(projectRoot, mbx, prs, compact);
+  const page = await readSessionHoldPage(projectRoot).catch(() => null);
+  const recovery = 'cleo session board --lead --cursor holds.first' as const;
+  if (page) {
+    const { holds, nextCursor } = page;
+    const unreadable = holds.some((row) => row.unreadable);
+    const incomplete = nextCursor !== null || unreadable;
+    if (!incomplete && !holds.length) return board;
+    const age = board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : null;
+    const withHolds = {
+      ...board,
+      recentSessionHolds: holds,
+      ...(incomplete && { sessionHoldsIncomplete: page.next ?? recovery }),
+      recheckCursor:
+        // The cursor covers the visible page and its boundary. Never imply
+        // that the reader has inspected the separately paged historical holds.
+        !unreadable && board.recheckCursor
+          ? 'lead.' +
+            hash('sha256', JSON.stringify([board.recheckCursor, holds, nextCursor]), 'base64url')
+          : null,
+    };
+    if (Buffer.byteLength(JSON.stringify(withHolds)) <= leadByteLimit(age)) return withHolds;
+  }
+  // Never clip a blocker or displace a root to fit optional session history.
+  return {
+    ...board,
+    guidance: undefined,
+    recentSessionHolds: recovery,
+    recheckCursor: null,
+  };
+}
+
+// Budget every projection for the same heartbeat width. A nonnegative
+// JSON number needs at most 24 bytes ("0.00000" and 17 significant
+// digits). Keep the actual age in the reply and check expiry as usual.
+function leadByteLimit(age?: number | null) {
+  return 8192 - (age == null ? 0 : 24 - String(age).length);
+}
+
+async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean, compact: boolean) {
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
@@ -940,11 +981,9 @@ export async function readResumeLead(
     withheldRead: 'cleo_tasks_show taskId=id, recentNotes=1, beforeNote. Refresh if total changes.',
     incumbent,
   };
-  // Budget every projection for the same heartbeat width. A nonnegative
-  // JSON number needs at most 24 bytes ("0.00000" and 17 significant
-  // digits). Keep the actual age in the reply and check expiry as usual.
-  const age = incumbent.state === 'live' ? incumbent.liveness?.heartbeat_age_s : undefined;
-  const limit = 8192 - (age == null ? 0 : 24 - String(age).length);
+  const limit = leadByteLimit(
+    incumbent.state === 'live' ? incumbent.liveness?.heartbeat_age_s : undefined,
+  );
   const fits = (value: object) => Buffer.byteLength(JSON.stringify(value)) <= limit;
   // Keep every reference. Prefer the continuation, then declared order.
   // Oversized notes are omitted whole, with the exact one-note page cursor.

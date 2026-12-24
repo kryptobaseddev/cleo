@@ -41,6 +41,21 @@ const board = observation.extend({
   source: z.string().nullish(),
   index: z.string().nullish(),
   withheldRead: z.string().optional(),
+  sessionHoldsIncomplete: z.string().optional(),
+  recentSessionHolds: z
+    .union([
+      z.array(
+        z.object({
+          sessionId: z.string().min(1),
+          endedAt: z.string().min(1),
+          unreadable: z.boolean().optional(),
+          note: z.string().optional(),
+          blockers: z.array(z.string()).optional(),
+        }),
+      ),
+      z.literal('cleo session board --lead --cursor holds.first'),
+    ])
+    .optional(),
   continuation: z.string().min(1).nullable(),
   open: z.record(z.string(), z.number().int().nonnegative()),
   handoff: z.discriminatedUnion('success', [
@@ -113,6 +128,8 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
+  if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
+    incomplete.push('session holds');
   if (
     data.prCheck.state !== 'live' ||
     data.prCheck.headsOmitted ||
