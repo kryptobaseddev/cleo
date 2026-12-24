@@ -680,7 +680,7 @@ describe('lead crash checkpoint (T15649)', () => {
   it('T15702 refuses one byte over the limit by size, and shows the largest action in full', async () => {
     const notesOf = async () => (await env.accessor.loadSingleTask('T1'))?.notes ?? [];
     await saveAction('x');
-    const stored = (await notesOf()).at(-1)?.replace(/^.*? UTC: /, '');
+    const stored = (await notesOf()).at(-1);
     const largest = 5120 - Buffer.byteLength(JSON.stringify(stored)) + 1;
     await saveAction('x'.repeat(largest));
     const board = await readResumeLead(env.tempDir, false);
@@ -693,10 +693,24 @@ describe('lead crash checkpoint (T15649)', () => {
     await expect(saveAction('x'.repeat(largest + 1))).rejects.toMatchObject({
       codeName: 'E_CHECKPOINT_TOO_LARGE',
       message: expect.stringContaining('5121 bytes and the limit is 5120'),
-      fix: expect.stringContaining('cleo update T1 --note'),
+      fix: expect.stringMatching(/cleo update T2 --note.*UTC time.*--blocker for every hold/),
       details: { bytes: 5121, limitBytes: 5120 },
     });
     expect(await notesOf()).toEqual(before);
+
+    // The advice works: context on the root, then an exact pointer and the holds.
+    const { task } = await updateTask(
+      { taskId: 'T2', notes: 'Full context. ' + 'x'.repeat(largest) },
+      env.tempDir,
+      env.accessor,
+    );
+    const at = task.notes?.at(-1)?.slice(0, 23);
+    const pointer = `Merge PR #430. Full context: T2 at ${at}.`;
+    await saveAction(pointer);
+    expect((await readResumeLead(env.tempDir, false)).handoff).toMatchObject({
+      success: true,
+      data: { savedNextAction: pointer, blockers: ['review pending'] },
+    });
   });
 
   it('T15702 binds one of several open links and names them when the PR is not linked', async () => {

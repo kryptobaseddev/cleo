@@ -365,7 +365,8 @@ export async function linkedCheckpointNote(
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
-    return boundedCheckpoint(encodeCheckpoint(action, source.digest(action)), continuation);
+    const roots = [...notes.keys()].filter((id) => id !== continuation);
+    return boundedCheckpoint(encodeCheckpoint(action, source.digest(action)), roots);
   }
   if (!checkpointPr) return;
   const source = await linkedSource(
@@ -397,7 +398,9 @@ export async function linkedCheckpointNote(
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
-  return boundedCheckpoint(encodeCheckpoint(leadHandoff, queueDigest), continuation);
+  return boundedCheckpoint(encodeCheckpoint(leadHandoff, queueDigest), [
+    source.identity.sourceTaskIds[1],
+  ]);
 }
 
 // The lead board shares one copy of the action between the note and the handoff,
@@ -405,12 +408,13 @@ export async function linkedCheckpointNote(
 // roots, the holds and the cursor.
 const MAX_CHECKPOINT_NOTE_BYTES = 5120;
 
+/** The JSON bytes the stored note takes, with the UTC stamp tasks.update puts before it. */
 function checkpointBytes(note: string) {
-  return Buffer.byteLength(JSON.stringify(note));
+  return Buffer.byteLength(JSON.stringify(note)) + 'YYYY-MM-DD HH:MM:SS UTC: '.length;
 }
 
 /** Refuse an oversized checkpoint by its size, never as a failed binding (T15702). */
-function boundedCheckpoint(note: string, continuation: string) {
+function boundedCheckpoint(note: string, roots: readonly string[]) {
   const bytes = checkpointBytes(note);
   if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return note;
   // @sync-invariant none:input-shape Refuse before appending a checkpoint.
@@ -419,7 +423,8 @@ function boundedCheckpoint(note: string, continuation: string) {
     `The checkpoint is ${bytes} bytes and the limit is ${MAX_CHECKPOINT_NOTE_BYTES}. Nothing was saved.`,
     {
       codeName: 'E_CHECKPOINT_TOO_LARGE',
-      fix: `Store the full action first with cleo update ${continuation} --note "<full action>". Then save a short checkpoint whose --note says to follow the previous note on ${continuation}.`,
+      // Holds stay in the typed note, where every board read shows them.
+      fix: `Run cleo update ${roots.length === 1 ? roots[0] : `<${roots.join('|')}>`} --note "<full context>" first. Then save a short checkpoint: --note names the next action, that task ID and the UTC time of its note, with one --blocker for every hold.`,
       details: { field: 'notes', bytes, limitBytes: MAX_CHECKPOINT_NOTE_BYTES },
     },
   );

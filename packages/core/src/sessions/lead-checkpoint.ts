@@ -376,11 +376,19 @@ export async function readLeadCrashCheckpoint(
 }
 
 /**
- * Whether a session has the lead role: its declared `CLEO_AGENT_ROLE`, else its lead
- * record, else the live incumbent `session board --lead` reports for this harness.
+ * Whether the calling session has the lead role: its declared `CLEO_AGENT_ROLE`, else its
+ * lead record, else the live incumbent `session board --lead` reports for this harness.
  * A declared worker, or a spawned session without either lead mark, is never one.
+ *
+ * The one shared lead-session check: reuse it instead of testing the role again.
+ *
+ * @param projectRoot - Project whose lead records and incumbent are read.
+ * @param session - The caller's own session. The role and harness come from this process,
+ *   so another session's record gives a wrong answer.
+ * @returns `true` for a lead. It proves the role only, never the seat or any authorization.
+ * @task T15649
  */
-async function isLeadSession(projectRoot: string, session: Session): Promise<boolean> {
+export async function isLeadSession(projectRoot: string, session: Session): Promise<boolean> {
   const role = process.env['CLEO_AGENT_ROLE']?.trim();
   if (role) return role === 'lead';
   const { listLeadRecords } = await import('../orchestrate/lead-records.js');
