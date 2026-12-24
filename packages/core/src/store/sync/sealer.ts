@@ -2037,13 +2037,15 @@ export function syncSetVersion(db: DatabaseSync, scope: TableScope): string {
  * migration ({@link chashBaselineSnapshot}), under the old schema.
  */
 export interface ChashSnapshot {
+  /** The sync-set tables it covers: no other table is read or re-baselined. */
+  readonly tables: readonly string[];
   /** `tbl \0 uid` of live rows whose `chash` equals their live hash. */
   readonly inBaseline: ReadonlySet<string>;
   /** Tables with a live row whose `chash` already differs (an uncaptured edit). */
   readonly divergent: ReadonlySet<string>;
   /** Tables already marked `suspect:` (their repair diff is pending). */
   readonly suspect: ReadonlySet<string>;
-  /** `total_changes()` when the snapshot (or the last re-baseline) was taken. */
+  /** `total_changes()` when the snapshot was taken. */
   readonly changes: number;
   /** The sync-set version at that time. */
   readonly version: string;
@@ -2055,11 +2057,16 @@ export interface ChashRebaseline {
   readonly rows: number;
   /** The sync-set version the baseline now matches. */
   readonly version: string;
-  /** The snapshot to pass to the next migration's re-baseline. */
-  readonly snapshot: ChashSnapshot;
 }
 
 const metaKey = (tbl: string, uid: string): string => `${tbl}\u0000${uid}`;
+
+/** One table's live row-meta rows. */
+function liveMeta(db: DatabaseSync, tbl: string): Array<{ uid: string; chash: string | null }> {
+  return db
+    .prepare('SELECT uid, chash FROM _sync_row_meta WHERE tbl = ? AND deleted = 0')
+    .all(tbl) as Array<{ uid: string; chash: string | null }>;
+}
 
 function totalChanges(db: DatabaseSync): number {
   return (db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
@@ -2082,13 +2089,21 @@ function suspectTables(db: DatabaseSync): Set<string> {
  * uncaptured edit the repair diff (S3d) must still see (§2.3a rule 3,
  * NEW-8).
  *
- * @param db - The store, before its first pending migration.
+ * A suspect table is not hashed: the re-baseline leaves it to its repair diff.
+ *
+ * @param db - The store, before the migration's statements.
  * @param scope - Its scope.
+ * @param tables - The sync-set tables the migration can affect (default: all).
  */
-export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): ChashSnapshot {
+export function chashBaselineSnapshot(
+  db: DatabaseSync,
+  scope: TableScope,
+  tables: readonly string[] = syncSetTables(scope),
+): ChashSnapshot {
   const version = syncSetVersion(db, scope);
   if (!hasTable(db, '_sync_row_meta') || !hasTable(db, '_sync_meta')) {
     return {
+      tables,
       inBaseline: new Set(),
       divergent: new Set(),
       suspect: new Set(),
@@ -2097,7 +2112,7 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
     };
   }
   const ctx = new TableContext(db, scope);
-  const syncSet = new Set(syncSetTables(scope).filter((t) => hasTable(db, t)));
+  const suspect = suspectTables(db);
   const inBaseline = new Set<string>();
   const divergent = new Set<string>();
   // A row with a live capture differs because of a captured edit the sealer
@@ -2105,17 +2120,16 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
   const liveCapture = hasTable(db, '_sync_capture')
     ? db.prepare("SELECT 1 FROM _sync_capture WHERE state = 'live' AND tbl = ? AND uid = ? LIMIT 1")
     : null;
-  for (const m of db
-    .prepare('SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0')
-    .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
-    if (!syncSet.has(m.tbl)) continue;
-    if (liveCapture?.get(m.tbl, m.uid)) continue;
-    const def = ctx.tableDef(m.tbl);
+  for (const tbl of tables) {
+    const def = suspect.has(tbl) ? null : ctx.tableDef(tbl);
     if (!def) continue;
-    if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(m.tbl, m.uid));
-    else divergent.add(m.tbl);
+    for (const m of liveMeta(db, tbl)) {
+      if (liveCapture?.get(tbl, m.uid)) continue;
+      if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(tbl, m.uid));
+      else divergent.add(tbl);
+    }
   }
-  return { inBaseline, divergent, suspect: suspectTables(db), changes: totalChanges(db), version };
+  return { tables, inBaseline, divergent, suspect, changes: totalChanges(db), version };
 }
 
 /**
@@ -2139,8 +2153,8 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
  *
  * @param db - The store.
  * @param scope - Its scope.
- * @param snapshot - From {@link chashBaselineSnapshot} before the pass, or the
- *   previous re-baseline's `snapshot`.
+ * @param snapshot - From {@link chashBaselineSnapshot}, before the migration's
+ *   statements.
  */
 export function rebaselineChash(
   db: DatabaseSync,
@@ -2151,7 +2165,7 @@ export function rebaselineChash(
   const changes = totalChanges(db);
   const unchanged = changes === snapshot.changes && version === snapshot.version;
   if (unchanged || !hasTable(db, '_sync_row_meta') || !hasTable(db, '_sync_meta')) {
-    return { rows: 0, version, snapshot: { ...snapshot, changes, version } };
+    return { rows: 0, version };
   }
   // Inside the migration's own transaction (the bracket calls it before
   // COMMIT), so a migration and its re-baseline commit or roll back together.
@@ -2172,23 +2186,19 @@ export function rebaselineChash(
       : null;
     const setChash = db.prepare('UPDATE _sync_row_meta SET chash = ? WHERE tbl = ? AND uid = ?');
     let rows = 0;
-    for (const m of db
-      .prepare('SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0')
-      .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
-      if (!snapshot.inBaseline.has(metaKey(m.tbl, m.uid)) || skip.has(m.tbl)) continue;
-      if (liveCapture?.get(m.tbl, m.uid)) continue;
-      const def = ctx.tableDef(m.tbl);
+    for (const tbl of snapshot.tables) {
+      const def = skip.has(tbl) ? null : ctx.tableDef(tbl);
       if (!def) continue;
-      const next = chashOf(ctx, def, m.uid);
-      if (next === m.chash) continue;
-      setChash.run(next, m.tbl, m.uid);
-      rows += 1;
+      for (const m of liveMeta(db, tbl)) {
+        if (!snapshot.inBaseline.has(metaKey(tbl, m.uid))) continue;
+        if (liveCapture?.get(tbl, m.uid)) continue;
+        const next = chashOf(ctx, def, m.uid);
+        if (next === m.chash) continue;
+        setChash.run(next, tbl, m.uid);
+        rows += 1;
+      }
     }
     setSealMeta(db, CHASH_BASELINE_KEY, version, new Date().toISOString());
-    return {
-      rows,
-      version,
-      snapshot: { ...snapshot, suspect: suspectTables(db), changes: totalChanges(db), version },
-    };
+    return { rows, version };
   });
 }

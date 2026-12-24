@@ -7,18 +7,20 @@
  * temp store: a parent `p` and a child `c` with `ON DELETE CASCADE`.
  *
  * @task T12809
+ * @task T15691
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { join, resolve } from 'node:path';
+import { constants, DatabaseSync } from 'node:sqlite';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   dmlTables,
   foreignKeyViolations,
   MigrationForeignKeyError,
+  migrationTouchedTables,
   rebuiltTables,
   renamedTables,
   runBracketedMigrations,
@@ -102,6 +104,64 @@ describe('statement parsing', () => {
       'p',
     ]);
     expect(rebuiltTables(['-- DROP TABLE p (prose only)'])).toEqual([]);
+  });
+});
+
+describe('the tables a migration touches (spec §2.3a rule 3, T15691)', () => {
+  it('follows triggers and foreign-key actions, and tells an ALTER from a write', () => {
+    db.exec(`CREATE TABLE log (id TEXT); CREATE TABLE tail (id TEXT);
+             CREATE TRIGGER c_log AFTER DELETE ON c BEGIN INSERT INTO log VALUES (OLD.id); END;
+             CREATE TRIGGER log_tail AFTER INSERT ON log BEGIN INSERT INTO tail VALUES (NEW.id); END;`);
+    expect(migrationTouchedTables(db, ["DELETE FROM p WHERE id = 'P1'"]).rows).toEqual(
+      expect.arrayContaining(['p', 'c', 'log', 'tail']),
+    );
+    expect(migrationTouchedTables(db, ['ALTER TABLE `p` ADD COLUMN x TEXT'])).toEqual({
+      rows: [],
+      altered: ['p'],
+    });
+    expect(migrationTouchedTables(db, ['CREATE INDEX i ON p (v)'])).toEqual({
+      rows: [],
+      altered: [],
+    });
+  });
+
+  it.each([
+    'drizzle-cleo-project',
+    'drizzle-cleo-global',
+  ])('names every table each shipped %s migration writes, as SQLite authorizes it', (lineage) => {
+    const store = new DatabaseSync(join(dir, `${lineage}.db`));
+    const writes = new Set<number>([
+      constants.SQLITE_INSERT,
+      constants.SQLITE_UPDATE,
+      constants.SQLITE_DELETE,
+    ]);
+    const missed: string[] = [];
+    let files = 0;
+    try {
+      runBracketedMigrations(
+        store,
+        drizzle({ client: store }),
+        [{ folder: resolve(import.meta.dirname, '../../../migrations', lineage) }],
+        {
+          suspendCapture: (d, m) => {
+            files += 1;
+            const { rows, altered } = migrationTouchedTables(d, m.sql);
+            const known = new Set([...rows, ...altered]);
+            d.setAuthorizer((action, table) => {
+              const name = table?.replace(/^__new_/, '') ?? '';
+              if (writes.has(action) && !/^(sqlite_|__drizzle)/.test(name) && !known.has(name))
+                missed.push(`${m.name}: ${name}`);
+              return constants.SQLITE_OK;
+            });
+          },
+          reinstallCapture: (d) => d.setAuthorizer(null),
+        },
+      );
+    } finally {
+      store.close();
+    }
+    expect(files).toBeGreaterThan(0);
+    expect(missed).toEqual([]);
   });
 });
 

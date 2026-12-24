@@ -314,12 +314,30 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(stopped).toMatchObject({
       savedNextAction: ACTION,
       status: 'superseded',
-      statusReason: expect.stringContaining('Invalidated by newer notes'),
+      statusReason: expect.stringContaining('Held by a STOP or HOLD note.'),
       blockers: BLOCKERS,
     });
     expect(stopped?.holds).toMatchObject([{ taskId: 'T4009', text: 'STOP. Do not merge.' }]);
     // The hold is not said twice.
     expect(stopped?.directives.map((d) => d.taskId)).toEqual(['T4010']);
+  });
+
+  it('T15639 keeps the action checked after a plain note, holds for a STOP blocker and ends at a retirement', async () => {
+    await updateTask({ taskId: 'T4009', notes: 'FYI the changelog is ready.' }, root);
+    expect(await read(false)).toMatchObject({ savedNextAction: ACTION, status: 'checked' });
+    const stop = 'STOP: wait for signoff';
+    await updateTask(
+      { taskId: 'T4009', notes: ACTION, checkpointPr: 334, checkpointBlockers: [stop] },
+      root,
+    );
+    const held = await read(false);
+    expect(held).toMatchObject({
+      status: 'unconfirmed',
+      statusReason: expect.stringContaining('Held by a STOP or HOLD note.'),
+      holds: [{ taskId: 'T4009', text: stop }],
+    });
+    await updateTask({ taskId: 'T4009', retireHandoff: true }, root);
+    expect(await read(false)).toBeNull();
   });
 
   it('review 1: shows every STOP and HOLD verbatim, whatever was noted after it', async () => {
@@ -470,7 +488,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(held).toMatchObject({
       savedNextAction: ACTION,
       status: 'superseded',
-      statusReason: expect.stringContaining('last valid handoff, note 1 on T4009'),
+      statusReason: expect.stringContaining('Held by a STOP or HOLD note.'),
       holds: [
         { taskId: 'T4009', text: 'STOP. Do not merge #334.' },
         { taskId: 'T4010', text: 'STOP. No release.' },
