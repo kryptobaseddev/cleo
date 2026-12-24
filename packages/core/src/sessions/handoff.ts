@@ -553,15 +553,14 @@ export function prioritizeHandoffs<T extends HandoffEvidence>(
   }
   // Cover each affected scope before a burst of repeated holds from any one.
   const priority = new Map<T, number>();
-  for (const [key, row] of instructions) {
-    const plainNote =
-      key !== 'global' &&
-      !holds.has(key) &&
-      !row.nextAction &&
-      !row.continuation?.nextActions.length;
-    // When the stops alone exceed the window, protect one instruction per
-    // scope before repeat stops, and let the cut counts disclose overflow.
-    priority.set(row, projectHolds.size && projectHolds.size <= limit && plainNote ? 3 : 1);
+  // If distinct project holds overflow the view, reserve a single slot
+  // for the newest ordinary note. A hold on the same task does not turn
+  // that note into a structured next action.
+  let reserveNote = projectHolds.size > limit;
+  for (const row of instructions.values()) {
+    const plainNote = !row.nextAction && !row.continuation?.nextActions.length;
+    priority.set(row, projectHolds.size && plainNote && !reserveNote ? 3 : 1);
+    if (plainNote) reserveNote = false;
   }
   for (const row of projectHolds.values()) priority.set(row, 2);
   for (const row of holds.values()) priority.set(row, 0);

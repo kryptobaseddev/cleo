@@ -14,7 +14,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { computeBriefing } from '../briefing.js';
 import { readBriefingRecoverySection } from '../briefing-recovery.js';
-import { getLastHandoff, getProjectHandoff, PROJECT_HANDOFF_SESSION_WINDOW } from '../handoff.js';
+import {
+  getLastHandoff,
+  getProjectHandoff,
+  PROJECT_HANDOFF_SESSION_WINDOW,
+  prioritizeHandoffs,
+} from '../handoff.js';
 import { computeResumeBoard } from '../resume-board.js';
 
 let root: string;
@@ -362,6 +367,33 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       expect(full.history?.filter((row) => row.generatedContinuation)).toHaveLength(25);
     });
 
+    it.each([
+      5, 10, 20,
+    ])('T15615 reserves only one ordinary note when distinct holds overflow %i rows', (limit) => {
+      for (const count of [limit + 1, 2 * limit, 4 * limit]) {
+        const notes = Array.from({ length: 22 }, (_, i) => ({
+          note: 'Updated ' + i,
+          lastTask: 'T' + (600 + i),
+        }));
+        const holds = Array.from({ length: count }, (_, i) => ({ note: 'HOLD ' + i }));
+        const view = prioritizeHandoffs([...notes, ...holds], limit).slice(0, limit);
+        expect(view).toContain(notes[0]);
+        expect(view.filter((row) => row.note.startsWith('HOLD'))).toEqual(
+          holds.slice(0, limit - 1),
+        );
+      }
+    });
+
+    it('T15615 ranks a plain update by its own content when the same task has a hold', () => {
+      const notes = ['T600', 'T601'].map((lastTask) => ({ lastTask, note: 'Update ' + lastTask }));
+      const holds = ['T600', 'T601', 'T600', 'T601'].map((lastTask, i) => ({
+        lastTask,
+        note: 'HOLD ' + i,
+      }));
+      const view = prioritizeHandoffs([...notes, ...holds], 5).slice(0, 5);
+      expect(view).toEqual([...holds, notes[0]]);
+    });
+
     it('T15615 keeps distinct unscoped HOLDs ahead of 22 task notes without promoting repeated copies', async () => {
       const accessor = await getTaskAccessor(root);
       const plain = { orphan: undefined, continuation: undefined, openBlockers: [] };
@@ -677,9 +709,13 @@ describe('project handoff aggregated across sessions (T14958)', () => {
       const board = await computeResumeBoard(root, { prs: false, mbx: false });
       expect(board.continuity[0]?.note).toBe('Rerun the checks');
       expect(board.projectHandoff.workstreams[0]?.note).toBe('Rerun the checks');
-      expect(board.projectHandoff.cut).toMatchObject({ holds: 15, instructions: 1 });
-      expect(board.continuity.map((row) => row.id)).toEqual(
-        expect.arrayContaining(['ses_lead', 'ses_epic', 'ses_worker']),
+      // Nine distinct stops and the latest plain instruction fit. The
+      // three seed notes and older status update remain in history.
+      expect(board.projectHandoff.cut).toMatchObject({ holds: 12, instructions: 4 });
+      expect(board.continuity.filter((row) => row.continuation?.blockers.length)).toHaveLength(4);
+      const full = await getProjectHandoff(root, undefined, true);
+      expect(full.history?.map((row) => row.sessionId)).toEqual(
+        expect.arrayContaining(['ses_lead', 'ses_epic', 'ses_worker', 'ses_event21']),
       );
       expect(board.continuity).toContainEqual(expect.objectContaining({ id: 'ses_event20' }));
       expect(board.projectHandoff.full).toContain('--full');
