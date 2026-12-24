@@ -105,10 +105,13 @@ export async function releaseSessionMailbox(
 ): Promise<SessionEndMailbox> {
   const client = port ?? createAgentMbxClient();
   const rerun = `cleo session end --session ${session.id}`;
-  const refuse = (
-    why: string,
-    fix = `Rerun '${rerun}'; finished steps are skipped. If AgentMBX is broken, prefix it with CLEO_AGENTMBX_DISABLE=1 and release the mailbox yourself.`,
-  ): CleoError =>
+  const claims: SessionMailboxClaim[] = [...pending];
+  /** Once a release has started, disabling AgentMBX is refused, so never advise it then. */
+  const defaultFix = (): string =>
+    claims.some((claim) => !claim.released)
+      ? `Rerun '${rerun}'; finished steps are skipped. If it is refused again, find the holder with 'agentmbx identity list' and release it there first.`
+      : `Rerun '${rerun}'; finished steps are skipped. If AgentMBX is broken, prefix it with CLEO_AGENTMBX_DISABLE=1 and release the mailbox yourself.`;
+  const refuse = (why: string, fix = defaultFix()): CleoError =>
     // @sync-invariant none:local-only the mailbox lives in AgentMBX; nothing in cleo.db was written
     new CleoError(ExitCode.GENERAL_ERROR, why, { fix });
   const unresolved = (name: string, holder: { cli: string; session: string }): CleoError =>
@@ -118,7 +121,6 @@ export async function releaseSessionMailbox(
     );
   // Absent (or disabled) is the one failure that proves there is no lease to
   // release. A timeout does not, so it refuses.
-  const claims: SessionMailboxClaim[] = [...pending];
   const absent = (warning: string): boolean => {
     if (!warning.startsWith('agentmbx is not installed')) return false;
     const unproven = claims.find((claim) => !claim.released);

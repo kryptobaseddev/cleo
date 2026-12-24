@@ -371,7 +371,7 @@ function refusalOf(path: string): string {
     const { details } = error;
     const active = details !== undefined && isRecord(details) && details.ended === false;
     const state = active ? ' The CLEO session is still active and keeps its claims.' : '';
-    return `${error.message}.${state}${fix}`;
+    return `${error.message.replace(/\.$/, '')}.${state}${fix}`;
   } catch {
     return '';
   }

@@ -404,7 +404,10 @@ describe('session end mailbox (T15648)', () => {
     ['no result', { action: 'release', status: 'completed', target: RECEIPT.target }],
   ])('refuses a receipt that is %s', async (_kind, answer) => {
     agentmbx({ answer });
-    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    const failed = await sessionEnd(root, NOTE);
+    expect(failed).toMatchObject(refused);
+    // A started release cannot be skipped by disabling AgentMBX, so the fix must not say so.
+    expect(failed.error?.fix).not.toContain('CLEO_AGENTMBX_DISABLE');
     expect(await status()).toBe('active');
   });
 
@@ -439,7 +442,10 @@ describe('session end mailbox (T15648)', () => {
 
   it.each<[state: string, idle: unknown]>([
     ['unknown', { identity: { name: null, state: 'unknown' } }],
-    ['ambiguous', { identity: { state: 'ambiguous', name: null, candidates: ['worker', 'other'] } }],
+    [
+      'ambiguous',
+      { identity: { state: 'ambiguous', name: null, candidates: ['worker', 'other'] } },
+    ],
     ['nothing', {}],
   ])('refuses a harness AgentMBX reports as %s, before or after the release', async (_state, idle) => {
     const box = agentmbx({ idle });
