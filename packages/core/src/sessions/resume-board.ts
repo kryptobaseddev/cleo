@@ -800,9 +800,10 @@ export async function readResumeLead(
   mbx = true,
   prs = false,
   compact = false,
+  refresh = false,
 ) {
   await getTaskAccessor(projectRoot);
-  const board = await readLeadSnapshot(projectRoot, mbx, prs, compact);
+  const board = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
   const page = await readSessionHoldPage(projectRoot).catch(() => null);
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
   if (page) {
@@ -833,6 +834,24 @@ export async function readResumeLead(
     if (localOrca && fits(essential)) return essential;
     const terse = { ...essential, guidance: undefined };
     if (fits(terse)) return terse;
+
+    // Keep the exact root identifiers, notes and paging selectors. Even
+    // when a root is withheld, the lookup hint must yield to a real hold.
+    const untitled = {
+      ...terse,
+      roots: terse.roots.map((row) => ({ ...row, title: undefined })),
+    };
+    if (untitled.roots.some((row) => row.withheld) && fits(untitled)) return untitled;
+    const compactSources = { ...untitled, withheldRead: undefined };
+    if (fits(compactSources)) return compactSources;
+
+    // The cursor digest includes the complete live listing, even when
+    // only the count fits. Never displace an instruction to repeat heads.
+    if ('openPrHeads' in compactSources && board.prCheck.state === 'live') {
+      const { openPrHeads: _, ...sources } = compactSources;
+      const counted = { ...sources, prCheck: { ...board.prCheck, headsOmitted: true as const } };
+      if (fits(counted)) return counted;
+    }
   }
   // Never clip a blocker or displace a root to fit optional session history.
   return {
@@ -850,7 +869,13 @@ function leadByteLimit(age?: number | null) {
   return 8192 - (age == null ? 0 : 24 - String(age).length);
 }
 
-async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean, compact: boolean) {
+async function readLeadSnapshot(
+  projectRoot: string,
+  mbx: boolean,
+  prs: boolean,
+  compact: boolean,
+  refresh: boolean,
+) {
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
@@ -1030,6 +1055,19 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
     }
     return result;
   };
+  // A current listing is independent evidence. Never restore the action or
+  // cache a refusal just because the caller asked for a replacement.
+  const listIfFits = (refused: typeof result) => {
+    if (live && prCheck.state === 'live') {
+      const listed = {
+        ...refused,
+        prCheck: { ...prCheck, headsOmitted: undefined },
+        openPrHeads: live.nodes,
+      };
+      if (fits(listed)) return listed;
+    }
+    return refused;
+  };
   // A displaced checkpoint can never seed a cursor or action. Still report
   // exact live heads when they fit, even when the newest note was withheld.
   if (history) {
@@ -1052,15 +1090,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
         history.interveningNotes = undefined;
       }
     }
-    if (live && prCheck.state === 'live') {
-      const withHeads = {
-        ...refused,
-        prCheck: { ...prCheck, headsOmitted: undefined },
-        openPrHeads: live.nodes,
-      };
-      if (fits(withHeads)) return withHeads;
-    }
-    return refused;
+    return listIfFits(refused);
   }
   // An unavailable live listing must never fall back to a local-only cursor.
   if (live === null) return incomplete();
@@ -1092,8 +1122,10 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
       (incumbent.state === 'unknown' && incumbent.reason === 'no-local-record') ||
       verifiedLive
     )
-  )
-    return incomplete();
+  ) {
+    const refused = incomplete();
+    return refresh ? listIfFits(refused) : refused;
+  }
   // Ignore only sampling time and the ticking age. A threshold crossing
   // changes the observation itself. The reply always carries fresh evidence.
   const role =
@@ -1222,14 +1254,7 @@ async function readLeadSnapshot(projectRoot: string, mbx: boolean, prs: boolean,
       const refused = incomplete();
       // The open target moved. Expose the new revision for inspection,
       // without reviving the old instruction, its review or its cursor.
-      if (!task && result.actionPrStatus === 'verified-open' && prCheck.state === 'live') {
-        const observed = {
-          ...refused,
-          prCheck: { ...prCheck, headsOmitted: undefined },
-          openPrHeads: live.nodes,
-        };
-        if (fits(observed)) return observed;
-      }
+      if (!task && result.actionPrStatus === 'verified-open') return listIfFits(refused);
       if (task || result.actionPrStatus !== 'merged' || prCheck.state !== 'live') return refused;
 
       // Preserve the refusal and null cursor. A remaining link can guide inspection,
