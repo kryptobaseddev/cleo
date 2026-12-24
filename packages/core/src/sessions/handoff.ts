@@ -30,6 +30,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
 import { retainedActionReceipt } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
+import { getLogger } from '../logger.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
@@ -334,6 +335,19 @@ export async function persistHandoff(
   const session = sessions.find((s) => s.id === sessionId);
   if (!session) {
     throw new CleoError(ExitCode.SESSION_NOT_FOUND, `Session '${sessionId}' not found`);
+  }
+
+  // T15642: a STOP or HOLD written only here must outlive this handoff. First, so a
+  // session that ended before (its write-once entry exists) still records a new one.
+  // Failure never blocks the handoff, which carries the same text.
+  try {
+    const { captureSessionHolds } = await import('../store/lead-directives.js');
+    await captureSessionHolds(projectRoot, sessionId, handoff);
+  } catch (err) {
+    getLogger('handoff').warn(
+      { err, sessionId },
+      'STOP or HOLD not recorded as a standing directive; it remains in the session handoff',
+    );
   }
 
   const handoffJson = JSON.stringify(handoff);
@@ -779,9 +793,15 @@ export type HandoffWindow = Awaited<ReturnType<typeof readHandoffWindow>>;
  * Read exact, dated historical evidence only. Each page is a separate
  * inspection, never authority to act. Task directive retirement belongs to
  * the directive store. These session observations do not override it.
+ * The lead board passes `recorded` to leave out what a directive already
+ * carries, retired ones included (T15642). An explicit history read never does.
  * @internal
  */
-export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.first') {
+export async function readSessionHoldPage(
+  projectRoot: string,
+  cursor = 'holds.first',
+  recorded?: Awaited<ReturnType<typeof import('../store/lead-directives.js').readRecordedHolds>>,
+) {
   const accessor = await getTaskAccessor(projectRoot);
   let before: { endedAt: string; id: string } | undefined;
   if (cursor !== 'holds.first') {
@@ -825,9 +845,12 @@ export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.f
     }
     const notes = new Set<string>();
     const blockers = new Set<string>();
+    const ended = { id: session.id, endedAt: session.endedAt! };
+    const open = (text: string, item: boolean) => !recorded?.(ended, text, item);
     for (const source of [primary, fallback]) {
       if (!source) continue;
-      if (typeof source.note === 'string' && isSessionHold(source.note)) notes.add(source.note);
+      if (typeof source.note === 'string' && isSessionHold(source.note) && open(source.note, false))
+        notes.add(source.note);
       if (
         ('generatedContinuation' in source && source.generatedContinuation) ||
         ('orphan' in source && source.orphan)
@@ -835,10 +858,11 @@ export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.f
         continue;
       const actions = source.continuation?.nextActions;
       for (const text of [source.nextAction, ...(Array.isArray(actions) ? actions : [])])
-        if (typeof text === 'string' && isSessionHold(text)) notes.add(text);
+        if (typeof text === 'string' && isSessionHold(text) && open(text, true)) notes.add(text);
       const raw = source.continuation?.blockers;
       if (Array.isArray(raw))
-        for (const item of raw) if (typeof item === 'string' && item.trim()) blockers.add(item);
+        for (const item of raw)
+          if (typeof item === 'string' && item.trim() && open(item, true)) blockers.add(item);
     }
     if (!unreadable && !notes.size && !blockers.size) return [];
     return [
@@ -851,13 +875,20 @@ export async function readSessionHoldPage(projectRoot: string, cursor = 'holds.f
       },
     ];
   });
-  const nextCursor = more
-    ? 'holds.' + Buffer.from(sessions.at(-1)!.id).toString('base64url')
-    : null;
+  const last = more ? sessions.at(-1) : undefined;
+  const nextCursor = last ? 'holds.' + Buffer.from(last.id).toString('base64url') : null;
   return {
     holds,
     nextCursor,
-    ...(nextCursor && { next: 'cleo session board --lead --cursor ' + nextCursor }),
+    ...(last && {
+      next: 'cleo session board --lead --cursor ' + nextCursor,
+      // A hold older than this page must not vanish unmarked (T15642).
+      unscannedSessions: await accessor.countSessions({
+        status: 'ended',
+        withHandoff: true,
+        newestEnded: { limit: 0, before: { endedAt: last.endedAt!, id: last.id } },
+      }),
+    }),
     authority: 'evidence-only' as const,
   };
 }
