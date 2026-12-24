@@ -41,6 +41,7 @@
  * @module store/migration-runner
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { basename } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MigrationMeta } from 'drizzle-orm/migrator';
@@ -74,6 +75,29 @@ const MAX_BUSY_RETRIES = 5;
 const BUSY_BASE_DELAY_MS = 100;
 const BUSY_MAX_DELAY_MS = 2000;
 
+const documentRead = new AsyncLocalStorage<boolean>();
+
+/**
+ * A one-shot document reader needs the data schema but can leave optional
+ * lookup indexes pending. Never use this on a long-lived handle or daemon.
+ * The next ordinary open sees the original journal and runs all the hooks.
+ */
+export function withDeferredDocumentIndexes<T>(read: () => T): T {
+  return documentRead.run(true, read);
+}
+
+/** Accept only single, idempotent, non-unique index statements. Fail closed. */
+function optionalIndexesOnly(pending: readonly MigrationMeta[]): boolean {
+  return pending.every(
+    ({ sql }) =>
+      sql.length > 0 &&
+      sql.every((statement) => {
+        const ddl = statement.trim().replace(/^(?:--[^\n]*\n\s*)+/, '');
+        return /^CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+[^;]+;?$/i.test(ddl);
+      }),
+  );
+}
+
 /** Optional work around the brackets (D4 ordering). */
 export interface MigrationBracketHooks {
   /**
@@ -87,7 +111,7 @@ export interface MigrationBracketHooks {
   /** Inside each bracket, before the statements: drop the capture triggers (S2). */
   suspendCapture?(db: DatabaseSync): void;
   /** Inside each bracket, after the statements: reinstall the capture triggers (S2). */
-  reinstallCapture?(db: DatabaseSync): void;
+  reinstallCapture?(db: DatabaseSync, indexJournalInsert?: boolean): void;
   /** After each committed bracket: re-baseline `chash` for the file's tables (S3). */
   afterMigration?(db: DatabaseSync, migration: { name: string; hash: string }): void;
 }
@@ -135,6 +159,8 @@ export class LegacyLineageRefusedError extends Error {
 
 /** What {@link runBracketedMigrations} did. */
 export interface MigrationRunReport {
+  /** Unjournaled optional indexes left for the next regular project open. */
+  readonly deferred?: string[];
   /** Names of the migrations applied, in order. */
   readonly applied: string[];
   /** Names of the files that ran with `foreign_keys = OFF` (rebuilds). */
@@ -645,7 +671,7 @@ function migrationBracket(
       }
     }
     for (const stmt of statements) nativeDb.prepare(stmt).run();
-    nativeDb
+    const journal = nativeDb
       .prepare(
         `INSERT INTO main."${MIGRATIONS_TABLE}" ("hash", "created_at", "name", "applied_at") values(?, ?, ?, ?)`,
       )
@@ -665,7 +691,11 @@ function migrationBracket(
       // @sync-invariant none:local-only a migration that adds FK violations is refused locally before commit; schema, not synced rows
       if (added.length > 0) throw new MigrationForeignKeyError(migration.name ?? '', added);
     }
-    hooks.reinstallCapture?.(nativeDb);
+    const indexJournalInsert =
+      journal.changes === 1 &&
+      statements.length > 0 &&
+      statements.every((stmt) => /^\s*CREATE\s+INDEX\b/i.test(code(stmt)));
+    hooks.reinstallCapture?.(nativeDb, indexJournalInsert);
     nativeDb.exec('COMMIT');
     committed = true;
   } catch (err) {
@@ -726,6 +756,16 @@ export function runBracketedMigrations(
       });
       if (pending.length === 0) break;
       if (!hooked) {
+        // Decide on the entire reconciled set before the backup or any
+        // sync work. Never defer part of a migration pass or mark it done.
+        if (
+          documentRead.getStore() &&
+          lineages.length === 1 &&
+          basename(lineage.folder) === 'drizzle-cleo-project' &&
+          optionalIndexesOnly(pending)
+        ) {
+          return { applied, rebuilds, deferred: pending.map((m) => m.name ?? m.hash) };
+        }
         hooks.beforePendingMigrations?.(nativeDb, pending);
         hooks.beforeMigrations?.(nativeDb);
         hooked = true;

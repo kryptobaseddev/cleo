@@ -306,6 +306,10 @@ class SealInputError extends Error {}
 class TableContext {
   private readonly defs = new Map<string, CaptureTableDef | null>();
   private readonly stmts = new Map<string, StatementSync>();
+  private readonly projections = new WeakMap<
+    CaptureTableDef,
+    { columns: string[]; query: StatementSync } | null
+  >();
   private readonly sources = new Map<string, ReadonlySet<string>>();
   private readonly stamps = new Map<string, ReadonlySet<string>>();
   /** The last live D capture's seq per `tbl\0uid`, listed on first use ({@link deletedBirthFp}). */
@@ -323,6 +327,31 @@ class TableContext {
       this.stmts.set(sql, st);
     }
     return st;
+  }
+
+  /** Reuse only the projection for this definition and schema pass. Always read live values. */
+  chashProjection(def: CaptureTableDef) {
+    const cached = this.projections.get(def);
+    if (cached !== undefined) return cached;
+    const spec = rowIdentitySpec(this.scope, def.table);
+    const localKey = new Set(spec?.kind === 'minted' ? spec.key : []);
+    const sources = this.refSources(def.table);
+    const columns = def.columns.filter(
+      (c) => !def.secret.has(c) && !OP_IDENTITY.has(c) && !localKey.has(c) && !sources.has(c),
+    );
+    if (columns.length === 0) {
+      this.projections.set(def, null);
+      return null;
+    }
+    // A dedicated array statement preserves enc() and column order without a
+    // SQLite JSON object and JSON.parse for every row. Never change a shared stmt.
+    const query = this.db.prepare(
+      `SELECT ${columns.map((c) => enc(q(c))).join(', ')} FROM ${q(def.table)} WHERE ${q(UID_COLUMN)} = ?`,
+    );
+    query.setReturnArrays(true);
+    const projection = { columns, query };
+    this.projections.set(def, projection);
+    return projection;
   }
 
   /**
@@ -1044,23 +1073,15 @@ export function sealerRowView(db: DatabaseSync, scope: TableScope): SealerRowVie
 }
 
 function chashOf(ctx: TableContext, def: CaptureTableDef, uid: string): string | null {
-  const spec = rowIdentitySpec(ctx.scope, def.table);
-  const localKey = new Set(spec?.kind === 'minted' ? spec.key : []);
-  const sources = ctx.refSources(def.table);
-  const cols = def.columns.filter(
-    (c) => !def.secret.has(c) && !OP_IDENTITY.has(c) && !localKey.has(c) && !sources.has(c),
-  );
-  if (cols.length === 0) return null;
-  const stamps = ctx.timestamps(def.table);
-  const row = ctx
-    .stmt(
-      `SELECT ${chunkedObject(cols.map((c) => [c, enc(q(c))] as const))} AS img FROM ${q(def.table)} WHERE ${q(UID_COLUMN)} = ?`,
-    )
-    .get(uid) as { img: string } | undefined;
+  const projection = ctx.chashProjection(def);
+  if (!projection) return null;
+  const row = projection.query.get(uid) as unknown as string[] | undefined;
   if (!row) return null;
+  const stamps = ctx.timestamps(def.table);
   const wire: Record<string, WireValue> = {};
-  for (const [col, raw] of Object.entries(JSON.parse(row.img) as Record<string, string>)) {
-    const local = decodeEnc(raw);
+  for (let i = 0; i < projection.columns.length; i++) {
+    const col = projection.columns[i] as string;
+    const local = decodeEnc(row[i] as string);
     const ref = def.refs.get(col);
     const v =
       ref && local !== null
@@ -2097,23 +2118,29 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
     };
   }
   const ctx = new TableContext(db, scope);
-  const syncSet = new Set(syncSetTables(scope).filter((t) => hasTable(db, t)));
   const inBaseline = new Set<string>();
   const divergent = new Set<string>();
-  // A row with a live capture differs because of a captured edit the sealer
-  // will hash: neither in baseline nor an uncaptured divergence.
-  const liveCapture = hasTable(db, '_sync_capture')
-    ? db.prepare("SELECT 1 FROM _sync_capture WHERE state = 'live' AND tbl = ? AND uid = ? LIMIT 1")
-    : null;
-  for (const m of db
-    .prepare('SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0')
-    .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
-    if (!syncSet.has(m.tbl)) continue;
-    if (liveCapture?.get(m.tbl, m.uid)) continue;
-    const def = ctx.tableDef(m.tbl);
+  // A live capture belongs to the sealer. The capture key is (tbl, rk, op),
+  // not (tbl, uid). Build the UID exclusion once per table, including when
+  // a restored outbox holds many inherited captures. A null UID must never
+  // exclude an unrelated row. Stream the (tbl, uid) primary key range.
+  const exclude = hasTable(db, '_sync_capture')
+    ? " AND uid NOT IN (SELECT uid FROM _sync_capture WHERE tbl = $tbl AND state = 'live' AND uid IS NOT NULL)"
+    : '';
+  const rows = db.prepare(
+    'SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0 AND tbl = $tbl' + exclude,
+  );
+  for (const tbl of syncSetTables(scope)) {
+    if (!hasTable(db, tbl)) continue;
+    const def = ctx.tableDef(tbl);
     if (!def) continue;
-    if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(m.tbl, m.uid));
-    else divergent.add(m.tbl);
+    for (const m of rows.iterate({ $tbl: tbl }) as Iterable<{
+      uid: string;
+      chash: string | null;
+    }>) {
+      if (chashOf(ctx, def, m.uid) === m.chash) inBaseline.add(metaKey(tbl, m.uid));
+      else divergent.add(tbl);
+    }
   }
   return { inBaseline, divergent, suspect: suspectTables(db), changes: totalChanges(db), version };
 }
@@ -2141,11 +2168,14 @@ export function chashBaselineSnapshot(db: DatabaseSync, scope: TableScope): Chas
  * @param scope - Its scope.
  * @param snapshot - From {@link chashBaselineSnapshot} before the pass, or the
  *   previous re-baseline's `snapshot`.
+ * @param indexJournalInsert - Runner confirmed only CREATE INDEX and one
+ *   journal insert, with no intervening commit from another connection.
  */
 export function rebaselineChash(
   db: DatabaseSync,
   scope: TableScope,
   snapshot: ChashSnapshot,
+  indexJournalInsert = false,
 ): ChashRebaseline {
   const version = syncSetVersion(db, scope);
   const changes = totalChanges(db);
@@ -2160,11 +2190,19 @@ export function rebaselineChash(
   return run(() => {
     const ctx = new TableContext(db, scope);
     const skip = new Set([...snapshot.suspect, ...suspectTables(db)]);
-    markSuspect(
+    const marked = markSuspect(
       db,
       scope,
       [...snapshot.divergent].filter((t) => !skip.has(t)),
     );
+    // Check both sides of markSuspect. Only the journal insert may have
+    // occurred before it, then exactly one metadata upsert per marked table.
+    const skipScan =
+      indexJournalInsert &&
+      inTxn &&
+      version === snapshot.version &&
+      changes === snapshot.changes + 1 &&
+      totalChanges(db) === changes + marked.length;
     const liveCapture = hasTable(db, '_sync_capture')
       ? db.prepare(
           "SELECT 1 FROM _sync_capture WHERE state = 'live' AND tbl = ? AND uid = ? LIMIT 1",
@@ -2172,9 +2210,14 @@ export function rebaselineChash(
       : null;
     const setChash = db.prepare('UPDATE _sync_row_meta SET chash = ? WHERE tbl = ? AND uid = ?');
     let rows = 0;
-    for (const m of db
-      .prepare('SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0')
-      .all() as Array<{ tbl: string; uid: string; chash: string | null }>) {
+    const candidates = skipScan
+      ? []
+      : (db.prepare('SELECT tbl, uid, chash FROM _sync_row_meta WHERE deleted = 0').all() as Array<{
+          tbl: string;
+          uid: string;
+          chash: string | null;
+        }>);
+    for (const m of candidates) {
       if (!snapshot.inBaseline.has(metaKey(m.tbl, m.uid)) || skip.has(m.tbl)) continue;
       if (liveCapture?.get(m.tbl, m.uid)) continue;
       const def = ctx.tableDef(m.tbl);
