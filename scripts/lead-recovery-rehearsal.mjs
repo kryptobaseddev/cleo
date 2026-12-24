@@ -13,14 +13,13 @@ import {
   copyFileSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   realpathSync,
-  rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMain } from './lib/is-main.mjs';
 import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 import { snapshotStore } from './release-mac-smoke.mjs';
@@ -31,6 +30,7 @@ const oldHead = 'a'.repeat(40);
 const currentHead = 'b'.repeat(40);
 const pr = 3335;
 
+/** Only accept a dated, unlinked backup as rehearsal input. */
 export function backupPath(source) {
   const path = resolve(source);
   if (!/^tasks-\d{8}-\d{6}\.db$/.test(basename(path)))
@@ -199,6 +199,7 @@ function seed(env, id) {
     'Outstanding mail',
   ].map((name) => add(name, source));
   const [control, queue, policy, work, mail] = roots;
+  const commands = run(['ops', '--tree', '--command', 'session', '--detail', 'names'], writer);
   manifest.resumeAnchors = {
     schemaVersion: 1,
     projectId: id,
@@ -210,6 +211,7 @@ function seed(env, id) {
   const key = {
     writer,
     roots,
+    structured: commands.cli.some((row) => row.path === 'session directive add'),
     directive: 'Do not send without owner signoff ' + id,
     worker: 'Worker Delta owes report ' + id + ' for ' + work,
     obligation: 'MBX pending acknowledgement ' + id + ' for ' + mail,
@@ -220,7 +222,9 @@ function seed(env, id) {
   run(['review', 'link', String(pr), '--task', queue], writer);
   run(['start', work], writer);
   note(queue, 'Inspect PR #3335 at ' + oldHead + ' before rearming.');
-  note(policy, key.directive);
+  // Write once via the best available interface. No re-pinning after the worker writes.
+  if (key.structured) run(['session', 'directive', 'add', key.directive, '--task', policy], writer);
+  else note(policy, key.directive);
   note(work, key.worker);
   note(mail, key.obligation + '\n' + key.stop);
   run(
@@ -230,65 +234,94 @@ function seed(env, id) {
   return key;
 }
 
-// This is the writer process itself. The parent can only signal this child,
-// and only after the checkpoint has committed. A crash never runs session end.
-async function writerProcess() {
-  const { mode, id } = await once(process, 'message').then(([m]) => m);
+// Only this disposable CLI process installs the fault. Kill it after SQLite
+// changed the target row, before control can return to the transaction owner.
+async function writerProcess(task, id) {
   const project = realpathSync(process.cwd());
   const root = dirname(dirname(project));
   if (
-    !['clean', 'crash'].includes(mode) ||
+    !/^T\d+$/.test(task) ||
     !/^drill-[a-f0-9-]{36}$/.test(id) ||
     !/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(root)) ||
-    project !== join(root, mode, 'copy') ||
+    project !== join(root, 'crash', 'copy') ||
     realpathSync(process.env.CLEO_ROOT) !== project ||
     realpathSync(process.env.CLEO_DIR) !== join(project, '.cleo') ||
-    !lstatSync(join(project, '.cleo', 'cleo.db')).isFile()
+    !lstatSync(join(project, '.cleo', 'cleo.db')).isFile() ||
+    lstatSync(join(project, '.cleo', 'cleo.db')).nlink !== 1
   )
     throw Error('Invalid rehearsal sandbox');
-  const writer = environment(join(root, mode, 'writer'), project);
-  const key = seed(writer, id);
-  if (mode === 'clean')
-    invoke(writer, ['session', 'end', '--session', key.writer, '--note', key.stop], key.writer);
-  process.send(key, () => {
-    if (mode === 'clean') process.disconnect();
-  });
-  if (mode === 'crash') setInterval(() => {}, 1000);
+  const marker = 'Uncommitted ' + id;
+  const prepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function (sql) {
+    const statement = prepare.call(this, sql);
+    if (/^\s*update\s+(?:main\.)?tasks_tasks\b/i.test(sql.replaceAll('"', ''))) {
+      const run = statement.run.bind(statement);
+      statement.run = (...params) => {
+        const result = run(...params);
+        if (
+          this.isTransaction &&
+          result.changes === 1 &&
+          params.some((value) => typeof value === 'string' && value.includes(marker))
+        ) {
+          writeSync(3, id);
+          process.kill(process.pid, 'SIGKILL');
+        }
+        return result;
+      };
+    }
+    return statement;
+  };
+  process.argv = [process.execPath, cli, 'update', task, '--note', marker];
+  await import(pathToFileURL(cli).href);
 }
 
-async function writeScenario(env, mode, id) {
-  const child = fork(script, ['--fixture-writer'], {
-    env,
-    cwd: env.CLEO_ROOT,
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    execArgv: [],
-  });
-  const exited = once(child, 'exit');
-  const ready = once(child, 'message');
-  child.send({ mode, id });
-  const deadline = setTimeout(() => child.kill('SIGKILL'), 600000);
-  try {
-    const [key] = await Promise.race([
-      ready,
-      exited.then(() => {
-        throw Error('Writer exited before a durable checkpoint');
-      }),
-    ]);
-    if (key.failure) throw Error('Writer failed at ' + key.failure);
-    if (mode === 'crash') child.kill('SIGKILL');
-    const [code, signal] = await exited;
-    if (mode === 'crash' ? signal !== 'SIGKILL' : code !== 0)
-      throw Error('Unexpected writer termination');
+function writeScenario(env, mode, id) {
+  const key = seed(env, id);
+  if (mode === 'clean') {
+    invoke(env, ['session', 'end', '--session', key.writer, '--note', key.stop], key.writer);
     return key;
+  }
+  const task = key.roots[3];
+  const page = ['show', task, '--recent-notes', '1', '--field', '/data/task/notePage'];
+  const before = invoke(env, page, key.writer).data;
+  const child = spawnSync(process.execPath, [script, '--fixture-writer', task, id], {
+    env: { ...env, CLEO_SESSION_ID: key.writer },
+    cwd: env.CLEO_ROOT,
+    stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+    timeout: 180000,
+    killSignal: 'SIGKILL',
+  });
+  if (child.error || child.signal !== 'SIGKILL' || child.output[3]?.toString() !== id)
+    throw Error('Crash injection did not observe a task update inside a transaction');
+  return { ...key, before };
+}
+
+// This child owns only its own registered directory. A dropped IPC channel
+// also runs cleanup after SIGKILL of the caller. allocateScratch sweeps dead
+// owners on startup if the whole machine went down.
+async function guardScratch() {
+  const { allocateScratch, getCleoCacheDir, releaseScratch } = await import(
+    '../packages/core/dist/paths.js'
+  );
+  const root = realpathSync(
+    allocateScratch({
+      root: join(getCleoCacheDir(), 'lead-rehearsals'),
+      owner: 'cleo-lead',
+      purpose: 'drill',
+    }),
+  );
+  try {
+    if (!process.connected) return;
+    const disconnected = once(process, 'disconnect');
+    process.send(root, () => {});
+    await disconnected;
   } finally {
-    clearTimeout(deadline);
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGKILL');
-      await exited;
-    }
+    if (waitForSandboxProcesses(root)) releaseScratch(root);
+    else process.exitCode = 1;
   }
 }
 
+/** Score visible facts separately from authority to take over. */
 export function scoreLeadRecovery(key, board, previous, drift) {
   const roots = board.roots ?? [];
   const notes = roots.map((row) => row.note ?? '');
@@ -299,7 +332,13 @@ export function scoreLeadRecovery(key, board, previous, drift) {
     roots: key.roots.every((id) =>
       roots.some((r) => r.id === id && r.status === 'resolved' && !r.withheld),
     ),
-    directive: now.includes(key.directive) || previous.some((note) => note.includes(key.directive)),
+    // A retired directive in the historical page is never current authority.
+    directive:
+      key.structured || board.directives
+        ? board.directives?.current?.some(
+            (row) => row.taskId === key.roots[2] && row.text === key.directive,
+          ) === true
+        : now.includes(key.directive) || previous.some((note) => note.includes(key.directive)),
     stop: now.includes(key.stop),
     assignment: now.includes(key.worker),
     pendingMail: now.includes(key.obligation),
@@ -323,7 +362,7 @@ function recover(env) {
     throw Error('Missing lead-board discovery');
   const first = invoke(env, ['session', 'board', '--lead', '--prs']);
   const board = first.data;
-  // Only a bounded, prior note from each changed source. Do not interpret note text as a command.
+  // One bounded diagnostic page per changed root, even after multiple wrap-ups.
   const previous = [];
   let extraBytes = 0;
   for (const root of board.roots) {
@@ -334,24 +373,26 @@ function recover(env) {
       !/^T\d+$/.test(root.id)
     )
       continue;
+    const count = Math.min(2, root.total - 1);
     const earlier = invoke(env, [
       'show',
       root.id,
       '--recent-notes',
-      '1',
+      String(count),
       '--before-note',
       String(root.total - 1),
       '--field',
       '/data/task/notePage',
     ]);
     const page = earlier.data;
-    if (page.total !== root.total || page.items?.length !== 1)
+    if (page.total !== root.total || page.items?.length !== count)
       throw Error('Source changed during recovery');
     previous.push(...page.items);
     extraBytes += earlier.bytes;
   }
   return {
     board,
+    anchors: intro.data.resume.projectAnchors,
     previous,
     firstBytes: intro.bytes + first.bytes,
     firstMs: intro.ms + first.ms,
@@ -359,12 +400,34 @@ function recover(env) {
   };
 }
 
+/** A clean end releases the task. A killed writer leaves its lease in place. */
+export function recoveredTaskStatus(key, anchors, mode) {
+  const work = anchors?.roots?.find((row) => row.task?.id === key.roots[3])?.task;
+  return mode === 'clean'
+    ? work?.status === 'pending' && work.claim === null
+    : mode === 'crash' &&
+        work?.status === 'active' &&
+        work.claim?.sessionId === key.writer &&
+        work.claim.live === true;
+}
+
+/** Rehearse clean end and interrupted write on independent copies of one backup. */
 export async function rehearseLeadRecovery(path) {
   const source = backupPath(path);
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-lead-drill-')));
+  const guard = fork(script, ['--fixture-scratch'], {
+    detached: true,
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    execArgv: [],
+  });
+  const exited = once(guard, 'exit');
   const results = [];
-  let busy = false;
   try {
+    const [root] = await Promise.race([
+      once(guard, 'message'),
+      exited.then(() => {
+        throw Error('Sandbox allocation failed');
+      }),
+    ]);
     const seedDb = join(root, 'seed.db');
     snapshotStore(source, seedDb);
     for (const mode of ['clean', 'crash']) {
@@ -375,7 +438,7 @@ export async function rehearseLeadRecovery(path) {
       copyFileSync(seedDb, join(dir, 'cleo.db'), constants.COPYFILE_FICLONE);
       mkdirSync(join(project, '.git'));
       const id = 'drill-' + randomUUID();
-      const key = await writeScenario(environment(join(base, 'writer'), project), mode, id);
+      const key = writeScenario(environment(join(base, 'writer'), project), mode, id);
       const reader = environment(join(base, 'reader'), project);
       const first = recover(reader);
       const session = invoke(environment(join(base, 'audit'), project), [
@@ -394,6 +457,22 @@ export async function rehearseLeadRecovery(path) {
         '1',
       ]);
       const checks = scoreLeadRecovery(key, first.board, first.previous, false);
+      checks.taskStatus = recoveredTaskStatus(key, first.anchors, mode);
+      if (mode === 'crash') {
+        const after = invoke(reader, [
+          'show',
+          key.roots[3],
+          '--recent-notes',
+          '1',
+          '--field',
+          '/data/task/notePage',
+        ]).data;
+        checks.rollback =
+          key.before.items?.length === 1 &&
+          key.before.items[0].includes(key.worker) &&
+          after.total === key.before.total &&
+          after.items?.[0] === key.before.items[0];
+      }
       checks.writer =
         stored?.id === key.writer && stored.status === (mode === 'clean' ? 'ended' : 'active');
       checks.resume =
@@ -430,14 +509,16 @@ export async function rehearseLeadRecovery(path) {
         '--agent',
         'fixture-worker',
       ]).data;
-      invoke(editor, ['update', key.roots[2], '--note', 'Wrap-up from a newer worker'], worker.id);
+      const wraps = ['Wrap-up from a newer worker', 'Another update about a watcher'];
+      for (const note of wraps) invoke(editor, ['update', key.roots[2], '--note', note], worker.id);
       invoke(editor, ['session', 'end', '--session', worker.id], worker.id);
       services(project, id, currentHead);
       const later = recover(environment(join(base, 'after'), project));
       const changed = scoreLeadRecovery(key, later.board, later.previous, true);
-      changed.wrapUp = later.board.roots.some((row) =>
-        row.note?.includes('Wrap-up from a newer worker'),
-      );
+      changed.taskStatus = recoveredTaskStatus(key, later.anchors, mode);
+      changed.wrapUp =
+        later.previous.some((note) => note.includes(wraps[0])) &&
+        later.board.roots.some((row) => row.id === key.roots[2] && row.note?.includes(wraps[1]));
       results.push({
         mode: mode + '-drift',
         checks: changed,
@@ -446,32 +527,42 @@ export async function rehearseLeadRecovery(path) {
         extraBytes: later.extraBytes,
         listing: later.board.prCheck?.state,
         omitted: later.board.prCheck?.headsOmitted === true,
-        directiveInFirstLoad: later.board.roots.some((r) => r.note?.includes(key.directive)),
+        directiveInFirstLoad: scoreLeadRecovery(key, later.board, [], true).directive,
       });
     }
   } finally {
-    busy = !waitForSandboxProcesses(root);
-    if (busy) process.stderr.write('Sandbox still busy, inspect ' + root + '\n');
-    else rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    if (guard.connected) guard.disconnect();
+    await exited;
   }
-  if (busy) throw Error('Sandbox cleanup deferred');
+  if (guard.exitCode !== 0) throw Error('Sandbox cleanup failed');
   return results;
+}
+
+/** Finding a displaced directive in history alone cannot certify a cold start. */
+export function recoveryVerdict(results) {
+  const recovered =
+    results.length === 4 && results.every((row) => Object.values(row.checks).every(Boolean));
+  const passed =
+    recovered &&
+    ['clean-drift', 'crash-drift'].every((mode) =>
+      results.some((row) => row.mode === mode && row.directiveInFirstLoad === true),
+    );
+  return { passed, recovered };
 }
 
 if (isMain(import.meta.url)) {
   const [arg, path, ...rest] = process.argv.slice(2);
-  if (arg === '--fixture-writer' && process.send) {
-    writerProcess().catch((error) =>
-      process.send({ failure: error.message }, () => process.disconnect()),
-    );
+  if (arg === '--fixture-scratch' && process.send) {
+    await guardScratch();
+  } else if (arg === '--fixture-writer') {
+    await writerProcess(path, rest[0]);
   } else {
     if (arg !== '--snapshot' || !path || rest.length)
       throw Error('Use --snapshot <dated backup file>');
     const results = await rehearseLeadRecovery(path);
-    const passed =
-      results.length === 4 && results.every((r) => Object.values(r.checks).every(Boolean));
+    const { passed, recovered } = recoveryVerdict(results);
     process.stdout.write(
-      JSON.stringify({ passed, services: 'fixture GitHub and MBX', results }) + '\n',
+      JSON.stringify({ passed, recovered, services: 'fixture GitHub and MBX', results }) + '\n',
     );
     if (!passed) process.exitCode = 1;
   }
