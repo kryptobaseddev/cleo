@@ -890,6 +890,7 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
   ) {
     return { prefix, suffix };
   }
+  return undefined;
 }
 
 async function readLeadSnapshot(
