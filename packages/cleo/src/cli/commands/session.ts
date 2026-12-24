@@ -24,8 +24,13 @@
  * @epic T4454
  */
 
-import type { SessionContinuation } from '@cleocode/contracts';
+import type {
+  SessionContinuation,
+  SessionEndResult,
+  SessionHandoffShowResult,
+} from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { HandoffData } from '@cleocode/core/sessions/handoff.js';
 import { defineCommand, showUsage } from 'citty';
 import {
   dispatchFromCli,
@@ -35,7 +40,7 @@ import {
 } from '../../dispatch/adapters/cli.js';
 import { allowsCompactProjection } from '../field-context.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
+import { cliError, cliOutput } from '../renderers/index.js';
 
 /** cleo session start — start a new session */
 const startCommand = defineCommand({
@@ -191,15 +196,30 @@ async function promptOwnerAuthPassword(sessionName: string): Promise<string | nu
 async function continuationFromArgv(
   rawArgs: readonly string[],
 ): Promise<Partial<SessionContinuation>> {
-  const { flagValues } = await import('../repeated-flags.js');
+  const { readFlags } = await import('../repeated-flags.js');
+  const read = (name: string, single = false) => {
+    const { values, count } = readFlags(rawArgs, name);
+    const blank = name !== 'note' && name !== 'next-action' && values.some((v) => !v.trim());
+    if (count !== values.length || (single && count > 1) || blank) {
+      cliError(
+        `Provide --${name}${single ? ' once' : ''} with a value or omit it.`,
+        ExitCode.INVALID_INPUT,
+        { name: 'E_INVALID_INPUT', fix: 'Check cleo session end --help before retrying.' },
+        { operation: 'session.end' },
+      );
+      process.exit(ExitCode.INVALID_INPUT);
+    }
+    return values;
+  };
+  for (const name of ['session', 'note', 'emit-markdown', 'stale']) read(name, true);
   return {
-    changedWork: flagValues(rawArgs, 'changed'),
-    nextActions: flagValues(rawArgs, 'next-action'),
-    blockers: flagValues(rawArgs, 'blocker'),
-    branches: flagValues(rawArgs, 'branch'),
-    worktrees: flagValues(rawArgs, 'worktree'),
-    prHeads: flagValues(rawArgs, 'pr-head'),
-    refs: flagValues(rawArgs, 'ref'),
+    changedWork: read('changed'),
+    nextActions: read('next-action'),
+    blockers: read('blocker'),
+    branches: read('branch'),
+    worktrees: read('worktree'),
+    prHeads: read('pr-head'),
+    refs: read('ref'),
   };
 }
 
@@ -266,10 +286,19 @@ const endCommand = defineCommand({
     },
   },
   async run({ args, rawArgs }) {
+    const emitMarkdownPath = args['emit-markdown'];
+    const continuation = await continuationFromArgv(rawArgs ?? []);
     if (args.stale !== undefined || args.apply || args['dry-run']) {
-      if (args.stale === undefined || (args.apply && args['dry-run'])) {
+      if (
+        args.stale === undefined ||
+        (args.apply && args['dry-run']) ||
+        args.session !== undefined ||
+        args.note !== undefined ||
+        emitMarkdownPath !== undefined ||
+        Object.values(continuation).some((values) => values.length)
+      ) {
         cliError(
-          'session end: --dry-run and --apply need --stale <age>, and only one of them.',
+          'Bulk session end accepts only --stale <age> with either --dry-run or --apply. Save individual handoffs separately.',
           ExitCode.INVALID_INPUT,
           { name: 'E_INVALID_INPUT', fix: 'cleo session end --stale 7d --dry-run' },
           { operation: 'session.end' },
@@ -285,8 +314,6 @@ const endCommand = defineCommand({
       );
       return;
     }
-    const emitMarkdownPath = args['emit-markdown'] as string | undefined;
-    const continuation = await continuationFromArgv(rawArgs ?? []);
     // Citty keeps the last flag. Follow the written order, preserving an explicit empty hint.
     const firstAction = continuation.nextActions?.find((value) => value.trim())?.trim();
     const endParams = {
@@ -307,25 +334,37 @@ const endCommand = defineCommand({
         handleRawError(response, { command: 'session end', operation: 'session.end' });
       }
 
+      const sessionId = (response.data as SessionEndResult | undefined)?.sessionId;
       try {
-        const handoffResp = await dispatchRaw('query', 'session', 'handoff.show', {});
-        const handoffData = handoffResp.success
-          ? (handoffResp.data as
-              | { sessionId: string; handoff: Record<string, unknown> }
-              | null
-              | undefined)
-          : null;
-        if (handoffData?.handoff) {
-          const { emitHandoffMarkdown } = await import('@cleocode/core/internal');
-          await emitHandoffMarkdown(
-            emitMarkdownPath,
-            handoffData.handoff as unknown as Parameters<typeof emitHandoffMarkdown>[1],
-            { sessionId: handoffData.sessionId },
-          );
+        if (!sessionId) throw new Error('Missing session ID in the end receipt');
+        // Read the exact writer before CLI projection can shorten the debrief.
+        const { sessionDebriefShow, getProjectRoot, emitHandoffMarkdown } = await import(
+          '@cleocode/core/internal'
+        );
+        const saved = await sessionDebriefShow(getProjectRoot(), sessionId);
+        if (!saved.success) throw new Error(saved.error.message);
+        if (
+          !saved.data?.handoff ||
+          ('sessionId' in saved.data && saved.data.sessionId !== sessionId)
+        ) {
+          throw new Error('Missing or mismatched saved handoff');
         }
+        await emitHandoffMarkdown(emitMarkdownPath, saved.data.handoff as HandoffData, {
+          sessionId,
+        });
       } catch (err) {
-        // Non-fatal: markdown emission is opt-in. Surface a warning to stderr.
-        humanWarn(`[cleo] session end --emit-markdown failed: ${(err as Error).message}`);
+        cliError(
+          `Session end succeeded but Markdown export failed. ${err instanceof Error ? err.message : String(err)}`,
+          ExitCode.GENERAL_ERROR,
+          {
+            name: 'E_EXPORT_FAILED',
+            retryable: false,
+            fix: `Do not repeat session end. Run cleo session show ${sessionId ?? '<id>'} --include debrief --full`,
+          },
+          { operation: 'session.end' },
+          { data: response.data },
+        );
+        process.exit(ExitCode.GENERAL_ERROR);
       }
 
       cliOutput(response.data ?? {}, { command: 'session', operation: 'session.end' });
@@ -359,7 +398,7 @@ const handoffCommand = defineCommand({
       handleRawError(response, { command: 'session handoff', operation: 'session.handoff.show' });
     }
 
-    const data = response.data as { sessionId: string; handoff: Record<string, unknown> } | null;
+    const data = response.data as SessionHandoffShowResult | null;
 
     if (!data?.handoff) {
       cliOutput(
@@ -374,11 +413,14 @@ const handoffCommand = defineCommand({
       return;
     }
 
-    const { sessionId, handoff } = data;
+    const { sessionId } = data;
+    const handoff = data.handoff as HandoffData;
 
     // Format the handoff data for display
     const formattedHandoff = {
       sessionId,
+      claimedTaskIdsAtEnd: handoff.claimedTaskIdsAtEnd,
+      continuation: handoff.continuation ?? null,
       lastTask: handoff.lastTask ?? 'None',
       tasksCompleted: handoff.tasksCompleted ?? [],
       tasksCreated: handoff.tasksCreated ?? [],
@@ -392,7 +434,9 @@ const handoffCommand = defineCommand({
       noteChars: handoff.noteChars ?? (typeof handoff.note === 'string' ? handoff.note.length : 0),
       nextAction: handoff.nextAction ?? null,
       nextActionTruncation: handoff.nextActionTruncation,
-      ...(handoff.nextAction ? { actionPrStatus: 'unknown' } : {}),
+      ...(handoff.nextAction || handoff.continuation?.nextActions?.length
+        ? { actionPrStatus: 'unknown' }
+        : {}),
       nextActionChars:
         handoff.nextActionChars ??
         (typeof handoff.nextAction === 'string' ? handoff.nextAction.length : 0),

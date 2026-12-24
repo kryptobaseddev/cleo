@@ -425,6 +425,8 @@ export interface OrcaCommandResult {
   stderr: string;
   /** Null for a transport failure or timeout; never proof of worker exit. */
   exitCode: number | null;
+  /** True only when the runner stopped the command at its time limit. */
+  timedOut?: boolean;
 }
 
 /** Process boundary; fixtures inject this instead of launching real workers. */
@@ -495,6 +497,14 @@ export const orcaActiveWorkerPageSchema = z.object({
 
 /** Project binding is checked by core against the current workspace and attempt. */
 export type OrcaActiveWorkerPage = z.infer<typeof orcaActiveWorkerPageSchema>;
+
+/** Why the local roster could not be read; `orca-unavailable` means no exit status. */
+export type OrcaActiveWorkerFailure =
+  | 'orca-unavailable'
+  | 'orca-timeout'
+  | 'orca-command-failed'
+  | 'orca-invalid-json'
+  | 'orca-invalid-response';
 
 const effectSchema = z.object({
   kind: z.string(),

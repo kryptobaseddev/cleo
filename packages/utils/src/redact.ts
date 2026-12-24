@@ -280,11 +280,11 @@ function argumentUnitEnd(text: string, at: number): number {
   return escaped < 0 ? shellUnitEnd(text, at) : escaped + 2;
 }
 
-/** End of the shell word at `from`, excluding quotes and closers that belong to its surroundings. */
-function shellWordEnd(text: string, from: number): number {
+/** End of the shell word (or text up to `stop`) at `from`, excluding quotes and closers around it. */
+function shellWordEnd(text: string, from: number, stop = /\s/): number {
   let at = from;
   let closers = 0;
-  while (at < text.length && !/\s/.test(text.charAt(at))) {
+  while (at < text.length && !stop.test(text.charAt(at))) {
     const quote = /^\\?["']/.exec(text.slice(at, at + 2))?.[0];
     const end = argumentUnitEnd(text, at);
     // A quote after the start either joins more text to the word or closes an outer quote.
@@ -293,6 +293,15 @@ function shellWordEnd(text: string, from: number): number {
     at = end < 0 ? at + 1 : end;
   }
   return at - closers;
+}
+
+/** End of the variable reference or command substitution at `at`, or -1 when there is none. */
+function referenceEnd(text: string, at: number): number {
+  const rest = text.slice(at);
+  // A default such as ${TOKEN:-value} can hold a literal secret, so only a bare name counts.
+  const variable = /^\$(?:[A-Za-z_]\w*|[\d@*]|\{\w+\})/.exec(rest)?.[0];
+  if (variable) return at + variable.length;
+  return /^(?:\$\(|`)/.test(rest) ? shellUnitEnd(text, at) : -1;
 }
 
 /** True when a shell word only expands variables or command substitutions, so it holds no secret. */
@@ -307,13 +316,7 @@ function isReference(word: string, separator = ''): boolean {
       at += skip.length;
       continue;
     }
-    // A default such as ${TOKEN:-value} can hold a literal secret, so only a bare name counts.
-    const variable = /^\$(?:[A-Za-z_]\w*|[\d@*]|\{\w+\})/.exec(rest)?.[0];
-    const end = variable
-      ? at + variable.length
-      : /^(?:\$\(|`)/.test(rest)
-        ? shellUnitEnd(word, at)
-        : -1;
+    const end = referenceEnd(word, at);
     if (end < 0) return false;
     found = true;
     at = end;
@@ -332,12 +335,13 @@ function redactWords(
   starts: readonly number[],
   keep: (word: string) => boolean = isReference,
   min = 1,
+  wordEnd: (text: string, from: number) => number = shellWordEnd,
 ): string {
   let result = '';
   let done = 0;
   for (const start of starts) {
     if (start < done) continue;
-    const end = shellWordEnd(text, start);
+    const end = wordEnd(text, start);
     const word = text.slice(start, end);
     if (word.replace(/\\?["']/g, '').length < min || keep(word)) continue;
     result += text.slice(done, start) + REDACTED;
@@ -381,15 +385,92 @@ function curlLogins(text: string): number[] {
   return [...starts].sort((a, b) => a - b);
 }
 
-/** Labels whose next shell word is a credential (T13860). */
-const LABELLED_SECRETS: readonly RegExp[] = [
-  /\bauthorization:\s*(?:token|basic)\s+/gi,
-  /--(?:token|password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token)(?:=|\s+)|\b(?:\w+_)?(?:token|password|passwd|api_key)=|\bx-api-key:\s*/gi,
-];
+/** Options whose next shell word is a credential (T13860). */
+const SECRET_FLAG_RE =
+  /--(?:token|password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token)(?:=|\s+)/gi;
+
+/** Variable names that hold a credential. Author, keyword, keyboard and tokenizer names do not. */
+const SECRET_ENV_NAME_RE =
+  /secret|pass(?:word|wd|phrase)|token(?!iz)|credential|key(?!word|board)|auth(?!or(?!iz))/i;
+
+/** Offsets just past each `NAME=` whose variable or long option names a credential (T15643). */
+function secretAssignments(text: string): number[] {
+  return [...text.matchAll(/(?<![\w-])([\w-]+)\+?=(?!>)/g)]
+    .filter(([, name = '']) =>
+      (name.startsWith('--') ? SECRET_FIELD_RE : SECRET_ENV_NAME_RE).test(name),
+    )
+    .map((match) => match.index + match[0].length);
+}
+
+/** End of the text inside the quote that opens at `open`, or -1 when it closes before `from` or never. */
+function quotedEnd(text: string, open: number, quote: string, from: number): number {
+  const end = quote === '"' ? shellUnitEnd(text, open) - 1 : text.indexOf(quote, from);
+  return end < from ? -1 : end;
+}
+
+/** End of an assigned value. One quoted whole for env, export or docker, as in `-e "NAME=a b"`, ends at its quote. */
+function assignmentEnd(text: string, from: number): number {
+  const offset = Math.max(0, from - 128);
+  const head = /(?:-e|--env|--build-arg|\benv|\bexport)[\s=]*(\\?["'])[\w-]+\+?=$/.exec(
+    text.slice(offset, from),
+  );
+  const quote = head?.[1];
+  if (!quote) return shellWordEnd(text, from);
+  const end = quotedEnd(text, offset + head.index + head[0].lastIndexOf(quote), quote, from);
+  return end < 0 ? shellWordEnd(text, from) : end;
+}
+
+/** A credential header with the quote that opens it, if any, and the space after its colon. */
+const SECRET_HEADER_RE =
+  /(\\?["'])?(?<![\w-])(?:[\w-]{1,32}-)?(?:authorization|private-token|x-api-key|cookie):([ \t]*)/gi;
+
+/** Schemes followed by one credential word. The scheme stays readable. */
+const HEADER_SCHEME_RE = /(?:token|basic|bearer|api-?key)[ \t]+/iy;
+
+/** True when a header value holds only references, optionally as `name=$VALUE` cookie pairs. */
+function isHeaderReference(value: string): boolean {
+  let found = false;
+  for (let at = 0; at < value.length; ) {
+    const skip = /^(?:\\?"|[;, \t]+|[\w.-]+=(?=[$`]))/.exec(value.slice(at))?.[0];
+    const end = skip ? at + skip.length : referenceEnd(value, at);
+    if (end < 0) return false;
+    found ||= !skip;
+    at = end;
+  }
+  return found;
+}
+
+/**
+ * Redact credential header values (T15643). A quoted header ends at its closing
+ * quote. Unquoted, a known scheme or `Name:value` takes one shell word and any
+ * other value takes the rest of the line, since its scheme may be the secret.
+ */
+function redactHeaders(text: string): string {
+  let result = '';
+  let done = 0;
+  for (const match of text.matchAll(SECRET_HEADER_RE)) {
+    const [label, quote, space] = match;
+    if (match.index < done) continue;
+    let start = match.index + label.length;
+    HEADER_SCHEME_RE.lastIndex = start;
+    const scheme = HEADER_SCHEME_RE.exec(text)?.[0] ?? '';
+    start += scheme.length;
+    const closer = quote ? quotedEnd(text, match.index, quote, start) : -1;
+    const oneWord = scheme || !space || text.startsWith(REDACTED, start);
+    const quoted = closer >= 0;
+    const end = quoted ? closer : shellWordEnd(text, start, oneWord ? /\s/ : /[\r\n]/);
+    const value = text.slice(start, end);
+    if (!value.trim()) continue;
+    if (quoted || !oneWord ? isHeaderReference(value) : isReference(value)) continue;
+    result += text.slice(done, start) + REDACTED;
+    done = end;
+  }
+  return result + text.slice(done);
+}
 
 /**
  * Scrub credential SHAPES from a string under a non-secret field: the known
- * token patterns, env assignments and {@link LABELLED_SECRETS}, never the
+ * token patterns, env assignments, credential options and headers, never the
  * secret-path patterns. Variable references and command substitutions stay
  * verbatim, so a stored command still runs (T15643). Audit text is immutable
  * once synced, so a path-shaped false positive (`process.env`,
@@ -406,7 +487,9 @@ function scrubCredentialShapes(content: string): string {
     (match, label: string, password: string) =>
       isReference(password) ? match : `${label}${REDACTED}@`,
   );
-  for (const label of LABELLED_SECRETS) result = redactWords(result, labelEnds(result, label));
+  result = redactHeaders(result);
+  result = redactWords(result, labelEnds(result, SECRET_FLAG_RE));
+  result = redactWords(result, secretAssignments(result), isReference, 1, assignmentEnd);
   result = redactWords(result, curlLogins(result), isLoginReference);
   return redactWords(result, labelEnds(result, ENV_LABEL_RE), isReference, 8);
 }

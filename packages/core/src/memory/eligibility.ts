@@ -13,6 +13,9 @@ import type {
 import { stubObservationClause } from './brain-stub-prune.js';
 import { DISPATCH_TRACE_TEXT_PREFIX } from './dispatch-trace-format.js';
 
+/** Exclude automatic session grades before limiting learning previews. */
+export const EXCLUDE_SESSION_GRADES = "source NOT GLOB 'grade:*'";
+
 /**
  * SQL eligibility shared by current-memory retrieval strategies.
  * Historical retrieval explicitly opts out; no source records are modified.

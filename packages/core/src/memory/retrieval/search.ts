@@ -24,6 +24,7 @@ import { hybridSearch, recallEligibleDate, searchBrain } from '../brain-search.j
 import { searchSimilar } from '../brain-similarity.js';
 import {
   autoRowExclusionClause,
+  EXCLUDE_SESSION_GRADES,
   isCurrentMemoryEntry,
   memoryEligibilityClause,
 } from '../eligibility.js';
@@ -272,7 +273,7 @@ async function searchBrainCompactCurrent(
               ? 'pattern'
               : 'title';
       const dateColumn = table === 'patterns' ? 'extracted_at' : 'created_at';
-      const filters: string[] = [];
+      const filters: string[] = table === 'learnings' ? [EXCLUDE_SESSION_GRADES] : [];
       const values: string[] = [];
       if (peerId) {
         filters.push(
