@@ -925,7 +925,16 @@ describe('task/v1 claim mapping', () => {
       const store = createTaskV1ReplayStore(env.tempDir);
       const outbox = createTaskV1Outbox(env.tempDir);
       crashAfterCommit(outbox);
-      const first = adapterFor(result, store, undefined, 'proj-a', undefined, outbox, true);
+      const first = adapterFor(
+        result,
+        store,
+        undefined,
+        'proj-a',
+        undefined,
+        outbox,
+        undefined,
+        true,
+      );
       const input = {
         envelope: envelope(intent()),
         body: grantBody(intent()),

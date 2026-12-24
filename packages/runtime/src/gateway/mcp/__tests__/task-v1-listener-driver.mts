@@ -4,6 +4,7 @@ import { verifyEnvelope } from 'agentmbx/relay';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
 import { createCleoRpcGrantStore } from '@cleocode/core/store/rpc-grant-usage';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results';
+import { createTaskV1Outbox } from '@cleocode/core/store/task-v1-outbox';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { TasksHandler } from '../../../../../cleo/src/dispatch/domains/tasks.ts';
 import type {
@@ -191,6 +192,7 @@ const adapter = createTaskV1RpcAdapter({
   allowedSenderKeyIds: () => [...trustedKeys],
   verifyMutationGrant: async (grant: CleoRpcMutationGrant) => verifyGrant(grant),
   replayStore: createTaskV1ReplayStore(required('CLEO_ROOT')),
+  outbox: createTaskV1Outbox(required('CLEO_ROOT')),
 });
 
 emit({ type: 'ready', pid: process.pid });

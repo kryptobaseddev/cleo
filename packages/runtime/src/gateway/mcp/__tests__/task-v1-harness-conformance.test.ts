@@ -27,6 +27,7 @@ import { createCleoRpcGrantStore } from '@cleocode/core/store/rpc-grant-usage.js
 import { createSession } from '@cleocode/core/store/session-store';
 import { getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import { createTaskV1ReplayStore } from '@cleocode/core/store/task-operation-results.js';
+import { createTaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
 import { createGatewayHandler, type GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { verifyEnvelope } from 'agentmbx/relay';
 import { afterEach, describe, expect, it, vi } from 'vitest';
