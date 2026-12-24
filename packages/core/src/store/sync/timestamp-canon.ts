@@ -185,6 +185,15 @@ export const SYNC_TIMESTAMP_COLUMNS: Readonly<
     // T13777 (command logs sync coverage).
     tasks_token_usage: ['created_at'],
     tasks_session_handoff_entries: ['created_at'],
+    tasks_rpc_grant_usage: ['created_at', 'expires_at', 'updated_at'],
+    tasks_task_claim_reservations: ['created_at'],
+    tasks_task_operation_results: [
+      'created_at',
+      'expires_at',
+      'ledger_applied_at',
+      'owner_heartbeat_at',
+      'updated_at',
+    ],
     // T12535 (twin collapse): project sticky notes and the playbook twins.
     brain_sticky_notes: ['created_at', 'updated_at'],
     tasks_playbook_runs: ['started_at', 'completed_at'],

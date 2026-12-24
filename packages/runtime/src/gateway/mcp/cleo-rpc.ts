@@ -50,11 +50,15 @@
  * Spec: Unified MCP Hub architecture v1.3, section 5.1 and rule R5.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import type { OperationDef } from '@cleocode/contracts';
 import { parseEvidenceString } from '@cleocode/contracts/evidence-atom-schema.js';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
 import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle';
+import type { CleoRpcGrantStore, CleoRpcGrantUse } from '@cleocode/core/store/rpc-grant-usage.js';
+import { resolveClaimMode } from '@cleocode/core/store/task-claim.js';
+import type { TaskV1ReplayStore as CleoRpcLedgerStore } from '@cleocode/core/store/task-operation-results.js';
 import type { GatewayHandler } from '../gateway-handler.js';
 import { operationToToolName } from './tool-naming.js';
 import { exposedOperations } from './tools-list.js';
@@ -300,6 +304,8 @@ const MAX_TICKET_LEN = 8192;
 export interface CleoRpcAuth {
   /** Key id the host daemon verified the envelope signature against. */
   senderKeyId: string;
+  /** Transport-authenticated sender address, when the mailbox exposes it. */
+  senderAddress?: string;
 }
 
 /** An owner-signed grant that lets a non-certified caller run a mutate op. */
@@ -332,6 +338,59 @@ export interface CleoRpcGrantClaims {
   jti?: string;
   /** True for approve-once grants: the `jti` is consumed on first use. */
   single_use?: boolean;
+  /** Authority class Nexus used to delegate a claim override. */
+  delegated_by?: 'owner' | 'lead';
+  /** Verified identity of the delegating owner or lead, signed by Nexus. */
+  delegator?: {
+    owner_id?: string;
+    session_id?: string;
+    host_key_id?: string;
+  };
+  /** Standing rule that explicitly delegates the requested override operation. */
+  rule_id?: string;
+  /** Exact `domain.operation` values the standing rule delegates; a generic allow-all is insufficient. */
+  rule_operations?: string[];
+}
+
+/**
+ * Classify a grant's claim-override delegation failure. Ordinary mutations need
+ * no delegation; owner-delegated overrides pass, malformed claims are invalid,
+ * and well-formed lead claims stay unavailable until T15508 lands.
+ */
+export function cleoRpcDelegationFailure(
+  claims: CleoRpcGrantClaims,
+  request: Pick<CleoRpcRequest, 'domain' | 'operation' | 'params'>,
+  registeredOwnerId?: string,
+): 'invalid' | 'lead-unavailable' | null {
+  const operation = `${request.domain}.${request.operation}`;
+  const claimMode = resolveClaimMode(request.params);
+  const overrideCapability =
+    request.domain === 'tasks' &&
+    ['claim', 'start', 'unclaim'].includes(request.operation) &&
+    claimMode === 'take-over'
+      ? `${operation}:takeover`
+      : request.domain === 'tasks' &&
+          ['claim', 'start', 'unclaim', 'update'].includes(request.operation) &&
+          claimMode === 'force'
+        ? `${operation}:force`
+        : null;
+  if (overrideCapability === null) return null;
+  const delegator = claims.delegator;
+  if (claims.delegated_by === 'owner') {
+    return isNonEmpty(delegator?.owner_id) &&
+      delegator.owner_id === registeredOwnerId &&
+      isNonEmpty(claims.rule_id) &&
+      Array.isArray(claims.rule_operations) &&
+      claims.rule_operations.includes(overrideCapability)
+      ? null
+      : 'invalid';
+  }
+  if (claims.delegated_by === 'lead') {
+    return isNonEmpty(delegator?.session_id) && isNonEmpty(delegator?.host_key_id)
+      ? 'lead-unavailable'
+      : 'invalid';
+  }
+  return 'invalid';
 }
 
 /** Claims a {@link ConfirmTicketVerifier} returns after checking the signature. */
@@ -397,6 +456,7 @@ export type CleoRpcRefusal =
   | 'org-mismatch'
   | 'project-mismatch'
   | 'scope-missing'
+  | 'lead-delegation-unavailable'
   | 'invalid-params'
   | 'confirm-ticket-required'
   | 'confirm-ticket-invalid'
@@ -573,6 +633,8 @@ export interface CleoRpcHandlerOptions {
   expectedOrgId: string;
   /** Project this host serves. Required; every caller must match. */
   expectedProjectId: string;
+  /** Registered owner allowed to delegate claim overrides; absence refuses every owner override. */
+  expectedOwnerId?: string;
   /**
    * Key ids the host daemon may authenticate as the sender (the Nexus virtual
    * host key). Required: a non-empty array, or a getter re-read on every
@@ -601,7 +663,7 @@ export interface CleoRpcHandlerOptions {
   verifyConfirmTicket?: ConfirmTicketVerifier;
   /**
    * Resolves the host CLEO session a remote caller acts in (for example one
-   * session per `org/project/agent_label`, created on first use). The id is
+   * session per org, project and verified sender, created on first use). The id is
    * set as the dispatch `sessionId` and installed as the connection session
    * for the dispatch, so core resolves claims and focus to it. Required for
    * {@link CLEO_RPC_SESSION_BOUND_OPERATIONS}; when absent or empty, those ops
@@ -614,6 +676,7 @@ export interface CleoRpcHandlerOptions {
   resolveSession?: (
     caller: CleoRpcCaller,
     op: string,
+    auth: CleoRpcAuth,
   ) => string | null | undefined | Promise<string | null | undefined>;
   /**
    * Confirms a session id from {@link CleoRpcHandlerOptions.resolveSession} names
@@ -623,6 +686,10 @@ export interface CleoRpcHandlerOptions {
    * Defaults to a lookup in the host session store; throwing means not live.
    */
   isSessionLive?: (sessionId: string) => boolean | Promise<boolean>;
+  /** Durable single-use grant and confirm-ticket consumption; absent keeps the process-local cache. */
+  grantStore?: CleoRpcGrantStore;
+  /** Recovers a pending result from CLEO's dispatch audit after restart. */
+  ledgerStore?: CleoRpcLedgerStore;
   /** Receives the raw error for every failed dispatch (host-local logging). */
   onError?: (record: CleoRpcErrorRecord) => void;
   /** Exposed-op source; defaults to the stdio MCP filter. Tests only. */
@@ -643,6 +710,35 @@ export interface CleoRpcHandler {
   idempotencyEntries(): number;
   /** Live consumed-jti entries (grants + confirm tickets); for diagnostics and tests. */
   consumedJtiEntries(): number;
+}
+
+interface CleoRpcWriteQueue {
+  tail: Promise<void>;
+}
+
+const cleoRpcWriteQueues = new WeakMap<CleoRpcHandler, CleoRpcWriteQueue>();
+const cleoRpcWriteQueueContext = new AsyncLocalStorage<CleoRpcWriteQueue>();
+
+/**
+ * Run one write in the queue shared by a plain RPC handler and its task/v1 adapter.
+ * Nested handler calls reuse the active queue instead of deadlocking behind themselves.
+ */
+export function withCleoRpcWriteQueue<T>(
+  handler: CleoRpcHandler,
+  work: () => Promise<T>,
+): Promise<T> {
+  let queue = cleoRpcWriteQueues.get(handler);
+  if (!queue) {
+    queue = { tail: Promise.resolve() };
+    cleoRpcWriteQueues.set(handler, queue);
+  }
+  if (cleoRpcWriteQueueContext.getStore() === queue) return work();
+  const result = queue.tail.then(() => cleoRpcWriteQueueContext.run(queue, work));
+  queue.tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
 }
 
 /** Result of {@link parseCleoRpcRequest}. */
@@ -881,14 +977,26 @@ export function createCleoRpcHandler(
 
   /**
    * Check a mutation grant WITHOUT consuming it. Returns the jti to consume for
-   * a single-use grant, `null` for a valid reusable one, or `false` when the
-   * grant is unusable (the caller then gets a non-waking ask).
+   * a single-use grant, `null` for a valid reusable one, `false` when the
+   * grant is unusable (the caller then gets a non-waking ask), or
+   * `lead-unavailable` while Nexus lead registration is pending in T15508.
    */
   const checkGrant = async (
     req: CleoRpcRequest,
     def: OperationDef,
     replayable: ReadonlySet<string>,
-  ): Promise<false | null | { jti: string; exp: number }> => {
+  ): Promise<
+    | false
+    | 'lead-unavailable'
+    | null
+    | {
+        jti: string;
+        exp: number;
+        delegationRuleId?: string;
+        delegatorOwnerId?: string;
+        forceClaim?: boolean;
+      }
+  > => {
     const grant = req.caller.mutation_grant;
     if (!grant || !opts.verifyMutationGrant) return false;
     const stated = Date.parse(grant.expires_at);
@@ -909,12 +1017,34 @@ export function createCleoRpcHandler(
     if (claims.args_sha256 !== undefined && claims.args_sha256 !== cleoRpcArgsSha256(req.params)) {
       return false;
     }
+    const forceUpdate =
+      req.domain === 'tasks' &&
+      req.operation === 'update' &&
+      (req.params.status === 'blocked' || req.params.status === 'pending') &&
+      claims.rule_operations?.includes('tasks.update:force') === true;
+    const delegationFailure = cleoRpcDelegationFailure(
+      claims,
+      forceUpdate ? { ...req, params: { ...req.params, forceClaim: true } } : req,
+      opts.expectedOwnerId,
+    );
+    if (delegationFailure === 'lead-unavailable') return 'lead-unavailable';
+    if (delegationFailure !== null) return false;
     if (claims.single_use === true) {
       if (!isNonEmpty(claims.jti)) return false;
       const key = 'grant:' + claims.jti;
       // Already spent, unless by the very call this idempotent retry replays.
       if (consumed.has(key) && !replayable.has(key)) return false;
-      return { jti: key, exp: claims.exp };
+      if (opts.grantStore && !replayable.has(key) && (await opts.grantStore.getByJti(key))) {
+        return false;
+      }
+      return {
+        jti: key,
+        exp: claims.exp,
+        ...(isNonEmpty(claims.rule_id) && isNonEmpty(claims.delegator?.owner_id)
+          ? { delegationRuleId: claims.rule_id, delegatorOwnerId: claims.delegator.owner_id }
+          : {}),
+        ...(forceUpdate ? { forceClaim: true } : {}),
+      };
     }
     return null;
   };
@@ -949,6 +1079,9 @@ export function createCleoRpcHandler(
     if (claims.project_id !== c.project_id || claims.project_id !== expectedProjectId) return bad;
     const key = 'confirm:' + claims.jti;
     if (consumed.has(key) && !replayable.has(key)) return bad;
+    if (opts.grantStore && !replayable.has(key) && (await opts.grantStore.getByJti(key))) {
+      return bad;
+    }
     return { ok: true, jti: key, exp: claims.exp };
   };
 
@@ -969,11 +1102,12 @@ export function createCleoRpcHandler(
   const sessionFor = async (
     req: CleoRpcRequest,
     opKey: string,
+    auth: CleoRpcAuth,
   ): Promise<{ id: string | null; stale: boolean }> => {
     if (!opts.resolveSession) return { id: null, stale: false };
     let id: string | null | undefined;
     try {
-      id = await opts.resolveSession(req.caller, opKey);
+      id = await opts.resolveSession(req.caller, opKey, auth);
     } catch {
       // Fail closed for every op (PR #3105 review nit): a resolver failure is
       // not "no session", so never fall through to the host's ambient session.
@@ -992,15 +1126,20 @@ export function createCleoRpcHandler(
     req: CleoRpcRequest,
     def: OperationDef,
     sessionId: string | null,
+    ownerForceClaim = false,
   ): Promise<DispatchResponse> => {
     // An omitted agent identity defaults to the authenticated caller, never to
     // the host's CLEO_AGENT_ID or 'unknown'. Applied here, after the grant and
     // idempotency checks, so signed args hashes still cover what the caller sent.
+    const authorizedParams =
+      ownerForceClaim && def.domain === 'tasks' && def.operation === 'update'
+        ? { ...req.params, forceClaim: true }
+        : req.params;
     const agentParam = CLEO_RPC_CALLER_BOUND_PARAMS[def.domain + '.' + def.operation];
     const params =
-      agentParam !== undefined && req.params[agentParam] === undefined
-        ? { ...req.params, [agentParam]: req.caller.agent_label }
-        : req.params;
+      agentParam !== undefined && authorizedParams[agentParam] === undefined
+        ? { ...authorizedParams, [agentParam]: req.caller.agent_label }
+        : authorizedParams;
     const dreq: DispatchRequest = {
       gateway: def.gateway,
       domain: def.domain,
@@ -1008,6 +1147,7 @@ export function createCleoRpcHandler(
       params,
       source: 'mcp',
       requestId: req.rpc_id,
+      ...(req.idempotency_key !== undefined ? { idempotencyKey: req.idempotency_key } : {}),
       ...(sessionId ? { sessionId } : {}),
     };
     if (!sessionId) return gateway.handle(dreq);
@@ -1018,7 +1158,7 @@ export function createCleoRpcHandler(
     return runWithConnectionHandle(connId, () => gateway.handle(dreq), sessionId);
   };
 
-  return {
+  const handler: CleoRpcHandler = {
     idempotencyEntries(): number {
       purge();
       return cache.size;
@@ -1046,6 +1186,23 @@ export function createCleoRpcHandler(
         return refuse('invalid-envelope', id, parsed.message);
       }
       const req = parsed.request;
+      for (const flag of ['takeOver', 'forceClaim', 'renew'] as const) {
+        if (req.params[flag] !== undefined && typeof req.params[flag] !== 'boolean') {
+          return refuse('invalid-params', req.rpc_id, `${flag} must be a boolean`);
+        }
+      }
+      if (
+        req.domain === 'tasks' &&
+        ['claim', 'start', 'unclaim'].includes(req.operation) &&
+        req.params.takeOver === true &&
+        req.params.forceClaim === true
+      ) {
+        return refuse(
+          'invalid-params',
+          req.rpc_id,
+          `${req.operation} takeOver and forceClaim are mutually exclusive`,
+        );
+      }
 
       // Default-deny: the exact stdio MCP filter, narrowed to the remote allowlist.
       const def = exposedSource().find(
@@ -1205,7 +1362,7 @@ export function createCleoRpcHandler(
         );
 
       if (def.gateway === 'query') {
-        const session = await sessionFor(req, opKey);
+        const session = await sessionFor(req, opKey, auth);
         const sessionId = session.id;
         if ((sessionBound.has(opKey) || session.stale) && !sessionId) return unbound();
         try {
@@ -1219,7 +1376,14 @@ export function createCleoRpcHandler(
       const c = req.caller;
       const idemKey =
         req.idempotency_key !== undefined
-          ? [c.org_id, c.project_id, c.agent_label, req.idempotency_key].join('\u0000')
+          ? [
+              c.org_id,
+              c.project_id,
+              auth.senderKeyId,
+              auth.senderAddress ?? '',
+              c.agent_label,
+              req.idempotency_key,
+            ].join('\u0000')
           : undefined;
       const fingerprint = createHash('sha256')
         .update(tool + '\u0000' + stableJson(req.params))
@@ -1250,10 +1414,31 @@ export function createCleoRpcHandler(
       const replayable = new Set<string>(
         firstHit && firstHit.fingerprint === fingerprint ? firstHit.jtis : [],
       );
+      if (idemKey !== undefined && opts.grantStore) {
+        const persisted = await opts.grantStore.getByOperationKey(idemKey);
+        if (persisted?.fingerprint === fingerprint) {
+          for (const jti of await opts.grantStore.getOperationJtis(idemKey)) {
+            replayable.add(jti);
+          }
+        }
+      }
 
-      let grantUse: null | { jti: string; exp: number } = null;
+      let grantUse: null | {
+        jti: string;
+        exp: number;
+        delegationRuleId?: string;
+        delegatorOwnerId?: string;
+        forceClaim?: boolean;
+      } = null;
       if (!c.owner_certified) {
         const g = await checkGrant(req, def, replayable);
+        if (g === 'lead-unavailable') {
+          return refuse(
+            'lead-delegation-unavailable',
+            req.rpc_id,
+            'Lead-delegated claim overrides are unavailable until Nexus lead registration lands in T15508',
+          );
+        }
         if (g === false) {
           // Non-waking ask. Nothing is stored: a later grant needs a fresh call.
           return {
@@ -1283,9 +1468,12 @@ export function createCleoRpcHandler(
 
       // Resolved after authorization (an unauthorized caller never makes the
       // host create a session) and before any jti is consumed.
-      const session = await sessionFor(req, opKey);
+      const session = await sessionFor(req, opKey, auth);
       const sessionId = session.id;
-      if ((sessionBound.has(opKey) || session.stale) && !sessionId) return unbound();
+      const epochBound =
+        req.params.expectedEpoch !== undefined &&
+        (opKey === 'tasks.complete' || opKey === 'tasks.add-batch');
+      if ((sessionBound.has(opKey) || epochBound || session.stale) && !sessionId) return unbound();
 
       // Authorized: replay a cached result (re-read, since the checks above
       // awaited and a concurrent twin may have run meanwhile). Nothing new is
@@ -1293,11 +1481,50 @@ export function createCleoRpcHandler(
       if (idemKey !== undefined) {
         const hit = cache.get(idemKey);
         if (hit) return replay(hit);
+        if (opts.grantStore) {
+          const persisted = await opts.grantStore.getByOperationKey(idemKey);
+          if (persisted) {
+            if (persisted.fingerprint !== fingerprint) {
+              return refuse(
+                'idempotency-key-conflict',
+                req.rpc_id,
+                'idempotency_key was already used for a different tool or params',
+              );
+            }
+            if (persisted.responseJson !== null) {
+              return ok(JSON.parse(persisted.responseJson) as DispatchResponse, true);
+            }
+            if (opts.ledgerStore) {
+              const recovered = await opts.ledgerStore.getLedgerResult(req.rpc_id);
+              if (recovered) {
+                return ok(
+                  {
+                    meta: {
+                      gateway: def.gateway,
+                      domain: def.domain,
+                      operation: def.operation,
+                      timestamp: new Date().toISOString(),
+                      duration_ms: 0,
+                      source: 'mcp',
+                      requestId: req.rpc_id,
+                      ...(sessionId ? { sessionId } : {}),
+                    },
+                    success: recovered.success,
+                    ...(recovered.data !== undefined ? { data: recovered.data } : {}),
+                    ...(recovered.error ? { error: recovered.error } : {}),
+                  },
+                  true,
+                );
+              }
+            }
+            return fail(new Error('The previous cleo-rpc operation has no recoverable outcome'));
+          }
+        }
       }
       // Consume synchronously with the check below so two racing requests with
       // the same single-use grant or ticket cannot both pass.
       for (const use of [grantUse, confirmUse]) {
-        if (use && consumed.has(use.jti)) {
+        if (use && !replayable.has(use.jti) && consumed.has(use.jti)) {
           return use === grantUse
             ? {
                 version: CLEO_RPC_VERSION,
@@ -1308,6 +1535,22 @@ export function createCleoRpcHandler(
                 wake: false,
               }
             : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
+        }
+      }
+      if (opts.grantStore) {
+        for (const use of [grantUse, confirmUse]) {
+          if (use && !replayable.has(use.jti) && (await opts.grantStore.getByJti(use.jti))) {
+            return use === grantUse
+              ? {
+                  version: CLEO_RPC_VERSION,
+                  status: 'ask',
+                  reason: 'mutation-grant-required',
+                  rpc_id: req.rpc_id,
+                  tool,
+                  wake: false,
+                }
+              : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
+          }
         }
       }
       // Never forget a live jti to make room (that would reopen a replay
@@ -1326,9 +1569,46 @@ export function createCleoRpcHandler(
         }
         for (const u of uses) consumed.set(u.jti, u.exp * 1000);
       }
+      const durableUses: CleoRpcGrantUse[] = [];
+      const durableOperationKey = idemKey ?? uses.map((use) => use.jti).join('\0');
+      for (const use of uses) {
+        durableUses.push({
+          jti: use.jti,
+          operationKey: durableOperationKey,
+          fingerprint,
+          expiresAt: new Date(use.exp * 1000).toISOString(),
+          ...(use === grantUse && grantUse !== null && grantUse.delegationRuleId
+            ? { delegationRuleId: grantUse.delegationRuleId }
+            : {}),
+          ...(use === grantUse && grantUse !== null && grantUse.delegatorOwnerId
+            ? { delegatorOwnerId: grantUse.delegatorOwnerId }
+            : {}),
+        });
+      }
+      if (idemKey !== undefined && durableUses.length === 0) {
+        durableUses.push({
+          jti: `operation:${idemKey}`,
+          operationKey: idemKey,
+          fingerprint,
+          expiresAt: new Date(now() + ttl).toISOString(),
+        });
+      }
+      const freshDurableUses = durableUses.filter((use) => !replayable.has(use.jti));
+      if (opts.grantStore && (await opts.grantStore.consume(freshDurableUses)) === 'exists') {
+        return grantUse
+          ? {
+              version: CLEO_RPC_VERSION,
+              status: 'ask',
+              reason: 'mutation-grant-required',
+              rpc_id: req.rpc_id,
+              tool,
+              wake: false,
+            }
+          : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
+      }
 
       if (idemKey !== undefined) {
-        const result = dispatch(req, def, sessionId);
+        const result = dispatch(req, def, sessionId, grantUse?.forceClaim === true);
         const entry: IdempotencyEntry = {
           fingerprint,
           expiresAt: now() + ttl,
@@ -1337,19 +1617,33 @@ export function createCleoRpcHandler(
         };
         setCapped(cache, idemKey, entry, maxEntries, (e) => e.expiresAt, now());
         try {
-          return ok(await result, false);
+          const response = await result;
+          await opts.grantStore?.put(durableUses, JSON.stringify(response));
+          return ok(response, false);
         } catch (err) {
-          // A thrown dispatch has no outcome to replay; let a retry run it.
+          // Drop the failed process-local result. Durable consumption stays pending so
+          // a retry must recover the ledger outcome or fail closed, never dispatch twice.
           if (cache.get(idemKey) === entry) cache.delete(idemKey);
           return fail(err);
         }
       }
 
       try {
-        return ok(await dispatch(req, def, sessionId), false);
+        const response = await dispatch(req, def, sessionId, grantUse?.forceClaim === true);
+        await opts.grantStore?.put(durableUses, JSON.stringify(response));
+        return ok(response, false);
       } catch (err) {
         return fail(err);
       }
     },
   };
+  const queued: CleoRpcHandler = {
+    ...handler,
+    handle(envelope, auth) {
+      const parsed = parseCleoRpcRequest(envelope);
+      if (!parsed.ok || parsed.request.gateway === 'query') return handler.handle(envelope, auth);
+      return withCleoRpcWriteQueue(queued, () => handler.handle(envelope, auth));
+    },
+  };
+  return queued;
 }

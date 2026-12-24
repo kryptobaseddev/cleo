@@ -170,6 +170,8 @@ export interface CompleteTaskOptions {
    * @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree merging (`cleo complete --no-integrate`). Terminal-task
    * cleanup still releases locks and removes proven-safe worktrees, keeping branches.
@@ -526,6 +528,7 @@ export async function withTaskWriteTransaction<T>(
  * const completed = await completeTask({ taskId: 'T123' }, projectRoot);
  * ```
  * @task T4461
+ * @sync-side-effect task.claim.stale-epoch an expected claim generation is checked under the completion write lock
  */
 export async function completeTask(
   options: CompleteTaskOptions,
@@ -559,6 +562,22 @@ export async function completeTask(
   // fresh shell. The `cleo verify` E_ALREADY_DONE guard (ADR-051 §11.1
   // evidence immutability) is a different path and is NOT loosened.
   if (task.status === 'done') {
+    if (options.expectedEpoch !== undefined) {
+      // @sync-side-effect task.claim.stale-epoch the no-op write proves the expected generation under the write lock
+      await acc.updateTaskFields(
+        options.taskId,
+        {},
+        {
+          claim: {
+            sessionId: await resolveBoundSessionId(completionRoot),
+            mode: 'release',
+            now: new Date().toISOString(),
+            expectedEpoch: options.expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+    }
     return {
       task,
       alreadyCompleted: true,
@@ -1096,6 +1115,7 @@ export async function completeTask(
       label: `complete:${options.taskId}`,
     },
     async () =>
+      // @sync-side-effect task.claim.stale-epoch the expected generation is revalidated inside this transaction
       withTaskWriteTransaction(acc, async (tx) => {
         // A SQLITE_BUSY retry re-runs this callback in a new transaction: its
         // revalidations and parent rollup must run again, never reuse a
@@ -1129,6 +1149,22 @@ export async function completeTask(
         }
         assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, initialTask);
         assertTaskVersion(options.taskId, current, taskVersion(initialTask), initialTask);
+        if (options.expectedEpoch !== undefined) {
+          // @sync-side-effect task.claim.stale-epoch the no-op write proves the expected generation under the write lock
+          await tx.updateTaskFields(
+            options.taskId,
+            {},
+            {
+              claim: {
+                sessionId: await resolveBoundSessionId(completionRoot),
+                mode: 'release',
+                now: new Date().toISOString(),
+                expectedEpoch: options.expectedEpoch,
+              },
+              keepVersion: true,
+            },
+          );
+        }
         const currentCriteria = await tx.getAcRows(options.taskId);
         if (
           (initialTask.acceptance ?? []).some((item) => typeof item !== 'string') ||
@@ -1866,6 +1902,8 @@ export interface TaskCompleteEngineOptions {
    * @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree integration (`--no-integrate`).
    * @see CompleteTaskOptions.noIntegrate
@@ -1934,6 +1972,7 @@ export async function taskComplete(
         cancelledChildWaiverReason: opts.cancelledChildWaiverReason,
         waiveDependsReason: opts.waiveDependsReason,
         expectedUpdatedAt: opts.expectedUpdatedAt,
+        expectedEpoch: opts.expectedEpoch,
         ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
         ...(opts.noIntegrate ? { noIntegrate: true } : {}),
       },

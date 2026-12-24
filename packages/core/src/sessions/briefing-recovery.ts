@@ -229,6 +229,7 @@ async function fitHandoff(
       epicId: row.epicId,
       lastTask: row.lastTask,
       recoveredActivity: row.recoveredActivity,
+      generatedContinuation: row.generatedContinuation,
       actionPrStatus: row.actionPrStatus,
     });
     if (workstreams.length > kept.length) kept.push(row);
@@ -240,12 +241,13 @@ async function fitHandoff(
         if (row.note?.trim()) offer(i, { note: row.note });
       });
     kept.forEach((row, i) => {
+      if (row.generatedContinuation && key === 'nextActions') return;
       const first = row.continuation?.[key]?.[0];
       if (first) offer(i, { continuation: { ...workstreams[i]?.continuation, [key]: [first] } });
     });
   }
-  // A large unrelated field must not displace the second instruction.
-  kept.forEach((row, i) => {
+  // Fit the whole written plan before any generated claim suggestion.
+  const offerSteps = (row: ProjectHandoffWorkstream, i: number) => {
     const actions = row.continuation?.nextActions;
     if (!actions?.length) return;
     for (let j = 0; j < actions.length; j++) {
@@ -262,7 +264,11 @@ async function fitHandoff(
       if (warning && warning !== step) append(warning);
       if ((workstreams[i]?.continuation?.nextActions?.length ?? 0) <= j) break;
     }
-  });
+  };
+  for (const generated of [false, true])
+    kept.forEach((row, i) => {
+      if (!!row.generatedContinuation === generated) offerSteps(row, i);
+    });
   kept.forEach((row, i) => {
     const changedWork = row.continuation?.changedWork;
     if (changedWork?.length)

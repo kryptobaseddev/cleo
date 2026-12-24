@@ -43,6 +43,8 @@ import type {
   CleoRpcOpenedMail,
   CleoRpcReplyInput,
 } from './cleo-rpc-listener.js';
+import { NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS } from './nexus-jwks.js';
+import type { AgentMbxTaskModule } from './task-v1.js';
 
 /** A pulled relay item (agentmbx/relay PulledItem). */
 export interface RelayDirectPulledItem {
@@ -93,7 +95,10 @@ export type RelayDirectOpenedItem =
 /** The part of an agentmbx/relay StatelessRelayClient this adapter uses. */
 export interface RelayDirectClient {
   pull(o: { after?: number; limit?: number; epoch?: string }): Promise<RelayDirectPullPage>;
-  openItem(item: RelayDirectPulledItem): Promise<RelayDirectOpenedItem>;
+  openItem(
+    item: RelayDirectPulledItem,
+    options?: { senderKeys?: (host: string) => readonly string[] | undefined },
+  ): Promise<RelayDirectOpenedItem>;
   ackThrough(o: { epoch: string; through: number }): Promise<unknown>;
   sendEnvelope(
     input: {
@@ -102,6 +107,8 @@ export interface RelayDirectClient {
       subject: string;
       body: string;
       kind?: string;
+      needs_reply?: boolean;
+      metadata?: Record<string, unknown>;
       in_reply_to?: string | null;
       thread_id?: string;
       project?: string;
@@ -126,7 +133,7 @@ export interface RelayDirectKeyPair {
 }
 
 /** The part of the agentmbx/relay module this adapter uses. */
-export interface AgentMbxRelayModule {
+export interface AgentMbxRelayModule extends AgentMbxTaskModule {
   createStatelessRelayClient(opts: {
     relayUrl: string;
     project: string;
@@ -306,6 +313,12 @@ export interface RelayDirectRpcMailboxOptions {
   grant: (force?: boolean) => Promise<{ grant: string }>;
   /** relay-cf's per-project accept key; when set, reply accepts must verify against it. */
   relayPubkey?: string;
+  /** Raw public keys pinned for each sending host; required for an authenticated address. */
+  senderKeys?: (host: string) => readonly string[] | undefined;
+  /** Refresh sender keys before a pull; true forces a fetch after a pin miss. Failure leaves the poll unacknowledged. */
+  refreshSenderKeys?: (force?: boolean) => Promise<void>;
+  /** Minimum interval between forced refreshes for one unknown sender key. */
+  pinRefreshIntervalMs?: number;
   /** Pull page size (default 50). */
   pullLimit?: number;
   /** Called when acking quarantined mail from list() fails; the error never carries the grant. */
@@ -351,6 +364,12 @@ export function createRelayDirectRpcMailbox(
   const replies = new Map<string, string>();
   let lastGrant: string | null = null;
   let client: RelayDirectClient | null = null;
+  const pinRetries = new Map<number, RelayDirectPulledItem>();
+  const forcedPinRefreshAt = new Map<string, number>();
+  const pinRefreshIntervalMs = Math.max(
+    0,
+    o.pinRefreshIntervalMs ?? NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS,
+  );
 
   async function getClient(): Promise<RelayDirectClient> {
     const { grant } = await o.grant();
@@ -398,10 +417,13 @@ export function createRelayDirectRpcMailbox(
     ackedThrough = 0;
     held.clear();
     pending.clear();
+    pinRetries.clear();
+    forcedPinRefreshAt.clear();
   }
 
   return {
     async list({ limit: want }): Promise<readonly CleoRpcInboxHeader[]> {
+      await o.refreshSenderKeys?.();
       const c = await getClient();
       const page = await c.pull({ after: cursor, limit, ...(epoch ? { epoch } : {}) });
       if (epoch !== null && page.epoch !== epoch) {
@@ -410,16 +432,37 @@ export function createRelayDirectRpcMailbox(
         return [];
       }
       epoch = page.epoch;
-      for (const item of page.items) {
-        if (item.seq <= cursor) continue;
-        cursor = item.seq;
-        const r = await c.openItem(item);
+      const batch = new Map(pinRetries);
+      for (const item of page.items) batch.set(item.seq, item);
+      for (const item of [...batch.values()].sort((a, b) => a.seq - b.seq)) {
+        cursor = Math.max(cursor, item.seq);
+        let r = await c.openItem(item, { senderKeys: o.senderKeys });
+        const pinMiss = (result: RelayDirectOpenedItem): boolean =>
+          !result.ok && result.reason.startsWith('sender key is not pinned for ');
+        if (pinMiss(r) && o.refreshSenderKeys) {
+          const lastForced = forcedPinRefreshAt.get(item.sender_pubkey);
+          const now = Date.now();
+          if (lastForced === undefined || now - lastForced >= pinRefreshIntervalMs) {
+            forcedPinRefreshAt.set(item.sender_pubkey, now);
+            await o.refreshSenderKeys(true);
+          }
+          r = await c.openItem(item, { senderKeys: o.senderKeys });
+        }
         if (!r.ok) {
-          // Quarantine: never handed to the listener; acked past once everything before it is done.
-          quarantined += 1;
-          pending.set(item.seq, true);
+          if (pinMiss(r) && o.refreshSenderKeys) {
+            // A newly rotated key may not be published yet: retain the item and never ack it as quarantine.
+            pinRetries.set(item.seq, item);
+            pending.set(item.seq, false);
+          } else {
+            // Permanent quarantine: never handed to the listener; acked after everything before it is done.
+            pinRetries.delete(item.seq);
+            quarantined += 1;
+            pending.set(item.seq, true);
+          }
           continue;
         }
+        pinRetries.delete(item.seq);
+        forcedPinRefreshAt.delete(item.sender_pubkey);
         const env = r.envelope;
         const sigKey = env.sig && typeof env.sig.key === 'string' ? env.sig.key : null;
         pending.set(item.seq, false);
@@ -435,13 +478,15 @@ export function createRelayDirectRpcMailbox(
           },
           opened: {
             body: typeof env.body === 'string' ? env.body : '',
+            envelope: env,
             thread: typeof env.thread === 'string' ? env.thread : null,
             // Only the key relay-cf authenticated (and the envelope signature verified against) counts.
             senderKeyId: sigKey !== null && sigKey === r.sender_fp ? r.sender_fp : null,
+            senderAddress: o.senderKeys ? env.from : null,
           },
         });
       }
-      // Mail that is all quarantined still gets acked.
+      // Permanent quarantine can ack; an unresolved pin stays pending and retries on the next poll.
       try {
         await flushAcks();
       } catch (err) {
@@ -483,7 +528,9 @@ export function createRelayDirectRpcMailbox(
           to: [input.to],
           subject: input.subject ?? '',
           body: input.body,
-          kind: 'reply',
+          kind: input.kind ?? 'reply',
+          needs_reply: input.needsReply ?? false,
+          ...(input.metadata ? { metadata: input.metadata } : {}),
           in_reply_to: input.inReplyTo,
           ...((input.thread ?? req?.opened.thread)
             ? { thread_id: (input.thread ?? req?.opened.thread) as string }

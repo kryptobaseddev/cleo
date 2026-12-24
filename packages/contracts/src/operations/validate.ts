@@ -447,6 +447,8 @@ export interface CheckReviewVerdictParams {
    * host process's `CLEO_AGENT_ID`.
    */
   agent?: string;
+  /** Reject the verdict when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
 }
 
 /** A counted verdict may be durable while GitHub still shows the previous review. */

@@ -3857,6 +3857,10 @@ export type MutateCheckReviewVerdictData = {
          * The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle
          */
         agent?: string;
+        /**
+         * Reject the verdict when its retained claim generation differs (task/v1 fencing)
+         */
+        expectedEpoch?: number;
     };
     path?: never;
     query?: never;
@@ -5592,6 +5596,7 @@ export type MutateTasksAddBatchData = {
             autoDecompose?: boolean;
         }>;
         defaultParent?: string;
+        expectedEpoch?: number;
         dryRun?: boolean;
     };
     path?: never;
@@ -5709,6 +5714,7 @@ export type MutateTasksUpdateData = {
         }>;
         removeRelates?: Array<string>;
         expectedUpdatedAt?: string;
+        expectedEpoch?: number;
     };
     path?: never;
     query?: never;
@@ -5771,9 +5777,21 @@ export type MutateTasksCompleteData = {
          */
         taskId: string;
         /**
+         * Optional completion note recorded on the task
+         */
+        notes?: string;
+        /**
+         * PR carrying the completion evidence
+         */
+        prNumber?: number;
+        /**
          * Optimistic-concurrency guard: fail with E_CONFLICT unless the task updatedAt still equals this value
          */
         expectedUpdatedAt?: string;
+        /**
+         * Reject completion when its retained claim generation differs (task/v1 fencing)
+         */
+        expectedEpoch?: number;
     };
     path?: never;
     query?: never;
@@ -7098,6 +7116,14 @@ export type MutateTasksClaimData = {
          * Take over another session's LIVE lease (audited)
          */
         forceClaim?: boolean;
+        /**
+         * Reject the claim when its retained generation differs (task/v1 fencing)
+         */
+        expectedEpoch?: number;
+        /**
+         * Optional progress note appended atomically with the claim renewal
+         */
+        note?: string;
     };
     path?: never;
     query?: never;
@@ -7197,6 +7223,22 @@ export type MutateTasksUnclaimData = {
          * Release another session's lease (audited)
          */
         forceClaim?: boolean;
+        /**
+         * Reject the release when its retained claim generation differs (task/v1 fencing)
+         */
+        expectedEpoch?: number;
+        /**
+         * Reserve the released task for one full target mailbox address (task/v1 handoff)
+         */
+        reserveFor?: string;
+        /**
+         * Reservation expiry, at most 15 minutes ahead and never past the intent horizon
+         */
+        reserveUntil?: string;
+        /**
+         * Handoff note appended atomically with the release
+         */
+        note?: string;
     };
     path?: never;
     query?: never;

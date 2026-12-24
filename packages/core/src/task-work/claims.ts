@@ -33,6 +33,7 @@ import {
   claimClockNow,
   DISPATCH_TAKEOVER_WINDOW_MS,
   leaseExpiresAtFrom,
+  resolveClaimMode,
   sameClaimAgent,
   TASK_CLAIM_DISPATCH_ACTION,
   taskClaimLeaseMs,
@@ -100,9 +101,7 @@ export async function resolveClaimant(cwd?: string, agentId?: string | null): Pr
  * ```
  */
 export function claimModeFor(flags: ClaimOverrideFlags): Exclude<TaskClaimMode, 'release'> {
-  if (flags.forceClaim) return 'force';
-  if (flags.takeOver) return 'take-over';
-  return 'acquire';
+  return resolveClaimMode(flags);
 }
 
 /**
@@ -376,6 +375,7 @@ export async function renewTaskClaim(
 /** Audit actions a dispatcher may write between its take-over and the hand-off (T15055). */
 const DISPATCH_STEP_ACTIONS = new Set([
   'task_claim_takeover',
+  'task_claim_renew',
   'task_claim_released',
   'task_claim_handoff',
   'start',
@@ -391,7 +391,7 @@ const DISPATCH_STEP_ACTIONS = new Set([
  * first take-over of the task (of an expired lease) is at most
  * {@link DISPATCH_TAKEOVER_WINDOW_MS} old and nothing but claim and spawn steps was
  * recorded on the task in its session since. The window runs from the durable
- * take-over row, so lease renewals (which write no row) cannot stretch it, and a lead
+ * take-over row, so lease-renewal receipts cannot stretch it, and a lead
  * that holds the task to work on it and spawns later stays an author. The marker records
  * the commit the worker starts from ({@link SpawnHead}); with no answer from git, no marker
  * is written. Best-effort: a failed write leaves the dispatcher an author, as before.
@@ -431,10 +431,14 @@ async function recordDispatchTakeover(
       }
     });
     if (!expired) return;
-    // Any other claim of its own, at any time, keeps the dispatcher an author.
+    // A new claim keeps the dispatcher an author; lease renewal alone does not.
     if (
       rows.some(
-        (r) => r.action !== 'task_claim_takeover' && r.action !== 'task_claim_released' && mine(r),
+        (r) =>
+          r.action !== 'task_claim_takeover' &&
+          r.action !== 'task_claim_renew' &&
+          r.action !== 'task_claim_released' &&
+          mine(r),
       )
     )
       return;

@@ -264,6 +264,11 @@ export interface NexusCleoRpcVerifiers {
    * that loaded with no usable keys yields `[]` (nobody is trusted).
    */
   getSenderKeyIds(forOrg?: { orgId: string }): Promise<string[]>;
+  /** Raw base64 public keys authorized for an org and optional `nexus-<slug>` host; force bypasses the cache TTL. */
+  getSenderPublicKeys(
+    forOrg?: { orgId: string; host?: string },
+    force?: boolean,
+  ): Promise<string[]>;
   /**
    * G11: the org binding of the published key an envelope's `sig.key` names (its kid, Nexus fp or AgentMBX fp), or
    * `null` when no published key has that id. Throws {@link CleoRpcKeySourceUnavailableError} like
@@ -527,10 +532,10 @@ export function createNexusCleoRpcVerifiers(
   };
 
   /** Fetch the key set unless one was fetched within the rate-limit gap. Single-flight. */
-  const refresh = (): Promise<boolean> => {
+  const refresh = (force = false): Promise<boolean> => {
     if (inflight) return inflight;
     const t = now();
-    if (lastAttempt !== null && t - lastAttempt < minGap) return Promise.resolve(false);
+    if (!force && lastAttempt !== null && t - lastAttempt < minGap) return Promise.resolve(false);
     lastAttempt = t;
     inflight = load()
       .catch((error: unknown) => {
@@ -663,6 +668,21 @@ export function createNexusCleoRpcVerifiers(
     if (c.jti !== undefined && !isNonEmpty(c.jti)) return null;
     if (c.single_use !== undefined && typeof c.single_use !== 'boolean') return null;
     if (c.single_use === true && c.jti === undefined) return null;
+    if (c.delegated_by !== undefined && c.delegated_by !== 'owner' && c.delegated_by !== 'lead') {
+      return null;
+    }
+    if (c.delegator !== undefined && !isRecord(c.delegator)) return null;
+    const delegator = isRecord(c.delegator) ? c.delegator : undefined;
+    for (const field of ['owner_id', 'session_id', 'host_key_id'] as const) {
+      if (delegator?.[field] !== undefined && !isNonEmpty(delegator[field])) return null;
+    }
+    if (c.rule_id !== undefined && !isNonEmpty(c.rule_id)) return null;
+    if (
+      c.rule_operations !== undefined &&
+      (!Array.isArray(c.rule_operations) || !c.rule_operations.every(isNonEmpty))
+    ) {
+      return null;
+    }
     // Nexus always signs grant_id; it must be present and name this envelope's grant.
     if (!isNonEmpty(c.grant_id) || c.grant_id !== grant.grant_id) return null;
     const claims: CleoRpcGrantClaims = {
@@ -674,6 +694,26 @@ export function createNexusCleoRpcVerifiers(
       ...(c.args_sha256 !== undefined ? { args_sha256: c.args_sha256 as string } : {}),
       ...(c.jti !== undefined ? { jti: c.jti as string } : {}),
       ...(c.single_use !== undefined ? { single_use: c.single_use as boolean } : {}),
+      ...(c.delegated_by !== undefined ? { delegated_by: c.delegated_by as 'owner' | 'lead' } : {}),
+      ...(delegator
+        ? {
+            delegator: {
+              ...(delegator.owner_id !== undefined
+                ? { owner_id: delegator.owner_id as string }
+                : {}),
+              ...(delegator.session_id !== undefined
+                ? { session_id: delegator.session_id as string }
+                : {}),
+              ...(delegator.host_key_id !== undefined
+                ? { host_key_id: delegator.host_key_id as string }
+                : {}),
+            },
+          }
+        : {}),
+      ...(c.rule_id !== undefined ? { rule_id: c.rule_id as string } : {}),
+      ...(c.rule_operations !== undefined
+        ? { rule_operations: c.rule_operations as string[] }
+        : {}),
     };
     return claims;
   };
@@ -694,6 +734,22 @@ export function createNexusCleoRpcVerifiers(
         // G11: a key bound to another org is not a sender for this host's org.
         if (forOrg && !nexusKeyBoundToOrg(bindings.get(kid), forOrg.orgId)) continue;
         for (const id of nexusRelaySenderKeyIds(kid, key)) out.add(id);
+      }
+      return [...out];
+    },
+    async getSenderPublicKeys(
+      forOrg?: { orgId: string; host?: string },
+      force = false,
+    ): Promise<string[]> {
+      if (force) await refresh(true);
+      const out = new Set<string>();
+      for (const [kid, key] of await loadedKeys()) {
+        const binding = bindings.get(kid);
+        if (forOrg && !nexusKeyBoundToOrg(binding, forOrg.orgId)) continue;
+        if (forOrg?.host && binding?.orgSlug && forOrg.host !== `nexus-${binding.orgSlug}`)
+          continue;
+        const x = key.export({ format: 'jwk' }).x;
+        if (typeof x === 'string') out.add(Buffer.from(x, 'base64url').toString('base64'));
       }
       return [...out];
     },

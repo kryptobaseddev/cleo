@@ -600,6 +600,7 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
         verdict: params.verdict,
         reason: String(params.reason ?? ''),
         packetSha256: String(params.packetSha256 ?? ''),
+        expectedEpoch: params.expectedEpoch,
         ...(params.answers ? { answers: params.answers } : {}),
         ...(params.shadow === true ? { shadow: true } : {}),
       },

@@ -56,7 +56,13 @@ import {
 import { uuidv7 } from '../../cloud/uuidv7.js';
 import { getStableDeviceId } from '../../llm/stable-device-id.js';
 import { storeOutsideTestIsolation } from '../worktree-build-guard.js';
-import { healClock, loadClock, storeClock, withImmediateTransaction } from './clock-store.js';
+import {
+  clockHealDue,
+  healClock,
+  loadClock,
+  storeClock,
+  withImmediateTransaction,
+} from './clock-store.js';
 import { anySyncFlagOn } from './flags.js';
 import { encodeHlc } from './hlc.js';
 import { markInheritedRows } from './inherit.js';
@@ -65,7 +71,7 @@ import {
   type ReplicaRegistryEntry,
   readDeviceRegistry,
 } from './replica-registry.js';
-import { ensureSyncSchema, hasTable, putSyncMeta } from './schema.js';
+import { ensureSyncSchema, hasTable, putSyncMeta, syncSchemaPending } from './schema.js';
 
 /** Which store a replica is. */
 export type ReplicaScope = 'project' | 'global';
@@ -802,7 +808,8 @@ function register(
  * The sync open pass for a canonical store open.
  *
  * With `mode: 'off'`, or with every `sync.*` flag off on the store, it reads
- * nothing beyond the flags and writes nothing. Otherwise, under
+ * nothing beyond the flags and writes nothing. A store already bound to this
+ * file with a healed clock is answered from reads (T15633). Otherwise, under
  * `BEGIN IMMEDIATE`: it binds an unbound store, rebinds a copy, a rolled-back
  * or a foreign store, and heals the clock. A device id inferred from CLEO_HOME
  * alone cannot take over an unchanged file. Heal the clock and let the caller
@@ -820,6 +827,35 @@ export function syncOpenPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenR
 }
 
 /**
+ * Whether {@link syncOpenPass} and the retire step after it would leave this
+ * store unwritten (T15633: the open-time at-head read): every flag is off, or
+ * the sync schema is current, the active replica needs no rebind and no clock
+ * heal, and no retirement is due. A device with no stable id yet answers
+ * false, because the pass mints one. Read-only.
+ *
+ * @param db - The store.
+ * @param opts - The options {@link syncOpenPass} will get.
+ * @returns True when the pass takes no write lock.
+ * @task T15633
+ */
+export function syncOpenPassSettled(db: DatabaseSync, opts: SyncOpenOptions): boolean {
+  if (opts.mode === 'off' || storeOutsideTestIsolation(opts.dbPath)) return true;
+  if (!anySyncFlagOn(db)) return true;
+  if (syncSchemaPending(db, opts.schemaRoot) || retireDue(db) !== null) return false;
+  const explicitDevice = opts.deviceId !== undefined || opts.registry !== undefined;
+  if (!explicitDevice && readDeviceRegistry() === null) return false;
+  const { deviceId, registry } = resolveContext(opts);
+  const assessed = assessBinding(db, opts, {
+    deviceId,
+    identity: fileIdentity(opts.dbPath, opts.stat),
+    realpath: realpathSync(opts.dbPath),
+    known: registry.read().replicas,
+    allowDeviceOnlyRebind: explicitDevice,
+  });
+  return assessed !== undefined && bindingSettled(db, assessed);
+}
+
+/**
  * Bind the canonical project store to a replica if it has none, and return
  * the active replica id (device contract §3.7, the T12675 minimal slice used
  * by `cleo project link`).
@@ -828,9 +864,9 @@ export function syncOpenPass(db: DatabaseSync, opts: SyncOpenOptions): SyncOpenR
  * tables, no triggers) and runs the bind half of {@link syncOpenPass} under
  * `BEGIN IMMEDIATE`, with the same rebind rules, but sets NO `sync.*` flag:
  * capture, seal, push and pull stay off. Idempotent in effect: once bound it
- * keeps the same replica id, but every call still takes the write lock
- * (waiting on a busy store), may heal the clock row, and refreshes the
- * device replica registry file.
+ * keeps the same replica id. A call that checks the project binding, or that
+ * has a rebind or a clock heal to write, takes the write lock (waiting on a
+ * busy store); every call refreshes the device replica registry file.
  *
  * @param db - The canonical project store handle (opened through the chokepoint).
  * @param opts - Store path and overrides; `scope` is always `project`, and
@@ -899,6 +935,69 @@ function assertBindable(dbPath: string): void {
   );
 }
 
+/** What {@link assessBinding} compares a store's active replica with. */
+interface BindingContext {
+  readonly deviceId: string;
+  readonly identity: FileIdentity;
+  readonly realpath: string;
+  /** The device registry's entries, read BEFORE the store's own hwm. */
+  readonly known: Readonly<Record<string, ReplicaRegistryEntry>>;
+  readonly allowDeviceOnlyRebind: boolean;
+}
+
+/** A bound store's active replica against this file and device. */
+interface AssessedBinding {
+  readonly row: ReplicaRow;
+  readonly binding: ProjectReplicaBinding | undefined;
+  readonly entry: ReplicaRegistryEntry | undefined;
+  readonly persisted: Readonly<Record<string, number>>;
+  readonly reasons: RebindReason[];
+  /** Only the device differs: another CLEO home opened the very same file (T15236). */
+  readonly shared: boolean;
+}
+
+/** What the bind did with the store's replica. */
+interface BindOutcome {
+  readonly row: ReplicaRow;
+  /** The retired replica, after a rebind. */
+  readonly previous?: ReplicaRow;
+  readonly reasons: readonly RebindReason[];
+  readonly retires?: boolean;
+  /** Another CLEO home's binding: this device's registry is left alone. */
+  readonly shared?: boolean;
+}
+
+/** Assess the active replica, or undefined when the store is unbound. Read-only. */
+function assessBinding(
+  db: DatabaseSync,
+  opts: SyncOpenOptions,
+  ctx: BindingContext,
+): AssessedBinding | undefined {
+  const row = activeReplica(db, opts.scope);
+  if (!row) return undefined;
+  const inferred =
+    opts.mode === 'live' &&
+    opts.scope === 'project' &&
+    !opts.registry &&
+    opts.deviceId === undefined;
+  const binding =
+    opts.checkProjectBinding || (inferred && row.deviceId === ctx.deviceId)
+      ? projectReplicaBinding(db, row, ctx.realpath)
+      : undefined;
+  if (binding) opts.checkProjectBinding?.(binding);
+  const entry = Object.hasOwn(ctx.known, row.replicaId) ? ctx.known[row.replicaId] : undefined;
+  const persisted = storeHwm(db, row.replicaId);
+  const reasons = rebindReasons(row, ctx.identity, ctx.deviceId, entry, persisted);
+  const shared =
+    !ctx.allowDeviceOnlyRebind && reasons.length === 1 && reasons[0] === 'foreign-device';
+  return { row, binding, entry, persisted, reasons, shared };
+}
+
+/** Whether the bind keeps this replica and its clock needs no heal. Read-only. */
+function bindingSettled(db: DatabaseSync, a: AssessedBinding): boolean {
+  return (a.shared || a.reasons.length === 0) && !clockHealDue(db, a.row.replicaId);
+}
+
 /** The bind half of {@link syncOpenPass}: everything after the flag check. */
 function bindPass(
   db: DatabaseSync,
@@ -912,31 +1011,28 @@ function bindPass(
   const identity = fileIdentity(opts.dbPath, opts.stat);
   const realpath = realpathSync(opts.dbPath);
   const known = registry.read().replicas;
+  const ctx: BindingContext = { deviceId, identity, realpath, known, allowDeviceOnlyRebind };
+  const kept = (a: AssessedBinding): BindOutcome => ({
+    row: a.row,
+    reasons: a.reasons,
+    shared: a.shared || a.binding?.matches === false,
+  });
 
-  const outcome = withImmediateTransaction(db, () => {
-    const row = activeReplica(db, opts.scope);
-    if (!row) {
+  // T15633: every open of a store with a sync flag on runs this pass, and
+  // nearly all of them have nothing to write. Those answer from reads instead
+  // of queueing for the write lock behind other writers. Anything else is
+  // assessed again under the lock. A project link always takes the lock: its
+  // binding check must hold for the write it guards.
+  const settled = opts.checkProjectBinding ? undefined : assessBinding(db, opts, ctx);
+  const locked = (): BindOutcome => {
+    const assessed = assessBinding(db, opts, ctx);
+    if (!assessed) {
       const minted = mintRow(opts.scope, identity, deviceId, 'genesis', now);
       insertReplica(db, minted);
       healClock(db, minted.replicaId);
-      return { row: minted, previous: undefined, reasons: [] as RebindReason[] };
+      return { row: minted, reasons: [] };
     }
-    const inferred =
-      opts.mode === 'live' &&
-      opts.scope === 'project' &&
-      !opts.registry &&
-      opts.deviceId === undefined;
-    const binding =
-      opts.checkProjectBinding || (inferred && row.deviceId === deviceId)
-        ? projectReplicaBinding(db, row, realpath)
-        : undefined;
-    if (binding) opts.checkProjectBinding?.(binding);
-    const entry = Object.hasOwn(known, row.replicaId) ? known[row.replicaId] : undefined;
-    const persisted = storeHwm(db, row.replicaId);
-    const reasons = rebindReasons(row, identity, deviceId, entry, persisted);
-    // A worker with its own CLEO_HOME can open the very same file (T15236).
-    const shared =
-      !allowDeviceOnlyRebind && reasons.length === 1 && reasons[0] === 'foreign-device';
+    const { row, binding, entry, persisted, reasons, shared } = assessed;
     if (shared || reasons.length === 0) {
       // A verified link makes even a custom legacy home discoverable from other homes.
       // Status and unproven opens must never manufacture their own ownership evidence.
@@ -944,13 +1040,7 @@ function bindPass(
         putSyncMeta(db, HOME_PREFIX + row.replicaId, binding.currentHome, row.boundAt);
       }
       healClock(db, row.replicaId);
-      return {
-        row,
-        previous: undefined,
-        reasons,
-        retires: false,
-        shared: shared || binding?.matches === false,
-      };
+      return kept(assessed);
     }
     const current = rebindInTransaction(db, row, identity, deviceId, reasons, now, 'open');
     // T13337: a rollback or a cross-filesystem move retires the old id. What
@@ -976,7 +1066,9 @@ function bindPass(
       ).run(RETIRE_DUE_KEY, JSON.stringify(due), due.at);
     }
     return { row: current, previous: row, reasons, retires };
-  });
+  };
+  const outcome =
+    settled && bindingSettled(db, settled) ? kept(settled) : withImmediateTransaction(db, locked);
 
   let registryWritten = false;
   if (outcome.previous && Object.hasOwn(known, outcome.previous.replicaId)) {

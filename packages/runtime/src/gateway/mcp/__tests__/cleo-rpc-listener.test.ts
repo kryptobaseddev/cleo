@@ -10,6 +10,7 @@ import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gate
 import { describe, expect, it } from 'vitest';
 import type { GatewayHandler } from '../../gateway-handler.js';
 import {
+  type CleoRpcAuth,
   type CleoRpcCaller,
   type CleoRpcHandlerOptions,
   CleoRpcKeySourceUnavailableError,
@@ -31,7 +32,9 @@ import {
   type CleoRpcListenerLogRecord,
   type CleoRpcListenerMailbox,
   type CleoRpcReplyInput,
+  cleoRpcCallerKey,
   cleoRpcNexusSenderFor,
+  cleoRpcSessionId,
   createCleoRpcSessionResolver,
   isCleoRpcRequestHeader,
   isNonRetryableReplyError,
@@ -161,7 +164,12 @@ function memMailbox() {
       }
       const r = rows.find((x) => x.header.id === id);
       if (!r) throw new Error('no such message');
-      return { body: r.body, thread: 'th-' + id, senderKeyId: r.senderKeyId };
+      return {
+        body: r.body,
+        thread: 'th-' + id,
+        senderKeyId: r.senderKeyId,
+        senderAddress: r.header.from,
+      };
     },
     async reply(input) {
       log.push('reply:' + input.inReplyTo);
@@ -621,6 +629,30 @@ describe('startCleoRpcHostListener', () => {
   });
 });
 
+describe('verified sender addresses', () => {
+  it('refuses a missing adapter address instead of trusting the header from', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    const id = m.add(request());
+    const mailbox: CleoRpcListenerMailbox = {
+      ...m.mailbox,
+      open: async (mailId) => {
+        const opened = await m.mailbox.open(mailId);
+        delete opened.senderAddress;
+        return opened;
+      },
+    };
+    const stats = await startCleoRpcHostListener({
+      mailbox,
+      handler: rpcHandler(handler),
+      maxPolls: 1,
+    }).done;
+    expect(stats.dropped).toBe(1);
+    expect(calls).toHaveLength(0);
+    expect(id).toBe('m1');
+  });
+});
+
 describe('createCleoRpcSessionResolver', () => {
   it('creates one session per caller (shared by concurrent first calls) and reuses it', async () => {
     let n = 0;
@@ -671,6 +703,89 @@ describe('createCleoRpcSessionResolver', () => {
     expect(r.sessions().size).toBe(0);
   });
 
+  it('isolates verified senders and derives restart-stable remote session ids', async () => {
+    const makeResolver = () =>
+      createCleoRpcSessionResolver({
+        createSession: async (c, auth) => {
+          if (!auth) throw new Error('verified auth is required');
+          return cleoRpcSessionId(c, auth);
+        },
+      });
+    const auth = { senderKeyId: 'key-a', senderAddress: 'agent@host-a' };
+    const resolver = makeResolver();
+    const first = await resolver.resolveSession(caller(), 'tasks.claim', auth);
+    expect(first).toMatch(/^ses_cleo_rpc_[0-9a-f]{24}$/);
+    expect(await resolver.resolveSession(caller(), 'tasks.claim', auth)).toBe(first);
+    expect(
+      await resolver.resolveSession(caller(), 'tasks.claim', {
+        ...auth,
+        senderKeyId: 'key-b',
+      }),
+    ).not.toBe(first);
+    expect(
+      await resolver.resolveSession(caller(), 'tasks.claim', {
+        ...auth,
+        senderAddress: 'other@host-a',
+      }),
+    ).not.toBe(first);
+    expect(await makeResolver().resolveSession(caller(), 'tasks.claim', auth)).toBe(first);
+    expect(() => cleoRpcSessionId(caller(), { senderKeyId: 'key-a' })).toThrow(TypeError);
+  });
+
+  it('passes the verified transport identity into session resolution', async () => {
+    const { handler } = fakeGateway();
+    const seen: CleoRpcAuth[] = [];
+    const auth = { senderKeyId: KID, senderAddress: NEXUS };
+    const result = await rpcHandler(handler, {
+      resolveSession: (_caller, _op, received) => {
+        seen.push(received);
+        return 'ses-remote';
+      },
+      isSessionLive: () => true,
+    }).handle(
+      request({
+        gateway: 'mutate',
+        operation: 'claim',
+        params: { taskId: 'T1' },
+        idempotency_key: 'k',
+      }),
+      auth,
+    );
+    expect(result.status).toBe('ok');
+    expect(seen).toEqual([auth]);
+  });
+
+  it("does not replay one verified sender's mutation for another sender", async () => {
+    const { handler, calls } = fakeGateway();
+    const rpc = rpcHandler(handler, {
+      allowedSenderKeyIds: [KID, 'key-b'],
+      resolveSession: () => 'ses-remote',
+      isSessionLive: () => true,
+    });
+    const req = () =>
+      request({
+        gateway: 'mutate',
+        operation: 'claim',
+        params: { taskId: 'T1' },
+        idempotency_key: 'shared-key',
+      });
+    expect((await rpc.handle(req(), { senderKeyId: KID, senderAddress: NEXUS })).status).toBe('ok');
+    expect(
+      (await rpc.handle(req(), { senderKeyId: 'key-b', senderAddress: 'agent@host-b' })).status,
+    ).toBe('ok');
+    const replay = await rpc.handle(req(), { senderKeyId: 'key-b', senderAddress: 'agent@host-b' });
+    expect(replay).toMatchObject({ status: 'ok', replayed: true });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('does not collide verified identities whose fields contain slashes', () => {
+    const first = caller({ agent_label: 'v/w' });
+    const second = caller({ agent_label: 'w' });
+    expect(cleoRpcCallerKey(first, { senderKeyId: 'key', senderAddress: 'u@h' })).not.toBe(
+      cleoRpcCallerKey(second, { senderKeyId: 'key', senderAddress: 'u@h/v' }),
+    );
+  });
+
   it('a failing createSession throws, so the handler fails closed (session-unbound)', async () => {
     const r = createCleoRpcSessionResolver({
       createSession: async () => {
@@ -702,6 +817,7 @@ describe('agentmbx/core adapter', () => {
     trust: 'verified',
     thread: 't1',
     envelope: JSON.stringify({
+      from: NEXUS,
       meta: { sender_verification: 'cloud-delegated', signer_fp: KID, ...meta },
     }),
     ...over,
@@ -744,7 +860,12 @@ describe('agentmbx/core adapter', () => {
     expect(await box.list({ limit: 5 })).toEqual([
       { id: 'm1', from: NEXUS, subject: 'cleo-rpc/v1 tasks.show', kind: 'request' },
     ]);
-    expect(await box.open('m1')).toEqual({ body: '{}', thread: 't1', senderKeyId: KID });
+    expect(await box.open('m1')).toMatchObject({
+      body: '{}',
+      thread: 't1',
+      senderKeyId: KID,
+      senderAddress: null,
+    });
     await box.reply({
       to: NEXUS,
       inReplyTo: 'm1',
@@ -906,7 +1027,11 @@ describe('B1: sender auth from real AgentMBX envelopes', () => {
       realRow(key.sigKey, {}, { meta: { sender_verification: 'unverified' } }),
       null,
     ],
-    ['leased sender', realRow(key.sigKey, {}, { meta: { sender_verification: 'leased' } }), null],
+    [
+      'leased sender with verified host and address binding',
+      realRow(key.sigKey, {}, { meta: { sender_verification: 'leased' } }),
+      key.sigKey,
+    ],
     [
       'sig.host is not the from host',
       realRow(key.sigKey, {}, { from: 'cleo-rpc@evil-host' }),
@@ -935,6 +1060,7 @@ describe('B1: sender auth from real AgentMBX envelopes', () => {
       keyId: key.sigKey,
       host: 'nexus-acme',
       source: 'sig.key',
+      address: NEXUS,
     });
   });
 

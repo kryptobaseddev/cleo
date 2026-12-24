@@ -982,6 +982,8 @@ export interface ReviewVerdictInput {
   answers?: string;
   /** Record a shadow verdict (T14372): every check still applies; it never counts toward a merge. */
   shadow?: boolean;
+  /** Reject the verdict when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
 }
 
 /**
@@ -1269,7 +1271,25 @@ export async function recordReviewVerdict(
     acTextSha256: acRow ? acTextSha256(acRow.text) : undefined,
     reviewer,
   });
-  if (repeat !== undefined) return repeat;
+  if (repeat !== undefined) {
+    if (input.expectedEpoch !== undefined) {
+      // @sync-side-effect task.claim.stale-epoch the no-op write proves the expected generation before an idempotent return
+      await accessor.updateTaskFields(
+        input.taskId,
+        {},
+        {
+          claim: {
+            sessionId: null,
+            mode: 'force',
+            now: new Date().toISOString(),
+            expectedEpoch: input.expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+    }
+    return repeat;
+  }
   const verdict: ReviewVerdict = {
     id: randomUUID(),
     taskId: input.taskId,
@@ -1287,14 +1307,37 @@ export async function recordReviewVerdict(
     ...(input.shadow === true ? { shadow: true as const } : {}),
     createdAt: new Date().toISOString(),
   };
-  await accessor.appendLog({
+  const entry = {
     action: input.shadow === true ? REVIEW_SHADOW_VERDICT_ACTION : REVIEW_VERDICT_ACTION,
     taskId: input.taskId,
     actor: reviewer.agentId ?? reviewer.sessionId,
     sessionId: reviewer.sessionId,
     timestamp: verdict.createdAt,
     details: verdict,
-  });
+  };
+  const expectedEpoch = input.expectedEpoch;
+  const { hasTaskV1LedgerEffect } = await import('../store/task-operation-results.js');
+  if (expectedEpoch === undefined && !hasTaskV1LedgerEffect()) {
+    await accessor.appendLog(entry);
+  } else {
+    await accessor.transaction(async (tx) => {
+      // @sync-side-effect task.claim.stale-epoch the verdict and its generation check commit atomically
+      await tx.updateTaskFields(
+        input.taskId,
+        {},
+        {
+          claim: {
+            sessionId: null,
+            mode: 'force',
+            now: new Date().toISOString(),
+            expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+      await tx.appendLog(entry);
+    });
+  }
   return verdict;
 }
 

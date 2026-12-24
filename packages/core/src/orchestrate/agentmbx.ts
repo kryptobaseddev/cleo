@@ -30,6 +30,7 @@ import type {
   LeadMailbox,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { TaskV1Meta } from '@cleocode/contracts/task-v1.js';
 import { loadConfig, setConfigValue } from '../config.js';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
@@ -86,6 +87,10 @@ export interface MbxSendInput {
   kind?: MbxKind;
   /** Thread parent (`--reply-to`). */
   replyTo?: string;
+  /** Whether a response is required (`--needs-reply`). */
+  needsReply?: boolean;
+  /** Signed task/v1 metadata; supported only by the in-process signed-node transport. */
+  metadata?: { task: TaskV1Meta };
   /**
    * Delivery key; a retry with the same key is delivered once. Pass one for
    * retry safety; without it no key is sent, so repeats are delivered.
@@ -484,6 +489,12 @@ export function createAgentMbxClient(
       return (await call(['--version'])).ok;
     },
     async send(input) {
+      if (input.metadata) {
+        return {
+          ok: false,
+          warning: 'task/v1 metadata requires the in-process agentmbx/core transport',
+        };
+      }
       const r = await call(
         [
           'send',
@@ -498,6 +509,7 @@ export function createAgentMbxClient(
           '-m',
           input.body,
           ...(input.replyTo ? ['--reply-to', input.replyTo] : []),
+          ...(input.needsReply ? ['--needs-reply'] : []),
           ...(input.idempotencyKey ? ['--idempotency-key', input.idempotencyKey] : []),
           ...sessionArgs(input.session),
           '--json',
@@ -511,6 +523,7 @@ export function createAgentMbxClient(
             subject: input.subject,
             body: input.body,
             ...(input.replyTo ? { reply_to: input.replyTo } : {}),
+            ...(input.needsReply ? { needs_reply: true } : {}),
             ...(input.idempotencyKey ? { idempotency_key: input.idempotencyKey } : {}),
             ...sessionRpcArgs(input.session),
           },
@@ -1183,6 +1196,10 @@ export interface AgentMbxCoreSendInput {
   kind?: MbxKind;
   /** Thread parent. */
   replyTo?: string;
+  /** Whether a response is required. */
+  needsReply?: boolean;
+  /** Signed task/v1 metadata routed through the node, never ordinary Mailbox.send. */
+  metadata?: { task: TaskV1Meta };
   /** Delivery key (1-100 chars); a repeat answers with the original message. */
   idempotencyKey?: string;
   /** Ask for a receipt token. */
@@ -1197,6 +1214,12 @@ export interface AgentMbxCoreSendResult {
   id: string;
   /** Delivery receipt token, when issued. */
   receipt_token?: string;
+}
+
+/** Signed-node send result (distinct from the high-level Mailbox.send result). */
+export interface AgentMbxCoreNodeSendResult {
+  /** Signed envelope, whose id is the durable AgentMBX message id. */
+  envelope: { id: string };
 }
 
 /** The subset of agentmbx/core `InboxItem` this seam reads. */
@@ -1216,6 +1239,33 @@ export interface AgentMbxCoreInboxItem {
  * (`{ code }`) on failure; the transport awaits either shape.
  */
 export interface AgentMbxCoreMailbox {
+  /** Optional signed node used when an envelope carries task/v1 metadata. */
+  node?: {
+    /** Send one signed draft with its idempotency key. */
+    send(
+      draft: {
+        from: string;
+        to: string[];
+        subject: string;
+        body: string;
+        kind: string;
+        reply_to: string;
+        thread?: string | null;
+        needs_reply: boolean;
+        metadata: { task: TaskV1Meta };
+      },
+      session?: undefined,
+      owner?: undefined,
+      prebuilt?: undefined,
+      scope?: undefined,
+      once?: { key: string },
+    ):
+      | AgentMbxCoreSendResult
+      | AgentMbxCoreNodeSendResult
+      | Promise<AgentMbxCoreSendResult | AgentMbxCoreNodeSendResult>;
+  };
+  /** Bound identity, required for signed metadata sends. */
+  selection?: { as?: string };
   /** Send one message as the bound identity. */
   send(input: AgentMbxCoreSendInput): AgentMbxCoreSendResult | Promise<AgentMbxCoreSendResult>;
   /** The bound identity's inbox (unread by default). */
@@ -1272,6 +1322,9 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
       if (to.length === 0) return { ok: false, warning: 'no recipient' };
+      if (input.metadata && !input.idempotencyKey) {
+        return { ok: false, warning: 'task/v1 metadata sends require an idempotency key' };
+      }
       let mailbox: AgentMbxCoreMailbox | undefined;
       try {
         mailbox = await open({
@@ -1279,21 +1332,51 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
           ...(input.session ? { cli: input.session.cli } : {}),
           ...(input.session?.session ? { session: input.session.session } : {}),
         });
-        const sent = await mailbox.send({
-          to: to.length === 1 ? to[0] : to,
-          subject: input.subject,
-          body: input.body,
-          kind: input.kind ?? 'message',
-          ...(input.replyTo ? { replyTo: input.replyTo } : {}),
-          ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
-          receiptToken: true,
-        });
+        let sent: AgentMbxCoreSendResult | AgentMbxCoreNodeSendResult;
+        if (input.metadata) {
+          const idempotencyKey = input.idempotencyKey;
+          const selectedAs = mailbox.selection?.as;
+          if (!idempotencyKey || !mailbox.node || selectedAs !== input.as) {
+            return {
+              ok: false,
+              warning: 'task/v1 metadata sends require the bound signed AgentMBX node',
+            };
+          }
+          sent = await mailbox.node.send(
+            {
+              from: selectedAs,
+              to,
+              subject: input.subject,
+              body: input.body,
+              kind: input.kind ?? 'status',
+              reply_to: input.replyTo ?? '',
+              needs_reply: input.needsReply ?? false,
+              metadata: input.metadata,
+            },
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { key: idempotencyKey },
+          );
+        } else {
+          sent = await mailbox.send({
+            to: to.length === 1 ? to[0] : to,
+            subject: input.subject,
+            body: input.body,
+            kind: input.kind ?? 'message',
+            ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+            ...(input.needsReply ? { needsReply: true } : {}),
+            ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+            receiptToken: true,
+          });
+        }
         return {
           ok: true,
           value: {
-            id: sent.id,
-            receiptToken: sent.receipt_token ?? null,
-            duplicate: sent.duplicate,
+            id: 'id' in sent ? sent.id : sent.envelope.id,
+            receiptToken: 'receipt_token' in sent ? (sent.receipt_token ?? null) : null,
+            duplicate: 'duplicate' in sent ? sent.duplicate : false,
           },
         };
       } catch (err) {

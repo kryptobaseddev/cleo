@@ -231,8 +231,13 @@ export function getNexusRegistryDbPath(capturedGlobalHome?: string): string {
  */
 export async function getNexusRegistryDb(capturedGlobalHome: string): Promise<NodeSQLiteDatabase> {
   const path = getNexusRegistryDbPath(capturedGlobalHome);
-  const binding = await bindGlobalDomainAtPath('nexus-registry', path, (native) =>
-    drizzle({ client: native }),
+  const binding = await bindGlobalDomainAtPath(
+    'nexus-registry',
+    path,
+    (native) => drizzle({ client: native }),
+    // This establish only wraps the handle, so it never needs the lease (T15633):
+    // every project command binds the registry to record its encounter.
+    () => true,
   );
   return binding.db;
 }
