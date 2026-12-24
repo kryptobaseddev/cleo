@@ -1374,22 +1374,21 @@ async function projectLeadSnapshot(
   );
 }
 
-/** The typed handoff on the continuation root: its latest note, or the last one before newer notes. */
-async function savedLeadHandoff(
-  db: DatabaseSync,
-  continuation: string,
-  pages: ReadonlyMap<string, LeadPage | null>,
-) {
-  const page = pages.get(continuation);
-  if (!page) return null;
-  const beforeNote = page.checkpointBeforeNote ?? page.beforeNote;
-  const row = db
-    .prepare('SELECT json_extract(notes_json, ?) AS note FROM tasks_tasks WHERE id = ?')
-    .get(`$[${beforeNote - 1}]`, continuation);
-  const { parseLeadHandoff } = await import('./resume-lead.js');
-  const note = row ? textOrNull(row, 'note') : null;
-  const saved = note === null ? null : parseLeadHandoff(note);
-  return note !== null && saved ? { saved, note, beforeNote } : null;
+/** Every stored note of these tasks, oldest first. An unreadable list is absent: the view names that root. */
+function storedNotes(db: DatabaseSync, ids: readonly string[]): Map<string, unknown[]> {
+  const found = new Map<string, unknown[]>();
+  const rows = db
+    .prepare(`SELECT id, notes_json FROM tasks_tasks WHERE id IN (${marks(ids.length)})`)
+    .all(...ids);
+  for (const row of rows) {
+    try {
+      const notes: unknown = JSON.parse(textOrNull(row, 'notes_json') ?? '[]');
+      if (Array.isArray(notes)) found.set(text(row, 'id'), notes);
+    } catch {
+      // Left absent.
+    }
+  }
+  return found;
 }
 
 /** A stored task note split from the stamp `tasks.update` wrote. */
@@ -1399,33 +1398,33 @@ function splitNote(note: string, isoOf: (stamp?: string) => string | null) {
 }
 
 /**
- * Every STOP or HOLD on the declared roots, newest first (T15646). A typed
- * checkpoint replaces the holds before it on its own root. Nothing else retires a
- * task note yet, so an older hold on any other root still stands.
+ * Every STOP or HOLD on the declared roots, newest first (T15646). A valid typed
+ * checkpoint replaces the holds before it on its own root: those are `retired`, as note
+ * numbers, never dropped. Nothing else retires a task note yet, so an older hold on any
+ * other root still stands.
  */
-async function rootHolds(db: DatabaseSync, roots: readonly string[]): Promise<LeadHoldSource[]> {
-  const { isCheckpointNote, isoOf } = await import('./resume-intent.js');
-  return db
-    .prepare(`SELECT id, notes_json FROM tasks_tasks WHERE id IN (${marks(roots.length)})`)
-    .all(...roots)
-    .flatMap((row) => {
-      let notes: unknown;
-      try {
-        notes = JSON.parse(textOrNull(row, 'notes_json') ?? '[]');
-      } catch {
-        return []; // The view names this root as unreadable.
-      }
-      if (!Array.isArray(notes)) return [];
-      const checkpoint = notes.findLastIndex(isCheckpointNote);
-      return notes.flatMap((note: unknown, index) => {
-        if (index <= checkpoint || typeof note !== 'string') return [];
-        const { at, text: body } = splitNote(note, isoOf);
-        return isSessionHold(body)
-          ? [{ taskId: text(row, 'id'), noteNumber: index + 1, at, text: body }]
-          : [];
-      });
-    })
-    .sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || b.noteNumber - a.noteNumber);
+async function rootHolds(notes: ReadonlyMap<string, readonly unknown[]>) {
+  const [{ isoOf }, { newestLeadHandoff }] = await Promise.all([
+    import('./resume-intent.js'),
+    import('./resume-lead.js'),
+  ]);
+  const holds: (LeadHoldSource & { taskId: string; noteNumber: number })[] = [];
+  const retired = new Map<string, number[]>();
+  for (const [taskId, all] of notes) {
+    const checkpoint = newestLeadHandoff(taskId, all)?.noteNumber ?? 0;
+    const replaced: number[] = [];
+    for (const [index, note] of all.entries()) {
+      if (typeof note !== 'string') continue;
+      const { at, text: body } = splitNote(note, isoOf);
+      if (!isSessionHold(body)) continue;
+      const noteNumber = index + 1;
+      if (noteNumber < checkpoint) replaced.push(noteNumber);
+      else holds.push({ taskId, noteNumber, at, text: body });
+    }
+    retired.set(taskId, replaced);
+  }
+  holds.sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || b.noteNumber - a.noteNumber);
+  return { holds, retired };
 }
 
 /** Ended sessions with a handoff that the newest hold page did not reach. */
@@ -1495,19 +1494,25 @@ async function leadResumeView(
   const { board, pages, live } = read;
   const { continuation, prCheck, handoff } = board;
   const db = nativeDb(projectRoot);
-  const found = continuation && (await savedLeadHandoff(db, continuation, pages));
-  if (!continuation || !found) return null;
-  const { saved, note: handoffNote, beforeNote: savedAt } = found;
-  const [{ fitLeadView }, { isoOf, noteIntent }] = await Promise.all([
-    import('./resume-lead-view.js'),
-    import('./resume-intent.js'),
-  ]);
+  if (!continuation) return null;
+  const [{ fitLeadView, notesRead }, { isoOf, noteIntent }, { newestLeadHandoff }] =
+    await Promise.all([
+      import('./resume-lead-view.js'),
+      import('./resume-intent.js'),
+      import('./resume-lead.js'),
+    ]);
+  const roots = board.roots.map((row) => row.id);
+  const sources = [...new Set([continuation, ...roots])];
+  const notes = storedNotes(db, sources);
+  const found = newestLeadHandoff(continuation, notes.get(continuation) ?? []);
+  if (!found) return null;
+  const { saved, note: handoffNote, noteNumber: savedAt } = found;
   const readNote = (id: string, before: number) =>
     `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
-  const superseded = pages.get(continuation)?.beforeNote !== savedAt;
-  const roots = board.roots.map((row) => row.id);
-  const [taskHolds, workers] = await Promise.all([
-    rootHolds(db, roots),
+  const newest = pages.get(continuation);
+  const superseded = newest?.beforeNote !== savedAt;
+  const [{ holds: taskHolds, retired }, workers] = await Promise.all([
+    rootHolds(notes),
     recordedWorkers(projectRoot),
   ]);
   const fromSessions = sessionHolds(db, read.holds);
@@ -1517,6 +1522,42 @@ async function leadResumeView(
     if (taskHolds.some((hold) => hold.taskId === id && hold.noteNumber === page.beforeNote))
       return [];
     return [{ taskId: id, ...splitNote(page.note, isoOf), read: readNote(id, page.beforeNote) }];
+  });
+  // Free text cannot be classified, so every root note the view leaves out is counted. An
+  // older one may be a standing rule until directives are typed (T15642).
+  const unshown = sources.flatMap((id): ResumeLeadOmission[] => {
+    const all = notes.get(id) ?? [];
+    const replaced = retired.get(id) ?? [];
+    const shown = new Set([
+      ...replaced,
+      ...taskHolds.filter((hold) => hold.taskId === id).map((hold) => hold.noteNumber),
+      ...(id === continuation ? [savedAt] : []),
+      ...(directives.some((d) => d.taskId === id) ? [pages.get(id)?.beforeNote] : []),
+    ]);
+    const others = all.flatMap((note, index) =>
+      shown.has(index + 1) || (typeof note === 'string' && !note.trim()) ? [] : [index + 1],
+    );
+    return [
+      ...(replaced.length
+        ? [
+            {
+              section: 'retiredHolds' as const,
+              count: replaced.length,
+              read: notesRead(id, replaced),
+            },
+          ]
+        : []),
+      ...(others.length
+        ? [
+            {
+              section: 'earlierNotes' as const,
+              count: others.length,
+              read: notesRead(id, others),
+              warning: 'May hold standing rules.',
+            },
+          ]
+        : []),
+    ];
   });
   const rootsWithoutNote = board.roots.flatMap(({ id, status }) => {
     const page = pages.get(id);
@@ -1579,8 +1620,10 @@ async function leadResumeView(
         prCheck.state === 'unavailable' &&
           'GitHub could not be read, so open PR heads are unchecked.',
         !superseded && withheld.length && `Notes too long to check: ${withheld.join(', ')}.`,
-        handoff.error.message,
-        handoff.error.fix,
+        // The board stops at the newest note shaped like a handoff, valid or not.
+        ...(superseded && newest?.checkpointBeforeNote !== savedAt
+          ? [`Newer notes follow the last valid handoff, note ${savedAt} on ${continuation}.`]
+          : [handoff.error.message, handoff.error.fix]),
       ]
         .filter(Boolean)
         .join(' ');
@@ -1641,7 +1684,7 @@ async function leadResumeView(
         },
       }),
     workers: { recorded: workers, read: 'cleo session board --workers' },
-    omitted: fromSessions.omitted,
+    omitted: [...unshown, ...fromSessions.omitted],
     cursor: board.recheckCursor,
     more: {
       // The flags the cursor was bound to.
@@ -1673,10 +1716,11 @@ export async function computeLeadContinuity(
   const db = nativeDb(projectRoot);
   const { continuation } = await readProjectAnchors(projectRoot, db, claimClockNow(), found);
   const id = continuation?.reference.kind === 'task' ? continuation.reference.id : null;
-  if (!id || !(await savedLeadHandoff(db, id, found))) return null;
+  if (!id) return null;
+  const { newestLeadHandoff, observeLeadSeat } = await import('./resume-lead.js');
+  if (!newestLeadHandoff(id, storedNotes(db, [id]).get(id) ?? [])) return null;
   // Who holds the lead is separate from whether the saved action still matches: an
   // unreachable mailbox must not mark a matching handoff as unconfirmed.
-  const { observeLeadSeat } = await import('./resume-lead.js');
   const seat = mbx
     ? await observeLeadSeat(
         projectRoot,

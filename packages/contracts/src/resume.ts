@@ -789,6 +789,10 @@ export interface ResumeLeadOmission {
     | 'holds'
     | 'blockers'
     | 'directives'
+    /** Root notes that are neither shown nor a STOP or HOLD. See `warning`. */
+    | 'earlierNotes'
+    /** STOP and HOLD notes a later valid checkpoint on their own root replaced. */
+    | 'retiredHolds'
     | 'tasks'
     | 'prHeads'
     | 'adoptedClaims'
@@ -800,6 +804,8 @@ export interface ResumeLeadOmission {
   /** How many; null when the source could not be read. */
   count: number | null;
   read: string;
+  /** What the unread part may contain, when that is unknown. */
+  warning?: string;
 }
 
 /**
@@ -826,7 +832,7 @@ export interface ResumeLeadView {
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**
-   * Every STOP or HOLD note no later typed checkpoint on its own root replaced, and
+   * Every STOP or HOLD note no later valid typed checkpoint on its own root replaced, and
    * those recent ended sessions left, verbatim. Task notes first, newest first.
    */
   holds: ResumeLeadHold[];
@@ -847,7 +853,8 @@ export interface ResumeLeadView {
   };
   /**
    * Latest note of each other declared root, and of the handoff's own root when it
-   * is newer. A note already in `holds` is not repeated.
+   * is newer. A note already in `holds` is not repeated. Each root's other notes are
+   * counted in `omitted` as `earlierNotes`: any of them may be a standing rule.
    */
   directives: (ResumeLeadNote & { taskId: string })[];
   /** Open tasks named by the action, blockers and directives, in the order named. */

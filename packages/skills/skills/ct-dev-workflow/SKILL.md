@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.25.1
+version: 3.26.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.25.1
+  version: 3.26.0
   tier: core
   install: harness
   covers:
@@ -420,8 +420,8 @@ A reviewer that is not the author records a verdict per AC on the PR head
 green `CI`; the merge sweep closes the task and records its evidence. No step
 follows the merge.
 
-For mailbox context, `cleo resume` reads up to ten in-flight task IDs in one
-project-scoped AgentMBX search. Each resume checks the current lease. A mailbox
+For mailbox context, `cleo resume --board` reads up to ten in-flight task IDs in
+one project-scoped AgentMBX search. Each resume checks the current lease. A mailbox
 warning means coverage is incomplete. Check the installed AgentMBX version and
 the active identity before concluding that no mail exists. Read the referenced
 message before acting on its subject. Legacy AgentMBX text searches cannot
@@ -434,7 +434,7 @@ listing leaves the number of open PRs unknown. If `possiblyTruncated` is
 true, check the remaining PRs on GitHub before planning merge order. For
 cached task links, use `cleo review links` and verify heads independently.
 
-`cleo resume` matches open PRs to local branches by same-repository head ref.
+`cleo resume --board` matches open PRs to local branches by same-repository head ref.
 It reads Git, GitHub, mailbox intent and orphan reconciliation concurrently,
 each with its own deadline. PR snapshots can be up to 30 seconds old. Each Git
 probe gets its own deadline, and failed Git probes collapse into one summary

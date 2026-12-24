@@ -70,7 +70,7 @@ Commits, PR bodies, review verdicts, `cleo ask` questions and mbx threads that
 cite the task count too. `cleo session end` stays available and optional; its
 `--note` and structured continuation flags (T14959: `--changed`,
 `--next-action`, `--blocker`, `--branch`, `--worktree`, `--pr-head`,
-`--ref`) are shown by `cleo resume` (`continuity[].continuation`) and
+`--ref`) are shown by `cleo resume --board` (`continuity[].continuation`) and
 `cleo briefing` when given.
 
 Sessions are terminal-bound: from a terminal that did not start/resume the

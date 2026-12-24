@@ -82,22 +82,25 @@ function noteOf({ at, text, read }: LeadNoteSource, bytes: number): ResumeLeadNo
   return { at, text: kept, ...((kept !== text || text.endsWith('…')) && { read }) };
 }
 
+/** The command that prints these 1-based notes of a task: one page, or the whole list past 20. */
+export function notesRead(taskId: string, numbers: readonly number[]): string {
+  const last = numbers.reduce((a, b) => Math.max(a, b));
+  const span = last - numbers.reduce((a, b) => Math.min(a, b)) + 1;
+  return span > 20
+    ? `cleo show ${taskId} --field /data/task/notes`
+    : `cleo show ${taskId} --recent-notes ${span} --before-note ${last} --field /data/task/notePage`;
+}
+
 /** One entry per root (or for all sessions), so every hold left out stays reachable. */
 function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
   const groups = new Map<string | undefined, number[]>();
   for (const { taskId, noteNumber = 0 } of holds)
     groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
-  return [...groups].map(([taskId, numbers]) => {
-    const last = numbers.reduce((a, b) => Math.max(a, b));
-    const span = last - numbers.reduce((a, b) => Math.min(a, b)) + 1;
-    return {
-      section: 'holds',
-      count: numbers.length,
-      read: taskId
-        ? `cleo show ${taskId} --recent-notes ${Math.min(20, span)} --before-note ${last} --field /data/task/notePage`
-        : 'cleo session board --lead --cursor holds.first',
-    };
-  });
+  return [...groups].map(([taskId, numbers]) => ({
+    section: 'holds',
+    count: numbers.length,
+    read: taskId ? notesRead(taskId, numbers) : 'cleo session board --lead --cursor holds.first',
+  }));
 }
 
 /** What one attempt at the view keeps. */

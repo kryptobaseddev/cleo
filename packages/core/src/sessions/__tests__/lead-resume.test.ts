@@ -13,6 +13,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
+import { taskShowOperation } from '../../tasks/show.js';
 import { updateTask } from '../../tasks/update.js';
 import { readLeadStartup } from '../lead-startup.js';
 import {
@@ -356,6 +357,90 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       'T4010',
       'ses_stopped',
     ]);
+  });
+
+  it('review 7: counts every root note it does not show and names the read that lists them', async () => {
+    const stored = (id: string): string[] =>
+      JSON.parse(
+        String(
+          getNativeTasksDb(root)!
+            .prepare('SELECT notes_json FROM tasks_tasks WHERE id = ?')
+            .get(id)?.['notes_json'],
+        ),
+      );
+    const rule = '2026-12-20 09:00:00 UTC: Standing rule: deploy only from CI.';
+    // One rule sits before the current handoff, one before a later FYI on another root.
+    note('T4009', rule, ' ', ...stored('T4009'));
+    append('T4010', '2026-12-24 09:00:00', 'FYI the docs are published.');
+    const warning = 'May hold standing rules.';
+    const view = await read();
+    expect(view).toMatchObject({ savedNextAction: ACTION, status: 'checked' });
+    expect(view?.directives.map((d) => d.text)).toEqual(['FYI the docs are published.']);
+    expect(view?.omitted).toEqual([
+      {
+        section: 'earlierNotes',
+        count: 1,
+        read: 'cleo show T4009 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+        warning,
+      },
+      {
+        section: 'earlierNotes',
+        count: 1,
+        read: 'cleo show T4010 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+        warning,
+      },
+    ]);
+    expect(leadViewIncomplete(view!)).toContain('earlierNotes');
+    // The named read returns the rule itself.
+    const page = await taskShowOperation(root, { taskId: 'T4009', recentNotes: 1, beforeNote: 1 });
+    expect(page).toMatchObject({ data: { task: { notePage: { items: [rule] } } } });
+    // One note page holds 20, so a longer history names the whole list.
+    note('T4010', ...Array.from({ length: 30 }, (_, i) => `Rule ${i}`));
+    expect((await read())?.omitted).toContainEqual({
+      section: 'earlierNotes',
+      count: 29,
+      read: 'cleo show T4010 --field /data/task/notes',
+      warning,
+    });
+  });
+
+  it('review 8: only a valid checkpoint on its own root retires a hold, and it says how many', async () => {
+    const malformed = JSON.stringify({ leadHandoff: { savedNextAction: 'Ship it.' } });
+    const misplaced = JSON.stringify({
+      leadHandoff: {
+        sourceTaskIds: ['T4009', 'T4010'],
+        prNumber: 334,
+        revisionSha: HEAD,
+        receiptId: 'receipt',
+        blockers: [],
+        savedNextAction: ACTION,
+      },
+    });
+    append('T4010', '2026-12-24 08:00:00', 'STOP. No release.');
+    append('T4010', '2026-12-24 09:00:00', malformed);
+    append('T4010', '2026-12-24 10:00:00', misplaced);
+    append('T4009', '2099-01-01 10:00:00', 'STOP. Do not merge #334.');
+    append('T4009', '2099-01-01 11:00:00', malformed);
+    const held = await read();
+    expect(held).toMatchObject({
+      savedNextAction: ACTION,
+      status: 'superseded',
+      statusReason: expect.stringContaining('last valid handoff, note 1 on T4009'),
+      holds: [
+        { taskId: 'T4009', text: 'STOP. Do not merge #334.' },
+        { taskId: 'T4010', text: 'STOP. No release.' },
+      ],
+    });
+    expect(held?.omitted?.map((entry) => entry.section)).not.toContain('retiredHolds');
+    // A valid checkpoint retires the hold on its own root, and the view counts it.
+    await updateTask({ taskId: 'T4009', notes: ACTION, checkpointPr: 334 }, root);
+    const retired = await read();
+    expect(retired?.holds.map((hold) => hold.taskId)).toEqual(['T4010']);
+    expect(retired?.omitted).toContainEqual({
+      section: 'retiredHolds',
+      count: 1,
+      read: 'cleo show T4009 --recent-notes 1 --before-note 2 --field /data/task/notePage',
+    });
   });
 
   it('review 1: counts the sessions it did not check for a hold', async () => {

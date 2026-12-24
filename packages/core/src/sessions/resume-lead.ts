@@ -72,10 +72,20 @@ function noteValue(note?: string): unknown {
   }
 }
 
-/** The typed handoff in one whole task note, unchecked; null when it holds none. */
-export function parseLeadHandoff(note: string): ResumeLeadCheckpoint | null {
-  const parsed = continuationNote.safeParse(noteValue(note));
-  return parsed.success ? parsed.data.leadHandoff : null;
+/**
+ * The newest valid typed handoff among one task's notes, with its 1-based position. It
+ * must parse whole and name `taskId` as its own root, so a malformed or misplaced one is
+ * an ordinary note. Its evidence is not checked against the live sources here.
+ */
+export function newestLeadHandoff(taskId: string, notes: readonly unknown[]) {
+  for (let index = notes.length - 1; index >= 0; index--) {
+    const note = notes[index];
+    if (typeof note !== 'string' || !note.includes('"leadHandoff"')) continue;
+    const parsed = continuationNote.safeParse(noteValue(note));
+    if (parsed.success && parsed.data.leadHandoff.sourceTaskIds[0] === taskId)
+      return { saved: parsed.data.leadHandoff, note, noteNumber: index + 1 };
+  }
+  return null;
 }
 
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.

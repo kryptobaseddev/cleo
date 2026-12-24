@@ -140,7 +140,7 @@ A database or service started for a test run must not outlive it. A `docker run`
 Start a dev server, watcher or browser only with `cleo run --class server -- <command>`: never directly, in the background (`&`), or with `nohup`. On 2026-12-18 an unsupervised next-server grew to about 62 GB, drove swap to 97% and stalled every worker on the machine.
 
 - The server runs supervised in the background, under a guard that stops it if its supervisor dies, with a heap cap derived from RAM (a stricter `--max-old-space-size` you set is kept), an idle window (default 30 min without output, `--idle-min`), a maximum lifetime (default 240 min, `--ttl-min`) and a ceiling on the physical memory footprint of its whole process tree, compressed and swapped pages included (default a quarter of RAM, `--ceiling-mb`). Over its ceiling it gets SIGTERM, then SIGKILL after a grace period. After SIGKILL the supervisor waits for the whole process group to disappear within its cleanup deadline. Descendants can outlast the guard.
-- The envelope names its job id and log file; `cleo session job list` shows it. It stops when your task completes, you report worker_done, your claim lapses, your session ends or your harness exits. A stop for any other reason is noted on your task and listed by `cleo resume`.
+- The envelope names its job id and log file; `cleo session job list` shows it. It stops when your task completes, you report worker_done, your claim lapses, your session ends or your harness exits. A stop for any other reason is noted on your task and listed by `cleo resume --board`.
 
 ### Post-Execution
 
