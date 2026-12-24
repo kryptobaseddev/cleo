@@ -291,6 +291,13 @@ describe('automatic task-note holds (T15688)', () => {
   const legacy = (notes: string) =>
     raw()?.prepare('UPDATE tasks_tasks SET notes_json = ? WHERE id = ?').run(notes, 'T2');
 
+  // A cursor needs a continuation note even when the only write under test is to T2.
+  beforeEach(async () => {
+    await (await getTaskAccessor(root)).updateTaskFields('T1', {
+      notesJson: JSON.stringify(['Review the queue']),
+    });
+  });
+
   it('stores unanchored batch and claim notes before any lead read', async () => {
     const { addBatchTasks } = await import('../../tasks/add-batch.js');
     const accessor = await getTaskAccessor(root);
@@ -371,6 +378,7 @@ describe('automatic task-note holds (T15688)', () => {
     });
     expect(replay.directives?.current[0]?.id).not.toBe(first!.id);
     expect(pending()).toEqual([]);
+    expect(replay.recheckCursor).toBeTruthy();
     expect((await readResumeLead(root, false)).recheckCursor).toBe(replay.recheckCursor);
     expect((await accessor.loadSingleTask('T2'))?.notes).toEqual([...notes, stamped]);
   });
@@ -386,6 +394,7 @@ describe('automatic task-note holds (T15688)', () => {
     ).rejects.toThrow('abort fixture');
     expect(stored()).toEqual([]);
     expect(pending()).toEqual([]);
+    expect((await readResumeLead(root, false)).recheckCursor).toBeTruthy();
     legacy(JSON.stringify([stamped, null, 'Worker finished']));
     const partial = await readResumeLead(root, false);
     expect(partial.directives).toMatchObject({
