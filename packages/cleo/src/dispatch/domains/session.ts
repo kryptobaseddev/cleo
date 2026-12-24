@@ -689,8 +689,8 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
       const { continuationInputError } = await import('@cleocode/core/sessions/handoff.js');
       const problem = continuationInputError(params.continuation);
       if (problem) {
-        // @sync-invariant none:input-shape Refuse before session end releases the writer's claims.
         return lafsError(
+          // @sync-invariant none:input-shape Refuse before session end releases the writer's claims.
           'E_VALIDATION',
           problem,
           'end',
