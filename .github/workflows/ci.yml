@@ -1804,7 +1804,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kryptobaseddev/agentmbx
-          ref: 87585632af3aaf317b62d09d0afd00819584e603
+          ref: e802614a437b98360b1e6976b8153a7974d0cdd6
           path: .agentmbx-conformance
       - name: "Task/v1 Harness Conformance (T15475): Build the real provider fixture"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}

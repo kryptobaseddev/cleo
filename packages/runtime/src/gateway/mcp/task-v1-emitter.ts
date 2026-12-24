@@ -40,6 +40,8 @@ export interface TaskV1ProjectionEmitterOptions {
 
 /** Dependencies of {@link createTaskV1ResultReporter}. */
 export interface TaskV1ResultReporterOptions {
+  /** Host AgentMBX idempotency-key builder. */
+  codec: TaskV1Codec;
   /** Resolve the live task group address. */
   taskAddress: (task: string) => string;
   /** Signed transport used for the group report. */
@@ -61,7 +63,7 @@ export function createTaskV1ResultReporter(
       body: result.body,
       kind: kindOf(result.kind),
       needsReply: result.needsReply,
-      idempotencyKey: `orchestrator:${task.task}:${task.seq}`,
+      idempotencyKey: `orchestrator:${options.codec.idempotencyKey(task)}`,
       metadata: result.metadata,
     });
     if (!sent.ok) throw new Error(sent.warning);

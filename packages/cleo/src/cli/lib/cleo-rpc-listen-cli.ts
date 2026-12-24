@@ -717,6 +717,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
   const reportResult = core
     ? createTaskV1ResultReporter({
         as: cfg.as,
+        codec: taskV1CodecFrom(core),
         taskAddress: (task) => core.taskAddress(task),
         transport: (
           await import('@cleocode/core/orchestrate/agentmbx')
