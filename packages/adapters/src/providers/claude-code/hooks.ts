@@ -259,16 +259,18 @@ export class ClaudeCodeHookProvider implements AdapterHookProvider {
       // T13796: one Stop hook, folding in the separate ask-enforce and old session-end hooks.
       const stopChanged = applyStopDispatch(hooks, 'claude-code', true);
       const endChanged = applySessionEndHook(hooks, true);
+      if (fresh) {
+        appendHookEntry(hooks, 'PostToolUse', {
+          matcher: 'Write|Edit',
+          hooks: [
+            { type: 'command', command: NATIVE_OBSERVE_HOOK_COMMAND },
+            { type: 'command', command: NATIVE_NEXUS_HOOK_COMMAND },
+          ],
+        });
+      }
+      // Both fresh installs and upgrades append after the existing file hooks.
       const waitChanged = installQuestionObservers(hooks);
-      if (!fresh) return stopChanged || endChanged || waitChanged;
-      appendHookEntry(hooks, 'PostToolUse', {
-        matcher: 'Write|Edit',
-        hooks: [
-          { type: 'command', command: NATIVE_OBSERVE_HOOK_COMMAND },
-          { type: 'command', command: NATIVE_NEXUS_HOOK_COMMAND },
-        ],
-      });
-      return true;
+      return fresh || stopChanged || endChanged || waitChanged;
     });
     if (wrote) excludeLocalSettingsFromGit(projectDir);
   }
