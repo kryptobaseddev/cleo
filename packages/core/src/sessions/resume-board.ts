@@ -430,7 +430,7 @@ async function readProjectAnchors(
   db: DatabaseSync,
   now: string,
   leadPages?: Map<string, LeadPage | null>,
-  closed?: ReadonlySet<string>,
+  records?: LeadRecords,
 ): Promise<ResumeProjectAnchors> {
   const { projectManifestPath, readPortableProjectId } = await import('@cleocode/paths');
   const origin: ResumeProjectAnchors = {
@@ -531,11 +531,8 @@ async function readProjectAnchors(
               const { beforeNote, total } = note;
               // The raw page stays historical. Never replay a retired instruction
               // or authorize a checkpoint that still includes it.
-              const historical =
-                !!closed?.size &&
-                closed.has(`${taskId}/${beforeNote}/${hash('sha256', note.last, 'base64url')}`);
-              const notice =
-                'This note contains a withdrawn or replaced instruction. Review current directives and the original note.';
+              const matched = records?.locate(taskId, history);
+              const historical = withdrawn(matched?.get(beforeNote));
               // Only compare exact UTC stamps from the same pinned pages. Date.parse
               // can normalize impossible calendar dates into a different month.
               const at = note.entry.at;
@@ -554,10 +551,14 @@ async function readProjectAnchors(
                   : {
                       beforeNote,
                       total,
-                      note: historical ? notice : note.last,
+                      note: historical ? WITHDRAWN : note.last,
                       historical,
                       checkpointBeforeNote: note.checkpointBeforeNote,
-                      prior: note.prior,
+                      prior: note.prior?.map((item, i) =>
+                        withdrawn(matched?.get((note.checkpointBeforeNote ?? 0) + i))
+                          ? WITHDRAWN
+                          : item,
+                      ),
                     },
               );
               reads.set(taskId, {
@@ -566,7 +567,7 @@ async function readProjectAnchors(
                 cli: `cleo show ${taskId} --recent-notes 1 --before-note ${beforeNote} --field /data/task/notePage`,
               });
               if (taskId === continuationId)
-                preview = historical ? { ...note.entry, text: notice } : note.entry;
+                preview = historical ? { ...note.entry, text: WITHDRAWN } : note.entry;
             }
             if (!leadPages && !links) {
               links = import('../tasks/pr-link.js').then(({ linkedPrsFor }) =>
@@ -739,6 +740,14 @@ async function readProjectAnchors(
 
 type SessionHoldPage = NonNullable<Awaited<ReturnType<typeof readSessionHoldPage>>>;
 
+type LeadRecords = Awaited<
+  ReturnType<typeof import('../store/lead-directives.js').readLeadRecords>
+>;
+const WITHDRAWN =
+  'This note contains a withdrawn or replaced instruction. Review current directives and the original note.';
+const withdrawn = (rows?: readonly LeadDirective[]) =>
+  rows?.some((row) => row.state !== 'current') ?? false;
+
 type LeadPage = {
   historical?: boolean;
   beforeNote: number;
@@ -844,6 +853,7 @@ async function readLeadBoard(
     board: snapshot,
     pages,
     live,
+    records,
   } = await readLeadSnapshot(projectRoot, mbx, prs, compact, refresh);
   const coverage = snapshot.directives?.taskHolds;
   const board =
@@ -852,7 +862,7 @@ async function readLeadBoard(
   const holds = await readRecordedHolds(projectRoot)
     .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
     .catch(() => null);
-  return { board: withSessionHolds(board, holds), pages, live, holds };
+  return { board: withSessionHolds(board, holds), pages, live, holds, records };
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
@@ -936,8 +946,19 @@ async function readLeadSnapshot(
 ) {
   const pages = new Map<string, LeadPage | null>();
   const sources: { live?: Awaited<ReturnType<typeof readLeadPrHeads>> } = {};
-  const board = await projectLeadSnapshot(projectRoot, mbx, prs, compact, refresh, pages, sources);
-  return { board, pages, live: sources.live };
+  const { readLeadRecords } = await import('../store/lead-directives.js');
+  const records = await readLeadRecords(projectRoot);
+  const board = await projectLeadSnapshot(
+    projectRoot,
+    mbx,
+    prs,
+    compact,
+    refresh,
+    pages,
+    sources,
+    records,
+  );
+  return { board, pages, live: sources.live, records };
 }
 
 async function projectLeadSnapshot(
@@ -948,6 +969,7 @@ async function projectLeadSnapshot(
   refresh: boolean,
   pages: Map<string, LeadPage | null>,
   sources: { live?: Awaited<ReturnType<typeof readLeadPrHeads>> },
+  records: LeadRecords,
 ) {
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
@@ -955,10 +977,8 @@ async function projectLeadSnapshot(
   const { engineError } = await import('@cleocode/contracts/engine-result.js');
   const { compareLeadQueue, observeLead, readLeadHandoff, readLeadPrHeads, leadActionNumber } =
     await import('./resume-lead.js');
-  const { readResumeDirectives } = await import('../store/lead-directives.js');
-  const closed = new Set<string>();
-  const directives = await readResumeDirectives(projectRoot, closed);
-  const a = await readProjectAnchors(projectRoot, db, now, pages, closed);
+  const { directives } = records;
+  const a = await readProjectAnchors(projectRoot, db, now, pages, records);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const target = prs && continuation ? leadActionNumber(pages.get(continuation)?.note) : undefined;
@@ -1461,22 +1481,24 @@ function splitNote(note: string, isoOf: (stamp?: string) => string | null) {
 }
 
 /** Read the same occurrences and retirement records as the lead board, once per note. */
-function rootHolds(recorded: readonly LeadDirective[], roots: ReadonlySet<string>) {
+function rootHolds(records: LeadRecords, notes: ReadonlyMap<string, readonly unknown[]>) {
   const holds: (LeadHoldSource & { taskId: string; noteNumber: number })[] = [];
   const retired = new Map<string, number[]>();
-  for (const row of recorded) {
-    const { taskId, beforeNote: noteNumber } = row;
-    if (row.source !== 'task-note' || !taskId || !noteNumber || !roots.has(taskId)) continue;
-    if (row.state === 'current') {
-      holds.push({ taskId, noteNumber, at: row.createdAt, text: row.text });
-    } else {
-      const numbers = retired.get(taskId) ?? [];
-      if (!numbers.includes(noteNumber)) numbers.push(noteNumber);
-      retired.set(taskId, numbers);
+  const located = new Set<string>();
+  for (const [taskId, history] of notes) {
+    const replaced: number[] = [];
+    for (const [noteNumber, rows] of records.locate(taskId, history)) {
+      if (withdrawn(rows)) replaced.push(noteNumber);
+      for (const row of rows) {
+        located.add(row.id);
+        if (row.state === 'current')
+          holds.push({ taskId, noteNumber, at: row.createdAt, text: row.text });
+      }
     }
+    if (replaced.length) retired.set(taskId, replaced);
   }
   holds.sort((a, b) => (b.at ?? '').localeCompare(a.at ?? '') || b.noteNumber - a.noteNumber);
-  return { holds, retired };
+  return { holds, retired, located };
 }
 
 /** What the session hold page adds to the lead view, and what it could not show. */
@@ -1536,7 +1558,7 @@ async function leadResumeView(
   const { continuation, prCheck, handoff } = board;
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
-  const [{ fitLeadView, notesRead }, { isoOf, noteIntent }, { newestLeadHandoff }] =
+  const [{ fitLeadView, notesRead }, { isoOf, latestTaskNote }, { newestLeadHandoff }] =
     await Promise.all([
       import('./resume-lead-view.js'),
       import('./resume-intent.js'),
@@ -1552,18 +1574,28 @@ async function leadResumeView(
     `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
   const newest = pages.get(continuation);
   const superseded = newest?.beforeNote !== savedAt;
-  const { listLeadDirectives } = await import('../store/lead-directives.js');
-  const [workers, recorded] = await Promise.all([
-    recordedWorkers(projectRoot),
-    listLeadDirectives(projectRoot),
-  ]);
-  const sourceIds = new Set(sources);
-  const { holds: taskHolds, retired } = rootHolds(recorded, sourceIds);
+  const workers = await recordedWorkers(projectRoot);
+  const { all: recorded } = read.records;
+  const { holds: taskHolds, retired, located } = rootHolds(read.records, notes);
+  const closed = read.records.locate(continuation, notes.get(continuation) ?? []).get(savedAt);
+  const amended = withdrawn(closed);
+  let action = saved.savedNextAction;
+  let blockers = saved.blockers;
+  if (amended) {
+    const { sessionHolds: instructions } = await import('../store/lead-directives.js');
+    const { redactContent } = await import('../memory/redaction.js');
+    const retiredFields = new Set(
+      closed?.filter((row) => row.state !== 'current').map((row) => row.text),
+    );
+    const removed = (field: string) =>
+      instructions(field).some((item) => retiredFields.has(redactContent(item).content));
+    if (removed(action)) action = WITHDRAWN;
+    blockers = blockers.filter((item) => !removed(item));
+  }
   // The session scan leaves out a hold that is a directive now, so the view takes it from here.
   const visible = new Set(board.directives?.current.map((row) => row.id));
   const other = recorded.filter(
-    (d) =>
-      d.source === 'task-note' && d.state === 'current' && (!d.taskId || !sourceIds.has(d.taskId)),
+    (d) => d.source === 'task-note' && d.state === 'current' && !located.has(d.id),
   );
   const hidden = other.filter((d) => !visible.has(d.id)).length;
   const standing = [
@@ -1601,7 +1633,15 @@ async function leadResumeView(
     const replaced = retired.get(id) ?? [];
     const shown = new Set([
       ...replaced,
-      ...taskHolds.filter((hold) => hold.taskId === id).map((hold) => hold.noteNumber),
+      ...taskHolds
+        .filter((hold) => {
+          if (hold.taskId !== id) return false;
+          const note = all[hold.noteNumber - 1];
+          // A hold can be one paragraph of a larger instruction. Keep the
+          // pinned read and count until the whole note has been shown.
+          return typeof note === 'string' && splitNote(note, isoOf).text.trim() === hold.text;
+        })
+        .map((hold) => hold.noteNumber),
       ...(id === continuation ? [savedAt] : []),
       ...(directives.some((d) => d.taskId === id) ? [pages.get(id)?.beforeNote] : []),
     ]);
@@ -1646,10 +1686,10 @@ async function leadResumeView(
   const named = [
     ...new Set(
       [
-        saved.savedNextAction,
+        action,
         ...standing.map((hold) => hold.text),
         ...taskHolds.map((hold) => hold.text),
-        ...saved.blockers,
+        ...blockers,
         target,
         ...directives.map((d) => d.text),
       ]
@@ -1671,7 +1711,12 @@ async function leadResumeView(
     const row = open.get(id);
     if (!row) return [];
     const agent = textOrNull(row, 'claimed_by_agent');
-    const note = noteIntent(textOrNull(row, 'notes_json'));
+    const history = textOrNull(row, 'notes_json');
+    const latest = latestTaskNote(history);
+    const note =
+      latest && withdrawn(read.records.locate(id, history).get(latest.beforeNote))
+        ? { ...latest.entry, text: WITHDRAWN }
+        : latest?.entry;
     return [
       {
         id,
@@ -1709,11 +1754,17 @@ async function leadResumeView(
       recovery.failed.length);
   return fitLeadView({
     ...(notice && { notice }),
-    savedNextAction: saved.savedNextAction,
-    status: handoff.success ? 'checked' : superseded ? 'superseded' : 'unconfirmed',
-    ...(reason && { statusReason: reason }),
+    savedNextAction: action,
+    status: amended
+      ? 'unconfirmed'
+      : handoff.success
+        ? 'checked'
+        : superseded
+          ? 'superseded'
+          : 'unconfirmed',
+    ...(amended ? { statusReason: WITHDRAWN } : reason && { statusReason: reason }),
     holds: [...standing, ...taskHolds, ...fromSessions.holds],
-    blockers: saved.blockers,
+    blockers,
     handoffRead: readNote(continuation, savedAt),
     checkpoint: {
       taskId: continuation,
@@ -1848,12 +1899,12 @@ async function summarize(
     if (known) totals[known] = n;
     totals.all += n;
   }
-  const { readResumeDirectives } = await import('../store/lead-directives.js');
-  const closed = new Set<string>();
-  const directives = await readResumeDirectives(projectRoot, closed);
+  const { readLeadRecords } = await import('../store/lead-directives.js');
+  const records = await readLeadRecords(projectRoot);
+  const { directives } = records;
   return {
     projectAnchors: {
-      ...(await readProjectAnchors(projectRoot, db, now, undefined, closed)),
+      ...(await readProjectAnchors(projectRoot, db, now, undefined, records)),
       ...(directives && { directives }),
     },
     totals,

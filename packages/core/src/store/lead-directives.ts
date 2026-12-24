@@ -41,6 +41,7 @@ type Body = Partial<
   Pick<LeadDirective, 'text' | 'reason' | 'source' | 'beforeNote' | 'recovered'>
 > & {
   noteDigest?: string;
+  repeat?: number;
 };
 
 function body(row: Row): Body {
@@ -53,7 +54,9 @@ function body(row: Row): Body {
   return {};
 }
 
-function readAll(db: Reader, closed?: Set<string>): LeadDirective[] {
+type Occurrences = Map<string, Map<string, LeadDirective[]>>;
+
+function readAll(db: Reader, index?: Occurrences): LeadDirective[] {
   const rows = db
     .select()
     .from(schema.leadRecords)
@@ -69,16 +72,13 @@ function readAll(db: Reader, closed?: Set<string>): LeadDirective[] {
   return rows
     .filter((row) => row.kind === 'directive')
     .map((row) => {
-      const { text, source, beforeNote, recovered, noteDigest } = body(row);
+      const { text, source, beforeNote, recovered, noteDigest, repeat } = body(row);
       const after = successors.get(row.id) ?? [];
       const replacedBy = after.filter((next) => next.kind === 'directive');
       const retired = after.some((next) => next.kind === 'retire');
       const closedAt = after[0]?.createdAt;
-      if (closedAt && source === 'task-note' && noteDigest && row.taskId) {
-        closed?.add(`${row.taskId}/${beforeNote}/${noteDigest}`);
-      }
       const reason = after.map((next) => body(next).reason).find(Boolean);
-      return {
+      const directive: LeadDirective = {
         id: row.id,
         taskId: row.taskId,
         text: text ?? `Unreadable directive ${row.id}. Ask its author before acting.`,
@@ -93,6 +93,15 @@ function readAll(db: Reader, closed?: Set<string>): LeadDirective[] {
         agent: row.agent,
         createdAt: row.createdAt,
       };
+      if (index && source === 'task-note' && noteDigest && row.taskId) {
+        const task = index.get(row.taskId) ?? new Map<string, LeadDirective[]>();
+        const key = `${noteDigest}/${repeat ?? 0}`;
+        const list = task.get(key) ?? [];
+        list.push(directive);
+        task.set(key, list);
+        index.set(row.taskId, task);
+      }
+      return directive;
     });
 }
 
@@ -132,14 +141,40 @@ export async function listLeadDirectives(
  * Current directives and a counted view of task holds.
  *
  * @param projectRoot - Project root.
- * @param closed - Optional index of exact task notes containing closed instructions.
  * @returns The projection, or undefined when no directive was ever recorded.
  */
 export async function readResumeDirectives(
   projectRoot: string,
-  closed?: Set<string>,
 ): Promise<ResumeDirectives | undefined> {
-  const { all, unreadable } = await readWithTaskHolds(projectRoot, closed);
+  return (await readLeadRecords(projectRoot)).directives;
+}
+
+/** Share one directive snapshot with the board and all of its note previews. */
+export async function readLeadRecords(projectRoot: string) {
+  const index: Occurrences = new Map();
+  const { all, unreadable } = await readWithTaskHolds(projectRoot, index);
+  // Reordered notes retain their occurrence identity. The stored position is
+  // the one at capture, never a license to mask a different note after sync.
+  function locate(taskId: string, history: readonly unknown[] | string | null) {
+    const matched = new Map<number, LeadDirective[]>();
+    const task = index.get(taskId);
+    if (!task || !history) return matched;
+    const notes = typeof history === 'string' ? safeParseJson<readonly string[]>(history) : history;
+    if (!Array.isArray(notes)) return matched;
+    const seen = new Map<string, number>();
+    for (const [i, note] of notes.entries()) {
+      if (typeof note !== 'string') continue;
+      const repeat = seen.get(note) ?? 0;
+      seen.set(note, repeat + 1);
+      const rows = task.get(`${hash('sha256', note, 'base64url')}/${repeat}`);
+      if (rows) matched.set(i + 1, rows);
+    }
+    return matched;
+  }
+  return { all, directives: projectDirectives(all, unreadable), locate };
+}
+
+function projectDirectives(all: LeadDirective[], unreadable: number): ResumeDirectives | undefined {
   if (!all.length && !unreadable) return undefined;
   const current = boardRows(all.filter(standing));
   const captured = all.filter((d) => d.source === 'task-note');
@@ -467,6 +502,7 @@ function extractTaskHolds(
           text: redactContent(hold).content,
           beforeNote: i + 1,
           recovered,
+          repeat,
           noteDigest: hash('sha256', note, 'base64url'),
         },
         Number.isFinite(date) ? date : 0,
@@ -523,7 +559,7 @@ export function captureTaskHolds(
 }
 
 /** The steady-state read probes an empty index. Only upgrades and bypassed writers need catch-up. */
-async function readWithTaskHolds(projectRoot: string, closed?: Set<string>) {
+async function readWithTaskHolds(projectRoot: string, index?: Occurrences) {
   const db = await getDb(projectRoot);
   const pending = schema.pendingNoteHolds;
   const native = getNativeTasksDb(projectRoot);
@@ -537,7 +573,7 @@ async function readWithTaskHolds(projectRoot: string, closed?: Set<string>) {
       )
       .get()?.['n'] !== 2;
   const backlog = () => db.select({ n: count() }).from(pending).get()?.n ?? 0;
-  if (!missingTriggers && !backlog()) return { all: readAll(db, closed), unreadable: 0 };
+  if (!missingTriggers && !backlog()) return { all: readAll(db, index), unreadable: 0 };
   const { getTaskAccessor } = await import('./data-accessor.js');
   const accessor = await getTaskAccessor(projectRoot);
   if (missingTriggers) {
@@ -573,7 +609,7 @@ async function readWithTaskHolds(projectRoot: string, closed?: Set<string>) {
     if (last === undefined) break;
     after = last;
   }
-  return { all: readAll(db, closed), unreadable: total ? backlog() : 0 };
+  return { all: readAll(db, index), unreadable: total ? backlog() : 0 };
 }
 
 /** Stands in for a hold that does not fit the budget. */

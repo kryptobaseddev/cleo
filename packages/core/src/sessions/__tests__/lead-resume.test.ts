@@ -335,6 +335,71 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect((await readResumeLead(root, false)).directives?.current).toEqual([]);
   });
 
+  it('does not quote a withdrawn checkpoint or worker instruction on any lead surface', async () => {
+    const stop = 'STOP: await QA review.';
+    const wait = 'HOLD: worker is waiting.';
+    await updateTask(
+      {
+        taskId: 'T4009',
+        notes: ACTION,
+        checkpointPr: 334,
+        checkpointBlockers: [stop, ...BLOCKERS],
+      },
+      root,
+    );
+    append('T5002', '2026-12-25 08:00:00', wait);
+    const holds = (await readResumeLead(root, false)).directives?.current;
+    for (const text of [stop, wait]) {
+      const row = holds?.find((item) => item.text === text);
+      expect(row).toBeDefined();
+      await retireLeadDirective(root, { id: row!.id, reason: 'Confirmed' });
+    }
+    for (const later of [false, true]) {
+      if (later) append('T4009', '2026-12-25 09:00:00', 'Watcher active.');
+      const view = await read();
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        savedNextAction: ACTION,
+        blockers: BLOCKERS,
+      });
+      expect(view?.inFlight.find((t) => t.id === 'T5002')?.note?.text).toContain('withdrawn');
+      for (const result of [view, await readResumeLead(root, false)]) {
+        expect(JSON.stringify(result)).not.toContain(stop);
+        expect(JSON.stringify(result)).not.toContain(wait);
+      }
+    }
+  });
+
+  it('pins partially shown notes and follows a retired occurrence after reordering', async () => {
+    const text = 'STOP: wait for QA.';
+    const full = 'Verify T5002 first.\n\n' + text + '\n\nOwner requires two reviewers.';
+    note('T4010', full);
+    const view = await read();
+    expect(view?.holds.map((hold) => hold.text)).toContain(text);
+    expect(view?.omitted).toContainEqual(
+      expect.objectContaining({
+        section: 'earlierNotes',
+        count: 1,
+        read: 'cleo show T4010 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+      }),
+    );
+    const row = (await readResumeLead(root, false)).directives?.current.find(
+      (item) => item.text === text,
+    );
+    await retireLeadDirective(root, { id: row!.id, reason: 'Reviewed' });
+    note('T4010', 'Earlier', full);
+    const moved = await read();
+    expect(JSON.stringify(moved)).not.toContain(text);
+    expect(JSON.stringify(await readResumeLead(root, false))).not.toContain(text);
+    expect(moved?.omitted).toContainEqual(
+      expect.objectContaining({
+        section: 'retiredHolds',
+        count: 1,
+        read: 'cleo show T4010 --recent-notes 1 --before-note 2 --field /data/task/notePage',
+      }),
+    );
+  });
+
   it('review 1: shows every STOP and HOLD verbatim, whatever was noted after it', async () => {
     const stop = `STOP. Do not merge #334.\n${'Wait for the lab. '.repeat(120)}End.`;
     append('T4009', '2099-01-01 10:00:00', stop);
