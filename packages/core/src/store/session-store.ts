@@ -1715,9 +1715,7 @@ export async function findHarnessOwner(
       const adopted = !shared.some((r) => r.sessionId === id && r.owned);
       if (
         owner &&
-        (owner.adopted === adopted
-          ? session.startedAt >= owner.session.startedAt
-          : adopted)
+        (owner.adopted === adopted ? session.startedAt >= owner.session.startedAt : adopted)
       )
         continue;
       if (!(await isSessionProvenGone(id, scope.worktreeRoot))) owner = { session, adopted };
