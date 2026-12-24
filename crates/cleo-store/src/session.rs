@@ -224,9 +224,29 @@ const OWNER_PROCESS_SHELLS: [&str; 12] = [
 
 /// Exact mirror of `ANCESTOR_WRAPPERS` in `terminal-identity.ts`.
 const ANCESTOR_WRAPPERS: [&str; 23] = [
-    "env", "timeout", "gtimeout", "nohup", "nice", "time", "xargs", "stdbuf", "sudo", "doas",
-    "npm", "npm-cli", "npx", "npx-cli", "pnpm", "pnpx", "yarn", "bunx", "corepack", "mise", "cleo",
-    "cleo-warm", "opencode-pty",
+    "env",
+    "timeout",
+    "gtimeout",
+    "nohup",
+    "nice",
+    "time",
+    "xargs",
+    "stdbuf",
+    "sudo",
+    "doas",
+    "npm",
+    "npm-cli",
+    "npx",
+    "npx-cli",
+    "pnpm",
+    "pnpx",
+    "yarn",
+    "bunx",
+    "corepack",
+    "mise",
+    "cleo",
+    "cleo-warm",
+    "opencode-pty",
 ];
 
 /// Exact mirror of `INIT_PROCESSES` in `terminal-identity.ts`.
