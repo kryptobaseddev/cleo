@@ -33,6 +33,7 @@ import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
+import { getDbSyncConstructor } from './sqlite-native.js';
 import { taskClaimLeaseMs } from './task-claim.js';
 import * as schema from './tasks-schema.js';
 import { runHeartbeatWrite } from './with-retry.js';
@@ -407,6 +408,172 @@ export async function insertHandoffEntry(
       }
       tx.insert(schema.sessionHandoffEntries).values({ sessionId, handoffJson }).run();
     });
+  });
+}
+
+/** What {@link commitSessionEnd} writes. */
+export interface SessionEndCommit {
+  /** End time, ISO-8601. */
+  endedAt: string;
+  /** `tasks_schema_meta` key of the content saved before the end; removed by the commit. */
+  savedKey: string;
+  /** Serialise the handoff and debrief once the claims this end releases are known. */
+  serialize(claimedTaskIds: string[]): { handoffJson: string; debriefJson: string };
+}
+
+/** What an end wrote, for {@link readSessionEnd} to be compared with. */
+export interface SessionEndCommitted {
+  handoffJson: string;
+  debriefJson: string;
+  /** Tasks whose claims the end released. */
+  claimedTaskIds: string[];
+}
+
+/**
+ * End a session in the caller's open write transaction (T15648): handoff,
+ * debrief, status, end time and claim release commit together or not at all.
+ *
+ * Only the named columns are written, so a newer value of any other column is
+ * kept. The handoff log is write-once per session (T1609): a session that
+ * ended, resumed and ends again keeps its first entry there, and its new
+ * handoff goes in `handoff_json` and the debrief, which every reader uses.
+ *
+ * @param sessionId - The session to end.
+ * @param end - End time, saved-content key and serializer.
+ * @param cwd - Project root.
+ * @returns The exact JSON written and the claims released.
+ * @throws {CleoError} When the session is no longer active, or a claim survived.
+ * @task T15648
+ */
+export async function commitSessionEnd(
+  sessionId: string,
+  end: SessionEndCommit,
+  cwd?: string,
+): Promise<SessionEndCommitted> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const db = await getDb(scope.worktreeRoot);
+    const session = await getSession(sessionId, scope.worktreeRoot);
+    if (session?.status !== 'active') {
+      // @sync-invariant session.status.terminal a session another writer already ended is not ended again
+      throw new CleoError(
+        ExitCode.SESSION_NOT_FOUND,
+        `Session '${sessionId}' is ${session?.status ?? 'gone'}, no longer active`,
+        { fix: `cleo session show ${sessionId}` },
+      );
+    }
+    const claimed = () =>
+      db
+        .select({ id: schema.tasks.id })
+        .from(schema.tasks)
+        .where(eq(schema.tasks.claimedBySession, sessionId))
+        .orderBy(schema.tasks.id)
+        .all()
+        .map((row) => row.id);
+    const claimedTaskIds = claimed();
+    const stats = sessionStatsAtEnd(db, { ...session, status: 'ended', endedAt: end.endedAt });
+    const json = end.serialize(claimedTaskIds);
+    const entries = schema.sessionHandoffEntries;
+    const logged = db
+      .select({ id: entries.id })
+      .from(entries)
+      .where(eq(entries.sessionId, sessionId))
+      .get();
+    if (!logged) db.insert(entries).values({ sessionId, handoffJson: json.handoffJson }).run();
+    db.update(schema.sessions)
+      .set({
+        ...json,
+        status: 'ended',
+        endedAt: end.endedAt,
+        ...(stats ? { statsJson: JSON.stringify(stats) } : {}),
+      })
+      .where(eq(schema.sessions.id, sessionId))
+      .run();
+    // The release is a trigger on the status write. Suspended, it would leave them held.
+    const kept = claimed();
+    if (kept.length > 0) {
+      // @sync-invariant none:local-only claims are device-local leases; the end rolls back with them held
+      throw new CleoError(
+        ExitCode.GENERAL_ERROR,
+        `claims on ${kept.join(', ')} were not released`,
+        { fix: `cleo session end --session ${sessionId}` },
+      );
+    }
+    db.delete(schema.schemaMeta).where(eq(schema.schemaMeta.key, end.savedKey)).run();
+    await noteSessionStatusWritten(getNativeTasksDb(scope.worktreeRoot), sessionId, 'ended');
+    return { ...json, claimedTaskIds };
+  });
+}
+
+/** One session as committed, read by {@link readSessionEnd}. */
+export interface SessionEndOnDisk {
+  status: string | null;
+  handoffJson: string | null;
+  debriefJson: string | null;
+  /** Tasks this session still claims. */
+  claims: number;
+  /** The content saved before the end, as raw JSON. */
+  savedJson: string | null;
+}
+
+/**
+ * Read a session's end back over a NEW read-only connection (T15648), so the
+ * answer is what any other process would read, never this connection's view.
+ *
+ * @param sessionId - The session.
+ * @param savedKey - `tasks_schema_meta` key of the content saved before the end.
+ * @param cwd - Project root.
+ * @returns The committed state.
+ * @task T15648
+ */
+export function readSessionEnd(
+  sessionId: string,
+  savedKey: string,
+  cwd?: string,
+): SessionEndOnDisk {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  const DatabaseSync = getDbSyncConstructor();
+  const native = new DatabaseSync(getDbPath(scope.worktreeRoot), { readOnly: true });
+  try {
+    const row = native
+      .prepare(
+        `SELECT s.status AS status, s.handoff_json AS handoff, s.debrief_json AS debrief,
+                (SELECT count(*) FROM main.tasks_tasks t WHERE t.claimed_by_session = s.id) AS claims,
+                (SELECT m.value FROM main.tasks_schema_meta m WHERE m.key = ?) AS saved
+           FROM main.tasks_sessions s WHERE s.id = ?`,
+      )
+      .get(savedKey, sessionId);
+    const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+    return {
+      status: text(row?.['status']),
+      handoffJson: text(row?.['handoff']),
+      debriefJson: text(row?.['debrief']),
+      claims: Number(row?.['claims'] ?? 0),
+      savedJson: text(row?.['saved']),
+    };
+  } finally {
+    native.close();
+  }
+}
+
+/**
+ * The session a provider key is recorded to (T15648), whatever its status.
+ *
+ * @param key - The provider's binding key.
+ * @param cwd - Project root.
+ * @returns The session id, or `null` when the key is unbound.
+ * @task T15648
+ */
+export async function readProviderBinding(key: string, cwd?: string): Promise<string | null> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const db = await getDb(scope.worktreeRoot);
+    const row = db
+      .select({ sessionId: sessionTerminalBindings.sessionId })
+      .from(sessionTerminalBindings)
+      .where(eq(sessionTerminalBindings.bindingKey, key))
+      .get();
+    return row?.sessionId ?? null;
   });
 }
 

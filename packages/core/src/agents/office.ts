@@ -118,14 +118,17 @@ export function parseOfficeScope(text: string, currentProjectId: string | null):
   if (kind === 'orchestrator') return { kind, projectId: '', ref: '' };
   if (kind === 'project') {
     const projectId = tail || currentProjectId;
+    // @sync-invariant none:local-only offices live in the global store and never sync
     if (!projectId) throw noProject(text);
     return { kind, projectId, ref: '' };
   }
   if (!tail) {
+    // @sync-invariant none:local-only offices live in the global store and never sync
     throw new CleoError(ExitCode.INVALID_INPUT, `Office scope "${text}" needs a reference.`, {
       fix: `cleo office show ${kind}:<ref>`,
     });
   }
+  // @sync-invariant none:local-only offices live in the global store and never sync
   if (!currentProjectId) throw noProject(text);
   return { kind, projectId: currentProjectId, ref: tail };
 }
@@ -140,6 +143,7 @@ export function parseOfficeScope(text: string, currentProjectId: string | null):
 export function parseOfficeScopeKind(text: string): OfficeScopeKind {
   const kind = OFFICE_SCOPE_KINDS.find((k) => k === text);
   if (!kind) {
+    // @sync-invariant none:local-only offices live in the global store and never sync
     throw new CleoError(ExitCode.INVALID_INPUT, `Unknown office scope kind "${text}".`, {
       fix: `Use one of: ${OFFICE_SCOPE_KINDS.join(', ')}`,
     });
@@ -148,6 +152,7 @@ export function parseOfficeScopeKind(text: string): OfficeScopeKind {
 }
 
 function noProject(text: string): CleoError {
+  // @sync-invariant none:local-only offices live in the global store and never sync
   return new CleoError(ExitCode.INVALID_INPUT, `Office scope "${text}" needs a project.`, {
     fix: 'Run it inside a CLEO project, or name the project: cleo office show project:<projectId>',
   });
@@ -346,6 +351,7 @@ function inTx<T>(db: OfficeStoreHandle, fn: (tx: OfficeTx) => T): T {
     },
     { behavior: 'immediate' },
   );
+  // @sync-invariant none:local-only offices live in the global store and never sync
   if (!result) throw new Error('office transaction returned no result');
   return result.value;
 }
@@ -357,6 +363,7 @@ function readRow(db: OfficeTx, id: string): OfficeRow | undefined {
 function requireRow(db: OfficeTx, scope: OfficeScope): OfficeRow {
   const row = readRow(db, officeId(scope));
   if (!row) {
+    // @sync-invariant none:local-only offices live in the global store and never sync
     throw new CleoError(ExitCode.NOT_FOUND, `No office at ${officeId(scope)}.`, {
       fix: 'cleo office list',
     });
@@ -365,6 +372,7 @@ function requireRow(db: OfficeTx, scope: OfficeScope): OfficeRow {
 }
 
 function raced(row: OfficeRow): CleoError {
+  // @sync-invariant none:local-only offices live in the global store and never sync
   return new CleoError(
     ExitCode.CONCURRENT_MODIFICATION,
     `${row.id} changed under this write (epoch ${row.epoch}); nothing was written.`,
@@ -428,6 +436,7 @@ function closeOffer(db: OfficeTx, row: OfficeRow, reason: 'declined' | 'silence'
       ),
     )
     .run().changes;
+  // @sync-invariant none:local-only offices live in the global store and never sync
   if (changes !== 1) throw raced(row);
   appendEvent(db, {
     officeId: row.id,
@@ -475,11 +484,13 @@ function writeOffer(
   now: Date,
 ): void {
   if (row.holder === agent) {
+    // @sync-invariant none:local-only offices live in the global store and never sync
     throw new CleoError(ExitCode.VALIDATION_ERROR, `${agent} already holds ${row.id}.`, {
       fix: `cleo office show ${row.scopeKind}`,
     });
   }
   if (offerOpen(row, now) && row.offerAgent !== agent) {
+    // @sync-invariant none:local-only offices live in the global store and never sync
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `${row.id} is already offered to ${row.offerAgent} until ${row.offerExpiresAt}.`,
@@ -505,6 +516,7 @@ function writeOffer(
       ),
     )
     .run().changes;
+  // @sync-invariant none:local-only offices live in the global store and never sync
   if (changes !== 1) throw raced(row);
   appendEvent(db, {
     officeId: row.id,
@@ -589,6 +601,7 @@ export function designateOffice(db: OfficeStoreHandle, input: DesignateOfficeInp
           and(eq(office.id, id), eq(office.epoch, row.epoch), eq(office.holder, input.designee)),
         )
         .run().changes;
+      // @sync-invariant none:local-only offices live in the global store and never sync
       if (changes !== 1) throw raced(row);
       appendEvent(tx, {
         officeId: id,
@@ -603,6 +616,7 @@ export function designateOffice(db: OfficeStoreHandle, input: DesignateOfficeInp
     }
     // Check before writing anything: a refused offer must leave no half-applied designation.
     if (offerOpen(row, now) && row.offerAgent !== input.designee) {
+      // @sync-invariant none:local-only offices live in the global store and never sync
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `${row.id} is already offered to ${row.offerAgent} until ${row.offerExpiresAt}.`,
@@ -680,6 +694,7 @@ export function offerOffice(db: OfficeStoreHandle, input: OfferOfficeInput): Off
       prior !== input.agent &&
       !declinedSince(tx, row.id, prior, row.vacantSince ?? '')
     ) {
+      // @sync-invariant none:local-only offices live in the global store and never sync
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `${row.id} must be offered to its prior designee ${prior} first.`,
@@ -752,6 +767,7 @@ export function claimOffice(
   return inTx(db, (tx) => {
     const row = requireRow(tx, input.scope);
     if (!offerOpen(row, now) || row.offerAgent !== input.agent || row.offerEpoch !== input.epoch) {
+      // @sync-invariant none:local-only offices live in the global store and never sync
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `No open offer of ${row.id} to ${input.agent} at epoch ${input.epoch}.`,
@@ -798,6 +814,7 @@ export function claimOffice(
         ),
       )
       .run().changes;
+    // @sync-invariant none:local-only offices live in the global store and never sync
     if (changes !== 1) throw raced(row);
     appendEvent(tx, {
       officeId: row.id,
@@ -832,6 +849,7 @@ export function declineOffice(
   return inTx(db, (tx) => {
     const row = requireRow(tx, input.scope);
     if (!offerOpen(row, now) || row.offerAgent !== input.agent) {
+      // @sync-invariant none:local-only offices live in the global store and never sync
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `No open offer of ${row.id} to ${input.agent}.`,
@@ -891,6 +909,7 @@ export function releaseOffice(
   return inTx(db, (tx) => {
     const row = requireRow(tx, input.scope);
     if (row.holder !== input.agent) {
+      // @sync-invariant none:local-only offices live in the global store and never sync
       throw new CleoError(ExitCode.VALIDATION_ERROR, `${input.agent} does not hold ${row.id}.`, {
         fix: `cleo office show ${input.scope.kind}`,
       });
@@ -907,6 +926,7 @@ export function releaseOffice(
         and(eq(office.id, row.id), eq(office.epoch, row.epoch), eq(office.holder, input.agent)),
       )
       .run().changes;
+    // @sync-invariant none:local-only offices live in the global store and never sync
     if (changes !== 1) throw raced(row);
     appendEvent(tx, {
       officeId: row.id,

@@ -700,6 +700,41 @@ export interface SessionEndStaleResult {
    */
   failed?: { sessionId: string; message: string };
 }
+/**
+ * What a session end did with the harness's AgentMBX mailbox (T15648).
+ * `unchecked` means nothing was released; `reason` says why.
+ */
+export interface SessionEndMailbox {
+  state: 'released' | 'not-held' | 'unchecked';
+  /** The mailbox released. */
+  name?: string;
+  reason?: string;
+}
+
+/** A job the ended session registered, for its successor to re-arm (T15648). */
+export interface SessionEndRearmJob {
+  id: string;
+  purpose: string;
+  command: string;
+  /** How to restart it. */
+  restartHint: string;
+  /** State when the session ended; one running inside the harness stops with it. */
+  state: SessionBackgroundJobStatus['state'];
+}
+
+/**
+ * The step of `session.end` that failed (T15648), as `error.details.failedStep`.
+ * The session is not reported ended after any of them.
+ */
+export type SessionEndStep =
+  | 'prepare'
+  | 'save'
+  | 'save.verify'
+  | 'mail.release'
+  | 'seat.release'
+  | 'commit'
+  | 'commit.verify';
+
 /** Result of `session.end`. */
 export interface SessionEndResult {
   /** First action clipped in the ordered list, with its one-based position. */
@@ -715,7 +750,20 @@ export interface SessionEndResult {
     warning: string;
   };
   sessionId: string;
+  /** Always `true`: a failed step returns an error instead. */
   ended: boolean;
+  /** The committed handoff and debrief were read back over a new connection and match (T15648). */
+  handoffVerified?: true;
+  /** Tasks whose claims this end released (T15648). */
+  claimsReleased?: string[];
+  /** The harness's mailbox (T15648). */
+  mailbox?: SessionEndMailbox;
+  /** Epoch of the project office seat released, when this session's agent held it (T15648). */
+  seatReleased?: number;
+  /** Registered jobs to re-arm in the next session, except those on hold (T15648). */
+  rearm?: SessionEndRearmJob[];
+  /** Follow-up work that failed after the end committed (T15648). */
+  warnings?: string[];
   /**
    * A summarization prompt built from this session's debrief data.
    * Populated when `brain.summarization.enabled` is true.

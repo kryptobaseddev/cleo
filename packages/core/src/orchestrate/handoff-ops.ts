@@ -91,6 +91,7 @@ export interface HandoffSessionOps {
   sessionEnd: (
     projectRoot: string,
     note?: string,
+    params?: { nextAction?: string },
   ) => Promise<EngineResult<{ sessionId: string; ended: boolean; memoryPrompt?: string }>>;
   /** Inject handoff context into the session record. */
   sessionContextInject: (
@@ -237,7 +238,9 @@ export async function orchestrateHandoff(
   steps.contextInject.status = 'completed';
   steps.contextInject.message = 'Handoff context injected';
 
-  const endResult = await sessionOps.sessionEnd(root, params.note);
+  const endResult = await sessionOps.sessionEnd(root, params.note, {
+    nextAction: params.nextAction,
+  });
   if (!endResult.success) {
     steps.sessionEnd.status = 'failed';
     steps.sessionEnd.message = endResult.error?.message;
