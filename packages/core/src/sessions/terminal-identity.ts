@@ -55,7 +55,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { uptime } from 'node:os';
 import { join } from 'node:path';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
-import { boundedExecOptions, getCleoStateDir } from '@cleocode/paths';
+import { boundedExecOptions, getCleoStateDir, readPortableProjectId } from '@cleocode/paths';
 import { resolveCleoDir } from '../paths.js';
 import { isPidAlive } from '../store/pid-alive.js';
 import { linkedWorktreeRootOf } from '../store/worktree-build-guard.js';
@@ -1492,14 +1492,24 @@ export async function holdsLeadSeat(root: string, sessionId: string): Promise<bo
     if (!claimsLead && (role || bound.session.taskWork?.taskId)) return false;
     // Only the caller's own provider key: a nested harness also inherits the outer one's id.
     const own = resolveTerminalKeys().find((key) => key.kind === 'provider');
-    const provider = TERMINAL_KEY_SOURCES.find((s) => s.envVar === own?.source);
-    const id = envValue(process.env, provider?.envVar ?? '');
-    if (!own || !provider || !id) return false;
-    const keys = (await listSessionBindingKeys([sessionId], root)).get(sessionId);
-    if (!claimsLead && keys?.some((key) => key.kind === 'worktree')) return false;
-    if (!keys?.some((key) => key.kind === 'provider' && key.key === own.key)) return false;
-    const { holdsNativeSeat } = await import('./resume-lead.js');
-    return await holdsNativeSeat(root, provider.origin, id);
+    const keys = own && (await listSessionBindingKeys([sessionId], root)).get(sessionId);
+    if (!keys?.some((key) => key.kind === 'provider' && key.key === own?.key)) return false;
+    if (!claimsLead && keys.some((key) => key.kind === 'worktree')) return false;
+    const project = readPortableProjectId(root);
+    if (project.status !== 'valid') return false;
+    const { observeLeadSeat } = await import('./resume-lead.js');
+    const { incumbent, held } = await observeLeadSeat(root, project.projectId, undefined, 3000);
+    if ('reason' in incumbent && incumbent.reason === 'timeout') {
+      const { pushWarning } = await import('../output.js');
+      pushWarning({
+        // @sync-invariant none:input-shape the warning only reports a skipped output default; nothing is rejected
+        code: 'W_LEAD_SEAT_TIMEOUT',
+        message:
+          'The lead seat check (agentmbx lead state) timed out after 3 s, so this read uses the ' +
+          'normal output, not the compact lead view. Run it again for the compact view.',
+      });
+    }
+    return held;
   } catch {
     return false;
   }

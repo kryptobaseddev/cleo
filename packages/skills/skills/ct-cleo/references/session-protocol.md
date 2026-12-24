@@ -56,8 +56,9 @@ ct complete <id>               # Complete current, when it is done
 ```
 
 Stopping needs no session end and no handoff (D11268, T14997): a crash or a
-forgotten `session end` loses nothing. `cleo resume` shows each in-flight
-task's latest intent drawn from what you already write. Keep it current with
+forgotten `session end` loses nothing. `cleo resume --board` shows each
+in-flight task's latest intent drawn from what you already write (with a typed
+lead handoff, bare `cleo resume` shows only the tasks the roots name). Keep it current with
 normal work:
 
 ```bash
@@ -70,7 +71,7 @@ Commits, PR bodies, review verdicts, `cleo ask` questions and mbx threads that
 cite the task count too. `cleo session end` stays available and optional; its
 `--note` and structured continuation flags (T14959: `--changed`,
 `--next-action`, `--blocker`, `--branch`, `--worktree`, `--pr-head`,
-`--ref`) are shown by `cleo resume` (`continuity[].continuation`) and
+`--ref`) are shown by `cleo resume --board` (`continuity[].continuation`) and
 `cleo briefing` when given.
 
 Sessions are terminal-bound: from a terminal that did not start/resume the
