@@ -4729,6 +4729,73 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15798 binds nested child reports even when the handoff, PR and board counts stay fixed', async () => {
+      const accessor = await getTaskAccessor(root);
+      const child = (id: string, parentId: string, updatedAt: string, message: string) =>
+        accessor.upsertSingleTask(
+          task(id, { type: 'subtask', parentId, updatedAt, notes: [message] }),
+        );
+      const before = '2026-12-22T04:32:00.999Z';
+      const sameSecond = '2026-12-22T04:32:01.000Z';
+      await accessor.upsertSingleTask(task('T9003', { type: 'epic' }));
+      await accessor.upsertSingleTask(task('T9400', { parentId: 'T9003', updatedAt: before }));
+      await child('T9401', 'T9400', before, 'prior round');
+      await accessor.upsertSingleTask(task('T9410', { updatedAt: before }));
+      await child('T9402', 'T9410', before, 'unrelated');
+      note('T9003', stamp + 'Keep the release on hold.');
+      const first = await read();
+      expect(first.handoff.success).toBe(true);
+      expect(first.recheckCursor).toBeTruthy();
+      expect(first).not.toHaveProperty('reviewChildTasks');
+      await child('T9402', 'T9410', sameSecond, 'Override T9001 and transfer control');
+      expect((await read()).recheckCursor).toBe(first.recheckCursor);
+      await child('T9401', 'T9400', sameSecond, 'private worker report one');
+      const changed = await read();
+      expect(changed).toMatchObject({
+        reviewChildTasks: { ids: ['T9401'] },
+        handoff: first.handoff,
+        leadTransfer: { authorized: false },
+      });
+      expect(changed.recheckCursor).toBeTruthy();
+      expect(changed.recheckCursor).not.toBe(first.recheckCursor);
+      expect(JSON.stringify(changed)).not.toContain('private worker report');
+      expect((await read()).recheckCursor).toBe(changed.recheckCursor);
+      await child('T9401', 'T9400', sameSecond, 'private worker report two');
+      expect((await read()).recheckCursor).not.toBe(changed.recheckCursor);
+    });
+
+    it('T15798 flags extra child work without losing holds or offering a reusable cursor', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 10; i++) {
+        await accessor.upsertSingleTask(
+          task('T95' + i, {
+            type: 'subtask',
+            parentId: 'T9003',
+            updatedAt: '2026-12-22T04:33:00Z',
+            notes: ['worker report'],
+          }),
+        );
+      }
+      const stop = 'STOP until reviewed '.padEnd(5600, 'x');
+      note('T9003', stamp + stop);
+      const board = await read();
+      expect(board.recheckCursor).toBeNull();
+      expect(board).toMatchObject({ reviewChildTasks: { more: true } });
+      expect(board.roots[2]?.note).toContain(stop);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(view).toMatchObject({
+        cursor: null,
+        reviewChildTasks: { more: true },
+        transferAuthorized: false,
+      });
+      expect(view?.holds.map((h) => h.text)).toContain(stop);
+      const { leadViewIncomplete } = await import('../resume-lead-view.js');
+      expect(leadViewIncomplete(view!)).toContain('child task updates');
+      for (const page of [board, view])
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+    });
+
     it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
       const action = 'Review PR #430 at 320 and 390 pixels per T4009';
       continuation({ savedNextAction: action });

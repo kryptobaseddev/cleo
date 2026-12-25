@@ -874,6 +874,8 @@ export interface ResumeLeadOmission {
  * the lead role.
  */
 export interface ResumeLeadView {
+  /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
+  reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /**
    * First when another live session holds the lead seat: names it and marks this view
    * read-only. Every command in the view is then a read.
