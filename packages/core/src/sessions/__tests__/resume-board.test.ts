@@ -3309,6 +3309,10 @@ describe('project anchors beyond recent sessions', () => {
         it('T15776 rechecks live CI in one call without changing a saved five-head queue', async () => {
           const train = await import('../../tasks/merge-train.js');
           const { computeLeadContinuity } = await import('../resume-board.js');
+          writeFileSync(
+            join(root, '.cleo', 'project-context.json'),
+            JSON.stringify({ release: { prRequiredWorkflows: ['test'] } }),
+          );
           const states = ['FAILURE', 'PENDING', 'SUCCESS', 'ERROR', 'SUCCESS'];
           const listingWithChecks = () => {
             const payload = JSON.parse(listing());
@@ -3374,6 +3378,24 @@ describe('project anchors beyond recent sessions', () => {
             });
             expect(gh).toHaveBeenCalledTimes(4);
             expect(after.openPrHeads).toEqual(before.openPrHeads);
+
+            // T15786: a crowded legacy checkpoint retains all five revisions.
+            const action = 'Next #430 after 2 reviews.';
+            continuation({ savedNextAction: action });
+            const dense = () => computeLeadContinuity(root, { mbx: false, prs: true });
+            const baseline = await dense();
+            if (!baseline) throw new Error('Expected legacy handoff');
+            const padded = action.padEnd(
+              action.length + 8150 - Buffer.byteLength(JSON.stringify(baseline)),
+              'x',
+            );
+            continuation({ savedNextAction: padded });
+            const crowded = await dense();
+            expect(crowded?.savedNextAction).toBe(padded);
+            expect(crowded?.holds).toEqual(baseline.holds);
+            expect(crowded?.prs.heads).toEqual(after.openPrHeads);
+            expect(crowded?.transferAuthorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(crowded))).toBeLessThanOrEqual(8192);
           } finally {
             gh.mockRestore();
           }
@@ -3389,6 +3411,14 @@ describe('project anchors beyond recent sessions', () => {
             conclusion,
             checkSuite: { workflowRun: { runNumber, workflow: { databaseId: 1 } } },
           });
+          writeFileSync(
+            join(root, '.cleo', 'project-context.json'),
+            JSON.stringify({
+              release: {
+                prRequiredWorkflows: ['CI', 'Contracts Dep Lint', { name: 'main', event: 'push' }],
+              },
+            }),
+          );
           const gate = (state: string) => ({ context: 'cleo/merge-close', state });
           const rows = [
             [job(1, 'SUCCESS'), gate('PENDING')],
@@ -3398,7 +3428,12 @@ describe('project anchors beyond recent sessions', () => {
             [job(7, 'SUCCESS'), job(8, 'FAILURE')],
             [job(9, 'SUCCESS')],
             [gate('SUCCESS')],
+            [job(11, 'SUCCESS', 2, 'PR Task Lines')],
+            [job(12, 'SUCCESS')],
+            [job(13, 'SUCCESS'), job(14, 'SKIPPED', 2, 'Contracts Dep Lint')],
           ];
+          for (const checks of rows.slice(0, 5))
+            checks.push(job(15, 'SUCCESS', 2, 'Contracts Dep Lint'));
           const nodes = rows.map((checks, i) => ({
             number: 430 + i,
             headRefOid: head,
@@ -3424,12 +3459,43 @@ describe('project anchors beyond recent sessions', () => {
                 passed: 4,
                 failed: [434],
                 pending: [],
-                unknown: [435, 436],
+                unknown: [435, 436, 437, 438, 439],
                 mergeClose: { 430: 'PENDING', 431: 'FAILURE', 436: 'SUCCESS' },
               },
             });
             expect(gh).toHaveBeenCalledTimes(1);
           } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15776 retains heads and queue with unknown checks after a CI timeout', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          const controller = new AbortController();
+          const timeout = vi.spyOn(AbortSignal, 'timeout');
+          try {
+            await link();
+            queue(...rows);
+            await save();
+            gh.mockClear();
+            timeout.mockReturnValueOnce(controller.signal);
+            gh.mockImplementationOnce(async () => {
+              controller.abort();
+              throw new Error('timed out');
+            });
+            const board = await live();
+            expect(gh).toHaveBeenCalledTimes(2);
+            expect(gh.mock.calls[1]?.[0].join(' ')).not.toContain('statusCheckRollup');
+            expect(gh.mock.calls[1]?.[2]?.timeoutMs).toBe(1500);
+            expect(board.prCheck).toMatchObject({
+              state: 'live',
+              savedQueue: 'matches',
+              ci: { passed: 0, unknown: [430, 431] },
+            });
+            expect(board.leadTransfer.authorized).toBe(false);
+          } finally {
+            timeout.mockRestore();
             gh.mockRestore();
           }
         });

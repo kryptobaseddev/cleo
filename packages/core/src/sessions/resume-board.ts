@@ -2214,7 +2214,7 @@ async function leadResumeView(
   const [
     { fitLeadView, notesRead, compactNoteRead },
     { isoOf, noteIntent },
-    { newestLeadHandoff, leadPrMismatch },
+    { newestLeadHandoff, leadPrMismatch, targetFix },
   ] = await Promise.all([
     import('./resume-lead-view.js'),
     import('./resume-intent.js'),
@@ -2473,25 +2473,30 @@ async function leadResumeView(
   }
   if (!live.ci) return view;
   const { budget: _, ...body } = view;
+  const omitted = body.omitted?.map(compactNoteRead);
+  const rest = omitted?.filter((row) => row.section !== 'prHeads');
+  // Shortening the guidance before fitting can select a different STOP at the boundary.
+  const statusReason =
+    !handoff.success && 'prNumber' in saved && handoff.error.fix === targetFix(saved.prNumber)
+      ? body.statusReason?.replace(handoff.error.fix, targetFix(saved.prNumber, true))
+      : body.statusReason;
+  // Keep all revisions before spending the remaining space on merge-policy detail.
+  let fallback: ResumeLeadView | undefined;
   for (const ci of [...checkSummaries(live.ci), { omitted: true as const }]) {
     const prs = { ...body.prs, ci };
-    const full = fit({ ...body, prs });
-    if (full) return full;
-    if (!body.omitted) continue;
-    const omitted = body.omitted.map(compactNoteRead);
-    if (omitted.some((row) => row.section === 'prHeads')) {
-      const rest = omitted.filter((row) => row.section !== 'prHeads');
+    if (rest && rest.length !== omitted?.length) {
       const complete = fit({
         ...body,
+        statusReason,
         prs: { ...prs, heads: live.nodes },
         omitted: rest.length ? rest : undefined,
       });
       if (complete) return complete;
     }
-    const compact = fit({ ...body, prs, omitted });
-    if (compact) return compact;
+    fallback ??= fit({ ...body, prs }) ?? (omitted && fit({ ...body, prs, omitted }));
+    if (fallback && rest?.length === omitted?.length) break;
   }
-  return view;
+  return fallback ?? view;
 }
 
 /**
