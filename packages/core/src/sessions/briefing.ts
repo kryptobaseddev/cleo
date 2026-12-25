@@ -734,7 +734,7 @@ export async function computeBriefing(
   let resume: ResumeSummary | undefined;
   try {
     const { computeResumeSummary } = await import('./resume-board.js');
-    resume = await computeResumeSummary(projectRoot);
+    resume = await computeResumeSummary(projectRoot, params.prs);
   } catch (error) {
     knowledgeWarnings.push(
       `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
