@@ -13,7 +13,13 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { SessionEndMailbox } from '@cleocode/contracts/operations/session.js';
 import type { Session } from '@cleocode/contracts/session.js';
 import { CleoError } from '../errors.js';
-import { type AgentMbxClient, createAgentMbxClient, MBX_NAME } from '../orchestrate/agentmbx.js';
+import {
+  type AgentMbxClient,
+  createAgentMbxClient,
+  isMbxReleaseProof,
+  MBX_NAME,
+  type MbxReleaseProof,
+} from '../orchestrate/agentmbx.js';
 import { hasLeadRecords } from '../orchestrate/lead-records-dir.js';
 import {
   getSession,
@@ -36,6 +42,8 @@ export interface SessionMailboxClaim {
   /** Provider session holding it. */
   cli: string;
   session: string;
+  /** Original issue, captured before submitting a release. Never refresh on retry. */
+  proof?: MbxReleaseProof;
   /** A verified receipt was returned for this claim. */
   receipt?: true;
   /** The receipt, and then an explicit unbound read, proved this release. */
@@ -242,22 +250,45 @@ export async function releaseSessionMailbox(
 
   // Saved before the first release: a rerun must know which mailbox to prove
   // free, because the harness no longer names it once a release took effect.
+  for (const claim of claims.slice(pending.length)) {
+    const held = await client.holder(claim.name, projectRoot, 'release');
+    // @sync-invariant none:local-only a missing lease proof must prevent submission
+    if (!held.ok) throw refuse(held.warning);
+    if (
+      held.value?.cli !== claim.cli ||
+      held.value.session !== claim.session ||
+      !isMbxReleaseProof(held.value.releaseProof)
+    ) {
+      // @sync-invariant none:local-only never infer authority from a later seat
+      throw refuse(`AgentMBX could not confirm the original lease for ${claim.name}.`);
+    }
+    claim.proof = held.value.releaseProof;
+  }
   if (claims.length > pending.length) await save(claims);
   for (const [index, claim] of claims.entries()) {
     const { name, cli, session: id, released: proven } = claim;
     if (proven) continue;
+    const { proof } = claim;
+    if (!isMbxReleaseProof(proof)) {
+      // @sync-invariant none:local-only unresolved legacy claims cannot borrow today's lease
+      throw unprovable(claim, 'the saved claim has no original generation and seat epoch');
+    }
     if (!claim.receipt && pending.includes(claim)) {
       const found = claim.receiptId
-        ? await client.releaseReceipt(claim.receiptId, { cli, session: id }, name)
+        ? await client.releaseReceipt(claim.receiptId, { cli, session: id }, name, proof)
         : null;
       if (found?.ok && found.value === 'proven') {
-        claims[index] = { name, cli, session: id, receipt: true };
+        claims[index] = { name, cli, session: id, proof, receipt: true };
         await save(claims);
       } else {
         const now = await client.holder(name, projectRoot, 'release');
         // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
         if (!now.ok) throw unprovable(claim, now.warning);
-        const ours = now.value?.cli === cli && now.value.session === id;
+        const ours =
+          now.value?.cli === cli &&
+          now.value.session === id &&
+          now.value.releaseProof?.generation === proof.generation &&
+          now.value.releaseProof.seatEpoch === proof.seatEpoch;
         // Absence is no release, and neither is a later claim by this harness: once
         // gone, only the old receipt settles it. A new holder is never touched.
         // Release again only when that operation was explicitly refused or never recorded.
@@ -289,13 +320,19 @@ export async function releaseSessionMailbox(
     // The adapter verifies the receipt: completed, released, not co-used, and
     // for exactly this mailbox and provider session.
     if (!claims[index]?.receipt) {
-      const released = await client.release({ cli, session: id }, name);
+      const released = await client.release(
+        { cli, session: id },
+        name,
+        proof.seatEpoch,
+        proof.generation,
+      );
       claims[index] = released.ok
-        ? { name, cli, session: id, receipt: true }
+        ? { name, cli, session: id, proof, receipt: true }
         : {
             name,
             cli,
             session: id,
+            proof,
             refused: released.warning,
             ...(released.receiptId && { receiptId: released.receiptId }),
           };
@@ -309,7 +346,7 @@ export async function releaseSessionMailbox(
     if (after.value.name !== null || after.value.state !== 'unbound') {
       // Still bound, so that receipt proves nothing: the next try needs a new one.
       if (after.value.name !== null) {
-        claims[index] = { name, cli, session: id };
+        claims[index] = { name, cli, session: id, proof };
         await save(claims);
       }
       // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
@@ -317,7 +354,7 @@ export async function releaseSessionMailbox(
         `AgentMBX does not report this harness session as unbound after releasing ${name} (${after.value.name ?? after.value.state})`,
       );
     }
-    claims[index] = { name, cli, session: id, receipt: true, released: true };
+    claims[index] = { name, cli, session: id, proof, receipt: true, released: true };
     await save(claims);
   }
   return { state: 'released', name: [...new Set(claims.map((claim) => claim.name))].join(', ') };

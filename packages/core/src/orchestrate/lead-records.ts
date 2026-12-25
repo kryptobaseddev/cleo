@@ -44,7 +44,12 @@ import {
 import { type ProcessLiveness, probeProcess } from '@cleocode/worktree';
 import { withLockSync } from '../store/lock.js';
 import { endSession, getSession } from '../store/session-store.js';
-import { type AgentMbxClient, createAgentMbxClient } from './agentmbx.js';
+import {
+  type AgentMbxClient,
+  createAgentMbxClient,
+  isMbxReleaseProof,
+  type MbxReleaseProof,
+} from './agentmbx.js';
 import { leadRecordsDir } from './lead-records-dir.js';
 
 /** One process of a lead, identified by pid AND start time (pids are reused). */
@@ -54,6 +59,31 @@ export interface LeadProcess {
   readonly pid: number;
   /** `ps -o lstart` at record time; `null` when it could not be read. */
   readonly startedAt: string | null;
+}
+
+/** The reaper records the attempt before dispatch. A lost response cannot authorize another release. */
+interface MailboxAttempt {
+  proof: MbxReleaseProof;
+  receiptId?: string;
+  confirmed?: true;
+}
+
+function parseAttempt(value: unknown): MailboxAttempt | null {
+  if (!value || typeof value !== 'object') return null;
+  const proof: unknown = Reflect.get(value, 'proof');
+  const id: unknown = Reflect.get(value, 'receiptId');
+  const confirmed: unknown = Reflect.get(value, 'confirmed');
+  if (
+    !isMbxReleaseProof(proof) ||
+    (id !== undefined && typeof id !== 'string') ||
+    (confirmed !== undefined && confirmed !== true)
+  )
+    return null;
+  return {
+    proof,
+    ...(id && typeof id === 'string' ? { receiptId: id } : {}),
+    ...(confirmed === true && { confirmed: true }),
+  };
 }
 
 /** One running lead. */
@@ -74,6 +104,8 @@ export interface LeadRecord {
   readonly providerCli: string;
   /** Intended epic mailbox; dispatch verifies the provider holds it before use. */
   readonly mailbox: string | null;
+  /** Missing before the first attempt. A malformed attempt blocks further release. */
+  readonly mailboxAttempt?: MailboxAttempt | null;
   /** A detached lead's private temp directory, or `null`. */
   readonly tempDir: string | null;
   /** ISO start time. */
@@ -135,6 +167,9 @@ function parseRecord(text: string): LeadRecord | null {
       providerSessionId,
       providerCli: str('providerCli') ?? 'claude',
       mailbox: str('mailbox'),
+      ...(get('mailboxAttempt') !== undefined && {
+        mailboxAttempt: parseAttempt(get('mailboxAttempt')),
+      }),
       tempDir: str('tempDir'),
       startedAt: str('startedAt') ?? '',
       ...(typeof get('brokerSocketPath') === 'string'
@@ -159,14 +194,41 @@ function parseRecord(text: string): LeadRecord | null {
  */
 export function writeLeadRecord(projectRoot: string, record: LeadRecord): void {
   const file = recordPath(projectRoot, record.epicId);
-  withLockSync(file, () => {
-    const staged = file + '.' + randomUUID() + '.tmp';
-    try {
-      writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true });
-      renameSync(staged, file);
-    } finally {
-      rmSync(staged, { force: true });
-    }
+  withLockSync(file, () => writeRecordFile(file, record));
+}
+
+function writeRecordFile(file: string, record: LeadRecord): void {
+  const staged = file + '.' + randomUUID() + '.tmp';
+  try {
+    writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(staged, file);
+  } finally {
+    rmSync(staged, { force: true });
+  }
+}
+
+/** Compare under the same file lock as lead admission and reject concurrent reapers. */
+function saveAttempt(
+  root: string,
+  record: LeadRecord,
+  expected: MailboxAttempt | undefined,
+  next: MailboxAttempt,
+): boolean {
+  const file = recordPath(root, record.epicId);
+  return withLockSync(file, () => {
+    const current = readLeadRecord(root, record.epicId);
+    if (
+      !current ||
+      current.cleoSessionId !== record.cleoSessionId ||
+      current.providerSessionId !== record.providerSessionId ||
+      current.providerCli !== record.providerCli ||
+      current.mailbox !== record.mailbox ||
+      current.startedAt !== record.startedAt ||
+      JSON.stringify(current.mailboxAttempt) !== JSON.stringify(expected)
+    )
+      return false;
+    writeRecordFile(file, { ...current, mailboxAttempt: next });
+    return true;
   });
 }
 
@@ -363,20 +425,52 @@ export async function releaseLeadMailbox(
   if (!record.mailbox) return { mailboxReleased: false };
   const holder = await client.holder(record.mailbox, projectRoot, 'release');
   if (!holder.ok) return { mailboxReleased: false, mailboxWarning: holder.warning };
-  if (!holder.value) return { mailboxReleased: false };
+  const keep = (mailboxWarning: string) => ({ mailboxReleased: false, mailboxWarning });
+  const session = { cli: record.providerCli, session: record.providerSessionId };
+  const prior = record.mailboxAttempt;
+  if (prior === null) return keep('The saved mailbox release proof is unreadable.');
   if (
-    holder.value.cli !== record.providerCli ||
-    holder.value.session !== record.providerSessionId
-  ) {
-    return {
-      mailboxReleased: false,
-      mailboxWarning: `Another provider session holds ${record.mailbox}.`,
-    };
+    holder.value &&
+    (holder.value.cli !== session.cli || holder.value.session !== session.session)
+  )
+    return keep(`Another provider session holds ${record.mailbox}.`);
+  if (prior) {
+    if (prior.confirmed)
+      return holder.value
+        ? keep('A mailbox is held after the confirmed release.')
+        : { mailboxReleased: true };
+    if (!prior.receiptId) return keep('Mailbox release is unconfirmed and has no receipt id.');
+    const found = await client.releaseReceipt(
+      prior.receiptId,
+      session,
+      record.mailbox,
+      prior.proof,
+    );
+    if (!found.ok) return keep(found.warning);
+    if (found.value === 'pending') return keep('Mailbox release is pending.');
+    if (found.value === 'proven')
+      return holder.value
+        ? keep('A mailbox is held after the confirmed release.')
+        : { mailboxReleased: true };
+    if (!holder.value) return keep('The mailbox is free without a confirmed release receipt.');
   }
-  const release = await client.release(holder.value, record.mailbox);
-  return release.ok
-    ? { mailboxReleased: true }
-    : { mailboxReleased: false, mailboxWarning: release.warning };
+  if (!holder.value) return { mailboxReleased: false };
+  const proof = holder.value.releaseProof;
+  if (
+    !isMbxReleaseProof(proof) ||
+    (prior &&
+      (prior.proof.generation !== proof.generation || prior.proof.seatEpoch !== proof.seatEpoch))
+  )
+    return keep('The original mailbox generation and seat epoch could not be confirmed.');
+  const changed = 'Lead record changed during mailbox cleanup.';
+  const attempt = { proof };
+  if (!saveAttempt(projectRoot, record, prior, attempt)) return keep(changed);
+  const release = await client.release(session, record.mailbox, proof.seatEpoch, proof.generation);
+  const result: MailboxAttempt = release.ok
+    ? { proof, confirmed: true }
+    : { proof, ...(release.receiptId && { receiptId: release.receiptId }) };
+  if (!saveAttempt(projectRoot, record, attempt, result)) return keep(changed);
+  return release.ok ? { mailboxReleased: true } : keep(release.warning);
 }
 
 /**

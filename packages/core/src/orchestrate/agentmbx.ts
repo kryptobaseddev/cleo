@@ -20,7 +20,7 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type {
@@ -154,6 +154,20 @@ export interface MbxInboxOptions {
   ownerGrant?: boolean;
 }
 
+/** Identity of one mailbox lease as issued by AgentMBX, independent of a client process. */
+export interface MbxReleaseProof {
+  /** Public digest of the lease generation, never a lease token. */
+  readonly generation: string;
+  /** Project seat observed at issue, including zero. */
+  readonly seatEpoch: number;
+}
+
+/** Validate both fresh responses and proofs restored from interrupted ends. */
+export function isMbxReleaseProof(value: unknown): value is MbxReleaseProof {
+  const proof = asRecord(value);
+  return isSeatEpoch(proof?.['seatEpoch']) && /^[a-f0-9]{64}$/.test(str(proof, 'generation'));
+}
+
 /** The adapter surface. */
 export interface AgentMbxClient {
   /** True when the `agentmbx` CLI runs. */
@@ -179,12 +193,13 @@ export interface AgentMbxClient {
     name: string,
     projectRoot: string,
     purpose?: 'release',
-  ): Promise<MbxOutcome<Required<MbxSession> | null>>;
+  ): Promise<MbxOutcome<(Required<MbxSession> & { releaseProof?: MbxReleaseProof }) | null>>;
   /** Release the mailbox a provider session holds (a lead's exit or reap, T14363). */
   release(
     session: Required<MbxSession>,
     expectedName?: string,
     expectedEpoch?: number,
+    expectedGeneration?: string,
   ): Promise<MbxOutcome<MbxIdentityStatus>>;
   /**
    * Look up an earlier release by its receipt id (T15648). `proven` only when
@@ -196,6 +211,7 @@ export interface AgentMbxClient {
     receiptId: string,
     session: Required<MbxSession>,
     expectedName: string,
+    proof?: MbxReleaseProof,
   ): Promise<MbxOutcome<'proven' | 'refused' | 'missing' | 'pending'>>;
   /** Close the RPC connection when this client created or received one. */
   close?(): Promise<void>;
@@ -432,6 +448,7 @@ function provesRelease(
   session: Required<MbxSession>,
   expectedName: string | undefined,
   epoch?: number,
+  generation?: string,
 ): boolean {
   const target = asRecord(receipt?.['target']);
   const result = asRecord(receipt?.['result']);
@@ -445,6 +462,8 @@ function provesRelease(
     (expectedName === undefined || target['agent'] === expectedName) &&
     result['agent'] === target['agent'] &&
     result['released'] === true &&
+    (generation === undefined ||
+      (receipt['expected_generation'] === generation && target['generation'] === generation)) &&
     (epoch === undefined ||
       (receipt['expected_epoch'] === epoch && result['seat_epoch'] === epoch)) &&
     !result['co_use']
@@ -786,7 +805,12 @@ export function createAgentMbxClient(
       }
       return { ok: true, value };
     },
-    async release(session, expectedName, expectedEpoch) {
+    async release(session, expectedName, expectedEpoch, expectedGeneration) {
+      if (
+        expectedGeneration !== undefined &&
+        !isMbxReleaseProof({ generation: expectedGeneration, seatEpoch: expectedEpoch })
+      )
+        return invalidSeat;
       const key = seatKey(session);
       const prior = seats.get(key);
       const epoch = expectedEpoch === undefined ? prior?.epoch : expectedEpoch;
@@ -803,6 +827,9 @@ export function createAgentMbxClient(
           'release',
           ...sessionArgs(session),
           ...(epoch === undefined ? [] : ['--expected-epoch', String(epoch)]),
+          ...(expectedGeneration !== undefined
+            ? ['--expected-generation', expectedGeneration]
+            : []),
           '--wait-ms',
           String(MBX_WAIT_MS),
           '--json',
@@ -812,12 +839,13 @@ export function createAgentMbxClient(
           args: {
             ...sessionRpcArgs(session),
             ...(epoch !== undefined && { expected_epoch: epoch }),
+            ...(expectedGeneration !== undefined && { expected_generation: expectedGeneration }),
             wait_ms: MBX_WAIT_MS,
           },
         },
       );
       if (!r.ok) return r;
-      if (!provesRelease(asRecord(parseJson(r.value)), session, name, epoch)) {
+      if (!provesRelease(asRecord(parseJson(r.value)), session, name, epoch, expectedGeneration)) {
         return {
           ok: false,
           warning:
@@ -828,7 +856,8 @@ export function createAgentMbxClient(
       if (epoch !== undefined) seats.set(key, null);
       return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
     },
-    async releaseReceipt(receiptId, session, expectedName) {
+    async releaseReceipt(receiptId, session, expectedName, proof) {
+      if (proof !== undefined && !isMbxReleaseProof(proof)) return invalidSeat;
       if (!RECEIPT_ID.test(receiptId))
         return { ok: false, warning: `invalid AgentMBX receipt id: ${receiptId}` };
       // Read directly: a failed or pending receipt is an answer that comes with a non-zero exit.
@@ -838,12 +867,32 @@ export function createAgentMbxClient(
       const receipt = r.missing ? null : asRecord(parseJson(r.stdout));
       if (receipt?.['id'] !== receiptId)
         return { ok: false, warning: `AgentMBX has no readable receipt ${receiptId}` };
-      if (receipt['status'] === 'pending') return { ok: true, value: 'pending' };
-      const seat = seats.get(seatKey(session));
-      if (seat && seat.name !== expectedName) return invalidSeat;
-      if (provesRelease(receipt, session, expectedName, seat?.epoch))
-        return { ok: true, value: 'proven' };
       const target = asRecord(receipt['target']);
+      const seat = seats.get(seatKey(session));
+      if (seat && (seat.name !== expectedName || (proof && seat.epoch !== proof.seatEpoch)))
+        return invalidSeat;
+      if (
+        proof &&
+        (receipt['action'] !== 'release' ||
+          target?.['agent'] !== expectedName ||
+          target['cli'] !== session.cli ||
+          target['session_id'] !== session.session ||
+          target['generation'] !== proof.generation ||
+          receipt['expected_generation'] !== proof.generation ||
+          receipt['expected_epoch'] !== proof.seatEpoch)
+      )
+        return invalidSeat;
+      if (receipt['status'] === 'pending') return { ok: true, value: 'pending' };
+      if (
+        provesRelease(
+          receipt,
+          session,
+          expectedName,
+          proof?.seatEpoch ?? seat?.epoch,
+          proof?.generation,
+        )
+      )
+        return { ok: true, value: 'proven' };
       const refused =
         receipt['status'] === 'failed' || asRecord(receipt['result'])?.['released'] === false;
       if (
@@ -867,12 +916,24 @@ export function createAgentMbxClient(
       if (!MBX_NAME.test(name))
         return { ok: false, warning: `invalid AgentMBX mailbox name: ${name}` };
       const project = resolve(projectRoot);
-      const r = await call(['identity', 'list', '--project', project, '--json'], {
-        verb: 'identity.list',
-        args: { project },
-      });
+      const release = purpose === 'release';
+      const r = await call(
+        [
+          'identity',
+          'list',
+          '--project',
+          project,
+          ...(release ? ['--release-for', name] : []),
+          '--json',
+        ],
+        {
+          verb: 'identity.list',
+          args: { project, ...(release && { release_for: name }) },
+        },
+      );
       if (!r.ok) return r;
-      const rows = asRecord(parseJson(r.value))?.['identities'];
+      const inventory = asRecord(parseJson(r.value));
+      const rows = inventory?.['identities'];
       const invalid = {
         ok: false,
         warning: 'AgentMBX returned incomplete mailbox holder evidence.',
@@ -915,6 +976,26 @@ export function createAgentMbxClient(
         session !== session.trim()
       )
         return invalid;
+      if (release) {
+        const issued = asRecord(inventory?.['release_proof']);
+        const proof = { generation: issued?.['generation'], seatEpoch: issued?.['seat_epoch'] };
+        if (rows.length !== 1 || !isMbxReleaseProof(proof))
+          return {
+            ok: false,
+            warning:
+              'AgentMBX could not prove the original mailbox generation and seat epoch. Keep the holder.',
+          };
+        try {
+          if (
+            inventory?.['project'] !== project &&
+            inventory?.['project'] !== realpathSync(project)
+          )
+            return invalid;
+        } catch {
+          return invalid;
+        }
+        return { ok: true, value: { cli, session, releaseProof: proof } };
+      }
       return { ok: true, value: { cli, session } };
     },
   };

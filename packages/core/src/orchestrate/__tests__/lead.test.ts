@@ -179,7 +179,11 @@ function fakeMbx(grant: boolean): {
         ok: true,
         value:
           lead?.mailbox === name
-            ? { cli: lead.providerCli, session: lead.providerSessionId }
+            ? {
+                cli: lead.providerCli,
+                session: lead.providerSessionId,
+                releaseProof: { generation: 'a'.repeat(64), seatEpoch: 0 },
+              }
             : null,
       };
     },
@@ -188,7 +192,9 @@ function fakeMbx(grant: boolean): {
       provider.state.events.push('claim');
       return grant ? { ok: true, value: { name, state: 'bound', unread: 0 } } : refused;
     },
-    release: async (session) => {
+    release: async (session, _name, epoch, generation) => {
+      expect(epoch).toBe(0);
+      expect(generation).toBe('a'.repeat(64));
       releases.push(session);
       provider.state.events.push('release');
       return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
@@ -647,7 +653,11 @@ describe('orchestrateLead (T14363)', () => {
     const { orchestrateLead } = await import('../lead.js');
     const { readLeadRecord, reapDeadLeads } = await import('../lead-records.js');
     const { client } = fakeMbx(true);
-    client.release = vi.fn(async () => ({ ok: false as const, warning: 'release unconfirmed' }));
+    client.release = vi.fn(async () => ({
+      ok: false as const,
+      warning: 'release unconfirmed',
+      receiptId: 'release-001',
+    }));
     const result = await orchestrateLead('T100', { projectRoot: env.tempDir, mbxClient: client });
     expect(result).toMatchObject({ success: false, error: { code: 'E_LEAD_RECORD_KEPT' } });
     const current = readLeadRecord(env.tempDir, 'T100');
@@ -674,13 +684,49 @@ describe('orchestrateLead (T14363)', () => {
       { recordRemoved: false, mailboxWarning: expect.stringContaining('Another provider') },
     ]);
     client.holder = async () => ({ ok: true, value: null });
+    client.releaseReceipt = async () => ({ ok: true, value: 'pending' });
+    expect(await reap()).toMatchObject([{ recordRemoved: false }]);
+    client.releaseReceipt = async () => ({ ok: true, value: 'proven' });
     expect(await reap()).toMatchObject([
       {
-        mailboxReleased: false,
+        mailboxReleased: true,
         recordRemoved: true,
       },
     ]);
     expect(client.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a pending release across reaping without touching a new generation of the same provider session', async () => {
+    const { writeLeadRecord, readLeadRecord, reapDeadLeads } = await import('../lead-records.js');
+    const record = deadRecord();
+    writeLeadRecord(env.tempDir, record);
+    const { client } = fakeMbx(true);
+    const reap = () =>
+      reapDeadLeads(env.tempDir, {
+        mbxClient: client,
+        probe: () => ({ alive: false, startedAt: null }),
+      });
+    const release = vi.fn(async () => ({
+      ok: false as const,
+      warning: 'pending',
+      receiptId: 'pending-91',
+    }));
+    client.release = release;
+    client.releaseReceipt = async () => ({ ok: true, value: 'pending' });
+    expect(await reap()).toMatchObject([{ recordRemoved: false }]);
+    expect(readLeadRecord(env.tempDir, 'T100')?.mailboxAttempt?.proof.seatEpoch).toBe(0);
+    expect(await reap()).toMatchObject([{ recordRemoved: false }]);
+    client.releaseReceipt = async () => ({ ok: true, value: 'refused' });
+    client.holder = async () => ({
+      ok: true,
+      value: {
+        cli: record.providerCli,
+        session: record.providerSessionId,
+        releaseProof: { generation: 'b'.repeat(64), seatEpoch: 0 },
+      },
+    });
+    expect(await reap()).toMatchObject([{ recordRemoved: false }]);
+    expect(release).toHaveBeenCalledTimes(1);
   });
 
   it('never removes a replacement record written during a slow mailbox lookup', async () => {
