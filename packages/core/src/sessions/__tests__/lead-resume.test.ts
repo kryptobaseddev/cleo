@@ -1185,6 +1185,71 @@ describe('fitLeadView', () => {
     expect(bytes(view)).toBeLessThanOrEqual(8192);
   });
 
+  it.each([false, true])(
+    'T15817 keeps all nine blockers ahead of root previews on a crowded page (queue %s)',
+    (declared) => {
+      const heads = Array.from({ length: 4 }, (_, i) => ({
+        number: 334 + i,
+        headRefOid: String(i + 1).repeat(40),
+      }));
+      const blockers = [
+        'T4015 STOP. Keep the incumbent.',
+        'Wait for green main before deploying.',
+        'T4279 HOLD until cleared by name.',
+        'Keep all pending reports held.',
+        'Owner decisions D962, D963, D964 are parked.',
+        'Do not send announcements.',
+        'T4061 has the active workers. Do not redispatch.',
+        'Keep the open PR cap.',
+        'CI pending.',
+      ].map((text) => text.padEnd(80, ' '));
+      const holds = [1, 2, 3, 4].map((i) => ({
+        taskId: 'T4010',
+        at: AT,
+        noteNumber: 5 - i,
+        text: `STOP ${i}. `.padEnd(i === 4 ? 9000 : 1610, 'x'),
+      }));
+      const input = source({
+        status: 'unconfirmed',
+        statusReason: 'PR queue not verified.',
+        holds,
+        blockers,
+        prs: {
+          state: 'live',
+          heads,
+          savedQueue: 'unknown',
+          ...(declared && { savedPrQueue: { source: 'declared', entries: [[334, HEAD, 'HOLD']] } }),
+        },
+        omitted: Array.from({ length: 6 }, (_, i) => ({
+          section: 'earlierNotes',
+          count: 12,
+          read: `cleo show T${i + 1} --recent-notes 12 --before-note 12 --field /data/task/notePage`,
+          warning: 'May hold standing rules.',
+        })),
+      });
+      const view = fitLeadView(input);
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        partial: true,
+        transferAuthorized: false,
+        savedNextAction: ACTION,
+        blockers,
+        prs: { heads },
+      });
+      expect(view.holds.map((h) => h.text)).toEqual(holds.slice(0, 3).map((h) => h.text));
+      expect(view.omitted).toContainEqual({
+        section: 'directives',
+        count: input.directives.length,
+        read: input.more.lead,
+      });
+      expect(view.omitted?.find((row) => row.section === 'holds')?.read).toContain(
+        'cleo show T4010 --recent-notes 1 --before-note 1',
+      );
+      expect(view.omitted?.some((row) => row.section === 'blockers')).toBe(false);
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+    },
+  );
+
   it('review 6: keeps whole holds ahead of blockers and counts the holds that cannot fit', () => {
     const holds = Array.from({ length: 30 }, (_, i) => ({
       taskId: 'T4010',

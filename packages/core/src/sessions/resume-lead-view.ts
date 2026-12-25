@@ -446,10 +446,21 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     }
   };
   addHolds(false);
-  for (const blocker of source.blockers) {
-    if (size(blocker) > limit) continue;
-    const next = { ...kept, blockers: [...kept.blockers, blocker] };
-    if (fits(next, limit)) kept = next;
+  // The last blocker removes its omission marker, so try the complete set first.
+  // Root previews and optional field selectors give way before a parked decision.
+  const all = { ...kept, blockers: source.blockers };
+  const priority = { ...all, directives: false };
+  const options = [all, priority, { ...priority, compactReads: true }];
+  const complete =
+    options.find((page) => fits({ ...page, heads }, limit)) ??
+    options.find((page) => fits(page, limit));
+  if (complete) kept = complete;
+  else {
+    for (const blocker of source.blockers) {
+      if (size(blocker) > limit) continue;
+      const next = { ...kept, blockers: [...kept.blockers, blocker] };
+      if (fits(next, limit)) kept = next;
+    }
   }
   addHolds(true);
   return withJobs(kept, limit);
