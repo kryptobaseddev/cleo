@@ -148,6 +148,11 @@ export function notesRead(taskId: string, numbers: readonly number[]): string {
     : `cleo show ${taskId} --recent-notes ${span} --before-note ${last} --field /data/task/notePage`;
 }
 
+/** Keep the exact note range when the optional field selector crowds out evidence. */
+export function compactNoteRead(item: ResumeLeadOmission): ResumeLeadOmission {
+  return { ...item, read: item.read.replace(/ --field \/data\/task\/notePage$/, '') };
+}
+
 /** One entry per root (or for all sessions), so every hold left out stays reachable. */
 function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
   const read = 'cleo session directive list';
@@ -287,12 +292,7 @@ function build(
     ...(harnessJobs &&
       kept.jobs?.length && { harnessJobs: { items: [...kept.jobs], cli: harnessJobs.cli } }),
     ...(omitted.length > 0 && {
-      omitted: kept.compactReads
-        ? omitted.map((item) => ({
-            ...item,
-            read: item.read.replace(/ --field \/data\/task\/notePage$/, ''),
-          }))
-        : omitted,
+      omitted: kept.compactReads ? omitted.map(compactNoteRead) : omitted,
     }),
     cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
     more: source.more,

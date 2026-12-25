@@ -58,6 +58,7 @@ import type {
   ResumeDirectives,
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
+  ResumeLeadChecks,
   ResumeLeadHandoff,
   ResumeLeadHolds,
   ResumeLeadOmission,
@@ -851,6 +852,22 @@ export async function prepareLeadCheckpoint(
   );
 }
 
+// Prefer the actual PR numbers. Keep counts when even the non-passing set
+// would crowd out a directive, checkpoint, hold or refresh cursor.
+function checkSummaries(ci: ResumeLeadChecks) {
+  return [
+    ci,
+    ...(ci.mergeClose ? [{ ...ci, mergeClose: undefined, mergeCloseOmitted: true }] : []),
+    {
+      passed: ci.passed,
+      failedCount: ci.failed.length,
+      pendingCount: ci.pending.length,
+      unknownCount: ci.unknown.length,
+      ...(ci.mergeClose && { mergeCloseOmitted: true }),
+    },
+  ];
+}
+
 /**
  * Opt-in passive lead view. One bounded read of declared roots, never a guess
  * from titles, the newest worker or mailbox text. No recovery or transfers.
@@ -873,10 +890,10 @@ export async function readResumeLead(
     compact,
     refresh,
   );
-  const ceiling = leadByteLimit(
+  const pageLimit = leadByteLimit(
     board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
   );
-  const limit = ceiling - 144;
+  const limit = pageLimit - 144;
   const explain = async <
     T extends Pick<typeof board, 'handoff' | 'prCheck' | 'roots' | 'continuation'>,
   >(
@@ -897,6 +914,39 @@ export async function readResumeLead(
       handoff: { ...page.handoff, error: { ...error, message: error.message + ' ' + hint } },
     };
     return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
+  };
+  const finish = async <
+    T extends Pick<
+      typeof board,
+      'handoff' | 'prCheck' | 'roots' | 'continuation' | 'recheckCursor' | 'projectId'
+    >,
+  >(
+    page: T,
+  ) => {
+    const result = await explain(page);
+    if (live?.ci && result.prCheck.state === 'live') {
+      // The dispatcher adds at least 114 bytes for refreshCursor and leaves 24
+      // for the heartbeat. No reserve is needed if it already cannot fit.
+      const refreshable =
+        result.recheckCursor &&
+        result.projectId &&
+        Buffer.byteLength(JSON.stringify(result)) <= 8192 - 24 - 114;
+      const ceiling = refreshable ? limit : pageLimit;
+      for (const ci of checkSummaries(live.ci)) {
+        const expanded = { ...result, prCheck: { ...result.prCheck, ci } };
+        if (Buffer.byteLength(JSON.stringify(expanded)) <= ceiling) return expanded;
+      }
+      const counted = { ...result, prCheck: { ...result.prCheck, ci: { omitted: true } } };
+      if (Buffer.byteLength(JSON.stringify(counted)) <= ceiling) return counted;
+      const terse = {
+        ...counted,
+        guidance: undefined,
+        omittedFields: ['guidance', 'roots.title'],
+        roots: result.roots.map((row) => ({ ...row, title: undefined })),
+      };
+      if (Buffer.byteLength(JSON.stringify(terse)) <= ceiling) return terse;
+    }
+    return result;
   };
   if (saved) {
     const { recovery, ...age } = saved;
@@ -919,7 +969,7 @@ export async function readResumeLead(
     const held = board.handoffState === 'held' || board.handoffState === 'partial';
     for (const entry of held ? [pointer] : [checkpointAge, pointer]) {
       const placed = { ...board, checkpointAge: entry };
-      if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return explain(placed);
+      if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return finish(placed);
     }
   }
   // Start from the exact board without the wait. Never reflow a root or a
@@ -930,10 +980,10 @@ export async function readResumeLead(
   const plain = wait.state === 'unknown' && !('reason' in wait);
   const floor = plain ? board : { ...board, recheckCursor: null };
   const pointer = { ...floor, ownerWait: unknownWait };
-  return explain(
+  return finish(
     fitLeadAddition(
       floor,
-      ceiling,
+      pageLimit,
       withWait,
       { ...withWait, guidance: undefined },
       { ...floor, ownerWait: wait, guidance: undefined },
@@ -1435,7 +1485,7 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
     mbx
       ? observeLeadSeat(projectRoot, projectId)
       : { incumbent: { state: 'skipped' as const }, waitSeat: null },
-    prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
+    prs ? readLeadPrHeads(projectRoot, target ? [target] : [], 'withChecks') : undefined,
   ]);
   return {
     projectRoot,
@@ -2298,12 +2348,15 @@ async function leadResumeView(
   const { continuation, prCheck, handoff } = board;
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
-  const [{ fitLeadView, notesRead }, { isoOf, noteIntent }, { newestLeadHandoff, leadPrMismatch }] =
-    await Promise.all([
-      import('./resume-lead-view.js'),
-      import('./resume-intent.js'),
-      import('./resume-lead.js'),
-    ]);
+  const [
+    { fitLeadView, notesRead, compactNoteRead },
+    { isoOf, noteIntent },
+    { newestLeadHandoff, leadPrMismatch, targetFix },
+  ] = await Promise.all([
+    import('./resume-lead-view.js'),
+    import('./resume-intent.js'),
+    import('./resume-lead.js'),
+  ]);
   const roots = board.roots.map((row) => row.id);
   const sources = [...new Set([continuation, ...roots])];
   const notes = storedNotes(db, sources);
@@ -2536,27 +2589,53 @@ async function leadResumeView(
       board: notice ? 'cleo session board' : 'cleo resume --board',
     },
   };
-  const explain = (view: ResumeLeadView): ResumeLeadView => {
-    // Match the passive board without changing which evidence fits the lead's first read.
-    if (
-      !handoff.success &&
-      view.statusReason &&
-      !view.clipped &&
-      live &&
-      prCheck.state === 'live'
-    ) {
+  const explain = (initial: ResumeLeadView): ResumeLeadView => {
+    let view = initial;
+    if (!live || prCheck.state !== 'live') return view;
+    // Never evict a hold, action, job or cursor for a diagnostic.
+    const fit = (body: Omit<ResumeLeadView, 'budget'>) => {
+      const expanded = {
+        ...body,
+        budget: { ...view.budget, bytes: Buffer.byteLength(JSON.stringify(body)) },
+      };
+      return Buffer.byteLength(JSON.stringify(expanded)) <= view.budget.limitBytes
+        ? expanded
+        : undefined;
+    };
+    if (!handoff.success && view.statusReason && !view.clipped) {
       const hint = leadPrMismatch(saved, live.nodes);
       if (hint) {
-        const { budget, ...body } = view;
+        const { budget: _, ...body } = view;
         body.statusReason += ' ' + hint;
-        const expanded = {
-          ...body,
-          budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(body)) },
-        };
-        if (Buffer.byteLength(JSON.stringify(expanded)) <= budget.limitBytes) return expanded;
+        view = fit(body) ?? view;
       }
     }
-    return view;
+    if (!live.ci) return view;
+    const { budget: _, ...body } = view;
+    const omitted = body.omitted?.map(compactNoteRead);
+    const rest = omitted?.filter((row) => row.section !== 'prHeads');
+    // Shortening the guidance before fitting can select a different STOP at the boundary.
+    const statusReason =
+      !handoff.success && 'prNumber' in saved && handoff.error.fix === targetFix(saved.prNumber)
+        ? body.statusReason?.replace(handoff.error.fix, targetFix(saved.prNumber, true))
+        : body.statusReason;
+    // Keep all revisions before spending the remaining space on merge-policy detail.
+    let fallback: ResumeLeadView | undefined;
+    for (const ci of [...checkSummaries(live.ci), { omitted: true as const }]) {
+      const prs = { ...body.prs, ci };
+      if (rest && rest.length !== omitted?.length) {
+        const complete = fit({
+          ...body,
+          statusReason,
+          prs: { ...prs, heads: live.nodes },
+          omitted: rest.length ? rest : undefined,
+        });
+        if (complete) return complete;
+      }
+      fallback ??= fit({ ...body, prs }) ?? (omitted && fit({ ...body, prs, omitted }));
+      if (fallback && rest?.length === omitted?.length) break;
+    }
+    return fallback ?? view;
   };
   const floor = fitLeadView(source);
   // The no-wait view decides which holds, directives, and tasks are shown.

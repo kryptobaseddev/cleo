@@ -57,6 +57,7 @@ import {
   readLeadRecord,
   reapDeadLeads,
   releaseLeadMailbox,
+  rememberLeadMailbox,
   removeLeadRecord,
   writeLeadRecord,
 } from './lead-records.js';
@@ -459,7 +460,10 @@ export async function orchestrateLead(
     await closeLeadBroker();
     const held = state.record;
     if (held === null) return undefined;
-    const { mailboxWarning } = await releaseLeadMailbox(held, root, client);
+    const saved = readLeadRecord(root, epicId);
+    if (!saved || saved.cleoSessionId !== held.cleoSessionId || saved.startedAt !== held.startedAt)
+      return 'Lead record changed during mailbox cleanup.';
+    const { mailboxWarning } = await releaseLeadMailbox(saved, root, client);
     if (shouldEnd) {
       const ended = await endLeadSession(held.cleoSessionId, 'lead exited', root).catch(() => null);
       // A later reaper still needs the record when the store was unavailable.
@@ -523,7 +527,10 @@ export async function orchestrateLead(
       status.ok &&
       status.value.name === mailboxName &&
       status.value.state === 'bound' &&
-      status.value.role === 'lead'
+      status.value.role === 'lead' &&
+      state.record &&
+      data.status !== 'completed' &&
+      (await rememberLeadMailbox(state.record, root, client))
     )
       state.claim = status;
   }

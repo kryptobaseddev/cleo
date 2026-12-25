@@ -11,7 +11,7 @@ metadata:
     - packages/core/src/orchestrate/lead.ts
     - packages/adapters/src/providers/claude-code/lead-session.ts
     - packages/adapters/src/providers/claude-sdk/spawn.ts
-  lastReviewed: 2026-12-24
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -41,6 +41,10 @@ Wait for a confirmed end before replacing that lead.
 When you end your own session, `cleo session end` must return `ended: true`.
 An error names the `failedStep` and leaves you the active lead with your claims;
 follow its `fix`. Pass `rearm` and any `unchecked` mailbox on to your successor.
+Cleo records the mailbox generation and seat epoch when it verifies a running
+lead. Cleanup checks both against the original claim. If that proof is missing
+or the seat changed, keep the record and reconcile with the current holder.
+Never borrow the current epoch to retry a release.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
@@ -177,8 +181,10 @@ The parent Orchestrator spawns you with a resolved prompt containing:
 
 ### 1. Pre-flight (name your mailbox before spawn)
 
-Run `mbx_whoami` for your AgentMBX name; if unbound, list identities and claim
-your exact prompted name, or register it with role `lead` if absent. Confirm
+Run `mbx_whoami` first. On a reconnect, let the provider restore its binding
+and verify it again before dispatch. For a new assignment only, if unbound,
+list identities and claim your exact assigned name, or register it with role
+`lead` if absent. Confirm
 the name and role before dispatch. Then build each worker's prompt
 with `cleo orchestrate spawn <taskId> --lead-mbx <you>` (LEAD-005): the
 prompt's Agent Coordination section names your mailbox. With

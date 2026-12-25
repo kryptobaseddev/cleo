@@ -865,6 +865,22 @@ export interface ResumeLeadOmission {
   warning?: string;
 }
 
+/** Live GitHub rollups for the exact open PR heads. Evidence only, never merge authority. */
+export interface ResumeLeadChecks {
+  /** Separate project merge policy statuses keyed by PR number. */
+  mergeClose?: Record<number, string>;
+  /** Merge policy details were withheld to fit the context budget. */
+  mergeCloseOmitted?: boolean;
+  /** Count of successful current checks. */
+  passed: number;
+  /** PR numbers with a failure or error. */
+  failed: number[];
+  /** PR numbers with pending or expected checks. */
+  pending: number[];
+  /** PR numbers without reliable head-matched evidence. */
+  unknown: number[];
+}
+
 /**
  * What `cleo resume` leads with when the project's continuation root holds a
  * typed handoff (T15646), from any session, bound or not: the saved action,
@@ -938,6 +954,17 @@ export interface ResumeLeadView {
   prs: {
     state: 'live' | 'unavailable' | 'unchecked';
     open?: number;
+    /** Optional live check results, reduced to counts on a crowded page. Absence is not success. */
+    ci?:
+      | ResumeLeadChecks
+      | {
+          passed: number;
+          failedCount: number;
+          pendingCount: number;
+          unknownCount: number;
+          mergeCloseOmitted?: boolean;
+        }
+      | { omitted: true };
     /** The live queue against the saved one. */
     savedQueue?: 'unknown' | 'differs' | 'matches';
     /** Ordered historical evidence from the saved action, never permission to act. */

@@ -1805,6 +1805,13 @@ jobs:
       - name: "Verdict Exit Smoke (T14670): built review verdict exits and reaps"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         run: node scripts/smoke-review-verdict-exit.mjs
+      # T15691 AC4: the BUILT `cleo session status` first open after an upgrade
+      # (9 pending project migrations + 20k sealed untouched synced rows +
+      # pre-migration snapshot) must finish within budget and never re-hash
+      # untouched synced tables.
+      - name: "First-Open Budget Smoke (T15691): built first open stays under budget"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        run: node scripts/smoke-first-open-budget.mjs
       # T14367: formerly the Install Test job; runs on code changes, as it did.
       - name: "Install Test: Test global link (simulates global install)"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
