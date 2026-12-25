@@ -24,6 +24,7 @@ import { join } from 'node:path';
 import type {
   AttachmentMetadata,
   BrainCompactHit,
+  BriefingDiedJob,
   BriefingFieldContract,
   ContractViolation,
   GlobalInstructionRefreshReport,
@@ -297,6 +298,13 @@ export interface SessionBriefing {
    * A `W_STUCK_AGENTS` line in `warnings` names them.
    */
   stuckAgents?: MbxStuckAgent[];
+  /**
+   * Background jobs and watchers that died with the host (reboot or stale
+   * heartbeat) and are not on hold, each with its last known purpose and
+   * restart command (T15779). Surfaced on the first briefing after an unclean
+   * stop; omitted when no jobs died with the host.
+   */
+  diedJobs?: BriefingDiedJob[];
   /**
    * Open tasks claimed by an agent offline past the threshold (T14926). A
    * `W_UNOWNED_CLAIMS` line in `warnings` names them and the one command
@@ -928,6 +936,31 @@ export async function computeBriefing(
   } catch {
     // Advisory only; an absent or failing agentmbx reports nothing here.
   }
+  // T15779: background jobs and watchers that died with the host (reboot or
+  // stale heartbeat), surfaced on the first briefing after an unclean stop
+  // with their last known purpose and restart command. Skip importing the
+  // background-jobs module when no registry file exists (Gate 39 budget).
+  let diedJobs: BriefingDiedJob[] = [];
+  if (existsSync(join(projectRoot, '.cleo', 'background-jobs.json'))) {
+    try {
+      const { listDiedBackgroundJobs } = await import('./background-jobs.js');
+      diedJobs = await listDiedBackgroundJobs(projectRoot);
+    } catch (error) {
+      warnings.push(
+        `Died background jobs unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  if (diedJobs.length > 0) {
+    const summary = diedJobs
+      .slice(0, 5)
+      .map((job) => `${job.id} (${job.purpose})`)
+      .join(', ');
+    const more = diedJobs.length > 5 ? ` (+${diedJobs.length - 5} more)` : '';
+    warnings.push(
+      `W_DIED_BACKGROUND_JOBS: ${diedJobs.length} background job(s) died with the host: ${summary}${more}. Review diedJobs for restart commands or remove with \`cleo session job remove <id>\`.`,
+    );
+  }
   if (unownedClaims) {
     const ids = unownedClaims.items.map((item) => item.taskId);
     const shown =
@@ -1034,6 +1067,7 @@ export async function computeBriefing(
   // Build partial briefing for contract assertion
   const partialBriefing: SessionBriefing = {
     ...(resume && { resume }),
+    ...(diedJobs.length > 0 && { diedJobs }),
     ...(unownedClaims && { unownedClaims }),
     lastSession: cleanedLastSession,
     currentTask: currentTaskInfo,

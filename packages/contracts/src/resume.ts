@@ -824,7 +824,7 @@ export interface ResumeLeadJob {
   kind?: string;
   owner?: string;
   target?: string;
-  status: 'live' | 'gone' | 'unknown';
+  status: 'live' | 'gone' | 'died-with-host' | 'unknown';
   /** A live job stops at `status`. */
   id?: string;
   host?: string;
@@ -1358,7 +1358,7 @@ export interface ResumeHarnessJobs {
   /** Complete rows only. A held job never includes a re-arm command. */
   items: Array<
     Pick<SessionBackgroundJobStatus, 'id' | 'kind' | 'owner' | 'target' | 'remoteId' | 'host'> & {
-      status: 'live' | 'gone' | 'unknown';
+      status: 'live' | 'gone' | 'died-with-host' | 'unknown';
       needsRearm: boolean;
       rearmCommand?: string;
       holdReason?: string;

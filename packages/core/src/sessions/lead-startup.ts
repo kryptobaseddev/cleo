@@ -49,7 +49,7 @@ const harnessJobs = z.object({
       target: z.string().optional(),
       host: z.string().optional(),
       remoteId: z.string().optional(),
-      status: z.enum(['live', 'gone', 'unknown']),
+      status: z.enum(['live', 'gone', 'died-with-host', 'unknown']),
       needsRearm: z.boolean(),
       rearmCommand: z.string().optional(),
       holdReason: z.string().optional(),

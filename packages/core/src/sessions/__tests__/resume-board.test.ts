@@ -778,13 +778,13 @@ it('T15362: shows the held watcher first, even with a live deploy loop and older
   expect(summary.registeredJobs).toMatchObject({
     available: true,
     truncated: true,
-    counts: { held: 1, running: 1, unknown: 6, gone: 0 },
+    counts: { held: 1, running: 1, 'died-with-host': 0, unknown: 6, gone: 0 },
     cli: 'cleo session job list',
     mcp: 'cleo_session_job_list {}',
   });
   expect(summary.registeredJobs?.preview).toHaveLength(4);
   expect(summary.registeredJobs?.preview.slice(0, 2)).toMatchObject([
-    { id: watch.id, state: 'gone', holdReason: 'Wait for release' },
+    { id: watch.id, state: 'died-with-host', holdReason: 'Wait for release' },
     { purpose: 'deploy', state: 'running' },
   ]);
   expect(board.stoppedJobs).toEqual([]);

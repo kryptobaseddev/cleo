@@ -132,6 +132,23 @@ export function renderBriefing(data: Record<string, unknown>, quiet: boolean): s
     lines.push('');
   }
 
+  // 1.5. Background jobs that died with the host (T15779)
+  const diedJobs = (data['diedJobs'] as Array<Record<string, unknown>> | undefined) ?? [];
+  if (diedJobs.length > 0) {
+    lines.push(`${YELLOW}${BOLD}Died Background Jobs (${diedJobs.length})${NC}`);
+    for (const job of diedJobs) {
+      const reason = String(job['goneReason'] ?? 'reboot');
+      const session = job['sessionId'] ? ` · session ${String(job['sessionId'])}` : '';
+      lines.push(
+        `  ${YELLOW}✕${NC} ${BOLD}${String(job['id'] ?? '')}${NC} ${String(job['purpose'] ?? '')}  ${DIM}(${reason}${session})${NC}`,
+      );
+      if (job['restartCommand']) {
+        lines.push(`    ${DIM}Restart:${NC} ${String(job['restartCommand'])}`);
+      }
+    }
+    lines.push('');
+  }
+
   // 2. Current task
   const currentTask = data['currentTask'] as Record<string, unknown> | null | undefined;
   if (currentTask) {

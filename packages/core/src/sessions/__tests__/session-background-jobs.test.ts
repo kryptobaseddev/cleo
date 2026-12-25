@@ -11,8 +11,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BACKGROUND_JOBS_FILE,
   type BackgroundJobProbe,
+  DEFAULT_JOB_HEARTBEAT_STALE_MS,
+  heartbeatBackgroundJob,
   holdBackgroundJob,
+  hostBackgroundJobProbe,
   listBackgroundJobs,
+  listDiedBackgroundJobs,
   listGoneBackgroundJobs,
   probeBackgroundJob,
   registerBackgroundJob,
@@ -277,9 +281,12 @@ describe('background job registry (T14923)', () => {
       { state: 'running', restartHold: first },
     ]);
     alive.clear();
-    for (const p of [current, reboot]) {
+    for (const [p, expectedState] of [
+      [current, 'gone'],
+      [reboot, 'died-with-host'],
+    ] as const) {
       expect(await listBackgroundJobs(root, p)).toMatchObject([
-        { state: 'gone', restartHold: first },
+        { state: expectedState, restartHold: first },
       ]);
       expect(await listGoneBackgroundJobs(root, p)).toEqual([]);
     }
@@ -298,5 +305,198 @@ describe('background job registry (T14923)', () => {
     await expect(holdBackgroundJob(root, 'missing', ' ')).rejects.toThrow(/reason/);
     await expect(holdBackgroundJob(root, 'missing', 'later')).rejects.toThrow(/No background job/);
     await expect(releaseBackgroundJob(root, 'missing', '')).rejects.toThrow(/hold/);
+  });
+
+  it('T15779 AC1: records owner session, purpose, pid, host boot id and heartbeat', async () => {
+    const startMs = Date.parse('2026-12-25T15:50:00.000Z');
+    const p: BackgroundJobProbe = {
+      ...probe(new Set([4242]), BOOT),
+      bootId: () => 'boot-uuid-1',
+      nowMs: () => startMs,
+    };
+    const job = await registerBackgroundJob(
+      root,
+      {
+        kind: 'watcher',
+        target: '#42',
+        command: './watch-pr.sh 42',
+        purpose: 'waiting on PR #42 CI',
+        restartHint: './watch-pr.sh 42',
+        pid: 4242,
+        sessionId: 'ses_lead_1',
+      },
+      p,
+    );
+    expect(job).toMatchObject({
+      sessionId: 'ses_lead_1',
+      purpose: 'waiting on PR #42 CI',
+      pid: 4242,
+      bootId: 'boot-uuid-1',
+      heartbeatAt: '2026-12-25T15:50:00.000Z',
+    });
+
+    const beatMs = startMs + 60_000;
+    const updated = await heartbeatBackgroundJob(
+      root,
+      job.id,
+      { purpose: 'waiting on PR #42 merge queue' },
+      { ...p, nowMs: () => beatMs },
+    );
+    expect(updated).toMatchObject({
+      id: job.id,
+      sessionId: 'ses_lead_1',
+      purpose: 'waiting on PR #42 merge queue',
+      pid: 4242,
+      bootId: 'boot-uuid-1',
+      heartbeatAt: '2026-12-25T15:51:00.000Z',
+    });
+
+    // Real host probe populates a host boot id on darwin/linux and an ISO heartbeat.
+    const realJob = await registerBackgroundJob(
+      root,
+      {
+        command: 'node watcher.mjs',
+        purpose: 'real host probe check',
+        restartHint: 'node watcher.mjs',
+        pid: process.pid,
+        sessionId: 'ses_real',
+      },
+      hostBackgroundJobProbe,
+    );
+    expect(realJob.heartbeatAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      expect(typeof realJob.bootId).toBe('string');
+      expect(realJob.bootId?.length).toBeGreaterThan(0);
+    }
+
+    await expect(heartbeatBackgroundJob(root, job.id, { purpose: '   ' }, p)).rejects.toThrow(
+      /--purpose/,
+    );
+    await expect(heartbeatBackgroundJob(root, 'job_missing', {}, p)).rejects.toThrow(
+      /No background job/,
+    );
+  });
+
+  it('T15779 AC2: boot id change reads died-with-host with last known purpose, never running', async () => {
+    const startMs = Date.parse('2026-12-25T15:50:00.000Z');
+    const beforeReboot: BackgroundJobProbe = {
+      ...probe(new Set([4242]), BOOT),
+      bootId: () => 'boot-before',
+      nowMs: () => startMs,
+    };
+    const job = await registerBackgroundJob(
+      root,
+      {
+        kind: 'watcher',
+        target: '#99',
+        command: './watch-pr.sh 99',
+        purpose: 'initial purpose',
+        restartHint: './watch-pr.sh 99',
+        pid: 4242,
+        sessionId: 'ses_old',
+      },
+      beforeReboot,
+    );
+    await heartbeatBackgroundJob(
+      root,
+      job.id,
+      { purpose: 'waiting on PR #99 review verdict' },
+      { ...beforeReboot, nowMs: () => startMs + 30_000 },
+    );
+
+    // Same boot + fresh heartbeat -> running.
+    expect(
+      await listBackgroundJobs(root, { ...beforeReboot, nowMs: () => startMs + 60_000 }),
+    ).toMatchObject([{ id: job.id, state: 'running', goneReason: null }]);
+
+    // Host rebooted (boot id changed) — even within bootAt tolerance and with matching pidStart.
+    const afterReboot: BackgroundJobProbe = {
+      ...probe(new Set([4242]), BOOT + 10_000),
+      bootId: () => 'boot-after',
+      nowMs: () => startMs + 60_000,
+    };
+    const [probed] = await listBackgroundJobs(root, afterReboot);
+    expect(probed).toMatchObject({
+      id: job.id,
+      sessionId: 'ses_old',
+      purpose: 'waiting on PR #99 review verdict',
+      bootId: 'boot-before',
+      state: 'died-with-host',
+      goneReason: 'reboot',
+    });
+    expect(probed?.state).not.toBe('running');
+    expect(await listDiedBackgroundJobs(root, afterReboot)).toMatchObject([
+      {
+        id: job.id,
+        purpose: 'waiting on PR #99 review verdict',
+        state: 'died-with-host',
+        goneReason: 'reboot',
+        restartCommand: './watch-pr.sh 99',
+      },
+    ]);
+  });
+
+  it('T15779 AC2: stale heartbeat reads died-with-host with last known purpose, never running', async () => {
+    const startMs = Date.parse('2026-12-25T15:50:00.000Z');
+    const base: BackgroundJobProbe = {
+      ...probe(new Set([5555]), BOOT),
+      bootId: () => 'boot-same',
+      nowMs: () => startMs,
+    };
+    const job = await registerBackgroundJob(
+      root,
+      {
+        command: './deploy-loop.sh',
+        purpose: 'deploy loop for staging',
+        restartHint: 'nohup ./deploy-loop.sh &',
+        pid: 5555,
+        sessionId: 'ses_old',
+      },
+      base,
+    );
+    const noPid = await registerBackgroundJob(
+      root,
+      {
+        command: './helper.sh',
+        purpose: 'waiting on deploy smoke',
+        restartHint: './helper.sh',
+        sessionId: 'ses_old',
+      },
+      base,
+    );
+
+    // Still within default staleness window -> running (with pid) / unknown (no pid).
+    const freshProbe: BackgroundJobProbe = {
+      ...base,
+      nowMs: () => startMs + DEFAULT_JOB_HEARTBEAT_STALE_MS - 1000,
+    };
+    expect((await listBackgroundJobs(root, freshProbe)).map((j) => [j.id, j.state])).toEqual([
+      [job.id, 'running'],
+      [noPid.id, 'unknown'],
+    ]);
+
+    // Past staleness window without heartbeat -> both read died-with-host, never running.
+    const staleProbe: BackgroundJobProbe = {
+      ...base,
+      nowMs: () => startMs + DEFAULT_JOB_HEARTBEAT_STALE_MS + 1000,
+    };
+    expect(await listBackgroundJobs(root, staleProbe)).toMatchObject([
+      {
+        id: job.id,
+        purpose: 'deploy loop for staging',
+        state: 'died-with-host',
+        goneReason: 'stale-heartbeat',
+      },
+      {
+        id: noPid.id,
+        purpose: 'waiting on deploy smoke',
+        state: 'died-with-host',
+        goneReason: 'stale-heartbeat',
+      },
+    ]);
+
+    // Held jobs stay excluded from died-job restart recovery.
+    await holdBackgroundJob(root, noPid.id, 'Paused during migration');
+    expect((await listDiedBackgroundJobs(root, staleProbe)).map((j) => j.id)).toEqual([job.id]);
   });
 });
