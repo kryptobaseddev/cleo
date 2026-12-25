@@ -469,6 +469,9 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.clipped) gaps.add('action text');
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
+  const { governed } = view.workers;
+  if (governed && (governed.unknown || governed.unregistered || governed.gaps?.length))
+    gaps.add('governed runs');
   if (rootsWithoutNote.some((root) => root.reason !== 'no-notes')) gaps.add('notes');
   if (view.directives.some((d) => d.read)) gaps.add('directives');
   if (prs.state !== 'live') gaps.add('PR heads');

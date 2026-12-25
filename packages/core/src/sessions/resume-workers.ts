@@ -75,7 +75,12 @@ function launchMatches(record: WorkerRecord, { launch }: OrcaAttempt) {
   );
 }
 
-async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?: string) {
+async function projectWorkers(
+  root: string,
+  page: OrcaActiveWorkerPage,
+  cursor?: string,
+  governed?: string | null,
+) {
   const releaseCursor = cursor?.startsWith('releases.') ? cursor : undefined;
   const { result, _meta } = page;
   const projectId = readDeclaredProjectIdentity(root)?.projectId;
@@ -475,12 +480,14 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
     })),
   };
   // A new workspace can reuse an old path. Bind it without disclosing its ID.
+  if (governed === null) gaps.add('governed-runs-unverified');
   const snapshot = JSON.stringify([
     root,
     projectId,
     _meta.runtimeId,
     scoped,
     reconciliation,
+    ...(governed ? [governed] : []),
     ...retryEvidence,
   ]);
   const recheck = 'workers.' + hash('sha256', snapshot, 'base64url');
@@ -538,15 +545,26 @@ export async function readResumeWorkers(
   read: (root: string) => Promise<OrcaActiveWorkerPage | OrcaActiveWorkerFailure>,
   cursor?: string,
 ) {
+  // Release pages show history only. Current runs are a separate source,
+  // available even if Orca is down. Never count a lease as a dispatch.
+  const local = cursor?.startsWith('releases.')
+    ? undefined
+    : import('./resume-governed.js').then(({ readGovernedRuns }) => readGovernedRuns(projectRoot));
   let page: OrcaActiveWorkerPage | OrcaActiveWorkerFailure;
   try {
     page = await read(projectRoot);
   } catch {
     page = 'orca-unavailable';
   }
+  const governed = await local;
   const roster =
     typeof page !== 'string'
-      ? await projectWorkers(projectRoot, page, cursor)
+      ? await projectWorkers(
+          projectRoot,
+          page,
+          cursor,
+          governed && (governed.reusable ? governed.digest : null),
+        )
       : {
           coverage: 'unavailable',
           gaps: [page],
@@ -561,7 +579,11 @@ export async function readResumeWorkers(
       'section' in roster ||
       (cursor.startsWith('ack-retries.') && 'retriesAcknowledged' in roster))
   )
-    return engineSuccess({ ...evidence, ...roster });
+    return engineSuccess({
+      ...evidence,
+      ...roster,
+      ...(governed && { governed: { summary: governed.summary, runs: governed.runs } }),
+    });
   if (!roster || cursor !== roster.recheckCursor) {
     // @sync-invariant none:local-only A changed or unavailable observation cannot confirm an earlier roster.
     return engineError('E_CURSOR_STALE', 'Worker evidence changed or could not be rechecked.', {
