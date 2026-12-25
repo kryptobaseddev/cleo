@@ -1067,6 +1067,8 @@ export const brainObservations = sqliteTable(
      * @task T1897
      */
     provenanceChain: text('provenance_chain'),
+    /** Immediate replacement in this store. Null for plain retirement or unknown lineage. */
+    supersededBy: text('superseded_by'),
   },
   (table) => [
     index('idx_brain_observations_type').on(table.type),

@@ -17,6 +17,7 @@ import { getBrainNativeDb } from '../../store/memory-sqlite.js';
 import {
   memoryDecisionGet,
   memoryDecisionStore,
+  memoryFetch,
   memoryFind,
   memoryLessonReplace,
   memoryLessonRetire,
@@ -226,6 +227,60 @@ describe.each<Scope>([
     const merged = await memoryLessonReplace({ id: bad, ...same }, env.tempDir);
     expect(merged.data).toMatchObject({ id: good, replacedId: bad });
     expect(await served()).toEqual([good]);
+  });
+
+  it('follows each historical citation through a replacement and a merge without redirecting it', async () => {
+    const first = await lesson('Compile all targets concurrently');
+    const second = await memoryLessonReplace(
+      {
+        id: first,
+        title: 'Limit concurrent builds',
+        text: 'Avoid exhausting the build host',
+        scope,
+      },
+      env.tempDir,
+    );
+    const middle = second.data?.id;
+    if (!middle) throw new Error('Expected a replacement lesson');
+    const last = await lesson('Queue builds one at a time');
+    const merged = await memoryLessonReplace(
+      {
+        id: middle,
+        title: 'Queue builds one at a time',
+        text: 'why: Queue builds one at a time',
+        scope,
+      },
+      env.tempDir,
+    );
+    expect(merged.data?.id).toBe(last);
+    expect((await memoryLessonRetire({ id: last, scope }, env.tempDir)).success).toBe(true);
+
+    const history = await memoryFetch({ ids: [first, middle, last] }, env.tempDir);
+    expect(history.data).toMatchObject({
+      results: [
+        {
+          id: first,
+          data: {
+            title: 'Compile all targets concurrently',
+            invalidAt: expect.any(String),
+            supersededBy: middle,
+          },
+        },
+        {
+          id: middle,
+          data: {
+            title: 'Limit concurrent builds',
+            invalidAt: expect.any(String),
+            supersededBy: last,
+          },
+        },
+        { id: last, data: { invalidAt: expect.any(String), supersededBy: null } },
+      ],
+      notFound: [],
+    });
+    const stale = await memoryLessonRetire({ id: first, scope }, env.tempDir);
+    expect(stale.error?.fix).toBe(`cleo memory fetch ${middle}`);
+    expect(await served()).toEqual([]);
   });
 
   it('refuses an unknown id and an observation that is not a lesson', async () => {

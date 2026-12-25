@@ -64,7 +64,7 @@ const BRAIN_DECISIONS: RowIdentityRef['table'] = 'brain_decisions';
 const DOCS_ATTACHMENTS: RowIdentityRef['table'] = 'docs_attachments';
 
 /**
- * Brain text-keyed tables (T12894), the same in both scopes: minted from their
+ * Brain text-keyed tables (T12894) in both scopes: minted from their
  * TEXT id and birth column, with creation facts no edit changes. Brain ids are
  * random (`O-`, `L-`, `P-` hex) or counter-allocated (`D####`, `SN-###`); a
  * counter id another device also allocated is held as a key collision on
@@ -74,7 +74,7 @@ const DOCS_ATTACHMENTS: RowIdentityRef['table'] = 'docs_attachments';
  *
  * `birthFacts` are FROZEN for recipe v2 like every other entry.
  */
-function brainTextKeyed(): RowIdentitySpec[] {
+function brainTextKeyed(scope: TableScope): RowIdentitySpec[] {
   return [
     {
       table: BRAIN_DECISIONS,
@@ -110,6 +110,11 @@ function brainTextKeyed(): RowIdentitySpec[] {
       key: ['id'],
       birth: 'created_at',
       birthFacts: ['type', 'title'],
+      // T15772: the new owner link travels by uid. Preserve the established
+      // project wire format, where observation ids travel verbatim (T13061).
+      ...(scope === 'global'
+        ? { refs: [{ column: 'superseded_by', table: 'brain_observations' }] }
+        : {}),
       task: 'T12894',
     },
     {
@@ -700,7 +705,7 @@ export const ROW_IDENTITY: Readonly<Record<TableScope, readonly RowIdentitySpec[
       key: ['entity_table', 'old_uid', 'old_birth_fp'],
       task: 'T12341',
     },
-    ...brainTextKeyed(),
+    ...brainTextKeyed('project'),
     ...brainNaturalKeyed('project'),
     ...brainIntegerKeyed(),
     {
@@ -833,7 +838,7 @@ export const ROW_IDENTITY: Readonly<Record<TableScope, readonly RowIdentitySpec[
     ...playbooks(),
   ],
   global: [
-    ...brainTextKeyed(),
+    ...brainTextKeyed('global'),
     ...brainNaturalKeyed('global'),
     ...brainIntegerKeyed(),
     ...brainSticky(),
