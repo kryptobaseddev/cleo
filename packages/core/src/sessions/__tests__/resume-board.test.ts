@@ -2918,14 +2918,21 @@ describe('project anchors beyond recent sessions', () => {
               await accessor.upsertSingleSession({
                 ...session('ses_hold_' + i, 'ended'),
                 endedAt: new Date(Date.UTC(2026, 11, 21, 12, 0, i)).toISOString(),
-                handoffJson: JSON.stringify({ note: i === 20 ? newest : 'STOP: check ' + i }),
+                handoffJson: JSON.stringify({
+                  note: i === 20 ? newest : ('STOP: check ' + i).padEnd(i < 16 ? 160 : 20, 'z'),
+                }),
               });
             }
             await save();
+            // A changed head invalidates the action. Preserve the instructions
+            // before spending any of the first page on the obsolete listing.
+            payload.data.repository.pullRequests.nodes[0].headRefOid = other;
+            gh.mockResolvedValue(JSON.stringify(payload));
             for (const compact of [false, true]) {
               gh.mockClear();
               const board = await readResumeLead(root, false, true, compact);
               expect(gh).toHaveBeenCalledTimes(1);
+              expect(board.handoff.success).toBe(false);
               expect(board.roots[2]?.note).toBe(rootStop);
               if (!('recentSessionHolds' in board) || !Array.isArray(board.recentSessionHolds))
                 throw Error('expected a partial session page');
