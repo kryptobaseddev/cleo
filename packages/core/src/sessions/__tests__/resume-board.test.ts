@@ -3418,6 +3418,7 @@ describe('project anchors beyond recent sessions', () => {
             for (const older of [0, 5, 10, 15, 20, 25]) {
               if (
                 replay ||
+                (!rootBytes && !sessionBytes && older === 25 && !moved) ||
                 (rootBytes === 6000 && sessionBytes === 1000 && !older) ||
                 (rootBytes === 3000 && sessionBytes === 1500 && older === 15) ||
                 (rootBytes === 2000 && sessionBytes === 1000 && older === 5 && moved)
@@ -3504,6 +3505,10 @@ describe('project anchors beyond recent sessions', () => {
                 const view = await computeLeadContinuity(root, { mbx: false, prs: true });
                 const minimum = resumeMin[older / 5]!;
                 check(view, minimum, previewAt.includes(older));
+                if (!rootBytes && !sessionBytes && older === 25 && !moved) {
+                  expect(view?.holds).toHaveLength(25);
+                  expect(view?.holds.every((hold) => !!hold.at)).toBe(true);
+                }
                 if (!moved && minimum === older) expect(view?.status).toBe('checked');
                 const { budget, ...data } = view!;
                 expect(Buffer.byteLength(JSON.stringify(data))).toBe(budget.bytes);

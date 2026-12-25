@@ -2499,14 +2499,8 @@ async function leadResumeView(
     withWait,
     { ...fallback, checkpoint: withWait.checkpoint },
     lookup,
-    {
-      ...lookup,
-      omitted: view.omitted?.map((row) => ({
-        ...row,
-        read: row.read.replace(/ --field \/data\/task\/notePage$/, ''),
-      })),
-      holds: view.holds.map(({ at: _, ...hold }) => hold),
-    },
+    // Withhold the lookup hint before touching any source timestamp or note range.
+    { ...fallback, checkpoint: { ...view.checkpoint, ownerWait: { state: 'unknown' as const } } },
   );
   // A compact queue can already have spent the last few bytes on PR
   // heads. Let the normal fitter page heads, with the exact count and
@@ -2518,7 +2512,9 @@ async function leadResumeView(
       alternate.status === view.status &&
       alternate.cursor === view.cursor &&
       alternate.savedNextAction === view.savedNextAction &&
-      view.holds.every((row, i) => alternate.holds[i]?.text === row.text) &&
+      view.holds.every(
+        (row, i) => alternate.holds[i]?.text === row.text && alternate.holds[i]?.at === row.at,
+      ) &&
       view.blockers.every((row, i) => alternate.blockers[i] === row) &&
       view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
     )
