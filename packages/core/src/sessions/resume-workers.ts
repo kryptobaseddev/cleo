@@ -89,8 +89,12 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   });
   // A spawn can predate job registration. Index only assignments from this project.
   const current = new Map<string, WorkerRecord>();
-  // Retired assignments explain a dispatch that is still live, never an absent one.
+  // A retry retires custody, but cannot supply the predecessor's missing report.
   const retired = new Map<string, WorkerRecord>();
+  // Dispatch lookup can be ambiguous. Reconcile every saved record independently.
+  const assignments: [string, WorkerRecord][] = [];
+  const retiredReleases: [string, WorkerRecord][] = [];
+  const retries = new Map<string, WorkerRecord | null>();
   // A lost start receipt leaves a saved assignment that no dispatch ID can check.
   const lost: { record: WorkerRecord; attempt: OrcaAttempt }[] = [];
   const conflicts = new Map<string, string>();
@@ -98,8 +102,12 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     const a = record.execution;
     if (!projectId || a?.launch.projectId !== projectId || a.launch.projectRoot !== root) continue;
     const { dispatchId } = a;
+    if (a.retryOf) retries.set(a.retryOf, retries.has(a.retryOf) ? null : record);
+    if (dispatchId && (current.has(dispatchId) || retired.has(dispatchId)))
+      conflicts.set(dispatchId, 'ambiguous-binding');
     if (!isCurrentOrcaWorker(record)) {
       if (dispatchId) retired.set(dispatchId, record);
+      if (dispatchId && record.resourceRelease) retiredReleases.push([dispatchId, record]);
       continue;
     }
     if (!dispatchId) {
@@ -107,9 +115,10 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       if (!a.startRefusal) lost.push({ record, attempt: a });
       continue;
     }
-    if (current.has(dispatchId)) conflicts.set(dispatchId, 'ambiguous-binding');
-    else if (!launchMatches(record, a)) conflicts.set(dispatchId, 'spawn-mismatch');
+    if (!conflicts.has(dispatchId) && !launchMatches(record, a))
+      conflicts.set(dispatchId, 'spawn-mismatch');
     current.set(dispatchId, record);
+    assignments.push([dispatchId, record]);
   }
   // Canonical paths establish project membership only. A missing checkout
   // keeps its lexical path so that a listed worker cannot silently disappear.
@@ -141,6 +150,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   for (const row of result.workers) {
     if (row) counts.set(row.dispatchId, (counts.get(row.dispatchId) ?? 0) + 1);
   }
+  const duplicates = new Set<string>();
+  const releasedActive = new Set<string>();
   async function project(row: Row) {
     const { projection: p, dispatchId, runId, taskId: orcaTaskId } = row;
     if (p.host.kind !== 'local') {
@@ -150,6 +161,21 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     const path = workspacePath(p.workspace.id);
     const active = current.get(dispatchId);
     const saved = active ?? retired.get(dispatchId);
+    if (counts.get(dispatchId) !== 1) {
+      // Never choose one observation's task, stage or workspace over another's.
+      if (duplicates.has(dispatchId)) return;
+      if (!saved) {
+        if (p.workspace.kind !== 'folder_or_worktree' || !path) return;
+        if (path !== root && !(await linkedWorkspace(path))) return;
+      }
+      duplicates.add(dispatchId);
+      return {
+        dispatchId,
+        binding: 'ambiguous',
+        bindingReason: 'duplicate-dispatch',
+        liveness: 'unverifiable',
+      };
+    }
     const a = saved?.execution;
     const match =
       saved &&
@@ -183,14 +209,17 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     // A saved spawn already ties its workspace to this project, linked or not.
     if (!linkedPath && !possible) return;
     const unbound = recordGap ?? (possible ? 'possible-lost-start' : 'missing-spawn-record');
+    const released = match && saved.resourceRelease;
+    if (released) releasedActive.add(dispatchId);
+    const retiredLive = !active && !released;
     return {
       dispatchId,
       runId,
       orcaTaskId,
-      bindingReason: match ? (active ? undefined : 'retired-but-live') : (conflict ?? unbound),
+      bindingReason: match ? (retiredLive ? 'retired-but-live' : undefined) : (conflict ?? unbound),
       ...(match
         ? {
-            binding: active ? 'verified' : 'retired',
+            binding: released ? 'released-but-active' : active ? 'verified' : 'retired',
             taskId: saved.taskId,
             recordId: saved.recordId,
             harness: a.launch.harness,
@@ -213,10 +242,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   }
   const scoped = [];
   for (const row of result.workers) {
-    if (!row || counts.get(row.dispatchId) !== 1) {
-      gaps.add('invalid-or-duplicate-dispatch');
-      continue;
-    }
+    if (!row || counts.get(row.dispatchId) !== 1) gaps.add('invalid-or-duplicate-dispatch');
+    if (!row) continue;
     const item = await project(row);
     if (item) scoped.push({ worker: item, workspace: row.projection.workspace });
   }
@@ -224,7 +251,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     a.dispatchId < b.dispatchId ? -1 : a.dispatchId > b.dispatchId ? 1 : 0,
   );
   const workers = scoped.map(({ worker }) => worker);
-  const unverifiable = new Set(conflicts.keys());
+  const unverifiable = new Set([...conflicts.keys(), ...releasedActive]);
   for (const reason of conflicts.values()) gaps.add(reason);
   for (const worker of workers) {
     if (
@@ -237,13 +264,17 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   // An incomplete inventory cannot prove absence. Gaps found below concern one
   // saved assignment, so they do not hide what is known about the others.
   const absenceProven = !gaps.size;
+  // A release contradicts one active row, not the absence of its retry.
+  if (releasedActive.size) gaps.add('released-but-active');
   const missing = [];
   const finished = [];
   const released = [];
   const unreported = [];
-  for (const [dispatchId, record] of current) {
-    if (counts.has(dispatchId)) continue;
+  // Only an exact active row already carries its current release evidence. A duplicate
+  // Orca row or a reused ID from another runtime cannot stand in for it.
+  for (const [dispatchId, record] of assignments) {
     const { execution, recordId, taskId, resourceRelease } = record;
+    if (resourceRelease ? releasedActive.has(dispatchId) : counts.has(dispatchId)) continue;
     // A release receipt proves the exit, even after Orca restarts under a new runtime.
     const runtimeId = resourceRelease ? execution?.context.runtimeId : _meta.runtimeId;
     if (!execution || !runtimeId || execution.context.runtimeId !== runtimeId) {
@@ -267,6 +298,43 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       });
     } else missing.push(assignment);
   }
+  // Match the immediate retry, even when it was itself retried or never got a
+  // dispatch receipt. Never infer a successor from the task or row order alone.
+  for (const [dispatchId, record] of retiredReleases) {
+    const a = record.execution;
+    if (!a || !record.resourceRelease) continue;
+    if (lastReport(record.report, a, a.context.runtimeId, gaps)) continue;
+    const next = retries.get(dispatchId);
+    const retry = next?.execution;
+    const successor =
+      next &&
+      retry &&
+      conflicts.get(dispatchId) !== 'ambiguous-binding' &&
+      (!retry.dispatchId || conflicts.get(retry.dispatchId) !== 'ambiguous-binding') &&
+      record.resourceRelease.dispatchId === dispatchId &&
+      launchMatches(record, a) &&
+      launchMatches(next, retry) &&
+      next.taskId === record.taskId &&
+      next.sessionId === record.sessionId &&
+      retry.context.runtimeId === a.context.runtimeId &&
+      retry.workspaceId === a.workspaceId &&
+      retry.runId === a.runId &&
+      retry.orcaTaskId === a.orcaTaskId &&
+      retry.dispatchId !== dispatchId
+        ? { recordId: next.recordId, dispatchId: retry.dispatchId }
+        : null;
+    if (!successor) gaps.add('retry-mismatch');
+    unreported.push({
+      dispatchId,
+      runId: a.runId,
+      taskId: record.taskId,
+      recordId: record.recordId,
+      status: 'retired-unreported',
+      successor,
+      lastReport: null,
+      command: 'cleo orchestrate worker read ' + record.recordId,
+    });
+  }
   // Reported releases accumulate for the life of the store, so only the newest are listed.
   released.sort((a, b) => b.releasedAt.localeCompare(a.releasedAt));
   // Release receipts stand on their own, so an incomplete Orca inventory does not hide them.
@@ -277,7 +345,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     new: recordGap
       ? null
       : workers.flatMap(({ dispatchId: id, bindingReason }) =>
-          current.has(id) || retired.has(id) || bindingReason === 'possible-lost-start' ? [] : [id],
+          bindingReason === 'missing-spawn-record' ? [id] : [],
         ),
     missing: absenceProven ? missing : null,
     finished: absenceProven ? [...finished, ...exited] : exited.length ? exited : null,
@@ -287,7 +355,11 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
         command: 'cleo orchestrate status --field /data/workers',
       },
     }),
-    retired: workers.flatMap((w) => (w.binding === 'retired' ? [w.dispatchId] : [])),
+    retired: workers.flatMap(({ binding, dispatchId }) =>
+      binding === 'retired' || (releasedActive.has(dispatchId) && retired.has(dispatchId))
+        ? [dispatchId]
+        : [],
+    ),
     unverifiable: [...unverifiable].sort(),
     unverifiableRecords: lost.map(({ record: { recordId, taskId } }) => ({
       recordId,
@@ -311,7 +383,23 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
 
 /**
  * Read the active local Orca roster for this project, optionally rechecking an
- * earlier complete read. Heartbeat times and unrelated workspaces do not replay it.
+ * earlier complete read. Workers include local active dispatches linked by a
+ * saved launch or project workspace. A release still listed active prevents reuse.
+ * Complete coverage describes the local inventory, not every binding. Only
+ * a complete scan can show absent current-runtime assignments as missing
+ * or reported without release. Unreleased assignments from earlier runtimes
+ * are unverifiable by dispatch ID. Starts without a receipt or a definitive
+ * refusal appear in unverifiableRecords and block reuse.
+ *
+ * A repeated local dispatch appears once, as ambiguous, without task or stage.
+ * A current release on an exact active row appears there. Otherwise reconciliation
+ * keeps the ten newest reported current releases and counts the rest. It
+ * lists unreported releases including retired attempts and their exact retry
+ * even if Orca still lists the predecessor, repeats a row or changes runtime.
+ * Duplicate saved identities prevent attribution. Retired attempts with a
+ * report or without a release appear only while listed active. They do not
+ * contribute to the release count.
+ * Heartbeat times and unrelated workspaces do not replay it.
  * @internal
  * @task T15592
  */
