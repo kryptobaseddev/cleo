@@ -927,6 +927,8 @@ export interface ResumeLeadView {
     taskId: string;
     /** When it was saved (ISO-8601). */
     savedAt: string | null;
+    /** Native tool lifecycle for the last recorded lead. Never approval. */
+    ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
     /** The checkpoint PR with its saved head and live state, for a PR handoff. */
     pr?: { number: number; head: string; state: ActionPrStatus };
     /** The checkpoint task and its saved status, for a task handoff. */
@@ -1013,8 +1015,10 @@ export interface ResumeLeadView {
   omitted?: ResumeLeadOmission[];
   /** Cursor for `more.lead`: that read answers `unchanged` while this evidence stands. Null when it cannot be bound. */
   cursor: string | null;
-  /** The longer reads: every root note, and the full board. */
-  more: { lead: string; board: string };
+  /** When no cursor or inline wait fits, the owner question lookup takes priority over navigation. */
+  more:
+    | { lead: string; board: string; ownerWait?: never }
+    | { ownerWait: 'cleo session board --lead --crash-checkpoint'; lead?: never; board?: never };
   /**
    * Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to:
    * 4096, 8192, or 8288 when only the count of jobs left out passes 8192.
@@ -1295,6 +1299,25 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   externalMinutes: number | null;
   /** Human-readable external-fact age. */
   externalText: string | null;
+  /** A tool returning says nothing about approval. No observer means unknown. */
+  ownerWait?:
+    | { state: 'unknown'; read?: 'cleo session board --lead --crash-checkpoint' }
+    | {
+        state: 'unknown';
+        reason: 'unverified-start';
+        provider: string;
+        sessionId: string;
+        since: string;
+        read?: 'cleo session board --lead --crash-checkpoint';
+      }
+    | { state: 'pending'; provider: string; sessionId: string; since: string; count: number }
+    | { state: 'interrupted'; provider: string; sessionId: string; since: string }
+    | {
+        state: 'returned' | 'interrupted' | 'failed';
+        provider: string;
+        sessionId: string;
+        at: string;
+      };
   /** Seat transfer that made the current holder, when one happened. */
   transfer?: { from: string; to: string; reason: 'session-ended' | 'process-dead'; at: string };
   /** Bounded saved intent and recovery-item preview; only its read when the board has no room. */

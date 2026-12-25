@@ -1319,6 +1319,28 @@ const observation = z.object({
     .nullable(),
 });
 
+/** A lease-bound wait and a private correlation key for an uncertain start. */
+export type WaitSeat = { lease: string; native: string };
+
+function nativeWaitIdentity(project: string | null, id: string) {
+  return hash('sha256', JSON.stringify([project, id]));
+}
+
+/** Correlate only one unambiguous native harness, never a tab, worker name or task. */
+export async function callerWaitIdentity(
+  project: string | null,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+) {
+  const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
+  const own = new Set<string>();
+  for (const { kind, envVar } of TERMINAL_KEY_SOURCES) {
+    const value = env[envVar] ?? process.env[envVar];
+    if (kind === 'provider' && value) own.add(value);
+  }
+  const [id] = own;
+  return own.size === 1 && id ? nativeWaitIdentity(project, id) : null;
+}
+
 /** The harness session behind a live lead. Compared here only: the id never leaves this module. */
 const seatHolder = z.object({
   liveness: z.object({ session: z.object({ session_id: z.string().min(1) }) }),
@@ -1346,18 +1368,29 @@ export async function observeLeadSeat(root: string, expected: string | null, run
     incumbent.state !== 'live' ||
     !incumbent.liveness?.authoritative ||
     incumbent.liveness.scope !== 'native' ||
-    !holder.success ||
-    role === 'worker' ||
-    role === 'subagent' ||
-    (agent && agent !== incumbent.head?.agent)
+    !holder.success
   )
-    return { incumbent, held: false };
-  const { TERMINAL_KEY_SOURCES } = await import('./terminal-identity.js');
-  const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
-    kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
+    return { incumbent, held: false, waitSeat: null };
+  // Wait evidence follows one native lease, even when the same named lead
+  // restarts. Never persist the provider's raw session identifier.
+  const lease = hash(
+    'sha256',
+    JSON.stringify([
+      expected,
+      incumbent.epoch,
+      incumbent.head?.agent,
+      incumbent.head?.host,
+      holder.data.liveness.session.session_id,
+    ]),
   );
-  const held = own.length > 0 && own.every((id) => id === holder.data.liveness.session.session_id);
-  return { incumbent, held };
+  const waitSeat = {
+    lease,
+    native: nativeWaitIdentity(expected, holder.data.liveness.session.session_id),
+  };
+  if (role === 'worker' || role === 'subagent' || (agent && agent !== incumbent.head?.agent))
+    return { incumbent, held: false, waitSeat };
+  const held = (await callerWaitIdentity(expected)) === waitSeat.native;
+  return { incumbent, held, waitSeat };
 }
 
 /** Read a fresh observation only for a matching portable project. No cache or lease. */

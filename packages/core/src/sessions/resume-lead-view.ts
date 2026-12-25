@@ -44,6 +44,7 @@ export interface LeadViewSource
     | 'partial'
     | 'budget'
   > {
+  more: { lead: string; board: string };
   /** The command that prints the handoff note whole. */
   handoffRead: string;
   /** Most important first: the last ones are the first left out. */
@@ -134,6 +135,9 @@ function jobRow(job: ResumeHarnessJobs['items'][number], readOnly: boolean): Res
 }
 
 function noteOf({ at, text, read }: LeadNoteSource, bytes: number): ResumeLeadNote {
+  // A short root instruction can cost less than the pointer that would replace it.
+  if (!bytes && text.length <= read.length && !text.endsWith('…') && size(text) <= size(read))
+    return { at, text };
   const kept = cut(text, bytes);
   // A task note arrives already cut to one line, marked with the same ellipsis.
   return { at, text: kept, ...((kept !== text || text.endsWith('…')) && { read }) };
@@ -238,7 +242,7 @@ function build(
   omit(
     'prHeads',
     heads.length - kept.heads,
-    `gh pr list${kept.compactReads ? '' : ' --state open'} --limit ${heads.length} --json number,headRefOid`,
+    `gh pr list${kept.compactReads ? ' -L' : ' --state open --limit'} ${heads.length} --json number,headRefOid`,
   );
   // Each adoption or release is one audit row, and this call wrote the newest ones.
   const log = (action: string, count: number) => `cleo log --operation ${action} --limit ${count}`;
@@ -491,6 +495,8 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.clipped) gaps.add('action text');
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
+  const wait = view.checkpoint.ownerWait;
+  if (view.more.ownerWait || (wait?.state === 'unknown' && wait.read)) gaps.add('owner wait');
   const { governed } = view.workers;
   if (governed && (governed.unknown || governed.unregistered || governed.gaps?.length))
     gaps.add('governed runs');
