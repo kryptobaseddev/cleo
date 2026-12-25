@@ -1067,7 +1067,7 @@ async function fitLeadDirectives<
   Board extends Pick<
     ReturnType<typeof withSessionHolds>,
     'directives' | 'incumbent' | 'recheckCursor' | 'prCheck'
-  > & { roots: readonly { withheld?: boolean }[] },
+  > & { roots: readonly { withheld?: boolean }[]; omittedSessionHolds?: number },
 >(
   project: (fit: {
     holdBytes: number;
@@ -1082,9 +1082,9 @@ async function fitLeadDirectives<
       board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
     );
   // What each attempt leaves out, worst first.
-  const gaps = (board: Board) => [
+  const gaps = (board: Board): number[] => [
     board.directives?.omitted?.others ?? 0,
-    'omittedSessionHolds' in board ? (board.omittedSessionHolds ?? 0) : 0,
+    board.omittedSessionHolds ?? 0,
     Number('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string'),
     Number(!board.recheckCursor),
     board.roots.filter((row) => row.withheld).length,
