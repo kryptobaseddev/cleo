@@ -710,6 +710,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/doctor-type-matrix.js')).doctorTypeMatrixCommand as CommandDef,
   },
   {
+    exportName: 'doctorWorkersCommand',
+    name: 'workers',
+    description:
+      'List every dispatched worker in flight at the last unclean stop with task, last reported SHA, last heartbeat, provider failure kind, and outcome (read-only).',
+    load: async () =>
+      (await import('../commands/doctor-workers.js')).doctorWorkersCommand as CommandDef,
+  },
+  {
     exportName: 'doctorWorktreeStoresCommand',
     name: 'worktree-stores',
     description:
