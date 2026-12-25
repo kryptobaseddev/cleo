@@ -91,6 +91,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   const current = new Map<string, WorkerRecord>();
   // A retry retires custody, but cannot supply the predecessor's missing report.
   const retired = new Map<string, WorkerRecord>();
+  // The lookup may be ambiguous. Retain each release receipt independently.
+  const retiredReleases: [string, WorkerRecord][] = [];
   const retries = new Map<string, WorkerRecord | null>();
   // A lost start receipt leaves a saved assignment that no dispatch ID can check.
   const lost: { record: WorkerRecord; attempt: OrcaAttempt }[] = [];
@@ -100,8 +102,11 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     if (!projectId || a?.launch.projectId !== projectId || a.launch.projectRoot !== root) continue;
     const { dispatchId } = a;
     if (a.retryOf) retries.set(a.retryOf, retries.has(a.retryOf) ? null : record);
+    if (dispatchId && (current.has(dispatchId) || retired.has(dispatchId)))
+      conflicts.set(dispatchId, 'ambiguous-binding');
     if (!isCurrentOrcaWorker(record)) {
       if (dispatchId) retired.set(dispatchId, record);
+      if (dispatchId && record.resourceRelease) retiredReleases.push([dispatchId, record]);
       continue;
     }
     if (!dispatchId) {
@@ -109,8 +114,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       if (!a.startRefusal) lost.push({ record, attempt: a });
       continue;
     }
-    if (current.has(dispatchId)) conflicts.set(dispatchId, 'ambiguous-binding');
-    else if (!launchMatches(record, a)) conflicts.set(dispatchId, 'spawn-mismatch');
+    if (!conflicts.has(dispatchId) && !launchMatches(record, a))
+      conflicts.set(dispatchId, 'spawn-mismatch');
     current.set(dispatchId, record);
   }
   // Canonical paths establish project membership only. A missing checkout
@@ -274,7 +279,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   }
   // Match the immediate retry, even when it was itself retried or never got a
   // dispatch receipt. Never infer a successor from the task or row order alone.
-  for (const [dispatchId, record] of retired) {
+  for (const [dispatchId, record] of retiredReleases) {
     const a = record.execution;
     if (!a || !record.resourceRelease || counts.has(dispatchId)) continue;
     if (lastReport(record.report, a, a.context.runtimeId, gaps)) continue;
@@ -283,6 +288,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     const successor =
       next &&
       retry &&
+      !conflicts.has(dispatchId) &&
+      (!retry.dispatchId || !conflicts.has(retry.dispatchId)) &&
       record.resourceRelease.dispatchId === dispatchId &&
       launchMatches(record, a) &&
       launchMatches(next, retry) &&
@@ -356,7 +363,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
  * Reconciliation lists missing assignments and finished workers without a release
  * only on a complete inventory. It also shows the ten latest reported current
  * releases and every unreported release, including retired attempts and their
- * immediate retry. Other retired attempts appear only while listed active.
+ * immediate retry. Duplicate dispatch identities prevent reuse and attribution.
+ * Other retired attempts appear only while listed active.
  * Heartbeat times and unrelated workspaces do not replay it.
  * @internal
  * @task T15592
