@@ -279,6 +279,7 @@ export const doctorCommand = defineCommand({
     'twin-collapse': doctorTwinCollapseCommand,
     // T12460 — project stores stranded inside CLEO worktrees (read-only report)
     'worktree-stores': doctorWorktreeStoresCommand,
+    worktrees: async () => (await import('./doctor-worktrees.js')).doctorWorktreesCommand,
     // T12097 — machine-wide guard for test runs started OUTSIDE cleo verify
     'memory-guard': doctorMemoryGuardCommand,
     // T13435 — machine + project health: ranked findings with exact remedies (read-only)

@@ -777,6 +777,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
         .doctorWorktreeStoresCommand as CommandDef,
   },
   {
+    name: 'worktrees',
+    description:
+      'List dirty and untracked files, local-only commits, merges, rebases and missing upstreams by worktree and task. Uses local remote-tracking refs without fetching.',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-worktrees.js')).doctorWorktreesCommand as CommandDef,
+  },
+  {
     name: 'doctor',
     description: 'Run system diagnostics and health checks',
     dispatches: ['admin.health', 'admin.hooks.matrix', 'admin.smoke', 'check.coherence'],

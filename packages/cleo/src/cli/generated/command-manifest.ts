@@ -727,6 +727,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
         .doctorWorktreeStoresCommand as CommandDef,
   },
   {
+    exportName: 'doctorWorktreesCommand',
+    name: 'worktrees',
+    description:
+      'List dirty and untracked files, local-only commits, merges, rebases and missing upstreams by worktree and task. Uses local remote-tracking refs without fetching.',
+    load: async () =>
+      (await import('../commands/doctor-worktrees.js')).doctorWorktreesCommand as CommandDef,
+  },
+  {
     exportName: 'doctorCommand',
     name: 'doctor',
     description: 'Run system diagnostics and health checks',

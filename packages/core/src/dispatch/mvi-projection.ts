@@ -1003,6 +1003,7 @@ function projectHandoffRead(root: Record<string, unknown>) {
 
 /** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
 function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed: string[]) {
+  if (isRecord(root['worktreeRecovery'])) paths.push('/worktreeRecovery');
   const resume = root['resume'];
   if (isRecord(resume) && Array.isArray(resume['ready'])) {
     // Match ResumeSummary's ten IDs. open.ready and next carry the total and board command.
