@@ -3316,7 +3316,18 @@ describe('project anchors beyond recent sessions', () => {
               .map((state, i) => ({
                 number: 430 + i,
                 headRefOid: head,
-                commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state } } }] },
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        oid: head,
+                        statusCheckRollup: {
+                          contexts: { totalCount: 1, nodes: [{ context: 'test', state }] },
+                        },
+                      },
+                    },
+                  ],
+                },
               }))
               .reverse();
             Object.assign(payload.data.repository.pullRequests, {
@@ -3339,7 +3350,7 @@ describe('project anchors beyond recent sessions', () => {
             const before = await live();
             expect(gh).toHaveBeenCalledTimes(1);
             expect(gh.mock.calls[0]?.[0].join(' ')).toContain(
-              'commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}',
+              'commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100)',
             );
             expect(before.prCheck).toMatchObject({ savedQueue: 'matches', ci });
             expect(before.recheckCursor).toBeTruthy();
@@ -3368,10 +3379,72 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
+        it('T15776 separates merge policy and ignores superseded checks in a complete connection', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const job = (databaseId: number, conclusion: string, runNumber = 2, name = 'CI') => ({
+            databaseId,
+            name,
+            status: 'COMPLETED',
+            conclusion,
+            checkSuite: { workflowRun: { runNumber, workflow: { databaseId: 1 } } },
+          });
+          const gate = (state: string) => ({ context: 'cleo/merge-close', state });
+          const rows = [
+            [job(1, 'SUCCESS'), gate('PENDING')],
+            [job(2, 'SUCCESS'), gate('FAILURE')],
+            [job(4, 'SUCCESS'), job(3, 'CANCELLED')],
+            [job(5, 'FAILURE', 1, 'draft lint'), job(6, 'SUCCESS'), job(10, 'CANCELLED', 1)],
+            [job(7, 'SUCCESS'), job(8, 'FAILURE')],
+            [job(9, 'SUCCESS')],
+            [gate('SUCCESS')],
+          ];
+          const nodes = rows.map((checks, i) => ({
+            number: 430 + i,
+            headRefOid: head,
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    oid: head,
+                    statusCheckRollup: {
+                      contexts: { nodes: checks, totalCount: checks.length + Number(i === 5) },
+                    },
+                  },
+                },
+              ],
+            },
+          }));
+          Object.assign(payload.data.repository.pullRequests, { totalCount: nodes.length, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            const result = await live();
+            expect(result.prCheck).toMatchObject({
+              ci: {
+                passed: 4,
+                failed: [434],
+                pending: [],
+                unknown: [435, 436],
+                mergeClose: { 430: 'PENDING', 431: 'FAILURE', 436: 'SUCCESS' },
+              },
+            });
+            expect(gh).toHaveBeenCalledTimes(1);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
         it('T15776 never treats absent, malformed or wrong-head checks as passing', async () => {
           const train = await import('../../tasks/merge-train.js');
           const payload = JSON.parse(listing());
-          const ok = { commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } };
+          const ok = {
+            commit: {
+              oid: head,
+              statusCheckRollup: {
+                contexts: { totalCount: 1, nodes: [{ context: 'test', state: 'SUCCESS' }] },
+              },
+            },
+          };
           const commits = [
             null,
             { nodes: [] },
@@ -3379,7 +3452,18 @@ describe('project anchors beyond recent sessions', () => {
             { nodes: [{ commit: { ...ok.commit, oid: other } }] },
             { nodes: [{ commit: { oid: head, statusCheckRollup: null } }] },
             { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'invalid payload' } } }] },
-            { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'EXPECTED' } } }] },
+            {
+              nodes: [
+                {
+                  commit: {
+                    oid: head,
+                    statusCheckRollup: {
+                      contexts: { totalCount: 1, nodes: [{ context: 'test', state: 'EXPECTED' }] },
+                    },
+                  },
+                },
+              ],
+            },
           ];
           const nodes = commits.map((entry, i) => ({
             number: 430 + i,

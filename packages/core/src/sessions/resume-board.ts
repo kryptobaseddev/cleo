@@ -856,11 +856,13 @@ export async function prepareLeadCheckpoint(
 function checkSummaries(ci: ResumeLeadChecks) {
   return [
     ci,
+    ...(ci.mergeClose ? [{ ...ci, mergeClose: undefined, mergeCloseOmitted: true }] : []),
     {
       passed: ci.passed,
       failedCount: ci.failed.length,
       pendingCount: ci.pending.length,
       unknownCount: ci.unknown.length,
+      ...(ci.mergeClose && { mergeCloseOmitted: true }),
     },
   ];
 }
@@ -919,13 +921,16 @@ export async function readResumeLead(
       for (const ci of checkSummaries(live.ci)) {
         const expanded = { ...result, prCheck: { ...result.prCheck, ci } };
         if (Buffer.byteLength(JSON.stringify(expanded)) <= ceiling) return expanded;
-        const terse = {
-          ...expanded,
-          guidance: undefined,
-          roots: expanded.roots.map((row) => ({ ...row, title: undefined })),
-        };
-        if (Buffer.byteLength(JSON.stringify(terse)) <= ceiling) return terse;
       }
+      const counted = { ...result, prCheck: { ...result.prCheck, ci: { omitted: true } } };
+      if (Buffer.byteLength(JSON.stringify(counted)) <= ceiling) return counted;
+      const terse = {
+        ...counted,
+        guidance: undefined,
+        omittedFields: ['guidance', 'roots.title'],
+        roots: result.roots.map((row) => ({ ...row, title: undefined })),
+      };
+      if (Buffer.byteLength(JSON.stringify(terse)) <= ceiling) return terse;
     }
     return result;
   };
@@ -2468,7 +2473,7 @@ async function leadResumeView(
   }
   if (!live.ci) return view;
   const { budget: _, ...body } = view;
-  for (const ci of checkSummaries(live.ci)) {
+  for (const ci of [...checkSummaries(live.ci), { omitted: true as const }]) {
     const prs = { ...body.prs, ci };
     const full = fit({ ...body, prs });
     if (full) return full;

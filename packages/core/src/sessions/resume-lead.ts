@@ -637,10 +637,91 @@ async function readCheckpointSource(
 
 // A successful empty connection and an incomplete response must never be
 // confused. Query the count and the heads together, without bodies or cache.
+const checkRun = z.object({
+  name: nonblank,
+  databaseId: number,
+  status: nonblank,
+  conclusion: nonblank.nullable(),
+  checkSuite: z
+    .object({
+      workflowRun: z
+        .object({ runNumber: number, workflow: z.object({ databaseId: number }) })
+        .nullable(),
+    })
+    .nullable(),
+});
+const checkContexts = z
+  .object({
+    totalCount: z.number().int().nonnegative(),
+    nodes: z.array(
+      z.union([
+        checkRun,
+        z.object({
+          context: nonblank,
+          state: z.enum(['SUCCESS', 'FAILURE', 'ERROR', 'EXPECTED', 'PENDING']),
+        }),
+      ]),
+    ),
+  })
+  .refine((c) => c.nodes.length === c.totalCount);
+
+// A PR rollup includes merge policy and superseded attempts. Reduce only complete,
+// head-matched connections. The same job name in another workflow is independent.
+function latestChecks(contexts: z.infer<typeof checkContexts>, pr: number, ci: ResumeLeadChecks) {
+  const latest = new Map<string, z.infer<typeof checkRun>>();
+  const runs = new Map<number, number>();
+  const states: string[] = [];
+  for (const entry of contexts.nodes) {
+    const run = 'checkSuite' in entry && entry.checkSuite?.workflowRun;
+    if (run)
+      runs.set(
+        run.workflow.databaseId,
+        Math.max(runs.get(run.workflow.databaseId) ?? 0, run.runNumber),
+      );
+  }
+  for (const entry of contexts.nodes) {
+    if ('context' in entry) {
+      if (entry.context === 'cleo/merge-close') {
+        ci.mergeClose ??= {};
+        ci.mergeClose[pr] = entry.state;
+      } else states.push(entry.state);
+      continue;
+    }
+    const run = entry.checkSuite?.workflowRun;
+    if (run && runs.get(run.workflow.databaseId) !== run.runNumber) continue;
+    const key = JSON.stringify([run?.workflow.databaseId, entry.name]);
+    if ((latest.get(key)?.databaseId ?? 0) < entry.databaseId) latest.set(key, entry);
+  }
+  for (const job of latest.values()) {
+    states.push(job.status === 'COMPLETED' ? (job.conclusion ?? 'UNKNOWN') : 'PENDING');
+  }
+  if (
+    states.some((s) =>
+      [
+        'FAILURE',
+        'ERROR',
+        'CANCELLED',
+        'TIMED_OUT',
+        'ACTION_REQUIRED',
+        'STARTUP_FAILURE',
+        'STALE',
+      ].includes(s),
+    )
+  )
+    ci.failed.push(pr);
+  else if (states.some((s) => s === 'PENDING' || s === 'EXPECTED')) ci.pending.push(pr);
+  else if (
+    states.includes('SUCCESS') &&
+    states.every((s) => ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(s))
+  )
+    ci.passed++;
+  else ci.unknown.push(pr);
+}
+
 const lastCommit = z.object({
   nodes: z.tuple([
     z.object({
-      commit: z.object({ oid: revision, statusCheckRollup: z.object({ state: z.string() }) }),
+      commit: z.object({ oid: revision, statusCheckRollup: z.object({ contexts: checkContexts }) }),
     }),
   ]),
 });
@@ -893,7 +974,7 @@ export async function readLeadPrHeads(
     const actions = ids.map((id) => `p${id}:pullRequest(number:${id}){number state}`).join(' ');
     const checks =
       includeHeads === 'withChecks'
-        ? ' commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}'
+        ? ' commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){totalCount nodes{... on CheckRun{databaseId name status conclusion checkSuite{workflowRun{runNumber workflow{databaseId}}}} ... on StatusContext{context state}}}}}}}'
         : '';
     const heads = includeHeads
       ? `pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid${checks}}}`
@@ -941,10 +1022,7 @@ export async function readLeadPrHeads(
     const ci: ResumeLeadChecks = { passed: 0, failed: [], pending: [], unknown: [] };
     for (const { number, headRefOid, commits } of nodes) {
       const commit = commits?.nodes[0].commit;
-      const state = commit?.oid === headRefOid ? commit.statusCheckRollup.state : undefined;
-      if (state === 'SUCCESS') ci.passed++;
-      else if (state === 'FAILURE' || state === 'ERROR') ci.failed.push(number);
-      else if (state === 'PENDING' || state === 'EXPECTED') ci.pending.push(number);
+      if (commit?.oid === headRefOid) latestChecks(commit.statusCheckRollup.contexts, number, ci);
       else ci.unknown.push(number);
     }
     return { id, nodes: headsOnly, states, ci };
