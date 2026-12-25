@@ -700,7 +700,15 @@ describe('AgentMbxClient RPC transport', () => {
     [{ identity: { state: 'unbound' } }, false],
     [{}, false],
   ] as const)('verifies mailbox release from RPC and CLI against the exact session %j', async (data, ok) => {
-    const { runner, rpc } = adapterFixture({ ok: true, data });
+    const { runner, rpc, call } = adapterFixture({ ok: true, data });
+    const claim = { identity: { name: 'worker', state: 'bound' } };
+    call.mockResolvedValueOnce({ ok: true, data: claim });
+    runner.mockResolvedValueOnce({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify(claim),
+    });
     runner.mockResolvedValue({
       missing: false,
       exitCode: 0,
@@ -709,11 +717,12 @@ describe('AgentMbxClient RPC transport', () => {
     });
     for (const transport of [rpc, null]) {
       const client = createAgentMbxClient(runner, transport);
+      expect((await client.claim('worker', { cli: 'claude', session: 's1' })).ok).toBe(true);
       const result = await client.release({ cli: 'claude', session: 's1' }, 'worker');
       expect(result.ok).toBe(ok);
       if (!result.ok) expect(result.warning).toContain('mailbox release');
     }
-    expect(runner).toHaveBeenCalledTimes(1);
+    expect(runner).toHaveBeenCalledTimes(2);
   });
 
   it.each([
