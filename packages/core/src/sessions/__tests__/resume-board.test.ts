@@ -3380,6 +3380,19 @@ describe('project anchors beyond recent sessions', () => {
             expect(after.openPrHeads).toEqual(before.openPrHeads);
 
             // T15786: a crowded legacy checkpoint retains all five revisions.
+            const { registerBackgroundJob } = await import('../background-jobs.js');
+            const job = await registerBackgroundJob(
+              root,
+              {
+                sessionId: 'lead',
+                target: 'T9001',
+                command: 'watch',
+                purpose: 'CI',
+                restartHint: 'watch 430',
+              },
+              { bootAtMs: () => 0, isAlive: () => false },
+            );
+            note('T9003', stamp + 'STOP until independently verified.');
             const action = 'Next #430 after 2 reviews.';
             continuation({ savedNextAction: action });
             const dense = () => computeLeadContinuity(root, { mbx: false, prs: true });
@@ -3393,6 +3406,18 @@ describe('project anchors beyond recent sessions', () => {
             const crowded = await dense();
             expect(crowded?.savedNextAction).toBe(padded);
             expect(crowded?.holds).toEqual(baseline.holds);
+            expect(crowded?.holds).toContainEqual(
+              expect.objectContaining({
+                taskId: 'T9003',
+                text: 'STOP until independently verified.',
+                at: '2026-12-22T04:32:01.000Z',
+              }),
+            );
+            expect(crowded?.harnessJobs).toEqual(baseline.harnessJobs);
+            expect(crowded?.harnessJobs?.items).toMatchObject([
+              { id: job.id, target: 'T9001', status: 'gone', needsRearm: true },
+            ]);
+            expect(crowded?.prs.heads).toHaveLength(5);
             expect(crowded?.prs.heads).toEqual(after.openPrHeads);
             expect(crowded?.transferAuthorized).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(crowded))).toBeLessThanOrEqual(8192);
