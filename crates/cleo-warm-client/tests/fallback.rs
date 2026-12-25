@@ -20,17 +20,78 @@ use std::thread::JoinHandle;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+fn warm_socket_key(socket_path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(socket_path.to_string_lossy().as_bytes());
+    let mut hash12 = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash12, "{byte:02x}");
+    }
+    hash12
+}
+
+/// Derive the hash-shortened warm socket path matching `@cleocode/paths` and `cleo-warm` (T15741).
+fn derive_warm_socket(cleo_home: &Path) -> PathBuf {
+    derive_warm_socket_with_xdg(cleo_home, std::env::var("XDG_RUNTIME_DIR").ok().as_deref())
+}
+
+fn derive_warm_socket_with_xdg(cleo_home: &Path, xdg_runtime_dir: Option<&str>) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let raw = cleo_home.to_string_lossy();
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches(['/', '\\'])
+    } else {
+        raw.as_ref()
+    };
+    let normalized = if trimmed.is_empty() {
+        raw.as_ref()
+    } else {
+        trimmed
+    };
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hash12 = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash12, "{byte:02x}");
+    }
+    if let Some(raw_xdg) = xdg_runtime_dir
+        && raw_xdg.starts_with('/')
+    {
+        let xdg = if raw_xdg.len() > 1 {
+            raw_xdg.trim_end_matches('/')
+        } else {
+            raw_xdg
+        };
+        let candidate = format!("{xdg}/cleo-w-{hash12}/warm.sock");
+        if candidate.len() < 64 {
+            return PathBuf::from(candidate);
+        }
+    }
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    let uid = unsafe { getuid() };
+    PathBuf::from(format!("/tmp/cleo-w-{uid}-{hash12}/warm.sock"))
+}
+
 /// A fresh CLEO home with a fake direct path beside it.
 struct Fixture {
     root: PathBuf,
+    home: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_home_suffix("home")
+    }
+
+    fn with_home_suffix(suffix: &str) -> Self {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("cwc-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("home/run")).unwrap();
+        let home = root.join(suffix);
+        std::fs::create_dir_all(home.join("run")).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::create_dir_all(root.join("pkg-bin")).unwrap();
         std::fs::write(root.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
@@ -41,12 +102,19 @@ impl Fixture {
         )
         .unwrap();
         std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(root.join("home/run/warm.token"), "token").unwrap();
-        Fixture { root }
+        let sock = derive_warm_socket(&home);
+        let token_name = format!("warm-{}.token", warm_socket_key(&sock));
+        std::fs::write(home.join("run").join(token_name), "token").unwrap();
+        if let Some(parent) = sock.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+            std::fs::create_dir_all(parent).unwrap();
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Fixture { root, home }
     }
 
     fn socket(&self) -> PathBuf {
-        self.root.join("home/run/warm.sock")
+        derive_warm_socket(&self.home)
     }
 
     /// Run `cleo-warm <args>` against this home (testing the warm-daemon path).
@@ -58,7 +126,7 @@ impl Fixture {
         );
         Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
             .args(args)
-            .env("CLEO_HOME", self.root.join("home"))
+            .env("CLEO_HOME", &self.home)
             .env("CLEO_WARM_DIRECT", self.root.join("pkg-bin"))
             .env("CLEO_WARM_FIRST_FRAME_MS", "200")
             .env("CLEO_WARM", "1")
@@ -93,6 +161,11 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if let Some(parent) = self.socket().parent() {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(parent);
+            let _ = std::fs::remove_file(parent);
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -733,4 +806,188 @@ fn native_show_falls_back_on_env_overrides_worktrees_tombstone_invalid_root_and_
         "project with cleo.db.restoring must fall back to Node"
     );
     assert!(!restoring.join(".cleo/cleo.db-shm").exists());
+}
+
+#[test]
+fn long_cleo_home_engages_warm_path_under_64_bytes() {
+    let f = Fixture::with_home_suffix(
+        "Library/Application Support/cleo-very-long-nested-sandbox-directory-exceeding-103-bytes/home",
+    );
+    let legacy_len = f.home.join("run/warm.sock").as_os_str().len();
+    assert!(
+        legacy_len > 103,
+        "test fixture legacy socket path must exceed macOS 103-byte limit (got {legacy_len})"
+    );
+    let sock = f.socket();
+    assert!(
+        sock.as_os_str().len() < 64,
+        "hash-shortened warm socket must stay under 64 bytes (got {} for {})",
+        sock.as_os_str().len(),
+        sock.display()
+    );
+    let mut reply = frame(1, b"{\"warm\":true}\n");
+    reply.extend_from_slice(&frame(3, b"0"));
+    let daemon = f.daemon(Some(reply));
+    let out = f.run(&["show", "T1"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"warm\":true}\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let _ = daemon.join().unwrap();
+}
+
+#[test]
+fn unusable_socket_dir_reports_reason_once_on_stderr_and_falls_back() {
+    let f = Fixture::new();
+    let sock = f.socket();
+    let parent = sock.parent().unwrap();
+    std::fs::remove_dir_all(parent).unwrap();
+    std::os::unix::fs::symlink(f.root.join("bin"), parent).unwrap();
+
+    let out = f.run(&["show", "T1"]);
+    assert_direct(&out, &f.root.join("pkg-bin/cleo.js"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("[cleo] warm socket unavailable").count(),
+        1,
+        "expected exactly one stderr warning, got: {stderr:?}"
+    );
+    assert!(stderr.contains("not a regular directory"), "{stderr}");
+}
+
+#[test]
+fn loose_mode_socket_dir_refuses_without_connecting_or_sending_token() {
+    let f = Fixture::new();
+    let sock = f.socket();
+    let parent = sock.parent().unwrap();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let out = f.run(&["show", "T1"]);
+    assert_direct(&out, &f.root.join("pkg-bin/cleo.js"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("[cleo] warm socket unavailable").count(),
+        1,
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("0700"), "{stderr}");
+    // No connection may ever have been accepted (no token or env sent).
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "client must never connect to a socket inside a 0777 directory"
+    );
+}
+
+#[test]
+fn missing_socket_dir_allows_autostart_and_missing_xdg_base_reports_unusable() {
+    let f = Fixture::new();
+    let sock = f.socket();
+    let parent = sock.parent().unwrap();
+    // 1. Missing socket dir under valid /tmp base: treated as not-running (allows guarded autostart, no error).
+    std::fs::remove_dir_all(parent).unwrap();
+    let out = f.run(&["show", "T1"]);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "direct {} show T1\nCLEO_WARM=1\n",
+            f.root.join("pkg-bin/cleo.js").display()
+        )
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+
+    // 2. Missing XDG_RUNTIME_DIR base (/nope/1000): reported once on stderr, no autostart (CLEO_WARM=0).
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let xdg_out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+        .args(["show", "T1"])
+        .env("CLEO_HOME", &f.home)
+        .env("XDG_RUNTIME_DIR", "/nope/1000")
+        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+        .env("CLEO_WARM_FIRST_FRAME_MS", "200")
+        .env("CLEO_WARM", "1")
+        .env("CLEO_NATIVE", "0")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert_direct(&xdg_out, &f.root.join("pkg-bin/cleo.js"));
+    let stderr = String::from_utf8_lossy(&xdg_out.stderr);
+    assert_eq!(
+        stderr.matches("[cleo] warm socket unavailable").count(),
+        1,
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("/nope/1000"), "{stderr}");
+}
+
+#[test]
+fn xdg_runtime_dir_uses_per_socket_token_file() {
+    let f = Fixture::new();
+    let xdg = std::env::temp_dir().join(format!(
+        "cx-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&xdg);
+    // Use a short /tmp path so `<xdg>/cleo-w-<hash12>/warm.sock` stays under 64 bytes on macOS too.
+    let short_xdg = PathBuf::from(format!("/tmp/cx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&short_xdg);
+    std::fs::create_dir_all(&short_xdg).unwrap();
+    std::fs::set_permissions(&short_xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let xdg_sock = derive_warm_socket_with_xdg(&f.home, short_xdg.to_str());
+    assert!(
+        xdg_sock.starts_with(&short_xdg),
+        "got {}",
+        xdg_sock.display()
+    );
+    assert_ne!(xdg_sock, f.socket());
+    let xdg_parent = xdg_sock.parent().unwrap();
+    std::fs::create_dir_all(xdg_parent).unwrap();
+    std::fs::set_permissions(xdg_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let xdg_token_name = format!("warm-{}.token", warm_socket_key(&xdg_sock));
+    std::fs::write(f.home.join("run").join(xdg_token_name), "xdg-token").unwrap();
+
+    let listener = UnixListener::bind(&xdg_sock).unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut reply = frame(1, b"{\"xdg\":true}\n");
+        reply.extend_from_slice(&frame(3, b"0"));
+        stream.write_all(&reply).unwrap();
+        line
+    });
+
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+        .args(["show", "T1"])
+        .env("CLEO_HOME", &f.home)
+        .env("XDG_RUNTIME_DIR", &short_xdg)
+        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+        .env("CLEO_WARM_FIRST_FRAME_MS", "500")
+        .env("CLEO_WARM", "1")
+        .env("CLEO_NATIVE", "0")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"xdg\":true}\n");
+    let req: serde_json::Value = serde_json::from_str(&handle.join().unwrap()).unwrap();
+    assert_eq!(req["token"], "xdg-token");
+    let _ = std::fs::remove_dir_all(&short_xdg);
+    let _ = std::fs::remove_dir_all(&xdg);
 }

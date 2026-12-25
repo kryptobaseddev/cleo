@@ -530,7 +530,115 @@ describe('T15592 local active Orca evidence', () => {
     });
   });
 
-  it('keeps released finished workers visible, newest first and bounded', async () => {
+  it('excludes an absent retired dispatch in the same runtime, never a listed one', async () => {
+    records.mockResolvedValue([{ ...record(), retiredAt: 'then' }]);
+    const cursor = cursorOf(await read(page()));
+    expect(await read(page(row()), cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    expect(await read(page(row()))).toMatchObject({
+      data: { reconciliation: { retired: ['ctx_one'] }, workers: [{ binding: 'retired' }] },
+    });
+  });
+
+  it('acknowledges an exact live retry only for this roster without proving predecessor exit', async () => {
+    const previous = record(root, 'ctx_old');
+    const current = record();
+    const first = {
+      ...previous,
+      recordId: 'old',
+      instanceId: 'first',
+      retiredAt: 'then',
+      execution: {
+        ...previous.execution,
+        launch: { ...previous.execution.launch, instanceId: 'first' },
+        context: { runtimeId: 'old-runtime' },
+        orcaTaskId: 'task_one',
+        resourceState: 'stopped',
+        state: 'failed',
+        promptDigest: 'digest',
+      },
+    };
+    const retry = {
+      ...current,
+      execution: {
+        ...current.execution,
+        retryOf: 'ctx_old',
+        promptDigest: 'digest',
+        startBinding: { retryOf: 'ctx_old', runId: 'run_one', orcaTaskId: 'task_one' },
+      },
+    };
+    const live = row();
+    live.projection.liveness.verdict = 'live';
+    const snapshot = page(live);
+    records.mockResolvedValue([first, retry]);
+    const pending = await read(snapshot);
+    expect(pending).toMatchObject({
+      data: {
+        coverage: 'partial',
+        gaps: ['prior-runtime-unreleased'],
+        recheckCursor: null,
+        reconciliation: {
+          unverifiable: ['ctx_old'],
+          superseded: [{ dispatchId: 'ctx_old', retry: 'ctx_one', exit: 'unknown' }],
+        },
+        reviewRetries: { mcp: 'cleo_session_board', params: { workers: true } },
+      },
+    });
+    const token = /--cursor (ack-retries\.[\w-]{43})"/.exec(JSON.stringify(pending))?.[1];
+    if (!token) throw Error('Expected a source-bound retry review');
+    expect(pending).toMatchObject({ data: { reviewRetries: { params: { cursor: token } } } });
+    const reviewed = await read(snapshot, token);
+    const cursor = cursorOf(reviewed);
+    expect(reviewed).toMatchObject({
+      data: {
+        retriesAcknowledged: true,
+        reconciliation: {
+          unverifiable: ['ctx_old'],
+          superseded: [{ dispatchId: 'ctx_old', retry: 'ctx_one', exit: 'unknown' }],
+          finished: [],
+        },
+      },
+    });
+    expect(await read(snapshot, cursor)).toMatchObject({ data: { unchanged: true } });
+    expect(await read(snapshot)).toEqual(pending);
+    const stale = { error: { code: 'E_CURSOR_STALE' } };
+    expect(await read(page(row()), token)).toMatchObject(stale);
+    expect(await read('orca-unavailable', token)).toMatchObject(stale);
+    expect(await read(page(live, row('ctx_extra')), token)).toMatchObject(stale);
+    const runs = [{ taskId: 'T4424' }];
+    localRuns.mockResolvedValue({ summary: { active: 1 }, runs, reusable: true, digest: 'later' });
+    expect(await read(snapshot, token)).toMatchObject(stale);
+    expect(await read(snapshot, cursor)).toMatchObject(stale);
+    const fresh = await read(snapshot);
+    const review = /--cursor (ack-retries\.[\w-]{43})"/.exec(JSON.stringify(fresh))?.[1];
+    if (!review) throw Error('Missing retry review for the new governed attempt');
+    expect(await read(snapshot, review)).toMatchObject({
+      data: { retriesAcknowledged: true, governed: { runs } },
+    });
+    localRuns.mockReset();
+    records.mockResolvedValue([{ ...first, retiredAt: 'later' }, retry]);
+    expect(await read(snapshot, token)).toMatchObject(stale);
+    expect(await read(snapshot, cursor)).toMatchObject(stale);
+    for (const saved of [
+      [first],
+      [previous, retry],
+      [first, retry, retry],
+      [first, { ...retry, execution: { ...retry.execution, promptDigest: 'different' } }],
+      [first, { ...retry, execution: { ...retry.execution, startBinding: undefined } }],
+      [first, { ...retry, execution: { ...retry.execution, runId: 'different' } }],
+      [{ ...first, execution: { ...first.execution, resourceState: 'running' } }, retry],
+    ]) {
+      records.mockResolvedValue(saved);
+      expect(JSON.stringify(await read(snapshot))).not.toContain('reviewRetries');
+      expect(await read(snapshot, token)).toMatchObject(stale);
+      expect(await read(snapshot, cursor)).toMatchObject(stale);
+    }
+  });
+
+  it('keeps released finished workers visible, newest first and bounded', async ({
+    onTestFinished,
+  }) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-24T05:00:00.000Z'));
+    onTestFinished(() => clock.mockRestore());
     const released = (i: number, runtimeId = 'local-1') => {
       const dispatchId = 'ctx_' + i;
       const saved = { ...record(root, dispatchId, 'T' + i), recordId: 'record-' + i };
@@ -603,6 +711,16 @@ describe('T15592 local active Orca evidence', () => {
       return match[1];
     }
     const token = next(first);
+    expect(first).toMatchObject({
+      data: {
+        reconciliation: {
+          finishedOmitted: {
+            mcp: 'cleo_session_board',
+            params: { workers: true, cursor: token },
+          },
+        },
+      },
+    });
     records.mockResolvedValue([...saved].reverse());
     const second = await read(page(), token);
     expect(second).toMatchObject({
@@ -625,6 +743,26 @@ describe('T15592 local active Orca evidence', () => {
     // Even a change outside the first two pages invalidates the continuation.
     records.mockResolvedValue(saved.slice(1));
     expect(await read(page(), token)).toMatchObject(stale);
+    // The 11th release is at 04:21. Keep it in scope through the exact 24h boundary.
+    records.mockResolvedValue(saved);
+    const boundary = Date.parse('2026-12-25T04:21:00.000Z');
+    clock.mockReturnValue(boundary);
+    expect(await read(page())).toMatchObject({ data: { gaps: ['releases-omitted'] } });
+    clock.mockReturnValue(boundary + 1);
+    const mature = await read(page());
+    const again = cursorOf(mature);
+    expect(mature).toMatchObject({
+      data: { reconciliation: { finishedOmitted: { count: 12, historicalOnly: true } } },
+    });
+    expect(await read(page(), again)).toMatchObject({ data: { unchanged: true } });
+    expect(await read(page(), next(mature))).toMatchObject({ data: { section: 'released' } });
+    records.mockResolvedValue(saved.slice(1));
+    expect(await read(page(), again)).toMatchObject(stale);
+    clock.mockReturnValue(boundary + 100_000_000);
+    const damaged = released(0);
+    damaged.resourceRelease.releasedAt = '';
+    records.mockResolvedValue([damaged, ...saved.slice(1)]);
+    expect(await read(page())).toMatchObject({ data: { gaps: ['releases-omitted'] } });
   });
 
   it('never hides a released worker without a report or calls that coverage complete', async () => {

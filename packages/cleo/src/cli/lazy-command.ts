@@ -21,7 +21,13 @@
  */
 
 import type { ArgsDef, CommandContext, CommandDef, ParsedArgs, Resolvable } from 'citty';
-import { assertKnownFlags, extractPositionalFlags, UnknownFlagError } from './lib/strict-args.js';
+import {
+  assertKnownFlags,
+  assertNoPositionals,
+  extractPositionalFlags,
+  UnexpectedArgumentError,
+  UnknownFlagError,
+} from './lib/strict-args.js';
 
 /** Resolve Citty's supported value, promise, and factory command declarations. */
 async function resolveCommandValue<T>(value: Resolvable<T> | undefined): Promise<T | undefined> {
@@ -59,7 +65,37 @@ async function validateCommandPath(
     );
   } else {
     assertKnownFlags(rawArgs, schema, label, { argv, offset });
+    // T15764: a command declared with `rejectPositionals` refuses a stray word.
+    assertNoPositionals(command, rawArgs, schema, label);
   }
+}
+
+/** The preflight of each lazy wrapper, for {@link preflightCommand}. */
+const PREFLIGHTS = new WeakMap<CommandDef, (rawArgs: string[]) => Promise<void>>();
+
+/**
+ * Run the argument preflight of the command `rawArgs` names, before the CLI's
+ * startup bookkeeping (T15764): a refused invocation exits here, before the
+ * project encounter, device heartbeat, presence refresh or auto-sync run. A
+ * failure other than a refusal is left for the command's own dispatch to
+ * report, as before. Commands that are not lazy wrappers are not checked.
+ *
+ * @param subCommands - The root command's subcommand map (lazy wrappers).
+ * @param rawArgs - argv after `cleo`, as citty receives it.
+ *
+ * @task T15764
+ */
+export async function preflightCommand(
+  subCommands: Readonly<Record<string, CommandDef>>,
+  rawArgs: readonly string[],
+): Promise<void> {
+  // Citty's dispatch rule: the first non-flag token selects the command.
+  const index = rawArgs.findIndex((argument) => !argument.startsWith('-'));
+  const name = rawArgs[index];
+  const wrapper =
+    name !== undefined && Object.hasOwn(subCommands, name) ? subCommands[name] : undefined;
+  const preflight = wrapper ? PREFLIGHTS.get(wrapper) : undefined;
+  if (preflight) await preflight(rawArgs.slice(index + 1));
 }
 
 /**
@@ -90,6 +126,55 @@ async function installRetiredHostGuard(): Promise<void> {
   installRetiredHostFetchGuard();
 }
 
+/** An argument refusal the preflight renders (T12139, T15764). */
+type ArgumentRefusal = UnknownFlagError | UnexpectedArgumentError;
+
+/**
+ * The argument refusal for `rawArgs` on `command`, or `undefined` when they
+ * pass. Any other failure (a child module that does not load) is thrown.
+ */
+async function findRefusal(
+  command: CommandDef,
+  rawArgs: string[],
+  label: string,
+): Promise<ArgumentRefusal | undefined> {
+  try {
+    await validateCommandPath(command, rawArgs, label, [label, ...rawArgs], 1);
+    return undefined;
+  } catch (err) {
+    if (err instanceof UnknownFlagError || err instanceof UnexpectedArgumentError) return err;
+    throw err;
+  }
+}
+
+/** Render an argument refusal as the LAFS error envelope and exit 6. */
+async function refuse(err: ArgumentRefusal): Promise<never> {
+  // Render through the same path `docs` has used since T10359, so the
+  // error contract is identical whichever command produced it. The
+  // renderer is imported dynamically: this branch is the error path,
+  // and `lazy-command.ts` is on the hot startup path for EVERY
+  // invocation — an eager import would charge the renderer's load cost
+  // to the 99.9% of calls that pass valid flags.
+  const { cliError } = await import('./renderers/index.js');
+  const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
+  cliError(err.message, ExitCode.VALIDATION_ERROR, {
+    name: err.code,
+    fix: err.fix,
+    // `knownFlags` is the command's full accepted surface — the
+    // did-you-mean suggestions alone do not tell a caller what IS
+    // valid, only what is close to what they typed. A stray positional
+    // (T15764) lists the commands to run instead.
+    alternatives:
+      err instanceof UnknownFlagError
+        ? err.knownFlags.map((f) => ({
+            action: `${err.command} ${f}`,
+            command: `cleo ${err.command} ${f}`,
+          }))
+        : err.instead.map((command) => ({ action: command, command })),
+  });
+  process.exit(ExitCode.VALIDATION_ERROR);
+}
+
 /**
  * Build a lazy wrapper around a command loader.
  *
@@ -111,36 +196,11 @@ export function lazyCommand(
   };
 
   const validate = async (cmd: CommandDef, rawArgs: string[]): Promise<void> => {
-    try {
-      await validateCommandPath(cmd, rawArgs, meta.name, [meta.name, ...rawArgs], 1);
-    } catch (err) {
-      if (err instanceof UnknownFlagError) {
-        // Render through the same path `docs` has used since T10359, so the
-        // error contract is identical whichever command produced it. The
-        // renderer is imported dynamically: this branch is the error path,
-        // and `lazy-command.ts` is on the hot startup path for EVERY
-        // invocation — an eager import would charge the renderer's load cost
-        // to the 99.9% of calls that pass valid flags.
-        const { cliError } = await import('./renderers/index.js');
-        const { ExitCode } = await import('@cleocode/contracts/exit-codes.js');
-        cliError(err.message, ExitCode.VALIDATION_ERROR, {
-          name: err.code,
-          fix: err.fix,
-          // `knownFlags` is the command's full accepted surface — the
-          // did-you-mean suggestions alone do not tell a caller what IS
-          // valid, only what is close to what they typed.
-          alternatives: err.knownFlags.map((f) => ({
-            action: `${err.command} ${f}`,
-            command: `cleo ${err.command} ${f}`,
-          })),
-        });
-        process.exit(ExitCode.VALIDATION_ERROR);
-      }
-      throw err;
-    }
+    const refusal = await findRefusal(cmd, rawArgs, meta.name);
+    if (refusal) await refuse(refusal);
   };
 
-  return {
+  const wrapper: CommandDef = {
     meta,
     args: async () => {
       const cmd = await load();
@@ -172,4 +232,15 @@ export function lazyCommand(
       }
     },
   };
+  PREFLIGHTS.set(wrapper, async (rawArgs) => {
+    let refusal: ArgumentRefusal | undefined;
+    try {
+      refusal = await findRefusal(await load(), rawArgs, meta.name);
+    } catch {
+      // Not a refusal (a module that does not load): the dispatch reports it.
+      return;
+    }
+    if (refusal) await refuse(refusal);
+  });
+  return wrapper;
 }

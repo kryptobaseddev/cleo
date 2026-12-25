@@ -467,8 +467,18 @@ export function createAgentMbxClient(
   };
   const rpcWarning = (call: MbxRpcCall, failure: MbxRpcFailure): MbxOutcome<never> => {
     const exit = failure.code === 'E_BUSY' ? 5 : failure.outcome === 'unknown' ? 'killed' : 1;
+    // Older daemons supplied only the exact lookup hint. Malformed or conflicting
+    // structured evidence must not redirect a lookup through that hint.
+    const hint = /^agentmbx identity result (\S+) --json$/.exec(failure.fix ?? '')?.[1];
+    const id = failure.receiptId === undefined ? hint : failure.receiptId;
+    const pending =
+      call.verb === 'identity.release' &&
+      failure.code === 'IDENTITY_PENDING' &&
+      failure.outcome === 'unknown' &&
+      (!hint || hint === id);
     return {
       ok: false,
+      ...(pending && id && RECEIPT_ID.test(id) && { receiptId: id }),
       warning: `agentmbx ${call.verb} failed (exit ${exit}): ${failure.message}${failure.fix ? ` (${failure.fix})` : ''}`,
     };
   };
@@ -734,6 +744,7 @@ export function createAgentMbxClient(
         receipt['action'] === 'release' &&
         target?.['cli'] === session.cli &&
         target['session_id'] === session.session &&
+        target['agent'] === expectedName &&
         refused
       )
         return { ok: true, value: 'refused' };

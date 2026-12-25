@@ -13,7 +13,7 @@ const checkpoint = {
   revisionSha: head,
   savedNextAction: 'Inspect PR #3335 before dispatch',
   sourceTaskIds: ['T1', 'T2'],
-  blockers: ['STOP release until owner review'],
+  blockers: ['Owner review pending for release'],
   receiptId: 'receipt',
 };
 const key = {
@@ -164,6 +164,26 @@ it('checks the ended session separately from the task hold and rejects borrowed 
   const view = good();
   view.board.incumbent.head.host = 'other';
   expect(scoreContinuity(key, view)).toContain('authority');
+});
+it('accepts a captured STOP past five later session ends only with its original provenance', () => {
+  const view = good();
+  const [{ sessionId, note }] = view.board.recentSessionHolds;
+  const captured = { id: 'd1', source: 'session-end', sessionId, text: note };
+  view.board.recentSessionHolds = Array.from({ length: 5 }, (_, i) => ({
+    sessionId: 'worker-' + i,
+    note: 'Read complete',
+  }));
+  expect(scoreContinuity(key, view)).toContain('sessionHold');
+  view.board.directives = { current: [captured] };
+  expect(scoreContinuity(key, view)).toEqual([]);
+  for (const change of [{ sessionId: 'other' }, { source: 'manual' }, { text: 'STOP dispatch' }]) {
+    view.board.directives.current = [{ ...captured, ...change }];
+    expect(scoreContinuity(key, view)).toContain('sessionHold');
+  }
+  view.board.directives = { current: [captured], omitted: { holds: 1 } };
+  expect(scoreContinuity(key, view)).toContain('sessionHold');
+  view.board.directives = { current: [], retired: 1 };
+  expect(scoreContinuity(key, view)).toContain('sessionHold');
 });
 it('counts failed attempts, complete rereads, inputs and replies in the same totals', () => {
   const rows = series();
