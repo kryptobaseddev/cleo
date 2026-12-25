@@ -287,6 +287,9 @@ export const doctorCommand = defineCommand({
     // T15350 — macOS Spotlight indexing audit across high-churn CLEO/agent/dev paths (read-only).
     // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
     spotlight: async () => (await import('./doctor-spotlight.js')).doctorSpotlightCommand,
+    // T15780 — workers in flight at the last unclean stop with SHA, heartbeat, failure kind, outcome.
+    // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
+    workers: async () => (await import('./doctor-workers.js')).doctorWorkersCommand,
     // T13124 — the heavy-command hook per agent harness in use (+ --fix installs it)
     'goal-runtime': doctorGoalRuntimeCommand,
     // T14980 — the host's one AgentMBX install + agentmbx doctor --json (read-only)

@@ -98,8 +98,16 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   sessionId: string | null;
   /** ISO time the worker was spawned. */
   startedAt: string;
+  /** ISO time of the worker's last recorded heartbeat. */
+  lastHeartbeat?: string;
   /** ISO time of observed exit or atomic retirement of a resource-free Orca predecessor. */
   stoppedAt: string | null;
+  /** Last commit SHA explicitly reported by the worker, when recorded. */
+  lastReportedSha?: string | null;
+  /** Recorded exit status when a local worker closed via `markWorkerExited` or sweep. */
+  exitStatus?: WorkerExitStatus;
+  /** Recorded failure/exit reason when supplied on close. */
+  exitReason?: string | null;
   /** External execution custody; a nullable PID never settles this attempt. */
   execution?: OrcaAttempt;
   /** Canonical report settlement, independent of acceptance and resource release. */
@@ -109,7 +117,14 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
 /** Input for {@link recordWorker}: a {@link WorkerRecord} before it is stored. */
 export type NewWorkerRecord = Omit<
   WorkerRecord,
-  'recordId' | 'startedAt' | 'stoppedAt' | 'report' | keyof OrcaWorkerSettlement
+  | 'recordId'
+  | 'startedAt'
+  | 'lastHeartbeat'
+  | 'stoppedAt'
+  | 'report'
+  | 'exitStatus'
+  | 'exitReason'
+  | keyof OrcaWorkerSettlement
 >;
 
 /** Metadata keys stored in `agent_instances.metadata_json` for a worker. */
@@ -122,6 +137,9 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   pgid: number | null;
   worktree: string;
   leadMailbox?: string | null;
+  lastReportedSha?: string | null;
+  exitStatus?: WorkerExitStatus;
+  exitReason?: string | null;
   execution?: OrcaAttempt;
   report?: OrcaWorkerReport;
 }
@@ -204,7 +222,11 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     leadMailbox: meta.leadMailbox ?? null,
     sessionId: row.sessionId,
     startedAt: row.startedAt,
+    lastHeartbeat: row.lastHeartbeat,
     stoppedAt: row.stoppedAt,
+    ...(meta.lastReportedSha !== undefined ? { lastReportedSha: meta.lastReportedSha } : {}),
+    ...(meta.exitStatus !== undefined ? { exitStatus: meta.exitStatus } : {}),
+    ...(meta.exitReason !== undefined ? { exitReason: meta.exitReason } : {}),
     ...(meta.execution ? { execution: meta.execution } : {}),
     ...(meta.report ? { report: meta.report } : {}),
     ...orcaWorkerSettlementSchema.parse(meta),
@@ -253,6 +275,7 @@ export async function recordWorker(
     pgid: worker.pgid,
     worktree: worker.worktree,
     leadMailbox: worker.leadMailbox,
+    ...(worker.lastReportedSha !== undefined ? { lastReportedSha: worker.lastReportedSha } : {}),
     ...(worker.execution ? { execution: orcaAttemptSchema.parse(worker.execution) } : {}),
   };
   if (
@@ -522,14 +545,17 @@ export async function updateWorkerExecution(
     // @sync-invariant none:local-only stale external custody updates cannot overwrite a newer observation
     throw new Error('Worker execution changed; reload the exact record before recovery.');
   }
-  // A start never sent to Orca is recorded and retired in this one write, so no
+  // A start never sent to Orca is recorded and retired in this same write, so no
   // interruption can leave it holding custody.
   const retire = isUnlaunchedRefusal(next) && row.stoppedAt === null;
-  const stoppedAt = retire ? new Date().toISOString() : row.stoppedAt;
+  const now = new Date().toISOString();
+  const stoppedAt = retire ? now : row.stoppedAt;
+  const lastHeartbeat = next.observedAt || now;
   const result = db
     .update(tasksAgentInstances)
     .set({
       metadataJson: JSON.stringify({ ...meta, execution: next }),
+      lastHeartbeat,
       ...(retire ? { stoppedAt, status: 'stopped' } : {}),
     })
     .where(
@@ -546,7 +572,7 @@ export async function updateWorkerExecution(
     // @sync-invariant none:local-only only one caller may reserve an external execution mutation
     throw new Error('Worker execution reservation lost; no new operation is authorized.');
   }
-  return toWorkerRecord({ ...row, stoppedAt }, { ...meta, execution: next });
+  return toWorkerRecord({ ...row, stoppedAt, lastHeartbeat }, { ...meta, execution: next });
 }
 
 /**
@@ -966,14 +992,130 @@ export async function listWorkerRecords(
 }
 
 /**
+ * Refresh `last_heartbeat` (and optionally `lastReportedSha`) on every open
+ * worker record belonging to `sessionId` (T15780).
+ *
+ * @param sessionId - Worker CLEO session ID.
+ * @param cwd - Project root.
+ * @param options - Optional clock override and reported commit SHA (7-40 hex chars).
+ * @returns Number of open worker records updated.
+ * @task T15780
+ */
+export async function touchWorkerHeartbeat(
+  sessionId: string,
+  cwd?: string,
+  options: { now?: string; lastReportedSha?: string | null } = {},
+): Promise<number> {
+  const db = await getDb(cwd);
+  const now = options.now ?? new Date().toISOString();
+  const sha =
+    typeof options.lastReportedSha === 'string' && /^[0-9a-f]{7,40}$/i.test(options.lastReportedSha)
+      ? options.lastReportedSha.toLowerCase()
+      : undefined;
+  if (sha === undefined) {
+    const updated = db
+      .update(tasksAgentInstances)
+      .set({ lastHeartbeat: now })
+      .where(
+        and(
+          eq(tasksAgentInstances.sessionId, sessionId),
+          eq(tasksAgentInstances.agentType, 'executor'),
+          isNull(tasksAgentInstances.stoppedAt),
+        ),
+      )
+      .run();
+    return Number(updated.changes);
+  }
+  const rows = db
+    .select()
+    .from(tasksAgentInstances)
+    .where(
+      and(
+        eq(tasksAgentInstances.sessionId, sessionId),
+        eq(tasksAgentInstances.agentType, 'executor'),
+        isNull(tasksAgentInstances.stoppedAt),
+      ),
+    )
+    .all();
+  let count = 0;
+  for (const row of rows) {
+    let meta: WorkerMetadata | null;
+    try {
+      meta = parseWorkerMetadata(row);
+    } catch {
+      continue;
+    }
+    if (!meta) continue;
+    const res = db
+      .update(tasksAgentInstances)
+      .set({
+        lastHeartbeat: now,
+        metadataJson: JSON.stringify({ ...meta, lastReportedSha: sha }),
+      })
+      .where(
+        and(
+          eq(tasksAgentInstances.id, row.id),
+          eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
+          isNull(tasksAgentInstances.stoppedAt),
+        ),
+      )
+      .run();
+    count += Number(res.changes);
+  }
+  return count;
+}
+
+/**
  * Close a worker record exactly once: set `stopped` and `stopped_at` only
  * while `stopped_at` is unset, so of several concurrent callers one wins.
  *
  * @returns The stop time this call recorded, or null when already closed.
  */
-async function claimWorkerStop(recordId: string, cwd: string): Promise<string | null> {
+async function claimWorkerStop(
+  recordId: string,
+  cwd: string,
+  details?: {
+    exitStatus?: WorkerExitStatus;
+    exitReason?: string | null;
+    lastReportedSha?: string | null;
+  },
+): Promise<string | null> {
   const db = await getDb(cwd);
   const now = new Date().toISOString();
+  if (
+    details?.exitStatus !== undefined ||
+    details?.exitReason !== undefined ||
+    details?.lastReportedSha !== undefined
+  ) {
+    const row = db
+      .select()
+      .from(tasksAgentInstances)
+      .where(and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt)))
+      .get();
+    if (!row) return null;
+    let meta: WorkerMetadata | null = null;
+    try {
+      meta = parseWorkerMetadata(row);
+    } catch {
+      meta = null;
+    }
+    const nextMeta = meta
+      ? JSON.stringify({
+          ...meta,
+          ...(details.exitStatus !== undefined ? { exitStatus: details.exitStatus } : {}),
+          ...(details.exitReason !== undefined ? { exitReason: details.exitReason } : {}),
+          ...(details.lastReportedSha !== undefined
+            ? { lastReportedSha: details.lastReportedSha }
+            : {}),
+        })
+      : (row.metadataJson ?? '{}');
+    const result = await db
+      .update(tasksAgentInstances)
+      .set({ status: 'stopped', stoppedAt: now, metadataJson: nextMeta })
+      .where(and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt)))
+      .run();
+    return Number(result.changes) > 0 ? now : null;
+  }
   const result = await db
     .update(tasksAgentInstances)
     .set({ status: 'stopped', stoppedAt: now })
@@ -1128,14 +1270,15 @@ async function closeWorker(
   cwd: string,
   workerGone: boolean,
 ): Promise<WorkerRecord | null> {
-  const stoppedAt = await claimWorkerStop(record.recordId, cwd);
+  const resolvedStatus = explicitStatus ?? (await deriveWorkerExitStatus(record.taskId, cwd));
+  const stoppedAt = await claimWorkerStop(record.recordId, cwd, { exitStatus: resolvedStatus });
   if (stoppedAt === null) return null;
-  await dispatchWorkerStop(record, stoppedAt, explicitStatus, cwd);
+  await dispatchWorkerStop(record, stoppedAt, resolvedStatus, cwd);
   if (workerGone && !record.execution) {
     const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
     await retireSpawnedWorkerSession(cwd, record.sessionId);
   }
-  return { ...record, stoppedAt };
+  return { ...record, stoppedAt, exitStatus: resolvedStatus };
 }
 
 /** Send the existing lifecycle hook after the relevant durable exit CAS wins. */

@@ -18,11 +18,12 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
-import { and, eq, gt, inArray, or } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, or } from 'drizzle-orm';
 import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import {
   bindCallerWorktreeIfFree,
   ensureAgentSession,
@@ -215,6 +216,23 @@ export async function heartbeatProjectSession(
   const activityTouched = await touchSessionActivity(sessionId, projectRoot, nowMs).catch(
     () => false,
   );
+  // T15780: keep open worker record heartbeats fresh alongside session activity
+  // without importing worker-records.js or zod on non-worker mutations (gate 39).
+  try {
+    const db = await getDb(projectRoot);
+    db.update(tasksAgentInstances)
+      .set({ lastHeartbeat: new Date(nowMs).toISOString() })
+      .where(
+        and(
+          eq(tasksAgentInstances.sessionId, sessionId),
+          eq(tasksAgentInstances.agentType, 'executor'),
+          isNull(tasksAgentInstances.stoppedAt),
+        ),
+      )
+      .run();
+  } catch {
+    // Best-effort: never fail a session heartbeat when no worker row exists.
+  }
   const accessor = await getTaskAccessor(projectRoot);
   const leasesRenewed = await renewClaimsForSession(
     accessor,
