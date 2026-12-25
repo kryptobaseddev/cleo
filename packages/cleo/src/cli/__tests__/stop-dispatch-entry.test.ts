@@ -326,18 +326,25 @@ describe('long goal continuations (T15711)', () => {
     expect(holds).toContain(`Last progress (turn 22): ${note}`);
   });
 
-  it('keeps both short holds inline when unrelated text exceeds the Codex token limit', async () => {
-    const { reasons, holds } = await dispatchTick(
+  it.each([
+    23, 80,
+  ])('keeps instructions and short holds inline above the Codex token limit (budget %i)', async (turns) => {
+    const { original, reasons, holds } = await dispatchTick(
       {
         passed: 131,
+        turns,
         note: '🧭鏡䷇'.repeat(620),
         blocker: 'HOLD. Await release.'.padEnd(100, 'b'),
       },
       true,
     );
     expect(holds).toHaveLength(2);
+    const instructions = original.split('\n')[1]!;
+    if (turns === 23) expect(instructions).toContain('Do not start new substantive work');
     for (const reason of reasons) {
       expect(reason).not.toContain('Omitted STOP/HOLD lines');
+      expect(reason.split('\n')).toContain(instructions);
+      expect(reason).not.toMatch(/Omitted: .*Instructions/);
       for (const hold of holds) expect(reason.split('\n')).toContain(hold);
     }
     expect(reasons[STOP_DISPATCH_PROVIDERS.indexOf('codex')]).toContain('Full goal text:');
@@ -355,8 +362,72 @@ describe('long goal continuations (T15711)', () => {
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
       expect(reason).toContain('  STOP. Fix the build.');
       expect(reason).toContain('Reported blocker "review" ×1: STOP. No release.');
+      if (provider === 'codex') expect(reason.split('\n')).toContain(wrap);
       if (!reason.includes(wrap)) expect(readFullGoal(reason, original)).toContain(wrap);
     }
+  });
+
+  it('counts the actual Codex message when only the recovery path crosses 2200 bytes', async () => {
+    const run = realTick({
+      passed: 131,
+      turns: 23,
+      note: 'pending '.repeat(700),
+      blocker: 'STOP. Await review.'.padEnd(1450, 'x'),
+    });
+    const original: string = JSON.parse(run.stdout).reason;
+    const parsed = parseTick(run, 'codex');
+    if (parsed.kind !== 'block') throw new Error('Expected a continuation');
+    expect(Buffer.byteLength(JSON.parse(parsed.answer).reason)).toBeLessThanOrEqual(2200);
+    const d = deps(run);
+    const hooks = {
+      ...d.deps,
+      provider: 'codex' as const,
+      stateDir: join(stateDir, 'nested-'.repeat(30)),
+    };
+    const reason: string = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout).reason;
+    expect(Buffer.byteLength(reason)).toBeGreaterThan(2200);
+    expect(reason.split('\n')).toContain(original.split('\n')[1]);
+    expect(reason).toContain('Plan: S1 done · S2 active');
+    expect(reason).toContain('HOST VERDICT (turn 22):');
+    readFullGoal(reason, original);
+  });
+
+  it('keeps the wrap-up ahead of other text when the recovery write fails', async () => {
+    const run = realTick({ passed: 131, turns: 23, note: 'STOP. '.padEnd(3600, 'x') });
+    const wrap = JSON.parse(run.stdout).reason.split('\n')[1];
+    expect(wrap).toContain('Do not start new substantive work');
+    const file = join(stateDir, 'blocked');
+    writeFileSync(file, 'existing data');
+    for (const provider of STOP_DISPATCH_PROVIDERS) {
+      const d = deps(run);
+      const hooks = { ...d.deps, provider, stateDir: file };
+      const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
+      const reason: string =
+        provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+      expect(reason).toContain('could not be saved');
+      expect(reason.split('\n')).toContain(wrap);
+      expect(reason).toContain('  STOP. Fix the build.');
+      expect(reason).toContain('STOP. No release.');
+      expect(reason).not.toContain('Full goal text:');
+      expect(reason).not.toMatch(/Omitted: .*Instructions/);
+      expect(d.askEnforce).not.toHaveBeenCalled();
+    }
+    expect(readFileSync(file, 'utf8')).toBe('existing data');
+  });
+
+  it('names instructions too dense to restore and preserves the complete tick', async () => {
+    const instructions = '🧭鏡䷇'.repeat(620);
+    const original = [header, instructions, 'Budget: turns 23/80', 'Criteria: · C1', tail].join(
+      '\n',
+    );
+    const d = deps(block(original));
+    const reason: string = JSON.parse(
+      (await stopDispatch(STOP, {}, { ...d.deps, provider: 'codex' })).stdout,
+    ).reason;
+    expect(reason).toContain('Omitted: Instructions.');
+    expect(reason).toContain('STOP. Await review.');
+    expect(reason).not.toContain('🧭');
+    readFullGoal(reason, original);
   });
 
   it.each(
@@ -447,6 +518,7 @@ describe('long goal continuations (T15711)', () => {
       expect(reason).not.toContain('Full goal text:');
       expect(reason).not.toContain('deploy');
       expect(reason).not.toContain('Continue the goal');
+      expect(reason).toContain('Omitted: Instructions.');
       expect(d.askEnforce).not.toHaveBeenCalled();
     }
     expect(readFileSync(file, 'utf8')).toBe('existing data');

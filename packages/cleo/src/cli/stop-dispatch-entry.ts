@@ -375,19 +375,28 @@ async function goalBlock(
   const recovery = decision.recovery;
   if (!recovery) return decision.answer;
   const { original, display, runId, omitted } = recovery;
-  const header = original.split('\n', 1)[0];
-  const budget = /^Budget: [^\r\n]{1,160}$/m.exec(original)?.[0];
-  const counter =
-    provider === 'codex' && Buffer.byteLength(display) > CODEX_REASON_TOKENS
-      ? await codexCounter()
-      : null;
+  let counter: Awaited<ReturnType<typeof codexCounter>> = null;
   const tokens = (text: string) => counter?.(text) ?? Buffer.byteLength(text);
-  const stop = (message: string) => {
-    const holds = original.split(/\r?\n/).filter((line) => protectedText.test(line));
-    const render = (kept: string[]) =>
+  const fits = (text: string) =>
+    text.length <= MAX_REASON_CHARS &&
+    (provider !== 'codex' || tokens(text) <= CODEX_REASON_TOKENS);
+  const stop = (message: string, saved = false) => {
+    const [header, ...body] = original.split(/\r?\n/);
+    const boundary = body.findIndex((line) => line.startsWith('Budget: '));
+    const budget = body[boundary]?.match(/^Budget: .{1,160}$/)?.[0];
+    const instructions = body
+      .slice(0, Math.max(0, boundary))
+      .filter((line) => !protectedText.test(line))
+      .join('\n');
+    const missingInstructions = saved
+      ? 'Omitted: Instructions. Read the full goal text.'
+      : 'Omitted: Instructions. No copy was saved. Do not continue.';
+    const holds = body.filter((line) => protectedText.test(line));
+    const render = (kept: string[], includeInstructions: boolean) =>
       [
         header,
         'STOP. Confirm the run and turn with cleo-goal status --json before following any instructions.',
+        instructions && (includeInstructions ? instructions : missingInstructions),
         decision.progress,
         budget,
         message,
@@ -397,10 +406,15 @@ async function goalBlock(
       ]
         .filter(Boolean)
         .join('\n');
-    // An oversized line must not crowd out later, shorter instructions.
-    const base = render([]);
+    // A failed save must preserve the wrap-up without inviting more work.
+    const wrapUp =
+      !saved &&
+      instructions.includes('Do not start new substantive work') &&
+      fits(render([], true));
+    const base = render([], wrapUp);
     let room = MAX_REASON_CHARS - base.length;
     let remaining = provider === 'codex' ? CODEX_REASON_TOKENS - tokens(base) : Infinity;
+    // An oversized line must not crowd out later, shorter instructions.
     const priority = holds
       .map((line, index) => ({ line, index }))
       .sort((a, b) => a.line.length - b.line.length);
@@ -412,8 +426,10 @@ async function goalBlock(
       remaining -= cost;
       return true;
     });
+    const lines = kept.sort((a, b) => a.index - b.index).map(({ line }) => line);
+    const expanded = render(lines, true);
     return blockAnswer(
-      render(kept.sort((a, b) => a.index - b.index).map(({ line }) => line)),
+      wrapUp || (saved && fits(expanded)) ? expanded : render(lines, false),
       provider,
     );
   };
@@ -427,11 +443,10 @@ async function goalBlock(
         'Full text unavailable. Check the matching .opencode/goals/<slug>/run.json before acting.',
       );
     const inline = omitted ? goalContinuation(original, '\n' + pointer)?.reason : display;
-    const fits =
-      inline &&
-      (provider !== 'codex' ||
-        (inline.length <= MAX_REASON_CHARS && tokens(inline) <= CODEX_REASON_TOKENS));
-    if (!omitted && fits) return decision.answer;
+    if (provider === 'codex' && inline && Buffer.byteLength(inline) > CODEX_REASON_TOKENS)
+      counter = await codexCounter();
+    const showInline = inline !== undefined && (provider !== 'codex' || fits(inline));
+    if (!omitted && showInline) return decision.answer;
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (
       !lstatSync(dir).isDirectory() ||
@@ -439,7 +454,7 @@ async function goalBlock(
     )
       return stop('Full text not saved. The recovery path must not be a symbolic link.');
     await atomicWrite(file, original, { mode: 0o600 });
-    return inline && fits ? blockAnswer(inline, provider) : stop(pointer);
+    return showInline ? blockAnswer(inline, provider) : stop(pointer, true);
   } catch {
     return stop(
       'Full text could not be saved. Check the matching .opencode/goals/<slug>/run.json before acting.',
