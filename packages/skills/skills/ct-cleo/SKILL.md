@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.60.0
+  version: 2.61.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-24
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -234,7 +234,7 @@ This internal budget contract does not add a `--token-budget` flag to add/update
 
 | File | Load it when you |
 |------|------------------|
-| `references/session-protocol.md` | start, resume or end sessions; pick skills |
+| `references/session-protocol.md` | start, resume or end sessions, reconcile workers and select skills |
 | `references/orchestrator-constraints.md` | spawn subagents from an orchestrator |
 | `references/planning-loop.md` | plan an epic, run its waves, verify its tasks |
 | `references/anti-patterns.md` | check a plan against known mistakes |
