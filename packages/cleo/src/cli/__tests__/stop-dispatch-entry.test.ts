@@ -1102,6 +1102,7 @@ describe('stopDispatch (T13796)', () => {
       conversationId: 'agy-1',
       transcriptPath: 'turn.jsonl',
       fullyIdle: true,
+      terminationReason: 'normal',
     });
     const io = {
       env: {
@@ -1123,7 +1124,23 @@ describe('stopDispatch (T13796)', () => {
     });
   });
 
-  it('skips an unrecognised Antigravity payload instead of ticking a different session', async () => {
+  it.each([
+    { terminationReason: 'cancelled' },
+    { terminationReason: 'error' },
+    { terminationReason: 'other' },
+    { terminationReason: 'normal', fullyIdle: false },
+  ])('never continues a cancelled, failed or busy Antigravity Stop %j', async (fields) => {
+    const d = deps({ started: true, status: 0, stdout: '{"decision":"continue","reason":"more"}' });
+    const warn = vi.fn();
+    const input = JSON.stringify({ conversationId: 'agy-1', ...fields });
+    const result = await stopDispatch(input, {}, { ...d.deps, provider: 'antigravity', warn });
+    expect(JSON.parse(result.stdout)).toEqual({ decision: '' });
+    expect(d.runTick).not.toHaveBeenCalled();
+    expect(d.askEnforce).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('warns on an unrecognised Antigravity payload instead of ticking a different session', async () => {
     const d = deps({ started: true, status: 0, stdout: '' });
     for (const input of [
       '{',
@@ -1133,9 +1150,13 @@ describe('stopDispatch (T13796)', () => {
       '{"conversationId":"one","cwd":"../wrong"}',
       '{"session_id":"one","conversationId":"two"}',
     ]) {
+      const warn = vi.fn();
       expect(
-        JSON.parse((await stopDispatch(input, {}, { ...d.deps, provider: 'antigravity' })).stdout),
+        JSON.parse(
+          (await stopDispatch(input, {}, { ...d.deps, provider: 'antigravity', warn })).stdout,
+        ),
       ).toEqual({ decision: '' });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Antigravity Stop'));
     }
     expect(d.runTick).not.toHaveBeenCalled();
   });

@@ -471,12 +471,28 @@ async function goalBlock(
   }
 }
 
-function tickStatePath(input: string, stateDir?: string, antigravity = false): string | undefined {
+/** Null marks a Stop that must stay idle. Undefined means the payload could not be identified. */
+function tickStatePath(
+  input: string,
+  stateDir?: string,
+  antigravity = false,
+): string | null | undefined {
   try {
     const payload = JSON.parse(input) as HookJsonValue;
     if (!isRecord(payload)) return;
     let id = payload.session_id;
     if (antigravity) {
+      const { terminationReason, fullyIdle } = payload;
+      if (
+        (terminationReason !== undefined && typeof terminationReason !== 'string') ||
+        (fullyIdle !== undefined && typeof fullyIdle !== 'boolean')
+      )
+        return;
+      if (
+        fullyIdle === false ||
+        (terminationReason !== undefined && terminationReason.toLowerCase() !== 'normal')
+      )
+        return null;
       if (
         payload.cwd !== undefined &&
         (typeof payload.cwd !== 'string' || !isAbsolute(payload.cwd) || payload.cwd.includes('\0'))
@@ -592,7 +608,14 @@ export async function stopDispatch(
   const idle = antigravity ? '{"decision":""}\n' : '';
   const conversation = antigravity ? tickStatePath(stdin, deps.stateDir, true) : undefined;
   // Never let an unfamiliar Stop select the runtime's single unbound goal.
-  if (antigravity && !conversation) return { stdout: idle };
+  if (antigravity && !conversation) {
+    if (conversation === undefined) {
+      deps.warn?.(
+        '[cleo hook] Unrecognised Antigravity Stop payload. Skipping goal tick and ask-enforce.\n',
+      );
+    }
+    return { stdout: idle };
+  }
   try {
     deps.refreshCheckpoint?.(stdin);
   } catch {

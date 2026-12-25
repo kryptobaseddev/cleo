@@ -206,6 +206,9 @@ describe('goal harness and independent verifier routing (T15744)', () => {
     if (refused.success) throw new Error('Unexpected admission');
     expect(refused.error.fix).toContain(origin);
     expect(refused.error.fix).toContain('open-goal');
+    expect(refused.error.fix).toContain('cleo session list --status active');
+    expect(refused.error.fix).toContain('printenv CODEX_THREAD_ID');
+    expect(refused.error.fix).toContain('printenv CLAUDE_CODE_SESSION_ID');
     if (origin !== 'opencode') expect(refused.error.fix).toContain('pending');
     expect(existsSync(runFile())).toBe(false);
     expect(records()).toMatchObject([
@@ -267,6 +270,56 @@ describe('goal harness and independent verifier routing (T15744)', () => {
       sessionID: HARNESS,
       harness: { name: harness },
     });
+  });
+
+  it.each([
+    'CLAUDE_CODE_SESSION_ID',
+    'CODEX_THREAD_ID',
+  ])('routes a verifier plus human check on %s to owner approval without a delegation loop', async (source) => {
+    vi.stubEnv(source, HARNESS);
+    writeFileSync(
+      path,
+      readFileSync(path, 'utf8').replace(
+        'check: {kind: command, run: "true"}',
+        'check: {kind: human, ask: "Approve the measured result?"}',
+      ),
+    );
+    const result = await startAs(LEAD);
+    if (result.success) throw new Error('Unexpected admission');
+    expect(result.error.code).toBe('E_CAPABILITY');
+    expect(result.error.message).toContain('approval from the owner');
+    expect(result.error.fix).toContain('owner approval');
+    expect(result.error.fix).toContain('OpenCode goal_start');
+    expect(result.error.fix).not.toMatch(/--session|cannot verify|detached verifier/i);
+    expect(existsSync(runFile())).toBe(false);
+  });
+
+  it.each([
+    'KIMI_CODE_SESSION_ID',
+    'ANTIGRAVITY_CONVERSATION_ID',
+  ])('offers a bound session for a continuation refusal on %s', async (source) => {
+    vi.stubEnv(source, HARNESS);
+    writeFileSync(
+      path,
+      readFileSync(path, 'utf8').replace(
+        /check: \{kind: verifier, .*/,
+        'check: {kind: command, run: "true"}',
+      ),
+    );
+    // The pinned CLI does not yet recognise Antigravity's provider name.
+    if (source === 'ANTIGRAVITY_CONVERSATION_ID') {
+      runtime(
+        `echo '{"ok":false,"code":"E_CAPABILITY","reason":"Every goal needs continuation"}'; exit 1`,
+      );
+    }
+    const result = await startAs(LEAD);
+    if (result.success) throw new Error('Unexpected admission');
+    expect(result.error.code).toBe('E_CAPABILITY');
+    expect(result.error.fix).toMatch(/continuation/i);
+    expect(result.error.fix).toContain(`cleo goal start ${slug} --session`);
+    expect(result.error.fix).toContain('Claude Code');
+    expect(result.error.fix).toContain('Codex');
+    expect(result.error.fix).not.toMatch(/verifier|owner approval/i);
   });
 
   it('never borrows the caller verifier for an unbound or ambiguous target', async () => {

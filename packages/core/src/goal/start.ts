@@ -272,7 +272,7 @@ export async function startGoal(
       });
     }
     const {
-      contract: { parseContract, formatIssues },
+      contract: { parseContract, formatIssues, isHostCheck },
     } = await import('./api.js');
     const text = readDraft(projectRoot, slug);
     const { contract, lock, issues } = parseContract(text, { slug, projectRoot });
@@ -289,14 +289,31 @@ export async function startGoal(
       : decision.provider;
     const checks = [...contract.criteria, ...contract.invariants];
     const needsVerifier =
-      contract.verification.mode === 'strict' || checks.some((c) => c.check.kind === 'verifier');
-    const verifierFix = [
-      provider === 'antigravity' || provider === 'kimi'
-        ? `Detached verifier support for ${provider} is pending in open-goal.`
-        : `This open-goal runtime cannot verify the goal for ${provider ?? 'an unbound or ambiguous session'}.`,
-      'In the target Codex or Claude Code session, run cleo session start and install its Stop hook with cleo goal install --harness codex or cleo goal install --harness claude.',
-      `Then as lead or orchestrator, delegate the whole goal with cleo goal start ${slug} --session <target harness session id>. OpenCode can use its in-process goal_start tool.`,
-    ].join(' ');
+      checks.some((c) => c.check.kind === 'verifier') ||
+      (contract.verification.mode === 'strict' && checks.some((c) => isHostCheck(c.check)));
+    const capabilityFix = () => {
+      // open-goal reports only the first gap. A delegated verifier still cannot approve for the owner.
+      const missingVerifier = needsVerifier && provider !== 'claude-code' && provider !== 'codex';
+      const steps: string[] = [];
+      if (missingVerifier) {
+        steps.push(
+          provider === 'antigravity' || provider === 'kimi'
+            ? `Detached verifier support for ${provider} is pending in open-goal.`
+            : `This open-goal runtime cannot verify the goal for ${provider ?? 'an unbound or ambiguous session'}.`,
+        );
+      }
+      if (checks.some((c) => c.check.kind === 'human')) {
+        steps.push('This goal requires owner approval.');
+      } else {
+        if (!missingVerifier) steps.push('This harness lacks turn-by-turn continuation.');
+        steps.push(
+          'Find active project sessions with cleo session list --status active. In the target session, run cleo session start if unbound.',
+          'For Codex use cleo goal install --harness codex and printenv CODEX_THREAD_ID. For Claude Code use cleo goal install --harness claude and printenv CLAUDE_CODE_SESSION_ID.',
+          `As lead or orchestrator, delegate the whole goal with cleo goal start ${slug} --session <target harness session id> using the printed ID.`,
+        );
+      }
+      return [...steps, refusalFixes.E_CAPABILITY].join(' ');
+    };
     const bin = await resolveGoalStartBin(projectRoot, slug);
     if (!bin.success) {
       refuse(bin.error.code, bin.error.message);
@@ -399,8 +416,8 @@ export async function startGoal(
       return engineError(refused.data.code, refused.data.reason, {
         exitCode: ExitCode.GENERAL_ERROR,
         fix:
-          refused.data.code === 'E_CAPABILITY' && needsVerifier
-            ? verifierFix
+          refused.data.code === 'E_CAPABILITY'
+            ? capabilityFix()
             : (
                 refusalFixes[refused.data.code] ??
                 'Check cleo goal status and resolve the refusal before retrying.'
