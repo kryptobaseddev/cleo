@@ -93,7 +93,11 @@ describe('resolveTerminalKeys — provider/terminal key map (T12499)', () => {
   });
 
   it('recognises CODEX_THREAD_ID and WT_SESSION from the map', () => {
-    const keys = resolveTerminalKeys({ env: { CODEX_THREAD_ID: 't-1', WT_SESSION: 'wt-1' } });
+    // No ancestry (ppid 1): the harness that runs this suite must not decide whose id it is.
+    const keys = resolveTerminalKeys({
+      env: { CODEX_THREAD_ID: 't-1', WT_SESSION: 'wt-1' },
+      ppid: 1,
+    });
     expect(keys.map((k) => [k.source, k.kind])).toEqual([
       ['CODEX_THREAD_ID', 'provider'],
       ['WT_SESSION', 'terminal'],

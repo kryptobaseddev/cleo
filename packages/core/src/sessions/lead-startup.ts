@@ -30,17 +30,61 @@ const observation = z.object({
   prCheck: z.looseObject({ state: z.string() }),
   actionPrStatus: z.string(),
   leadTransfer: z.looseObject({ authorized: z.literal(false) }).optional(),
+  holds: z.looseObject({ total: z.number(), notes: z.array(z.unknown()) }).optional(),
 });
 const checkpoint = z.looseObject({
   sourceTaskIds: z.tuple([z.string(), z.string()]),
   savedNextAction: z.string().min(1),
   blockers: z.array(z.string()),
 });
+const JOB_LOOKUP = 'cleo session job list';
+const JOB_COUNT = /^(?:\d+ jobs|Jobs unreadable): cleo session job list$/;
+const harnessJobs = z.object({
+  available: z.boolean(),
+  items: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.string().optional(),
+      owner: z.string().optional(),
+      target: z.string().optional(),
+      host: z.string().optional(),
+      remoteId: z.string().optional(),
+      status: z.enum(['live', 'gone', 'unknown']),
+      needsRearm: z.boolean(),
+      rearmCommand: z.string().optional(),
+      holdReason: z.string().optional(),
+    }),
+  ),
+  omitted: z.number().int().nonnegative(),
+  cli: z.literal(JOB_LOOKUP),
+});
 const board = observation.extend({
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),
   withheldRead: z.string().optional(),
+  directives: z
+    .looseObject({
+      current: z.array(z.looseObject({ id: z.string().optional(), text: z.string() })),
+      omitted: z.looseObject({ read: z.string() }).optional(),
+    })
+    .optional(),
+  sessionHoldsIncomplete: z.string().optional(),
+  unscannedSessions: z.number().int().positive().optional(),
+  recentSessionHolds: z
+    .union([
+      z.array(
+        z.object({
+          sessionId: z.string().min(1),
+          endedAt: z.string().min(1),
+          unreadable: z.boolean().optional(),
+          note: z.string().optional(),
+          blockers: z.array(z.string()).optional(),
+        }),
+      ),
+      z.literal('cleo session board --lead --cursor holds.first'),
+    ])
+    .optional(),
   continuation: z.string().min(1).nullable(),
   open: z.record(z.string(), z.number().int().nonnegative()),
   handoff: z.discriminatedUnion('success', [
@@ -51,14 +95,41 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
+  handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
+  historicalBlockers: z.array(z.string()).optional(),
+  // A full board replaces its pointer with the job count.
+  next: z
+    .union([z.literal('cleo session board'), z.string().regex(JOB_COUNT)])
+    .optional()
+    .catch(undefined),
+  mcp: z.literal('cleo_session_board').optional().catch(undefined),
+  // Retain the fixed passive worker lookup only. A changed or unrecognized
+  // hint must not discard the checkpoint or inject a command into the host.
+  localOrca: z
+    .object({
+      cli: z.literal('cleo session board --workers'),
+      mcp: z.literal('cleo_session_board'),
+      params: z.object({ workers: z.literal(true) }),
+    })
+    .optional()
+    .catch(undefined),
+  // An unrecognized shape is a gap to look up, not a reason to lose the checkpoint.
+  harnessJobs: harnessJobs
+    .optional()
+    .catch({ available: false, items: [], omitted: 0, cli: JOB_LOOKUP }),
   openPrHeads: z
     .array(
       z.object({
         number: z.number().int().positive(),
+        linkedRoot: z.string().min(1).optional(),
         headRefOid: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
       }),
     )
+    .optional(),
+  refreshCursor: z
+    .string()
+    .regex(/^refresh\.[A-Za-z0-9_-]{43}\.[A-Za-z0-9_-]{43}$/)
     .optional(),
   recheckCursor: z
     .string()
@@ -80,22 +151,31 @@ type Board = z.infer<typeof board>;
 
 /** A one-shot native host uses the same passive read as CLI and MCP session.board.
  * No inherited session binding, project note or model-selected input is required.
+ * With a typed handoff, `resume` is the view `cleo resume` prints and `incomplete` lists
+ * the gaps in that view (T15646). Only a project without one gets the lead `board`.
  * @internal
  */
 export async function readLeadStartup(cwd: string) {
   const projectRoot = getProjectRoot(cwd);
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
   if (!projectId) return null;
-  const { readResumeLead } = await import('./resume-board.js');
+  const { computeLeadContinuity, readResumeLead } = await import('./resume-board.js');
+  // A failed view throws, so the host shows its refusal instead of a longer board.
+  const resume = await computeLeadContinuity(projectRoot);
+  if (resume) {
+    const { leadViewIncomplete } = await import('./resume-lead-view.js');
+    const incomplete = leadViewIncomplete(resume);
+    return { transferAuthorized: false as const, incomplete, board: null, resume };
+  }
   const read = createLeadStartup(async (root, params) => ({
     success: true,
     data: await readResumeLead(root, true, params.prs),
   }));
-  return read({ projectRoot, projectId });
+  return { ...(await read({ projectRoot, projectId })), resume: null };
 }
 
 function projectEvidence(value: Board) {
-  const { recheckCursor, ...data } = value;
+  const { recheckCursor, refreshCursor: _refreshCursor, ...data } = value;
   const incomplete: string[] = [];
   if (data.anchors !== 'valid') incomplete.push('anchors');
   if (data.source !== 'resolved') incomplete.push('source');
@@ -113,6 +193,12 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
+  const { harnessJobs: jobs, next } = data;
+  if ((jobs && (!jobs.available || jobs.omitted)) || (next && next !== 'cleo session board'))
+    incomplete.push('jobs');
+  if (data.directives?.omitted) incomplete.push('directives');
+  if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
+    incomplete.push('session holds');
   if (
     data.prCheck.state !== 'live' ||
     data.prCheck.headsOmitted ||
@@ -131,7 +217,21 @@ function projectEvidence(value: Board) {
         r.unreadable ||
         r.withheld ||
         r.beforeNote !== r.total ||
-        (r.total && !r.note && !r.noteParts),
+        (r.total &&
+          !r.note &&
+          !r.noteParts &&
+          !(
+            data.handoff.success &&
+            r.id === data.continuation &&
+            typeof r.queueRead === 'object' &&
+            r.queueRead !== null &&
+            'count' in r.queueRead &&
+            typeof r.queueRead.count === 'number' &&
+            Number.isSafeInteger(r.queueRead.count) &&
+            r.queueRead.count > 0 &&
+            'cli' in r.queueRead &&
+            r.queueRead.cli === `cleo show ${r.id} --recent-notes 1 --before-note ${r.beforeNote}`
+          )),
     )
   )
     incomplete.push('notes');
@@ -141,7 +241,8 @@ function projectEvidence(value: Board) {
 /**
  * Create one reader per host session. Supply the CLI or MCP session.board transport
  * returning the unwrapped LAFS envelope. The same project and options are required
- * for every cursor check. A stale cursor costs one fresh read. On other failures
+ * for every cursor check. Use an advertised refresh cursor to receive a replacement
+ * on drift. Legacy stale cursors cost one fresh read. On other failures
  * the previous snapshot is discarded and the model receives no historical fallback.
  * No read establishes the caller's authority or authorizes an action.
  * @task T15596
@@ -163,12 +264,25 @@ export function createLeadStartup(read: ReadBoard) {
       let value: Board | undefined;
       if (previous?.recheckCursor) {
         const reply = response.parse(
-          await read(projectRoot, { ...query, cursor: previous.recheckCursor }),
+          await read(projectRoot, {
+            ...query,
+            cursor: previous.refreshCursor ?? previous.recheckCursor,
+          }),
         );
         if (reply.success) {
-          const { unchanged: _, ...fresh } = checked.parse(reply.data);
-          value = { ...previous, ...fresh };
-        } else if ((reply.error.codeName ?? reply.error.code) !== 'E_CURSOR_STALE')
+          const check = checked.safeParse(reply.data);
+          if (check.success) {
+            const { unchanged: _, ...fresh } = check.data;
+            value = { ...previous, ...fresh };
+          } else if (previous.refreshCursor) {
+            // Replace the entire snapshot. No old note, hold or cursor can
+            // cross into the new evidence, even if it is a refusal.
+            value = board.parse(reply.data);
+          } else return unavailable;
+        } else if (
+          previous.refreshCursor ||
+          (reply.error.codeName ?? reply.error.code) !== 'E_CURSOR_STALE'
+        )
           return unavailable;
       }
       if (!value) {
@@ -177,6 +291,15 @@ export function createLeadStartup(read: ReadBoard) {
         value = board.parse(reply.data);
       }
       if (current !== generation || value.projectId !== projectId) return unavailable;
+      // A linked revision can point only to a separately resolved project root.
+      for (const { linkedRoot } of value.openPrHeads ?? []) {
+        if (
+          linkedRoot &&
+          (linkedRoot === value.continuation ||
+            !value.roots.some((root) => root.id === linkedRoot && root.status === 'resolved'))
+        )
+          return unavailable;
+      }
       // A consumer may manipulate its copy while composing model context.
       if (value.recheckCursor) retained = { root: projectRoot, value: structuredClone(value) };
       return projectEvidence(value);

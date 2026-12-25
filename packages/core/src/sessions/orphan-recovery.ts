@@ -41,11 +41,14 @@ import {
   createSession,
   ensureAgentSession,
   getSession,
+  IMPLICIT_SESSION_NOTE,
   insertHandoffEntry,
+  isImplicitSession,
   isSessionProvenGone,
   listLiveAgentsUnderProvider,
   listSessionBindingKeys,
   resolveBoundSession,
+  resolveHarnessParent,
   resolveTerminalBinding,
   sessionLastSeenMs,
   sessionsHeldByBindings,
@@ -60,23 +63,7 @@ import {
   type TerminalKey,
 } from './terminal-identity.js';
 
-/**
- * Note that marks a session CLEO started implicitly (T14996), so an explicit
- * `cleo session start` in the same terminal supersedes it instead of being
- * refused.
- */
-export const IMPLICIT_SESSION_NOTE = '[implicit-start]';
-
-/**
- * True when CLEO started `session` implicitly for an unbound mutation.
- *
- * @param session - The session row.
- * @returns Whether it carries {@link IMPLICIT_SESSION_NOTE}.
- * @task T14996
- */
-export function isImplicitSession(session: Pick<Session, 'notes'>): boolean {
-  return session.notes?.includes(IMPLICIT_SESSION_NOTE) ?? false;
-}
+export { IMPLICIT_SESSION_NOTE, isImplicitSession };
 
 /** Environment variable that turns implicit session start off when set to `0`. */
 export const IMPLICIT_SESSION_ENV = 'CLEO_IMPLICIT_SESSION';
@@ -940,7 +927,7 @@ export async function adoptOrphanClaims(
   if (!parsed) {
     result.skipped.push({
       taskId: orphanSessionId,
-      reason: 'not a session CLEO closed as orphaned (see cleo resume: orphans)',
+      reason: 'not a session CLEO closed as orphaned (see cleo resume --board: orphans)',
     });
     return result;
   }
@@ -1126,7 +1113,7 @@ async function startImplicitSessionLocked(
 ): Promise<ImplicitSessionStart | null> {
   if (process.env[IMPLICIT_SESSION_ENV] === '0') return null;
   const keys = opts.keys ?? resolveTerminalKeys();
-  if (!keys.some((k) => k.kind !== 'ppid')) return null;
+  if (!keys.some((k) => k.kind !== 'ppid' && k.kind !== 'ambiguous')) return null;
   const agentKey = keys.find((k) => k.kind === 'agent');
   const provider = keys.find((k) => k.kind === 'provider');
   // An unqualified caller of a harness that live agents share cannot be told
@@ -1167,6 +1154,7 @@ async function startImplicitSessionLocked(
         taskWork: { taskId: null, setAt: null },
         startedAt,
         notes: [IMPLICIT_SESSION_NOTE],
+        parentSessionId: (await resolveHarnessParent(id, projectRoot, keys)).parentSessionId,
       },
       projectRoot,
     );

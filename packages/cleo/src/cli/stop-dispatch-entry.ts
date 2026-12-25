@@ -3,22 +3,23 @@
  *
  * A goal runtime (CLEO Goal's `cleo-goal tick`) and CLEO's ask-enforce both
  * want the Stop event; as two hooks they fight. This dispatcher owns the
- * event, in order goal tick → ask-enforce. Stop fires at the end of EVERY
+ * event, in order goal tick → ask-enforce. A lead session also starts a detached
+ * crash-checkpoint refresh without waiting for it. Stop fires at the end of EVERY
  * turn, so it never ends the CLEO session (T13913): ending there deleted the
  * terminal binding and ran the session-end snapshot work once per turn. The
  * provider's real session-end event does it instead, through
  * `cleo hook session-end` ({@link sessionEndHook}; Claude Code `SessionEnd`).
  *
- * 1. When a goal workspace exists (`.opencode/goals/` at or above the project),
+ * 1. When {@link hasGoalWorkspace} finds a goal store or override,
  *    run the tick (`CLEO_GOAL_TICK_COMMAND`, else the installed CLEO Goal's
  *    `@cleocode/goal/tick` in this process (T15563), else `<bin> tick` with the
  *    bin resolved as `cleo-goal`, then its alias `ocg`) with the harness's
- *    Stop JSON. With no workspace, or no bin, there is no
+ *    Stop JSON, in the directory that holds the store. With no workspace, or no bin, there is no
  *    tick: the no-goal path costs nothing, and an unrelated binary never sees
  *    Stop JSON. The tick MUST write only JSON to stdout.
  * 2. `{"decision":"block","reason":…}` on its stdout: a live goal continues the
  *    turn. CLEO renders the block in the provider's protocol using only
- *    the reason (capped at {@link MAX_REASON_CHARS}). Other fields are dropped.
+ *    the reason. Goal safety instructions can exceed {@link MAX_REASON_CHARS}.
  * 3. `{"final":false}`: a live goal that is not finished but does not
  *    continue the turn (paused, waiting on the owner). Only a bounded
  *    `systemMessage`, when supplied, reaches the harness.
@@ -37,7 +38,16 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
@@ -46,7 +56,7 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import type { GoalTickRun } from '@cleocode/core/goal/runtime.js';
 import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
 import { atomicWrite } from '@cleocode/core/store/atomic.js';
-import { getCleoStateDir } from '@cleocode/paths';
+import { getCleoScratchRoot, getCleoStateDir } from '@cleocode/paths';
 
 /** Harnesses `cleo hook stop` dispatches for. */
 export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex', 'kimi'] as const;
@@ -84,8 +94,11 @@ export const ASK_ENFORCE_DEADLINE_MS = 5_000;
  */
 export const SESSION_END_WAIT_MS = 20_000;
 
-/** Longest block reason forwarded to the harness. */
+/** Display budget for block reasons. Never truncate a goal STOP or HOLD to meet it. */
 export const MAX_REASON_CHARS = 4000;
+
+// Leave room in Codex's ~2,500-token hook message for its own wrapper.
+const CODEX_REASON_TOKENS = 2200;
 
 /** Longest tick stdout read. */
 const MAX_TICK_OUTPUT_BYTES = 1024 * 1024;
@@ -104,11 +117,13 @@ export interface TickRun {
   readonly stdout: string;
   /** An in-process tick that overran its deadline and is still running. */
   readonly abandoned?: boolean;
+  /** A child died before the deadline, independently of the timeout handler. */
+  readonly signal?: NodeJS.Signals;
 }
 
 /** Side effects of the dispatcher, injectable for tests. */
 export interface StopDispatchDeps {
-  /** Directory for per-session interruption counts (defaults to CLEO state). */
+  /** Override the state and scratch locations for isolated tests. */
   readonly stateDir?: string;
   /** Kimi uses a different protocol for a Stop block. */
   readonly provider?: StopDispatchProvider;
@@ -122,13 +137,20 @@ export interface StopDispatchDeps {
   readonly runTick: (command: string, input: string, timeoutMs: number) => Promise<TickRun>;
   /** The ask-enforce hook's stdout for this Stop (empty when it does not answer). */
   readonly askEnforce: (input: string) => Promise<string>;
+  /** Start a detached lead-checkpoint refresh without delaying the Stop answer. */
+  readonly refreshCheckpoint?: (input: string) => void;
   /** One diagnostic line to stderr (a deadline hit). */
   readonly warn?: (line: string) => void;
 }
 
 /** The goal runtime's verdict on one stop. */
 export type TickDecision =
-  | { readonly kind: 'block'; readonly answer: string }
+  | {
+      readonly kind: 'block';
+      readonly answer: string;
+      readonly progress?: string;
+      readonly recovery?: { original: string; display: string; runId: string; omitted: boolean };
+    }
   | { readonly kind: 'interrupted' }
   | { readonly kind: 'hold'; readonly answer: string }
   | { readonly kind: 'final'; readonly answer?: string };
@@ -154,8 +176,21 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
   if (!isRecord(answer)) return { kind: 'final' };
   // Never relay arbitrary hook controls from the tick.
   if (answer.decision === 'block' && typeof answer.reason === 'string') {
-    const reason = answer.reason.slice(0, MAX_REASON_CHARS);
-    return { kind: 'block', answer: blockAnswer(reason, provider) };
+    const continuation = goalContinuation(answer.reason);
+    const reason = continuation?.reason ?? answer.reason.slice(0, MAX_REASON_CHARS);
+    const progress = continuation?.progress;
+    const omitted = !!continuation && 'omitted' in continuation && continuation.omitted;
+    const recovery =
+      continuation?.runId &&
+      (omitted || (provider === 'codex' && Buffer.byteLength(reason) > CODEX_REASON_TOKENS))
+        ? { original: answer.reason, display: reason, runId: continuation.runId, omitted }
+        : undefined;
+    return {
+      kind: 'block',
+      answer: blockAnswer(reason, provider),
+      ...(progress && { progress }),
+      ...(recovery && { recovery }),
+    };
   }
   const systemMessage =
     typeof answer.systemMessage === 'string' ? answer.systemMessage.slice(0, MAX_REASON_CHARS) : '';
@@ -172,18 +207,310 @@ function blockAnswer(reason: string, provider?: StopDispatchProvider): string {
   return `${JSON.stringify(answer)}\n`;
 }
 
-/** Only grant a retry if we can persist its count across separate Stop processes. */
-async function recordTick(
-  input: string,
-  interrupted: boolean,
-  stateDir?: string,
-): Promise<boolean> {
+// A long run of identical marks can push the plan and the latest STOP past
+// the hook limit. Only fold exact consecutive IDs with the same attribution.
+function compactMarks(marks: readonly string[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < marks.length; i++) {
+    const current = marks[i]!;
+    const match = /^([✓✗◐⚠⚖·] )([CI])([1-9]\d{0,6})( \([\w.-]+\))?$/.exec(current);
+    if (!match) {
+      parts.push(current);
+      continue;
+    }
+    const [, mark, prefix, first, by = ''] = match;
+    let last = Number(first);
+    while (marks[i + 1] === `${mark}${prefix}${last + 1}${by}`) {
+      i++;
+      last++;
+    }
+    parts.push(last === Number(first) ? current : `${mark}${prefix}${first}–${prefix}${last}${by}`);
+  }
+  return parts.join('  ');
+}
+
+// Keep even a quoted STOP or HOLD inside prose, with its full line and indentation.
+// Only session code decides whether a line creates a standing directive.
+const protectedText = /(?:^|[^\p{L}\p{N}])(?:STOP|HOLD)(?![\p{L}\p{N}])/iu;
+
+function overflowGoal(reason: string, totals: string, read: string, stage?: string) {
+  const [header, ...body] = reason.trimEnd().split(/\r?\n/);
+  body.pop(); // closing tag
+  const omitted = new Set<string>(['Individual marks']);
+  let field = 'Instructions';
+  const lines = body.map((line) => {
+    const label =
+      /^(Plan|Last progress|HOST VERDICT|Reported blocker|Budget warning|Budget|Criteria|Context was compacted)(?=:| \(turn | "| omitted:|\.)/.exec(
+        line,
+      )?.[1];
+    if (label) field = label;
+    if (label === 'Budget' || protectedText.test(line) || label === 'HOST VERDICT')
+      return { line, name: '' };
+    const name = field === 'Criteria' ? 'Individual marks' : field;
+    omitted.add(name);
+    return { line, name };
+  });
+  const render = () =>
+    [
+      header,
+      `STOP. Goal context omitted. ${totals} proven. Omitted: ${[...omitted].join(', ')}. ${read}`,
+      ...(stage && omitted.has('Plan') ? [`Plan: ${stage} active (partial)`] : []),
+      ...lines.filter(({ name }) => !omitted.has(name)).map(({ line }) => line),
+      '</goal_status>',
+    ].join('\n');
+  // Offer space to the verdict before the restorable plan. Never cut an
+  // action mid-sentence. Mandatory text alone may exceed the display budget.
+  for (const name of [
+    'Instructions',
+    'HOST VERDICT',
+    'Reported blocker',
+    'Last progress',
+    'Plan',
+    'Budget warning',
+    'Context was compacted',
+  ]) {
+    if (!omitted.delete(name) || render().length <= MAX_REASON_CHARS) continue;
+    omitted.add(name);
+    if (name === 'HOST VERDICT') {
+      let room = MAX_REASON_CHARS - render().length;
+      for (const entry of lines) {
+        if (entry.name !== name) continue;
+        room -= entry.line.length + 1;
+        if (room < 0) break;
+        entry.name = '';
+      }
+    }
+  }
+  // A Budget line distinguishes the tick's instructions from an arbitrary legacy preamble.
+  const needsCopy =
+    (omitted.has('Instructions') && /^Budget: /m.test(reason)) ||
+    ['Plan', 'Last progress', 'HOST VERDICT', 'Reported blocker'].some((name) => omitted.has(name));
+  return { reason: render(), omitted: needsCopy };
+}
+
+// Count the original marks. Only the counters go into the timeout cache.
+function goalContinuation(reason: string, pointer = '') {
+  const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
+  if (!header) return;
+  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.${pointer}`;
+  if (!reason.includes('</goal_status>')) {
+    // Older ticks cut the rendered text at exactly 4000 characters. Neither
+    // the unseen instructions nor the counters can be inferred from a prefix.
+    if (
+      header.index === 0 &&
+      reason.length === MAX_REASON_CHARS &&
+      /^Budget: .+\r?\n(?:Budget warning: .+\r?\n)?Criteria: [✓✗◐⚠⚖·] [\w.-]+/m.test(reason)
+    ) {
+      const visible = reason.split(/\r?\n/).filter((line) => protectedText.test(line));
+      return {
+        reason: [`STOP. Goal runtime truncated the continuation. ${read}`, ...visible].join('\n'),
+      };
+    }
+    return;
+  }
+  const criteria = /^Criteria: (.+)(?:\r?\nCriteria omitted: (.*))?$/m.exec(reason);
+  const board = criteria?.[1];
+  if (!board) return;
+  const marks = board.split('  ');
+  if (!marks.every((mark) => /^[✓✗◐⚠⚖·] [\w.-]+(?: \([\w.-]+\))?$/.test(mark))) return;
+  let passed = marks.filter((mark) => mark.startsWith('✓')).length;
+  let total = marks.length;
+  // Goal 0.14.5 keeps a prefix of whole marks and reports the original
+  // counts on the immediately following line. Never cache a partial count.
+  if (criteria?.[2] !== undefined) {
+    const counts =
+      /^(\d{1,8}) criteri(?:on|a) omitted \((\d{1,8})\/(\d{1,8}) proven\) — run `cleo-goal status --json` for the full criteria list\.$/.exec(
+        criteria[2],
+      );
+    if (!counts) return;
+    const dropped = Number(counts[1]);
+    const proven = Number(counts[2]);
+    if (total + dropped !== Number(counts[3]) || proven < passed || proven > passed + dropped)
+      return;
+    total += dropped;
+    passed = proven;
+  }
+  const plan = /^Plan: (.+)$/m.exec(reason)?.[1];
+  const stage = plan
+    ?.split(' · ')
+    .find((step) => step.endsWith(' active'))
+    ?.split(' ')[0];
+  if (stage && !/^S\d{1,8}$/.test(stage)) return;
+  const progress = `run ${header[2]}, turn ${header[1]}, ${passed}/${total} proven, active stage ${stage ?? 'none'}`;
+  if (header.index === 0 && reason.trimEnd().endsWith('</goal_status>')) {
+    const line = compactMarks(marks);
+    // Alternating outcomes need not compress at all. Preserve the instructions
+    // and name the full read instead of silently cutting away the plan.
+    const summary = `${passed}/${total} proven. Individual marks omitted. ${read}`;
+    const shown =
+      reason.length - board.length + line.length <= MAX_REASON_CHARS ||
+      line.length <= summary.length
+        ? line
+        : summary;
+    reason = reason.replace(/^Criteria: .+$/m, () => `Criteria: ${shown}`);
+    if (reason.length > MAX_REASON_CHARS) {
+      return {
+        ...overflowGoal(reason, `${passed}/${total}`, read, stage),
+        progress,
+        runId: header[2],
+      };
+    }
+    return { reason, progress, runId: header[2] };
+  }
+  return { reason: reason.slice(0, MAX_REASON_CHARS), progress };
+}
+
+async function codexCounter() {
+  try {
+    const { loadTokenizer } = await import('@cleocode/core/metrics/token-service');
+    return await loadTokenizer('gpt-4o');
+  } catch {
+    return null;
+  }
+}
+
+// Goal 0.14.5 status lacks the plan and last progress. Keep the exact tick
+// privately, separate from the timeout counter, with at most one copy per run.
+async function goalBlock(
+  decision: Extract<TickDecision, { kind: 'block' }>,
+  { provider, stateDir }: StopDispatchDeps,
+): Promise<string> {
+  const recovery = decision.recovery;
+  if (!recovery) return decision.answer;
+  const { original, display, runId, omitted } = recovery;
+  let counter: Awaited<ReturnType<typeof codexCounter>> = null;
+  const tokens = (text: string) => counter?.(text) ?? Buffer.byteLength(text);
+  const fits = (text: string) =>
+    text.length <= MAX_REASON_CHARS &&
+    (provider !== 'codex' || tokens(text) <= CODEX_REASON_TOKENS);
+  const stop = (message: string, saved = false) => {
+    const [header, ...body] = original.split(/\r?\n/);
+    const boundary = body.findIndex((line) => line.startsWith('Budget: '));
+    const budget = body[boundary]?.match(/^Budget: .{1,160}$/)?.[0];
+    const instructions = body
+      .slice(0, Math.max(0, boundary))
+      .filter((line) => !protectedText.test(line))
+      .join('\n');
+    const missingInstructions = saved
+      ? 'Omitted: Instructions. Read the full goal text.'
+      : 'Omitted: Instructions. No copy was saved. Do not continue.';
+    const holds = body.filter((line) => protectedText.test(line));
+    const render = (kept: string[], includeInstructions: boolean) =>
+      [
+        header,
+        'STOP. Confirm the run and turn with cleo-goal status --json before following any instructions.',
+        instructions && (includeInstructions ? instructions : missingInstructions),
+        decision.progress,
+        budget,
+        message,
+        holds.length > kept.length && `Omitted STOP/HOLD lines: ${holds.length - kept.length}.`,
+        ...kept,
+        '</goal_status>',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    // A failed save must preserve the wrap-up without inviting more work.
+    const wrapUp =
+      !saved &&
+      instructions.includes('Do not start new substantive work') &&
+      fits(render([], true));
+    // Without a saved copy the reply is the only record. Only Codex clips long replies.
+    if (provider !== 'codex') return blockAnswer(render(holds, saved || wrapUp), provider);
+    const base = render([], wrapUp);
+    let room = MAX_REASON_CHARS - base.length;
+    let remaining = CODEX_REASON_TOKENS - tokens(base);
+    // An oversized line must not crowd out later, shorter instructions.
+    const priority = holds
+      .map((line, index) => ({ line, index }))
+      .sort((a, b) => a.line.length - b.line.length);
+    const kept = priority.filter(({ line }) => {
+      if (line.length + 1 > room) return false;
+      const cost = tokens(line + '\n');
+      if (cost > remaining) return false;
+      room -= line.length + 1;
+      remaining -= cost;
+      return true;
+    });
+    const lines = kept.sort((a, b) => a.index - b.index).map(({ line }) => line);
+    const expanded = render(lines, true);
+    return blockAnswer(
+      wrapUp || (saved && fits(expanded)) ? expanded : render(lines, false),
+      provider,
+    );
+  };
+  try {
+    // A flat scratch file survives the hook process. sweepScratch expires it after one hour.
+    const dir = stateDir ? resolve(stateDir, 'goals') : getCleoScratchRoot();
+    const file = join(dir, `goal-${runId}.txt`);
+    const pointer = `Read the matching turn before acting.\nFull goal text: ${file}`;
+    if (/[\r\n]/.test(file) || Buffer.byteLength(pointer) > 1500)
+      return stop(
+        'Full text unavailable. Check the matching .opencode/goals/<slug>/run.json before acting.',
+      );
+    const inline = omitted ? goalContinuation(original, '\n' + pointer)?.reason : display;
+    if (provider === 'codex' && inline && Buffer.byteLength(inline) > CODEX_REASON_TOKENS)
+      counter = await codexCounter();
+    const showInline = inline !== undefined && (provider !== 'codex' || fits(inline));
+    if (!omitted && showInline) return decision.answer;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (
+      !lstatSync(dir).isDirectory() ||
+      lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()
+    )
+      return stop('Full text not saved. The recovery path must not be a symbolic link.');
+    await atomicWrite(file, original, { mode: 0o600 });
+    return showInline ? blockAnswer(inline, provider) : stop(pointer, true);
+  } catch {
+    return stop(
+      'Full text could not be saved. Check the matching .opencode/goals/<slug>/run.json before acting.',
+    );
+  }
+}
+
+function tickStatePath(input: string, stateDir?: string): string | undefined {
   try {
     const payload = JSON.parse(input) as HookJsonValue;
     const id = isRecord(payload) && payload.session_id;
-    if (typeof id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) return false;
-    const dir = stateDir ?? join(getCleoStateDir(), 'stop-dispatch');
-    const file = join(dir, `${id}.count`);
+    if (typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) {
+      return join(stateDir ?? join(getCleoStateDir(), 'stop-dispatch'), id);
+    }
+  } catch {
+    // No reliable session key.
+  }
+  return;
+}
+
+async function lastProgress(
+  prefix: string,
+  scope: string,
+  decision: TickDecision,
+): Promise<string> {
+  try {
+    const file = prefix + '.' + createHash('sha256').update(scope).digest('hex') + '.progress';
+    const prior = lstatSync(file, { throwIfNoEntry: false });
+    if (decision.kind === 'interrupted') {
+      if (!prior?.isFile() || prior.size > 128) return '';
+      const saved = readFileSync(file, 'utf8');
+      return /^run [a-f0-9]{12}, turn \d{1,12}, \d{1,8}\/\d{1,8} proven, active stage (?:S\d{1,8}|none)$/.test(
+        saved,
+      )
+        ? ` Last known ${saved}.`
+        : '';
+    }
+    if (decision.kind === 'block' && decision.progress) {
+      if (!prior) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      await atomicWrite(file, decision.progress, { mode: 0o600 });
+    } else if (prior) unlinkSync(file);
+  } catch {
+    // The retry count and the runtime verdict are independent of the cache.
+  }
+  return '';
+}
+
+/** Only grant a retry if we can persist its count across separate Stop processes. */
+async function recordTick(prefix: string, interrupted: boolean): Promise<boolean> {
+  try {
+    const file = prefix + '.count';
     const prior = lstatSync(file, { throwIfNoEntry: false });
     if (!interrupted) {
       if (prior) unlinkSync(file);
@@ -201,7 +528,7 @@ async function recordTick(
       unlinkSync(file);
       if (count === '2') return false;
     }
-    if (!prior) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!prior) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     await atomicWrite(file, count === '1' ? '2' : '1', { mode: 0o600 });
     return true;
   } catch {
@@ -209,29 +536,23 @@ async function recordTick(
   }
 }
 
-/** `work`, or `fallback` once `ms` pass (calling `onTimeout`) or `work` rejects; the timer never holds the process. */
+/** Only an expired timer returns the fallback. Preserve a rejected operation's error. */
 function withDeadline<T>(
   work: Promise<T>,
   ms: number,
   fallback: T,
   onTimeout?: () => void,
 ): Promise<T> {
-  return new Promise((done) => {
-    const timer = setTimeout(() => {
-      onTimeout?.();
-      done(fallback);
-    }, ms);
-    timer.unref();
-    work.then(
-      (value) => {
-        clearTimeout(timer);
-        done(value);
-      },
+  return new Promise<T>((done, reject) => {
+    const timer = setTimeout(
       () => {
-        clearTimeout(timer);
+        onTimeout?.();
         done(fallback);
       },
+      Math.max(1, ms),
     );
+    timer.unref();
+    work.then(done, reject).finally(() => clearTimeout(timer));
   });
 }
 
@@ -250,36 +571,61 @@ export async function stopDispatch(
   env: Readonly<Record<string, string | undefined>>,
   deps: StopDispatchDeps,
 ): Promise<{ readonly stdout: string; readonly tickAbandoned?: true }> {
+  try {
+    deps.refreshCheckpoint?.(stdin);
+  } catch {
+    // Crash recovery is best-effort and never holds or blocks the turn.
+  }
   const requested = Number(env.CLEO_GOAL_TICK_TIMEOUT_MS);
   const timeout =
     Number.isFinite(requested) && requested > 0
       ? Math.min(requested, MAX_TICK_TIMEOUT_MS)
       : DEFAULT_TICK_TIMEOUT_MS;
-  const run =
-    env.CLEO_GOAL_TICK?.trim().toLowerCase() === 'off' || !deps.hasGoalWorkspace(stdin)
-      ? null
-      : await runGoal(stdin, env.CLEO_GOAL_TICK_COMMAND?.trim(), timeout, deps);
+  let run: TickRun | null = null;
+  if (env.CLEO_GOAL_TICK?.trim().toLowerCase() !== 'off' && deps.hasGoalWorkspace(stdin)) {
+    try {
+      run = await runGoal(stdin, env.CLEO_GOAL_TICK_COMMAND?.trim(), timeout, deps);
+    } catch (error) {
+      const err = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+      const code = err instanceof Error && 'code' in err ? `${err.code} ` : '';
+      const message = err instanceof Error ? err.message : String(err);
+      deps.warn?.(`[cleo hook] goal tick failed: ${code}${message}\n`);
+    }
+  }
   const abandoned = run?.abandoned ? { tickAbandoned: true as const } : {};
   let notice = '';
   if (run !== null) {
     const decision = parseTick(run, deps.provider);
-    const retry =
-      run.started && (await recordTick(stdin, decision.kind === 'interrupted', deps.stateDir));
+    const prefix = run.started && tickStatePath(stdin, deps.stateDir);
+    const retry = prefix && (await recordTick(prefix, decision.kind === 'interrupted'));
+    const progress = prefix
+      ? await lastProgress(
+          prefix,
+          JSON.stringify([deps.provider, stopDirectory(stdin, env), env.CLEO_GOAL_TICK_COMMAND]),
+          decision,
+        )
+      : '';
     if (decision.kind === 'interrupted') {
-      const reason = `Goal tick interrupted at the ${timeout / 1000}s deadline. Check cleo-goal status before continuing.`;
+      const cause = run.signal
+        ? `E_GOAL_TICK_INTERRUPTED: ${run.signal}`
+        : `E_GOAL_TICK_TIMEOUT: tick timed out at the ${timeout / 1000}s deadline`;
+      const reason = `${cause}.${progress} Turn outcome unknown. Check cleo goal status or cleo-goal status --json for the recorded run and turn before retrying.`;
       if (retry) return { stdout: blockAnswer(reason, deps.provider), ...abandoned };
+      // Installed hooks discard stderr. Keep the warning visible without another forced turn.
+      notice = `${JSON.stringify({ systemMessage: reason })}\n`;
       deps.warn?.(
         `[cleo hook] ${reason} No more automatic retries. Falling through to ask-enforce.\n`,
       );
     }
-    if (decision.kind === 'block' || decision.kind === 'hold') return { stdout: decision.answer };
+    if (decision.kind === 'block') return { stdout: await goalBlock(decision, deps) };
+    if (decision.kind === 'hold') return { stdout: decision.answer };
     if (decision.kind === 'final') notice = decision.answer ?? '';
   }
   const asked = await withDeadline(deps.askEnforce(stdin), ASK_ENFORCE_DEADLINE_MS, '', () =>
     deps.warn?.(
       `[cleo hook] ask-enforce gave no answer within ${ASK_ENFORCE_DEADLINE_MS} ms; treated as no block\n`,
     ),
-  );
+  ).catch(() => '');
   return { stdout: asked || notice, ...abandoned };
 }
 
@@ -290,13 +636,21 @@ async function runGoal(
   timeoutMs: number,
   deps: StopDispatchDeps,
 ): Promise<TickRun | null> {
-  if (!custom) {
-    const run = await deps.tickInProcess?.(input, timeoutMs);
-    if (run) return { started: true, ...run, ...(run.status === null ? { abandoned: true } : {}) };
-  }
-  const command = custom || (await deps.goalTick());
-  return command === null ? null : deps.runTick(command, input, timeoutMs);
+  if (custom) return deps.runTick(custom, input, timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  const run = await deps.tickInProcess?.(input, timeoutMs);
+  if (run) return { started: true, ...run, ...(run.status === null ? { abandoned: true } : {}) };
+  // An older runtime uses a subprocess. Discovery has already spent part of this Stop.
+  const expired: TickRun = { started: true, status: null, stdout: '' };
+  if (Date.now() >= deadline) return expired;
+  const command = await withDeadline(deps.goalTick(), deadline - Date.now(), undefined);
+  const remaining = deadline - Date.now();
+  if (command === undefined || remaining <= 0) return expired;
+  return command === null ? null : deps.runTick(command, input, remaining);
 }
+
+/** Typed prefix of the warning for a session end that is not confirmed (T15648). */
+export const SESSION_NOT_ENDED = 'E_SESSION_NOT_ENDED';
 
 /**
  * `cleo hook session-end` (T13913): the provider's real session end ends the
@@ -304,23 +658,66 @@ async function runGoal(
  * detached, waited for at most `waitMs` ({@link SESSION_END_WAIT_MS}), its
  * output kept off the harness's streams. A Stop never calls this.
  *
+ * A refused end leaves the session and its claims active, so it warns with
+ * {@link SESSION_NOT_ENDED}, the failed step and its fix (T15648).
+ *
  * @param warn - Receives a diagnostic line (failed or overrunning session end).
  * @param waitMs - Longest wait (tests shorten it).
- * @returns Resolves on exit or at the deadline; never rejects.
+ * @returns Whether the session ended (or there was none); false when it was
+ *   refused or is still running at the deadline. Never rejects.
  */
-export function sessionEndHook(
+export async function sessionEndHook(
   warn: (line: string) => void,
   waitMs: number = SESSION_END_WAIT_MS,
-): Promise<void> {
+): Promise<boolean> {
   const cli = process.argv[1];
-  return runBounded(
+  let dir: string | null = null;
+  let fd: number | 'ignore' = 'ignore';
+  let release: (dir: string) => void = () => {};
+  try {
+    const scratch = await import('@cleocode/core/paths.js');
+    dir = scratch.allocateScratch({ owner: 'hook/session-end', purpose: 'answer' });
+    fd = openSync(join(dir, 'answer.json'), 'w', 0o600);
+    release = scratch.releaseScratch;
+  } catch {
+    // Without the answer the warning still names the exit code.
+  }
+  const lines: string[] = [];
+  const ended = await runBounded(
     cli ? process.execPath : 'cleo',
     [...(cli ? [cli] : []), 'session', 'end', '--quiet'],
     waitMs,
     'session end',
-    warn,
+    (line) => lines.push(line),
     SESSION_END_BENIGN_EXITS,
+    fd,
   );
+  if (typeof fd === 'number') closeSync(fd);
+  if (!ended) {
+    const answer = dir === null ? '' : refusalOf(join(dir, 'answer.json'));
+    for (const line of lines) warn(line);
+    warn(
+      `[cleo hook] ${SESSION_NOT_ENDED}: ${answer || "the CLEO session may still be active and hold its claims. Check with 'cleo session list --status active', then run 'cleo session end --session <id>'."}\n`,
+    );
+  }
+  if (dir !== null) release(dir);
+  return ended;
+}
+
+/** The refusal in a `cleo session end` answer as one line with its fix, or '' when there is none. */
+function refusalOf(path: string): string {
+  try {
+    const answer = JSON.parse(readFileSync(path, 'utf8')) as HookJsonValue;
+    const error = isRecord(answer) ? answer.error : undefined;
+    if (error === undefined || !isRecord(error) || typeof error.message !== 'string') return '';
+    const fix = typeof error.fix === 'string' ? ` Fix: ${error.fix}` : '';
+    const { details } = error;
+    const active = details !== undefined && isRecord(details) && details.ended === false;
+    const state = active ? ' The CLEO session is still active and keeps its claims.' : '';
+    return `${error.message.replace(/\.$/, '')}.${state}${fix}`;
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -351,6 +748,21 @@ export async function askEnforceOptedOut(
   return mode === 'off';
 }
 
+/** Start the lead's external checkpoint refresh in a detached child and return immediately. */
+export function refreshLeadCheckpointDetached(
+  provider: StopDispatchProvider,
+  env: Readonly<Record<string, string | undefined>>,
+): void {
+  const cli = process.argv[1];
+  const child = spawn(
+    cli ? process.execPath : 'cleo',
+    [...(cli ? [cli] : []), 'hook', 'stop', '--provider', provider, '--refresh-lead-checkpoint'],
+    { detached: true, stdio: 'ignore', env: { ...process.env, ...env } },
+  );
+  child.on('error', () => {});
+  child.unref();
+}
+
 /**
  * The real side effects: the tick through the shell (the command is the
  * project's own configuration) and ask-enforce in-process.
@@ -371,6 +783,15 @@ export function processStopDispatchDeps(
     provider === 'codex' && !stopInsideCleoProject(input, env);
   return {
     provider,
+    // Without a declared role the child reads it from the session record; a declared worker never asks.
+    ...(!env.CLEO_AGENT_ROLE || env.CLEO_AGENT_ROLE === 'lead'
+      ? {
+          refreshCheckpoint: (input) => {
+            if (env.CLEO_AGENT_ROLE === 'lead' || stopInsideCleoProject(input, env))
+              refreshLeadCheckpointDetached(provider, env);
+          },
+        }
+      : {}),
     askEnforce: async (input) => {
       if (outside(input)) return '';
       const entry = await import('./ask-enforce-entry.js');
@@ -386,16 +807,30 @@ export function processStopDispatchDeps(
       return goalTickCommand({ ...process.env, ...env });
     },
     tickInProcess: async (input, timeoutMs) => {
-      const { runGoalTick } = await import('@cleocode/core/goal/runtime.js');
-      return runGoalTick(input, {
-        projectRoot: process.cwd(),
+      const deadline = Date.now() + timeoutMs;
+      const runtime = await withDeadline(
+        import('@cleocode/core/goal/runtime.js'),
         timeoutMs,
+        undefined,
+      );
+      const remaining = deadline - Date.now();
+      if (!runtime || remaining <= 0) return { status: null, stdout: '' };
+      return runtime.runGoalTick(input, {
+        projectRoot: goalWorkspaceRoot(input, env) ?? process.cwd(),
+        timeoutMs: remaining,
         provider,
         env: { ...process.env, ...env },
       });
     },
     hasGoalWorkspace: (input) => !outside(input) && hasGoalWorkspace(input, env),
-    runTick: (command, input, timeoutMs) => runTickKillable(command, input, timeoutMs, provider),
+    runTick: (command, input, timeoutMs) =>
+      runTickKillable(
+        command,
+        input,
+        timeoutMs,
+        provider,
+        goalWorkspaceRoot(input, env) ?? undefined,
+      ),
     warn,
   };
 }
@@ -420,7 +855,8 @@ export const SESSION_END_BENIGN_EXITS: readonly number[] = [
  * @param label - Name used in the warning.
  * @param warn - Receives the diagnostic line.
  * @param benignExits - Non-zero exit codes that are expected and get no warning.
- * @returns Resolves on exit or at the deadline, whichever comes first.
+ * @param stdout - Descriptor that receives its stdout. @defaultValue none
+ * @returns On exit or at the deadline, whichever comes first: whether it ended with 0 or a benign exit.
  */
 export function runBounded(
   command: string,
@@ -429,36 +865,41 @@ export function runBounded(
   label: string,
   warn: (line: string) => void,
   benignExits: readonly number[] = [],
-): Promise<void> {
+  stdout: number | 'ignore' = 'ignore',
+): Promise<boolean> {
   return new Promise((done) => {
     const started = Date.now();
     let settled = false;
-    const child = spawn(command, [...args], { detached: true, stdio: 'ignore' });
+    const child = spawn(command, [...args], {
+      detached: true,
+      stdio: ['ignore', stdout, 'ignore'],
+    });
     const timer = setTimeout(() => {
       settled = true;
       child.unref();
       warn(
         `[cleo hook] ${label} still running after ${Date.now() - started} ms; left to finish in the background\n`,
       );
-      done();
+      done(false);
     }, waitMs);
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       warn(`[cleo hook] ${label} failed after ${Date.now() - started} ms: ${err.message}\n`);
-      done();
+      done(false);
     });
     child.on('exit', (code, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (code !== 0 && (code === null || !benignExits.includes(code))) {
+      const ok = code !== null && (code === 0 || benignExits.includes(code));
+      if (!ok) {
         warn(
           `[cleo hook] ${label} failed after ${Date.now() - started} ms (${signal ?? `exit ${code}`})\n`,
         );
       }
-      done();
+      done(ok);
     });
   });
 }
@@ -476,10 +917,50 @@ function stopDirectory(input: string, env: Readonly<Record<string, string | unde
 }
 
 /**
- * Whether `.opencode/goals/` exists at or above the Stop's project (the harness
- * project directory `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the
- * process's), searching no higher than the repository: the first directory
- * holding `.git` or `.cleo`.
+ * The Stop directory and its parents, nearest first, below the home directory:
+ * `~/.cleo` is CLEO's global home, never a project.
+ */
+function* stopDirectories(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Generator<string> {
+  const home = homedir();
+  for (let dir = stopDirectory(input, env); dir !== home; ) {
+    yield dir;
+    const up = dirname(dir);
+    if (up === dir) return;
+    dir = up;
+  }
+}
+
+/**
+ * Look for the canonical or legacy goal store from the Stop directory up to
+ * and including the first `.git` or `.cleo` root, below the home directory.
+ * The tick validates overrides and runs in the directory returned here.
+ *
+ * @param input - The Stop JSON.
+ * @param env - Environment.
+ * @returns The directory that holds the store, or null when there is none.
+ */
+export function goalWorkspaceRoot(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string | null {
+  for (const dir of stopDirectories(input, env)) {
+    if (existsSync(join(dir, '.opencode', 'goals'))) return dir;
+    const cleo = join(dir, '.cleo');
+    if (existsSync(cleo)) {
+      return existsSync(join(cleo, 'goals')) || existsSync(join(cleo, 'goal-store.json'))
+        ? dir
+        : null;
+    }
+    if (existsSync(join(dir, '.git'))) return null;
+  }
+  return null;
+}
+
+/**
+ * Whether {@link goalWorkspaceRoot} finds a goal store for this Stop.
  *
  * @param input - The Stop JSON.
  * @param env - Environment.
@@ -489,16 +970,7 @@ export function hasGoalWorkspace(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  let dir = stopDirectory(input, env);
-  for (;;) {
-    if (existsSync(join(dir, '.opencode', 'goals'))) return true;
-    // The repository root bounds the search (a monorepo keeps goals there): a stray
-    // `~/.opencode/goals` above it must not turn the tick on for every project below.
-    if (existsSync(join(dir, '.git')) || existsSync(join(dir, '.cleo'))) return false;
-    const up = dirname(dir);
-    if (up === dir) return false;
-    dir = up;
-  }
+  return goalWorkspaceRoot(input, env) !== null;
 }
 
 /**
@@ -515,12 +987,8 @@ export function stopInsideCleoProject(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  const home = homedir();
-  for (let dir = stopDirectory(input, env); dir !== home; ) {
+  for (const dir of stopDirectories(input, env)) {
     if (existsSync(join(dir, '.cleo'))) return true;
-    const up = dirname(dir);
-    if (up === dir) return false;
-    dir = up;
   }
   return false;
 }
@@ -535,6 +1003,7 @@ export function stopInsideCleoProject(
  * @param timeoutMs - Deadline.
  * @param provider - The harness whose Stop this is, passed to the tick as
  *   {@link GOAL_TICK_PROVIDER_ENV}; the rest of the environment is inherited.
+ * @param cwd - Directory the tick runs in. @defaultValue this process's
  * @returns What the tick did.
  */
 export function runTickKillable(
@@ -542,13 +1011,15 @@ export function runTickKillable(
   input: string,
   timeoutMs: number,
   provider?: StopDispatchProvider,
+  cwd?: string,
 ): Promise<TickRun> {
-  return new Promise<TickRun>((done) => {
+  return new Promise<TickRun>((done, reject) => {
     let stdout = '';
     let timedOut = false;
     const deadline = Date.now() + timeoutMs;
     const child = spawn(command, {
       shell: true,
+      cwd,
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
       env: {
@@ -565,31 +1036,34 @@ export function runTickKillable(
         // Still bound the Stop even if the group cannot be signalled.
       }
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      signal('SIGTERM');
-      setTimeout(() => {
-        signal('SIGKILL');
-        // A grandchild that escaped the group may still hold stdout.
-        child.stdout.destroy();
-        child.unref();
-        done({ started, status: null, stdout: '' });
-      }, TICK_KILL_GRACE_MS);
-    }, deadline - Date.now());
+    const timer = setTimeout(
+      () => {
+        timedOut = true;
+        signal('SIGTERM');
+        setTimeout(() => {
+          signal('SIGKILL');
+          // A grandchild that escaped the group may still hold stdout.
+          child.stdout.destroy();
+          child.unref();
+          done({ started, status: null, stdout: '' });
+        }, TICK_KILL_GRACE_MS);
+      },
+      Math.max(1, deadline - Date.now()),
+    );
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       if (stdout.length < MAX_TICK_OUTPUT_BYTES) stdout += chunk;
     });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (timedOut) return;
       clearTimeout(timer);
-      done({ started, status: code, stdout });
+      done({ started, status: code, stdout, ...(signal ? { signal } : {}) });
     });
-    child.on('error', () => {
+    child.on('error', (err) => {
       clearTimeout(timer);
-      done({ started, status: null, stdout: '' });
+      reject(err);
     });
     child.stdin.on('error', () => {}); // a tick that never reads stdin
     child.stdin.end(input);
-  }).catch(() => ({ started: false, status: null, stdout: '' }));
+  });
 }

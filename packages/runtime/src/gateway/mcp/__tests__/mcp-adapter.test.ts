@@ -176,6 +176,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     expect(tool?.inputSchema.required ?? []).toEqual([]);
     expect(Object.keys(tool?.inputSchema.properties ?? {}).sort()).toEqual([
       'compact',
+      'crashCheckpoint',
       'cursor',
       'gitCursor',
       'gitPage',
@@ -184,10 +185,15 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
       'limit',
       'mbx',
       'prs',
+      'resume',
       'state',
       'workers',
     ]);
     expect(tool?.inputSchema.properties.lead).toMatchObject({ type: 'boolean' });
+    expect(tool?.inputSchema.properties.crashCheckpoint).toMatchObject({
+      type: 'boolean',
+      description: expect.stringMatching(/lead=true.*previous, tasks or workers.*No transfer/),
+    });
     expect(tool?.inputSchema.properties.workers).toMatchObject({
       type: 'boolean',
       description: expect.stringContaining('local Orca dispatches for this project'),
@@ -236,15 +242,21 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
         ...T14879_TOOL_NAMES,
         'cleo_tasks_claim_show',
         'cleo_admin_tool_tree',
+        'cleo_memory_decision_get',
         'cleo_nexus_impact',
         'cleo_session_board',
         'cleo_tools_adapter_capabilities',
         'cleo_session_job_list',
         'cleo_session_job_hold',
         'cleo_session_job_release',
+        // T15642: standing lead directives.
+        'cleo_session_directive_list',
+        'cleo_session_directive_add',
+        'cleo_session_directive_replace',
+        'cleo_session_directive_retire',
       ].sort(),
     );
-    expect(names).toHaveLength(82);
+    expect(names).toHaveLength(87);
   });
 
   it('Phase 1.6d gate tools publish their real input schemas (not empty objects)', () => {
@@ -363,6 +375,36 @@ describe('R3-T4 MCP tools/call — gateway routing', () => {
     };
     return { handler, calls };
   }
+
+  it('T15722 exposes decision lookup locally and preserves the requested store', async () => {
+    const name = 'cleo_memory_decision_get';
+    const schema = buildToolsList().find((tool) => tool.name === name)?.inputSchema;
+    expect(schema?.required).toEqual(['id']);
+    expect(schema?.properties).toMatchObject({ id: { type: 'string' }, scope: { type: 'string' } });
+    const { CLEO_RPC_REMOTE_OPERATIONS } = await import('../cleo-rpc.js');
+    expect(CLEO_RPC_REMOTE_OPERATIONS).not.toContain('memory.decision.get');
+
+    const { handler, calls } = fakeHandler();
+    const inputs = [
+      { id: 'D042' },
+      { id: 'D042', scope: 'project' },
+      { id: 'D042', scope: 'global' },
+    ];
+    for (const input of inputs) {
+      expect((await callTool(handler, name, input)).isError).toBeFalsy();
+    }
+    expect(calls).toEqual(
+      inputs.map((params) =>
+        expect.objectContaining({
+          source: 'mcp',
+          gateway: 'query',
+          domain: 'memory',
+          operation: 'decision.get',
+          params,
+        }),
+      ),
+    );
+  });
 
   it('T15575 exposes only local Nexus impact and forwards CLI options to the query', async () => {
     const name = 'cleo_nexus_impact';

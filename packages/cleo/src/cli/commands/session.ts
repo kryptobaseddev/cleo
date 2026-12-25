@@ -19,13 +19,19 @@
  *   cleo session record-decision  — record a decision made during the session
  *   cleo session decision-log     — show decisions recorded in a session
  *   cleo session job add|list|hold|release|remove — register jobs and control restart guidance
+ *   cleo session directive add|replace|retire|list — standing directives every lead read shows
  *
  * @task T4463
  * @epic T4454
  */
 
-import type { SessionContinuation } from '@cleocode/contracts';
+import type {
+  SessionContinuation,
+  SessionEndResult,
+  SessionHandoffShowResult,
+} from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { HandoffData } from '@cleocode/core/sessions/handoff.js';
 import { defineCommand, showUsage } from 'citty';
 import {
   dispatchFromCli,
@@ -35,7 +41,7 @@ import {
 } from '../../dispatch/adapters/cli.js';
 import { allowsCompactProjection } from '../field-context.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
+import { cliError, cliOutput } from '../renderers/index.js';
 
 /** cleo session start — start a new session */
 const startCommand = defineCommand({
@@ -191,15 +197,30 @@ async function promptOwnerAuthPassword(sessionName: string): Promise<string | nu
 async function continuationFromArgv(
   rawArgs: readonly string[],
 ): Promise<Partial<SessionContinuation>> {
-  const { flagValues } = await import('../repeated-flags.js');
+  const { readFlags } = await import('../repeated-flags.js');
+  const read = (name: string, single = false) => {
+    const { values, count } = readFlags(rawArgs, name);
+    const blank = name !== 'note' && name !== 'next-action' && values.some((v) => !v.trim());
+    if (count !== values.length || (single && count > 1) || blank) {
+      cliError(
+        `Provide --${name}${single ? ' once' : ''} with a value or omit it.`,
+        ExitCode.INVALID_INPUT,
+        { name: 'E_INVALID_INPUT', fix: 'Check cleo session end --help before retrying.' },
+        { operation: 'session.end' },
+      );
+      process.exit(ExitCode.INVALID_INPUT);
+    }
+    return values;
+  };
+  for (const name of ['session', 'note', 'emit-markdown', 'stale']) read(name, true);
   return {
-    changedWork: flagValues(rawArgs, 'changed'),
-    nextActions: flagValues(rawArgs, 'next-action'),
-    blockers: flagValues(rawArgs, 'blocker'),
-    branches: flagValues(rawArgs, 'branch'),
-    worktrees: flagValues(rawArgs, 'worktree'),
-    prHeads: flagValues(rawArgs, 'pr-head'),
-    refs: flagValues(rawArgs, 'ref'),
+    changedWork: read('changed'),
+    nextActions: read('next-action'),
+    blockers: read('blocker'),
+    branches: read('branch'),
+    worktrees: read('worktree'),
+    prHeads: read('pr-head'),
+    refs: read('ref'),
   };
 }
 
@@ -266,10 +287,19 @@ const endCommand = defineCommand({
     },
   },
   async run({ args, rawArgs }) {
+    const emitMarkdownPath = args['emit-markdown'];
+    const continuation = await continuationFromArgv(rawArgs ?? []);
     if (args.stale !== undefined || args.apply || args['dry-run']) {
-      if (args.stale === undefined || (args.apply && args['dry-run'])) {
+      if (
+        args.stale === undefined ||
+        (args.apply && args['dry-run']) ||
+        args.session !== undefined ||
+        args.note !== undefined ||
+        emitMarkdownPath !== undefined ||
+        Object.values(continuation).some((values) => values.length)
+      ) {
         cliError(
-          'session end: --dry-run and --apply need --stale <age>, and only one of them.',
+          'Bulk session end accepts only --stale <age> with either --dry-run or --apply. Save individual handoffs separately.',
           ExitCode.INVALID_INPUT,
           { name: 'E_INVALID_INPUT', fix: 'cleo session end --stale 7d --dry-run' },
           { operation: 'session.end' },
@@ -285,8 +315,6 @@ const endCommand = defineCommand({
       );
       return;
     }
-    const emitMarkdownPath = args['emit-markdown'] as string | undefined;
-    const continuation = await continuationFromArgv(rawArgs ?? []);
     // Citty keeps the last flag. Follow the written order, preserving an explicit empty hint.
     const firstAction = continuation.nextActions?.find((value) => value.trim())?.trim();
     const endParams = {
@@ -307,25 +335,37 @@ const endCommand = defineCommand({
         handleRawError(response, { command: 'session end', operation: 'session.end' });
       }
 
+      const sessionId = (response.data as SessionEndResult | undefined)?.sessionId;
       try {
-        const handoffResp = await dispatchRaw('query', 'session', 'handoff.show', {});
-        const handoffData = handoffResp.success
-          ? (handoffResp.data as
-              | { sessionId: string; handoff: Record<string, unknown> }
-              | null
-              | undefined)
-          : null;
-        if (handoffData?.handoff) {
-          const { emitHandoffMarkdown } = await import('@cleocode/core/internal');
-          await emitHandoffMarkdown(
-            emitMarkdownPath,
-            handoffData.handoff as unknown as Parameters<typeof emitHandoffMarkdown>[1],
-            { sessionId: handoffData.sessionId },
-          );
+        if (!sessionId) throw new Error('Missing session ID in the end receipt');
+        // Read the exact writer before CLI projection can shorten the debrief.
+        const { sessionDebriefShow, getProjectRoot, emitHandoffMarkdown } = await import(
+          '@cleocode/core/internal'
+        );
+        const saved = await sessionDebriefShow(getProjectRoot(), sessionId);
+        if (!saved.success) throw new Error(saved.error.message);
+        if (
+          !saved.data?.handoff ||
+          ('sessionId' in saved.data && saved.data.sessionId !== sessionId)
+        ) {
+          throw new Error('Missing or mismatched saved handoff');
         }
+        await emitHandoffMarkdown(emitMarkdownPath, saved.data.handoff as HandoffData, {
+          sessionId,
+        });
       } catch (err) {
-        // Non-fatal: markdown emission is opt-in. Surface a warning to stderr.
-        humanWarn(`[cleo] session end --emit-markdown failed: ${(err as Error).message}`);
+        cliError(
+          `Session end succeeded but Markdown export failed. ${err instanceof Error ? err.message : String(err)}`,
+          ExitCode.GENERAL_ERROR,
+          {
+            name: 'E_EXPORT_FAILED',
+            retryable: false,
+            fix: `Do not repeat session end. Run cleo session show ${sessionId ?? '<id>'} --include debrief --full`,
+          },
+          { operation: 'session.end' },
+          { data: response.data },
+        );
+        process.exit(ExitCode.GENERAL_ERROR);
       }
 
       cliOutput(response.data ?? {}, { command: 'session', operation: 'session.end' });
@@ -359,7 +399,7 @@ const handoffCommand = defineCommand({
       handleRawError(response, { command: 'session handoff', operation: 'session.handoff.show' });
     }
 
-    const data = response.data as { sessionId: string; handoff: Record<string, unknown> } | null;
+    const data = response.data as SessionHandoffShowResult | null;
 
     if (!data?.handoff) {
       cliOutput(
@@ -374,11 +414,14 @@ const handoffCommand = defineCommand({
       return;
     }
 
-    const { sessionId, handoff } = data;
+    const { sessionId } = data;
+    const handoff = data.handoff as HandoffData;
 
     // Format the handoff data for display
     const formattedHandoff = {
       sessionId,
+      claimedTaskIdsAtEnd: handoff.claimedTaskIdsAtEnd,
+      continuation: handoff.continuation ?? null,
       lastTask: handoff.lastTask ?? 'None',
       tasksCompleted: handoff.tasksCompleted ?? [],
       tasksCreated: handoff.tasksCreated ?? [],
@@ -392,7 +435,9 @@ const handoffCommand = defineCommand({
       noteChars: handoff.noteChars ?? (typeof handoff.note === 'string' ? handoff.note.length : 0),
       nextAction: handoff.nextAction ?? null,
       nextActionTruncation: handoff.nextActionTruncation,
-      ...(handoff.nextAction ? { actionPrStatus: 'unknown' } : {}),
+      ...(handoff.nextAction || handoff.continuation?.nextActions?.length
+        ? { actionPrStatus: 'unknown' }
+        : {}),
       nextActionChars:
         handoff.nextActionChars ??
         (typeof handoff.nextAction === 'string' ? handoff.nextAction.length : 0),
@@ -467,6 +512,8 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.workers === true && { workers: true }),
         ...(args.lead === true && { lead: true }),
+        ...(args['crash-checkpoint'] === true && { crashCheckpoint: true }),
+        ...(args.resume === true && { resume: true }),
         ...(args.compact === true &&
           (args.jobs === true ||
             args.lead === true ||
@@ -503,24 +550,136 @@ const resumeCommand = defineCommand({
   },
 });
 
+/** cleo session directive add — record a standing directive (T15642). */
+const directiveAddCommand = defineCommand({
+  meta: {
+    name: 'add',
+    description: 'Record a standing directive every later lead read shows in full',
+  },
+  args: {
+    text: { type: 'positional', description: 'The whole instruction', required: true },
+    task: {
+      type: 'string',
+      description: 'Root task it stands on (default: the declared continuation root)',
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'session',
+      'directive.add',
+      { text: args.text, taskId: args.task },
+      { command: 'session directive add', operation: 'session.directive.add' },
+    );
+  },
+});
+
+/** cleo session directive replace — supersede a current directive (T15642). */
+const directiveReplaceCommand = defineCommand({
+  meta: {
+    name: 'replace',
+    description: 'Replace a current directive; the old one stays listed as superseded',
+  },
+  args: {
+    id: { type: 'positional', description: 'Current directive id', required: true },
+    text: { type: 'positional', description: 'The whole new instruction', required: true },
+    reason: { type: 'string', description: 'Why it changed' },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'session',
+      'directive.replace',
+      { id: args.id, text: args.text, reason: args.reason },
+      { command: 'session directive replace', operation: 'session.directive.replace' },
+    );
+  },
+});
+
+/** cleo session directive retire — withdraw a current directive (T15642). */
+const directiveRetireCommand = defineCommand({
+  meta: { name: 'retire', description: 'Withdraw a current directive; it stays listed as retired' },
+  args: {
+    id: { type: 'positional', description: 'Current directive id', required: true },
+    reason: { type: 'string', description: 'Why it no longer applies', required: true },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'session',
+      'directive.retire',
+      { id: args.id, reason: args.reason },
+      { command: 'session directive retire', operation: 'session.directive.retire' },
+    );
+  },
+});
+
+/** cleo session directive list — every directive with its state (T15642). */
+const directiveListCommand = defineCommand({
+  meta: {
+    name: 'list',
+    description: 'List directives with their state: current, superseded or retired',
+  },
+  args: { task: { type: 'string', description: 'Only this root task' } },
+  async run({ args }) {
+    await dispatchFromCli(
+      'query',
+      'session',
+      'directive.list',
+      { taskId: args.task },
+      { command: 'session directive list', operation: 'session.directive.list' },
+    );
+  },
+});
+
+/** cleo session directive — standing directives, independent of task notes (T15642). */
+const directiveCommand = defineCommand({
+  meta: {
+    name: 'directive',
+    description: 'Standing directives shown in full on the lead board, resume and lead hooks',
+  },
+  subCommands: {
+    add: directiveAddCommand,
+    replace: directiveReplaceCommand,
+    retire: directiveRetireCommand,
+    list: directiveListCommand,
+  },
+  async run({ cmd, rawArgs }) {
+    const firstArg = rawArgs?.find((a) => !a.startsWith('-'));
+    if (firstArg && cmd.subCommands && firstArg in cmd.subCommands) return;
+    await showUsage(cmd);
+  },
+});
+
 /** cleo session job add — register a background job with a restart hint (T14923). */
 const jobAddCommand = defineCommand({
   meta: {
     name: 'add',
     description:
-      'Register a background job (loop, watcher, worker) this session started, so cleo session resume lists it once its process is gone',
+      'Register a job. Supply a target to show its status and re-arm command on cleo resume.',
   },
   args: {
     command: { type: 'string', description: 'The command that runs the job', required: true },
     purpose: { type: 'string', description: 'Why the job runs', required: true },
     restart: {
       type: 'string',
-      description: 'How to restart it after it died (a command or an instruction)',
+      description: 'Re-arm command or instructions for manual review. Never executed by resume.',
       required: true,
     },
+    kind: { type: 'string', description: 'background, watcher, worker (e.g. Orca) or remote' },
+    owner: {
+      type: 'string',
+      description: 'Responsible agent (defaults to the registering session)',
+    },
+    target: { type: 'string', description: 'Task (T123) or PR (#123) for a tracked job' },
+    'remote-id': {
+      type: 'string',
+      description: 'External worker or run id. Required for remote jobs.',
+    },
+    host: { type: 'string', description: 'Execution host. Other hosts have unknown liveness.' },
     pid: {
       type: 'string',
-      description: 'Process id of the job; without it the job is reported gone only after a reboot',
+      description: 'Local process id. Remote jobs are never probed locally.',
     },
   },
   async run({ args }) {
@@ -540,6 +699,11 @@ const jobAddCommand = defineCommand({
       command: String(args.command),
       purpose: String(args.purpose),
       restartHint: String(args.restart),
+      kind: args.kind,
+      owner: args.owner,
+      target: args.target,
+      remoteId: args['remote-id'],
+      host: args.host,
       ...(args.pid !== undefined ? { pid: Number(args.pid) } : {}),
       sessionId,
     });
@@ -1209,7 +1373,17 @@ export const sessionCommand = defineCommand({
     board: async () => ({
       ...boardCommand,
       args: {
-        ...(await import('./resume.js')).resumeCommand.args,
+        // `session board` is always the board, so `--board` has no meaning here.
+        ...Object.fromEntries(
+          Object.entries((await import('./resume.js')).resumeCommand.args ?? {}).filter(
+            ([name]) => name !== 'board',
+          ),
+        ),
+        resume: {
+          type: 'boolean' as const,
+          description:
+            'The view `cleo resume` prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with --no-prs and --no-mbx.',
+        },
         workers: {
           type: 'boolean' as const,
           description:
@@ -1222,7 +1396,12 @@ export const sessionCommand = defineCommand({
         lead: {
           type: 'boolean' as const,
           description:
-            'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <recheckCursor>.',
+            'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <refreshCursor> for a replacement on change, or --cursor <recheckCursor> to reject changes.',
+        },
+        'crash-checkpoint': {
+          type: 'boolean' as const,
+          description:
+            'With --lead alone, read the full bounded durable crash checkpoint, its recovery items and exact expansion commands. Add --cursor previous for the last checkpoint of the lead it replaced, --cursor tasks for every claimed task, or --cursor workers for every worker record.',
         },
       },
     }),
@@ -1243,6 +1422,7 @@ export const sessionCommand = defineCommand({
     // T9975 — per-agent session isolation
     adopt: adoptCommand,
     job: jobCommand,
+    directive: directiveCommand,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

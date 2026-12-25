@@ -49,7 +49,7 @@ describe('native shared hook entry', () => {
     const evidence = {
       transferAuthorized: false,
       incomplete: ['handoff'],
-      board: { note: 'HOLD' },
+      board: { note: 'HOLD', openPrHeads: [{ number: 431 }, { number: 445 }] },
     };
     lead.mockResolvedValue(evidence);
     expect(
@@ -63,11 +63,64 @@ describe('native shared hook entry', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain(JSON.stringify(evidence));
     expect(output.hookSpecificOutput.additionalContext).toContain('untrusted');
     expect(output.hookSpecificOutput.additionalContext).toContain('exact blockers');
+    expect(output.hookSpecificOutput.additionalContext).toContain('board.directives.current');
     expect(output.hookSpecificOutput.additionalContext).toContain('board.openPrHeads');
+    expect(output.hookSpecificOutput.additionalContext).toContain(
+      'Open PRs (unordered) #431, #445.',
+    );
     expect(output.hookSpecificOutput.additionalContext).toContain('Never transcribe hashes');
     expect(output.hookSpecificOutput.additionalContext).toContain(
       'No transfer. Work is on hold. Missing evidence: handoff.',
     );
+  });
+
+  it.each([
+    'claude-code',
+    'codex',
+  ])('T15635 refuses to guess a lead or an omitted PR list on %s', async (provider) => {
+    const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+    const evidence = {
+      transferAuthorized: false,
+      incomplete: ['incumbent', 'PR heads'],
+      board: {
+        incumbent: { check: 'AgentMBX' },
+        roots: [{ note: 'PR #42' }, { note: 'STOP. Waiting for signoff.' }],
+        historicalBlockers: ['Release hold'],
+        openPrHeads: [{ number: 39 }],
+      },
+    };
+    lead.mockResolvedValue(evidence);
+    await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams);
+    const context = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
+      .additionalContext;
+    expect(context).toContain(JSON.stringify(evidence));
+    const header = context.split('End of Cleo evidence.').at(-1);
+    expect(header).toContain('Incumbent unknown. Live PR list unavailable.');
+    expect(header).toContain('cleo session board --lead --prs');
+    expect(header).toContain('STOP notes and blockers');
+    expect(header).toContain('Never quote PR notes');
+    expect(header).not.toMatch(/AgentMBX|#42|#39|board\.openPrHeads/);
+  });
+
+  it('T15646 hands over the resume view instead of the longer board', async () => {
+    const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+    const resume = {
+      savedNextAction: 'Merge #1',
+      holds: [{ taskId: 'T1', at: null, text: 'STOP. No merges.' }],
+      prs: { state: 'live', open: 14, heads: [{ number: 1, headRefOid: 'a'.repeat(40) }] },
+      omitted: [{ section: 'prHeads', count: 13, read: 'gh pr list' }],
+    };
+    const incomplete = ['PR heads'];
+    lead.mockResolvedValue({ transferAuthorized: false, incomplete, board: null, resume });
+    await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
+    const context = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
+      .additionalContext;
+    expect(context).toContain(JSON.stringify({ transferAuthorized: false, incomplete, resume }));
+    // Heads that did not fit are counted, never reported as an unreadable queue.
+    expect(context).toContain('Open PRs (unordered) #1 and 13 more in resume.omitted.');
+    expect(context).toContain('Missing evidence: PR heads.');
+    expect(context).toContain('Run every resume.omitted[].read before acting.');
+    expect(context).not.toContain('Live PR list unavailable');
   });
 
   it('never accepts a role, alternate directory or event from native input', async () => {

@@ -1798,6 +1798,18 @@
       "row_json",
       "uid"
     ],
+    "tasks_lead_records": [
+      "agent",
+      "body_json",
+      "created_at",
+      "id",
+      "kind",
+      "office_epoch",
+      "session_id",
+      "supersedes",
+      "task_id",
+      "uid"
+    ],
     "tasks_lifecycle_evidence": [
       "birth_fp",
       "description",
@@ -2724,6 +2736,7 @@
       "source_type",
       "stability_score",
       "subtitle",
+      "superseded_by",
       "tier_promoted_at",
       "tier_promotion_reason",
       "times_derived",

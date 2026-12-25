@@ -24,6 +24,7 @@ import { hybridSearch, recallEligibleDate, searchBrain } from '../brain-search.j
 import { searchSimilar } from '../brain-similarity.js';
 import {
   autoRowExclusionClause,
+  EXCLUDE_SESSION_GRADES,
   isCurrentMemoryEntry,
   memoryEligibilityClause,
 } from '../eligibility.js';
@@ -165,6 +166,9 @@ async function searchBrainCompactScoped(
   const accessor = await getBrainAccessor(projectRoot);
   const partial = historical.partialTypes?.includes('decision') === true;
   for (const match of historical.decisions) {
+    // FTS and LIKE already read the native row. Only a linked decision can
+    // lead to a successor. Keep the full lookup if the column is absent.
+    if ('superseded_by' in match && match.superseded_by === null) continue;
     let decision = await accessor.getDecision(match.id);
     const seen = new Set<string>();
     while (decision?.supersededBy && !seen.has(decision.id) && seen.size < 32) {
@@ -272,7 +276,7 @@ async function searchBrainCompactCurrent(
               ? 'pattern'
               : 'title';
       const dateColumn = table === 'patterns' ? 'extracted_at' : 'created_at';
-      const filters: string[] = [];
+      const filters: string[] = table === 'learnings' ? [EXCLUDE_SESSION_GRADES] : [];
       const values: string[] = [];
       if (peerId) {
         filters.push(

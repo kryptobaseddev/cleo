@@ -1023,6 +1023,7 @@ export type {
   KnowledgeRepairState,
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
+  KnowledgeWithheldRepair,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
@@ -2007,10 +2008,13 @@ export type {
   SessionContextDriftResult,
   SessionDecisionLogParams,
   SessionDecisionLogResult,
+  SessionEndMailbox,
   SessionEndParams,
+  SessionEndRearmJob,
   SessionEndResult,
   SessionEndStaleExclusion,
   SessionEndStaleResult,
+  SessionEndStep,
   SessionFindParams,
   SessionFindResult,
   SessionGcParams,
@@ -2610,6 +2614,7 @@ export type {
 } from './results.js';
 export type {
   ImplicitSessionStart,
+  LeadDirective,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
@@ -2619,6 +2624,7 @@ export type {
   ResumeBudgetFit,
   ResumeClaim,
   ResumeCoverage,
+  ResumeDirectives,
   ResumeEpicRollup,
   ResumeEvidence,
   ResumeFailedClose,

@@ -10,6 +10,7 @@
  * @task T975 — typed-dispatch migration (Wave D · T962)
  */
 
+import type { LeadDirective } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
@@ -700,6 +701,45 @@ export interface SessionEndStaleResult {
    */
   failed?: { sessionId: string; message: string };
 }
+/**
+ * What a session end did with the harness's AgentMBX mailbox (T15648).
+ * `unchecked` means nothing was released; `reason` says why. `unresolved` fails
+ * the end: a release was started and the mailbox is gone, but no receipt proves
+ * it, so each later end looks the receipt up again.
+ */
+export interface SessionEndMailbox {
+  state: 'released' | 'not-held' | 'unchecked' | 'unresolved';
+  /** The mailbox released (several are comma-separated), or left unproven when `unchecked`. */
+  name?: string;
+  reason?: string;
+  /** AgentMBX's id for the release still to be proven, when it returned one. */
+  receiptId?: string;
+}
+
+/** A job the ended session registered, for its successor to re-arm (T15648). */
+export interface SessionEndRearmJob {
+  id: string;
+  purpose: string;
+  command: string;
+  /** How to restart it. */
+  restartHint: string;
+  /** State when the session ended; one running inside the harness stops with it. */
+  state: SessionBackgroundJobStatus['state'];
+}
+
+/**
+ * The step of `session.end` that failed (T15648), as `error.details.failedStep`.
+ * The session is not reported ended after any of them.
+ */
+export type SessionEndStep =
+  | 'prepare'
+  | 'save'
+  | 'save.verify'
+  | 'mail.release'
+  | 'seat.release'
+  | 'commit'
+  | 'commit.verify';
+
 /** Result of `session.end`. */
 export interface SessionEndResult {
   /** First action clipped in the ordered list, with its one-based position. */
@@ -715,7 +755,20 @@ export interface SessionEndResult {
     warning: string;
   };
   sessionId: string;
+  /** Always `true`: a failed step returns an error instead. */
   ended: boolean;
+  /** The committed handoff and debrief were read back in a fresh process and match (T15648). */
+  handoffVerified?: true;
+  /** Tasks whose claims this end released (T15648). */
+  claimsReleased?: string[];
+  /** The harness's mailbox (T15648). */
+  mailbox?: SessionEndMailbox;
+  /** Epoch of the project office seat released, when this session's agent held it (T15648). */
+  seatReleased?: number;
+  /** Registered jobs to re-arm in the next session, except those on hold (T15648). */
+  rearm?: SessionEndRearmJob[];
+  /** Follow-up work that failed after the end committed (T15648). */
+  warnings?: string[];
   /**
    * A summarization prompt built from this session's debrief data.
    * Populated when `brain.summarization.enabled` is true.
@@ -737,6 +790,18 @@ export interface SessionResumeParams {
 export interface SessionBackgroundJob {
   /** Registry id (`job_<8 hex>`). */
   id: string;
+  /** Kind of work, absent on legacy records. */
+  kind?: 'background' | 'watcher' | 'worker' | 'remote';
+  /** Responsible agent or session. */
+  owner?: string;
+  /** Task or PR the lead wants to track on resume. */
+  target?: string;
+  /** External identifier, such as an Orca dispatch or remote run id. */
+  remoteId?: string;
+  /** Display label for the execution host. */
+  host?: string;
+  /** Hashed local machine identity. Null marks external work, absent on legacy registrations. */
+  machineId?: string | null;
   /** The command that runs the job. */
   command: string;
   /** Why the job runs. */
@@ -754,6 +819,8 @@ export interface SessionBackgroundJob {
   };
   /** Process id of the running job, when the registering agent knew it. */
   pid: number | null;
+  /** Stable process start identity, if observable when the PID was recorded. */
+  pidStart?: string | null;
   /** Session that registered the job. */
   sessionId: string;
   /** ISO time of registration. */
@@ -821,10 +888,10 @@ export interface SessionSupervisedServer {
 
 /** A registered background job with its probed state (T14923). */
 export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
-  /** `gone`: rebooted since registration or its process exited; `unknown`: no pid to probe. */
+  /** Only a matching local process identity establishes `running`. */
   state: 'running' | 'gone' | 'unknown';
-  /** Why the job is gone: `reboot` or `exited`; `null` otherwise. */
-  goneReason: 'reboot' | 'exited' | null;
+  /** Evidence that the original process is gone. */
+  goneReason: 'reboot' | 'exited' | 'pid-reused' | null;
   /**
    * `true` when the job's command or restart hint names a session scratchpad
    * or temp directory, which a reboot or temp cleanup deletes: move the script
@@ -1046,6 +1113,23 @@ export type SessionOps = {
   readonly 'job.release': readonly [
     { id: string; holdId: string },
     { id: string; released: string },
+  ];
+  /** Every standing directive with its state, superseded and retired ones included (T15642). */
+  readonly 'directive.list': readonly [{ taskId?: string }, { directives: LeadDirective[] }];
+  /** Record a standing directive on a root task. */
+  readonly 'directive.add': readonly [
+    { text: string; taskId?: string },
+    { directive: LeadDirective },
+  ];
+  /** Replace a current directive; the old one stays recorded as superseded. */
+  readonly 'directive.replace': readonly [
+    { id: string; text: string; reason?: string },
+    { directive: LeadDirective; superseded: LeadDirective },
+  ];
+  /** Withdraw a current directive; it stays recorded as retired. */
+  readonly 'directive.retire': readonly [
+    { id: string; reason: string },
+    { directive: LeadDirective },
   ];
   readonly status: readonly [SessionStatusParams, SessionStatusResult];
   readonly list: readonly [SessionListParams, SessionListResult];

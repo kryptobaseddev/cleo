@@ -4,12 +4,16 @@
  *
  * Asserts that the gate list bundled into `cleo check arch`
  * (`packages/cleo/src/cli/commands/check.ts`) and the gate table documented in
- * `AGENTS.md` name the SAME set of lint scripts — and (T12658) that every
+ * `AGENTS-REFERENCE.md` name the SAME set of lint scripts — and (T12658) that every
  * bundled gate is run by at least one `.github/workflows/*.yml` step.
+ *
+ * The table lives in the `arch-gates` section of `AGENTS-REFERENCE.md`, printed
+ * by `cleo briefing inject --section arch-gates` (T15669: out of the
+ * always-loaded `AGENTS.md`).
  *
  * Why this exists
  * ---------------
- * Measured 2026-09-12: `cleo check arch` bundled 10 gates while the AGENTS.md
+ * Measured 2026-09-12: `cleo check arch` bundled 10 gates while the AGENTS-REFERENCE.md
  * table documented 15, and the two had drifted in BOTH directions — 9
  * documented gates the runner never ran, and 4 runner gates the table never
  * listed. Every agent is instructed to run `cleo check arch` to self-check
@@ -47,7 +51,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CHECK_TS = join(REPO_ROOT, 'packages/cleo/src/cli/commands/check.ts');
-const AGENTS_MD = join(REPO_ROOT, 'AGENTS.md');
+const GATE_TABLE_MD = join(REPO_ROOT, 'AGENTS-REFERENCE.md');
 const WORKFLOWS_DIR = join(REPO_ROOT, '.github/workflows');
 
 /** This gate itself — present in the runner by definition, and in the table. */
@@ -68,9 +72,9 @@ export function bundledScripts(source) {
 }
 
 /**
- * Scripts named in the AGENTS.md architectural-gate table.
+ * Scripts named in the AGENTS-REFERENCE.md architectural-gate table.
  *
- * Scoped to the table itself: AGENTS.md references other scripts elsewhere
+ * Scoped to the table itself: AGENTS-REFERENCE.md references other scripts elsewhere
  * (migration helpers, the worktree location lint) that are not arch gates.
  * A trailing `--strict` inside the cell is stripped — the table documents the
  * invocation, the runner supplies the mode flag.
@@ -80,7 +84,7 @@ export function documentedScripts(source) {
   const start = lines.findIndex((l) => l.startsWith('## SSoT & Architectural Gates'));
   if (start === -1) {
     throw new Error(
-      'lint-arch-gate-parity: could not find the "## SSoT & Architectural Gates" heading in AGENTS.md',
+      'lint-arch-gate-parity: could not find the "## SSoT & Architectural Gates" heading in AGENTS-REFERENCE.md',
     );
   }
   const out = new Set();
@@ -131,7 +135,7 @@ export function readWorkflows(dir) {
 
 export function main() {
   const bundled = bundledScripts(readFileSync(CHECK_TS, 'utf-8'));
-  const documented = documentedScripts(readFileSync(AGENTS_MD, 'utf-8'));
+  const documented = documentedScripts(readFileSync(GATE_TABLE_MD, 'utf-8'));
   const run = workflowScripts(readWorkflows(WORKFLOWS_DIR));
 
   const undocumented = [...bundled].filter((s) => !documented.has(s)).sort();
@@ -140,13 +144,13 @@ export function main() {
 
   if (undocumented.length === 0 && unbundled.length === 0 && unrun.length === 0) {
     console.log(
-      `✓ arch-gate parity: ${bundled.size} gate(s) bundled in \`cleo check arch\` == ${documented.size} documented in AGENTS.md; every one is run by a workflow.`,
+      `✓ arch-gate parity: ${bundled.size} gate(s) bundled in \`cleo check arch\` == ${documented.size} documented in AGENTS-REFERENCE.md; every one is run by a workflow.`,
     );
     process.exit(0);
   }
 
   console.error(
-    'ARCH-GATE PARITY FAIL — `cleo check arch`, the AGENTS.md table and the workflows disagree.',
+    'ARCH-GATE PARITY FAIL — `cleo check arch`, the AGENTS-REFERENCE.md table and the workflows disagree.',
   );
   console.error('');
   if (unrun.length > 0) {
@@ -177,7 +181,7 @@ export function main() {
     for (const s of undocumented) console.error(`    - ${s}`);
     console.error('');
     console.error(
-      '  Fix: add a row for each to the gate table under "## SSoT & Architectural Gates" in AGENTS.md.',
+      '  Fix: add a row for each to the gate table under "## SSoT & Architectural Gates" in AGENTS-REFERENCE.md.',
     );
     console.error('');
   }

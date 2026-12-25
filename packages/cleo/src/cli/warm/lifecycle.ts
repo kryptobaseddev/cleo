@@ -41,7 +41,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getCleoHome } from '@cleocode/paths';
+import { getCleoHome, getWarmSocketKey, getWarmSocketPath } from '@cleocode/paths';
 import { socketIsLive, warmGuard } from '../../../bin/warm-lock.js';
 
 export { socketIsLive };
@@ -147,17 +147,28 @@ export interface WarmStopResult {
 /**
  * The warm daemon's files under a CLEO home.
  *
+ * Token, lock, and state files are keyed by {@link getWarmSocketKey} of the
+ * resolved socket path so daemons on different sockets (e.g. differing
+ * `XDG_RUNTIME_DIR` or a legacy `run/warm.sock` daemon idling out after
+ * upgrade) never clobber or unlink each other's files (T15741).
+ *
  * @param cleoHome - CLEO home. @defaultValue getCleoHome()
+ * @param env - Environment used to resolve `XDG_RUNTIME_DIR`. @defaultValue process.env
  * @returns Their absolute paths.
  */
-export function warmRunPaths(cleoHome: string = getCleoHome()): WarmRunPaths {
+export function warmRunPaths(
+  cleoHome: string = getCleoHome(),
+  env: NodeJS.ProcessEnv = process.env,
+): WarmRunPaths {
   const runDir = join(cleoHome, WARM_RUN_DIR);
+  const socket = getWarmSocketPath(cleoHome, { xdgRuntimeDir: env['XDG_RUNTIME_DIR'] });
+  const key = getWarmSocketKey(socket);
   return {
     runDir,
-    socket: join(runDir, WARM_SOCKET_NAME),
-    token: join(runDir, WARM_TOKEN_NAME),
-    lock: join(runDir, WARM_LOCK_NAME),
-    state: join(runDir, WARM_STATE_NAME),
+    socket,
+    token: join(runDir, `warm-${key}.token`),
+    lock: join(runDir, `warm-${key}.lock`),
+    state: join(runDir, `warm-${key}.json`),
     log: join(runDir, WARM_LOG_NAME),
   };
 }
@@ -365,7 +376,8 @@ export interface SpawnWarmDaemonOptions {
  * @throws Error when the daemon exits or stays silent before it answers.
  */
 export async function spawnWarmDaemon(opts: SpawnWarmDaemonOptions = {}): Promise<WarmStartResult> {
-  const paths = opts.paths ?? warmRunPaths();
+  const env = opts.env ?? process.env;
+  const paths = opts.paths ?? warmRunPaths(getCleoHome(), env);
   if (await socketIsLive(paths.socket)) {
     return { started: false, reason: 'running', pid: readWarmState(paths.state)?.pid ?? null };
   }

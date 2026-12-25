@@ -1,11 +1,11 @@
 # CLEO Protocol
 
-Version: 2.51.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.61.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
 
-1. **Orient.** Confirm project/worktree. Run `cleo briefing`. Leads verify the incumbent via `cleo session board --lead`. Read `resume.projectAnchors` continuation and rootNotes (see `projection`). Then `cleo focus <id>`. Honor scope, safety and repo rules. Failed briefing leaves history unknown.
+1. **Orient.** Confirm project/worktree. Run `cleo briefing`. Leads verify the incumbent via `cleo session board --lead`, read `checkpointAge.text` and its recovery preview there or `leadCheckpoint` on bare resume, and use `cleo session board --lead --crash-checkpoint` for the full saved checkpoint and expansion commands. Treat checkpoint age as information rather than death proof or transfer authority. Read `resume.projectAnchors` continuation and rootNotes (see `projection`). Then `cleo focus <id>`. Honor scope, safety and repo rules. Failed briefing leaves history unknown.
 2. **Check authority and coverage.** Distinguish current evidence, historical guidance, conflicting claims and missing knowledge. Fetch cited records and their sourced successors. Recency or similarity alone does not establish authority.
 3. **Inspect evidence.** Before editing, inspect impact and its coverage. `UNKNOWN` means assessment is incomplete; `NONE` means no impact detected in the assessed graph. Static analysis cannot prove all runtime callers. Resolve ambiguous symbols by qualified candidate identifiers, verified against source.
 4. **Act.** Use the repair matrix: scope, evidence, repair class, proposed operation, prerequisites, verification and recovery. Automatic repairs must be bounded and reversible. The calling agent supplies sourced resolutions for ambiguous findings; owner decisions stay explicit. No background LLM is required for repair.
@@ -68,7 +68,7 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 | Goal | Command |
 |------|---------|
 | Check session | `cleo session status` (`--session <id>` reads active/ended without rebinding; `--full` for debrief; see `projection`) |
-| Resume | `cleo resume` may release claims. `cleo briefing` → `_withheldFetch.projectHandoff` |
+| Resume | `cleo resume` leads with the lead handoff (`--board`: all) and may release claims. `cleo briefing` → `_withheldFetch.projectHandoff` |
 | Start session | `cleo session start` (`--scope`/`--name` default) |
 | End session (optional) | `cleo session end` |
 
@@ -106,12 +106,7 @@ Check exit code and JSON `success` each call.
 | 6 | `E_GATE_RUN_FAILED` | A typed gate failed: apply each `error.details.failures[].fix`, rerun `cleo verify <id> --run` |
 | 10 | `E_PARENT_NOT_FOUND` | `cleo exists <id>` |
 | 80 | `E_LIFECYCLE_GATE_FAILED` | Unproven evidence gates (strict): `cleo done <id> --plan`, record what it names, retry. Names a planning-stage parent epic: tell the lead; never change `lifecycle.stageGate` |
-| — | `E_EVIDENCE_MISSING` / `E_EVIDENCE_INSUFFICIENT` | `cleo verify … --evidence <atoms>` with every atom kind the gate needs (e.g. `commit:<sha>` + `files:<list>` for `implemented`) |
-| — | `E_EVIDENCE_TESTS_FAILED` / `E_EVIDENCE_TOOL_FAILED` | Fix the source or failing tests, then re-verify |
-| — | `E_EVIDENCE_TOOL_VACUOUS` | Tool exited 0 but provably checked nothing (e.g. `tsc` without `-b` on a references-only tsconfig); run it in a covering mode |
-| — | `E_EVIDENCE_STALE` | Files/commits changed since `verify`; re-verify with fresh evidence |
-| — | `E_EVIDENCE_GIT_ROOT` | CLEO root is not a git checkout; declare `"evidence": { "gitRoot": "<subdir>" }` in `.cleo/project-context.json` or set `CLEO_EVIDENCE_GIT_ROOT=<repo>` |
-| — | `E_FLAG_REMOVED` | `cleo complete --force` removed per ADR-051. Use `--evidence` |
+| — | `E_EVIDENCE_*` · `E_FLAG_REMOVED` | Fix per code: `cleo briefing inject --section evidence` |
 | — | `E_IDEMPOTENCY_UNSUPPORTED` | That verb ignores `--idempotency-key` (list below); query before retrying |
 | 143 / 137 | *(killed — no code)* | **Outcome unknown; see below** |
 

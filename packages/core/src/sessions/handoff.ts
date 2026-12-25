@@ -30,10 +30,15 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { ActionPrStatus } from '@cleocode/contracts/resume.js';
 import { retainedActionReceipt } from '../dispatch/mvi-projection.js';
 import { CleoError } from '../errors.js';
+import { getLogger } from '../logger.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import { trackBackgroundOp } from '../store/background-ops.js';
 import { type DataAccessor, getTaskAccessor } from '../store/data-accessor.js';
-import { findNewestEndedSession, insertHandoffEntry } from '../store/session-store.js';
+import {
+  findNewestEndedSession,
+  insertHandoffEntry,
+  readSessionHoldCandidates,
+} from '../store/session-store.js';
 import { rankTasks } from '../task-tools/score-task-priority.js';
 import { loadOpenScopeTasks, loadRankingContext } from '../tasks/task-next.js';
 import { getDecisionLog } from './decisions.js';
@@ -136,6 +141,28 @@ export const CONTINUATION_KEYS: readonly (keyof SessionContinuation)[] = [
   'prHeads',
   'refs',
 ];
+
+/** Reject explicit instructions that normalization would silently discard before ending a session. */
+export function continuationInputError(input: Partial<SessionContinuation>): string | null {
+  for (const key of CONTINUATION_KEYS) {
+    const items = input[key];
+    if (items === undefined) continue;
+    if (!Array.isArray(items)) return `${key} must be a list of strings.`;
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (typeof item !== 'string') return `${key} must contain only strings.`;
+      const text = item.trim();
+      if (!text) continue;
+      // Next actions have a per-step truncation receipt. No other field has one.
+      if (key !== 'nextActions' && text.length > CONTINUATION_MAX_CHARS)
+        return `${key} contains an item longer than ${CONTINUATION_MAX_CHARS} characters.`;
+      seen.add(text);
+      if (seen.size > CONTINUATION_MAX_ITEMS)
+        return `${key} contains more than ${CONTINUATION_MAX_ITEMS} distinct items.`;
+    }
+  }
+  return null;
+}
 
 /**
  * Normalize a structured session continuation (T14959): trim each item, drop
@@ -314,6 +341,19 @@ export async function persistHandoff(
     throw new CleoError(ExitCode.SESSION_NOT_FOUND, `Session '${sessionId}' not found`);
   }
 
+  // T15642: a STOP or HOLD written only here must outlive this handoff. First, so a
+  // session that ended before (its write-once entry exists) still records a new one.
+  // Failure never blocks the handoff, which carries the same text.
+  try {
+    const { captureSessionHolds } = await import('../store/lead-directives.js');
+    await captureSessionHolds(projectRoot, sessionId, handoff);
+  } catch (err) {
+    getLogger('handoff').warn(
+      { err, sessionId },
+      'STOP or HOLD not recorded as a standing directive; it remains in the session handoff',
+    );
+  }
+
   const handoffJson = JSON.stringify(handoff);
 
   try {
@@ -400,7 +440,7 @@ export function parseHistoricalDebrief(json: string): DebriefData {
 }
 
 /** The handoff an ended session carries: its handoffJson, else its debrief's handoff. */
-function readSessionHandoff(session: Session): HandoffData | null {
+export function readSessionHandoff(session: Session): HandoffData | null {
   if (typeof session.handoffJson === 'string') {
     try {
       return historicalAction(JSON.parse(session.handoffJson) as HandoffData);
@@ -515,11 +555,54 @@ function written(row: HandoffEvidence) {
   );
 }
 
-const holdNote = /^\s*(?:HOLD|STOP)\b/i;
+// All hold readers use this one rule. Only consider a directive at a line
+// or sentence boundary. Preserve the original text, including its markup.
+/** The index parity test exercises every recognizer marker on both JSON paths. */
+export const SESSION_HOLD_MARKERS = ['STOP', 'HOLD'] as const;
+const directive = new RegExp(
+  String.raw`^((?:[\t\p{Zs}*#>_+•☐"'“‘([-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\[[\t\p{Zs}]\]|\d+[.)]|\d\ufe0f?\u20e3)*)(${SESSION_HOLD_MARKERS.join('|')})_{0,2}(?![\p{L}\p{N}_])`,
+  'iu',
+);
+const stopNoun = /^[\t\p{Zs}-]+(?:gaps?|loss(?:es)?)\b/iu;
+const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
+// A period inside a version, path or decimal does not end an instruction.
+const sentenceEnd = /[.!?](?=\s|$)|[\r\n\u2028\u2029]/u;
+const releaseCondition = /\b(?:until|pending|awaiting|unless)\b/iu;
+
+/** Recognize explicit markers, capitalized commands and conditional instructions. @internal */
+export function isSessionHold(text: string): boolean {
+  for (const sentence of text.split(sentenceEnd)) {
+    const match = directive.exec(sentence);
+    if (!match) continue;
+    const prefix = match[1]!;
+    const word = match[2]!;
+    const rest = sentence.slice(match[0].length);
+    // List markers are decoration, never a reason to classify the line.
+    // Only punctuation paired with the keyword makes it explicit.
+    if (
+      /^(?:\*\*)?[\t\p{Zs}]*:/u.test(rest) ||
+      (prefix.endsWith('[') && rest.startsWith(']')) ||
+      (prefix.endsWith('(') && rest.startsWith(')')) ||
+      (/["'“‘]$/u.test(prefix) && /^["'”’]/u.test(rest))
+    )
+      return true;
+
+    // Stop-gap, stop-loss and hold music are nouns even in uppercase.
+    if ((word.toUpperCase() === 'HOLD' ? holdNoun : stopNoun).test(rest)) continue;
+    if (word === word.toUpperCase()) return true;
+    if (
+      (word === 'Stop' || word === 'Hold') &&
+      (/^[\t\p{Zs}]+all\b/iu.test(rest) || releaseCondition.test(rest))
+    )
+      return true;
+  }
+  return false;
+}
+
 function evidenceClass(row: HandoffEvidence) {
   if (
     (!row.generatedContinuation && row.continuation?.blockers.length) ||
-    holdNote.test(row.note ?? '')
+    isSessionHold(row.note ?? '')
   )
     return 'holds';
   return written(row) ? 'instructions' : 'activity';
@@ -713,6 +796,125 @@ export async function getProjectHandoff(
  * @internal
  */
 export type HandoffWindow = Awaited<ReturnType<typeof readHandoffWindow>>;
+
+/**
+ * Read exact, dated historical evidence only. Each page is a separate
+ * inspection, never authority to act. Task directive retirement belongs to
+ * the directive store. These session observations do not override it.
+ * The lead board passes `recorded` to leave out what a directive already
+ * carries, retired ones included (T15642). An explicit history read never does.
+ * @internal
+ */
+export async function readSessionHoldPage(
+  projectRoot: string,
+  cursor = 'holds.first',
+  recorded?: Awaited<ReturnType<typeof import('../store/lead-directives.js').readRecordedHolds>>,
+) {
+  const accessor = await getTaskAccessor(projectRoot);
+  let before: { endedAt: string; id: string } | undefined;
+  if (cursor !== 'holds.first') {
+    if (!/^holds\.[\w-]{1,1024}$/.test(cursor)) return null;
+    const id = Buffer.from(cursor.slice(6), 'base64url').toString('utf8');
+    if (!id || Buffer.from(id).toString('base64url') !== cursor.slice(6)) return null;
+    const [prior] = await accessor.loadSessions({ id });
+    if (!prior?.endedAt || prior.status !== 'ended' || prior.id !== id) return null;
+    before = { endedAt: prior.endedAt, id };
+  }
+  const inspect = (session: Session) => {
+    // Inspect both raw sources. The normal summary clips long legacy blockers.
+    const parsed = session.handoffJson
+      ? readSessionHandoff({ ...session, debriefJson: undefined })
+      : null;
+    const primary = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    let fallback: HandoffData | undefined;
+    let unreadable = session.handoffJson != null && !primary;
+    if (session.debriefJson != null) {
+      try {
+        const debrief = parseHistoricalDebrief(session.debriefJson);
+        if (!debrief || typeof debrief !== 'object' || Array.isArray(debrief)) unreadable = true;
+        else if (debrief.handoff !== undefined) {
+          if (
+            !debrief.handoff ||
+            typeof debrief.handoff !== 'object' ||
+            Array.isArray(debrief.handoff)
+          )
+            unreadable = true;
+          else fallback = debrief.handoff;
+        }
+      } catch {
+        unreadable = true;
+      }
+    }
+    const notes = new Set<string>();
+    const blockers = new Set<string>();
+    const ended = { id: session.id, endedAt: session.endedAt! };
+    const open = (text: string, item: boolean) => !recorded?.(ended, text, item);
+    for (const source of [primary, fallback]) {
+      if (!source) continue;
+      if (typeof source.note === 'string' && isSessionHold(source.note) && open(source.note, false))
+        notes.add(source.note);
+      if (
+        ('generatedContinuation' in source && source.generatedContinuation) ||
+        ('orphan' in source && source.orphan)
+      )
+        continue;
+      const actions = source.continuation?.nextActions;
+      for (const text of [source.nextAction, ...(Array.isArray(actions) ? actions : [])])
+        if (typeof text === 'string' && isSessionHold(text) && open(text, true)) notes.add(text);
+      const raw = source.continuation?.blockers;
+      if (Array.isArray(raw))
+        for (const item of raw)
+          if (typeof item === 'string' && item.trim() && open(item, true)) blockers.add(item);
+    }
+    if (!unreadable && !notes.size && !blockers.size) return [];
+    return [
+      {
+        sessionId: session.id,
+        endedAt: session.endedAt!,
+        ...(unreadable && { unreadable: true }),
+        ...(notes.size > 0 && { note: [...notes].join('\n') }),
+        ...(blockers.size > 0 && { blockers: [...blockers] }),
+      },
+    ];
+  };
+  const size = PROJECT_HANDOFF_SESSION_WINDOW;
+  // Keep explicit history pages independent of retirement. On the passive
+  // board apply the limit after classification so harmless hits cannot hide
+  // a real instruction or make the board permanently partial.
+  let holds: ReturnType<typeof inspect>;
+  let last: { id: string; endedAt: string } | undefined;
+  if (recorded && !before) {
+    const matches = await readSessionHoldCandidates(projectRoot, size + 1, inspect);
+    holds = matches.slice(0, size);
+    const boundary = holds.at(-1);
+    if (matches.length > size && boundary)
+      last = { id: boundary.sessionId, endedAt: boundary.endedAt };
+  } else {
+    const page = await accessor.loadSessions({
+      status: 'ended',
+      withHandoff: true,
+      newestEnded: { limit: size + 1, ...(before && { before }) },
+    });
+    holds = page.slice(0, size).flatMap(inspect);
+    const boundary = page[size - 1];
+    if (page.length > size && boundary) last = { id: boundary.id, endedAt: boundary.endedAt! };
+  }
+  const nextCursor = last ? 'holds.' + Buffer.from(last.id).toString('base64url') : null;
+  return {
+    holds,
+    nextCursor,
+    ...(last && {
+      next: 'cleo session board --lead --cursor ' + nextCursor,
+      // A hold older than this page must not vanish unmarked (T15642).
+      unscannedSessions: await accessor.countSessions({
+        status: 'ended',
+        withHandoff: true,
+        newestEnded: { limit: 0, before: { endedAt: last.endedAt!, id: last.id } },
+      }),
+    }),
+    authority: 'evidence-only' as const,
+  };
+}
 
 /**
  * Read the recent handoffs once for the project map and the resume note preview.

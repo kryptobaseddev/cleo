@@ -141,6 +141,23 @@ const tasksShowOutputContract: OperationOutputContract = {
               items: { type: 'array', items: { type: 'string' } },
               total: { type: 'integer' },
               nextBeforeNote: { type: ['integer', 'null'] },
+              newer: {
+                type: 'object',
+                description: 'Later notes and the next tasks.show read in storage order.',
+                required: ['count', 'params'],
+                properties: {
+                  count: { type: 'integer', minimum: 1 },
+                  params: {
+                    type: 'object',
+                    required: ['taskId', 'recentNotes', 'beforeNote'],
+                    properties: {
+                      taskId: { type: 'string' },
+                      recentNotes: { type: 'integer', minimum: 1, maximum: 20 },
+                      beforeNote: { type: 'integer', minimum: 1 },
+                    },
+                  },
+                },
+              },
             },
           },
           labels: { type: 'array' },
@@ -460,7 +477,17 @@ const tasksUpdateOutputContract: OperationOutputContract = {
   shapeNote:
     'The updated task ID (bare string) is at /data/updated/0 — NOT /data/updated/0/id. ' +
     'Use /data/status for the post-mutation status.',
-  dataSchema: { ...TASK_MUTATION_DATA_SCHEMA },
+  dataSchema: {
+    ...TASK_MUTATION_DATA_SCHEMA,
+    properties: {
+      ...TASK_MUTATION_DATA_SCHEMA.properties,
+      handoff: {
+        type: 'string',
+        description:
+          'What happened to the saved lead handoff: saved, kept, replaced or retired. Absent when the task has none.',
+      },
+    },
+  },
   fieldPointers: ['/data/updated/0', '/data/status', '/data/count'],
 };
 

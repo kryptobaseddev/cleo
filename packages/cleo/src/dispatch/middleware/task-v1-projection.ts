@@ -31,6 +31,15 @@ export function createTaskV1Projection(emit?: TaskV1ProjectionEmit): Middleware 
     const response = await next();
     if (!PROJECTED_OPERATIONS.has(`${request.domain}.${request.operation}`)) return response;
     if (!emit && process.env.CLEO_AGENTMBX_DISABLE === '1') return response;
+    if (
+      !emit &&
+      request.domain === 'tasks' &&
+      request.operation === 'update' &&
+      request.params?.status !== 'blocked' &&
+      request.params?.status !== 'pending'
+    ) {
+      return response;
+    }
     try {
       if (emit) await emit(request, response, getProjectRoot());
       else {

@@ -57,6 +57,116 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('T15635 keeps the worker lookup on a cursor hit and removes it on replacement', async () => {
+    const localOrca = {
+      cli: 'cleo session board --workers',
+      mcp: 'cleo_session_board',
+      params: { workers: true },
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, localOrca, diagnostic: 'private' }))
+      .mockResolvedValueOnce(ok({ ...status, unchanged: true }))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    for (let readNumber = 0; readNumber < 2; readNumber++) {
+      const result = await startup(project);
+      expect(result.board).toHaveProperty('localOrca', localOrca);
+      expect(result.board).not.toHaveProperty('diagnostic');
+      expect(result.transferAuthorized).toBe(false);
+    }
+    expect((await startup(project)).board).not.toHaveProperty('localOrca');
+  });
+
+  it('T15635 keeps merged PR evidence and every hold separate from an action after cursor expiry', async () => {
+    const historicalBlockers = ['Keep release on hold', 'Check packet Δ'];
+    const head = { number: 33, headRefOid: 'd'.repeat(40), linkedRoot: 'T2' };
+    const merged = {
+      ...full,
+      handoff: { success: false, error: { message: 'PR head not open.' } },
+      actionPrStatus: 'merged',
+      next: 'cleo session board',
+      mcp: 'cleo_session_board',
+      historicalBlockers,
+      openPrHeads: [{ ...head, diagnostic: 'private' }],
+      recheckCursor: null,
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok(full))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ok(merged))
+      .mockResolvedValueOnce(ok({ ...merged, historicalBlockers: [null] }));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    const result = await startup(project);
+    expect(result.board).toMatchObject({
+      historicalBlockers,
+      next: 'cleo session board',
+      mcp: 'cleo_session_board',
+      handoff: { success: false },
+    });
+    expect(result.board?.openPrHeads).toEqual([head]);
+    expect(result.board?.roots).toEqual(full.roots);
+    expect(result.incomplete).toEqual(expect.arrayContaining(['handoff', 'cursor']));
+    expect(result.transferAuthorized).toBe(false);
+    expect(JSON.stringify(result)).not.toContain('savedNextAction');
+    expect((await startup(project)).board).toBeNull();
+    expect(read.mock.calls[3]?.[1]).toEqual(query);
+  });
+
+  it.each(['T1', 'T404'])('T15635 refuses a link to an ineligible root %s', async (linkedRoot) => {
+    const data = { ...full, openPrHeads: [{ ...full.openPrHeads[0], linkedRoot }] };
+    const result = await createLeadStartup(async () => ok(data))(project);
+    expect(result.board).toBeNull();
+    expect(result.transferAuthorized).toBe(false);
+  });
+
+  it('T15635 rejects a substituted worker command without hiding other evidence', async () => {
+    const data = {
+      ...full,
+      localOrca: {
+        cli: 'unexpected command',
+        mcp: 'cleo_session_board',
+        params: { workers: true },
+      },
+    };
+    const result = await createLeadStartup(async () => ok(data))(project);
+    expect(result.board?.roots).toEqual(full.roots);
+    expect(result.board?.localOrca).toBeUndefined();
+    expect(result.transferAuthorized).toBe(false);
+  });
+
+  it('T15643 keeps registered jobs and reports the ones the board left out', async () => {
+    const jobs = {
+      available: true,
+      items: [
+        { id: 'job_2', status: 'live', needsRearm: false },
+        { id: 'job_1', kind: 'watcher', status: 'gone', needsRearm: true, rearmCommand: './watch' },
+      ],
+      omitted: 0,
+      cli: 'cleo session job list',
+    };
+    const start = (fields: object) =>
+      createLeadStartup(async () => ok({ ...full, ...fields }))(project);
+    const whole = await start({ harnessJobs: jobs });
+    expect(whole.board?.harnessJobs).toEqual(jobs);
+    expect(whole.incomplete).toEqual([]);
+    const next = '3 jobs: cleo session job list';
+    for (const fields of [
+      { harnessJobs: { ...jobs, omitted: 2 } },
+      { harnessJobs: { ...jobs, available: false, items: [] } },
+      { harnessJobs: { unexpected: 'shape' } },
+      { next },
+    ]) {
+      const result = await start(fields);
+      expect(result.incomplete, JSON.stringify(fields)).toEqual(['jobs']);
+      expect(result.board?.roots).toEqual(full.roots);
+    }
+    expect((await start({ next })).board?.next).toBe(next);
+  });
+
   it('names only a declared unresolved index as a gap', async () => {
     for (const index of [undefined, 'resolved', 'missing']) {
       const result = await createLeadStartup(async () => ok({ ...full, index }))(project);
@@ -213,6 +323,65 @@ describe('lead startup host', () => {
       { ...query, cursor },
       query,
     ]);
+  });
+
+  it('takes one scoped replacement and drops all obsolete evidence on refusal', async () => {
+    const refreshCursor = 'refresh.' + 'x'.repeat(43) + '.' + 'y'.repeat(43);
+    const later = {
+      ...full,
+      roots: [{ ...full.roots[0], note: 'STOP new release' }],
+      recheckCursor: null,
+      handoff: { success: false },
+    };
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, refreshCursor }))
+      .mockResolvedValueOnce(ok({ ...status, unchanged: true }))
+      .mockResolvedValueOnce(ok(later))
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    const first = await startup(project);
+    expect(JSON.stringify(first)).not.toContain(refreshCursor);
+    expect((await startup(project)).board?.roots).toEqual(full.roots);
+    const changed = await startup(project);
+    expect(changed.transferAuthorized).toBe(false);
+    expect(changed.board?.roots).toEqual(later.roots);
+    expect(changed.incomplete).toContain('handoff');
+    expect(JSON.stringify(changed)).not.toContain('F42');
+    await startup(project);
+    expect(read.mock.calls.map((call) => call[1])).toEqual([
+      query,
+      { ...query, cursor: refreshCursor },
+      { ...query, cursor: refreshCursor },
+      query,
+    ]);
+  });
+
+  it('does not retry a rejected refresh scope as an unconditional private read', async () => {
+    const refreshCursor = 'refresh.' + 'x'.repeat(43) + '.' + 'y'.repeat(43);
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, refreshCursor }))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    expect((await startup(project)).board).toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a replacement for a different project and never replays it', async () => {
+    const refreshCursor = 'refresh.' + 'x'.repeat(43) + '.' + 'y'.repeat(43);
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(ok({ ...full, refreshCursor }))
+      .mockResolvedValueOnce(ok({ ...full, projectId: 'elsewhere' }))
+      .mockResolvedValueOnce(ok(full));
+    const startup = createLeadStartup(read);
+    await startup(project);
+    expect((await startup(project)).board).toBeNull();
+    await startup(project);
+    expect(read.mock.calls[2]?.[1]).toEqual(query);
   });
 
   it('never crosses a project or accepts a reply that grants authority', async () => {

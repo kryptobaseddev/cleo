@@ -46,13 +46,15 @@ export type GoalStartRole = 'owner' | 'orchestrator' | 'lead';
  * - `epic-spawn`: an orchestrator or lead spawned the session for an epic or saga
  * - `spawned-sessions`: a root session that spawned other sessions
  * - `agent-role`: a root session that declares its role in `CLEO_AGENT_ROLE`
+ * - `project-lead`: AgentMBX names the session as the project's live lead
  */
 export type GoalStartDelegationKind =
   | 'owner-session'
   | 'lead-record'
   | 'epic-spawn'
   | 'spawned-sessions'
-  | 'agent-role';
+  | 'agent-role'
+  | 'project-lead';
 
 /** Who started a goal, for whom, and under which delegation. */
 export interface GoalStartProvenance {
