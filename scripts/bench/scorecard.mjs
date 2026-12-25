@@ -37,6 +37,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { cpus, totalmem } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -358,6 +359,14 @@ export function buildWorkloadCatalog(targets, resumeCursor) {
       verify: verifyShow,
     },
     {
+      id: 'bare:show-harness',
+      mode: 'bare',
+      harnessBound: true,
+      command: `cleo show ${targets.taskId} (agent: live harness: process binding)`,
+      args: ['show', targets.taskId],
+      verify: verifyShow,
+    },
+    {
       id: 'bare:find',
       mode: 'bare',
       command: `cleo find ${targets.findQuery}`,
@@ -477,6 +486,14 @@ export function buildWorkloadCatalog(targets, resumeCursor) {
       mode: 'native',
       agentWorktree: true,
       command: `cleo show ${targets.taskId} (native agent: linked worktree + terminal-bound)`,
+      args: ['show', targets.taskId],
+      verify: verifyShow,
+    },
+    {
+      id: 'native:show-harness',
+      mode: 'native',
+      harnessBound: true,
+      command: `cleo show ${targets.taskId} (native agent: live harness: process binding)`,
       args: ['show', targets.taskId],
       verify: verifyShow,
     },
@@ -909,6 +926,84 @@ export async function runScorecard(opts = {}) {
     );
   };
 
+  // Set up a provider-bound session carrying a live `harness:` process-binding
+  // row (T15427 AC2) for `bare:show-harness` and `native:show-harness`.
+  const harnessBaseEnv = {
+    ...sandbox.env,
+    CLEO_WARM: '0',
+    CLEO_WARM_AUTOSTART: '0',
+    CLAUDE_CODE_SESSION_ID: 'scorecard-harness-claude',
+  };
+  delete harnessBaseEnv.CLEO_SESSION_ID;
+  delete harnessBaseEnv.CLEO_ROOT;
+  delete harnessBaseEnv.CLEO_PROJECT_ROOT;
+  delete harnessBaseEnv.CLEO_DIR;
+  delete harnessBaseEnv.CLEO_WORKTREE_ROOT;
+  const harnessBareExecOpts = {
+    cwd: sandbox.project,
+    env: harnessBaseEnv,
+    encoding: 'utf8',
+    timeout: 60_000,
+    maxBuffer: 64 * 1024 * 1024,
+  };
+  const harnessSessStart = runCheckedTimed(
+    process.execPath,
+    [
+      ...bareBaseArgs,
+      'session',
+      'start',
+      '--scope',
+      'global',
+      '--name',
+      'scorecard-harness',
+      '--agent',
+      'scorecard-harness',
+    ],
+    harnessBareExecOpts,
+  );
+  const harnessSessionId = JSON.parse(harnessSessStart.stdout)?.data?.id;
+  assert.ok(
+    typeof harnessSessionId === 'string' && harnessSessionId.startsWith('ses_'),
+    `harness session start failed: ${harnessSessStart.stdout.slice(0, 300)}`,
+  );
+  if (process.platform !== 'win32') {
+    const lstartOut = spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], {
+      encoding: 'utf8',
+      env: { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
+      timeout: 5_000,
+    })
+      .stdout.trim()
+      .replace(/\s+/g, ' ');
+    assert.ok(
+      lstartOut.length > 0,
+      'failed to read scorecard process lstart for T15427 harness row',
+    );
+    const hDb = new DatabaseSync(join(sandbox.project, '.cleo/cleo.db')); // db-open-allowed: scorecard sandbox fixture seeding (T15427)
+    try {
+      hDb
+        .prepare(
+          `INSERT OR REPLACE INTO session_terminal_bindings
+             (binding_key, key_source, key_kind, session_id, bound_by_provider, bound_at)
+           VALUES (?, 'process', 'harness', ?, 1, ?)`,
+        )
+        .run(
+          `harness:claude:${process.pid}@${lstartOut}|env:CLAUDE_CODE_SESSION_ID=scorecard-harness-claude`,
+          harnessSessionId,
+          new Date().toISOString(),
+        );
+    } finally {
+      hDb.close();
+    }
+  }
+  const verifyHarnessSession = (stdout, label) => {
+    const parsed = JSON.parse(stdout);
+    assert.equal(
+      parsed?.meta?.sessionId,
+      harnessSessionId,
+      `${label}: expected harness-bound sessionId=${harnessSessionId}, got ${String(parsed?.meta?.sessionId)}`,
+    );
+  };
+
   try {
     // Obtain a real page-2 cursor for `bare:resume-paged` from page 1 of this store.
     const page1 = runCheckedTimed(
@@ -937,10 +1032,15 @@ export async function runScorecard(opts = {}) {
     // 1. Bare workloads (untraced timed runs + 1 spawn-traced run).
     for (const w of catalog.filter((entry) => entry.mode === 'bare')) {
       process.stderr.write(`  [scorecard] ${w.id}: ${w.command}\n`);
-      const execOpts = w.agentWorktree ? agentBareExecOpts : bareExecOpts;
+      const execOpts = w.agentWorktree
+        ? agentBareExecOpts
+        : w.harnessBound
+          ? harnessBareExecOpts
+          : bareExecOpts;
       const checkOut = (stdout) => {
         w.verify(stdout, build.cleoVersion);
         if (w.agentWorktree) verifyAgentSession(stdout, w.id);
+        if (w.harnessBound) verifyHarnessSession(stdout, w.id);
       };
       for (let i = 0; i < warmup; i++) {
         const { stdout } = runCheckedTimed(
@@ -1033,12 +1133,28 @@ export async function runScorecard(opts = {}) {
         timeout: 30_000,
         maxBuffer: 64 * 1024 * 1024,
       };
+      const harnessNativeOpts = {
+        cwd: sandbox.project,
+        env: {
+          ...harnessBaseEnv,
+          CLEO_NATIVE: '1',
+          CLEO_WARM_DIRECT: join(cli, 'bin'),
+        },
+        encoding: 'utf8',
+        timeout: 30_000,
+        maxBuffer: 64 * 1024 * 1024,
+      };
       for (const w of catalog.filter((entry) => entry.mode === 'native')) {
         process.stderr.write(`  [scorecard] ${w.id}: ${w.command}\n`);
-        const runOpts = w.agentWorktree ? agentNativeOpts : nativeOpts;
+        const runOpts = w.agentWorktree
+          ? agentNativeOpts
+          : w.harnessBound
+            ? harnessNativeOpts
+            : nativeOpts;
         const checkOut = (stdout) => {
           w.verify(stdout, build.cleoVersion);
           if (w.agentWorktree) verifyAgentSession(stdout, w.id);
+          if (w.harnessBound) verifyHarnessSession(stdout, w.id);
         };
         for (let i = 0; i < warmup; i++) {
           const { stdout } = runCheckedTimed(warmClient.path, w.args, runOpts);
@@ -1251,6 +1367,10 @@ export async function runScorecard(opts = {}) {
       workloads['bare:show-agent'],
       workloads['native:show-agent'],
     );
+    const nativeHarnessShowComparison = buildShowComparison(
+      workloads['bare:show-harness'],
+      workloads['native:show-harness'],
+    );
 
     const entries = Object.values(workloads);
     const summary = {
@@ -1271,6 +1391,7 @@ export async function runScorecard(opts = {}) {
       totalO200kTokens: entries.reduce((s, w) => s + w.o200kTokens, 0),
       ...(nativeShowComparison ? { nativeShowComparison } : {}),
       ...(nativeAgentShowComparison ? { nativeAgentShowComparison } : {}),
+      ...(nativeHarnessShowComparison ? { nativeHarnessShowComparison } : {}),
     };
 
     const scorecard = {
@@ -1675,6 +1796,17 @@ export function formatScorecardMarkdown(scorecard) {
         : '';
     lines.push(
       `- **Cold native \`cleo show\` (agent: linked worktree + terminal-bound) vs Node**: **${nasc.nativeP50Ms.toFixed(1)} ms** vs **${nasc.bareP50Ms.toFixed(1)} ms** (**${nasc.speedupP50.toFixed(1)}x** faster at p50${rssPart})`,
+      '',
+    );
+  }
+  if (scorecard.summary.nativeHarnessShowComparison) {
+    const nhsc = scorecard.summary.nativeHarnessShowComparison;
+    const rssPart =
+      typeof nhsc.rssReductionRatio === 'number'
+        ? `, peak RSS **${(nhsc.nativePeakRssKb / 1024).toFixed(1)} MiB** vs **${(nhsc.barePeakRssKb / 1024).toFixed(1)} MiB** (**${nhsc.rssReductionRatio.toFixed(1)}x** less)`
+        : '';
+    lines.push(
+      `- **Cold native \`cleo show\` (agent: live \`harness:\` process binding) vs Node**: **${nhsc.nativeP50Ms.toFixed(1)} ms** vs **${nhsc.bareP50Ms.toFixed(1)} ms** (**${nhsc.speedupP50.toFixed(1)}x** faster at p50${rssPart})`,
       '',
     );
   }

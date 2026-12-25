@@ -1367,9 +1367,9 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       const nestedMeta = (JSON.parse(nestedNode.stdout) as { meta: { sessionId?: string } }).meta;
       expect(nestedMeta.sessionId, 'an unproven harness names no session').toBeUndefined();
 
-      // AC4: A session with a recorded `harness:` process-anchored binding row
-      // MUST fall back so Node runs crash-resume / process-liveness checks.
-      const db = new DatabaseSync(join(bindProject, '.cleo/cleo.db'));
+      // AC4: A session with a DEAD `harness:` process-anchored binding row
+      // (proven gone) MUST fall back so Node runs crash-resume / mismatch checks.
+      const db = new DatabaseSync(join(bindProject, '.cleo/cleo.db')); // db-open-allowed: test fixture seeding
       db.prepare(
         `INSERT INTO session_terminal_bindings (binding_key, key_source, key_kind, session_id, bound_by_provider)
          VALUES (?, 'process', 'harness', ?, 1)`,
@@ -1383,7 +1383,200 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         CLEO_NATIVE: '1',
         ...claudeEnv,
       });
-      expect(procSpy.status, 'session with process-anchored binding must fall back').toBe(91);
+      expect(procSpy.status, 'session with dead process-anchored binding must fall back').toBe(91);
+
+      // T15427 AC1 & AC3: live `harness:` process bindings (provider, Codex,
+      // worktree, crash-resume history, recycled PID, ended session,
+      // liveness-unknown human binding, and unset/empty HOME).
+      const liveLstart = spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], {
+        encoding: 'utf8',
+        env: { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
+      })
+        .stdout.trim()
+        .replace(/\s+/g, ' ');
+      expect(liveLstart.length).toBeGreaterThan(0);
+
+      const hClaudeEnv = { CLAUDE_CODE_SESSION_ID: 't15427-live-claude' };
+      const hCodexEnv = { CODEX_THREAD_ID: 't15427-live-codex' };
+      const hRecycledEnv = { CLAUDE_CODE_SESSION_ID: 't15427-recycled-claude' };
+      const hEndedEnv = { CLAUDE_CODE_SESSION_ID: 't15427-ended-claude' };
+      const hKeptEnv = { CLAUDE_CODE_SESSION_ID: 't15427-kept-claude' };
+
+      const sesHClaude = startBoundSession(bindProject, 't15427-claude', hClaudeEnv);
+      const sesHCodex = startBoundSession(bindProject, 't15427-codex', hCodexEnv);
+      const sesHRecycled = startBoundSession(bindProject, 't15427-recycled', hRecycledEnv);
+      const sesHEnded = startBoundSession(bindProject, 't15427-ended', hEndedEnv);
+      const sesHKept = startBoundSession(bindProject, 't15427-kept', hKeptEnv);
+
+      // End sesHEnded via the real CLI, then attach a live harness row to verify ended parity.
+      const endRes = runNode(
+        bindProject,
+        fixtureHome,
+        ['session', 'end', '--session', sesHEnded],
+        hEndedEnv,
+      );
+      expect(endRes.status, endRes.stderr + endRes.stdout).toBe(0);
+
+      const hDb = new DatabaseSync(join(bindProject, '.cleo/cleo.db')); // db-open-allowed: test fixture seeding
+      const insertHarness = hDb.prepare(
+        `INSERT OR REPLACE INTO session_terminal_bindings
+           (binding_key, key_source, key_kind, session_id, bound_by_provider)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      // Live Claude session (with an older dead harness row from an earlier resume too).
+      insertHarness.run(
+        `harness:claude:999998@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=${hClaudeEnv.CLAUDE_CODE_SESSION_ID}`,
+        'process',
+        'harness',
+        sesHClaude,
+        1,
+      );
+      insertHarness.run(
+        `harness:claude:${process.pid}@${liveLstart}|env:CLAUDE_CODE_SESSION_ID=${hClaudeEnv.CLAUDE_CODE_SESSION_ID}`,
+        'process',
+        'harness',
+        sesHClaude,
+        1,
+      );
+      // Live Codex session.
+      insertHarness.run(
+        `harness:codex:${process.pid}@${liveLstart}|env:CODEX_THREAD_ID=${hCodexEnv.CODEX_THREAD_ID}`,
+        'process',
+        'harness',
+        sesHCodex,
+        1,
+      );
+      // Live harness row attached to the linked-worktree session.
+      insertHarness.run(
+        `harness:claude:${process.pid}@${liveLstart}|env:CLAUDE_CODE_SESSION_ID=wt-live-h`,
+        'process',
+        'harness',
+        sesWorktree,
+        1,
+      );
+      // Recycled PID (live PID, wrong start time) -> proven gone -> must fall back.
+      insertHarness.run(
+        `harness:claude:${process.pid}@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=${hRecycledEnv.CLAUDE_CODE_SESSION_ID}`,
+        'process',
+        'harness',
+        sesHRecycled,
+        1,
+      );
+      // Ended session with a live harness row -> unbound natively.
+      insertHarness.run(
+        `env:CLAUDE_CODE_SESSION_ID=${hEndedEnv.CLAUDE_CODE_SESSION_ID}`,
+        'CLAUDE_CODE_SESSION_ID',
+        'provider',
+        sesHEnded,
+        1,
+      );
+      insertHarness.run(
+        `harness:claude:${process.pid}@${liveLstart}|env:CLAUDE_CODE_SESSION_ID=${hEndedEnv.CLAUDE_CODE_SESSION_ID}`,
+        'process',
+        'harness',
+        sesHEnded,
+        1,
+      );
+      // Dead harness row + unjudged human tab binding (bound_by_provider=0) -> liveness-unknown -> native.
+      insertHarness.run(
+        `harness:claude:999997@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=${hKeptEnv.CLAUDE_CODE_SESSION_ID}`,
+        'process',
+        'harness',
+        sesHKept,
+        1,
+      );
+      insertHarness.run(
+        'env:ITERM_SESSION_ID=t15427-human-keep',
+        'ITERM_SESSION_ID',
+        'terminal',
+        sesHKept,
+        0,
+      );
+      hDb.close();
+
+      for (const tc of [
+        {
+          label: 'T15427 live Claude harness binding (with older dead row)',
+          cwd: bindProject,
+          env: hClaudeEnv,
+          expectedSessionId: sesHClaude,
+        },
+        {
+          label: 'T15427 live Codex harness binding',
+          cwd: bindProject,
+          env: hCodexEnv,
+          expectedSessionId: sesHCodex,
+        },
+        {
+          label: 'T15427 live harness binding on linked worktree',
+          cwd: wtBound,
+          env: {},
+          expectedSessionId: sesWorktree,
+        },
+        {
+          label: 'T15427 ended session with live harness binding',
+          cwd: bindProject,
+          env: hEndedEnv,
+          expectedSessionId: undefined,
+        },
+        {
+          label: 'T15427 dead harness + unjudged human tab binding (liveness-unknown)',
+          cwd: bindProject,
+          env: hKeptEnv,
+          expectedSessionId: sesHKept,
+        },
+      ]) {
+        const nodeRes = runNode(tc.cwd, fixtureHome, ['show', activeTaskId], tc.env);
+        const nativeRes = runNativeStrict(tc.cwd, fixtureHome, ['show', activeTaskId], tc.env);
+        expect(nativeRes.status, `${tc.label} exit (stderr=${nativeRes.stderr})`).toBe(
+          nodeRes.status,
+        );
+        expect(normalizeEnvelope(nativeRes.stdout), `${tc.label} byte parity`).toBe(
+          normalizeEnvelope(nodeRes.stdout),
+        );
+        const parsed = JSON.parse(nativeRes.stdout) as { meta: { sessionId?: string } };
+        expect(parsed.meta.sessionId, `${tc.label} sessionId`).toBe(tc.expectedSessionId);
+      }
+
+      // Recycled PID must fall back (spy=91) and produce byte-identical Node output on real fallback.
+      const recycledSpy = runNativeWithFallbackSpy(
+        bindProject,
+        fixtureHome,
+        ['show', activeTaskId],
+        { CLEO_NATIVE: '1', ...hRecycledEnv },
+      );
+      expect(recycledSpy.status, 'recycled PID must fall back to Node').toBe(91);
+      const recycledNode = runNode(bindProject, fixtureHome, ['show', activeTaskId], hRecycledEnv);
+      const recycledReal = runNativeWithRealFallback(
+        bindProject,
+        fixtureHome,
+        ['show', activeTaskId],
+        hRecycledEnv,
+      );
+      expect(recycledReal.status).toBe(recycledNode.status);
+      expect(normalizeEnvelope(recycledReal.stdout)).toBe(normalizeEnvelope(recycledNode.stdout));
+
+      // AC3: unset HOME and empty HOME="" must fall back to Node and match byte-for-byte.
+      const envWithoutHome = baseEnv(fixtureHome, {
+        CLEO_NATIVE: '1',
+        CLEO_WARM_DIRECT: BIN_DIR,
+        PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+      });
+      delete envWithoutHome.HOME;
+      const unsetHomeSpy = spawnSync(nativeBin as string, ['show', activeTaskId], {
+        cwd: bindProject,
+        env: envWithoutHome,
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      expect(unsetHomeSpy.status, 'unset HOME must fall back to Node').toBe(91);
+      const emptyHomeSpy = runNativeWithFallbackSpy(
+        bindProject,
+        fixtureHome,
+        ['show', activeTaskId],
+        { CLEO_NATIVE: '1', HOME: '' },
+      );
+      expect(emptyHomeSpy.status, 'empty HOME must fall back to Node').toBe(91);
     }, 90_000);
   },
 );
