@@ -217,7 +217,21 @@ function projectEvidence(value: Board) {
         r.unreadable ||
         r.withheld ||
         r.beforeNote !== r.total ||
-        (r.total && !r.note && !r.noteParts),
+        (r.total &&
+          !r.note &&
+          !r.noteParts &&
+          !(
+            data.handoff.success &&
+            r.id === data.continuation &&
+            typeof r.queueRead === 'object' &&
+            r.queueRead !== null &&
+            'count' in r.queueRead &&
+            typeof r.queueRead.count === 'number' &&
+            Number.isSafeInteger(r.queueRead.count) &&
+            r.queueRead.count > 0 &&
+            'cli' in r.queueRead &&
+            r.queueRead.cli === `cleo show ${r.id} --recent-notes 1 --before-note ${r.beforeNote}`
+          )),
     )
   )
     incomplete.push('notes');

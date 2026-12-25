@@ -35,7 +35,14 @@ export type LeadHoldSource = ResumeLeadHold & {
 export interface LeadViewSource
   extends Omit<
     ResumeLeadView,
-    'holds' | 'directives' | 'inFlight' | 'harnessJobs' | 'clipped' | 'omitted' | 'budget'
+    | 'holds'
+    | 'directives'
+    | 'inFlight'
+    | 'harnessJobs'
+    | 'clipped'
+    | 'omitted'
+    | 'partial'
+    | 'budget'
   > {
   /** The command that prints the handoff note whole. */
   handoffRead: string;
@@ -173,9 +180,15 @@ interface Kept {
   action: string;
   reason?: string;
   directives: boolean;
+  /** Under pressure a fresh read is cheaper than displacing a hold for a cursor. */
+  compactReads?: boolean;
 }
 
-function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget'> {
+function build(
+  source: LeadViewSource,
+  kept: Kept,
+  includeQueue = false,
+): Omit<ResumeLeadView, 'budget'> {
   const { step, holds, blockers } = kept;
   const [noteBytes, taskBytes, rows] = step;
   const { heads = [], ...prs } = source.prs;
@@ -184,13 +197,19 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   const omit = (section: ResumeLeadOmission['section'], count: number, read: string) => {
     if (count > 0) omitted.push({ section, count, read });
   };
+  if (prs.savedPrQueue && !includeQueue) {
+    omit('savedPrQueue', prs.savedPrQueue.entries.length, source.handoffRead);
+    delete prs.savedPrQueue;
+  }
   const unseen = omitted.reduce(
     (n, row) => n + (row.section === 'holds' ? (row.count ?? 0) : 0),
     0,
   );
   // A saved action never reads as checked while a STOP or HOLD is out of sight (T15642).
   const reason = [
-    unseen > 0 && `${unseen} STOP or HOLD did not fit. Run omitted[].read before acting.`,
+    unseen > 0 &&
+      source.status === 'checked' &&
+      `${unseen} STOP or HOLD did not fit. Run omitted[].read before acting.`,
     kept.reason,
   ]
     .filter(Boolean)
@@ -212,21 +231,31 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
   omit(
     'prHeads',
     heads.length - kept.heads,
-    `gh pr list --state open --limit ${heads.length} --json number,headRefOid`,
+    `gh pr list${kept.compactReads ? '' : ' --state open'} --limit ${heads.length} --json number,headRefOid`,
   );
   // Each adoption or release is one audit row, and this call wrote the newest ones.
   const log = (action: string, count: number) => `cleo log --operation ${action} --limit ${count}`;
   const [adopted, released] = [recovery?.adopted ?? [], recovery?.released ?? []];
   omit('adoptedClaims', adopted.length - rows, log('task_claim_adopted', adopted.length));
   omit('releasedClaims', released.length - rows, log('task_claim_force_release', released.length));
+  const partial = omitted.some(
+    ({ section }) => section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
+  );
   return {
     ...(source.notice && { notice: source.notice }),
     savedNextAction: kept.action,
-    status: unseen > 0 && source.status === 'checked' ? 'partial' : source.status,
+    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
+    status: partial && source.status === 'checked' ? 'partial' : source.status,
+    ...(partial && source.status !== 'checked' && { partial: true as const }),
     ...(reason && { statusReason: reason }),
     holds: holds.map(({ noteNumber: _, rule: _rule, ...hold }) => {
       const { directiveId, text } = hold;
-      if (!kept.brief || !directiveId) return hold;
+      if (!kept.brief) return hold;
+      if (!directiveId) {
+        if (!kept.compactReads) return hold;
+        const { at: _at, ...identified } = hold;
+        return kept.brief === 'id' ? identified : { text };
+      }
       return kept.brief === 'id' ? { directiveId, text } : { text };
     }),
     blockers,
@@ -257,8 +286,15 @@ function build(source: LeadViewSource, kept: Kept): Omit<ResumeLeadView, 'budget
     workers: source.workers,
     ...(harnessJobs &&
       kept.jobs?.length && { harnessJobs: { items: [...kept.jobs], cli: harnessJobs.cli } }),
-    ...(omitted.length > 0 && { omitted }),
-    cursor: unseen > 0 ? null : source.cursor,
+    ...(omitted.length > 0 && {
+      omitted: kept.compactReads
+        ? omitted.map((item) => ({
+            ...item,
+            read: item.read.replace(/ --field \/data\/task\/notePage$/, ''),
+          }))
+        : omitted,
+    }),
+    cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
     more: source.more,
   };
 }
@@ -297,6 +333,23 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     limitBytes: number,
     count = headsWithin(kept, limitBytes),
   ): ResumeLeadView => {
+    // Keep every fitted hold. When declared heads match, the ordered
+    // dispositions already carry their revisions. Page the duplicate live
+    // heads before paging dispositions. Never do this on drift or outage.
+    if (source.prs.savedPrQueue) {
+      const matching =
+        count &&
+        source.prs.savedQueue === 'matches' &&
+        source.prs.savedPrQueue.source === 'declared';
+      for (const heads of matching ? [count, 0] : [count]) {
+        const complete = build(source, { ...kept, heads }, true);
+        const bytes = size(complete);
+        if (bytes + 48 <= RESUME_LEAD_MAX_BYTES) {
+          const limit = bytes + 48 <= limitBytes ? limitBytes : RESUME_LEAD_MAX_BYTES;
+          return { ...complete, budget: { bytes, limitBytes: limit } };
+        }
+      }
+    }
     const view = build(source, { ...kept, heads: count });
     return { ...view, budget: { bytes: size(view), limitBytes } };
   };
@@ -331,17 +384,41 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
   }
 
-  // Many holds: where each came from gives way before any text does.
   const limit = RESUME_LEAD_MAX_BYTES;
+  // Give up the recheck cursor and field projections before a queue read
+  // can force a STOP onto another page. Keep every exact note selector.
+  const compactReads = !!source.prs.savedPrQueue;
+  const guarded = { ...whole, step: BARE, compactReads, directives: false };
+  if (fits(guarded, limit)) return withJobs(guarded, limit);
+
+  // Many holds: where each came from gives way before any text does.
   for (const brief of ['id', 'text'] as const)
     if (fits({ ...whole, step: BARE, brief }, limit))
       return withJobs({ ...whole, step: BARE, brief }, limit);
+
+  // A changed queue is already identified in prs.savedQueue. Keep the
+  // refusal and exact hold texts before timestamps or longer recovery advice.
+  const refusal =
+    source.status !== 'unconfirmed'
+      ? guarded.reason
+      : source.checkpoint.pr?.state === 'merged'
+        ? 'Checkpoint PR merged.'
+        : source.prs.savedQueue === 'differs'
+          ? 'PR queue changed.'
+          : guarded.reason;
+  if (compactReads) {
+    for (const brief of ['id', 'text'] as const) {
+      const small = { ...guarded, brief, reason: refusal };
+      if (fits(small, limit)) return withJobs(small, limit);
+    }
+  }
 
   // Settle the action first, then add what fits: holds, blockers, other directives.
   const bare: Kept = {
     ...whole,
     step: BARE,
     brief: 'text',
+    compactReads,
     holds: [],
     blockers: [],
     reason: source.statusReason && cut(source.statusReason, 1200),
@@ -359,6 +436,13 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       if (Boolean(hold.rule) !== rule || size(hold) > limit) continue;
       const next = { ...kept, holds: [...kept.holds, hold] };
       if (fits(next, limit)) kept = next;
+      else if (!rule && compactReads) {
+        // A queue marker costs bytes too. Drop ordinary root previews and
+        // shorten the refusal before leaving a whole STOP off this page.
+        // Keep the queue count and its exact read even at the byte boundary.
+        const priority = { ...next, directives: false, reason: refusal };
+        if (fits(priority, limit)) kept = priority;
+      }
     }
   };
   addHolds(false);

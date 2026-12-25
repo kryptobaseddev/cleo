@@ -746,9 +746,38 @@ export interface ResumeLeadHandoff {
   readonly receiptId: string;
   /** Full Git object ID recorded by both sources. */
   readonly revisionSha: string;
+  /**
+   * Ordered PR evidence at save time, never approval to act. Declared rows
+   * retain the author's order. A live listing is sorted by number and supplies
+   * no dispositions. One linked head alone already has its own fields above.
+   */
+  readonly savedPrQueue?: {
+    readonly source: 'declared' | 'listing';
+    readonly entries: readonly (readonly [
+      number: number,
+      head: string,
+      disposition: string | null,
+    ])[];
+  };
   readonly blockers: readonly string[];
   /** Project instruction verbatim, separate from the board navigation command. */
   readonly savedNextAction: string;
+}
+
+/**
+ * Exact pinned source for a verified checkpoint when repeating its saved queue
+ * would displace a root or session hold. In a successful handoff the rest of the
+ * note is in handoff.data. A withheld source permits historical evidence only.
+ */
+export interface ResumeLeadQueueRead {
+  /** Number of entries in the pinned queue, including the checkpoint target. */
+  count: number;
+  /** One-note page of the continuation root at its observed beforeNote. */
+  cli: string;
+  /** Complete listing in ascending PR number order, with no dispositions. */
+  listing?: Record<number, string>;
+  /** Unconfirmed text retained for review when another source was withheld. */
+  historical?: Pick<ResumeLeadHandoff, 'savedNextAction' | 'blockers'>;
 }
 
 /** Evidence for an open project task. No PR, lease or transfer is implied. */
@@ -820,6 +849,7 @@ export interface ResumeLeadOmission {
     | 'retiredHolds'
     | 'tasks'
     | 'prHeads'
+    | 'savedPrQueue'
     | 'adoptedClaims'
     | 'releasedClaims'
     /** Blockers ended sessions recorded, which are not STOP or HOLD notes. */
@@ -852,11 +882,13 @@ export interface ResumeLeadView {
   /** The saved instruction, verbatim. */
   savedNextAction: string;
   /**
-   * `checked`: the saved evidence still matches. `superseded`: it is held or
-   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched.
-   * `partial`: it matches, but a STOP or HOLD did not fit and `omitted` names its read. See `statusReason`.
+   * `checked`: the saved evidence still matches. `partial`: read the omitted
+   * holds or blockers before acting. `superseded`: it is held or
+   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
    */
   status: 'checked' | 'partial' | 'superseded' | 'unconfirmed';
+  /** An unconfirmed or superseded action also has omitted holds or blockers. See `omitted`. */
+  partial?: true;
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**
@@ -906,6 +938,8 @@ export interface ResumeLeadView {
     open?: number;
     /** The live queue against the saved one. */
     savedQueue?: 'unknown' | 'differs' | 'matches';
+    /** Ordered historical evidence from the saved action, never permission to act. */
+    savedPrQueue?: ResumeLeadHandoff['savedPrQueue'];
     heads?: { number: number; headRefOid: string }[];
   };
   /** The recorded lead. An observation, never the reader's authority. */

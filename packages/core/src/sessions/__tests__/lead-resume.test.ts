@@ -1049,6 +1049,39 @@ describe('fitLeadView', () => {
     }
   });
 
+  it('T15643 T15675: a tight saved queue still shows or counts every registered job', () => {
+    const reason = 'The saved queue differs from the live heads. '.repeat(6);
+    const compactReasons = new Set<string | undefined>();
+    for (let length = 5000; length <= 7400; length += 100) {
+      const text = 'STOP. ' + 'x'.repeat(length);
+      const view = fitLeadView(
+        source({
+          status: 'unconfirmed',
+          statusReason: reason,
+          holds: [{ taskId: 'T4010', noteNumber: 3, at: AT, text }],
+          harnessJobs: jobs(12),
+          prs: {
+            state: 'live',
+            heads: [{ number: 334, headRefOid: 'b'.repeat(40) }],
+            savedQueue: 'differs',
+            savedPrQueue: { source: 'declared', entries: [[334, HEAD, 'HOLD']] },
+          },
+        }),
+      );
+      expect(view.status).toBe('unconfirmed');
+      const left = view.omitted?.find((entry) => entry.section === 'jobs');
+      expect((view.harnessJobs?.items.length ?? 0) + (left?.count ?? 0)).toBe(12);
+      if (left) expect(left.read).toBe('cleo session job list');
+      expect(bytes(view)).toBeLessThanOrEqual(view.budget.limitBytes);
+      if (!view.directives.length && view.holds[0]?.text === text) {
+        compactReasons.add(view.statusReason);
+      }
+    }
+    // Both compact paths kept the whole STOP, one with the shorter refusal.
+    expect(compactReasons).toContain(reason);
+    expect(compactReasons).toContain('PR queue changed.');
+  });
+
   it('T15643: PR heads never use the room kept for the job count', () => {
     const over = {
       blockers: [],
@@ -1133,6 +1166,23 @@ describe('fitLeadView', () => {
     const left = view.omitted?.find((entry) => entry.section === 'releasedClaims');
     expect((view.recovery?.released.length ?? 0) + (left?.count ?? 0)).toBe(900);
     expect(left?.read).toBe('cleo log --operation task_claim_force_release --limit 900');
+  });
+
+  it.each([
+    'unconfirmed',
+    'superseded',
+  ] as const)('keeps %s when a hold must be paged', (status) => {
+    const statusReason = 'Saved PR queue changed.';
+    const view = fitLeadView(
+      source({
+        status,
+        statusReason,
+        holds: [{ taskId: 'T4010', noteNumber: 3, at: AT, text: 'STOP ' + 'x'.repeat(9000) }],
+      }),
+    );
+    expect(view).toMatchObject({ status, statusReason, partial: true, transferAuthorized: false });
+    expect(view.omitted).toContainEqual(expect.objectContaining({ section: 'holds', count: 1 }));
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
   });
 
   it('review 6: keeps whole holds ahead of blockers and counts the holds that cannot fit', () => {
