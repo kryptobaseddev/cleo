@@ -753,11 +753,11 @@ describe('AgentMbxClient RPC transport', () => {
       const { runner } = adapterFixture({ ok: true, data: {} });
       const client = createAgentMbxClient(runner, server.client);
       const session = { cli: 'claude', session: 's1' };
-      const release = await client.release(session, 'worker');
+      const release = await client.release(session, 'worker', 0);
       expect(release.ok).toBe(false);
       if (release.ok) throw new Error('Unproven mailbox release');
       expect(release.receiptId).toBe(identified ? pendingId : undefined);
-      expect(await client.claim('worker', session)).not.toHaveProperty('receiptId');
+      expect(await client.claim('worker', session, 0)).not.toHaveProperty('receiptId');
       expect(server.requests.map((r) => r['verb'])).toEqual([
         'version',
         'identity.release',
@@ -769,7 +769,12 @@ describe('AgentMbxClient RPC transport', () => {
           missing: false,
           exitCode: 0,
           stderr: '',
-          stdout: JSON.stringify({ ...releaseReceipt, id: pendingId }),
+          stdout: JSON.stringify({
+            ...releaseReceipt,
+            id: pendingId,
+            expected_epoch: 0,
+            result: { ...releaseReceipt.result, seat_epoch: 0 },
+          }),
         });
         expect(await client.releaseReceipt(release.receiptId, session, 'worker')).toEqual({
           ok: true,
