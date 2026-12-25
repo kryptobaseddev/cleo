@@ -5,18 +5,24 @@
  * Before T15691 (#3538), `rebaselineChash` re-hashed every synced row in every
  * pending migration bracket, pushing a 3 GB store's first open from ~5 s to
  * ~200 s. This smoke tests the BUILT CLI (`packages/cleo/dist/cli/index.js`)
- * on a throwaway sandbox store seeded with {@link SEEDED_UNTOUCHED_ROWS} sealed
- * rows in an untouched synced table (`brain_observations`) and 9 real additive
- * post-v2026.12.19 project migrations rolled back to pending.
+ * on a throwaway sandbox store with:
+ *   - {@link SEEDED_UNTOUCHED_ROWS} **in-baseline** rows in `brain_observations`
+ *     carrying their real live `chash` (computed with core's `rowChash`), so a
+ *     regression that drops per-migration table scoping re-hashes every row on
+ *     every pending migration bracket and breaches {@link FIRST_OPEN_BUDGET_MS}
+ *     on wall-clock time alone.
+ *   - One sentinel `_sync_row_meta` entry in every other untouched project
+ *     synced table (`syncSetTables('project')` minus {@link ROLLED_BACK_TABLES}),
+ *     so scanning any untouched synced table marks it `suspect:<tbl>` and fails
+ *     the tripwire immediately.
+ *   - 9 real additive post-v2026.12.19 project migrations rolled back to pending.
  *
  * The gate runs `cleo session status` once against that sandbox and fails if:
  *   1. The command exits non-zero, times out, emits a store/migration error,
  *      or returns an invalid/failing JSON envelope.
  *   2. Fewer than the expected rolled-back migrations ran.
  *   3. Wall-clock time exceeds {@link FIRST_OPEN_BUDGET_MS}.
- *   4. The untouched synced table (`brain_observations`) was re-hashed and
- *      marked `suspect:brain_observations` in `_sync_meta` (proving the
- *      migration runner did not regress to full-store re-baselining).
+ *   4. Any untouched synced table was marked `suspect:<tbl>` in `_sync_meta`.
  *
  * Never opens or mutates any live store: every root (`HOME`, `CLEO_HOME`,
  * `CLEO_ROOT`, `CLEO_DIR`, `XDG_*`) points inside one owned temporary sandbox
@@ -43,15 +49,15 @@ const PROJECT_MIGRATIONS_DIR = join(REPO_ROOT, 'packages/core/migrations/drizzle
 const SYNC_JOURNAL_MIGRATIONS_DIR = join(REPO_ROOT, 'packages/core/migrations/sync-journal');
 
 /** Maximum allowed wall-clock duration for the seeded first-open upgrade in CI. */
-export const FIRST_OPEN_BUDGET_MS = 10_000;
+export const FIRST_OPEN_BUDGET_MS = 6_000;
 
 /** Hard process timeout so a hung open fails cleanly with its real timing. */
 export const FIRST_OPEN_TIMEOUT_MS = 60_000;
 
-/** Synced rows seeded into `brain_observations` (untouched by the rolled-back migrations). */
+/** In-baseline synced rows seeded into `brain_observations` (untouched by the rolled-back migrations). */
 export const SEEDED_UNTOUCHED_ROWS = 20_000;
 
-/** Untouched synced table whose `_sync_row_meta` carries a sentinel hash. */
+/** Untouched synced table carrying {@link SEEDED_UNTOUCHED_ROWS} real in-baseline rows. */
 export const UNTOUCHED_SYNC_TABLE = 'brain_observations';
 
 /**
@@ -71,7 +77,7 @@ export const ROLLED_BACK_MIGRATIONS = Object.freeze([
 ]);
 
 /** Tables created by {@link ROLLED_BACK_MIGRATIONS}, dropped before re-opening. */
-const ROLLED_BACK_TABLES = Object.freeze([
+export const ROLLED_BACK_TABLES = Object.freeze([
   'tasks_task_operation_results',
   'tasks_task_claim_reservations',
   'tasks_task_v1_outbox',
@@ -112,7 +118,7 @@ function sha256File(filePath) {
  *   stderr: string,
  *   expectedMigrations: number,
  *   appliedMigrations: number,
- *   untouchedTableSuspect: boolean,
+ *   suspectUntouchedTables: readonly string[],
  * }} input
  * @returns {{ ok: boolean, error: string | null }}
  */
@@ -127,7 +133,7 @@ export function evaluateFirstOpenResult(input) {
     stderr,
     expectedMigrations,
     appliedMigrations,
-    untouchedTableSuspect,
+    suspectUntouchedTables,
   } = input;
 
   if (timedOut) {
@@ -156,36 +162,59 @@ export function evaluateFirstOpenResult(input) {
       error: `expected at least ${expectedMigrations} pending migrations to apply, saw ${appliedMigrations}`,
     };
   }
-  if (untouchedTableSuspect) {
-    return {
-      ok: false,
-      error: `untouched synced table ${UNTOUCHED_SYNC_TABLE} was marked suspect (migration hooks scanned untouched rows)`,
-    };
-  }
   if (ms > budgetMs) {
     return {
       ok: false,
       error: `first open took ${(ms / 1000).toFixed(2)}s, over its ${(budgetMs / 1000).toFixed(1)}s budget`,
     };
   }
+  if (suspectUntouchedTables.length > 0) {
+    return {
+      ok: false,
+      error: `untouched synced table(s) marked suspect (migration hooks scanned untouched rows): ${suspectUntouchedTables.join(', ')}`,
+    };
+  }
   return { ok: true, error: null };
 }
 
 /**
+ * Load sync helpers lazily from the built `@cleocode/core` dist so unit tests
+ * can import this module without requiring a workspace build.
+ */
+async function loadBuiltSyncHelpers() {
+  const distSync = join(REPO_ROOT, 'packages/core/dist/store/sync');
+  const capturePath = join(distSync, 'capture.js');
+  const flagsPath = join(distSync, 'flags.js');
+  const sealerPath = join(distSync, 'sealer.js');
+  for (const p of [capturePath, flagsPath, sealerPath]) {
+    if (!existsSync(p)) {
+      throw new Error(`Built core sync helper missing at ${p}; run pnpm run build first.`);
+    }
+  }
+  const [{ captureTableDef }, { syncSetTables }, { rowChash }] = await Promise.all([
+    import(capturePath),
+    import(flagsPath),
+    import(sealerPath),
+  ]);
+  return { captureTableDef, syncSetTables, rowChash };
+}
+
+/**
  * Apply the sync-journal schema folders directly onto the fixture DB, seed
- * sealed rows in {@link UNTOUCHED_SYNC_TABLE}, and roll back
+ * in-baseline rows with real live `chash` in {@link UNTOUCHED_SYNC_TABLE}, seed
+ * sentinel rows for every other untouched project synced table, and roll back
  * {@link ROLLED_BACK_MIGRATIONS} so the next CLI open runs a real upgrade.
  *
  * @param {string} dbPath - Sandbox project `cleo.db` path.
- * @param {number} rows - Number of sealed rows to seed in `brain_observations`.
- * @returns {{ drizzleBefore: number, rolledBackCount: number }}
+ * @param {number} rows - Number of in-baseline rows to seed in `brain_observations`.
+ * @param {{ captureTableDef: Function, syncSetTables: Function, rowChash: Function }} syncHelpers
+ * @returns {{ drizzleBefore: number, rolledBackCount: number, untouchedTables: string[] }}
  */
-function prepareFixtureStore(dbPath, rows) {
+function prepareFixtureStore(dbPath, rows, syncHelpers) {
+  const { captureTableDef, syncSetTables, rowChash } = syncHelpers;
   const db = new DatabaseSync(dbPath); // db-open-allowed: first-open budget smoke fixture setup (T15691)
   try {
     db.exec('PRAGMA foreign_keys = OFF');
-    // Apply sync-journal schema so `_sync_meta` and `_sync_row_meta` exist with
-    // exact production definitions, triggering `syncMigrationHooks`.
     const nowIso = '2026-06-01T00:00:00.000Z';
     const syncFolders = readdirSync(SYNC_JOURNAL_MIGRATIONS_DIR)
       .filter((entry) => existsSync(join(SYNC_JOURNAL_MIGRATIONS_DIR, entry, 'migration.sql')))
@@ -204,11 +233,22 @@ function prepareFixtureStore(dbPath, rows) {
       );
     }
 
-    // Seed `rows` sealed rows in `brain_observations` with a sentinel chash.
-    // Because none of `ROLLED_BACK_MIGRATIONS` touch `brain_observations`, a
-    // healthy upgrade never hashes them; if a regression scans all synced
-    // tables, `chashOf !== sentinel` both blows the time budget and marks
-    // `suspect:brain_observations`.
+    const rolledBackSet = new Set(ROLLED_BACK_TABLES);
+    const untouchedTables = syncSetTables('project').filter((tbl) => !rolledBackSet.has(tbl));
+    if (!untouchedTables.includes(UNTOUCHED_SYNC_TABLE)) {
+      throw new Error(`Expected ${UNTOUCHED_SYNC_TABLE} to be in project syncSetTables`);
+    }
+
+    const obsDef = captureTableDef(db, 'project', UNTOUCHED_SYNC_TABLE);
+    if (!obsDef) {
+      throw new Error(`captureTableDef returned null for ${UNTOUCHED_SYNC_TABLE}`);
+    }
+
+    // Seed `rows` in-baseline rows in `brain_observations` with identical
+    // non-key content so every row shares the exact real live `chash` computed
+    // by `rowChash`. Because all `rows` match baseline, a regression that drops
+    // table scoping never marks `brain_observations` suspect after migration 1
+    // and therefore re-hashes every row on EVERY migration bracket.
     db.exec('BEGIN IMMEDIATE');
     const insertObs = db.prepare(
       `INSERT INTO ${UNTOUCHED_SYNC_TABLE} (id, type, title, narrative, created_at, valid_at, uid)
@@ -216,20 +256,58 @@ function prepareFixtureStore(dbPath, rows) {
     );
     const insertMeta = db.prepare(
       `INSERT INTO _sync_row_meta (tbl, uid, hlc, origin, version, deleted, chash)
-       VALUES (?, ?, ?, '01929a3e-7f00-7000-8000-000000000001', 1, 0, 'v0:untouched-sentinel')`,
+       VALUES (?, ?, ?, '01929a3e-7f00-7000-8000-000000000001', 1, 0, ?)`,
     );
+    const title = 'Seeded in-baseline observation';
     const body = 'first-open budget smoke seeded observation payload '.repeat(4);
-    for (let i = 0; i < rows; i++) {
+
+    // Insert row 0 first so we can compute its exact live `chash` once.
+    const uid0 = 'uid-smoke-000000';
+    insertObs.run('O-smoke-000000', title, body, nowIso, nowIso, uid0);
+    const realChash = rowChash(db, 'project', obsDef, uid0);
+    if (!realChash) {
+      throw new Error(`rowChash returned null for ${UNTOUCHED_SYNC_TABLE} seed row`);
+    }
+    insertMeta.run(
+      UNTOUCHED_SYNC_TABLE,
+      uid0,
+      '0000178000000000:000000:01929a3e-7f00-7000-8000-000000000001',
+      realChash,
+    );
+
+    for (let i = 1; i < rows; i++) {
       const id = `O-smoke-${String(i).padStart(6, '0')}`;
       const uid = `uid-smoke-${String(i).padStart(6, '0')}`;
       const hlc = `0000178000000000:${String(i).padStart(6, '0')}:01929a3e-7f00-7000-8000-000000000001`;
-      insertObs.run(id, `Seeded observation ${i}`, body, nowIso, nowIso, uid);
-      insertMeta.run(UNTOUCHED_SYNC_TABLE, uid, hlc);
+      insertObs.run(id, title, body, nowIso, nowIso, uid);
+      insertMeta.run(UNTOUCHED_SYNC_TABLE, uid, hlc, realChash);
+    }
+    if (rows > 1) {
+      const lastUid = `uid-smoke-${String(rows - 1).padStart(6, '0')}`;
+      const lastChash = rowChash(db, 'project', obsDef, lastUid);
+      if (lastChash !== realChash) {
+        throw new Error(
+          `Seeded ${UNTOUCHED_SYNC_TABLE} rows did not stay in baseline (${lastChash} !== ${realChash})`,
+        );
+      }
     }
     db.prepare('INSERT OR REPLACE INTO _sync_ledger (tbl, live, held) VALUES (?, ?, 0)').run(
       UNTOUCHED_SYNC_TABLE,
       rows,
     );
+
+    // Seed one divergent sentinel row in `_sync_row_meta` for every other
+    // untouched synced table. If any migration hook scans an untouched table,
+    // `chashOf !== sentinel` marks `suspect:<tbl>` in `_sync_meta`.
+    for (const tbl of untouchedTables) {
+      if (tbl === UNTOUCHED_SYNC_TABLE) continue;
+      insertMeta.run(
+        tbl,
+        `uid-smoke-sentinel-${tbl}`,
+        '0000178000000000:999999:01929a3e-7f00-7000-8000-000000000001',
+        'v0:untouched-sentinel',
+      );
+    }
 
     // Drop the rolled-back objects and remove their journal rows so the next
     // `cleo session status` executes all 9 migrations in real brackets.
@@ -239,7 +317,7 @@ function prepareFixtureStore(dbPath, rows) {
     for (const tbl of ROLLED_BACK_TABLES) {
       db.exec(`DROP TABLE IF EXISTS "${tbl}"`);
     }
-    const delByHash = db.prepare('DELETE FROM __drizzle_migrations WHERE hash = ?');
+    const delByHash = db.prepare('DELETE FROM main.__drizzle_migrations WHERE hash = ?');
     let rolledBackCount = 0;
     for (const folder of ROLLED_BACK_MIGRATIONS) {
       const sqlFile = join(PROJECT_MIGRATIONS_DIR, folder, 'migration.sql');
@@ -256,8 +334,8 @@ function prepareFixtureStore(dbPath, rows) {
     }
     db.exec('COMMIT');
 
-    const drizzleBefore = db.prepare('SELECT COUNT(*) AS n FROM __drizzle_migrations').get().n;
-    return { drizzleBefore, rolledBackCount };
+    const drizzleBefore = db.prepare('SELECT COUNT(*) AS n FROM main.__drizzle_migrations').get().n;
+    return { drizzleBefore, rolledBackCount, untouchedTables };
   } finally {
     db.close();
   }
@@ -267,16 +345,20 @@ function prepareFixtureStore(dbPath, rows) {
  * Inspect the sandbox store after the first open finishes.
  *
  * @param {string} dbPath - Sandbox project `cleo.db` path.
- * @returns {{ drizzleAfter: number, untouchedTableSuspect: boolean }}
+ * @param {readonly string[]} untouchedTables - Every untouched project synced table.
+ * @returns {{ drizzleAfter: number, suspectUntouchedTables: string[] }}
  */
-function inspectAfterOpen(dbPath) {
+function inspectAfterOpen(dbPath, untouchedTables) {
   const db = new DatabaseSync(dbPath, { readOnly: true }); // db-open-allowed: first-open budget smoke verification (T15691)
   try {
-    const drizzleAfter = db.prepare('SELECT COUNT(*) AS n FROM __drizzle_migrations').get().n;
-    const suspectRow = db
-      .prepare('SELECT value FROM _sync_meta WHERE key = ?')
-      .get(`suspect:${UNTOUCHED_SYNC_TABLE}`);
-    return { drizzleAfter, untouchedTableSuspect: suspectRow !== undefined };
+    const drizzleAfter = db.prepare('SELECT COUNT(*) AS n FROM main.__drizzle_migrations').get().n;
+    const suspectKeys = db
+      .prepare("SELECT key FROM _sync_meta WHERE key LIKE 'suspect:%'")
+      .all()
+      .map((row) => String(row.key).slice('suspect:'.length));
+    const untouchedSet = new Set(untouchedTables);
+    const suspectUntouchedTables = suspectKeys.filter((tbl) => untouchedSet.has(tbl)).sort();
+    return { drizzleAfter, suspectUntouchedTables };
   } finally {
     db.close();
   }
@@ -291,18 +373,19 @@ function inspectAfterOpen(dbPath) {
  *   rows?: number,
  *   timeoutMs?: number,
  * }} [opts]
- * @returns {{
+ * @returns {Promise<{
  *   ok: boolean,
  *   error: string | null,
  *   ms: number,
  *   budgetMs: number,
  *   load: number,
  *   rows: number,
+ *   untouchedTableCount: number,
  *   appliedMigrations: number,
- *   untouchedTableSuspect: boolean,
- * }}
+ *   suspectUntouchedTables: string[],
+ * }>}
  */
-export function runFirstOpenBudgetSmoke(opts = {}) {
+export async function runFirstOpenBudgetSmoke(opts = {}) {
   const cli = opts.cli ?? join(REPO_ROOT, 'packages/cleo/dist/cli/index.js');
   const budgetMs = opts.budgetMs ?? FIRST_OPEN_BUDGET_MS;
   const rows = opts.rows ?? SEEDED_UNTOUCHED_ROWS;
@@ -312,6 +395,7 @@ export function runFirstOpenBudgetSmoke(opts = {}) {
     throw new Error(`Built CLI missing at ${cli}; run pnpm run build first.`);
   }
 
+  const syncHelpers = await loadBuiltSyncHelpers();
   const sandbox = mkdtempSync(join(tmpdir(), 'cleo-first-open-budget-'));
   try {
     const env = sandboxEnvironment(sandbox);
@@ -372,7 +456,11 @@ export function runFirstOpenBudgetSmoke(opts = {}) {
       }
     }
 
-    const { drizzleBefore, rolledBackCount } = prepareFixtureStore(dbPath, rows);
+    const { drizzleBefore, rolledBackCount, untouchedTables } = prepareFixtureStore(
+      dbPath,
+      rows,
+      syncHelpers,
+    );
 
     const load = Number(loadavg()[0].toFixed(2));
     const t0 = performance.now();
@@ -387,7 +475,7 @@ export function runFirstOpenBudgetSmoke(opts = {}) {
     const exit = run.status ?? (run.signal ? `signal ${run.signal}` : 'error');
     const timedOut = run.error?.code === 'ETIMEDOUT';
 
-    const { drizzleAfter, untouchedTableSuspect } = inspectAfterOpen(dbPath);
+    const { drizzleAfter, suspectUntouchedTables } = inspectAfterOpen(dbPath, untouchedTables);
     const appliedMigrations = drizzleAfter - drizzleBefore;
 
     const verdict = evaluateFirstOpenResult({
@@ -400,7 +488,7 @@ export function runFirstOpenBudgetSmoke(opts = {}) {
       stderr: run.stderr ?? '',
       expectedMigrations: rolledBackCount,
       appliedMigrations,
-      untouchedTableSuspect,
+      suspectUntouchedTables,
     });
 
     return {
@@ -409,8 +497,9 @@ export function runFirstOpenBudgetSmoke(opts = {}) {
       budgetMs,
       load,
       rows,
+      untouchedTableCount: untouchedTables.length,
       appliedMigrations,
-      untouchedTableSuspect,
+      suspectUntouchedTables,
     };
   } finally {
     waitForSandboxProcesses(sandbox, { timeoutMs: 15_000 });
@@ -434,11 +523,12 @@ function parseCliArgs(argv) {
 }
 
 if (isMain(import.meta.url)) {
-  const result = runFirstOpenBudgetSmoke(parseCliArgs(process.argv.slice(2)));
+  const result = await runFirstOpenBudgetSmoke(parseCliArgs(process.argv.slice(2)));
   const summary =
     `smoke-first-open-budget: ${result.ok ? 'PASS' : 'FAIL'} ` +
     `(${(result.ms / 1000).toFixed(2)}s / ${(result.budgetMs / 1000).toFixed(1)}s budget, ` +
-    `${result.appliedMigrations} migrations, ${result.rows} untouched synced rows, ` +
+    `${result.appliedMigrations} migrations, ${result.rows} in-baseline rows, ` +
+    `${result.untouchedTableCount} untouched synced tables guarded, ` +
     `load ${result.load}${result.error ? `, error: ${result.error}` : ''})\n`;
   process.stderr.write(summary);
   process.exit(result.ok ? 0 : 1);

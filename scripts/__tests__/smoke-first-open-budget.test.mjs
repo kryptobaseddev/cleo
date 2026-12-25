@@ -34,12 +34,12 @@ describe('smoke-first-open-budget (T15691 AC4)', () => {
       stderr: '',
       expectedMigrations: ROLLED_BACK_MIGRATIONS.length,
       appliedMigrations: ROLLED_BACK_MIGRATIONS.length,
-      untouchedTableSuspect: false,
+      suspectUntouchedTables: [],
     });
     expect(verdict).toEqual({ ok: true, error: null });
   });
 
-  it('fails when the first open exceeds its time budget', () => {
+  it('fails on wall-clock budget alone when the first open exceeds its time budget', () => {
     const verdict = evaluateFirstOpenResult({
       exit: 0,
       ms: FIRST_OPEN_BUDGET_MS + 1,
@@ -48,13 +48,15 @@ describe('smoke-first-open-budget (T15691 AC4)', () => {
       stderr: '',
       expectedMigrations: ROLLED_BACK_MIGRATIONS.length,
       appliedMigrations: ROLLED_BACK_MIGRATIONS.length,
-      untouchedTableSuspect: false,
+      suspectUntouchedTables: [],
     });
     expect(verdict.ok).toBe(false);
-    expect(verdict.error).toMatch(/over its 10\.0s budget/);
+    expect(verdict.error).toMatch(
+      new RegExp(`over its ${(FIRST_OPEN_BUDGET_MS / 1000).toFixed(1)}s budget`),
+    );
   });
 
-  it('fails when an untouched synced table is marked suspect during migration', () => {
+  it('fails when any untouched synced table is marked suspect during migration', () => {
     const verdict = evaluateFirstOpenResult({
       exit: 0,
       ms: 1_200,
@@ -63,10 +65,12 @@ describe('smoke-first-open-budget (T15691 AC4)', () => {
       stderr: '',
       expectedMigrations: ROLLED_BACK_MIGRATIONS.length,
       appliedMigrations: ROLLED_BACK_MIGRATIONS.length,
-      untouchedTableSuspect: true,
+      suspectUntouchedTables: [UNTOUCHED_SYNC_TABLE, 'tasks_audit_log', 'tasks_tasks'],
     });
     expect(verdict.ok).toBe(false);
     expect(verdict.error).toContain(UNTOUCHED_SYNC_TABLE);
+    expect(verdict.error).toContain('tasks_audit_log');
+    expect(verdict.error).toContain('tasks_tasks');
   });
 
   it('fails when rolled-back migrations did not actually apply', () => {
@@ -78,7 +82,7 @@ describe('smoke-first-open-budget (T15691 AC4)', () => {
       stderr: '',
       expectedMigrations: 9,
       appliedMigrations: 0,
-      untouchedTableSuspect: false,
+      suspectUntouchedTables: [],
     });
     expect(verdict.ok).toBe(false);
     expect(verdict.error).toMatch(/expected at least 9 pending migrations/);
@@ -95,7 +99,7 @@ describe('smoke-first-open-budget (T15691 AC4)', () => {
         stderr: '',
         expectedMigrations: 9,
         appliedMigrations: 0,
-        untouchedTableSuspect: false,
+        suspectUntouchedTables: [],
       }).error,
     ).toMatch(/timed out/);
 
@@ -107,7 +111,7 @@ describe('smoke-first-open-budget (T15691 AC4)', () => {
         stderr: '',
         expectedMigrations: 9,
         appliedMigrations: 9,
-        untouchedTableSuspect: false,
+        suspectUntouchedTables: [],
       }).error,
     ).toMatch(/exited 1/);
 
@@ -119,7 +123,7 @@ describe('smoke-first-open-budget (T15691 AC4)', () => {
         stderr: 'no such table: tasks_lead_records',
         expectedMigrations: 9,
         appliedMigrations: 9,
-        untouchedTableSuspect: false,
+        suspectUntouchedTables: [],
       }).error,
     ).toMatch(/store error on stderr/);
 
@@ -131,14 +135,14 @@ describe('smoke-first-open-budget (T15691 AC4)', () => {
         stderr: '',
         expectedMigrations: 9,
         appliedMigrations: 9,
-        untouchedTableSuspect: false,
+        suspectUntouchedTables: [],
       }).error,
     ).toBe('boom');
   });
 
   it('pins real shipped project migrations, meaningful row count, and CI wiring', () => {
-    expect(SEEDED_UNTOUCHED_ROWS).toBeGreaterThanOrEqual(10_000);
-    expect(FIRST_OPEN_BUDGET_MS).toBeLessThanOrEqual(15_000);
+    expect(SEEDED_UNTOUCHED_ROWS).toBeGreaterThanOrEqual(20_000);
+    expect(FIRST_OPEN_BUDGET_MS).toBeLessThanOrEqual(10_000);
     for (const folder of ROLLED_BACK_MIGRATIONS) {
       const sqlPath = join(
         REPO_ROOT,
