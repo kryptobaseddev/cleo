@@ -126,6 +126,7 @@ function agentmbx({
     idle,
     released: [] as string[],
     /** What `identity result` finds for a release; null when it has no such receipt. */
+    callerIds: false,
     proof: PROOF as typeof PROOF | null,
     receipt: answer,
     runner: null as MbxRunner | null,
@@ -150,7 +151,10 @@ function agentmbx({
         : { state: 'available', claimable: true };
       return ok({
         project: arg('--project'),
-        ...(args.includes('--release-for') && { release_proof: box.proof }),
+        ...(args.includes('--release-for') && {
+          release_proof: box.proof,
+          release_request_id: box.callerIds,
+        }),
         identities: [{ name, registered: true, retired: false, ...state }],
       });
     }
@@ -595,6 +599,54 @@ describe('session end mailbox (T15648)', () => {
     });
     expect(box.released).toHaveLength(1);
     expect(freshProcess()).toMatchObject({ handoff: { note: NOTE } });
+  });
+
+  it.each([
+    'completed',
+    'missing',
+  ] as const)('saves the id before dispatch and reconciles a lost response (%s)', async (outcome) => {
+    const box = agentmbx();
+    box.callerIds = true;
+    const runner = box.runner!;
+    const ids: string[] = [];
+    fault.mbx = async (args) => {
+      if (args[1] === 'release') {
+        const id = args[args.indexOf('--request-id') + 1]!;
+        ids.push(id);
+        const saved = readSessionEnd(SID, `session_end:${SID}`, root);
+        expect(saved.readerPid).not.toBe(process.pid);
+        expect(JSON.parse(saved.savedJson!)).toMatchObject({
+          mailboxes: [{ receiptId: id, proof: { generation: PROOF.generation, seatEpoch: 0 } }],
+        });
+        if (ids.length === 1) {
+          box.held = outcome === 'missing';
+          return { missing: false, exitCode: null, stdout: '', stderr: 'connection lost' };
+        }
+        box.held = false;
+        return {
+          missing: false,
+          exitCode: 0,
+          stdout: JSON.stringify({ ...RECEIPT, id }),
+          stderr: '',
+        };
+      }
+      if (args[1] === 'result') {
+        expect(args[2]).toBe(ids[0]);
+        return outcome === 'missing'
+          ? { missing: false, exitCode: 3, stdout: '', stderr: 'no identity request with that id' }
+          : {
+              missing: false,
+              exitCode: 0,
+              stdout: JSON.stringify({ ...RECEIPT, id: ids[0] }),
+              stderr: '',
+            };
+      }
+      return runner(args);
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(await sessionEnd(root)).toMatchObject(released);
+    expect(ids).toEqual(outcome === 'missing' ? [ids[0], ids[0]] : [ids[0]]);
   });
 
   it('never submits a pending release twice, and accepts it once it completes', async () => {

@@ -12,6 +12,7 @@ export const MBX_RPC_VERBS = [
   'identity.list',
   'identity.claim',
   'identity.release',
+  'identity.result',
   'agents',
   'search.tasks',
 ] as const;
