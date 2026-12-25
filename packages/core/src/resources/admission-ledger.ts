@@ -1182,6 +1182,16 @@ export function readLedger(dir: string = admissionDir()): LedgerEntry[] {
 }
 
 /**
+ * Read the local admission snapshot for recovery. Never infer an idle machine
+ * from a corrupt, unreadable or newer ledger. This path never reaps a holder.
+ * @internal
+ */
+export function readRecoveryLedger(dir: string = admissionDir()) {
+  const { entries, foreign } = readLedgerDoc(dir, true);
+  return { entries, incomplete: foreign.length > 0 };
+}
+
+/**
  * Entries of a format this CLEO does not know (written by another CLEO
  * version sharing the CLEO home), read without the lock.
  *

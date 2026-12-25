@@ -487,8 +487,10 @@ function probeAndMarkApplied(
   // by reconcileBrainMigrationsForConsolidatedDb and Scenario 3 below.
   const fullSql = stripSqlComments(sqlStatements.join('\n'));
 
-  // Extract DDL targets we can probe.
-  const alterColumnRegex = /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
+  // Match the journal's own main schema, never another attached scope.
+  // The BRAIN migration may already have added a consolidated column (T15770).
+  const alterColumnRegex =
+    /ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
   const createTableRegex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?(\w+)[`"]?/gi;
   const createIndexRegex =
     /CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?(\w+)[`"]?/gi;
@@ -1113,7 +1115,7 @@ export function reconcileJournal(
       // drizzle's readMigrationFiles returns sql as string[] (one entry per
       // statement-breakpoint-separated statement), so join them for regex scanning.
       const alterColumnRegex =
-        /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?\s*(.*?)(?:;|$)/gi;
+        /ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?\s*(.*?)(?:;|$)/gi;
       const alterMatches: Array<{ table: string; column: string; ddl: string }> = [];
       const sqlStatements = Array.isArray(migration.sql) ? migration.sql : [migration.sql ?? ''];
       const fullSql = sqlStatements.join('\n');
@@ -1400,7 +1402,8 @@ export function reconcileBrainMigrationsForConsolidatedDb(
   const eliminatedTables = computeEliminatedTables(localMigrations);
   const createTableRegex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?(\w+)[`"]?/gi;
   const renameRegex = /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+RENAME\s+TO\s+[`"]?(\w+)[`"]?/gi;
-  const addColumnRegex = /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
+  const addColumnRegex =
+    /ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
   const columnExists = (table: string, column: string): boolean => {
     if (!tableExists(nativeDb, table)) return false;
     const cols = nativeDb.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
@@ -1479,9 +1482,10 @@ export function reconcileBrainMigrationsForConsolidatedDb(
     // column set (an interrupted run, or an older ad-hoc ALTER) must not throw
     // "duplicate column name" on every open.
     for (const statement of m.sql) {
-      const add = /^ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/i.exec(
-        stripSqlComments(statement).trim(),
-      );
+      const add =
+        /^ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/i.exec(
+          stripSqlComments(statement).trim(),
+        );
       if (add && columnExists(add[1] as string, add[2] as string)) continue;
       nativeDb.exec(statement);
     }
