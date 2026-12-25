@@ -535,6 +535,15 @@ export async function harnessDoubt(
   session: Session,
   leadName?: string,
 ): Promise<LeadRefusal | null> {
+  return checkHarness(projectRoot, session, leadName, false);
+}
+
+async function checkHarness(
+  projectRoot: string,
+  session: Session,
+  leadName: string | undefined,
+  observingWait: boolean,
+): Promise<LeadRefusal | null> {
   if (session.spawnedBySessionId)
     return {
       why: `it is a child of session ${session.spawnedBySessionId}`,
@@ -554,7 +563,7 @@ export async function harnessDoubt(
       (await hasLiveParent(session, projectRoot))
         ? await getSession(session.parentSessionId, projectRoot)
         : null;
-    if (isImplicitSession(session))
+    if (isImplicitSession(session) && !observingWait)
       return {
         why: 'CLEO started it by itself for a command run outside any session',
         fix: leadSessionFix({ other: parent, restart: true, lead: leadName }),
@@ -587,7 +596,7 @@ async function whyNotLead(
   capture?: (seat: WaitSeat) => void,
 ): Promise<(LeadRefusal & { unavailable?: true }) | null> {
   // Checked first: a child shares the lead's harness session id, and it costs no mailbox read.
-  if (isChildSession(session) || isImplicitSession(session)) {
+  if (isChildSession(session) || (!capture && isImplicitSession(session))) {
     const doubt = await harnessDoubt(projectRoot, session);
     if (doubt) return doubt;
   }
@@ -599,6 +608,7 @@ async function whyNotLead(
   if (!held)
     return {
       ...(!waitSeat &&
+        !isImplicitSession(session) &&
         process.env.CLEO_AGENT_ROLE !== 'worker' &&
         process.env.CLEO_AGENT_ROLE !== 'subagent' && { unavailable: true as const }),
       why:
@@ -621,7 +631,9 @@ async function whyNotLead(
       why: `it was started inside the harness of session ${session.parentSessionId} without the lead's name`,
       fix: leadSessionFix({ restart: true, lead }),
     };
-  const doubt = await harnessDoubt(projectRoot, session, lead);
+  // An implicit session can report another question from the same verified
+  // native lead. It still cannot write a checkpoint or start a goal.
+  const doubt = await checkHarness(projectRoot, session, lead, !!capture && !!waitSeat);
   if (doubt) return doubt;
   if (waitSeat) capture?.(waitSeat);
   return null;
@@ -652,7 +664,7 @@ export async function classifyLeadSession(projectRoot: string, session: Session)
   const reason = await whyNotLead(projectRoot, session, (seat) => {
     waitSeat = seat;
   });
-  if (reason && (typeof reason === 'string' || !reason.unavailable)) return 'rejected';
+  if (reason && !reason.unavailable) return 'rejected';
   return waitSeat ? { waitSeat } : 'unverified';
 }
 
