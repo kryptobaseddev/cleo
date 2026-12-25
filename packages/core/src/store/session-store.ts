@@ -1519,11 +1519,12 @@ async function resolveRestartBinding(
   const { agent, provider, worktree, harnessProcess, pane } = splitTerminalKeys(keys);
   const key = agent ?? provider ?? (pane?.kind === 'harness' ? pane : undefined);
   if (!key || keys.some((k) => k.kind === 'ambiguous')) return null;
+  if (readOnly && provider && !agent) return null;
   const db = await getDb(root);
   const t = schema.sessions;
   // Don't load the seat observer or probe AgentMBX when there is nothing to recover.
   if (!db.select({ id: t.id }).from(t).where(eq(t.status, 'active')).limit(1).get()) return null;
-  const { restartIdentity } = await import('../sessions/orphan-recovery.js');
+  const { harnessSignature, restartIdentity } = await import('../sessions/orphan-recovery.js');
   const identity = await restartIdentity(root, keys);
   if (!identity) return null;
   const matches = () =>
@@ -1557,7 +1558,10 @@ async function resolveRestartBinding(
       `Cannot recover ${identity.source} ${identity.name}: ${reason} (${candidates.join(', ')})`,
       {
         details: { field: 'sessionId', candidates, bindingSource: identity.source },
-        fix: `Inspect with cleo session list --status active, then run cleo session resume <id> for your session (${candidates.join(', ')}).`,
+        fix:
+          candidates.length === 1
+            ? 'Start a new session with cleo session start.'
+            : `Inspect with cleo session list --status active, then run cleo session resume <id> for your session (${candidates.join(', ')}).`,
       },
     );
   };
@@ -1566,8 +1570,9 @@ async function resolveRestartBinding(
   if (!session || session.status !== 'active') return refuse('session changed during recovery');
   if (isChildSession(session) || isImplicitSession(session)) return null;
   const bindings = (await listSessionBindingKeys([id], root)).get(id) ?? [];
-  if ((bindings.find((k) => k.kind === 'worktree')?.key ?? null) !== (worktree?.key ?? null))
-    return refuse('different worktree');
+  const recorded = harnessSignature(bindings);
+  if (recorded.worktree !== (worktree?.key ?? null)) return null;
+  if (identity.source === 'agent' && recorded.harness !== identity.harness) return null;
   if (!(await isSessionProvenGone(id, root))) return refuse('previous harness may still be live');
   if (!readOnly) {
     // Bind only the caller's own key and process. Shared provider, pane and tab keys stay put.

@@ -157,11 +157,32 @@ export function sameHarness(a: HarnessSignature, b: HarnessSignature): boolean {
   );
 }
 
+type RestartIdentity =
+  | { source: 'agent'; name: string; harness: string }
+  | { source: 'seat'; name: string; seatId?: string }
+  | { source: 'mailbox'; name: string };
+
+interface ProviderMiss {
+  root: string;
+  key: string;
+  until: number;
+}
+
+// A warm CLI can outlive a change of holder. Keep only the last miss, briefly.
+let providerMiss: ProviderMiss | undefined;
+
 /** Identify a restarted caller independently of its old process and conversation id. */
-export async function restartIdentity(root: string, keys: readonly TerminalKey[]) {
-  const { agent } = harnessSignature(keys);
-  if (agent) return { name: agent, source: 'agent' as const };
+export async function restartIdentity(
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<RestartIdentity | null> {
+  const { agent, harness } = harnessSignature(keys);
   const provider = keys.find((key) => key.kind === 'provider');
+  if (agent) {
+    return harness && (provider || keys.some((key) => key.kind === 'harness'))
+      ? { name: agent, source: 'agent', harness }
+      : null;
+  }
   const role = process.env['CLEO_AGENT_ROLE'];
   // Inherited provider ids and configured report destinations do not prove ownership.
   if (
@@ -173,6 +194,21 @@ export async function restartIdentity(root: string, keys: readonly TerminalKey[]
     provider.key !== `env:${provider.source}=${process.env[provider.source]}`
   )
     return null;
+  if (
+    providerMiss?.root === root &&
+    providerMiss.key === provider.key &&
+    Date.now() < providerMiss.until
+  )
+    return null;
+  const identity = await probeProviderIdentity(root, provider);
+  if (!identity) providerMiss = { root, key: provider.key, until: Date.now() + 5_000 };
+  return identity;
+}
+
+async function probeProviderIdentity(
+  root: string,
+  provider: TerminalKey,
+): Promise<RestartIdentity | null> {
   const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
   const projectId = readDeclaredProjectIdentity(root)?.projectId;
   if (projectId) {
@@ -185,7 +221,7 @@ export async function restartIdentity(root: string, keys: readonly TerminalKey[]
       const unnamed = checkpoint?.phase === 'active' && !checkpoint.agent;
       return {
         name: incumbent.head.agent,
-        source: 'seat' as const,
+        source: 'seat',
         seatId: unnamed ? checkpoint.sessionId : undefined,
       };
     }
@@ -201,7 +237,7 @@ export async function restartIdentity(root: string, keys: readonly TerminalKey[]
     const name = status.value.name;
     const holder = await client.holder(name, root);
     return holder.ok && holder.value?.cli === cli && holder.value.session === session
-      ? { name, source: 'mailbox' as const }
+      ? { name, source: 'mailbox' }
       : null;
   } finally {
     await client.close?.();

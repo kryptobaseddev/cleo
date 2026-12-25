@@ -88,6 +88,7 @@ import {
 import { startTask } from '../../task-work/index.js';
 import { IMPLICIT_SESSION_NOTE, startImplicitSession } from '../orphan-recovery.js';
 import { generateSessionId, SESSION_ENV_KEY_PRECEDENCE } from '../session-id.js';
+import * as terminalIdentity from '../terminal-identity.js';
 import {
   isCommandStringShell,
   resolveTerminalKeys,
@@ -550,6 +551,56 @@ describe('restart in another Orca profile (T15777)', () => {
     expect(await listSessions({}, root)).toHaveLength(2);
   });
 
+  it('does not give a crashed Claude session to a Codex agent with the same name', async () => {
+    const id = await crash();
+    sim.env = { CODEX_THREAD_ID: 'codex-thread', CLEO_AGENT_ID: 'axiom-lead' };
+    vi.stubEnv('CLEO_AGENT_ID', 'axiom-lead');
+    sim.table[900002] = proc(900002, 50, 'codex', 'codex');
+    call(900002);
+    expect(await resolveBoundSessionId(root)).toBeNull();
+    const own = await ensureAgentSession(root);
+    expect(own).toBeTruthy();
+    expect(own).not.toBe(id);
+    const acc = await getTaskAccessor(root);
+    expect((await acc.loadSingleTask('T1'))?.claim?.sessionId).toBe(id);
+  });
+
+  it('leaves a namesake in another worktree alone and allows a new session', async () => {
+    const id = await crash();
+    await bindTerminalToSession(id, root, [
+      { kind: 'worktree', key: 'worktree:/other', source: 'cwd' },
+    ]);
+    await profile(900002, 'axiom-lead');
+    expect(await resolveBoundSessionId(root)).toBeNull();
+    const own = await ensureAgentSession(root);
+    expect(own).toBeTruthy();
+    expect(own).not.toBe(id);
+    expect((await getSession(id, root))?.status).toBe('active');
+  });
+
+  it('offers a new session when the previous harness may still be live', async () => {
+    const id = await crash();
+    await profile(900002, 'axiom-lead');
+    const live = vi.spyOn(terminalIdentity, 'isBindingProcessLive').mockReturnValue(true);
+    try {
+      const result = await sessionStatus(root);
+      expect(result).toMatchObject({
+        success: false,
+        error: {
+          code: 'E_SESSION_AMBIGUOUS',
+          details: { candidates: [id] },
+          fix: expect.stringContaining('cleo session start'),
+        },
+      });
+      expect(result).not.toMatchObject({ error: { fix: expect.stringContaining('resume') } });
+      await expect(ensureAgentSession(root)).rejects.toMatchObject({
+        fix: expect.stringContaining('cleo session start'),
+      });
+    } finally {
+      live.mockRestore();
+    }
+  });
+
   it('recovers a bare caller from its project mailbox, then resolves the new provider key', async () => {
     const id = await crash();
     await profile(900002);
@@ -568,16 +619,23 @@ describe('restart in another Orca profile (T15777)', () => {
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
     const spy = vi.spyOn(mbx, 'createAgentMbxClient').mockReturnValue(client);
     try {
+      expect(await resolveBoundSessionId(root, undefined, { readOnly: true })).toBeNull();
+      expect(spy).not.toHaveBeenCalled();
       expect(await resolveBoundSessionId(root)).toBeNull();
+      expect(await resolveBoundSessionId(root)).toBeNull();
+      expect(spy).toHaveBeenCalledOnce();
       holder.session_id = 'thread-900002';
+      vi.setSystemTime(Date.now() + 60_000);
       vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
       expect(await resolveBoundSessionId(root)).toBeNull();
+      expect(spy).toHaveBeenCalledOnce();
       vi.stubEnv('CLEO_AGENT_ROLE', undefined);
       expect(await sessionStatus(root)).toMatchObject({
         success: true,
         data: { bindingSource: 'mailbox', session: { id } },
       });
     } finally {
+      vi.useRealTimers();
       spy.mockRestore();
       vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
     }
