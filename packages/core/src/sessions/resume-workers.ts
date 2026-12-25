@@ -89,8 +89,9 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   });
   // A spawn can predate job registration. Index only assignments from this project.
   const current = new Map<string, WorkerRecord>();
-  // Retired assignments explain a dispatch that is still live, never an absent one.
+  // A retry retires custody, but cannot supply the predecessor's missing report.
   const retired = new Map<string, WorkerRecord>();
+  const retries = new Map<string, WorkerRecord | null>();
   // A lost start receipt leaves a saved assignment that no dispatch ID can check.
   const lost: { record: WorkerRecord; attempt: OrcaAttempt }[] = [];
   const conflicts = new Map<string, string>();
@@ -98,6 +99,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     const a = record.execution;
     if (!projectId || a?.launch.projectId !== projectId || a.launch.projectRoot !== root) continue;
     const { dispatchId } = a;
+    if (a.retryOf) retries.set(a.retryOf, retries.has(a.retryOf) ? null : record);
     if (!isCurrentOrcaWorker(record)) {
       if (dispatchId) retired.set(dispatchId, record);
       continue;
@@ -183,14 +185,17 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     // A saved spawn already ties its workspace to this project, linked or not.
     if (!linkedPath && !possible) return;
     const unbound = recordGap ?? (possible ? 'possible-lost-start' : 'missing-spawn-record');
+    const released = match && saved.resourceRelease;
+    if (released) conflicts.set(dispatchId, 'released-but-active');
+    const retiredLive = !active && !released;
     return {
       dispatchId,
       runId,
       orcaTaskId,
-      bindingReason: match ? (active ? undefined : 'retired-but-live') : (conflict ?? unbound),
+      bindingReason: match ? (retiredLive ? 'retired-but-live' : undefined) : (conflict ?? unbound),
       ...(match
         ? {
-            binding: active ? 'verified' : 'retired',
+            binding: released ? 'released-but-active' : active ? 'verified' : 'retired',
             taskId: saved.taskId,
             recordId: saved.recordId,
             harness: a.launch.harness,
@@ -267,6 +272,41 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       });
     } else missing.push(assignment);
   }
+  // Match the immediate retry, even when it was itself retried or never got a
+  // dispatch receipt. Never infer a successor from the task or row order alone.
+  for (const [dispatchId, record] of retired) {
+    const a = record.execution;
+    if (!a || !record.resourceRelease || counts.has(dispatchId)) continue;
+    if (lastReport(record.report, a, a.context.runtimeId, gaps)) continue;
+    const next = retries.get(dispatchId);
+    const retry = next?.execution;
+    const successor =
+      next &&
+      retry &&
+      record.resourceRelease.dispatchId === dispatchId &&
+      launchMatches(record, a) &&
+      launchMatches(next, retry) &&
+      next.taskId === record.taskId &&
+      next.sessionId === record.sessionId &&
+      retry.context.runtimeId === a.context.runtimeId &&
+      retry.workspaceId === a.workspaceId &&
+      retry.runId === a.runId &&
+      retry.orcaTaskId === a.orcaTaskId &&
+      retry.dispatchId !== dispatchId
+        ? { recordId: next.recordId, dispatchId: retry.dispatchId }
+        : null;
+    if (!successor) gaps.add('retry-mismatch');
+    unreported.push({
+      dispatchId,
+      runId: a.runId,
+      taskId: record.taskId,
+      recordId: record.recordId,
+      status: 'retired-unreported',
+      successor,
+      lastReport: null,
+      command: 'cleo orchestrate worker read ' + record.recordId,
+    });
+  }
   // Reported releases accumulate for the life of the store, so only the newest are listed.
   released.sort((a, b) => b.releasedAt.localeCompare(a.releasedAt));
   // Release receipts stand on their own, so an incomplete Orca inventory does not hide them.
@@ -311,7 +351,13 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
 
 /**
  * Read the active local Orca roster for this project, optionally rechecking an
- * earlier complete read. Heartbeat times and unrelated workspaces do not replay it.
+ * earlier complete read. Workers include local active dispatches linked by a
+ * saved launch or project workspace. A release still listed active prevents reuse.
+ * Reconciliation lists missing assignments and finished workers without a release
+ * only on a complete inventory. It also shows the ten latest reported current
+ * releases and every unreported release, including retired attempts and their
+ * immediate retry. Other retired attempts appear only while listed active.
+ * Heartbeat times and unrelated workspaces do not replay it.
  * @internal
  * @task T15592
  */
