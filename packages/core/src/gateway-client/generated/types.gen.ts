@@ -48,11 +48,11 @@ export type MutateTasksReqReplaceData = {
          */
         taskId: string;
         /**
-         * REQ-ID of the gate to replace
+         * Existing REQ-ID or the AC number of an unnamed gate, for example AC4
          */
         req: string;
         /**
-         * Replacement AcceptanceGate JSON; its req must be absent or equal the REQ-ID
+         * Replacement gate JSON. Supply a unique non-AC "req" for an unnamed gate. For a named gate, omit "req" or repeat its ID.
          */
         gate: string;
         /**

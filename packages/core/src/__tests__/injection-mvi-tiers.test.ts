@@ -153,6 +153,25 @@ describe('CLEO-INJECTION CLI-only template', () => {
 
   describe('Mandatory protocol semantics survive compact delivery', () => {
     it.each([
+      injectionPath,
+      referencePath,
+      ...[
+        'ct-cleo/SKILL.md',
+        'ct-lead/SKILL.md',
+        'ct-orchestrator/SKILL.md',
+        'ct-orchestrator/references/autonomous-operation.md',
+        'ct-orchestrator/references/SUBAGENT-PROTOCOL-BLOCK.md',
+      ].map((path) => join(corePackageRoot, '..', 'skills', 'skills', path)),
+    ])('reserves only live force-claims for the owner in %s (T15810)', (path) => {
+      const text = readFileSync(path, 'utf8').replace(/\s+/g, ' ');
+      expect(text).not.toContain('force/takeOver');
+      expect(text).toContain('cleo claim <id> --take-over');
+      expect(text).toMatch(/expired lease.*ended or provably dead/i);
+      expect(text).toMatch(/record why.*without asking the owner/i);
+      expect(text).toMatch(/--force-claim.*live lease.*live (holder|session).*owner decision/i);
+    });
+
+    it.each([
       {
         rule: 'authority and static-analysis limitations',
         clauses: [
@@ -214,7 +233,7 @@ describe('CLEO-INJECTION CLI-only template', () => {
         rule: 'agents decide routine choices; closed-list owner questions use the ask tool (T12481, T15553)',
         clauses: [
           /Decide routine choices yourself with a decision tool .*record why and proceed/,
-          /Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included \(force or destructive operations, [^)]*\); secrets or credentials; owner-reserved items: force\/takeOver grants \(never self-issued\), branch-protection or deploy bypasses/,
+          /Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included \(force or destructive operations, [^)]*\); secrets or credentials; owner-reserved items: branch-protection or deploy bypasses/,
           /goes through the ask tool \(`AskUserQuestion` or the provider equivalent\) with concrete selectable options, recommended first/,
           /Never ask in prose or bury a question in a response/,
           /Subagents never ask the human; they return the question and options to their orchestrator, which asks/,

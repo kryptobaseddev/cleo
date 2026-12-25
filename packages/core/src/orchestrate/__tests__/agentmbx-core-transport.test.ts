@@ -204,6 +204,26 @@ describe('agentmbx/core transport seam', () => {
     expect(res.ok && res.value.duplicate).toBe(true);
   });
 
+  it('returns the original message when the signed node reports an idempotent duplicate', async () => {
+    const err = Object.assign(new Error('already sent'), {
+      code: 'IDEMPOTENT_DUPLICATE',
+      id: 'm-original',
+    });
+    const f = fake({ sendThrows: err });
+    const res = await createAgentMbxCoreTransport(f.open).send({
+      as: 'cleo-rpc',
+      to: 'grok-bot',
+      subject: 's',
+      body: 'b',
+      idempotencyKey: 'k1',
+    });
+    expect(res).toEqual({
+      ok: true,
+      value: { id: 'm-original', receiptToken: null, duplicate: true },
+    });
+    expect(f.closed).toBe(1);
+  });
+
   it('send fails closed (no throw) with the MbxError code, and still closes', async () => {
     const err = Object.assign(new Error('mailbox busy'), { code: 'E_BUSY' });
     const f = fake({ sendThrows: err });

@@ -7,7 +7,7 @@
  * they stay off ordinary pull requests (T12177, 2026-09-29). This script is
  * the one place that decides when they run:
  *
- * - `merge_group`: macOS always. The nightly macOS run lives in macos-main.yml
+ * - `merge_group`: macOS always. Scheduled macOS runs live in macos-main.yml
  *   (T14104), which also files a `macos-regression` issue when it fails, so
  *   ci.yml's `schedule` run is Linux only and nothing runs macOS twice.
  * - `pull_request`: a reduced macOS set ({@link MACOS_PR_SHARDS} shards) only
@@ -16,7 +16,7 @@
  *   `changes` job, from `add_macos_label`) and runs the macOS legs at once;
  *   a person can add it to any other PR. The label is read when the
  *   `changes` job runs, so a hand-added label takes effect on the next push
- *   or re-run. macos-main.yml's main-push and nightly runs cover the rest: a
+ *   or re-run. Every six hours, macos-main.yml checks main for a
  *   platform-agnostic change that happens to break on macOS (realpath `/var`
  *   vs `/private/var`, spaces in "Application Support", the
  *   case-insensitive filesystem, BSD userland flags). A change is
@@ -29,8 +29,8 @@
  *     `'win32'` comparison (see {@link touchesMacos}).
  * - Anything else (`push`, `schedule`, `workflow_dispatch`): Linux only.
  *
- * The free plan runs at most 5 macOS jobs at once, shared by every pull
- * request and every main push, so the full {@link MACOS_SHARDS}-shard set is
+ * The free plan runs at most 5 macOS jobs at once, shared by pull requests
+ * and scheduled runs, so the full {@link MACOS_SHARDS}-shard set is
  * kept for the merge-group runs (and macos-main.yml); a labelled
  * pull request runs {@link MACOS_PR_SHARDS} shards, which start after its
  * macOS `build` and share the pool with `Build & Verify` only: one wave
@@ -50,10 +50,8 @@
  * Always exits 0; a detection error on a pull request counts as
  * darwin-specific, so macOS runs: the safe direction.
  *
- * Node (T14055, owner decision D11196; T14367): Type Check and the Linux unit
- * shards run on the engines floor ({@link NODE_FLOOR}) and on Node 26 on every
- * event except `pull_request`, which runs the floor only (see
- * {@link nodeVersions}); macOS runs the floor only.
+ * Node (T14055, owner decision D11196): {@link nodeVersions} selects Linux
+ * unit and Type Check versions separately. macOS runs the floor only.
  * `scripts/lint-node-engine-ssot.mjs` holds every version here to the root
  * `engines.node` floor.
  *
@@ -104,17 +102,17 @@ export const NODE_VERSIONS = [NODE_FLOOR, '26'];
 export const MACOS_LABEL = 'macos';
 
 /**
- * The Node versions Type Check and the Linux unit shards run on for an event
- * (T14367): a pull request runs the floor only, since its Node 26 shards
- * duplicated the floor's at about 95 runner-minutes per run; main pushes, the
- * nightly schedule, merge groups and dispatches run every {@link NODE_VERSIONS}
- * entry, so a Node-26-only break still fails main's own CI.
+ * Pull requests use only the floor (T14367). Main pushes keep both type
+ * checks but leave the extra Linux unit shards to nightly CI and release
+ * preparation (T15792). Merge groups and dispatches retain both versions.
  *
  * @param {string} event - `github.event_name`.
+ * @param {'unit-tests' | 'typecheck'} job - Which matrix to populate.
  * @returns {string[]}
  */
-export function nodeVersions(event) {
-  return event === 'pull_request' ? [NODE_FLOOR] : [...NODE_VERSIONS];
+export function nodeVersions(event, job = 'unit-tests') {
+  if (event === 'pull_request' || (event === 'push' && job === 'unit-tests')) return [NODE_FLOOR];
+  return [...NODE_VERSIONS];
 }
 
 /**
@@ -122,8 +120,8 @@ export function nodeVersions(event) {
  * {@link MACOS_LABEL} label (T14367, owner D11238): a pull request runs them
  * when it carries the label or its change is darwin-specific, and a
  * darwin-specific pull request without the label gets it, so the PR shows
- * why macOS ran and keeps running it. Merge groups always run macOS; any
- * other event runs it in macos-main.yml, not here.
+ * why macOS ran and keeps running it. Merge groups always run macOS.
+ * macos-main.yml handles scheduled and manual validation of main.
  *
  * @param {string} event - `github.event_name`.
  * @param {boolean} darwin - Whether the change is darwin-specific ({@link detectDarwin}).
@@ -156,7 +154,7 @@ const DARWIN_PATH = /(^|[/._-])(darwin|macos)([/._-]|$)/i;
 
 /**
  * Paths never treated as darwin-specific: prose, and macos-main.yml, which a
- * pull request's CI does not run (its own main-push run validates it).
+ * pull request's CI does not run. The workflow checks main on its own schedule.
  */
 const NOT_DARWIN_PATH = /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$)/;
 
@@ -312,7 +310,7 @@ function main() {
     `darwin=${detection.darwin}`,
     `build_os=${JSON.stringify(buildOs)}`,
     `test_matrix=${JSON.stringify(testMatrix)}`,
-    `node_versions=${JSON.stringify(nodeVersions(event))}`,
+    `node_versions=${JSON.stringify(nodeVersions(event, 'typecheck'))}`,
     `add_macos_label=${decision.addLabel}`,
   ];
   console.log(`${detection.reason}\n${lines.join('\n')}`);

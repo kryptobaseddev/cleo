@@ -63,6 +63,22 @@ afterEach(() => {
 });
 
 describe('cleo doctor goal_runtime check', () => {
+  it('explains how to provision signing when an orchestrator cannot close a goal', async () => {
+    bin(
+      'cleo-goal',
+      'case "$1" in --version) echo "cleo-goal 0.5.0";; *) echo \'{"schemaVersion":1,"goal":null,"status":"none"}\';; esac',
+    );
+    vi.stubEnv('PATH', dir);
+    vi.stubEnv('CLEO_HOME', dir);
+    vi.stubEnv('CLEO_AGENT_ROLE', 'orchestrator');
+    vi.stubEnv('CLEO_SIGNING_BROKER_SOCKET', undefined);
+    expect(await checkGoalRuntime(dir)).toMatchObject({
+      status: 'warning',
+      message: expect.stringContaining('signing broker'),
+      fix: expect.stringMatching(/cleo orchestrate lead .*CLEO_SIGNING_BROKER_SOCKET/),
+    });
+  });
+
   it('bare doctor never spawns npm; --check-updates does', async () => {
     bin('npm', `: > "${dir}/npm-ran"; echo 0.6.0`);
     bin(
