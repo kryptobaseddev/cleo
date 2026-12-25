@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.43.0
+  version: 4.44.0
   tier: core
   install: harness
   covers:
@@ -453,7 +453,9 @@ worktree disposal treats the files as regenerable only when they hold CLEO's exa
 peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the
 session's MCP lease). Spawn prompts carry an `## Agent Coordination (AgentMBX)` section and
 no CONDUIT subscription; `cleo orchestrate spawn <taskId> --lead-mbx <you>` names your
-mailbox in it. Tier-0 prompts stay minimal and have no such section; with
+mailbox in it. Without an address, tier 1 and 2 workers check
+`cleo show <taskId> --recent-notes 3 --field /data/task/notePage` and report the gap if it remains.
+Tier-0 prompts stay minimal and have no such section; with
 `orchestrate.leadWorker.v1` on and `--lead-mbx` given, they carry one line naming your mailbox
 and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). The conduit messaging verbs, including the `conduit-*` sub-commands of
 orchestrate, were removed (T13955).

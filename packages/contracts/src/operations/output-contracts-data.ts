@@ -103,10 +103,6 @@ const tasksShowOutputContract: OperationOutputContract = {
   dataSchema: {
     type: 'object',
     required: ['task'],
-    anyOf: [
-      { required: ['view', 'attachments'] },
-      { properties: { task: { type: 'object', required: ['notePage'] } } },
-    ],
     additionalProperties: true,
     properties: {
       task: {

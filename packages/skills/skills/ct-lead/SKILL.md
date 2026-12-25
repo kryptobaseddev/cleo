@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.20.0
+  version: 1.21.0
   tier: core
   install: harness
   covers:
@@ -203,6 +203,8 @@ Project and epic names follow AgentMBX's exact 2–40 character lowercase
 letter/digit/hyphen rule. Epic names normalize the configured base and epic id,
 with a hash of the full inputs retained through truncation. Unheld defaults
 are omitted with a warning; the CLI never claims before the provider starts.
+Without a lead address, the tier 1 and 2 prompts direct workers to check the
+three latest task notes and report a missing address in their return.
 These coordinator identities do not designate, replace or claim AgentMBX's
 owner-designated project lead; that owner-controlled identity stays separate.
 Claude Code

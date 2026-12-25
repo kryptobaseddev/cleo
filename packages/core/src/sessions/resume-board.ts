@@ -2269,7 +2269,7 @@ async function leadResumeView(
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
   const [
-    { fitLeadView, notesRead, noteOmission, compactNoteRead },
+    { fitLeadView, noteOmission, compactNoteRead },
     { isoOf, noteIntent },
     { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix },
   ] = await Promise.all([
@@ -2283,6 +2283,8 @@ async function leadResumeView(
   const found = newestLeadHandoff(continuation, notes.get(continuation) ?? []);
   if (!found) return null;
   const { saved, note: handoffNote, noteNumber: savedAt } = found;
+  const readNote = (id: string, before: number) =>
+    `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
   const newest = pages.get(continuation);
   const superseded = newest?.beforeNote !== savedAt;
   const { listLeadDirectives } = await import('../store/lead-directives.js');
@@ -2318,7 +2320,7 @@ async function leadResumeView(
     if (!page || (id === continuation && !superseded)) return [];
     if (taskHolds.some((hold) => hold.taskId === id && hold.noteNumber === page.beforeNote))
       return [];
-    return [{ taskId: id, ...splitNote(page.note, isoOf), read: notesRead(id, [page.beforeNote]) }];
+    return [{ taskId: id, ...splitNote(page.note, isoOf), read: readNote(id, page.beforeNote) }];
   });
   // Free text cannot be classified, so every root note the view leaves out is counted. An
   // older one may be a standing rule nobody recorded as a directive (T15642).
@@ -2416,7 +2418,7 @@ async function leadResumeView(
       recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
-  const handoffRead = notesRead(continuation, [savedAt]);
+  const handoffRead = readNote(continuation, savedAt);
   // Drift or a newer hold can refuse the checkpoint before the target check.
   const namedPr =
     !handoff.success && 'prNumber' in saved && leadActionNumber(saved.savedNextAction);

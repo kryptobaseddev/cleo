@@ -548,6 +548,7 @@ describe('buildSpawnPrompt — agent coordination over AgentMBX (T13943)', () =>
     expect(result.prompt).not.toMatch(/cleo conduit|createConduit/);
     // No lead mailbox given: the worker is told where to look.
     expect(result.prompt).toContain('No lead mailbox was given at spawn');
+    expect(result.prompt).toContain('cleo show T9000 --recent-notes 3 --field /data/task/notePage');
   });
 
   it('names the lead mailbox when the spawn passes one', () => {
