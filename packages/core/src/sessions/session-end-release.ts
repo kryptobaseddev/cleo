@@ -261,7 +261,9 @@ export async function releaseSessionMailbox(
         // Absence is no release, and neither is a later claim by this harness: once
         // gone, only the old receipt settles it. A new holder is never touched.
         // Release again only when that operation was explicitly refused or never recorded.
-        const settled = !found || (found.ok && found.value !== 'pending');
+        // A lost response (or a crash before saving the id) leaves the
+        // original request in doubt even when the same holder is visible.
+        const settled = found?.ok && (found.value === 'refused' || found.value === 'missing');
         if (!ours || claim.absent || !settled) {
           if (!ours && !claim.absent) {
             claims[index] = { ...claim, absent: true };
