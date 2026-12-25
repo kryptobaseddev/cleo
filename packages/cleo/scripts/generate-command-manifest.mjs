@@ -180,6 +180,11 @@ function importsOf(text, file) {
       if (orig) out.set((alias ?? orig).trim(), { file: target, name: orig.trim() });
     }
   }
+  // Lazy subcommands use (await import('./docs/rot.js')).rotCommand so fetch stays cheap.
+  const lazy = /\(await import\(['"](\.[^'"]+)['"]\)\)\.([\w$]+)/g;
+  while ((m = lazy.exec(text)) !== null) {
+    out.set(m[2], { file: resolve(dirname(file), m[1].replace(/\.js$/, '.ts')), name: m[2] });
+  }
   return out;
 }
 
