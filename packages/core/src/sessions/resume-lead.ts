@@ -49,6 +49,7 @@ const continuationNote = z.object({
   rootNotes: z.record(z.string(), z.number().int().nonnegative()).optional().catch(undefined),
   queueDigest: digest.optional(),
   headsDigest: digest.optional(),
+  headsUnverified: z.literal(true).optional(),
   leadHandoff: z.union([
     z
       .object({
@@ -249,13 +250,14 @@ async function linkedSource(
     )
       return refuse?.(
         `The saved queue on ${id} is stale or ambiguous for this PR. Check the number, head and receipt.`,
+        `Run cleo review refresh --task ${id}, then reconcile openPRs on ${id} with the refreshed links.`,
       );
   }
   const sourceTaskIds: ResumeLeadHandoff['sourceTaskIds'] = [continuation, link.taskId];
   const revisionSha = link.headSha;
   return {
     identity: { sourceTaskIds, prNumber: pr, revisionSha, receiptId: link.id },
-    digest: (action: ResumeLeadHandoff) =>
+    digest: (action: ResumeLeadHandoff, headsUnverified?: true) =>
       checkpointDigest(action, [
         manifest,
         sourceTaskIds,
@@ -265,6 +267,7 @@ async function linkedSource(
         link.ciState,
         // Preserve existing checkpoint digests byte-for-byte when absent.
         ...(action.savedPrQueue ? [JSON.stringify(action.savedPrQueue)] : []),
+        ...(headsUnverified ? ['headsUnverified'] : []),
       ]),
     ciState: link.ciState,
     declaredQueue,
@@ -351,9 +354,8 @@ function checkpointConflict(action: string, pr?: number): string | undefined {
 }
 
 /**
- * Prepare a checkpoint without writing. Only an explicit PR checkpoint with
- * no declared queue attempts a bounded read of the repository's open heads.
- * Saving the local evidence still works offline.
+ * Prepare a checkpoint without writing. Check every PR revision against one
+ * bounded listing. If unavailable, retain the local evidence as unverified.
  */
 export async function linkedCheckpointNote(
   projectRoot: string,
@@ -408,14 +410,38 @@ export async function linkedCheckpointNote(
     refuse,
   );
   if (!source) return;
+  const root = source.identity.sourceTaskIds[1];
+  const live = await readLeadPrHeads(projectRoot);
+  if (live) {
+    const heads = new Map(live.nodes.map(({ number, headRefOid }) => [number, headRefOid]));
+    const rows = source.declaredQueue ?? [
+      { number: checkpointPr, head: source.identity.revisionSha },
+    ];
+    const stale = rows.find((row) => heads.get(row.number) !== row.head);
+    if (stale)
+      return refuse?.(
+        `The linked revision for PR #${stale.number} is no longer open.`,
+        `Run cleo review refresh --task ${root}.` +
+          (source.declaredQueue
+            ? ` Reconcile openPRs on ${root} with the live heads and refreshed receipts.`
+            : ''),
+      );
+  }
+  const headsUnverified = live ? undefined : true;
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
   const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
   // The order of the tuples is significant. Only a declared row can supply
   // a disposition. Do not copy arbitrary PR text or infer priority from prose.
-  const encode = (queue: ResumeLeadHandoff['savedPrQueue'], live?: LiveHeads) => {
+  const encode = (queue: ResumeLeadHandoff['savedPrQueue'], listing?: LiveHeads) => {
     const action = queue ? { ...leadHandoff, savedPrQueue: queue } : leadHandoff;
-    const digest = source.digest(action);
-    return encodeCheckpoint(action, digest, rootNotes, live && headsDigest(digest, live));
+    const digest = source.digest(action, headsUnverified);
+    return encodeCheckpoint(
+      action,
+      digest,
+      rootNotes,
+      listing && headsDigest(digest, listing),
+      headsUnverified,
+    );
   };
   if (source.declaredQueue) {
     const rows = source.declaredQueue;
@@ -427,37 +453,25 @@ export async function linkedCheckpointNote(
       });
       // Declared dispositions are part of the instruction. Never downgrade
       // them silently to a heads-only checksum.
-      return boundedCheckpoint(packed, [source.identity.sourceTaskIds[1]]);
+      return boundedCheckpoint(packed, [root]);
     }
-  }
-  // Old OPEN links can outlive a merge. Never reconstruct a queue from them.
-  // An explicit queue keeps its existing veto and costs no additional read.
-  if (!source.declaredQueue) {
-    const live = await readLeadPrHeads(projectRoot);
-    if (live) {
-      if (
-        !live.nodes.some(
-          (row) => row.number === checkpointPr && row.headRefOid === leadHandoff.revisionSha,
-        )
-      )
-        return refuse?.('The linked revision is no longer open. Refresh the PR link.');
-      if (live.nodes.length > 1) {
-        const packed = encode(
-          {
-            source: 'listing',
-            entries: live.nodes.map(({ number, headRefOid }) => [number, headRefOid, null]),
-          },
-          live,
-        );
-        if (checkpointBytes(packed) <= MAX_CHECKPOINT_NOTE_BYTES) return packed;
-      }
-      const complete = encode(undefined, live);
-      if (checkpointBytes(complete) <= MAX_CHECKPOINT_NOTE_BYTES) return complete;
+  } else if (live) {
+    if (live.nodes.length > 1) {
+      const packed = encode(
+        {
+          source: 'listing',
+          entries: live.nodes.map(({ number, headRefOid }) => [number, headRefOid, null]),
+        },
+        live,
+      );
+      if (checkpointBytes(packed) <= MAX_CHECKPOINT_NOTE_BYTES) return packed;
     }
+    const complete = encode(undefined, live);
+    if (checkpointBytes(complete) <= MAX_CHECKPOINT_NOTE_BYTES) return complete;
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
-  return boundedCheckpoint(encode(undefined), [source.identity.sourceTaskIds[1]]);
+  return boundedCheckpoint(encode(undefined), [root]);
 }
 
 // The lead board shares one copy of the action between the note and the handoff,
@@ -510,12 +524,14 @@ function encodeCheckpoint(
   queueDigest: string,
   rootNotes: Readonly<Record<string, number>>,
   headsDigest?: string,
+  headsUnverified?: true,
 ) {
-  return JSON.stringify({ leadHandoff, queueDigest, headsDigest, rootNotes });
+  return JSON.stringify({ leadHandoff, queueDigest, headsDigest, headsUnverified, rootNotes });
 }
 
 /** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */
 type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
+  headsUnverified?: true;
   unboundQueue?: string;
   drifted?: ResumeLeadCheckpoint;
 };
@@ -633,14 +649,16 @@ async function readCheckpointSource(
       source &&
       source.identity.sourceTaskIds[1] === queue &&
       !(source.declaredQueue && parsed.data.headsDigest) &&
-      source.digest(saved) === parsed.data.queueDigest &&
+      source.digest(saved, parsed.data.headsUnverified) === parsed.data.queueDigest &&
       saved.receiptId === source.identity.receiptId &&
       saved.revisionSha === source.identity.revisionSha
     ) {
       // An automatic listing verifies revisions, never instructions in a prose root.
-      return source.declaredQueue
-        ? engineSuccess(saved)
-        : { ...engineSuccess(saved), unboundQueue: queue };
+      return {
+        ...engineSuccess(saved),
+        headsUnverified: parsed.data.headsUnverified,
+        unboundQueue: source.declaredQueue ? undefined : queue,
+      };
     }
     return {
       // @sync-invariant none:local-only A changed receipt is not an instruction to mutate the project.
@@ -907,7 +925,11 @@ async function checkpointPreview(
   const checked = await readCheckpointSource(taskId, sources.notes, projectRoot, sources.manifest);
   const saved = checked.success ? checked.data : checked.drifted;
   if (!saved) return historical;
-  const handoffState = checked.success ? ('current' as const) : ('drifted' as const);
+  const handoffState = checked.headsUnverified
+    ? undefined
+    : checked.success
+      ? ('current' as const)
+      : ('drifted' as const);
   const { blockers } = saved;
   const { action } = checkpointAction(saved);
   const target =

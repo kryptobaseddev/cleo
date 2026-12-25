@@ -223,6 +223,15 @@ describe('lead crash checkpoint (T15649)', () => {
       continuation: { kind: 'task', id: 'T1' },
     });
     seat(LEAD_HARNESS);
+    // Checkpoint saves in both this process and the crash child read the open heads.
+    const nodes = [430, 431, 432, 433].map((number) => ({ number, headRefOid: HEAD }));
+    const pullRequests = { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes };
+    writeFileSync(
+      join(env.tempDir, 'gh'),
+      `#!/bin/sh\necho '${JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } })}'\n`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('PATH', env.tempDir + ':' + process.env.PATH);
     await seedTasks(env.accessor, [
       { id: 'T1', title: 'Continuation', status: 'pending' },
       { id: 'T2', title: 'PR root', status: 'pending' },
@@ -571,18 +580,27 @@ echo '${JSON.stringify({ data: { repository } })}'
   });
 
   it('T15778 never calls an offline or skipped PR check fresh and distinguishes zero merges', async () => {
+    const gh = vi
+      .spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh')
+      .mockRejectedValue(new Error('offline'));
     await updateTask(
       { taskId: 'T1', notes: 'Wait for PR #430', checkpointPr: 430 },
       env.tempDir,
       env.accessor,
     );
-    const gh = vi
-      .spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh')
-      .mockRejectedValue(new Error('offline'));
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect((await readLeadCrashCheckpoint(env.tempDir))?.intent?.note).toContain(
+      '"headsUnverified":true',
+    );
+    gh.mockClear();
     expect(
       (await computeLeadContinuity(env.tempDir, { mbx: false, prs: false }))?.checkpoint,
     ).toMatchObject({ freshness: 'unknown' });
-    expect((await computeBriefing(env.tempDir)).resume?.leadCheckpoint?.freshness).toBe('unknown');
+    const briefing = await computeBriefing(env.tempDir);
+    expect(briefing.resume?.leadCheckpoint?.freshness).toBe('unknown');
+    const latest = briefing.resume?.projectAnchors.continuation?.latestNote;
+    expect(latest?.text).toContain('Unverified PR #430');
+    expect(latest?.handoffState).not.toBe('current');
     expect((await computeResumeSummary(env.tempDir)).leadCheckpoint?.freshness).toBe('unknown');
     expect(gh).not.toHaveBeenCalled();
     expect((await computeResumeSummary(env.tempDir, true)).leadCheckpoint).toMatchObject({
