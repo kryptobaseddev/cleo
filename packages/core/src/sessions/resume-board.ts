@@ -1419,6 +1419,9 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
   return undefined;
 }
 
+const readNote = (id: string, before: number) =>
+  `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
+
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
 async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
   const db = nativeDb(projectRoot);
@@ -1441,7 +1444,13 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
   const target = prs ? leadActionNumber(note) : undefined;
   const saved = note && parseLeadCheckpointNote(note)?.leadHandoff;
   const ambiguous =
-    saved && saved.sourceTaskIds[0] === continuation ? ambiguousDirection(saved, note) : undefined;
+    saved && lead && saved.sourceTaskIds[0] === continuation
+      ? ambiguousDirection(
+          saved,
+          note,
+          readNote(continuation, lead.checkpointBeforeNote ?? lead.beforeNote),
+        )
+      : undefined;
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found);
   const [observation, live] = await Promise.all([
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
@@ -2357,8 +2366,6 @@ async function leadResumeView(
   const found = newestLeadHandoff(continuation, notes.get(continuation) ?? []);
   if (!found) return null;
   const { saved, note: handoffNote, noteNumber: savedAt } = found;
-  const readNote = (id: string, before: number) =>
-    `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
   const newest = pages.get(continuation);
   const superseded = newest?.beforeNote !== savedAt;
   const { listLeadDirectives } = await import('../store/lead-directives.js');
@@ -2509,8 +2516,8 @@ async function leadResumeView(
       recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
-  const ambiguous = ambiguousDirection(saved, handoffNote);
   const handoffRead = readNote(continuation, savedAt);
+  const ambiguous = ambiguousDirection(saved, handoffNote, handoffRead);
   // Drift or a newer hold can refuse the checkpoint before the target check.
   const namedPr =
     !handoff.success && 'prNumber' in saved && leadActionNumber(saved.savedNextAction);
@@ -2531,7 +2538,7 @@ async function leadResumeView(
               ? undefined
               : saved.savedNextAction,
         }),
-    ...(context && { historicalContext: { text: context, read: handoffRead } }),
+    ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
     status: ambiguous
       ? 'unconfirmed'

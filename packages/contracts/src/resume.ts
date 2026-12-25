@@ -785,8 +785,10 @@ export interface AmbiguousDirection {
   namedPrs: number[];
   /** Candidate instruction, never an executable action. */
   actionText?: string;
-  queue: Pick<LeadQueueItem, 'prNumber' | 'head'>[];
-  constraints: string[];
+  queue?: Pick<LeadQueueItem, 'prNumber' | 'head'>[];
+  constraints?: string[];
+  /** Original note selector when the derived preview or list of names was too large. */
+  read?: string;
   /** Omitted while another lead holds the seat. */
   confirmCommand?: string;
 }

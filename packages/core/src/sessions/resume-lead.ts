@@ -361,6 +361,7 @@ function splitDirection(text: string) {
 export function ambiguousDirection(
   saved: ResumeLeadCheckpoint,
   note: string,
+  read?: string,
 ): AmbiguousDirection | undefined {
   if ('kind' in saved || !checkpointAction(saved).conflict) return;
   const text = saved.savedNextAction;
@@ -372,15 +373,25 @@ export function ambiguousDirection(
   const queue = first.some((row) => row.prNumber !== saved.prNumber)
     ? [...first, ...nextQueue]
     : nextQueue;
-  return {
-    text,
-    boundPr: saved.prNumber,
-    boundHead: saved.revisionSha,
+  // The original stays whole. Repeating its sections can exceed the 8 KiB view on its own.
+  const preview = {
     namedPrs,
     ...(action !== text && { actionText: immediate }),
     queue: queue.map(({ text: _, ...ref }) => ref),
     constraints,
-    confirmCommand: `cleo update ${shellQuote(saved.sourceTaskIds[0])} --checkpoint-pr ${saved.prNumber} --confirm-direction ${hash('sha256', note, 'hex')}`,
+  };
+  const task = shellQuote(saved.sourceTaskIds[0]);
+  return {
+    text,
+    boundPr: saved.prNumber,
+    boundHead: saved.revisionSha,
+    ...(Buffer.byteLength(JSON.stringify(preview)) <= 1024
+      ? preview
+      : {
+          namedPrs: namedPrs.slice(0, 32),
+          read: read ?? `cleo show ${task} --field /data/task/notes`,
+        }),
+    confirmCommand: `cleo update ${task} --checkpoint-pr ${saved.prNumber} --confirm-direction ${hash('sha256', note, 'hex')}`,
   };
 }
 
