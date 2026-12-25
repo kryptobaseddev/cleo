@@ -25,10 +25,11 @@
  * @task T15091
  */
 
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { connect } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getWarmSocketPath } from '@cleocode/paths';
 import { isWarmCommand } from './warm-commands.js';
 
 export { WARM_COMMANDS } from './warm-commands.js';
@@ -46,16 +47,44 @@ export const WARM_LOCK_STALE_MS = 30_000;
 /** Must equal WARM_DAEMON_HEAP_MB in src/cli/warm/lifecycle.ts. */
 export const WARM_DAEMON_HEAP_MB = 1536;
 
+/** Socket paths already reported as unusable in this process (report once, T15741). */
+const reportedSocketErrors = new Set();
+
 /**
- * Socket and token paths under a CLEO home; must match the daemon's
- * (`WARM_RUN_DIR`, `WARM_SOCKET_NAME`, `WARM_TOKEN_NAME`).
+ * Report an unusable warm socket once per `(socketPath, reason)` on stderr (T15741).
+ *
+ * @param {{ write(b: Uint8Array): unknown }} stderr
+ * @param {string} socketPath
+ * @param {string} reason
+ */
+function reportWarmSocketOnce(stderr, socketPath, reason) {
+  const key = `${socketPath}\0${reason}`;
+  if (reportedSocketErrors.has(key)) return;
+  reportedSocketErrors.add(key);
+  stderr.write(
+    Buffer.from(
+      `[cleo] warm socket unavailable (${reason}): ${socketPath}; falling back to direct CLI\n`,
+    ),
+  );
+}
+
+/**
+ * Reset the once-per-process warm socket warning cache (test seam, T15741).
+ */
+export function _resetWarmSocketWarnings() {
+  reportedSocketErrors.clear();
+}
+
+/**
+ * Socket and token paths for a CLEO home; must match the daemon's
+ * (`getWarmSocketPath`, `WARM_RUN_DIR`, `WARM_TOKEN_NAME`).
  *
  * @param {string} cleoHome
  * @returns {{ socket: string, token: string }}
  */
 export function warmPaths(cleoHome) {
   const dir = join(cleoHome, 'run');
-  return { socket: join(dir, 'warm.sock'), token: join(dir, 'warm.token') };
+  return { socket: getWarmSocketPath(cleoHome), token: join(dir, 'warm.token') };
 }
 
 /**
@@ -179,14 +208,37 @@ export function callerEnv(env) {
 export async function tryWarmCli(args, opts = {}) {
   if (!isWarmCommand(args) || !warmEnabled(opts.env ?? process.env)) return null;
   const canStart = args[0] !== '--version' && args[0] !== '--help';
+  const stdout = opts.stdout ?? process.stdout;
+  const stderr = opts.stderr ?? process.stderr;
   let cleoHome;
   let paths;
   let token;
   let version;
   try {
     cleoHome = opts.cleoHome ?? (await import('@cleocode/paths')).getCleoHome();
-    paths = warmPaths(cleoHome);
-    if (Buffer.byteLength(paths.socket) > MAX_SOCKET_PATH) return null;
+    paths = opts.socketPath ? { ...warmPaths(cleoHome), socket: opts.socketPath } : warmPaths(cleoHome);
+    if (process.platform !== 'win32') {
+      const socketBytes = Buffer.byteLength(paths.socket, 'utf8');
+      if (socketBytes > MAX_SOCKET_PATH) {
+        reportWarmSocketOnce(
+          stderr,
+          paths.socket,
+          `path length ${socketBytes} exceeds ${MAX_SOCKET_PATH}-byte Unix socket limit`,
+        );
+        return null;
+      }
+      const sockDirStat = lstatSync(dirname(paths.socket), { throwIfNoEntry: false });
+      if (sockDirStat) {
+        if (sockDirStat.isSymbolicLink() || !sockDirStat.isDirectory()) {
+          reportWarmSocketOnce(stderr, paths.socket, 'socket runtime directory is not a regular directory');
+          return null;
+        }
+        if (typeof process.getuid === 'function' && sockDirStat.uid !== process.getuid()) {
+          reportWarmSocketOnce(stderr, paths.socket, 'socket runtime directory is owned by another user');
+          return null;
+        }
+      }
+    }
     try {
       token = readFileSync(paths.token, 'utf8');
     } catch {
@@ -201,8 +253,6 @@ export async function tryWarmCli(args, opts = {}) {
   } catch {
     return null;
   }
-  const stdout = opts.stdout ?? process.stdout;
-  const stderr = opts.stderr ?? process.stderr;
   const env = opts.env ?? process.env;
   const request = {
     v: WARM_PROTOCOL_VERSION,
@@ -246,6 +296,9 @@ export async function tryWarmCli(args, opts = {}) {
             resolve(null),
           );
           return;
+        }
+        if (err && err.code && err.code !== 'ECONNREFUSED' && err.code !== 'ENOENT') {
+          reportWarmSocketOnce(stderr, paths.socket, `${err.code}: ${err.message}`);
         }
         return settle(null);
       }

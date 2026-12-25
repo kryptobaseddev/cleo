@@ -32,7 +32,15 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
@@ -266,10 +274,30 @@ function overrideTty(stream: NodeJS.WriteStream, isTTY: boolean, columns?: numbe
  * @param opts - Socket, token, version, runner and lifecycle limits.
  * @returns A handle that closes the server.
  */
+function ensureSecureDir(dir: string): void {
+  const existing = lstatSync(dir, { throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw new Error(`warm runtime directory is not a regular directory: ${dir}`);
+    }
+    if (typeof process.getuid === 'function' && existing.uid !== process.getuid()) {
+      throw new Error(`warm runtime directory is owned by another user: ${dir}`);
+    }
+  } else {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  chmodSync(dir, 0o700);
+}
+
 export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServerHandle> {
-  const runDir = dirname(opts.socketPath);
-  mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  chmodSync(runDir, 0o700);
+  if (process.platform !== 'win32') {
+    ensureSecureDir(dirname(opts.socketPath));
+  }
+  const tokenDir = dirname(opts.tokenPath);
+  if (tokenDir !== dirname(opts.socketPath) || process.platform === 'win32') {
+    mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+    chmodSync(tokenDir, 0o700);
+  }
   const token = randomBytes(32).toString('hex');
   virtualiseProcess();
   const idleMs = opts.idleMs ?? 10 * 60_000;

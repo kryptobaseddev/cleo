@@ -11,10 +11,12 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
+import { getWarmSocketPath, WARM_SOCKET_MAX_BYTES } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  _resetWarmSocketWarnings,
   WARM_COMMANDS as CLIENT_COMMANDS,
   WARM_PROTOCOL_VERSION as CLIENT_PROTOCOL,
   tryWarmCli,
@@ -22,7 +24,7 @@ import {
   warmPaths,
 } from '../../../../bin/warm-client.js';
 import { settleThenExit } from '../../lib/settle-then-exit.js';
-import { WARM_RUN_DIR, WARM_SOCKET_NAME, WARM_TOKEN_NAME } from '../lifecycle.js';
+import { WARM_RUN_DIR, WARM_TOKEN_NAME } from '../lifecycle.js';
 import {
   WARM_COMMANDS,
   WARM_DAEMON_FLAG,
@@ -101,7 +103,11 @@ describe('warm CLI daemon (T15090)', () => {
     await handle?.close();
     handle = null;
     Reflect.deleteProperty(globalThis, WARM_DAEMON_FLAG);
+    const sock = warmPaths(home).socket;
     rmSync(home, { recursive: true, force: true });
+    if (process.platform !== 'win32') {
+      rmSync(dirname(sock), { recursive: true, force: true });
+    }
   });
 
   /** Start a daemon whose "CLI" records what it saw and writes fixed bytes. */
@@ -181,9 +187,10 @@ describe('warm CLI daemon (T15090)', () => {
     });
     expect([...CLIENT_COMMANDS]).toEqual([...WARM_COMMANDS]);
     expect(warmPaths(home)).toEqual({
-      socket: join(home, WARM_RUN_DIR, WARM_SOCKET_NAME),
+      socket: getWarmSocketPath(home),
       token: join(home, WARM_RUN_DIR, WARM_TOKEN_NAME),
     });
+    expect(Buffer.byteLength(warmPaths(home).socket, 'utf8')).toBeLessThan(WARM_SOCKET_MAX_BYTES);
   });
 
   it("relays the command's bytes and exit code and gives it the caller's identity", async () => {
@@ -335,6 +342,9 @@ describe('warm CLI daemon (T15090)', () => {
     handle = null;
     const paths = warmPaths(home);
     mkdirSync(join(home, WARM_RUN_DIR), { recursive: true });
+    if (process.platform !== 'win32') {
+      mkdirSync(dirname(paths.socket), { recursive: true, mode: 0o700 });
+    }
     writeFileSync(paths.token, 'token');
     // Reads (so it sees the client hang up) but never answers.
     const silent = createServer((socket) => socket.resume());
@@ -345,4 +355,81 @@ describe('warm CLI daemon (T15090)', () => {
       await new Promise<void>((r) => silent.close(() => r()));
     }
   });
+
+  it('engages the warm path even when CLEO_HOME exceeds 103 bytes (T15741)', async () => {
+    const longHome = join(
+      home,
+      'Library',
+      'Application Support',
+      'cleo-very-long-nested-sandbox-directory-exceeding-sun-path-limit',
+      'home',
+    );
+    expect(Buffer.byteLength(join(longHome, 'run', 'warm.sock'), 'utf8')).toBeGreaterThan(103);
+    const longPaths = warmPaths(longHome);
+    expect(Buffer.byteLength(longPaths.socket, 'utf8')).toBeLessThan(WARM_SOCKET_MAX_BYTES);
+    const longHandle = await startWarmServer({
+      socketPath: longPaths.socket,
+      tokenPath: longPaths.token,
+      version: VERSION,
+      entryPath: join(longHome, 'index.js'),
+      run: async () => {
+        process.stdout.write('{"warm":true}\n');
+      },
+    });
+    try {
+      const stdout = sink();
+      const stderr = sink();
+      const code = await tryWarmCli(['show', 'T1'], {
+        cleoHome: longHome,
+        version: VERSION,
+        cwd: project,
+        env: { PATH: process.env['PATH'] ?? '', CLEO_WARM_AUTOSTART: '0' },
+        stdout,
+        stderr,
+        firstFrameMs: 2000,
+      });
+      expect(code).toBe(0);
+      expect(stdout.text()).toBe('{"warm":true}\n');
+      expect(stderr.text()).toBe('');
+    } finally {
+      await longHandle.close();
+      rmSync(dirname(longPaths.socket), { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'reports why once on stderr when the warm socket cannot be used (T15741)',
+    async () => {
+      _resetWarmSocketWarnings();
+      const overlongSocket = join('/tmp', 'x'.repeat(110), 'warm.sock');
+      const stderr1 = sink();
+      const code1 = await tryWarmCli(['show', 'T1'], {
+        cleoHome: home,
+        socketPath: overlongSocket,
+        version: VERSION,
+        cwd: project,
+        env: { PATH: process.env['PATH'] ?? '', CLEO_WARM_AUTOSTART: '0' },
+        stdout: sink(),
+        stderr: stderr1,
+      });
+      expect(code1).toBeNull();
+      expect(stderr1.text()).toContain('[cleo] warm socket unavailable');
+      expect(stderr1.text()).toContain('103-byte');
+
+      // Second call for the same unusable socket does not repeat the warning.
+      const stderr2 = sink();
+      const code2 = await tryWarmCli(['show', 'T1'], {
+        cleoHome: home,
+        socketPath: overlongSocket,
+        version: VERSION,
+        cwd: project,
+        env: { PATH: process.env['PATH'] ?? '', CLEO_WARM_AUTOSTART: '0' },
+        stdout: sink(),
+        stderr: stderr2,
+      });
+      expect(code2).toBeNull();
+      expect(stderr2.text()).toBe('');
+      _resetWarmSocketWarnings();
+    },
+  );
 });

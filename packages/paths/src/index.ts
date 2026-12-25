@@ -47,6 +47,7 @@ export {
   getDefaultCleoHome,
   getGlobalConfigPath,
   getLegacyGlobalConfigPaths,
+  getWarmSocketPath,
   legacyAliasClaimants,
   legacyProjectId,
   type RecordedProjectPath,
@@ -61,6 +62,8 @@ export {
   resolveProjectByCwd,
   resolveStableDeviceIdPath,
   resolveSyncReplicaRegistryPath,
+  WARM_SOCKET_MAX_BYTES,
+  type WarmSocketPathOptions,
 } from './cleo-paths.js';
 export {
   BOUNDED_EXEC_DEFAULT_TIMEOUT_MS,

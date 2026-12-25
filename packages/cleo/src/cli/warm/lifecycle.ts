@@ -41,7 +41,7 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getCleoHome } from '@cleocode/paths';
+import { getCleoHome, getWarmSocketPath } from '@cleocode/paths';
 import { socketIsLive, warmGuard } from '../../../bin/warm-lock.js';
 
 export { socketIsLive };
@@ -154,7 +154,7 @@ export function warmRunPaths(cleoHome: string = getCleoHome()): WarmRunPaths {
   const runDir = join(cleoHome, WARM_RUN_DIR);
   return {
     runDir,
-    socket: join(runDir, WARM_SOCKET_NAME),
+    socket: getWarmSocketPath(cleoHome),
     token: join(runDir, WARM_TOKEN_NAME),
     lock: join(runDir, WARM_LOCK_NAME),
     state: join(runDir, WARM_STATE_NAME),

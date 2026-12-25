@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   autostartWarmDaemon,
@@ -49,14 +49,16 @@ import {
 import { startWarmServer, type WarmServerHandle } from '../server.js';
 import { planWarmDaemonLimits, superviseWarmDaemon } from '../supervisor.js';
 
-/** The fake daemon: run directory is its cwd (the spawners set it). */
-const FAKE_DAEMON = `
+/** Build a fake daemon listening on the resolved warm socket path (T15741). */
+function buildFakeDaemon(socketPath: string): string {
+  return `
 import { createServer } from 'node:net';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 const dir = process.cwd();
 const nonce = process.env.${WARM_START_NONCE_ENV};
-const socket = join(dir, 'warm.sock');
+const socket = ${JSON.stringify(socketPath)};
+mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
 rmSync(socket, { force: true });
 const server = createServer((s) => s.end());
 server.listen(socket, () => {
@@ -70,6 +72,7 @@ server.listen(socket, () => {
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 setTimeout(() => process.exit(0), 20000);
 `;
+}
 
 /** Poll until the check holds (or about 5 s pass). */
 async function until(check: () => boolean | Promise<boolean>): Promise<boolean> {
@@ -90,7 +93,7 @@ describe('warm daemon lifecycle (T15091)', () => {
     home = realpathSync(mkdtempSync(join(tmpdir(), 'cwl-')));
     paths = warmRunPaths(home);
     entry = join(home, 'fake-daemon.mjs');
-    writeFileSync(entry, FAKE_DAEMON);
+    writeFileSync(entry, buildFakeDaemon(paths.socket));
     handle = null;
   });
 
@@ -99,6 +102,9 @@ describe('warm daemon lifecycle (T15091)', () => {
     const pid = readWarmState(paths.state)?.pid;
     if (pid && pidAlive(pid)) process.kill(pid, 'SIGKILL');
     rmSync(home, { recursive: true, force: true });
+    if (process.platform !== 'win32') {
+      rmSync(dirname(paths.socket), { recursive: true, force: true });
+    }
   });
 
   /** An in-process warm server on the user's socket. */
@@ -174,7 +180,7 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(await tryWarmCli(['current'], { cleoHome: home, env, daemonEntry: entry })).toBeNull();
     expect(JSON.parse(readFileSync(paths.lock, 'utf8')).pid).toBe(pid);
     utimesSync(paths.lock, 0, 0);
-    writeFileSync(entry, FAKE_DAEMON);
+    writeFileSync(entry, buildFakeDaemon(paths.socket));
     expect(await autostartWarmDaemon(home, { env, entry })).toBe(true);
     expect(await until(() => socketIsLive(paths.socket))).toBe(true);
   });
