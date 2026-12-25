@@ -867,10 +867,9 @@ export async function readResumeLead(
   refresh = false,
 ) {
   const { board, saved, wait } = await readLeadWithWait(projectRoot, mbx, prs, compact, refresh);
-  const ceiling =
-    leadByteLimit(
-      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
-    ) + waitReserve;
+  const ceiling = leadByteLimit(
+    board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+  );
   if (saved) {
     const { recovery, ...age } = saved;
     let checkpointAge: ResumeLeadCheckpointAge = saved;
@@ -896,14 +895,37 @@ export async function readResumeLead(
       if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
     }
   }
+  // Start from the exact board without the wait. Never reflow a root or a
+  // hold to make room for timing. An unshown observation cannot be rechecked.
   const withWait = { ...board, ownerWait: wait };
-  if (Buffer.byteLength(JSON.stringify(withWait)) <= ceiling) return withWait;
-  // Prefer timing over optional guidance. If even that fails, keep a
-  // specific expansion and prevent reusing the unseen wait as a negative.
-  const compactWait = { ...withWait, guidance: undefined, recheckCursor: null };
-  return Buffer.byteLength(JSON.stringify(compactWait)) <= ceiling
-    ? compactWait
-    : { ...board, ownerWait: unknownWait, recheckCursor: null };
+  const terseWait = { ...withWait, guidance: undefined, recheckCursor: null };
+  const pointer = { ...terseWait, ownerWait: unknownWait };
+  return fitLeadAddition(
+    { ...board, recheckCursor: null },
+    ceiling,
+    withWait,
+    terseWait,
+    { ...board, ownerWait: unknownWait, recheckCursor: null },
+    pointer,
+    {
+      ...pointer,
+      next: board.next === 'cleo session board' ? undefined : board.next,
+      mcp: undefined,
+      leadTransfer: { ...board.leadTransfer, reason: 'No lead transfer.' },
+    },
+  );
+}
+
+/** Optional metadata spends only the bytes left by the settled projection.
+ * Candidates extend that same selection, never a second source read or a
+ * smaller fitting budget. Keep the original evidence if none fit.
+ */
+function fitLeadAddition<T extends object, U extends readonly object[]>(
+  floor: T,
+  limit: number,
+  ...candidates: U
+): T | U[number] {
+  return candidates.find((item) => Buffer.byteLength(JSON.stringify(item)) <= limit) ?? floor;
 }
 
 /** Apply one owner-wait observation after all source, queue and hold projections. */
@@ -1296,14 +1318,12 @@ const unknownWait = {
   state: 'unknown',
   read: 'cleo session board --lead --crash-checkpoint',
 } as const;
-// Account for the comma, key and value, before fitting optional notes or PRs.
-const waitReserve = Buffer.byteLength(JSON.stringify({ ownerWait: unknownWait })) - 1;
 
 // Budget every projection for the same heartbeat width. A nonnegative
 // JSON number needs at most 24 bytes ("0.00000" and 17 significant
 // digits). Keep the actual age in the reply and check expiry as usual.
 function leadByteLimit(age?: number | null) {
-  return 8192 - waitReserve - (age == null ? 0 : 24 - String(age).length);
+  return 8192 - (age == null ? 0 : 24 - String(age).length);
 }
 
 async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact: boolean) {
@@ -2375,7 +2395,7 @@ async function leadResumeView(
       recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
-  return fitLeadView({
+  const floor = fitLeadView({
     ...(notice && { notice }),
     savedNextAction: saved.savedNextAction,
     status: handoff.success
@@ -2401,13 +2421,6 @@ async function leadResumeView(
     checkpoint: {
       taskId: continuation,
       savedAt: splitNote(handoffNote, isoOf).at,
-      // The board already supplies the checkpoint command. Repeating it in
-      // bare resume can evict an entire STOP at the 8 KiB boundary. Preserve
-      // real observations, including the reason for an unverified start.
-      ownerWait:
-        read.wait.state === 'unknown' && !('reason' in read.wait)
-          ? { state: 'unknown' }
-          : read.wait,
       ...('kind' in saved
         ? { task: { id: target, status: saved.taskStatus } }
         : {
@@ -2456,6 +2469,44 @@ async function leadResumeView(
       board: notice ? 'cleo session board' : 'cleo resume --board',
     },
   });
+  // The no-wait view decides which holds, directives, and tasks are shown.
+  // Recount the exact UTF-8 bytes including any cursor change. Do not spend
+  // the job count exception (above 8 KiB) on optional metadata.
+  const { budget, ...view } = floor;
+  const plain = read.wait.state === 'unknown' && !('reason' in read.wait);
+  const unbound = { ...view, cursor: null };
+  const withWait = {
+    ...view,
+    checkpoint: {
+      ...view.checkpoint,
+      ownerWait: plain ? { state: 'unknown' as const } : read.wait,
+    },
+  };
+  const lookup = {
+    ...unbound,
+    checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
+  };
+  const limitBytes = Math.max(8192, budget.limitBytes);
+  const fitted = fitLeadAddition(
+    unbound,
+    Math.max(8192 - 48, budget.bytes),
+    withWait,
+    { ...withWait, cursor: null },
+    lookup,
+    {
+      ...lookup,
+      omitted: view.omitted?.map((row) => ({
+        ...row,
+        read: row.read.replace(/ --field \/data\/task\/notePage$/, ''),
+      })),
+      holds: view.holds.map(({ at: _, ...hold }) => hold),
+    },
+  );
+  const bytes = Buffer.byteLength(JSON.stringify(fitted));
+  return {
+    ...fitted,
+    budget: { bytes, limitBytes: bytes + 48 <= budget.limitBytes ? budget.limitBytes : limitBytes },
+  };
 }
 
 /**

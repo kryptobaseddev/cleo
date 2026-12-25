@@ -3258,6 +3258,254 @@ describe('project anchors beyond recent sessions', () => {
         // root size, followed by compact limits only where they differ.
         // Require every previously visible STOP, allow improvements.
         const replay = process.env.LEAD_CONTINUITY_REPLAY === '1';
+        // T15706. Measured on 5d0c5cf26f, before owner waits. Each row has root and
+        // newest session bytes, then the minimums with a stable and (if different)
+        // changed queue. The arrays index 0, 5, ... 25 older holds. -1 means the
+        // newest session STOP was paged. Every nonnegative count requires it.
+        type Floor = [board: number[], resume: number[], threeNotes: number, previewAt: number[]];
+        const floors: [number, number, Floor, Floor?][] = [
+          [
+            0,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [0, 15, 20]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 5, [0, 15, 20]],
+          ],
+          [
+            0,
+            500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [10, 15]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 4, [10, 15]],
+          ],
+          [
+            0,
+            1000,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            0,
+            1500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            1000,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            1000,
+            1500,
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            500,
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            1000,
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 0, [0, 5]],
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 2, [0, 5]],
+          ],
+          [
+            2000,
+            1500,
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            0,
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 0, [0, 5]],
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 2, [0, 5]],
+          ],
+          [
+            3000,
+            500,
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            1000,
+            [[0, 5, 10, 11, 13, 16], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 11, 14, 17], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            1500,
+            [[0, 5, 9, 9, 11, 14], [0, 5, 10, 15, 17, 21], 0, []],
+            [[0, 5, 10, 9, 12, 15], [0, 5, 10, 13, 17, 21], 0, []],
+          ],
+          [
+            4000,
+            0,
+            [[0, 5, 10, 11, 14, 17], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 12, 14, 17], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            4000,
+            500,
+            [[0, 5, 9, 9, 11, 14], [0, 5, 10, 15, 17, 21], 0, []],
+            [[0, 5, 10, 9, 12, 15], [0, 5, 10, 13, 17, 21], 0, []],
+          ],
+          [
+            4000,
+            1000,
+            [[0, 5, 7, 7, 9, 12], [0, 5, 10, 10, 14, 18], 0, []],
+            [[0, 5, 7, 7, 9, 12], [0, 5, 10, 11, 14, 18], 0, []],
+          ],
+          [4000, 1500, [[0, 5, 5, 5, 7, 10], [0, 5, 8, 8, 11, 15], 0, []]],
+          [5000, 0, [[0, 5, 7, 7, 10, 13], [0, 5, 10, 11, 14, 18], 0, []]],
+          [5000, 500, [[0, 5, 5, 5, 7, 10], [0, 5, 8, 8, 11, 15], 0, []]],
+          [
+            5000,
+            1000,
+            [[0, 3, 3, 3, 5, 7], [0, 5, 5, 5, 8, 12], 0, []],
+            [[0, 3, 3, 3, 5, 8], [0, 5, 5, 5, 8, 12], 0, []],
+          ],
+          [
+            5000,
+            1500,
+            [[0, 0, 0, 0, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+            [[0, 1, 1, 1, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+          ],
+          [6000, 0, [[0, 3, 3, 3, 5, 8], [0, 5, 5, 5, 8, 12], 0, []]],
+          [
+            6000,
+            500,
+            [[0, 0, 0, 0, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+            [[0, 1, 1, 1, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+          ],
+          [6000, 1000, [[-1, -1, -1, -1, -1, -1], [0, -1, -1, -1, -1, -1], 0, []]],
+          [6000, 1500, [[-1, -1, -1, -1, -1, -1], [-1, -1, -1, -1, -1, -1], 0, []]],
+        ];
+        const cases: [number, number, number, boolean, Floor][] = [];
+        for (const [rootBytes, sessionBytes, stable, changed = stable] of floors) {
+          for (const moved of [false, true]) {
+            for (const older of [0, 5, 10, 15, 20, 25]) {
+              if (
+                replay ||
+                (rootBytes === 6000 && sessionBytes === 1000 && !older) ||
+                (rootBytes === 3000 && sessionBytes === 1500 && older === 15) ||
+                (rootBytes === 2000 && sessionBytes === 1000 && older === 5 && moved)
+              ) {
+                cases.push([rootBytes, sessionBytes, older, moved, moved ? changed : stable]);
+              }
+            }
+          }
+        }
+        it.each(cases)(
+          'T15706 keeps the pre-wait STOP and root selection %i/%i/%i moved=%s',
+          async (
+            rootBytes,
+            sessionBytes,
+            older,
+            moved,
+            [boardMin, resumeMin, threeNotes, previewAt],
+          ) => {
+            const train = await import('../../tasks/merge-train.js');
+            const owner = await import('../owner-wait.js');
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const payload = JSON.parse(listing());
+            const nodes = Array.from({ length: 40 }, (_, i) => ({
+              number: 430 + i,
+              headRefOid: head,
+            }));
+            Object.assign(payload.data.repository.pullRequests, {
+              totalCount: nodes.length,
+              nodes,
+            });
+            const gh = vi
+              .spyOn(train, 'runMergeTrainGh')
+              .mockResolvedValue(JSON.stringify(payload));
+            const probe = vi.spyOn(owner, 'readCurrentOwnerWait');
+            try {
+              await link();
+              const review = 'Review before acting';
+              note('T9002', review);
+              const stop = rootBytes ? 'STOP '.padEnd(rootBytes, 'x') : 'ok';
+              note('T9003', stop);
+              const newest = sessionBytes ? 'STOP '.padEnd(sessionBytes, 'y') : 'routine';
+              const accessor = await getTaskAccessor(root);
+              const history = Array.from({ length: older }, (_, i) =>
+                ('STOP: check ' + i).padEnd(i < 16 ? 160 : 20, 'z'),
+              );
+              for (const [i, text] of [...history, newest].entries()) {
+                await accessor.upsertSingleSession({
+                  ...session(i === older ? 'ses_hold_new' : 'ses_hold_' + i, 'ended'),
+                  endedAt: new Date(
+                    Date.UTC(2026, 11, 21, 12, 0, i === older ? 60 : i),
+                  ).toISOString(),
+                  handoffJson: JSON.stringify({ note: text }),
+                });
+              }
+              await save();
+              if (moved) {
+                nodes[0]!.headRefOid = other;
+                gh.mockResolvedValue(JSON.stringify(payload));
+              }
+              const seat = { provider: 'claude-code', sessionId: 'ses_live', since: PAST };
+              for (const wait of [
+                { state: 'unknown' },
+                { ...seat, state: 'pending', count: 1 },
+                { ...seat, state: 'unknown', reason: 'unverified-start' },
+              ] as const) {
+                probe.mockResolvedValue(wait);
+                const check = (value: unknown, minimum: number, preview: boolean) => {
+                  const json = JSON.stringify(value);
+                  const has = (text: string) => json.includes(JSON.stringify(text));
+                  const label = JSON.stringify(wait);
+                  expect(Buffer.byteLength(json), label).toBeLessThanOrEqual(8192);
+                  if (rootBytes) expect(has(stop), label).toBe(true);
+                  if (sessionBytes && minimum >= 0) expect(has(newest), label).toBe(true);
+                  if (preview) expect(has(review), label).toBe(true);
+                  expect(history.filter(has).length, label).toBeGreaterThanOrEqual(minimum);
+                };
+                for (const compact of [false, true]) {
+                  const board = await readResumeLead(root, false, true, compact);
+                  check(board, boardMin[older / 5]!, true);
+                  expect(board.roots.map((row) => row.id)).toEqual(['T9001', 'T9002', 'T9003']);
+                  if ((moved || !compact) && older / 5 < threeNotes)
+                    expect(board.roots.every((row) => row.note)).toBe(true);
+                }
+                const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+                const minimum = resumeMin[older / 5]!;
+                check(view, minimum, previewAt.includes(older));
+                if (!moved && minimum === older) expect(view?.status).toBe('checked');
+                const { budget, ...data } = view!;
+                expect(Buffer.byteLength(JSON.stringify(data))).toBe(budget.bytes);
+              }
+            } finally {
+              probe.mockRestore();
+              gh.mockRestore();
+            }
+          },
+          60000,
+        );
         it.each(['none', 'primary', 'secondary'] as const)(
           'preserves both kinds of STOP across queue and hold sizes with %s movement',
           async (movement) => {
