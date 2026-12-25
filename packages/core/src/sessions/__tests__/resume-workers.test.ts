@@ -8,6 +8,8 @@ import {
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readResumeWorkers } from '../resume-workers.js';
 
+const localRuns = vi.hoisted(() => vi.fn());
+vi.mock('../resume-governed.js', () => ({ readGovernedRuns: localRuns }));
 const records = vi.hoisted(() => vi.fn());
 const worktrees = vi.hoisted(() => vi.fn());
 vi.mock('../resume-git.js', () => ({
@@ -105,9 +107,56 @@ function cursorOf(result: Awaited<ReturnType<typeof read>>) {
 
 describe('T15592 local active Orca evidence', () => {
   beforeEach(() => {
+    localRuns.mockReset();
     records.mockReset().mockResolvedValue([]);
     worktrees.mockReset().mockReturnValue([{ path: root }]);
     identity.mockReset().mockReturnValue({ projectId: 'p1' });
+  });
+
+  it('T15760 shows local evidence through an Orca outage without claiming any dispatch absence', async () => {
+    const summary = { active: 3, waiting: 0, historical: 0, unknown: 0, unregistered: 0 };
+    const runs = ['T4424', 'T4506', null].map((taskId, i) => ({
+      attempt: 'attempt-' + i,
+      taskId,
+      state: 'active',
+    }));
+    localRuns.mockResolvedValue({ summary, runs, reusable: true, digest: 'internal' });
+    const result = await readResumeWorkers(root, async () => {
+      throw Error('runtime unavailable');
+    });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        coverage: 'unavailable',
+        workers: null,
+        reconciliation: null,
+        recheckCursor: null,
+        governed: { summary, runs },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('internal');
+  });
+
+  it('T15760 binds attempts even when worker counts do not change and rejects incomplete reads', async () => {
+    const before = cursorOf(await read(page()));
+    const observed = {
+      summary: { active: 1 },
+      runs: [{ taskId: 'T4424' }],
+      reusable: true,
+      digest: 'one',
+    };
+    localRuns.mockResolvedValue(observed);
+    const cursor = cursorOf(await read(page()));
+    expect(cursor).not.toBe(before);
+    expect(await read(page(), cursor)).toMatchObject({ data: { unchanged: true } });
+    localRuns.mockResolvedValue({ ...observed, digest: 'two' });
+    expect(await read(page(), cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    localRuns.mockResolvedValue({ ...observed, reusable: false });
+    expect(await read(page())).toMatchObject({
+      data: { coverage: 'partial', gaps: ['governed-runs-unverified'], recheckCursor: null },
+    });
+    localRuns.mockResolvedValue(undefined);
+    expect(await read(page(), cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
   });
 
   it('keeps stage, liveness and outcome separate, with no task guess or private data', async () => {
