@@ -2042,6 +2042,10 @@ export type QuerySessionBoardData = {
          */
         lead?: boolean;
         /**
+         * Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.
+         */
+        crashCheckpoint?: boolean;
+        /**
          * What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.
          */
         resume?: boolean;
