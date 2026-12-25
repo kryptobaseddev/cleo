@@ -104,6 +104,25 @@ describe('autoRowExclusionClause (T13946)', () => {
     db.close();
   });
 
+  it('checks the candidate id without scanning all observations per hit (T15737)', () => {
+    const db = makeDb();
+    try {
+      for (const alias of ['brain_observations', 'main.brain_observations', 'o']) {
+        const from = alias === 'o' ? 'main.brain_observations o' : alias;
+        const plan = db
+          .prepare(
+            `EXPLAIN QUERY PLAN SELECT id FROM ${from} WHERE id = ?${autoRowExclusionClause('observations', alias)}`,
+          )
+          .all('O-lesson')
+          .map((row) => row.detail);
+        expect(plan).toContainEqual(expect.stringMatching(/\bSEARCH\b/i));
+        expect(plan).not.toContainEqual(expect.stringMatching(/\bSCAN\b/i));
+      }
+    } finally {
+      db.close();
+    }
+  });
+
   it('adds nothing for decisions and learnings', () => {
     expect(autoRowExclusionClause('decisions')).toBe('');
     expect(autoRowExclusionClause('learnings')).toBe('');

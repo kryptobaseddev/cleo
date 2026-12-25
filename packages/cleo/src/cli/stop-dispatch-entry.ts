@@ -10,11 +10,11 @@
  * provider's real session-end event does it instead, through
  * `cleo hook session-end` ({@link sessionEndHook}; Claude Code `SessionEnd`).
  *
- * 1. When a goal workspace exists (`.opencode/goals/` at or above the project),
+ * 1. When {@link hasGoalWorkspace} finds a goal store or override,
  *    run the tick (`CLEO_GOAL_TICK_COMMAND`, else the installed CLEO Goal's
  *    `@cleocode/goal/tick` in this process (T15563), else `<bin> tick` with the
  *    bin resolved as `cleo-goal`, then its alias `ocg`) with the harness's
- *    Stop JSON. With no workspace, or no bin, there is no
+ *    Stop JSON, in the directory that holds the store. With no workspace, or no bin, there is no
  *    tick: the no-goal path costs nothing, and an unrelated binary never sees
  *    Stop JSON. The tick MUST write only JSON to stdout.
  * 2. `{"decision":"block","reason":…}` on its stdout: a live goal continues the
@@ -56,7 +56,7 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import type { GoalTickRun } from '@cleocode/core/goal/runtime.js';
 import { killProcessGroup } from '@cleocode/core/resources/safe-signal';
 import { atomicWrite } from '@cleocode/core/store/atomic.js';
-import { getCleoStateDir } from '@cleocode/paths';
+import { getCleoScratchRoot, getCleoStateDir } from '@cleocode/paths';
 
 /** Harnesses `cleo hook stop` dispatches for. */
 export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex', 'kimi'] as const;
@@ -97,6 +97,9 @@ export const SESSION_END_WAIT_MS = 20_000;
 /** Display budget for block reasons. Never truncate a goal STOP or HOLD to meet it. */
 export const MAX_REASON_CHARS = 4000;
 
+// Leave room in Codex's ~2,500-token hook message for its own wrapper.
+const CODEX_REASON_TOKENS = 2200;
+
 /** Longest tick stdout read. */
 const MAX_TICK_OUTPUT_BYTES = 1024 * 1024;
 
@@ -120,7 +123,7 @@ export interface TickRun {
 
 /** Side effects of the dispatcher, injectable for tests. */
 export interface StopDispatchDeps {
-  /** Directory for per-session interruption counts (defaults to CLEO state). */
+  /** Override the state and scratch locations for isolated tests. */
   readonly stateDir?: string;
   /** Kimi uses a different protocol for a Stop block. */
   readonly provider?: StopDispatchProvider;
@@ -142,7 +145,12 @@ export interface StopDispatchDeps {
 
 /** The goal runtime's verdict on one stop. */
 export type TickDecision =
-  | { readonly kind: 'block'; readonly answer: string; readonly progress?: string }
+  | {
+      readonly kind: 'block';
+      readonly answer: string;
+      readonly progress?: string;
+      readonly recovery?: { original: string; display: string; runId: string; omitted: boolean };
+    }
   | { readonly kind: 'interrupted' }
   | { readonly kind: 'hold'; readonly answer: string }
   | { readonly kind: 'final'; readonly answer?: string };
@@ -171,7 +179,18 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
     const continuation = goalContinuation(answer.reason);
     const reason = continuation?.reason ?? answer.reason.slice(0, MAX_REASON_CHARS);
     const progress = continuation?.progress;
-    return { kind: 'block', answer: blockAnswer(reason, provider), ...(progress && { progress }) };
+    const omitted = !!continuation && 'omitted' in continuation && continuation.omitted;
+    const recovery =
+      continuation?.runId &&
+      (omitted || (provider === 'codex' && Buffer.byteLength(reason) > CODEX_REASON_TOKENS))
+        ? { original: answer.reason, display: reason, runId: continuation.runId, omitted }
+        : undefined;
+    return {
+      kind: 'block',
+      answer: blockAnswer(reason, provider),
+      ...(progress && { progress }),
+      ...(recovery && { recovery }),
+    };
   }
   const systemMessage =
     typeof answer.systemMessage === 'string' ? answer.systemMessage.slice(0, MAX_REASON_CHARS) : '';
@@ -214,7 +233,7 @@ function compactMarks(marks: readonly string[]): string {
 // Only session code decides whether a line creates a standing directive.
 const protectedText = /(?:^|[^\p{L}\p{N}])(?:STOP|HOLD)(?![\p{L}\p{N}])/iu;
 
-function overflowGoal(reason: string, totals: string, read: string, stage?: string): string {
+function overflowGoal(reason: string, totals: string, read: string, stage?: string) {
   const [header, ...body] = reason.trimEnd().split(/\r?\n/);
   body.pop(); // closing tag
   const omitted = new Set<string>(['Individual marks']);
@@ -242,6 +261,7 @@ function overflowGoal(reason: string, totals: string, read: string, stage?: stri
   // Offer space to the verdict before the restorable plan. Never cut an
   // action mid-sentence. Mandatory text alone may exceed the display budget.
   for (const name of [
+    'Instructions',
     'HOST VERDICT',
     'Reported blocker',
     'Last progress',
@@ -261,14 +281,18 @@ function overflowGoal(reason: string, totals: string, read: string, stage?: stri
       }
     }
   }
-  return render();
+  // A Budget line distinguishes the tick's instructions from an arbitrary legacy preamble.
+  const needsCopy =
+    (omitted.has('Instructions') && /^Budget: /m.test(reason)) ||
+    ['Plan', 'Last progress', 'HOST VERDICT', 'Reported blocker'].some((name) => omitted.has(name));
+  return { reason: render(), omitted: needsCopy };
 }
 
 // Count the original marks. Only the counters go into the timeout cache.
-function goalContinuation(reason: string) {
+function goalContinuation(reason: string, pointer = '') {
   const header = /^<goal_status turn="(\d{1,12})" run="([a-f0-9]{12})">$/m.exec(reason);
   if (!header) return;
-  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.`;
+  const read = `Read cleo-goal status --json and confirm run ${header[2]} before acting.${pointer}`;
   if (!reason.includes('</goal_status>')) {
     // Older ticks cut the rendered text at exactly 4000 characters. Neither
     // the unseen instructions nor the counters can be inferred from a prefix.
@@ -325,12 +349,122 @@ function goalContinuation(reason: string) {
         : summary;
     reason = reason.replace(/^Criteria: .+$/m, () => `Criteria: ${shown}`);
     if (reason.length > MAX_REASON_CHARS) {
-      reason = overflowGoal(reason, `${passed}/${total}`, read, stage);
+      return {
+        ...overflowGoal(reason, `${passed}/${total}`, read, stage),
+        progress,
+        runId: header[2],
+      };
     }
-  } else {
-    reason = reason.slice(0, MAX_REASON_CHARS);
+    return { reason, progress, runId: header[2] };
   }
-  return { reason, progress };
+  return { reason: reason.slice(0, MAX_REASON_CHARS), progress };
+}
+
+async function codexCounter() {
+  try {
+    const { loadTokenizer } = await import('@cleocode/core/metrics/token-service');
+    return await loadTokenizer('gpt-4o');
+  } catch {
+    return null;
+  }
+}
+
+// Goal 0.14.5 status lacks the plan and last progress. Keep the exact tick
+// privately, separate from the timeout counter, with at most one copy per run.
+async function goalBlock(
+  decision: Extract<TickDecision, { kind: 'block' }>,
+  { provider, stateDir }: StopDispatchDeps,
+): Promise<string> {
+  const recovery = decision.recovery;
+  if (!recovery) return decision.answer;
+  const { original, display, runId, omitted } = recovery;
+  let counter: Awaited<ReturnType<typeof codexCounter>> = null;
+  const tokens = (text: string) => counter?.(text) ?? Buffer.byteLength(text);
+  const fits = (text: string) =>
+    text.length <= MAX_REASON_CHARS &&
+    (provider !== 'codex' || tokens(text) <= CODEX_REASON_TOKENS);
+  const stop = (message: string, saved = false) => {
+    const [header, ...body] = original.split(/\r?\n/);
+    const boundary = body.findIndex((line) => line.startsWith('Budget: '));
+    const budget = body[boundary]?.match(/^Budget: .{1,160}$/)?.[0];
+    const instructions = body
+      .slice(0, Math.max(0, boundary))
+      .filter((line) => !protectedText.test(line))
+      .join('\n');
+    const missingInstructions = saved
+      ? 'Omitted: Instructions. Read the full goal text.'
+      : 'Omitted: Instructions. No copy was saved. Do not continue.';
+    const holds = body.filter((line) => protectedText.test(line));
+    const render = (kept: string[], includeInstructions: boolean) =>
+      [
+        header,
+        'STOP. Confirm the run and turn with cleo-goal status --json before following any instructions.',
+        instructions && (includeInstructions ? instructions : missingInstructions),
+        decision.progress,
+        budget,
+        message,
+        holds.length > kept.length && `Omitted STOP/HOLD lines: ${holds.length - kept.length}.`,
+        ...kept,
+        '</goal_status>',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    // A failed save must preserve the wrap-up without inviting more work.
+    const wrapUp =
+      !saved &&
+      instructions.includes('Do not start new substantive work') &&
+      fits(render([], true));
+    // Without a saved copy the reply is the only record. Only Codex clips long replies.
+    if (provider !== 'codex') return blockAnswer(render(holds, saved || wrapUp), provider);
+    const base = render([], wrapUp);
+    let room = MAX_REASON_CHARS - base.length;
+    let remaining = CODEX_REASON_TOKENS - tokens(base);
+    // An oversized line must not crowd out later, shorter instructions.
+    const priority = holds
+      .map((line, index) => ({ line, index }))
+      .sort((a, b) => a.line.length - b.line.length);
+    const kept = priority.filter(({ line }) => {
+      if (line.length + 1 > room) return false;
+      const cost = tokens(line + '\n');
+      if (cost > remaining) return false;
+      room -= line.length + 1;
+      remaining -= cost;
+      return true;
+    });
+    const lines = kept.sort((a, b) => a.index - b.index).map(({ line }) => line);
+    const expanded = render(lines, true);
+    return blockAnswer(
+      wrapUp || (saved && fits(expanded)) ? expanded : render(lines, false),
+      provider,
+    );
+  };
+  try {
+    // A flat scratch file survives the hook process. sweepScratch expires it after one hour.
+    const dir = stateDir ? resolve(stateDir, 'goals') : getCleoScratchRoot();
+    const file = join(dir, `goal-${runId}.txt`);
+    const pointer = `Read the matching turn before acting.\nFull goal text: ${file}`;
+    if (/[\r\n]/.test(file) || Buffer.byteLength(pointer) > 1500)
+      return stop(
+        'Full text unavailable. Check the matching .opencode/goals/<slug>/run.json before acting.',
+      );
+    const inline = omitted ? goalContinuation(original, '\n' + pointer)?.reason : display;
+    if (provider === 'codex' && inline && Buffer.byteLength(inline) > CODEX_REASON_TOKENS)
+      counter = await codexCounter();
+    const showInline = inline !== undefined && (provider !== 'codex' || fits(inline));
+    if (!omitted && showInline) return decision.answer;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (
+      !lstatSync(dir).isDirectory() ||
+      lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()
+    )
+      return stop('Full text not saved. The recovery path must not be a symbolic link.');
+    await atomicWrite(file, original, { mode: 0o600 });
+    return showInline ? blockAnswer(inline, provider) : stop(pointer, true);
+  } catch {
+    return stop(
+      'Full text could not be saved. Check the matching .opencode/goals/<slug>/run.json before acting.',
+    );
+  }
 }
 
 function tickStatePath(input: string, stateDir?: string): string | undefined {
@@ -483,7 +617,8 @@ export async function stopDispatch(
         `[cleo hook] ${reason} No more automatic retries. Falling through to ask-enforce.\n`,
       );
     }
-    if (decision.kind === 'block' || decision.kind === 'hold') return { stdout: decision.answer };
+    if (decision.kind === 'block') return { stdout: await goalBlock(decision, deps) };
+    if (decision.kind === 'hold') return { stdout: decision.answer };
     if (decision.kind === 'final') notice = decision.answer ?? '';
   }
   const asked = await withDeadline(deps.askEnforce(stdin), ASK_ENFORCE_DEADLINE_MS, '', () =>
@@ -681,14 +816,21 @@ export function processStopDispatchDeps(
       const remaining = deadline - Date.now();
       if (!runtime || remaining <= 0) return { status: null, stdout: '' };
       return runtime.runGoalTick(input, {
-        projectRoot: process.cwd(),
+        projectRoot: goalWorkspaceRoot(input, env) ?? process.cwd(),
         timeoutMs: remaining,
         provider,
         env: { ...process.env, ...env },
       });
     },
     hasGoalWorkspace: (input) => !outside(input) && hasGoalWorkspace(input, env),
-    runTick: (command, input, timeoutMs) => runTickKillable(command, input, timeoutMs, provider),
+    runTick: (command, input, timeoutMs) =>
+      runTickKillable(
+        command,
+        input,
+        timeoutMs,
+        provider,
+        goalWorkspaceRoot(input, env) ?? undefined,
+      ),
     warn,
   };
 }
@@ -775,10 +917,50 @@ function stopDirectory(input: string, env: Readonly<Record<string, string | unde
 }
 
 /**
- * Whether `.opencode/goals/` exists at or above the Stop's project (the harness
- * project directory `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the
- * process's), searching no higher than the repository: the first directory
- * holding `.git` or `.cleo`.
+ * The Stop directory and its parents, nearest first, below the home directory:
+ * `~/.cleo` is CLEO's global home, never a project.
+ */
+function* stopDirectories(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Generator<string> {
+  const home = homedir();
+  for (let dir = stopDirectory(input, env); dir !== home; ) {
+    yield dir;
+    const up = dirname(dir);
+    if (up === dir) return;
+    dir = up;
+  }
+}
+
+/**
+ * Look for the canonical or legacy goal store from the Stop directory up to
+ * and including the first `.git` or `.cleo` root, below the home directory.
+ * The tick validates overrides and runs in the directory returned here.
+ *
+ * @param input - The Stop JSON.
+ * @param env - Environment.
+ * @returns The directory that holds the store, or null when there is none.
+ */
+export function goalWorkspaceRoot(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string | null {
+  for (const dir of stopDirectories(input, env)) {
+    if (existsSync(join(dir, '.opencode', 'goals'))) return dir;
+    const cleo = join(dir, '.cleo');
+    if (existsSync(cleo)) {
+      return existsSync(join(cleo, 'goals')) || existsSync(join(cleo, 'goal-store.json'))
+        ? dir
+        : null;
+    }
+    if (existsSync(join(dir, '.git'))) return null;
+  }
+  return null;
+}
+
+/**
+ * Whether {@link goalWorkspaceRoot} finds a goal store for this Stop.
  *
  * @param input - The Stop JSON.
  * @param env - Environment.
@@ -788,16 +970,7 @@ export function hasGoalWorkspace(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  let dir = stopDirectory(input, env);
-  for (;;) {
-    if (existsSync(join(dir, '.opencode', 'goals'))) return true;
-    // The repository root bounds the search (a monorepo keeps goals there): a stray
-    // `~/.opencode/goals` above it must not turn the tick on for every project below.
-    if (existsSync(join(dir, '.git')) || existsSync(join(dir, '.cleo'))) return false;
-    const up = dirname(dir);
-    if (up === dir) return false;
-    dir = up;
-  }
+  return goalWorkspaceRoot(input, env) !== null;
 }
 
 /**
@@ -814,12 +987,8 @@ export function stopInsideCleoProject(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  const home = homedir();
-  for (let dir = stopDirectory(input, env); dir !== home; ) {
+  for (const dir of stopDirectories(input, env)) {
     if (existsSync(join(dir, '.cleo'))) return true;
-    const up = dirname(dir);
-    if (up === dir) return false;
-    dir = up;
   }
   return false;
 }
@@ -834,6 +1003,7 @@ export function stopInsideCleoProject(
  * @param timeoutMs - Deadline.
  * @param provider - The harness whose Stop this is, passed to the tick as
  *   {@link GOAL_TICK_PROVIDER_ENV}; the rest of the environment is inherited.
+ * @param cwd - Directory the tick runs in. @defaultValue this process's
  * @returns What the tick did.
  */
 export function runTickKillable(
@@ -841,6 +1011,7 @@ export function runTickKillable(
   input: string,
   timeoutMs: number,
   provider?: StopDispatchProvider,
+  cwd?: string,
 ): Promise<TickRun> {
   return new Promise<TickRun>((done, reject) => {
     let stdout = '';
@@ -848,6 +1019,7 @@ export function runTickKillable(
     const deadline = Date.now() + timeoutMs;
     const child = spawn(command, {
       shell: true,
+      cwd,
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
       env: {

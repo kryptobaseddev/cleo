@@ -46,6 +46,7 @@ import {
 import { rowToSession } from './converters.js';
 import { noteSessionStatusWritten, sessionStatsAtEnd } from './db-helpers.js';
 import { assertExodusWriteSafe } from './dual-scope-db.js';
+import { SESSION_HOLD_CANDIDATE } from './schema/cleo-project/tasks-core.js';
 import { sessionTerminalBindings } from './session-binding-schema.js';
 import { getDb, getDbPath, getNativeTasksDb } from './sqlite.js';
 import { taskClaimLeaseMs } from './task-claim.js';
@@ -53,6 +54,44 @@ import * as schema from './tasks-schema.js';
 import { runHeartbeatWrite } from './with-retry.js';
 
 // === CRUD OPERATIONS ===
+
+/**
+ * Page the partial index in a single snapshot. A candidate can be ordinary
+ * prose or a retired instruction. Only unresolved sources consume a slot.
+ * Keep one batch of sessions in memory and stop at the first overflow match.
+ */
+export async function readSessionHoldCandidates<T>(
+  projectRoot: string,
+  limit: number,
+  inspect: (session: Session) => T[],
+): Promise<T[]> {
+  const db = await getDb(projectRoot);
+  const t = schema.sessions;
+  return db.transaction((tx) => {
+    const matches: T[] = [];
+    let before: { endedAt: string; id: string } | undefined;
+    while (matches.length < limit) {
+      const seek = before ? sql`AND (ended_at, id) < (${before.endedAt}, ${before.id})` : sql``;
+      const ids = sql`(SELECT id FROM main.tasks_sessions INDEXED BY idx_tasks_sessions_hold_candidates
+        WHERE status = 'ended' AND ended_at IS NOT NULL AND ${sql.raw(SESSION_HOLD_CANDIDATE)}
+        ${seek} ORDER BY ended_at DESC, id DESC LIMIT ${limit})`;
+      const rows = tx
+        .select()
+        .from(t)
+        .where(inArray(t.id, ids))
+        .orderBy(desc(t.endedAt), desc(t.id))
+        .all();
+      for (const row of rows) {
+        matches.push(...inspect(rowToSession(row)));
+        if (matches.length === limit) return matches;
+      }
+      const last = rows.at(-1);
+      if (!last || rows.length < limit) break;
+      before = { endedAt: last.endedAt!, id: last.id };
+    }
+    return matches;
+  });
+}
 
 /** Create a new session. */
 export async function createSession(session: Session, cwd?: string): Promise<Session> {

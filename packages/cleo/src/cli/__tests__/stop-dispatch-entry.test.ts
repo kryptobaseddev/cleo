@@ -9,13 +9,25 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { lockOf } from '@cleocode/core/goal/contract/parse.js';
+import { SCRATCH_ORPHAN_GRACE_MS, sweepScratch } from '@cleocode/core/paths.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ASK_ENFORCE_DEADLINE_MS,
@@ -102,6 +114,7 @@ describe('long goal continuations (T15711)', () => {
     verdict?: string[];
     blocker?: string;
     claim?: boolean;
+    turns?: number;
   };
 
   // Exercise the released tick's own clipping on a disposable goal only.
@@ -113,6 +126,7 @@ describe('long goal continuations (T15711)', () => {
     verdict = ['Review required', 'STOP. Fix the build.'],
     blocker = 'STOP. No release.',
     claim = false,
+    turns = 80,
   }: TickFixture): TickRun {
     const core = createRequire(new URL('../../../../core/package.json', import.meta.url));
     const cli = join(dirname(core.resolve('@cleocode/goal/tick')), 'cli.js');
@@ -135,7 +149,7 @@ describe('long goal continuations (T15711)', () => {
       ),
       'plan:',
       ...Array.from({ length: steps }, (_, i) => `  - {id: S${i + 1}, title: Step ${i + 1}}`),
-      'budget: {turns: 80}',
+      `budget: {turns: ${turns}}`,
     ].join('\n');
     writeFileSync(join(dir, 'goal.yaml'), yaml);
     writeFileSync(
@@ -185,28 +199,60 @@ describe('long goal continuations (T15711)', () => {
     return { started: true, status: 0, stdout };
   }
 
-  async function dispatchTick(fixture: TickFixture) {
-    const { passed, total = 329 } = fixture;
+  // Read exactly the path presented to the agent, including any spaces.
+  function readFullGoal(reason: string, original: string) {
+    const paths = [...reason.matchAll(/^Full goal text: (.+)$/gm)];
+    expect(paths).toHaveLength(1);
+    const file = paths[0]![1]!;
+    expect(isAbsolute(file)).toBe(true);
+    if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600);
+    const content = readFileSync(file);
+    expect(content.equals(Buffer.from(original))).toBe(true);
+    return content.toString('utf8');
+  }
+
+  async function dispatchTick(fixture: TickFixture, exceedsCodexTokens = false) {
+    const { passed, total = 329, turns = 80 } = fixture;
     const run = realTick(fixture);
     const original: string = JSON.parse(run.stdout).reason;
     expect(original).toContain(`(${passed}/${total} proven)`);
     expect(original).toContain('Criteria omitted: ');
     if (passed < total) expect(original).not.toContain('Criteria omitted: 0 ');
     const holds = original.split('\n').filter((line) => /\b(?:STOP|HOLD)\b/.test(line));
+    const holdText = holds.join('\n');
     const reasons: string[] = [];
     for (const provider of STOP_DISPATCH_PROVIDERS) {
       const d = deps(run);
-      const hooks = { ...d.deps, provider };
+      const hooks = { ...d.deps, provider, stateDir: join(stateDir, 'hook state', provider) };
       const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
       const reason: string =
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
-      expect(reason).toContain('Budget: turns 23/80');
+      expect(reason).toContain(`Budget: turns 23/${turns}`);
       expect(reason).toContain(`${passed}/${total} proven`);
       expect(reason).toContain('cleo-goal status --json');
-      expect(reason.endsWith('</goal_status>')).toBe(true);
-      const lines = reason.split('\n');
-      for (const hold of holds) expect(lines, provider).toContain(hold);
-      if (holds.join('\n').length <= MAX_REASON_CHARS)
+      const external =
+        provider === 'codex' &&
+        (Buffer.byteLength(holdText) > MAX_REASON_CHARS || exceedsCodexTokens);
+      const omitted = /Omitted: .*(?:Instructions|Plan|Last progress|HOST VERDICT)/.test(reason);
+      const saved = external || omitted ? readFullGoal(reason, original) : '';
+      if (external) {
+        expect(reply.decision).toBe('block');
+        expect(reason).toContain('STOP');
+        expect(reason).toMatch(/\bS2\b/);
+        expect(reason).not.toContain(fixture.note.slice(0, 100));
+      } else {
+        const inline = reason.replace(/^Full goal text: .+$/m, '').trimEnd();
+        expect(inline.endsWith('</goal_status>')).toBe(true);
+      }
+      for (const hold of holds) {
+        if (external && Buffer.byteLength(hold) > MAX_REASON_CHARS) {
+          expect(saved.split('\n'), provider).toContain(hold);
+          expect(reason).toMatch(/Omitted STOP\/HOLD lines: [1-9]/);
+        } else {
+          expect(reason.split('\n'), provider).toContain(hold);
+        }
+      }
+      if (external || holdText.length <= MAX_REASON_CHARS)
         expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
       reasons.push(reason);
       d.runTick.mockResolvedValueOnce({ started: true, status: null, stdout: '' });
@@ -223,6 +269,7 @@ describe('long goal continuations (T15711)', () => {
   ])('dispatches the real clipped tick with $passed/329 proven', async ({ passed, note }) => {
     const { reasons } = await dispatchTick({ passed, note });
     for (const reason of reasons) {
+      expect(reason).not.toContain('Full goal text:');
       expect(reason).toContain('Plan: S1 done · S2 active');
       expect(reason).toContain(
         'HOST VERDICT (turn 22):\n  Review required\n  STOP. Fix the build.',
@@ -273,6 +320,157 @@ describe('long goal continuations (T15711)', () => {
     expect(holds).toHaveLength(3);
   });
 
+  it('saves a dense STOP that fits the character cap but exceeds the Codex token cap', async () => {
+    // 2486 UTF-16 units, 6206 UTF-8 bytes and 4962 o200k_base tokens in the note alone.
+    const note = 'STOP. ' + '🧭鏡䷇'.repeat(620);
+    const { original, holds } = await dispatchTick({ passed: 131, note });
+    expect(original.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+    expect(holds).toContain(`Last progress (turn 22): ${note}`);
+  });
+
+  it.each([
+    23, 80,
+  ])('keeps instructions and short holds inline above the Codex token limit (budget %i)', async (turns) => {
+    const { original, reasons, holds } = await dispatchTick(
+      {
+        passed: 131,
+        turns,
+        note: '🧭鏡䷇'.repeat(620),
+        blocker: 'HOLD. Await release.'.padEnd(100, 'b'),
+      },
+      true,
+    );
+    expect(holds).toHaveLength(2);
+    const instructions = original.split('\n')[1]!;
+    if (turns === 23) expect(instructions).toContain('Do not start new substantive work');
+    for (const reason of reasons) {
+      expect(reason).not.toContain('Omitted STOP/HOLD lines');
+      expect(reason.split('\n')).toContain(instructions);
+      expect(reason).not.toMatch(/Omitted: .*Instructions/);
+      for (const hold of holds) expect(reason.split('\n')).toContain(hold);
+    }
+    expect(reasons[STOP_DISPATCH_PROVIDERS.indexOf('codex')]).toContain('Full goal text:');
+  });
+
+  it.each([3550, 3600, 3650])('preserves wrap-up next to a %i-character STOP', async (length) => {
+    const run = realTick({ passed: 131, turns: 23, note: 'STOP. '.padEnd(length, 'x') });
+    const original: string = JSON.parse(run.stdout).reason;
+    const wrap = original.split('\n')[1]!;
+    expect(wrap).toContain('Do not start new substantive work');
+    for (const provider of STOP_DISPATCH_PROVIDERS) {
+      const d = deps(run);
+      const reply = JSON.parse((await stopDispatch(STOP, {}, { ...d.deps, provider })).stdout);
+      const reason: string =
+        provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+      expect(reason).toContain('  STOP. Fix the build.');
+      expect(reason).toContain('Reported blocker "review" ×1: STOP. No release.');
+      if (provider === 'codex') expect(reason.split('\n')).toContain(wrap);
+      if (!reason.includes(wrap)) expect(readFullGoal(reason, original)).toContain(wrap);
+    }
+  });
+
+  it('counts the actual Codex message when only the recovery path crosses 2200 bytes', async () => {
+    const run = realTick({
+      passed: 131,
+      turns: 23,
+      note: 'pending '.repeat(700),
+      blocker: 'STOP. Await review.'.padEnd(1450, 'x'),
+    });
+    const original: string = JSON.parse(run.stdout).reason;
+    const parsed = parseTick(run, 'codex');
+    if (parsed.kind !== 'block') throw new Error('Expected a continuation');
+    expect(Buffer.byteLength(JSON.parse(parsed.answer).reason)).toBeLessThanOrEqual(2200);
+    const d = deps(run);
+    const hooks = {
+      ...d.deps,
+      provider: 'codex' as const,
+      stateDir: join(stateDir, 'nested-'.repeat(30)),
+    };
+    const reason: string = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout).reason;
+    expect(Buffer.byteLength(reason)).toBeGreaterThan(2200);
+    expect(reason.split('\n')).toContain(original.split('\n')[1]);
+    expect(reason).toContain('Plan: S1 done · S2 active');
+    expect(reason).toContain('HOST VERDICT (turn 22):');
+    readFullGoal(reason, original);
+  });
+
+  it.each([
+    { kind: 'STOP', size: 3600 },
+    { kind: 'HOLD', size: 6000 },
+  ])('keeps the wrap-up and protects a $size-character $kind when the recovery write fails', async ({
+    kind,
+    size,
+  }) => {
+    const note = (kind + '. ').padEnd(size, 'x');
+    const run = realTick({ passed: 131, turns: 23, note });
+    const wrap = JSON.parse(run.stdout).reason.split('\n')[1];
+    expect(wrap).toContain('Do not start new substantive work');
+    const file = join(stateDir, 'blocked');
+    writeFileSync(file, 'existing data');
+    for (const provider of STOP_DISPATCH_PROVIDERS) {
+      const d = deps(run);
+      const hooks = { ...d.deps, provider, stateDir: file };
+      const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
+      const reason: string =
+        provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+      expect(reason).toContain('could not be saved');
+      expect(reason.split('\n')).toContain(wrap);
+      if (provider === 'codex') {
+        expect(reason).toContain('Omitted STOP/HOLD lines: 1.');
+        expect(reason).not.toContain('x'.repeat(100));
+        expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+      } else {
+        expect(reason.split('\n')).toContain(`Last progress (turn 22): ${note}`);
+        expect(reason).not.toContain('Omitted STOP/HOLD lines');
+      }
+      expect(reason).toContain('  STOP. Fix the build.');
+      expect(reason).toContain('STOP. No release.');
+      expect(reason).not.toContain('Full goal text:');
+      expect(reason).not.toMatch(/Omitted: .*Instructions/);
+      expect(d.askEnforce).not.toHaveBeenCalled();
+    }
+    expect(readFileSync(file, 'utf8')).toBe('existing data');
+  });
+
+  it('names instructions too dense to restore and preserves the complete tick', async () => {
+    const instructions = '🧭鏡䷇'.repeat(620);
+    const original = [header, instructions, 'Budget: turns 23/80', 'Criteria: · C1', tail].join(
+      '\n',
+    );
+    const d = deps(block(original));
+    const reason: string = JSON.parse(
+      (await stopDispatch(STOP, {}, { ...d.deps, provider: 'codex' })).stdout,
+    ).reason;
+    expect(reason).toContain('Omitted: Instructions.');
+    expect(reason).toContain('STOP. Await review.');
+    expect(reason).not.toContain('🧭');
+    readFullGoal(reason, original);
+  });
+
+  it.each(
+    STOP_DISPATCH_PROVIDERS,
+  )('saves omitted instructions without a plan and expires them on %s', async (provider) => {
+    const original = [
+      header,
+      'Do not start new substantive work.',
+      'Budget: turns 23/23',
+      'Criteria: · C1',
+      'Last progress (turn 22): STOP. ' + 'x'.repeat(6000),
+      '</goal_status>',
+    ].join('\n');
+    const d = deps(block(original));
+    const reply = JSON.parse((await stopDispatch(STOP, {}, { ...d.deps, provider })).stdout);
+    const reason =
+      provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+    readFullGoal(reason, original);
+    const root = join(stateDir, 'goals');
+    expect(sweepScratch({ root }).kept).toBe(1);
+    expect(
+      sweepScratch({ root, now: Date.now() + SCRATCH_ORPHAN_GRACE_MS + 1 }).removed,
+    ).toHaveLength(1);
+    expect(readdirSync(root)).toEqual([]);
+  });
+
   it('shortens a 150-step plan before the verdict or any of four distinct holds', async () => {
     const { original, reasons, holds } = await dispatchTick({
       passed: 200,
@@ -297,17 +495,67 @@ describe('long goal continuations (T15711)', () => {
 
   it('retains the entire progress line when only its final word is STOP', async () => {
     const note = 'deploy '.repeat(800) + 'STOP.';
-    const { reasons } = await dispatchTick({ passed: 131, note });
-    for (const reason of reasons) expect(reason).toContain(`Last progress (turn 22): ${note}`);
+    const { holds } = await dispatchTick({ passed: 131, note });
+    expect(holds).toContain(`Last progress (turn 22): ${note}`);
   });
 
-  it('omits oversized progress without a hold instead of issuing a partial action', async () => {
-    const { reasons } = await dispatchTick({ passed: 131, note: 'deploy '.repeat(800) + 'now.' });
+  it.each([80, 23])('restores instructions after saving progress (budget %i)', async (turns) => {
+    const { original, reasons } = await dispatchTick({
+      passed: 131,
+      note: 'deploy '.repeat(800) + 'now.',
+      turns,
+    });
+    const instructions = original.split('\n')[1]!;
+    if (turns === 23) expect(instructions).toContain('Do not start new substantive work');
     for (const reason of reasons) {
       expect(reason).not.toContain('deploy');
       expect(reason).toMatch(/Omitted: .*Last progress/);
       expect(reason).toContain('Plan: S1 done · S2 active');
+      expect(reason.split('\n')).toContain(instructions);
+      expect(reason).not.toMatch(/Omitted: .*Instructions/);
     }
+  });
+
+  it.each(['now.', 'STOP.'])('blocks if progress ending in %s cannot be saved', async (ending) => {
+    const run = realTick({ passed: 131, note: 'deploy '.repeat(800) + ending });
+    const file = join(stateDir, 'not a directory');
+    writeFileSync(file, 'existing data');
+    for (const provider of STOP_DISPATCH_PROVIDERS) {
+      // Only Codex needs the file to carry the oversized STOP itself.
+      if (ending === 'STOP.' && provider !== 'codex') continue;
+      const d = deps(run);
+      const hooks = { ...d.deps, provider, stateDir: file };
+      const reply = JSON.parse((await stopDispatch(STOP, {}, hooks)).stdout);
+      const reason: string =
+        provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
+      if (provider === 'kimi') expect(reply.hookSpecificOutput.permissionDecision).toBe('deny');
+      else expect(reply.decision).toBe('block');
+      expect(reason).toContain('STOP');
+      expect(reason).toMatch(/failed|could not|cannot|unable|unavailable|not saved/i);
+      expect(reason).not.toContain('Full goal text:');
+      expect(reason).not.toContain('deploy');
+      expect(reason).not.toContain('Continue the goal');
+      expect(reason).toContain('Omitted: Instructions.');
+      expect(d.askEnforce).not.toHaveBeenCalled();
+    }
+    expect(readFileSync(file, 'utf8')).toBe('existing data');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a linked full-text destination', async () => {
+    const target = join(stateDir, 'existing');
+    writeFileSync(target, 'unchanged');
+    mkdirSync(join(stateDir, 'goals'));
+    symlinkSync(target, join(stateDir, 'goals', 'goal-2a63e611a001.txt'));
+    const d = deps(
+      block(
+        `${header}\nCriteria: · C1\nLast progress (turn 22): ${'read '.repeat(900)}\n</goal_status>`,
+      ),
+    );
+    const reply = JSON.parse((await stopDispatch(STOP, {}, d.deps)).stdout);
+    expect(reply.decision).toBe('block');
+    expect(reply.reason).toContain('not saved');
+    expect(reply.reason).not.toContain('Full goal text:');
+    expect(readFileSync(target, 'utf8')).toBe('unchanged');
   });
 
   it('warns on the legacy hard clip without guessing a tail or caching prefix counts', () => {
@@ -540,6 +788,7 @@ describe('stopDispatch (T13796)', () => {
     });
     await stopDispatch(STOP, {}, d.deps);
     const [name] = readdirSync(stateDir);
+    expect(readdirSync(stateDir)).toEqual([name]);
     const cached = readFileSync(join(stateDir, name!), 'utf8');
     expect(cached).toEqual('run 2a63e611a001, turn 23, 2/5 proven, active stage S2');
     const interrupted = await stopDispatch(STOP, {}, d.deps);
@@ -839,11 +1088,12 @@ describe('stopDispatch (T13796)', () => {
     expect(r.stdout).not.toContain('pwned');
   });
 
-  it('the actual Kimi Stop entry identifies its provider to the tick', async () => {
+  it.each(['.cleo', '.opencode'])('Kimi Stop ticks %s/goals with its provider', async (dir) => {
     const { runHookCli } = await import('../hook-entry.js');
-    mkdirSync(join(stateDir, '.opencode', 'goals'), { recursive: true });
+    mkdirSync(join(stateDir, dir, 'goals'), { recursive: true });
     const io = {
       env: {
+        CLEO_AGENT_ROLE: 'worker',
         CLEO_ASK_ENFORCE: 'off',
         CLEO_GOAL_TICK_COMMAND: `printf '{"decision":"block","reason":"%s"}' "$CLEO_HOOK_PROVIDER"`,
       },
@@ -1048,6 +1298,136 @@ describe('stopDispatch (T13796)', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('finds the canonical store or override from a package without crossing the project root', async () => {
+    mkdirSync(join(stateDir, '.cleo', 'goals'), { recursive: true });
+    const repo = join(stateDir, 'repo');
+    const cwd = join(repo, 'packages', 'app');
+    mkdirSync(cwd, { recursive: true });
+    const input = JSON.stringify({ cwd });
+    mkdirSync(join(repo, '.git'));
+    expect(hasGoalWorkspace(input, {})).toBe(false);
+    mkdirSync(join(repo, '.cleo'));
+    const env = { CLEO_AGENT_ROLE: 'worker', CLEO_ASK_ENFORCE: 'off' };
+    const codex = processStopDispatchDeps('codex', env);
+    vi.mocked(spawn).mockClear();
+    expect(codex.hasGoalWorkspace(input)).toBe(false);
+    expect(await stopDispatch(input, env, codex)).toEqual({ stdout: '' });
+    expect(spawn).not.toHaveBeenCalled();
+
+    writeFileSync(join(repo, '.cleo', 'goal-store.json'), JSON.stringify({ goalsDir: 'custom' }));
+    expect(codex.hasGoalWorkspace(input)).toBe(true);
+    rmSync(join(repo, '.cleo', 'goal-store.json'));
+    mkdirSync(join(repo, '.cleo', 'goals'));
+    expect(codex.hasGoalWorkspace(input)).toBe(true);
+  });
+
+  it.each([
+    'claude-code',
+    'kimi',
+  ] as const)('%s: the global ~/.cleo is not a project, so a Stop below home runs no tick', async (provider) => {
+    const home = join(stateDir, 'home');
+    const cwd = join(home, 'plain');
+    mkdirSync(join(home, '.cleo', 'goals'), { recursive: true });
+    mkdirSync(join(home, '.opencode', 'goals'), { recursive: true });
+    mkdirSync(cwd);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    try {
+      const env = {
+        CLEO_AGENT_ROLE: 'worker',
+        CLEO_ASK_ENFORCE: 'off',
+        CLEO_GOAL_TICK_COMMAND: 'exit 0',
+      };
+      const real = processStopDispatchDeps(provider, env);
+      const runTick = vi.fn(real.runTick);
+      for (const dir of [cwd, home]) {
+        const input = JSON.stringify({ session_id: 's', cwd: dir });
+        expect(await stopDispatch(input, env, { ...real, stateDir, runTick })).toEqual({
+          stdout: '',
+        });
+      }
+      expect(runTick).not.toHaveBeenCalled();
+      // A project below home still ticks.
+      mkdirSync(join(cwd, '.cleo', 'goals'), { recursive: true });
+      const input = JSON.stringify({ session_id: 's', cwd });
+      await stopDispatch(input, env, { ...real, stateDir, runTick });
+      expect(runTick).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    'in-process',
+    'spawned',
+  ] as const)("a Stop from a monorepo package advances the root goal's turn (%s tick)", async (mode) => {
+    const repo = join(stateDir, 'repo');
+    const cwd = join(repo, 'packages', 'app');
+    const goal = join(repo, '.cleo', 'goals', 'ship-a');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(goal, { recursive: true });
+    writeFileSync(join(repo, '.gitignore'), '*\n');
+    writeFileSync(
+      join(goal, 'goal.yaml'),
+      [
+        'schema: goal/v1',
+        'id: ship-a',
+        'title: Ship A',
+        'intent: {verbatim: Ship A}',
+        'outcome: done.txt exists',
+        'non_goals: [anything else]',
+        'criteria:',
+        '  - {id: C1, statement: s, essential: true, check: {kind: command, run: "test -f done.txt"}}',
+        '',
+      ].join('\n'),
+    );
+    // The real runtime; without its exports map it can only be spawned.
+    const core = createRequire(new URL('../../../../core/package.json', import.meta.url));
+    const dist = dirname(core.resolve('@cleocode/goal/status'));
+    const pkg = join(stateDir, 'node_modules', '@cleocode', 'goal');
+    const bin = join(stateDir, 'bin');
+    mkdirSync(join(pkg, 'dist'), { recursive: true });
+    mkdirSync(bin);
+    const manifest = JSON.parse(readFileSync(join(dist, '..', 'package.json'), 'utf8'));
+    if (mode === 'spawned') delete manifest.exports;
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify(manifest));
+    for (const file of ['status.js', 'tick.js', 'cli.js']) {
+      copyFileSync(join(dist, file), join(pkg, 'dist', file));
+    }
+    const cli = join(pkg, 'dist', 'cli.js');
+    chmodSync(cli, 0o755);
+    symlinkSync(cli, join(bin, 'cleo-goal'));
+    vi.stubEnv('PATH', [bin, process.env.PATH].join(delimiter));
+    vi.stubEnv('XDG_DATA_HOME', join(stateDir, 'data'));
+    // The harness runs the hook in the package, not at the project root.
+    const processCwd = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    try {
+      const run = (file: string, args: string[]) =>
+        execFileSync(file, args, {
+          cwd: repo,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, [GOAL_TICK_PROVIDER_ENV]: 'claude-code' },
+        });
+      run('git', ['init', '-q']);
+      const author = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+      run('git', [...author, 'commit', '--allow-empty', '-qm', 'x']);
+      run(process.execPath, [cli, 'start', 'ship-a', '--session', 's1', '--json']);
+      const turn = (): number => JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).turn;
+      const before = turn();
+      const env = { CLEO_AGENT_ROLE: 'worker', CLEO_ASK_ENFORCE: 'off' };
+      const real = processStopDispatchDeps('claude-code', env);
+      const runTick = vi.fn(real.runTick);
+      const input = JSON.stringify({ session_id: 's1', stop_hook_active: false, cwd });
+      const { stdout } = await stopDispatch(input, env, { ...real, stateDir, runTick });
+      expect(JSON.parse(stdout)).toMatchObject({ decision: 'block' });
+      expect(turn()).toBe(before + 1);
+      expect(runTick).toHaveBeenCalledTimes(mode === 'spawned' ? 1 : 0);
+    } finally {
+      processCwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  }, 45_000);
 
   it('ticks the resolved CLEO Goal bin (cleo-goal, then ocg); no bin means no tick', async () => {
     const found = deps({ started: true, status: 0, stdout: '' });
