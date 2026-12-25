@@ -33,6 +33,7 @@ import {
   addLeadDirective,
   captureSessionHolds,
   DIRECTIVE_BUDGET_BYTES,
+  fitDirectives,
   listLeadDirectives,
   readResumeDirectives,
   replaceLeadDirective,
@@ -547,6 +548,41 @@ describe('automatic task-note holds (T15688)', () => {
     expect(board.directives?.current.map((row) => row.text)).toEqual([rule, stop]);
     expect(board.directives?.taskHolds?.omitted).toBe(0);
     expect(board.directives).not.toHaveProperty('omitted');
+  });
+
+  it('shares exact text across task and session holds only after removing IDs', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T2', {
+      notesJson: JSON.stringify([stamped, stamped, stamped + '!']),
+    });
+    await end('ses_identical', stop);
+    const all = await listLeadDirectives(root);
+    const compact = (holdBytes: number) => fitDirectives(all, { detail: 'text', holdBytes });
+    expect(all).toHaveLength(4);
+    expect(
+      new Set(fitDirectives(all, { detail: 'id', holdBytes: 8192 })?.current.map((row) => row.id))
+        .size,
+    ).toBe(4);
+    const shared = { text: stop, copies: 3 };
+    const budget = Buffer.byteLength(JSON.stringify([shared])) + 1;
+    expect(compact(8192)?.current).toEqual([shared, { text: stop + '!' }]);
+    expect(compact(budget)).toMatchObject({
+      current: [shared],
+      taskHolds: { captured: 3, omitted: 1 },
+      omitted: { holds: 1 },
+    });
+    expect(compact(0)).toMatchObject({
+      current: [],
+      taskHolds: { omitted: 3 },
+      omitted: { holds: 4 },
+    });
+    await retireLeadDirective(root, {
+      id: all.find((row) => row.source === 'session-end')!.id,
+      reason: 'Session cleared',
+    });
+    expect(
+      fitDirectives(await listLeadDirectives(root), { detail: 'text', holdBytes: 8192 })?.current,
+    ).toContainEqual({ text: stop, copies: 2 });
   });
 
   it('does not charge a full page of task holds against the standing rule allowance', async () => {

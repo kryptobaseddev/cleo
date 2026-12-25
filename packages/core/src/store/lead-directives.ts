@@ -221,7 +221,7 @@ export function fitDirectives(
   const rows = boardRows(all.filter(standing), detail);
   const captured = all.filter((d) => d.source === 'task-note');
   // A replay can recover years of holds. Give standing STOPs first choice, then
-  // newly written task holds, then recovered ones. Keep identity even at text detail.
+  // newly written task holds, then recovered ones.
   const notes = boardRows(
     captured.sort(
       (a, b) =>
@@ -234,17 +234,31 @@ export function fitDirectives(
   const newest = rows.toReversed();
   const holds = new Set(newest.filter((row) => isSessionHold(row.text)));
   const others = newest.filter((row) => !holds.has(row));
+  // Only anonymous previews can share text. Full records still retire independently.
+  const first = new Map<string, (typeof rows)[number]>();
+  if (detail === 'text') {
+    for (const row of [...holds, ...notes]) {
+      const copy = first.get(row.text);
+      if (copy) copy.copies = (copy.copies ?? 1) + 1;
+      else first.set(row.text, row);
+    }
+  }
   let used = 2;
-  const fitting = (from: typeof rows, limit: number) =>
-    from.filter((row) => {
+  const fitting = (from: typeof rows, limit: number, prior: typeof rows = []) => {
+    const included = new Set(prior);
+    return from.filter((row) => {
+      const original = first.get(row.text);
+      if (original && original !== row) return included.has(original);
       const cost = Buffer.byteLength(JSON.stringify(row)) + 1;
       if (used + cost > limit) return false;
       used += cost;
+      if (original) included.add(row);
       return true;
     });
+  };
   const selected = fitting([...holds], holdBytes);
   const afterStanding = used;
-  let taskHolds = fitting(notes, holdBytes);
+  let taskHolds = fitting(notes, holdBytes, selected);
   // A board with its own size check can cover every task hold and still
   // have room for rules. Charge only standing records to the rule budget.
   const taskBytes = used - afterStanding;
@@ -254,12 +268,14 @@ export function fitDirectives(
   if (taskHolds.length < notes.length && others.length && !rules.length) {
     used = afterStanding;
     rules = fitting(others, used + Math.min(DIRECTIVE_BUDGET_BYTES, (holdBytes - used) / 3));
-    taskHolds = fitting(notes, holdBytes);
+    taskHolds = fitting(notes, holdBytes, selected);
   }
   const shown = new Set([...selected, ...rules]);
   const omitted = notes.length - taskHolds.length;
   return {
-    current: [...rows.filter((row) => shown.has(row)), ...taskHolds],
+    current: [...rows.filter((row) => shown.has(row)), ...taskHolds].filter(
+      (row) => !first.has(row.text) || first.get(row.text) === row,
+    ),
     ...((captured.length || unreadable) && {
       taskHolds: {
         captured: captured.length,
