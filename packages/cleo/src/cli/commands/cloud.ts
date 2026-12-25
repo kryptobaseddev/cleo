@@ -71,7 +71,7 @@ const statusSubCommand = defineCommand({
   meta: {
     name: 'status',
     description:
-      'Verify this machine against Cleo Nexus in one call: device, credential, project link, replica and stream. Returns { verdict, summary, local, remote, warnings }; verdict is ok, attention, not-linked, not-registered or not-signed-in. Reads only (GET; never binds a replica), except that getting the credential may upgrade a 9.24 session (E1) and retry unsettled logouts (E9/E10).',
+      'Verify this machine against Cleo Nexus in one call: device, credential, project link, replica and stream. Read connectionVerdict for connectivity and summary.recovery for each store. A local project needs sync and checkpoint evidence for verdict ok. Restore still requires verification. Reads only (GET; never binds a replica), except that getting the credential may upgrade a 9.24 session (E1) and retry unsettled logouts (E9/E10).',
   },
   args: {
     project: {

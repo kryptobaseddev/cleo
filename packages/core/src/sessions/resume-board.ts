@@ -832,7 +832,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ) {
-  const { board, live, age: saved } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
+  const { board, live, cloud, age: saved } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
   // T15773: only explain references visible on this page. A diagnostic may
   // spend spare bytes, never displace a hold, job, crash receipt or cursor.
   // Reserve 144 bytes for the refresh cursor the dispatcher may still add.
@@ -857,7 +857,7 @@ export async function readResumeLead(
     };
     return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
   };
-  const finish = async (page: Parameters<typeof explain>[0]) => {
+  const withChecks = async (page: Parameters<typeof explain>[0]) => {
     const result = await explain(page);
     if (live?.ci && result.prCheck.state === 'live') {
       // The dispatcher adds at least 114 bytes for refreshCursor and leaves 24
@@ -882,6 +882,12 @@ export async function readResumeLead(
       if (Buffer.byteLength(JSON.stringify(terse)) <= ceiling) return terse;
     }
     return result;
+  };
+  const finish = async (page: Parameters<typeof explain>[0]) => {
+    const result = await withChecks(page);
+    if (!cloud) return result;
+    const expanded = { ...result, cloud };
+    return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : result;
   };
   if (!saved) return finish(board);
   const { recovery, ...age } = saved;
@@ -1165,6 +1171,7 @@ async function readLeadBoard(
     board: withChildReports(),
     reviewChildTasks: reports?.reviewChildTasks,
     anchors: input.a,
+    cloud: input.cloud,
     governed: governed?.summary,
     plain,
     pages: input.pages,
@@ -1394,7 +1401,7 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
   const lead = continuation ? pages.get(continuation) : undefined;
   const target = prs ? leadActionNumber(lead?.checkpoint ?? lead?.note) : undefined;
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found);
-  const [observation, live] = await Promise.all([
+  const [observation, live, cloud] = await Promise.all([
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
     prs
       ? readLeadPrHeads(
@@ -1405,6 +1412,9 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
           bindings.heads.size ? (found.savedAt ?? bindings.checkpoint?.at) : undefined,
         )
       : undefined,
+    import('../cloud/project-sync-receipt.js')
+      .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
+      .catch(() => 'Project sync unknown. Check cleo cloud status.'),
   ]);
   return {
     projectRoot,
@@ -1415,6 +1425,7 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
     target,
     observation,
     live,
+    cloud,
     ...checkpointEvidence(bindings, live),
     open: stateCounts(
       db
@@ -1853,6 +1864,7 @@ async function projectLeadSnapshot(
     const snapshot = JSON.stringify([
       a.sha256,
       live,
+      ...(input.cloud ? [input.cloud] : []),
       visible.map((r) => r.task?.status),
       ...(queueReference ? [notes.get(continuation)] : []),
       { ...projected, incumbent: role },
@@ -2628,7 +2640,7 @@ export async function computeLeadContinuity(
   }
   const read = await readLeadBoard(projectRoot, false, prs, false);
   const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
-  if (!view || (!read.governed && !read.reviewChildTasks)) return view;
+  if (!view || (!read.governed && !read.reviewChildTasks && !read.cloud)) return view;
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
   let expanded = {
@@ -2668,6 +2680,15 @@ export async function computeLeadContinuity(
       cursor: null,
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
+  // Only spend spare bytes on local sync evidence after fitting worker reports and holds.
+  if (read.cloud) {
+    const withCloud = { ...expanded, cloud: read.cloud };
+    const size = Buffer.byteLength(JSON.stringify(withCloud));
+    if (size + 48 <= 8192) {
+      expanded = withCloud;
+      bytes = size;
+    }
+  }
   return {
     ...expanded,
     budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },

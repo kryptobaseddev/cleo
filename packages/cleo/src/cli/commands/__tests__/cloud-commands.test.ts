@@ -432,7 +432,8 @@ describe('retired replica labels (T13109)', () => {
 
   it("status names this store's retired replicas and their successors", () => {
     const line = cloudStatusSummary({
-      verdict: 'ok',
+      verdict: 'attention',
+      connectionVerdict: 'ok',
       summary: {
         signedIn: true,
         registered: true,
@@ -440,6 +441,10 @@ describe('retired replica labels (T13109)', () => {
         linked: true,
         replicaAttached: true,
         replicationReady: { project: false, global: true },
+        recovery: {
+          project: { state: 'blocked', headSeq: 3, lastSyncAt: null },
+          global: { state: 'no-confirmed-sync', headSeq: 0, lastSyncAt: null },
+        },
         replicationReasons: { project: ['home-mismatch'], global: [] },
         devices: 2,
         lastPresenceAt: null,
@@ -468,6 +473,8 @@ describe('retired replica labels (T13109)', () => {
       remote: null,
       warnings: [],
     });
+    expect(line).toContain('connection ok');
+    expect(line).toContain('project recovery blocked');
     expect(line).toContain('Replication not ready for project');
     expect(line).toContain('retired here: r-2 retired → r-3; r-1 retired → r-2');
     expect(line).toContain(
@@ -478,7 +485,8 @@ describe('retired replica labels (T13109)', () => {
   it('status lists the devices holding the project with this machine and presence (T13290)', () => {
     const fresh = new Date(Date.now() - 3_600_000).toISOString();
     const line = cloudStatusSummary({
-      verdict: 'ok',
+      verdict: 'attention',
+      connectionVerdict: 'ok',
       summary: {
         signedIn: true,
         registered: true,
@@ -486,6 +494,10 @@ describe('retired replica labels (T13109)', () => {
         linked: true,
         replicaAttached: true,
         replicationReady: { project: true, global: true },
+        recovery: {
+          project: { state: 'no-confirmed-sync', headSeq: 3, lastSyncAt: null },
+          global: { state: 'no-confirmed-sync', headSeq: 0, lastSyncAt: null },
+        },
         replicationReasons: { project: [], global: [] },
         devices: 2,
         lastPresenceAt: null,

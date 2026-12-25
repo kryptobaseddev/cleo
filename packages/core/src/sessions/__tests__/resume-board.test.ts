@@ -1380,6 +1380,30 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15666 surfaces project sync locally without dropping holds or exceeding either budget', async () => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const line = 'Sync disabled. Last project transfer unknown. Check cleo cloud status.';
+      const spy = vi.spyOn(local, 'projectSyncHint').mockResolvedValue(line);
+      try {
+        const first = await read();
+        expect(first).toMatchObject({cloud: line});
+        const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(view?.cloud).toBe(line);
+        expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(view!.budget.limitBytes);
+        spy.mockResolvedValue(undefined);
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        note('T9003', 'STOP keep current lead');
+        spy.mockResolvedValue(line.repeat(200));
+        const full = await read();
+        expect(JSON.stringify(full)).toContain('STOP keep current lead');
+        expect(full).not.toHaveProperty('cloud');
+        expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
       const local = await import('../resume-governed.js');
       const { computeLeadContinuity } = await import('../resume-board.js');
