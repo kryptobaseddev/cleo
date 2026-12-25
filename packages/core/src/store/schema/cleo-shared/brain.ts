@@ -611,6 +611,8 @@ export const brainObservations = sqliteTable(
     validatedAt: text('validated_at'),
     /** JSON provenance chain (TEXT per JSON audit). */
     provenanceChain: text('provenance_chain'),
+    /** Immediate replacement in this store. Null for plain retirement or unknown lineage. */
+    supersededBy: text('superseded_by'),
     /**
      * Caller-supplied stable idempotency key (§7 Pattern A · highest leverage);
      * NULL for legacy / non-agent observations. `cleo memory observe` retries and

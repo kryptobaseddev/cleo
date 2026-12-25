@@ -865,9 +865,33 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ) {
-  const { board } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
+  const { board, live } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
   const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow()));
-  if (!saved) return board;
+  // T15773: only explain references visible on this page. A diagnostic may
+  // spend spare bytes, never displace a hold, job, crash receipt or cursor.
+  // Reserve 144 bytes for the refresh cursor the dispatcher may still add.
+  const limit =
+    leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    ) - 144;
+  const explain = async (page: typeof board & { checkpointAge?: ResumeLeadCheckpointAge }) => {
+    if (page.handoff.success || !live || page.prCheck.state !== 'live') return page;
+    const first = page.roots[0];
+    const note = first?.history?.historicalCheckpoint ?? first?.note;
+    if (!note || first?.id !== page.continuation) return page;
+    const { parseLeadCheckpointNote, leadPrMismatch } = await import('./resume-lead.js');
+    const action = parseLeadCheckpointNote(note)?.leadHandoff;
+    if (!action || action.sourceTaskIds[0] !== page.continuation) return page;
+    const hint = leadPrMismatch(action, live.nodes);
+    if (!hint) return page;
+    const { error } = page.handoff;
+    const expanded = {
+      ...page,
+      handoff: { ...page.handoff, error: { ...error, message: error.message + ' ' + hint } },
+    };
+    return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
+  };
+  if (!saved) return explain(board);
   const { recovery, ...age } = saved;
   let checkpointAge: ResumeLeadCheckpointAge = saved;
   if ('intent' in recovery && recovery.intent && 'savedNextAction' in recovery.intent) {
@@ -882,20 +906,21 @@ export async function readResumeLead(
           : null;
     if (shownAt) checkpointAge = { ...age, recovery: { ...recovery, intent: { shownAt } } };
   }
-  // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
-  const limit =
-    leadByteLimit(
-      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
-    ) - 144;
   const pointer = { ...age, recovery: { read: recovery.read } };
   // An action under a STOP or HOLD, shown or not, is never followed, so the preview omits it.
   const held = board.handoffState === 'held' || board.handoffState === 'partial';
   for (const entry of held ? [pointer] : [checkpointAge, pointer]) {
     const placed = { ...board, checkpointAge: entry };
-    if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
+    if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return explain(placed);
   }
-  return board;
+  return explain(board);
 }
+
+const workerLookup = {
+  cli: 'cleo session board --workers',
+  mcp: 'cleo_session_board',
+  params: { workers: true },
+} as const;
 
 /** The passive lead view with the uncut sources behind it, for a caller that fits them itself. */
 async function readLeadBoard(
@@ -910,13 +935,19 @@ async function readLeadBoard(
     '../store/lead-directives.js'
   );
   // One registry read, so the jobs a caller shows are the ones the cursor covers.
-  const [input, all, holds, { harnessJobs: jobs }] = await Promise.all([
+  const [{ listBackgroundJobs, registeredJobRecovery }, { readGovernedRuns }] = await Promise.all([
+    import('./background-jobs.js'),
+    import('./resume-governed.js'),
+  ]);
+  const registry = listBackgroundJobs(projectRoot);
+  const [input, all, holds, { harnessJobs: jobs }, governed] = await Promise.all([
     leadInputs(projectRoot, mbx, prs),
     listLeadDirectives(projectRoot),
     readRecordedHolds(projectRoot)
       .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
       .catch(() => null),
-    readRegisteredJobs(projectRoot, [], Number.MAX_SAFE_INTEGER),
+    registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
+    readGovernedRuns(projectRoot, registry),
   ]);
   const render = async (directives?: ResumeDirectives, lean = false) => {
     // Fit the complete set of holds before spending any bytes on an optional
@@ -1054,8 +1085,34 @@ async function readLeadBoard(
       mcp: undefined,
     };
   }
+  // Never trade a STOP, note, PR head or job for a count. Rechecks
+  // cover the actual attempts even when only the count is shown.
+  const settled = await withRegisteredJobs();
+  function withRuns() {
+    if (!governed) return settled;
+    const recheckCursor =
+      governed.reusable && settled.recheckCursor
+        ? 'lead.' +
+          hash('sha256', JSON.stringify([settled.recheckCursor, governed.digest]), 'base64url')
+        : null;
+    const limit = leadByteLimit(
+      settled.incumbent.state === 'live' ? settled.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    const expanded = {
+      ...settled,
+      governed: governed.summary,
+      localOrca: workerLookup,
+      recheckCursor,
+    };
+    if (Buffer.byteLength(JSON.stringify(expanded)) <= limit) return expanded;
+    const terse = { ...expanded, guidance: undefined };
+    if (Buffer.byteLength(JSON.stringify(terse)) <= limit) return terse;
+    // Omitted evidence cannot authorize an unchanged response.
+    return { ...settled, recheckCursor: null };
+  }
   return {
-    board: await withRegisteredJobs(),
+    board: withRuns(),
+    governed: governed?.summary,
     plain,
     pages: input.pages,
     live: input.live,
@@ -1746,11 +1803,7 @@ async function projectLeadSnapshot(
   const hint = <T extends object>(board: T) => {
     const expanded = {
       ...board,
-      localOrca: {
-        cli: 'cleo session board --workers',
-        mcp: 'cleo_session_board',
-        params: { workers: true },
-      },
+      localOrca: workerLookup,
     };
     return fits(expanded) ? expanded : board;
   };
@@ -2149,7 +2202,7 @@ async function leadResumeView(
   const { continuation, prCheck, handoff } = board;
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
-  const [{ fitLeadView, notesRead }, { isoOf, noteIntent }, { newestLeadHandoff }] =
+  const [{ fitLeadView, notesRead }, { isoOf, noteIntent }, { newestLeadHandoff, leadPrMismatch }] =
     await Promise.all([
       import('./resume-lead-view.js'),
       import('./resume-intent.js'),
@@ -2313,7 +2366,7 @@ async function leadResumeView(
       recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
-  return fitLeadView({
+  const view = fitLeadView({
     ...(notice && { notice }),
     savedNextAction: saved.savedNextAction,
     status: handoff.success
@@ -2387,6 +2440,20 @@ async function leadResumeView(
       board: notice ? 'cleo session board' : 'cleo resume --board',
     },
   });
+  // Match the passive board without changing which evidence fits the lead's first read.
+  if (!handoff.success && view.statusReason && !view.clipped && live && prCheck.state === 'live') {
+    const hint = leadPrMismatch(saved, live.nodes);
+    if (hint) {
+      const { budget, ...body } = view;
+      body.statusReason += ' ' + hint;
+      const expanded = {
+        ...body,
+        budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(body)) },
+      };
+      if (Buffer.byteLength(JSON.stringify(expanded)) <= budget.limitBytes) return expanded;
+    }
+  }
+  return view;
 }
 
 /**
@@ -2441,7 +2508,24 @@ export async function computeLeadContinuity(
     if (typeof result !== 'symbol') recovery = result;
   }
   const read = await readLeadBoard(projectRoot, false, prs, false);
-  return leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
+  const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
+  if (!view || !read.governed) return view;
+  // The short view always carries the worker lookup. Only add counts
+  // after fitting the original evidence and measure the final JSON.
+  const { budget, ...base } = view;
+  const workers = { ...view.workers, governed: read.governed };
+  const bytes = Buffer.byteLength(JSON.stringify({ ...base, workers }));
+  if (bytes + 48 > 8192)
+    return {
+      ...view,
+      cursor: null,
+      budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
+    };
+  return {
+    ...base,
+    workers,
+    budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
+  };
 }
 
 /** Whole-store counts and classified open counts, plus project-owned source references. */

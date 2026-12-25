@@ -1379,6 +1379,45 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
+      const local = await import('../resume-governed.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const summary = { active: 2, waiting: 1, unknown: 0, unregistered: 0, historical: 0 };
+      const observed = { summary, runs: [], digest: 'first', reusable: true };
+      const spy = vi.spyOn(local, 'readGovernedRuns').mockResolvedValue(observed);
+      try {
+        note('T9003', 'Review before acting');
+        const first = await read();
+        expect(first).toMatchObject({
+          governed: summary,
+          localOrca: {
+            cli: 'cleo session board --workers',
+            mcp: 'cleo_session_board',
+            params: { workers: true },
+          },
+        });
+        expect(first.recheckCursor).toBeTruthy();
+        expect((await read()).recheckCursor).toBe(first.recheckCursor);
+        const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(view?.workers).toMatchObject({
+          governed: summary,
+          read: 'cleo session board --workers',
+        });
+        expect(view?.cursor).toBe(first.recheckCursor);
+        spy.mockResolvedValue({ ...observed, digest: 'second' });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        spy.mockResolvedValue({ ...observed, reusable: false });
+        expect((await read()).recheckCursor).toBeNull();
+        const stop = 'STOP '.padEnd(5500, 'x');
+        note('T9003', stop);
+        const full = await read();
+        expect(full.roots[2]?.note).toBe(stop);
+        expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     describe('T15643 jobs never displace lead evidence', () => {
       const addJobs = async () => {
         const { registerBackgroundJob } = await import('../background-jobs.js');
@@ -3301,6 +3340,94 @@ describe('project anchors beyond recent sessions', () => {
             });
             expect(board.prCheck).toMatchObject({ savedQueue: 'matches' });
             expect(board.roots[1]?.note).toContain(JSON.stringify(invalid));
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15773 flags a missing watcher number on a refused legacy checkpoint without inferring its state', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          const action =
+            'Train order: #429 (watcher armed), then #430 and #431. Recheck #429. See T9003.';
+          const hint = 'No open PR matches #429.';
+          try {
+            note('T9002', 'Check all review receipts.');
+            note(
+              'T9001',
+              stamp +
+                JSON.stringify({
+                  leadHandoff: { ...saved, savedNextAction: action },
+                  queueDigest: '0'.repeat(64),
+                }),
+            );
+            const board = await live();
+            expect(board.handoff).toMatchObject({
+              success: false,
+              error: { message: expect.stringContaining(hint) },
+            });
+            expect(board.leadTransfer.authorized).toBe(false);
+            expect(board.actionPrStatus).toBe('verified-open');
+            expect(board.prCheck).toMatchObject({ state: 'live', savedQueue: 'unknown' });
+            expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view).toMatchObject({
+              status: 'unconfirmed',
+              statusReason: expect.stringContaining(hint),
+              savedNextAction: action,
+              transferAuthorized: false,
+            });
+            expect(view?.statusReason).not.toMatch(/merged|closed|#431/);
+            expect(gh).toHaveBeenCalledTimes(2);
+            expect(JSON.stringify(gh.mock.calls)).not.toContain('p429:pullRequest');
+            if (!view) throw new Error('Expected lead view');
+            const { budget, ...body } = view;
+            expect(Buffer.byteLength(JSON.stringify(body))).toBe(budget.bytes);
+            expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(budget.limitBytes);
+
+            gh.mockResolvedValueOnce(
+              listing().replace('"hasNextPage":false', '"hasNextPage":true'),
+            );
+            expect(JSON.stringify((await live()).handoff)).not.toContain(hint);
+            expect(JSON.stringify((await read()).handoff)).not.toContain(hint);
+            continuation({ savedNextAction: 'See other/repo#429 and #428' });
+            expect(JSON.stringify((await live()).handoff)).not.toContain('No open PR matches');
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15773 compares only stored revisions, bounds differences and keeps a STOP', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing('d'.repeat(40)));
+          try {
+            await link();
+            declare('');
+            await save();
+            const board = await live();
+            expect(board.handoff).toMatchObject({
+              success: false,
+              error: { message: expect.stringContaining('Head differs for #431.') },
+            });
+            expect(board.recheckCursor).toBeNull();
+            expect(board.leadTransfer.authorized).toBe(false);
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view?.statusReason).toContain('Head differs for #431.');
+            expect(view?.statusReason).not.toContain('#430');
+            note('T9003', 'STOP before any release.');
+            continuation({
+              savedNextAction: Array.from({ length: 40 }, (_, i) => '#' + (i + 1)).join(' '),
+            });
+            const held = await live();
+            expect(held.handoff.success).toBe(false);
+            const heldView = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(heldView?.statusReason).toContain('No open PR matches #1, #2, #3 (+37).');
+            expect(heldView?.statusReason).not.toContain('#4,');
+            expect(JSON.stringify(held)).toContain('STOP before any release.');
+            expect(held.leadTransfer.authorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(held))).toBeLessThanOrEqual(8192);
           } finally {
             gh.mockRestore();
           }
@@ -5322,7 +5449,12 @@ describe('project anchors beyond recent sessions', () => {
     if (!read) throw new Error('missing root note selector');
     const result = await taskShowOperation(root, read.params);
     if (!result.success) throw new Error(result.error.message);
-    expect(result.data.task.notePage).toEqual({ items: [notes[1]], total: 4, nextBeforeNote: 1 });
+    expect(result.data.task.notePage).toEqual({
+      items: [notes[1]],
+      total: 4,
+      nextBeforeNote: 1,
+      newer: { count: 2, params: { taskId: 'T9002', recentNotes: 2, beforeNote: 4 } },
+    });
     const refreshed = (await computeResumeSummary(root)).projectAnchors;
     expect(refreshed.rootNotes?.items[0]).toMatchObject({ total: 4, params: { beforeNote: 4 } });
   });
@@ -5369,6 +5501,16 @@ describe('project anchors beyond recent sessions', () => {
       items: [checkpoint],
       total: 73,
       nextBeforeNote: 70,
+      newer: { count: 2, params: { taskId, recentNotes: 2, beforeNote: 73 } },
+    });
+    const newer = result.data.task.notePage?.newer;
+    if (!newer) throw new Error('missing forward read');
+    const following = await taskShowOperation(root, newer.params);
+    if (!following.success) throw new Error(following.error.message);
+    expect(following.data.task.notePage).toEqual({
+      items: ['   ', 'Superseding update'],
+      total: 73,
+      nextBeforeNote: 71,
     });
     const refreshed = (await computeResumeSummary(root)).projectAnchors.continuation;
     expect(refreshed?.latestNote?.text).toBe('Superseding update');

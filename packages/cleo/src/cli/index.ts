@@ -574,7 +574,12 @@ async function runMainWithLafsEnvelope(
   // command's work was done.
   preloadExitPath();
 
-  async function recordCommandActivity() {
+  async function prepareCommand() {
+    // T15764 — refuse an unknown flag or a stray positional BEFORE the startup
+    // bookkeeping below: a refused `cleo cloud sync status` must write no
+    // encounter or heartbeat row and start no presence refresh or auto-sync.
+    await preflightCommand(subCommands, rawArgs);
+
     // T12354 — record this checkout in the registry path map and WAIT for it,
     // BEFORE the command runs: many commands leave through process.exit (an
     // empty `cleo list` exits 100), skipping any hook placed after them, and a
@@ -680,11 +685,7 @@ async function runMainWithLafsEnvelope(
   }
 
   await withWarningCollector(collector, async () => {
-    // T15764 — refuse an unknown flag or a stray positional BEFORE the startup
-    // bookkeeping below: a refused `cleo cloud sync status` must write no
-    // encounter or heartbeat row and start no presence refresh or auto-sync.
-    await preflightCommand(subCommands, rawArgs);
-    await recordCommandActivity();
+    await prepareCommand();
     try {
       await runCommand(cmd, { rawArgs });
     } catch (err) {
