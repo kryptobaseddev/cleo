@@ -467,8 +467,9 @@ function provesRelease(
     result['released'] === true &&
     (generation === undefined ||
       (receipt['expected_generation'] === generation && target['generation'] === generation)) &&
-    (epoch === undefined ||
-      (receipt['expected_epoch'] === epoch && result['seat_epoch'] === epoch)) &&
+    (epoch === undefined
+      ? receipt['expected_epoch'] == null && result['seat_epoch'] == null
+      : receipt['expected_epoch'] === epoch && result['seat_epoch'] === epoch) &&
     !result['co_use']
   );
 }
@@ -519,14 +520,18 @@ export function createAgentMbxClient(
     };
   };
   const call = async (args: string[], rpcCall?: MbxRpcCall): Promise<MbxOutcome<string>> => {
-    const fenced = rpcCall?.args['expected_epoch'] !== undefined;
+    const generation =
+      rpcCall?.args['expected_generation'] !== undefined ||
+      rpcCall?.args['release_for'] !== undefined;
+    const minimum = generation ? '0.5.111' : MBX_EPOCH_VERSION;
+    const fenced = generation || rpcCall?.args['expected_epoch'] !== undefined;
     if (rpcCall) {
       const rpc = await resolveRpc();
       if (rpc) {
         const capabilities = await rpc.capabilities();
         if (
           capabilities?.verbs.includes(rpcCall.verb) &&
-          (!fenced || mbxVersionAtLeast(capabilities.agentmbx, MBX_EPOCH_VERSION))
+          (!fenced || mbxVersionAtLeast(capabilities.agentmbx, minimum))
         ) {
           const keyedSend =
             rpcCall.verb === 'send' &&
@@ -576,10 +581,10 @@ export function createAgentMbxClient(
     if (fenced) {
       // Older CLIs may ignore an unknown option. Never let that become an unfenced write.
       const version = await runnerOf(runner)(['--version']);
-      if (version.exitCode !== 0 || !mbxVersionAtLeast(version.stdout, MBX_EPOCH_VERSION)) {
+      if (version.exitCode !== 0 || !mbxVersionAtLeast(version.stdout, minimum)) {
         return {
           ok: false,
-          warning: `AgentMBX ${MBX_EPOCH_VERSION}+ required for a fenced identity operation`,
+          warning: `AgentMBX ${minimum}+ required for a fenced identity operation`,
         };
       }
     }
@@ -601,7 +606,7 @@ export function createAgentMbxClient(
   };
   // An epoch belongs to a claim, never a later status read. A session can hold only
   // one name. Keep an unconfirmed or released binding closed until a new claim.
-  const seats = new Map<string, { name: string; epoch: number } | null>();
+  const seats = new Map<string, { name: string; epoch?: number } | null>();
   const seatKey = (s: Required<MbxSession>) => JSON.stringify([s.cli, s.session]);
   const invalidSeat = {
     ok: false,
@@ -804,7 +809,7 @@ export function createAgentMbxClient(
         }
         seats.set(key, { name, epoch: value.seatEpoch });
       } else if (value.name === name && value.state === 'bound') {
-        seats.delete(key); // legacy claim with no issued epoch
+        seats.set(key, { name }); // Only this client observed the legacy claim.
       }
       return { ok: true, value };
     },
@@ -824,7 +829,11 @@ export function createAgentMbxClient(
       const prior = seats.get(key);
       const epoch = expectedEpoch === undefined ? prior?.epoch : expectedEpoch;
       const name = expectedName ?? prior?.name;
-      if (prior === null || (prior && (prior.name !== name || prior.epoch !== epoch)))
+      if (
+        prior === null ||
+        (!prior && epoch === undefined) ||
+        (prior && (prior.name !== name || prior.epoch !== epoch))
+      )
         return invalidSeat;
       if (epoch !== undefined) {
         if (!isSeatEpoch(epoch) || !name || !MBX_NAME.test(name)) return invalidSeat;
@@ -868,7 +877,7 @@ export function createAgentMbxClient(
           ...(requestId ? { receiptId: requestId } : receiptIdOf(r.value)),
         };
       }
-      if (epoch !== undefined) seats.set(key, null);
+      seats.set(key, null);
       return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
     },
     async releaseReceipt(receiptId, session, expectedName, proof) {

@@ -178,7 +178,7 @@ function fakeMbx(grant: boolean): {
       return {
         ok: true,
         value:
-          lead?.mailbox === name
+          lead?.mailbox === name && (lead.mailboxProof || bindings.has(lead.providerSessionId))
             ? {
                 cli: lead.providerCli,
                 session: lead.providerSessionId,
@@ -236,7 +236,17 @@ describe('orchestrateLead (T14363)', () => {
     provider.state.events = [];
     provider.state.status = 'running';
     provider.state.pid = undefined;
-    provider.state.onSpawn = undefined;
+    const { readLeadRecord, writeLeadRecord } = await import('../lead-records.js');
+    provider.state.onSpawn = () => {
+      // Simulate a child that verified its claim during dispatch before interactive exit.
+      if (provider.state.status !== 'completed') return;
+      const lead = readLeadRecord(env.tempDir, 'T100');
+      if (lead?.mailbox)
+        writeLeadRecord(env.tempDir, {
+          ...lead,
+          mailboxProof: { generation: 'a'.repeat(64), seatEpoch: 0 },
+        });
+    };
     provider.state.leadMcp = { servers: ['cleo-lead', 'mbx'], mailbox: 'loaded' };
   });
 
@@ -396,7 +406,7 @@ describe('orchestrateLead (T14363)', () => {
       },
     });
     expect(mbx.claims).toHaveLength(0);
-    expect(mbx.releases).toHaveLength(stage === 'after-admission' ? 1 : 0);
+    expect(mbx.releases).toHaveLength(0); // Admission alone never owns a lease.
     expect(readLeadRecord(env.tempDir, 'T100')).toBeNull();
     expect((await env.accessor.loadSingleTask('T100'))?.status).toBe('pending');
   });
@@ -536,6 +546,7 @@ describe('orchestrateLead (T14363)', () => {
       providerSessionId: '0b9a1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d',
       providerCli: 'claude',
       mailbox: MAILBOX,
+      mailboxProof: { generation: 'a'.repeat(64), seatEpoch: 0 },
       tempDir,
       startedAt: new Date().toISOString(),
     });
@@ -643,6 +654,7 @@ describe('orchestrateLead (T14363)', () => {
     providerSessionId: '0b9a1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d',
     providerCli: 'claude',
     mailbox: MAILBOX,
+    mailboxProof: { generation: 'a'.repeat(64), seatEpoch: 0 },
     tempDir: null,
     startedAt: new Date().toISOString(),
   });
@@ -694,6 +706,38 @@ describe('orchestrateLead (T14363)', () => {
       },
     ]);
     expect(client.release).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    undefined,
+    null,
+    { generation: 'a'.repeat(64), seatEpoch: 0 },
+  ])('never adopts the current lease on the first reap of a dead lead (%j)', async (mailboxProof) => {
+    const { writeLeadRecord, readLeadRecord, reapDeadLeads } = await import('../lead-records.js');
+    const record = { ...deadRecord(), mailboxProof };
+    writeLeadRecord(env.tempDir, record);
+    const { client, releases } = fakeMbx(true);
+    client.holder = async () => ({
+      ok: true,
+      value: {
+        cli: record.providerCli,
+        session: record.providerSessionId,
+        releaseProof: { generation: 'b'.repeat(64), seatEpoch: 1 },
+      },
+    });
+    const rows = await reapDeadLeads(env.tempDir, {
+      mbxClient: client,
+      probe: () => ({ alive: false, startedAt: null }),
+    });
+    expect(rows).toMatchObject([
+      {
+        mailboxReleased: false,
+        recordRemoved: false,
+        mailboxWarning: expect.stringContaining('original mailbox'),
+      },
+    ]);
+    expect(readLeadRecord(env.tempDir, 'T100')?.mailboxAttempt).toBeUndefined();
+    expect(releases).toHaveLength(0);
   });
 
   it('keeps a pending release across reaping without touching a new generation of the same provider session', async () => {
@@ -871,7 +915,7 @@ describe('orchestrateLead (T14363)', () => {
     });
     expect(provider.state.seen).toHaveLength(0);
     expect(mbx.claims).toHaveLength(0);
-    expect(mbx.releases).toHaveLength(1);
+    expect(mbx.releases).toHaveLength(0);
     const { readLeadRecord } = await import('../lead-records.js');
     expect(readLeadRecord(env.tempDir, 'T100')).toBeNull();
     // Before admission (non-epic): nothing claimed.
@@ -1041,6 +1085,7 @@ describe('orchestrateLead (T14363)', () => {
     providerSessionId: '0b9a1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d',
     providerCli: 'claude',
     mailbox: MAILBOX,
+    mailboxProof: { generation: 'a'.repeat(64), seatEpoch: 0 },
     tempDir: null,
     startedAt: new Date().toISOString(),
   });
@@ -1108,9 +1153,9 @@ describe('orchestrateLead (T14363)', () => {
         error: { code: 'E_LEAD_NO_OWNER_CHANNEL', fix: expect.stringContaining('~/.claude.json') },
       });
       expect(result.success ? '' : (result.error.fix ?? '')).toContain('drop --detached');
-      // Whatever was claimed on admission is given straight back.
+      // The provider never connected to the mailbox.
       expect(mbx.claims).toHaveLength(0);
-      expect(mbx.releases).toHaveLength(1);
+      expect(mbx.releases).toHaveLength(0);
       const { readLeadRecord } = await import('../lead-records.js');
       expect(readLeadRecord(env.tempDir, 'T100')).toBeNull();
     }

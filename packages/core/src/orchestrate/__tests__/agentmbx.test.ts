@@ -220,6 +220,15 @@ describe('AgentMBX lead epochs (T15774)', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
+  it('blocks a fresh unfenced release and never treats an unrelated epoch as proof', async () => {
+    const id = '3bd70bed-407f-4f31-a039-d8bb6323f0fe';
+    const run = vi.fn(async () => output({ ...receipt(7), id }));
+    const client = createAgentMbxClient(run);
+    expect((await client.release(session, name)).ok).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+    expect((await client.releaseReceipt(id, session, name)).ok).toBe(false);
+  });
+
   it('accepts an explicit epoch in a fresh client and isolates provider sessions', async () => {
     const calls: string[][] = [];
     const client = createAgentMbxClient(async (args) => {
@@ -288,8 +297,27 @@ describe('AgentMBX lead epochs (T15774)', () => {
     });
     expect((await client.claim(name, session)).ok).toBe(true);
     expect((await client.release(session, name)).ok).toBe(true);
+    expect((await client.release(session, name)).ok).toBe(false);
     expect(calls.map((args) => args[1])).toEqual(['claim', 'release']);
     expect(calls.flat()).not.toContain('--expected-epoch');
+  });
+
+  it('requires broker generation support before either transport can release or look up a claim', async () => {
+    const run = vi.fn(async () => version);
+    const call = vi.fn();
+    const client = createAgentMbxClient(run, {
+      capabilities: async () => ({
+        agentmbx: '0.5.110',
+        verbs: ['identity.release', 'identity.list'],
+        rpc: [1],
+        rpcRevision: 1,
+      }),
+      call,
+    });
+    expect((await client.release(session, name, 0, 'a'.repeat(64))).ok).toBe(false);
+    expect((await client.holder(name, '.', 'release')).ok).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    expect(run.mock.calls).toEqual([[['--version']], [['--version']]]);
   });
 
   it('does not resend a fenced request after an uncertain RPC write', async () => {
