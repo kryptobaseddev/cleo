@@ -8,7 +8,14 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +46,7 @@ beforeEach(async () => {
     { id: 'T003', title: 'Loose', type: 'task', status: 'pending', acceptance: ['c'] },
     { id: 'T004', title: 'Childless', type: 'epic', status: 'pending' },
     { id: 'T005', title: 'Loose too', type: 'task', status: 'pending', acceptance: ['d'] },
+    { id: 'T006', title: 'Return the answer', type: 'task', status: 'pending', parentId: 'T001' },
   ]);
   resetDbState();
 });
@@ -132,6 +140,124 @@ function both(cleo: string): { inProcess: string; spawned: string } {
 it('has the built CLI in CI, so the parity below is never skipped there', () => {
   if (process.env['CI']) expect(existsSync(CLI)).toBe(true);
 });
+
+it.skipIf(!existsSync(CLI))(
+  'closes a completed typed goal with real test and QA evidence (T15833)',
+  { timeout: 120_000 },
+  () => {
+    const env = environment('bin', {});
+    mkdirSync(join(root, 'home'));
+    symlinkSync(GOAL_CLI, join(root, 'bin', 'cleo-goal'));
+    const run = (file: string, args: string[], input = '') => {
+      const child = spawnSync(file, args, {
+        cwd: root,
+        env,
+        input,
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+      expect(child.status, `${args.join(' ')}\n${child.stderr}\n${child.stdout}`).toBe(0);
+      return child.stdout.trim();
+    };
+    const cli = (...args: string[]) =>
+      JSON.parse(run(process.execPath, [CLI, ...args, '--json'])).data;
+    writeFileSync(
+      join(root, '.cleo/config.json'),
+      JSON.stringify({
+        enforcement: { acceptance: { minimumCriteria: 1 } },
+        verification: { enabled: true },
+      }),
+    );
+    writeFileSync(
+      join(root, '.cleo/project-context.json'),
+      JSON.stringify({
+        primaryType: 'node',
+        testing: { command: 'node --test check.cjs' },
+        lint: { command: 'node --check answer.cjs' },
+      }),
+    );
+    writeFileSync(join(root, '.gitignore'), '*\n!answer.cjs\n!check.cjs\n');
+    writeFileSync(join(root, 'answer.cjs'), 'module.exports = 0;\n');
+    writeFileSync(
+      join(root, 'check.cjs'),
+      "require('node:assert/strict').equal(require('./answer.cjs'), 42);\n",
+    );
+    run('git', ['init', '-q', '-b', 'main']);
+    run('git', ['config', 'user.name', 'Test']);
+    run('git', ['config', 'user.email', 'test@example.com']);
+    run('git', ['add', '.']);
+    run('git', ['commit', '-qm', 'initial']);
+    run('git', ['switch', '-qc', 'task/T006']);
+    env.CLEO_SESSION_ID = cli('session', 'start', '--agent', 'scratch', '--name', 'scratch').id;
+    cli(
+      'req',
+      'add',
+      'T006',
+      '--gate',
+      JSON.stringify({
+        kind: 'file',
+        description: 'Return the answer',
+        path: 'answer.cjs',
+        assertions: [{ type: 'contains', value: 'exports = 42' }],
+      }),
+    );
+    const { slug, path } = cli('goal', 'draft', 'T006');
+    env.CLEO_AGENT_ROLE = 'orchestrator';
+    const { lock, runId } = cli('goal', 'start', slug, '--session', 'scratch');
+    const baseCommit = run('git', ['rev-parse', 'HEAD']);
+    writeFileSync(join(root, 'answer.cjs'), 'module.exports = 42;\n');
+    run('git', ['commit', '-qam', 'T006: return the answer']);
+    run(process.execPath, [GOAL_CLI, 'claim', '--session', 'scratch', '--summary', 'Answered']);
+    run(
+      process.execPath,
+      [GOAL_CLI, 'tick'],
+      JSON.stringify({ session_id: 'scratch', stop_hook_active: false }),
+    );
+    const goal = dirname(path);
+    const state = JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8'));
+    expect(state).toMatchObject({ runId, status: 'complete', verdict: { passed: true } });
+    const outcome = join(goal, 'outcome.json');
+    writeFileSync(
+      outcome,
+      JSON.stringify({
+        schema: 'goal-outcome/v1',
+        goal: slug,
+        lock,
+        runId,
+        baseCommit,
+        headCommit: run('git', ['rev-parse', 'HEAD']),
+        results: [
+          {
+            id: 'C1',
+            by: state.criteria.C1.by,
+            pass: state.criteria.C1.status === 'pass',
+            evidence: { kind: 'contains', paths: ['answer.cjs'] },
+          },
+        ],
+      }),
+    );
+    // A fresh scratch shell has no agent identity or broker.
+    delete env.CLEO_AGENT_ROLE;
+    const close = () => cli('goal', 'close', slug, '--outcome', outcome).tasks[0];
+    expect(close()).toMatchObject({
+      recordedGates: ['implemented'],
+      satisfied: ['AC1'],
+      evidenceNeeded: {
+        testsPassed: expect.stringContaining('test-run:'),
+        qaPassed: expect.stringContaining('lint'),
+      },
+      completion: { completed: false },
+    });
+    cli('verify', 'T006', '--gate', 'testsPassed', '--evidence', 'tool:test;satisfies:T006#AC1');
+    cli('verify', 'T006', '--gate', 'qaPassed', '--evidence', 'tool:lint;satisfies:T006#AC1');
+    const completed = close();
+    expect(completed, JSON.stringify(completed)).toMatchObject({ completion: { completed: true } });
+    expect(cli('show', 'T006', '--full').task).toMatchObject({
+      status: 'done',
+      verification: { passed: true, gateResults: [{ kind: 'file', result: 'pass' }] },
+    });
+  },
+);
 
 describe.skipIf(!existsSync(CLI))('goal status parity through the built CLI', () => {
   it.each([
