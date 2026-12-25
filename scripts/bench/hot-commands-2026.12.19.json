@@ -1,0 +1,2301 @@
+{
+  "timestamp": "2026-12-25T19:48:51.756Z",
+  "cleoVersion": "2026.12.19",
+  "cli": "/opt/homebrew/lib/node_modules/@cleocode/cleo",
+  "node": "v26.12.1",
+  "runs": 10,
+  "nodeFloor": {
+    "p50": 98.4,
+    "p95": 104.7
+  },
+  "store": {
+    "snapshot": "snapshot-20261225-112936",
+    "sessionId": "<sandbox-session>",
+    "blobsCopied": 2,
+    "globalPathsFenced": 3173
+  },
+  "notes": [
+    "query includes every StatementSync call and every iterate() step (rows consumed lazily)",
+    "work includes the JS side of the store open pass; see hottestFunctions"
+  ],
+  "commands": [
+    {
+      "name": "version",
+      "args": [
+        "--version"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 5.2,
+        "p95": 5.7
+      },
+      "nodeWall": {
+        "p50": 134.1,
+        "p95": 143.1
+      },
+      "tracedWall": {
+        "p50": 132.6,
+        "p95": 135.3
+      },
+      "startup": {
+        "p50": 45,
+        "p95": 47.8
+      },
+      "open": {
+        "p50": 0,
+        "p95": 0
+      },
+      "query": {
+        "p50": 0,
+        "p95": 0
+      },
+      "work": {
+        "p50": 0,
+        "p95": 0
+      },
+      "outside": {
+        "p50": 88.1,
+        "p95": 90.2
+      },
+      "modules": 46,
+      "modulesAfterOpen": 0,
+      "modulesByPackage": {
+        "@cleocode/core": 17,
+        "@cleocode/cleo": 8,
+        "@cleocode/lafs": 8,
+        "@cleocode/paths": 8,
+        "@cleocode/contracts": 3,
+        "env-paths": 1,
+        "is-safe-filename": 1
+      },
+      "handles": [],
+      "maxRssMb": 55,
+      "slowestSql": [],
+      "hottestFiles": [
+        {
+          "file": "node:internal/bootstrap/realm",
+          "ms": 5.7
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 5.7
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 1.9
+        },
+        {
+          "file": "@cleocode/cleo/dist/cli/index.js",
+          "ms": 1.9
+        },
+        {
+          "file": "node:internal/modules/esm/loader",
+          "ms": 1.6
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 1.3
+        },
+        {
+          "file": "(open)",
+          "ms": 1.3
+        },
+        {
+          "file": "(lstat)",
+          "ms": 1.2
+        },
+        {
+          "file": "node:path",
+          "ms": 1
+        },
+        {
+          "file": "node:internal/modules/esm/resolve",
+          "ms": 1
+        },
+        {
+          "file": "node:internal/modules/esm/module_job",
+          "ms": 1
+        },
+        {
+          "file": "node:internal/url",
+          "ms": 1
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 5.7
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:425 compileForInternalLoader",
+          "ms": 4.1
+        },
+        {
+          "fn": "@cleocode/cleo/dist/cli/chunk-TOHKMOKF.js:685 cliOutput",
+          "ms": 0.7
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:169 internalBinding",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/modules/esm/resolve:344 resolvePackageTargetString",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/modules/esm/module_job:261 syncLink",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:300 getPackageJSONURL",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/modules/esm/loader:502 afterLoad",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/crypto/random:166 randomFillSync",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/bootstrap/switches/is_main_thread:50 createWritableStdioStream",
+          "ms": 0.4
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:357 getAllBuiltinModuleIds",
+          "ms": 0.3
+        }
+      ],
+      "moduleLoaderMs": 11.8,
+      "gcMs": 1.9
+    },
+    {
+      "name": "show",
+      "args": [
+        "show",
+        "T15058"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 50,
+        "p95": 55.4
+      },
+      "nodeWall": {
+        "p50": 812.9,
+        "p95": 1091.4
+      },
+      "tracedWall": {
+        "p50": 733,
+        "p95": 823.7
+      },
+      "startup": {
+        "p50": 143.5,
+        "p95": 153.6
+      },
+      "open": {
+        "p50": 85.7,
+        "p95": 88
+      },
+      "query": {
+        "p50": 161.8,
+        "p95": 214.6
+      },
+      "work": {
+        "p50": 242.2,
+        "p95": 304.1
+      },
+      "outside": {
+        "p50": 95.8,
+        "p95": 103.5
+      },
+      "modules": 396,
+      "modulesAfterOpen": 148,
+      "modulesByPackage": {
+        "@cleocode/core": 202,
+        "drizzle-orm": 78,
+        "@cleocode/contracts": 24,
+        "@cleocode/cleo": 22,
+        "pino": 12,
+        "@cleocode/lafs": 10,
+        "@cleocode/paths": 8,
+        "pino-std-serializers": 7
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 199,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 120.9,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 46.8,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 16.5,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 14,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 9.7,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "select \"id\" from \"tasks_tasks\"",
+          "ms": 2.7,
+          "n": 6,
+          "open": false
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 2.3,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1.4,
+          "n": 4,
+          "open": true
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 145.3
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 64.1
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 48.9
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 23.7
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 19.4
+        },
+        {
+          "file": "@cleocode/core/dist/store/dual-scope-db.js",
+          "ms": 18.9
+        },
+        {
+          "file": "(lstat)",
+          "ms": 16.3
+        },
+        {
+          "file": "(open)",
+          "ms": 14.8
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/trigger-classes.js",
+          "ms": 14.2
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 12.7
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/capture.js",
+          "ms": 12.2
+        },
+        {
+          "file": "@cleocode/core/dist/store/row-identity.js",
+          "ms": 10.4
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 145.3
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 49.7
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 48.6
+        },
+        {
+          "fn": "@cleocode/core/dist/store/dual-scope-db.js:1202 close",
+          "ms": 15.2
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 14.4
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 12.5
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 12
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 10.7
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 6.1
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 4.7
+        },
+        {
+          "fn": "@cleocode/core/dist/store/twin-collapse.js:272 readState",
+          "ms": 4.5
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:425 compileForInternalLoader",
+          "ms": 4.4
+        }
+      ],
+      "moduleLoaderMs": 91.7,
+      "gcMs": 19.4
+    },
+    {
+      "name": "find",
+      "args": [
+        "find",
+        "benchmark"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 763.2,
+        "p95": 814.6
+      },
+      "nodeWall": {
+        "p50": 852.3,
+        "p95": 909.6
+      },
+      "tracedWall": {
+        "p50": 798.3,
+        "p95": 883.2
+      },
+      "startup": {
+        "p50": 132.1,
+        "p95": 148.8
+      },
+      "open": {
+        "p50": 83.1,
+        "p95": 84.5
+      },
+      "query": {
+        "p50": 196.2,
+        "p95": 206.9
+      },
+      "work": {
+        "p50": 279.3,
+        "p95": 366.6
+      },
+      "outside": {
+        "p50": 93.8,
+        "p95": 101.2
+      },
+      "modules": 381,
+      "modulesAfterOpen": 133,
+      "modulesByPackage": {
+        "@cleocode/core": 191,
+        "drizzle-orm": 78,
+        "@cleocode/contracts": 23,
+        "@cleocode/cleo": 19,
+        "pino": 12,
+        "@cleocode/lafs": 10,
+        "@cleocode/paths": 8,
+        "pino-std-serializers": 7
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 222,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 132.3,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 47.1,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "select \"id\", \"title\", \"status\", \"priority\", \"type\", \"role\", \"scope\", \"severity\", \"parent_id\", \"phase\", \"size\", \"position\", \"position_version\", \"labels_json\", \"o",
+          "ms": 35.3,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 16.9,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 14.3,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 10,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "select \"task_id\", \"depends_on\", \"uid\" from \"tasks_task_dependencies\" where \"tasks_task_dependencies\".\"task_id\" in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+          "ms": 5,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "select \"task_id\", \"related_to\", \"relation_type\", \"reason\", \"uid\" from \"tasks_task_relations\" where \"tasks_task_relations\".\"task_id\" in (?, ?, ?, ?, ?, ?, ?, ?, ",
+          "ms": 4.3,
+          "n": 2,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 141.4
+        },
+        {
+          "file": "proper-lockfile/lib/adapter.js",
+          "ms": 75.8
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 64.7
+        },
+        {
+          "file": "@cleocode/core/dist/store/dual-scope-db.js",
+          "ms": 55.9
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 45
+        },
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 44.1
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 26.7
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 25.4
+        },
+        {
+          "file": "(lstat)",
+          "ms": 21.2
+        },
+        {
+          "file": "(open)",
+          "ms": 16
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/trigger-classes.js",
+          "ms": 15.7
+        },
+        {
+          "file": "drizzle-orm/utils.js",
+          "ms": 14.1
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 141.1
+        },
+        {
+          "fn": "proper-lockfile/lib/adapter.js:44 (anonymous)",
+          "ms": 75.8
+        },
+        {
+          "fn": "@cleocode/core/dist/store/dual-scope-db.js:1202 close",
+          "ms": 51.8
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 49.8
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 45
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 43.2
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 14.9
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 13.6
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 12.7
+        },
+        {
+          "fn": "drizzle-orm/utils.js:153 (anonymous)",
+          "ms": 11.9
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 11.5
+        },
+        {
+          "fn": "drizzle-orm/entity.js:4 is",
+          "ms": 6.2
+        }
+      ],
+      "moduleLoaderMs": 89.9,
+      "gcMs": 26.7
+    },
+    {
+      "name": "next",
+      "args": [
+        "next"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 964.7,
+        "p95": 1086.6
+      },
+      "nodeWall": {
+        "p50": 1048.8,
+        "p95": 1109.6
+      },
+      "tracedWall": {
+        "p50": 930.7,
+        "p95": 990.4
+      },
+      "startup": {
+        "p50": 140.6,
+        "p95": 150.4
+      },
+      "open": {
+        "p50": 88.4,
+        "p95": 96.3
+      },
+      "query": {
+        "p50": 207.9,
+        "p95": 225.6
+      },
+      "work": {
+        "p50": 393.5,
+        "p95": 433.6
+      },
+      "outside": {
+        "p50": 98,
+        "p95": 105
+      },
+      "modules": 654,
+      "modulesAfterOpen": 406,
+      "modulesByPackage": {
+        "@cleocode/core": 276,
+        "drizzle-orm": 78,
+        "zod": 76,
+        "@cleocode/contracts": 34,
+        "js-yaml": 31,
+        "@cleocode/lafs": 26,
+        "@cleocode/cleo": 21,
+        "@iarna/toml": 14
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 231,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 132.1,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 52.7,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "select \"id\", \"title\", \"status\", \"priority\", \"type\", \"role\", \"scope\", \"severity\", \"parent_id\", \"phase\", \"size\", \"position\", \"position_version\", \"labels_json\", \"o",
+          "ms": 36.5,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 18.8,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 16.3,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 10.7,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "select \"task_id\", \"depends_on\", \"uid\" from \"tasks_task_dependencies\" where \"tasks_task_dependencies\".\"task_id\" in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+          "ms": 4.8,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "select \"task_id\", \"related_to\", \"relation_type\", \"reason\", \"uid\" from \"tasks_task_relations\" where \"tasks_task_relations\".\"task_id\" in (?, ?, ?, ?, ?, ?, ?, ?, ",
+          "ms": 4.6,
+          "n": 2,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 171.3
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 81
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 71.8
+        },
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 44.9
+        },
+        {
+          "file": "(lstat)",
+          "ms": 33.6
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 31
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 28.8
+        },
+        {
+          "file": "(open)",
+          "ms": 24.1
+        },
+        {
+          "file": "node:internal/modules/cjs/loader",
+          "ms": 19.6
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 17.6
+        },
+        {
+          "file": "(stat)",
+          "ms": 15.5
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/trigger-classes.js",
+          "ms": 15.1
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 171
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 81
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 55.4
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 44.2
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 16.4
+        },
+        {
+          "fn": "node:internal/modules/cjs/loader:1858 wrapSafe",
+          "ms": 15
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 13.9
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 11.8
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 11.2
+        },
+        {
+          "fn": "@cleocode/core/dist/store/dual-scope-db.js:1202 close",
+          "ms": 11.1
+        },
+        {
+          "fn": "drizzle-orm/utils.js:153 (anonymous)",
+          "ms": 10.4
+        },
+        {
+          "fn": "drizzle-orm/entity.js:4 is",
+          "ms": 7
+        }
+      ],
+      "moduleLoaderMs": 158.4,
+      "gcMs": 28.8
+    },
+    {
+      "name": "current",
+      "args": [
+        "current"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 727.8,
+        "p95": 969.4
+      },
+      "nodeWall": {
+        "p50": 812,
+        "p95": 852.7
+      },
+      "tracedWall": {
+        "p50": 720,
+        "p95": 741.9
+      },
+      "startup": {
+        "p50": 134.7,
+        "p95": 148.8
+      },
+      "open": {
+        "p50": 84.4,
+        "p95": 98.4
+      },
+      "query": {
+        "p50": 164.3,
+        "p95": 190.4
+      },
+      "work": {
+        "p50": 226.4,
+        "p95": 253.2
+      },
+      "outside": {
+        "p50": 96.1,
+        "p95": 104.5
+      },
+      "modules": 387,
+      "modulesAfterOpen": 139,
+      "modulesByPackage": {
+        "@cleocode/core": 195,
+        "drizzle-orm": 78,
+        "@cleocode/contracts": 23,
+        "@cleocode/cleo": 21,
+        "pino": 12,
+        "@cleocode/lafs": 10,
+        "@cleocode/paths": 8,
+        "pino-std-serializers": 7
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 194,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 128.1,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 45.9,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 21.2,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 14.2,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 9.9,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 2.4,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+          "ms": 1.5,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT 1 FROM main.\"tasks_task_acceptance_criteria_history\" WHERE \"ac_uid\" IS NULL AND (SELECT _r.\"uid\" FROM main.\"tasks_task_acceptance_criteria\" AS _r WHERE _",
+          "ms": 1.4,
+          "n": 2,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 157.4
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 65
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 47.3
+        },
+        {
+          "file": "(lstat)",
+          "ms": 25.6
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 25.5
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 20.6
+        },
+        {
+          "file": "@cleocode/core/dist/store/dual-scope-db.js",
+          "ms": 15.8
+        },
+        {
+          "file": "(open)",
+          "ms": 15.7
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 15.3
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/trigger-classes.js",
+          "ms": 15.2
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/capture.js",
+          "ms": 13
+        },
+        {
+          "file": "(stat)",
+          "ms": 12.1
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 157.4
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 49
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 47.3
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 16
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 12.6
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 12.2
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 12.1
+        },
+        {
+          "fn": "@cleocode/core/dist/store/dual-scope-db.js:1202 close",
+          "ms": 11.1
+        },
+        {
+          "fn": "@cleocode/core/dist/logger.js:390 closeLogger",
+          "ms": 5.3
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 5.1
+        },
+        {
+          "fn": "@cleocode/core/dist/store/twin-collapse.js:272 readState",
+          "ms": 4.5
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 4.4
+        }
+      ],
+      "moduleLoaderMs": 89.4,
+      "gcMs": 20.6
+    },
+    {
+      "name": "resume",
+      "args": [
+        "resume"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 1369.4,
+        "p95": 1523.3
+      },
+      "nodeWall": {
+        "p50": 1514.7,
+        "p95": 1634.4
+      },
+      "tracedWall": {
+        "p50": 1384,
+        "p95": 1527
+      },
+      "startup": {
+        "p50": 131.3,
+        "p95": 148.7
+      },
+      "open": {
+        "p50": 87.6,
+        "p95": 101.7
+      },
+      "query": {
+        "p50": 298.4,
+        "p95": 352.9
+      },
+      "work": {
+        "p50": 755.1,
+        "p95": 897.7
+      },
+      "outside": {
+        "p50": 95.8,
+        "p95": 100
+      },
+      "modules": 664,
+      "modulesAfterOpen": 417,
+      "modulesByPackage": {
+        "@cleocode/core": 328,
+        "zod": 152,
+        "drizzle-orm": 78,
+        "@cleocode/contracts": 22,
+        "@cleocode/cleo": 13,
+        "pino": 12,
+        "@cleocode/lafs": 10,
+        "@cleocode/paths": 8
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 225,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 122.6,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "WITH board AS ( SELECT id, state, CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 WHEN 'waiting-on-owner' THEN 2 WHEN 'blocked' THEN 3 WHEN 'ready' THEN 4 ",
+          "ms": 48.7,
+          "n": 10,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 47.2,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "WITH RECURSIVE up(task_id, anc_id, depth) AS ( SELECT t.id, t.parent_id, 1 FROM tasks_tasks t WHERE t.status NOT IN ('done', 'cancelled', 'archived') AND t.pare",
+          "ms": 23.3,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 16.8,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 14.6,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT t.id, t.title, t.status, t.claimed_by_session, t.claimed_by_agent, t.claimed_at, t.lease_expires_at, s.status AS holder_status,s.started_at,s.ended_at,s.",
+          "ms": 13.9,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "select \"id\" from \"tasks_tasks\" where ((\"tasks_tasks\".\"id\" in (?, ?, ?, ?, ?, ?, ?, ?)) and ((\"tasks_tasks\".\"claimed_by_session\" is null)) and (\"tasks_tasks\".\"st",
+          "ms": 11,
+          "n": 4,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "((idle))",
+          "ms": 228.8
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 152.1
+        },
+        {
+          "file": "@cleocode/core/dist/sessions/resume-board.js",
+          "ms": 87.6
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 83.5
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 66.9
+        },
+        {
+          "file": "(lstat)",
+          "ms": 39.9
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 31
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 28.9
+        },
+        {
+          "file": "(open)",
+          "ms": 28.4
+        },
+        {
+          "file": "@cleocode/core/dist/store/dual-scope-db.js",
+          "ms": 27.9
+        },
+        {
+          "file": "@cleocode/core/dist/store/row-identity.js",
+          "ms": 27.3
+        },
+        {
+          "file": "node:internal/child_process",
+          "ms": 25.3
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 152.1
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 83.5
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 50.3
+        },
+        {
+          "fn": "@cleocode/core/dist/sessions/resume-board.js:1045 rollupEpics",
+          "ms": 25.3
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 22.5
+        },
+        {
+          "fn": "@cleocode/core/dist/sessions/resume-board.js:989 readPage",
+          "ms": 20.7
+        },
+        {
+          "fn": "@cleocode/core/dist/store/row-identity.js:1115 db.prepare",
+          "ms": 17.7
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 16.6
+        },
+        {
+          "fn": "@cleocode/core/dist/task-work/unowned-claims.js:70 readClaimed",
+          "ms": 13.9
+        },
+        {
+          "fn": "node:internal/child_process:1160 spawnSync",
+          "ms": 13.6
+        },
+        {
+          "fn": "drizzle-orm/entity.js:4 is",
+          "ms": 12.6
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 12.3
+        }
+      ],
+      "moduleLoaderMs": 140.1,
+      "gcMs": 28.9
+    },
+    {
+      "name": "briefing",
+      "args": [
+        "briefing"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 1310.2,
+        "p95": 1470.9
+      },
+      "nodeWall": {
+        "p50": 1363.9,
+        "p95": 1482.4
+      },
+      "tracedWall": {
+        "p50": 1422.1,
+        "p95": 1703.9
+      },
+      "startup": {
+        "p50": 132.7,
+        "p95": 143
+      },
+      "open": {
+        "p50": 128.5,
+        "p95": 163.6
+      },
+      "query": {
+        "p50": 340.8,
+        "p95": 437.8
+      },
+      "work": {
+        "p50": 709.6,
+        "p95": 887.4
+      },
+      "outside": {
+        "p50": 99,
+        "p95": 111.9
+      },
+      "modules": 794,
+      "modulesAfterOpen": 547,
+      "modulesByPackage": {
+        "@cleocode/core": 338,
+        "zod": 152,
+        "drizzle-orm": 78,
+        "@cleocode/contracts": 32,
+        "js-yaml": 31,
+        "@cleocode/lafs": 26,
+        "@cleocode/cleo": 22,
+        "@iarna/toml": 14
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db",
+        "project/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 292,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 137.8,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 48.5,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 47.7,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "WITH board AS ( SELECT id, state, CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 WHEN 'waiting-on-owner' THEN 2 WHEN 'blocked' THEN 3 WHEN 'ready' THEN 4 ",
+          "ms": 36.7,
+          "n": 8,
+          "open": false
+        },
+        {
+          "sql": "SELECT id, status, started_at, completed_at, error FROM main.background_jobs WHERE operation = ? ORDER BY started_at DESC LIMIT 1",
+          "ms": 34.4,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "select \"id\", \"title\", \"status\", \"priority\", \"type\", \"role\", \"scope\", \"severity\", \"parent_id\", \"phase\", \"size\", \"position\", \"position_version\", \"labels_json\", \"o",
+          "ms": 19,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 18.3,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "SELECT id, title AS title, created_at AS created_at FROM main.brain_observations WHERE 1=1 AND brain_observations.invalid_at IS NULL AND NOT (brain_observations",
+          "ms": 15.2,
+          "n": 4,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 172.4
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 111.3
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 105.7
+        },
+        {
+          "file": "@cleocode/core/dist/nexus/knowledge.js",
+          "ms": 68.9
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 61.1
+        },
+        {
+          "file": "node:internal/child_process",
+          "ms": 50.1
+        },
+        {
+          "file": "@cleocode/core/dist/sessions/resume-board.js",
+          "ms": 47.7
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 41
+        },
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 40.2
+        },
+        {
+          "file": "(stat)",
+          "ms": 39.5
+        },
+        {
+          "file": "@cleocode/core/dist/store/row-identity.js",
+          "ms": 36.9
+        },
+        {
+          "file": "@cleocode/core/dist/memory/maintain-health.js",
+          "ms": 33.1
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 172
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 105.7
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 58.7
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 52.6
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 34.6
+        },
+        {
+          "fn": "node:internal/child_process:1160 spawnSync",
+          "ms": 34.1
+        },
+        {
+          "fn": "@cleocode/core/dist/memory/maintain-health.js:68 newestAttempt",
+          "ms": 33.1
+        },
+        {
+          "fn": "@cleocode/core/dist/nexus/knowledge.js:222 readKnowledgeIndexAssessment",
+          "ms": 24.2
+        },
+        {
+          "fn": "@cleocode/core/dist/store/row-identity.js:1119 db.exec",
+          "ms": 22.1
+        },
+        {
+          "fn": "@cleocode/core/dist/memory/retrieval/search.js:173 searchBrainCompactCurrent",
+          "ms": 18.6
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 17
+        },
+        {
+          "fn": "node:path:92 normalizeString",
+          "ms": 16.9
+        }
+      ],
+      "moduleLoaderMs": 179.6,
+      "gcMs": 61.1
+    },
+    {
+      "name": "worktree-list",
+      "args": [
+        "worktree",
+        "list"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 926.2,
+        "p95": 1003.4
+      },
+      "nodeWall": {
+        "p50": 990.1,
+        "p95": 1141.1
+      },
+      "tracedWall": {
+        "p50": 836.1,
+        "p95": 962.9
+      },
+      "startup": {
+        "p50": 134,
+        "p95": 148.9
+      },
+      "open": {
+        "p50": 88.4,
+        "p95": 115.3
+      },
+      "query": {
+        "p50": 161.4,
+        "p95": 179.9
+      },
+      "work": {
+        "p50": 358.5,
+        "p95": 447.8
+      },
+      "outside": {
+        "p50": 96.1,
+        "p95": 103.1
+      },
+      "modules": 646,
+      "modulesAfterOpen": 398,
+      "modulesByPackage": {
+        "@cleocode/core": 250,
+        "drizzle-orm": 78,
+        "zod": 76,
+        "@cleocode/contracts": 33,
+        "js-yaml": 31,
+        "@cleocode/lafs": 26,
+        "@cleocode/worktree": 21,
+        "@cleocode/cleo": 19
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 207,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 140.2,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 46.3,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 18.2,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 14.8,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 10.9,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 2.4,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1.8,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+          "ms": 1.1,
+          "n": 4,
+          "open": true
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 137.8
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 60.1
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 58.2
+        },
+        {
+          "file": "node:internal/child_process",
+          "ms": 34.4
+        },
+        {
+          "file": "(lstat)",
+          "ms": 29.8
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 25.8
+        },
+        {
+          "file": "(open)",
+          "ms": 21.8
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 20.3
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 14.5
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/trigger-classes.js",
+          "ms": 12.2
+        },
+        {
+          "file": "@cleocode/core/dist/store/dual-scope-db.js",
+          "ms": 11.7
+        },
+        {
+          "file": "(stat)",
+          "ms": 11.6
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 137.8
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 58.2
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 47
+        },
+        {
+          "fn": "node:internal/child_process:1160 spawnSync",
+          "ms": 32.8
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 13.2
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 13.1
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 12.1
+        },
+        {
+          "fn": "@cleocode/core/dist/store/dual-scope-db.js:1202 close",
+          "ms": 9.7
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 9.3
+        },
+        {
+          "fn": "node:internal/modules/cjs/loader:1858 wrapSafe",
+          "ms": 9
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:425 compileForInternalLoader",
+          "ms": 5.7
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 5.1
+        }
+      ],
+      "moduleLoaderMs": 110.7,
+      "gcMs": 20.3
+    },
+    {
+      "name": "done-plan",
+      "args": [
+        "done",
+        "T15058",
+        "--plan"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 1414.3,
+        "p95": 1615.1
+      },
+      "nodeWall": {
+        "p50": 1500.4,
+        "p95": 1749.1
+      },
+      "tracedWall": {
+        "p50": 1291.8,
+        "p95": 1425.5
+      },
+      "startup": {
+        "p50": 115.8,
+        "p95": 131.2
+      },
+      "open": {
+        "p50": 79.2,
+        "p95": 84.9
+      },
+      "query": {
+        "p50": 154.5,
+        "p95": 165.8
+      },
+      "work": {
+        "p50": 866.7,
+        "p95": 967.6
+      },
+      "outside": {
+        "p50": 88.4,
+        "p95": 92.1
+      },
+      "modules": 768,
+      "modulesAfterOpen": 520,
+      "modulesByPackage": {
+        "@cleocode/core": 279,
+        "zod": 248,
+        "drizzle-orm": 81,
+        "@cleocode/contracts": 32,
+        "@cleocode/worktree": 21,
+        "@cleocode/cleo": 19,
+        "pino": 12,
+        "@cleocode/lafs": 10
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db",
+        ".cleo/blobs/manifest.db"
+      ],
+      "maxRssMb": 255,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 106,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 40.5,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 13.6,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 12.5,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 8.3,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "select \"conduit_attachments\".\"slug\", \"conduit_attachments\".\"conversation_id\", \"conduit_attachments\".\"from_agent_id\", \"conduit_attachments\".\"content\", \"conduit_a",
+          "ms": 7.8,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "select \"id\", \"sha256\", \"attachment_json\", \"created_at\", \"ref_count\", \"slug\", \"type\", \"lifecycle_status\", \"supersedes\", \"superseded_by\", \"summary\", \"keywords\", \"",
+          "ms": 4.6,
+          "n": 18,
+          "open": false
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 3.4,
+          "n": 12,
+          "open": true
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "node:internal/child_process",
+          "ms": 473.4
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 128
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 88
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 60.1
+        },
+        {
+          "file": "(lstat)",
+          "ms": 30.6
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 29.4
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 24.3
+        },
+        {
+          "file": "(open)",
+          "ms": 23.3
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 20.4
+        },
+        {
+          "file": "@cleocode/core/dist/store/dual-scope-db.js",
+          "ms": 19.9
+        },
+        {
+          "file": "(stat)",
+          "ms": 17
+        },
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 14.3
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/child_process:1160 spawnSync",
+          "ms": 471.8
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 128
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 87.6
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 46
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 15.7
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 13.8
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 13.3
+        },
+        {
+          "fn": "@cleocode/core/dist/store/dual-scope-db.js:1202 close",
+          "ms": 11.1
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 11
+        },
+        {
+          "fn": "@cleocode/core/dist/git/work-tree.js:89 discoveryEnv",
+          "ms": 9.6
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 8.7
+        },
+        {
+          "fn": "@cleocode/core/dist/docs/slug-rename.js:256 listDocRefsFromDb",
+          "ms": 8.4
+        }
+      ],
+      "moduleLoaderMs": 148.1,
+      "gcMs": 29.4
+    },
+    {
+      "name": "docs-fetch",
+      "args": [
+        "docs",
+        "fetch",
+        "arch-gates-rationale"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 858.6,
+        "p95": 894.3
+      },
+      "nodeWall": {
+        "p50": 958.1,
+        "p95": 1045.7
+      },
+      "tracedWall": {
+        "p50": 804.7,
+        "p95": 902.1
+      },
+      "startup": {
+        "p50": 115.4,
+        "p95": 144.6
+      },
+      "open": {
+        "p50": 82,
+        "p95": 85.7
+      },
+      "query": {
+        "p50": 140.7,
+        "p95": 153.1
+      },
+      "work": {
+        "p50": 374.8,
+        "p95": 442.4
+      },
+      "outside": {
+        "p50": 92.8,
+        "p95": 96.3
+      },
+      "modules": 793,
+      "modulesAfterOpen": 545,
+      "modulesByPackage": {
+        "@cleocode/core": 216,
+        "zod": 172,
+        "@cleocode/contracts": 132,
+        "drizzle-orm": 81,
+        "yaml": 72,
+        "@cleocode/lafs": 26,
+        "@cleocode/cleo": 22,
+        "pino": 12
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 254,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 111.1,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 45.8,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 15.1,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 13.8,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 10.8,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 2,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 1.2,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1.2,
+          "n": 4,
+          "open": true
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 130
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 64.2
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 61
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 29.7
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 23.8
+        },
+        {
+          "file": "zod/v4/classic/schemas.js",
+          "ms": 23.1
+        },
+        {
+          "file": "(open)",
+          "ms": 23
+        },
+        {
+          "file": "(lstat)",
+          "ms": 22.3
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 18.9
+        },
+        {
+          "file": "@cleocode/core/dist/store/dual-scope-db.js",
+          "ms": 16.8
+        },
+        {
+          "file": "(stat)",
+          "ms": 15.2
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/trigger-classes.js",
+          "ms": 13.2
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 129.6
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 63.9
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 47.7
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 16.8
+        },
+        {
+          "fn": "zod/v4/classic/schemas.js:8 (anonymous)",
+          "ms": 13.8
+        },
+        {
+          "fn": "@cleocode/core/dist/store/dual-scope-db.js:1202 close",
+          "ms": 13.8
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 13.3
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 10.7
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 9.5
+        },
+        {
+          "fn": "zod/v4/core/core.js:6 init",
+          "ms": 9.5
+        },
+        {
+          "fn": "node:internal/modules/cjs/loader:1858 wrapSafe",
+          "ms": 7.8
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:425 compileForInternalLoader",
+          "ms": 7.7
+        }
+      ],
+      "moduleLoaderMs": 122.3,
+      "gcMs": 29.7
+    },
+    {
+      "name": "session-status",
+      "args": [
+        "session",
+        "status"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 798.2,
+        "p95": 1069.3
+      },
+      "nodeWall": {
+        "p50": 879,
+        "p95": 1167.3
+      },
+      "tracedWall": {
+        "p50": 674.5,
+        "p95": 727.1
+      },
+      "startup": {
+        "p50": 125.7,
+        "p95": 143.9
+      },
+      "open": {
+        "p50": 80,
+        "p95": 86.3
+      },
+      "query": {
+        "p50": 148.6,
+        "p95": 169
+      },
+      "work": {
+        "p50": 217.7,
+        "p95": 246.6
+      },
+      "outside": {
+        "p50": 90.8,
+        "p95": 105.5
+      },
+      "modules": 380,
+      "modulesAfterOpen": 132,
+      "modulesByPackage": {
+        "@cleocode/core": 188,
+        "drizzle-orm": 78,
+        "@cleocode/contracts": 24,
+        "@cleocode/cleo": 20,
+        "pino": 12,
+        "@cleocode/lafs": 10,
+        "@cleocode/paths": 8,
+        "pino-std-serializers": 7
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 195,
+      "slowestSql": [
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_row_meta WHERE substr(hlc, ?) = ?",
+          "ms": 139.4,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 50.4,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT MAX(hlc) AS h FROM _sync_op WHERE substr(hlc, ?) = ?",
+          "ms": 17.4,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 14.7,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 11.2,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 2.4,
+          "n": 10,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1.7,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+          "ms": 1.5,
+          "n": 4,
+          "open": true
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "@cleocode/core/dist/store/sync/clock-store.js",
+          "ms": 134.9
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-pragmas.js",
+          "ms": 58
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 38.8
+        },
+        {
+          "file": "@cleocode/core/dist/store/sqlite-native.js",
+          "ms": 24.5
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 21.5
+        },
+        {
+          "file": "(lstat)",
+          "ms": 19.7
+        },
+        {
+          "file": "(open)",
+          "ms": 19.2
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/trigger-classes.js",
+          "ms": 13.9
+        },
+        {
+          "file": "@cleocode/core/dist/store/sync/capture.js",
+          "ms": 13.2
+        },
+        {
+          "file": "@cleocode/core/dist/store/dual-scope-db.js",
+          "ms": 11.7
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 10.8
+        },
+        {
+          "file": "(stat)",
+          "ms": 10.1
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "@cleocode/core/dist/store/sync/clock-store.js:140 healClock",
+          "ms": 134.9
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 43.7
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 38.8
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 14.3
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 11.6
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 10.3
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 9.5
+        },
+        {
+          "fn": "@cleocode/core/dist/store/dual-scope-db.js:1202 close",
+          "ms": 9.5
+        },
+        {
+          "fn": "@cleocode/core/dist/shutdown-deadline.js:80 withDeadline",
+          "ms": 6.2
+        },
+        {
+          "fn": "@cleocode/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 5.5
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 5.2
+        },
+        {
+          "fn": "node:internal/modules/esm/module_job:261 syncLink",
+          "ms": 4.7
+        }
+      ],
+      "moduleLoaderMs": 76.5,
+      "gcMs": 21.5
+    }
+  ]
+}
