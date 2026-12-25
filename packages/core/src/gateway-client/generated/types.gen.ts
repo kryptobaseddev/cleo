@@ -256,6 +256,10 @@ export type QueryTasksShowData = {
          * With recentNotes, pass notePage.nextBeforeNote to read the preceding page.
          */
         beforeNote?: number;
+        /**
+         * Return every note that is or may be a hold, whole, in task.notePage. No note is marked as holding nothing yet, so this is every note.
+         */
+        holds?: boolean;
     };
     path?: never;
     query?: never;

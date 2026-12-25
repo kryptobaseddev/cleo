@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { formatProjectManifest } from '@cleocode/paths';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   createAgentMbxClient,
@@ -18,7 +19,13 @@ import {
   type MbxSession,
 } from '../../orchestrate/agentmbx.js';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
-import { createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
+import { drainWarnings } from '../../output.js';
+import { compactLeadRead } from '../../sessions/lead-read.js';
+import { observeLead } from '../../sessions/resume-lead.js';
+import { holdsLeadSeat, resetLeadSeats } from '../../sessions/terminal-identity.js';
+import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
+import { bindTerminalToSession, IMPLICIT_SESSION_NOTE } from '../../store/session-store.js';
+import { startTask } from '../../task-work/index.js';
 import {
   checkLeadCommand,
   runLeadCommand,
@@ -122,6 +129,199 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
     // No value reaches a shell, so `$` and `\` pass through verbatim.
     const literal = await runLeadCommand(['cleo', 'find', '$HOME a\\b $(id)'], { env });
     expect(literal).toMatchObject({ allowed: true, stdout: 'fake-cleo find $HOME a\\b $(id)\n' });
+  });
+
+  it('runs both note commands a lead focus prints (T15671)', async () => {
+    const recentNotes = Array.from({ length: 30 }, (_, i) => `note ${i} ${'x'.repeat(200)}`);
+    const view = compactLeadRead({ identity: { id: 'T1' }, recentNotes }, 'focus.show', 'full');
+    const { olderNotes } = view as { olderNotes: { readHolds: string; read: string } };
+    for (const [command, flag] of [
+      [olderNotes.readHolds, '--holds'],
+      [olderNotes.read, '--recent-notes 20 --before-note 25'],
+    ] as const) {
+      expect(command).toContain(flag);
+      expect(await runLeadCommand(command.split(' '), { env })).toMatchObject({
+        allowed: true,
+        exitCode: 0,
+        stdout: `fake-${command}\n`,
+      });
+    }
+  });
+
+  it('requires the native project seat and its exact provider binding', async () => {
+    const db = await createTestDb();
+    // Each step changes the seat's state, so none may reuse the last answer.
+    const fresh = (session: string) => {
+      resetLeadSeats();
+      return holdsLeadSeat(db.tempDir, session);
+    };
+    try {
+      const sessionId = await bindTestSession(db);
+      const id = 'project-seat';
+      writeFileSync(
+        join(db.tempDir, '.cleo', 'project.json'),
+        formatProjectManifest({ schemaVersion: 1, id, name: 'Seat' }),
+      );
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'holder');
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+      await bindTerminalToSession(sessionId, db.tempDir, [
+        {
+          key: 'env:CLAUDE_CODE_SESSION_ID=holder',
+          source: 'CLAUDE_CODE_SESSION_ID',
+          kind: 'provider',
+        },
+      ]);
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const state = {
+        key: id,
+        epoch: 1,
+        state: 'live',
+        evidence: null,
+        head: {
+          agent: 'leader',
+          host: 'local',
+          exp: '2099-01-01T00:00:00Z',
+          kind: 'owner',
+          authority: 'owner',
+        },
+        liveness: {
+          state: 'active',
+          authoritative: true,
+          scope: 'native',
+          heartbeat_age_s: 5,
+          stale_after_s: 60,
+          session: { cli: 'claude', session_id: 'other' },
+        },
+      };
+      const run = vi.fn(async () => ({
+        missing: false,
+        exitCode: 0 as number | null,
+        stdout: JSON.stringify(state),
+        stderr: '',
+      }));
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+      expect(await fresh(sessionId)).toBe(false);
+      state.liveness.session.session_id = 'holder';
+      run.mockClear();
+      expect(await fresh(sessionId)).toBe(true);
+      expect(run).toHaveBeenCalledTimes(1);
+      // The same caller reuses the answer; a changed role asks again.
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
+      expect(run).toHaveBeenCalledTimes(1);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
+      expect(run).toHaveBeenCalledTimes(2);
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+      // Another agent in the same terminal does not hold this session at all.
+      vi.stubEnv('CLEO_AGENT_ID', 'other');
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      vi.stubEnv('CLEO_AGENT_ID', undefined);
+      expect(await holdsLeadSeat(db.tempDir, 'ses_20260930000000_ffffaa')).toBe(false);
+      expect(JSON.stringify(await observeLead(db.tempDir, id))).not.toContain('holder');
+      drainWarnings();
+      run.mockImplementationOnce(async () => {
+        await new Promise((done) => setTimeout(done, 1600));
+        return { missing: false, exitCode: null, stdout: '', stderr: '' };
+      });
+      expect(await fresh(sessionId)).toBe(false);
+      expect(drainWarnings()).toMatchObject([{ code: 'W_LEAD_SEAT_TIMEOUT' }]);
+      // A timeout proves nothing, so the next read asks again.
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(true);
+      state.liveness.authoritative = false;
+      expect(await fresh(sessionId)).toBe(false);
+      expect(drainWarnings()).toBeUndefined();
+
+      // `isLeadSession` refuses a worker role, so it never pays for the seat call.
+      state.liveness.authoritative = true;
+      const asks = async () => {
+        run.mockClear();
+        const held = await fresh(sessionId);
+        return { held, calls: run.mock.calls.length };
+      };
+      // A live epic lead record changes nothing: no role check is skipped, no seat is implied.
+      writeLeadRecord(db.tempDir, {
+        epicId: 'T300',
+        processes: [{ role: 'lead', pid: process.pid, startedAt: null }],
+        mode: 'interactive',
+        cleoSessionId: sessionId,
+        providerCli: 'claude',
+        providerSessionId: 'holder',
+        mailbox: null,
+        tempDir: null,
+        startedAt: new Date().toISOString(),
+      });
+      for (const role of ['worker', 'subagent']) {
+        vi.stubEnv('CLEO_AGENT_ROLE', role);
+        expect(await asks()).toEqual({ held: false, calls: 0 });
+      }
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      state.liveness.session.session_id = 'other';
+      expect(await asks()).toEqual({ held: false, calls: 1 });
+      state.liveness.session.session_id = 'holder';
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+      expect(await asks()).toEqual({ held: true, calls: 1 });
+      // A lead that runs `cleo start`, or works in a linked worktree, is still the lead.
+      await seedTasks(db.accessor, [{ id: 'T1', title: 'Started work', type: 'task' }]);
+      await startTask('T1', db.tempDir, db.accessor);
+      const session = (await db.accessor.loadSessions()).find((s) => s.id === sessionId);
+      expect(session?.taskWork?.taskId).toBe('T1');
+      expect(await asks()).toEqual({ held: true, calls: 1 });
+      await bindTerminalToSession(sessionId, db.tempDir, [
+        { key: 'worktree:/wt/T1', source: 'cwd', kind: 'worktree' },
+      ]);
+      expect(await asks()).toEqual({ held: true, calls: 1 });
+      // The lead's second session keeps the seat once its parent ended (T15649).
+      if (!session) throw new Error('the seat session is gone');
+      const parentSessionId = 'ses_20260930000000_eeeeaa';
+      await db.accessor.upsertSingleSession({
+        ...session,
+        id: parentSessionId,
+        status: 'ended',
+        endedAt: new Date().toISOString(),
+      });
+      await db.accessor.upsertSingleSession({ ...session, parentSessionId, agentHandle: 'leader' });
+      expect(await asks()).toEqual({ held: true, calls: 1 });
+      // A session CLEO opened by itself blocks the seat, and the output says how to get it back.
+      const read = async () => {
+        drainWarnings();
+        return { ...(await asks()), warnings: drainWarnings() };
+      };
+      const implicit = { ...session, notes: [IMPLICIT_SESSION_NOTE] };
+      await db.accessor.upsertSingleSession(implicit);
+      const label = (message: string) => [
+        { code: 'W_LEAD_SESSION_IMPLICIT', message: expect.stringContaining(message) },
+      ];
+      const restart =
+        "If this is the lead, run 'cleo session end', then 'cleo session start --agent leader'.";
+      expect(await read()).toEqual({ held: false, calls: 1, warnings: label(restart) });
+      // A cached answer is labelled too.
+      expect(await holdsLeadSeat(db.tempDir, sessionId)).toBe(false);
+      expect(drainWarnings()).toEqual(label(restart));
+      // Someone who is not the lead sees no label.
+      state.liveness.session.session_id = 'other';
+      expect(await read()).toEqual({ held: false, calls: 1, warnings: undefined });
+      state.liveness.session.session_id = 'holder';
+      // The lead's own session, started beside a live implicit one, is still blocked by it.
+      await db.accessor.upsertSingleSession({ ...implicit, id: parentSessionId });
+      const child = { ...session, parentSessionId };
+      await db.accessor.upsertSingleSession({ ...child, agentHandle: 'leader' });
+      expect(await read()).toEqual({
+        held: false,
+        calls: 1,
+        warnings: label(
+          `If this is the lead, run 'cleo session end --session ${parentSessionId}'.`,
+        ),
+      });
+      await db.accessor.upsertSingleSession({ ...child, agentHandle: 'worker-1' });
+      expect(await read()).toEqual({ held: false, calls: 1, warnings: undefined });
+      // No harness session id: nothing to match against the seat, so no call.
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+      expect(await asks()).toEqual({ held: false, calls: 0 });
+    } finally {
+      vi.restoreAllMocks();
+      await db.cleanup();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('files a finding only under the lead epic subtree (T14533)', async () => {
@@ -346,6 +546,8 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       'show T1 --full',
       'done --from-merge 12 --dry-run',
       'find $HOME a\\b $(id)',
+      'show T1 --holds --field /data/task/notePage',
+      'show T1 --recent-notes 20 --before-note 25 --field /data/task/notePage',
       'add Finding --type task --parent=T300 --acceptance Fixed',
       'add Finding --type task --parent=T301 --acceptance Fixed',
       'add Finding --type task --parent=T302 --acceptance Fixed',
@@ -358,6 +560,8 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       ['gh', 'run', 'view', '99', '--log-failed'],
       ['cleo', 'orchestrate', 'ready', 'T1'],
       ['cleo', 'orchestrate', 'status'],
+      ['cleo', 'orchestrate', 'status', '--all'],
+      ['cleo', 'focus', 'T1', '--full'],
       ['cleo', 'orchestrate', 'status', 'T1'],
       ['cleo', 'orchestrate', 'status', '--epic', 'T1'],
       [

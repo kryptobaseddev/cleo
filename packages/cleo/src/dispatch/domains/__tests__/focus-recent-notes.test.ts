@@ -55,6 +55,11 @@ describe('focus recentNotes (T15044)', () => {
     expect(data.recentNotes).toEqual(['note 3', 'note 4', 'note 5', 'note 6', 'note 7']);
   });
 
+  it('returns every note for the lead view (T15671)', async () => {
+    const res = await new FocusHandler().query('show', { id: 'T001', allNotes: true });
+    expect((res.data as { recentNotes?: string[] }).recentNotes).toHaveLength(7);
+  });
+
   it('omits recentNotes when the task has none', async () => {
     const res = await new FocusHandler().query('show', { id: 'T002' });
     expect(res.success).toBe(true);

@@ -254,6 +254,8 @@ export interface TasksShowParams {
   recentNotes?: number;
   /** Exclusive zero-based end from the previous page. Stable across appends. */
   beforeNote?: number;
+  /** Return every note that is or may be a hold in `task.notePage` instead of a page (T15671). */
+  holds?: boolean;
 }
 
 /**

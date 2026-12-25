@@ -393,7 +393,9 @@ export function createBudgetEnforcement(): Middleware {
     req: DispatchRequest,
     next: () => Promise<DispatchResponse>,
   ): Promise<DispatchResponse> => {
-    const policy = wantsFullView(req) ? undefined : resolvePolicy(req);
+    // A lead's focus reads every note; its compact view sets its own bounds (T15671).
+    const leadFocus = req.domain === 'focus' && req.params?.['allNotes'] === true;
+    const policy = leadFocus || wantsFullView(req) ? undefined : resolvePolicy(req);
     const capView = req.params?.['_capView'];
     const fullViewOverride = typeof capView === 'string' ? capView : undefined;
 

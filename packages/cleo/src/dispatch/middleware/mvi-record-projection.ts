@@ -36,9 +36,13 @@ import {
   resolveProjectionMode,
 } from '@cleocode/core/dispatch/mvi-projection';
 import { extractByJsonPointer, isJsonPointer } from '@cleocode/core/dispatch/projection';
+import { getProjectRoot } from '@cleocode/core/project-scope';
 import { resolveFieldExtraction } from '@cleocode/lafs/fieldExtraction';
-import { getFieldContext } from '../../cli/field-context.js';
+import { allowsCompactProjection, getFieldContext } from '../../cli/field-context.js';
+import { extractIdempotencyKeyArg } from '../../cli/idempotency-context.js';
+import { getOutputMode } from '../../cli/output-context.js';
 import { getProjectionOptOut } from '../../cli/projection-context.js';
+import { getSummaryMode } from '../../cli/summary-context.js';
 import type { DispatchRequest, DispatchResponse, Middleware } from '../types.js';
 
 /**
@@ -84,6 +88,64 @@ function fieldPointerNeedsFullData(fullData: unknown, projectedData: unknown): b
 }
 
 /**
+ * Apply the lead default before pagination, only for direct CLI reads. For a
+ * lead's `focus --full` it only asks for every note, which the compact view names.
+ */
+async function leadFullView(
+  req: DispatchRequest,
+  op: string,
+  mode: ProjectionMode,
+): Promise<string | undefined> {
+  if (req.source !== 'cli' || !req.sessionId) return;
+  if (mode === 'full') {
+    if (op !== 'focus.show') return;
+    const { holdsLeadSeat } = await import('@cleocode/core/sessions/terminal-identity');
+    if (await holdsLeadSeat(getProjectRoot(), req.sessionId))
+      req.params = { ...req.params, allNotes: true };
+    return;
+  }
+  if (!allowsCompactProjection() || getOutputMode() !== 'envelope' || getSummaryMode()) return;
+
+  // Other commands (labels, update, batch show) consume these same operations.
+  const { argv } = extractIdempotencyKeyArg(process.argv.slice(2));
+  const [verb] = argv;
+  const params = req.params ?? {};
+  const page =
+    (op === 'tasks.find' && verb === 'find') ||
+    (op === 'tasks.list' && (verb === 'list' || verb === 'ls'));
+  if (page) {
+    if (params.limit !== undefined || params.compact) return;
+  } else if (op === 'tasks.show' && verb === 'show') {
+    if (
+      Object.keys(params).some((k) => k !== 'taskId') ||
+      argv.slice(1).filter((word) => !word.startsWith('-')).length !== 1
+    )
+      return;
+  } else if (
+    !(op === 'focus.show' && verb === 'focus') &&
+    !(op === 'orchestrate.status' && verb === 'orchestrate' && !params.epicId)
+  )
+    return;
+
+  const { holdsLeadSeat } = await import('@cleocode/core/sessions/terminal-identity');
+  if (!(await holdsLeadSeat(getProjectRoot(), req.sessionId))) return;
+  if (op === 'orchestrate.status') return 'cleo orchestrate status --all';
+  const { shellQuote } = await import('@cleocode/core/lib/shell-quote');
+  // The token ceiling and the five-note window would cut a hold before the
+  // lead view can keep it.
+  if (op === 'focus.show') req.params = { ...params, allNotes: true };
+  if (!page) return `cleo ${verb} ${shellQuote(String(params.taskId ?? params.id))} --full`;
+
+  req.params = { ...params, limit: 5 };
+  // --all would also change find's status filter. Preserve every supplied
+  // filter, including the positional query, exactly as the shell parsed it.
+  const end = argv.indexOf('--');
+  argv[0] = req.operation;
+  argv.splice(end < 0 ? argv.length : end, 0, '--limit', '0', '--verbose');
+  return `cleo ${argv.map(shellQuote).join(' ')}`;
+}
+
+/**
  * Create the MVI record projection middleware.
  *
  * @returns A `Middleware` that strips response data fields per
@@ -110,9 +172,10 @@ export function createMviRecordProjection(): Middleware {
     const opKey = `${req.domain}.${req.operation}`;
     const hasPlan = PROJECTION_PLANS[opKey] !== undefined;
 
+    const fullView = await leadFullView(req, opKey, mode);
     const response = await next();
 
-    if (!hasPlan) return response;
+    if (!hasPlan && !fullView) return response;
 
     let appliedMode = mode;
     if (response.success && response.data !== undefined) {
@@ -146,6 +209,10 @@ export function createMviRecordProjection(): Middleware {
         };
       } else {
         response.data = projected;
+        if (fullView) {
+          const { compactLeadRead } = await import('@cleocode/core/sessions/lead-read');
+          response.data = compactLeadRead(projected, opKey, fullView);
+        }
       }
     }
     // Stamp the choice on every response that ran through a planned op,

@@ -165,6 +165,7 @@ const statusCommand = defineCommand({
       type: 'string',
       description: 'Epic ID to scope status to',
     },
+    all: { type: 'boolean', description: 'Include stopped workers in project-wide lead status' },
     'merge-queue': {
       type: 'boolean',
       description: 'Show GitHub merge queue depth instead of epic status (T10445)',
@@ -210,7 +211,7 @@ const statusCommand = defineCommand({
       'query',
       'orchestrate',
       'status',
-      { epicId: args.epicId ?? args.epic },
+      { epicId: args.epicId ?? args.epic, ...(args.all && { _projection: 'full' }) },
       { command: 'orchestrate' },
     );
   },

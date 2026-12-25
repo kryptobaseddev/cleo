@@ -327,6 +327,13 @@ export const OPERATIONS: OperationDef[] = [
         description: 'With recentNotes, pass notePage.nextBeforeNote to read the preceding page.',
         cli: { flag: 'before-note' },
       },
+      {
+        name: 'holds',
+        type: 'boolean',
+        required: false,
+        description:
+          'Return every note that is or may be a hold, whole, in task.notePage. No note is marked as holding nothing yet, so this is every note.',
+      },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },

@@ -621,7 +621,7 @@ function applySinglePlan(data: unknown, plan: ProjectionPlan): unknown {
  *
  * @internal
  */
-function hoistListWithheld(
+export function hoistListWithheld(
   container: Record<string, unknown>,
   path: string,
   rows: readonly Record<string, unknown>[],

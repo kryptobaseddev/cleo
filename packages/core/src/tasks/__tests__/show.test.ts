@@ -89,6 +89,24 @@ describe('showTask', () => {
       }
     });
 
+    it('returns every note that may be a hold, whole (T15671)', async () => {
+      const notes = [
+        `HOLD T3 ${'why '.repeat(500)}`,
+        // Real T15098 notes that no hold rule recognises.
+        'no clearance to restart',
+        'Wait for #3507 before rebasing and publishing',
+        'Axiom PR freeze retained',
+      ];
+      await seedTasks(accessor, [{ id: taskId, notes }]);
+      expect(await taskShowOperation(env.tempDir, { taskId, holds: true })).toMatchObject({
+        success: true,
+        data: { task: { notePage: { items: notes, total: 4, nextBeforeNote: null } } },
+      });
+      expect(
+        await taskShowOperation(env.tempDir, { taskId, holds: true, recentNotes: 1 }),
+      ).toMatchObject({ success: false, error: { code: 'E_VALIDATION' } });
+    });
+
     it('refuses invalid page sizes, unpaired positions and stale bounds', async () => {
       await seedTasks(accessor, [{ id: taskId, notes: ['one'] }]);
       for (const params of [
