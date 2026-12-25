@@ -345,7 +345,14 @@ describe('ci.yml wiring (T13143)', () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
     const buildOs = '${{ fromJson(needs.changes.outputs.build_os) }}';
     expect(ci.jobs.build.strategy.matrix.os).toBe(buildOs);
-    expect(ci.jobs['build-verify'].strategy.matrix.os).toBe(buildOs);
+    // T15793: Linux verifies the shared build. Only the selected macOS leg
+    // still needs an independent cold build.
+    const verify = ci.jobs['build-verify'];
+    expect(verify['runs-on']).toBe('macos-latest');
+    expect(verify.if).toContain(
+      "contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')",
+    );
+    expect(verify.if).toContain("needs.changes.outputs.code == 'true'");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
     const testMatrix = '${{ fromJson(needs.changes.outputs.test_matrix) }}';
     expect(ci.jobs['unit-tests'].strategy.matrix.include).toBe(testMatrix);
@@ -457,10 +464,7 @@ describe('macos-main.yml: the newest main push gets a macOS result (T13143, opti
 describe('Build & Verify timeout (T13205)', () => {
   const ci = parseYaml(readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8'));
 
-  it('gives the macOS cold build 20 minutes and keeps Linux at 10', () => {
-    expect(ci.jobs['build-verify']['timeout-minutes']).toBe(
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
-      "${{ matrix.os == 'macos-latest' && 20 || 10 }}",
-    );
+  it('keeps the independent macOS cold build at 20 minutes', () => {
+    expect(ci.jobs['build-verify']['timeout-minutes']).toBe(20);
   });
 });

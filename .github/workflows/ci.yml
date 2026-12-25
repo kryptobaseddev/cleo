@@ -17,12 +17,9 @@ on:
   # trigger lets `release-prepare` dispatch CI for the branch explicitly; the
   # resulting check runs attach to the branch-tip SHA, which IS the PR head, so
   # protection is satisfied without a human pushing a commit.
-  workflow_dispatch: # Nightly full run on main. This is where the macOS unit-test and
-
-  # Build & Verify matrix runs (see the `os:` expressions below): macOS no
-  # longer runs on every push to main, because its runner pool was the CI
-  # bottleneck and its 2-shard layout outgrew `timeout-minutes`. Release
-  # preparation keeps its own macOS preflight.
+  workflow_dispatch:
+  # macos-main.yml runs the nightly macOS checks. The platform matrix below
+  # selects macOS for merge groups and labelled or Darwin-specific PRs.
   schedule:
     - cron: '17 7 * * *'
 
@@ -1617,7 +1614,7 @@ jobs:
   # even when an earlier one failed (`!cancelled()`), so each failure stays
   # attributable. `build` runs on every run that is not a release bump PR or a
   # draft PR, and this job skips on both, so it always has an artifact to
-  # restore. Build & Verify stays the cold build.
+  # restore. Release readiness uses that same build on PRs and merge groups.
   post-build-checks:
     name: Post-build Checks
     needs: [ biome, changes, build ]
@@ -1669,6 +1666,9 @@ jobs:
           fi
       - name: Install ripgrep (required for T1605 callsite-coverage validator)
         uses: ./.github/actions/install-ripgrep
+      - name: Release Readiness Preflight
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+        run: node packages/cleo/bin/cleo.js doctor release-readiness
       - name: "Canon Drift Check: Run canon drift gate"
         if: ${{ !cancelled() }}
         run: node packages/cleo/dist/cli/index.js check canon
@@ -1834,12 +1834,8 @@ jobs:
         run: pnpm unlink --global @cleocode/cleo
 
   changeset-lint:
-    # T13281: every changeset must parse. Release Readiness (a standalone
-    # workflow nothing requires) was the only PR check that ran this, so a
-    # broken changeset (#1879, #1907) merged green and broke the release.
-    # Runs on every PR: it uses the shared build output when the build ran,
-    # and builds itself when the build was skipped (a changeset-only or
-    # docs-only PR).
+    # T13281: every changeset must parse, even on runs that skip the shared
+    # build and the release readiness preflight.
     name: Changeset Lint (T13281)
     needs: [ changes, build ]
     if: always() && needs.changes.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
@@ -1873,8 +1869,7 @@ jobs:
         run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
       - run: pnpm install --frozen-lockfile
       - name: Build (the shared build was skipped)
-        # The full build, as Release Readiness does: a filtered core build
-        # trips over the core <-> brain build order.
+        # A filtered core build trips over the core <-> brain build order.
         if: needs.build.result != 'success'
         run: pnpm run build
       - name: Every changeset parses (lint-changesets)
@@ -1942,8 +1937,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       matrix:
-        # Same OS set as unit-tests (see the rationale there): macOS only on
-        # the nightly schedule and merge_group.
+        # Same OS set as unit-tests (scripts/ci-platform-matrix.mjs).
         os: ${{ fromJson(needs.changes.outputs.build_os) }}
       fail-fast: false
     steps:
@@ -1976,7 +1970,7 @@ jobs:
         # The crate's package.json declares "files": ["worktree-napi.*.node"]
         # so pnpm only copies in artifacts that exist at install time.
         shell: bash
-        run: |
+        run: &build-worktree-napi |
           cargo build --release -p worktree-napi
           case "${{ runner.os }}" in
             Linux)
@@ -2009,8 +2003,41 @@ jobs:
       - name: Build cant-napi native addon for CANT tests
         shell: bash
         run: pnpm --filter @cleocode/cant run build:napi
+      # T15793: preserve the cold build-order check on Linux. The macOS
+      # Build & Verify job runs the same checks on its own clean checkout.
+      - name: Install ripgrep (required for T1605 callsite-coverage validator)
+        if: &verify-linux runner.os == 'Linux' && needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/install-ripgrep
+      - name: Cold-state cleanup (defense against build-order regressions)
+        if: *verify-linux
+        shell: bash
+        run: &clean-dist rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo
       - name: Build packages (required for cross-package imports)
         run: pnpm run build
+      - name: Verify package dist files
+        if: *verify-linux
+        shell: bash
+        run: &verify-dist |
+          for file in packages/core/dist/index.js packages/lafs/dist/src/index.js \
+                      packages/caamp/dist/index.js packages/cant/dist/index.js \
+                      packages/runtime/dist/index.js packages/runtime/dist/gateway/mcp/index.js; do
+            test -f "$file" || { echo "::error::$file missing"; exit 1; }
+          done
+      - name: Verify CLI binary
+        if: *verify-linux
+        shell: bash
+        run: node packages/cleo/dist/cli/index.js version
+      # T12116: invoking the shim through node would bypass its shebang.
+      - name: Verify bin shim runs via its shebang
+        if: *verify-linux
+        shell: bash
+        run: &verify-shebang |
+          chmod +x packages/cleo/bin/cleo.js
+          ./packages/cleo/bin/cleo.js --version
+      - name: Built CLI startup graph and module budgets (arch gate 39 / T13126)
+        if: *verify-linux
+        shell: bash
+        run: node scripts/check-cli-startup-graph.mjs
       # T13686: the generated gateway client is derived from the OPERATIONS
       # registry; an op added without `pnpm --filter @cleocode/core run gen:sdk`
       # fails here. It reads the core dist the step above just built.
@@ -2359,52 +2386,14 @@ jobs:
         run: node packages/core/scripts/check-core-bundle-budget.mjs
 
   build-verify:
-    name: Build & Verify (${{ matrix.os }})
+    name: Build & Verify (macos-latest)
     needs: [ biome, changes ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
-    runs-on: ${{ matrix.os }}
-    # T13205: macOS cold builds vary 4.5-8+ min (runner variance), so 10 cancelled
-    # whole PR runs: the last 20 macOS Build & Verify jobs (2026-10-04) had a
-    # p50 of 8.3 min and a p95 of 10.5, with 6 of 20 killed by the timeout, so
-    # that p95 is censored. The uncensored proxy is `Build (macos-latest)`, the
-    # same cold build under a 25-min timeout: p95 12.5, max 12.6 over its last
-    # 20 runs. macOS gets 20 (1.6x that max); Linux (3.4 min) keeps 10. The cold
-    # build is the point of this job, so it is not cached.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
-    strategy:
-      matrix:
-        # Windows temporarily disabled pending T9182/T9181 follow-up.
-        # T12177 (gh#1359): macOS runs on what LANDS, not on every PR push.
-        # Measured 2026-09-13: `Unit Tests (macos-latest, shard 1)` took 33.0
-        # min against 18.6 min for the identical ubuntu shard, and macOS was
-        # 4,071 s of the run's 8,290 job-seconds (49%). It was therefore both
-        # the entire critical path of every PR and half the cost — while
-        # `required_status_checks.strict` guaranteed the commit it validated
-        # would be invalidated by the next merge to main. The coverage was
-        # real; the commit it covered was never the one that landed.
-        #
-        # So macOS moves to the two events that ARE the landed commit:
-        # `push` to main (post-merge verification, which is what exists today)
-        # and `merge_group`. The merge-queue arm is deliberately kept even
-        # though this repo cannot use it — merge queue requires an
-        # organization-owned repository and `kryptobaseddev` is a personal
-        # account, verified 2026-09-13 by a controlled pair against
-        # POST /rulesets: `{"type":"merge_queue"}` returns 422 "Invalid rule"
-        # while `{"type":"deletion"}` on the same endpoint returns 201. If the
-        # repo is ever transferred to an org, macOS becomes a pre-merge gate
-        # again by enabling the queue, with no change to this file.
-        #
-        # The tradeoff this accepts: a macOS-only regression now lands on main
-        # before it is detected, instead of blocking the PR.
-        #
-        # 2026-09-29 (owner-approved): macOS moved again, from every push to
-        # main to the NIGHTLY `schedule` run (plus release preparation, which
-        # has its own macOS preflight). On push the macOS shards hit
-        # `timeout-minutes: 55` (build 575 s + 42 min of vitest over 2 shards),
-        # so main went red/cancelled on a timeout, not a failure. A macOS-only
-        # regression is now detected by the next nightly run instead.
-        os: ${{ fromJson(needs.changes.outputs.build_os) }}
-      fail-fast: false
+    if: >-
+      needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' &&
+      needs.changes.outputs.draft != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    runs-on: macos-latest
+    # T13205: the cold macOS build exceeded ten minutes in 6 of 20 runs.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -2425,26 +2414,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      # ──────────────────────────────────────────────────────────────────
-      # COLD-STATE BUILD GATE
-      #
-      # Purpose: catch workspace-dependency-order regressions in build.mjs
-      # at PR-time, never at release-time.
-      #
-      # Background: in v2026.4.8 the release workflow failed at the Build
-      # step because caamp's tsup DTS resolver couldn't find @cleocode/cant
-      # — caamp had grown a new import that depended on cant's .d.ts files
-      # being present on disk before caamp built, but build.mjs's order had
-      # caamp building first. The bug only reproduced from a fully clean
-      # state (no dist, no tsbuildinfo) because local re-builds left stale
-      # dist files behind that masked the gap.
-      #
-      # CI checkouts are already fresh, so this defensive `rm -rf` is
-      # belt-and-braces — it guarantees the build runs from zero state
-      # regardless of any future caching changes to actions/checkout or
-      # actions/cache. If someone reorders build.mjs incorrectly again,
-      # this step fails and blocks the merge.
-      # ──────────────────────────────────────────────────────────────────
       # Rust dependency cache only: the JS build below stays cold (the purpose
       # of this job), and workspace crates are still compiled every run.
       # Caches ~/.cargo registry/git and target/ dependency builds, keyed on
@@ -2455,96 +2424,24 @@ jobs:
         # Must run before `pnpm install` so the file:link to crates/worktree-napi
         # picks up the .node binary. See the `build` job for context.
         shell: bash
-        run: |
-          cargo build --release -p worktree-napi
-          case "${{ runner.os }}" in
-            Linux)
-              triple="linux-x64-gnu"
-              if [[ "$(uname -m)" == "aarch64" ]]; then
-                triple="linux-arm64-gnu"
-              fi
-              cp target/release/libworktree_napi.so "crates/worktree-napi/worktree-napi.${triple}.node"
-              ;;
-            macOS)
-              triple="darwin-x64"
-              if [[ "$(uname -m)" == "arm64" ]]; then
-                triple="darwin-arm64"
-              fi
-              cp target/release/libworktree_napi.dylib "crates/worktree-napi/worktree-napi.${triple}.node"
-              ;;
-            Windows)
-              triple="win32-x64-msvc"
-              if [[ "${PROCESSOR_ARCHITECTURE:-}" == "ARM64" ]]; then
-                triple="win32-arm64-msvc"
-              fi
-              cp target/release/worktree_napi.dll "crates/worktree-napi/worktree-napi.${triple}.node"
-              ;;
-          esac
+        run: *build-worktree-napi
       - run: pnpm install --frozen-lockfile
       - name: Install ripgrep (required for T1605 callsite-coverage validator)
         uses: ./.github/actions/install-ripgrep
       - name: Cold-state cleanup (defense against build-order regressions)
         shell: bash
-        run: |
-          rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo
-          echo "Cleaned dist and tsbuildinfo from all packages."
+        run: *clean-dist
       - name: Build all packages from cold state (catches dep-order regressions)
         run: node build.mjs
-      - name: Verify core dist exists
+      - name: Verify package dist files
         shell: bash
-        run: |
-          test -f packages/core/dist/index.js || (echo "packages/core/dist/index.js missing" && exit 1)
-      - name: Verify lafs dist exists
-        shell: bash
-        run: |
-          test -f packages/lafs/dist/src/index.js || (echo "packages/lafs/dist/src/index.js missing" && exit 1)
-      - name: Verify caamp dist exists
-        shell: bash
-        run: |
-          test -f packages/caamp/dist/index.js || (echo "packages/caamp/dist/index.js missing" && exit 1)
-      - name: Verify cant dist exists
-        shell: bash
-        run: |
-          test -f packages/cant/dist/index.js || (echo "packages/cant/dist/index.js missing" && exit 1)
-      - name: Verify runtime dist exists
-        shell: bash
-        run: |
-          test -f packages/runtime/dist/index.js || (echo "packages/runtime/dist/index.js missing" && exit 1)
+        run: *verify-dist
       - name: Verify CLI binary
         shell: bash
         run: node packages/cleo/dist/cli/index.js version
-      # T12116: execute the bin shim through its OWN SHEBANG, on every platform
-      # in the matrix. Until now nothing in CI did — "Verify CLI binary" above
-      # invokes `dist/cli/index.js` directly, and the only other reference to
-      # `bin/cleo.js` in any workflow is a `chmod +x`. So the entry point every
-      # user actually types had zero coverage of the path that resolves it.
-      #
-      # That matters most for the shebang itself, which carries Node flags via
-      # `env -S`. If a platform's `env` rejects `-S` the shim does not degrade —
-      # it fails to start at all, because there is no interpreter to fall back
-      # to, and the in-file fallback never runs. `node bin/cleo.js` would pass
-      # while the real invocation was broken, so this step must NOT use `node`.
       - name: Verify bin shim runs via its shebang
         shell: bash
-        run: |
-          chmod +x packages/cleo/bin/cleo.js
-          ./packages/cleo/bin/cleo.js --version
-      - name: Built CLI startup graph and module budgets (arch gate 39 / T13126)
-        # Gates 19 and 25 read the CLI SOURCE graph; this one measures the BUILT
-        # bundle the build above just produced. It fails when dist/cli/index.js
-        # statically imports a CORE or contracts barrel, or when `--version`,
-        # `--help` or `show` (run in a throwaway sandbox) exceed their module
-        # budgets or RSS ceilings. Module counts are deterministic for a given
-        # lockfile, so Linux alone carries the ratchet.
-        if: runner.os == 'Linux'
-        shell: bash
-        run: node scripts/check-cli-startup-graph.mjs
-      - name: Verify runtime gateway/mcp dist exists
-        # R8 (T11259): standalone packages/mcp-adapter deleted; MCP transport consolidated
-        # into @cleocode/runtime/gateway/mcp. Verify the runtime dist ships the mcp adapter.
-        shell: bash
-        run: |
-          test -f packages/runtime/dist/gateway/mcp/index.js || (echo "packages/runtime/dist/gateway/mcp/index.js missing — build.mjs did not build @cleocode/runtime" && exit 1)
+        run: *verify-shebang
 
   packed-artifact:
     name: Packed CLI and Studio Artifact
