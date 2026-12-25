@@ -7,7 +7,7 @@ const { mockEmitLocal, mockMcpFactory } = vi.hoisted(() => ({
   mockMcpFactory: vi.fn(),
 }));
 
-vi.mock('@cleocode/runtime/gateway/mcp', () => {
+vi.mock('@cleocode/runtime/gateway/mcp/task-v1-emitter', () => {
   mockMcpFactory();
   return { emitLocalTaskV1Projection: mockEmitLocal };
 });
@@ -66,7 +66,7 @@ describe('task/v1 dispatch middleware', () => {
     expect(emit).not.toHaveBeenCalled();
   });
 
-  it('skips loading @cleocode/runtime/gateway/mcp for plain tasks.update notes (T15739)', async () => {
+  it('skips loading @cleocode/runtime/gateway/mcp/task-v1-emitter for plain tasks.update notes (T15739)', async () => {
     const prev = process.env['CLEO_AGENTMBX_DISABLE'];
     delete process.env['CLEO_AGENTMBX_DISABLE'];
     try {

@@ -20,7 +20,7 @@ import {
   projectTaskV1Result,
   type TaskV1Codec,
   taskV1CodecFrom,
-} from './task-v1.js';
+} from './task-v1-projection.js';
 
 /** Dependencies of {@link createTaskV1ProjectionEmitter}. */
 export interface TaskV1ProjectionEmitterOptions {
