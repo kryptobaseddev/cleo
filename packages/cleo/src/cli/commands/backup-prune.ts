@@ -73,6 +73,10 @@ export const backupPruneSubCommand = defineCommand({
       description: 'Remove planned snapshots and write a durable prune receipt',
       default: false,
     },
+    'plan-hash': {
+      type: 'string',
+      description: 'Required with --apply. Use the planHash from --dry-run with the same options.',
+    },
     'max-bytes': {
       type: 'string',
       description:
@@ -104,7 +108,23 @@ export const backupPruneSubCommand = defineCommand({
         ExitCode.VALIDATION_ERROR,
         {
           name: 'E_VALIDATION',
-          fix: 'Run `cleo backup prune --dry-run` to preview, or `cleo backup prune --apply` to remove.',
+          fix: 'Run `cleo backup prune --dry-run` to preview, then use --apply with --plan-hash.',
+        },
+        { operation: 'backup.prune' },
+      );
+      process.exitCode = ExitCode.VALIDATION_ERROR;
+      return;
+    }
+
+    const planHash = argsBag['plan-hash'];
+    if (apply && (typeof planHash !== 'string' || !/^[a-f0-9]{64}$/.test(planHash))) {
+      // @sync-invariant none:input-shape a local prune requires a preview hash
+      cliError(
+        'Missing or invalid --plan-hash for --apply.',
+        ExitCode.VALIDATION_ERROR,
+        {
+          name: 'E_VALIDATION',
+          fix: 'Run `cleo backup prune --dry-run` and pass its planHash with --apply --plan-hash.',
         },
         { operation: 'backup.prune' },
       );
@@ -157,7 +177,8 @@ export const backupPruneSubCommand = defineCommand({
 
     let result: BackupPruneResult;
     try {
-      result = runBackupPrune({
+      result = await runBackupPrune({
+        ...(typeof planHash === 'string' && { planHash }),
         projectRoot: getProjectRoot(),
         dryRun,
         includeLegacy,
@@ -190,7 +211,7 @@ export const backupPruneSubCommand = defineCommand({
 
     if (result.dryRun && result.summary.removeCount > 0) {
       humanInfo(
-        'Re-run with `cleo backup prune --apply` to remove these files and write a receipt.',
+        `Re-run with the same options, replacing --dry-run with --apply --plan-hash ${result.planHash}.`,
       );
     }
 

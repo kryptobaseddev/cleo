@@ -6,6 +6,7 @@
  * @task T14278
  */
 
+import './fixtures/backup-processes.js';
 import {
   copyFileSync,
   existsSync,

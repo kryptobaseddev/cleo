@@ -13,6 +13,7 @@
  * @task T13710
  */
 
+import './fixtures/backup-processes.js';
 import { createHash } from 'node:crypto';
 import {
   existsSync,

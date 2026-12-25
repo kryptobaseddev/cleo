@@ -29,9 +29,11 @@ import {
 import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type { BackupPruneSetKind } from '@cleocode/contracts';
 import { getLogger } from '../logger.js';
 import {
   type OpenBackupFilesProbe,
+  type OpenBackupFilesResult,
   openProcessKeepReason,
   probeOpenBackupFiles,
 } from './backup-open-files.js';
@@ -59,8 +61,8 @@ export function formatBackupTimestamp(d: Date): string {
  * let one backup with many payloads delete its own store snapshot).
  *
  * Only rotates files matching the `createBackup` filename scheme
- * (`<file>.<type>-YYYYMMDD-HHmmss` for the canonical timestamp shape OR
- * `<file>.<type>-<iso-with-dashes>` for backward compatibility) so it never
+ * (`<file>.<type>-YYYYMMDD-HHmmss`). Safety and ISO backups are reserved
+ * for explicit operator prune. Count rotation never
  * touches files produced by `vacuumIntoBackupAll` in the same directory.
  * Non-fatal — filesystem errors are silently swallowed.
  * Recovery rows absent or older in live pin their whole backup group past the cap.
@@ -90,9 +92,9 @@ export function rotateBackupDir(
 ): BackupRotation {
   const deleted: string[] = [];
   const retained: Record<string, string> = {};
+  let openProbe: OpenBackupFilesResult | undefined;
   try {
-    // Match `<anything>.${backupType}-<timestamp>` where timestamp is either
-    // canonical (`YYYYMMDD-HHmmss`) or legacy-ISO (`YYYY-MM-DDTHH-MM-SS-mmmZ`).
+    // Match only canonical timestamps in automatic rotation.
     // Excludes:
     //   - `.meta.json` sidecars (filtered explicitly below)
     //   - `.tmp` partial writes
@@ -100,21 +102,20 @@ export function rotateBackupDir(
     //     those start with the prefix, not `.<file>.${backupType}-`.
     const escapedType = backupType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const ownedPattern = new RegExp(`\\.${escapedType}-`);
-    const groups = new Map<string, { names: string[]; mtimeMs: number }>();
-    for (const f of readdirSync(backupDir)) {
+    const groups = new Map<string, { names: string[]; stamp: number }>();
+    const names = readdirSync(backupDir);
+    for (const f of names) {
       if (f.endsWith('.meta.json') || f.endsWith('.tmp') || !ownedPattern.test(f)) continue;
       // A pinned backup (T12535) is never rotated and does not count toward the cap.
       if (isPinnedBackup(backupDir, f, backupType)) continue;
       const id = backupIdOf(f, backupType) ?? f;
-      const mtimeMs = statSync(join(backupDir, f)).mtimeMs;
+      const stamp = retentionStamp(backupType, id.slice(backupType.length + 1), Date.now());
+      if (stamp === null || !lstatSync(join(backupDir, f)).isFile()) continue;
       const group = groups.get(id);
-      if (group === undefined) groups.set(id, { names: [f], mtimeMs });
-      else {
-        group.names.push(f);
-        group.mtimeMs = Math.max(group.mtimeMs, mtimeMs);
-      }
+      if (group === undefined) groups.set(id, { names: [f], stamp });
+      else group.names.push(f);
     }
-    const files = [...groups.values()].sort((a, b) => a.mtimeMs - b.mtimeMs); // oldest first
+    const files = [...groups.values()].sort((a, b) => a.stamp - b.stamp);
 
     if (files.length > maxSnapshots) {
       const markers = readMarkerSnapshots(backupDir);
@@ -147,16 +148,19 @@ export function rotateBackupDir(
             .slice(0, files.length - maxSnapshots)
             .flatMap((g) => g.names.map((n) => join(backupDir, n)))
         : [];
-    const openProbe =
-      candidatePaths.length > 0
-        ? (opts.openFilesProbe ?? probeOpenBackupFiles)(candidatePaths)
-        : null;
+    for (const name of names) {
+      if (name.startsWith(backupType + '-') && name.endsWith('.meta.json'))
+        candidatePaths.push(join(backupDir, name));
+    }
+    openProbe = (opts.openFilesProbe ?? probeOpenBackupFiles)(candidatePaths);
 
     while (files.length > maxSnapshots) {
       const oldest = files.shift();
       if (!oldest) break;
       const oldestPaths = oldest.names.map((n) => join(backupDir, n));
-      const openReason = openProbe ? openProcessKeepReason(openProbe, oldestPaths) : null;
+      const id = backupIdOf(oldest.names[0] ?? '', backupType);
+      if (id) oldestPaths.push(join(backupDir, id + '.meta.json'));
+      const openReason = openProcessKeepReason(openProbe, oldestPaths);
       if (openReason !== null) {
         for (const name of oldest.names) retained[name] = openReason;
         getLogger('backup-rotation').warn(
@@ -197,7 +201,7 @@ export function rotateBackupDir(
   return {
     deleted,
     retained,
-    sidecars: sweepOrphanSidecars(backupDir, backupType),
+    sidecars: openProbe ? sweepOrphanSidecars(backupDir, backupType, openProbe) : [],
     keptAll: null,
     unreadable: [],
     error: null,
@@ -218,14 +222,26 @@ export function rotateBackupDir(
  * @param backupType - The backup type whose sidecars are swept.
  * @returns The sidecar files removed.
  */
-export function sweepOrphanSidecars(backupDir: string, backupType: string): string[] {
+export function sweepOrphanSidecars(
+  backupDir: string,
+  backupType: string,
+  probe?: OpenBackupFilesResult,
+): string[] {
   const removed: string[] = [];
   try {
     const names = readdirSync(backupDir);
     const present = new Set(names);
+    const open =
+      probe ??
+      probeOpenBackupFiles(
+        names.filter((n) => n.endsWith('.meta.json')).map((n) => join(backupDir, n)),
+      );
     for (const name of names) {
       if (!name.startsWith(`${backupType}-`) || !name.endsWith('.meta.json')) continue;
       const id = name.slice(0, -'.meta.json'.length);
+      if (retentionStamp(backupType, id.slice(backupType.length + 1), Date.now()) === null)
+        continue;
+      if (openProcessKeepReason(open, [join(backupDir, name)]) !== null) continue;
       const sidecar = readSidecar(backupDir, id);
       if (sidecar === null || sidecar.pinned === true || sidecar.backupId !== id) continue;
       // A backup that captured nothing has no file to lose.
@@ -653,15 +669,31 @@ export const DEFAULT_BACKUP_MAX_COUNT = 10;
 /** Vacuum-snapshot prefixes managed by the cap (one snapshot run each). */
 const VACUUM_PREFIXES = new Set(['tasks', 'brain', 'conduit']);
 
-/** Backup types whose sets the cap manages. */
-const CAPPED_TYPES = new Set(['snapshot', 'migration', 'safety']);
-
-/** Normalize a canonical (`YYYYMMDD-HHmmss`) or legacy ISO (`YYYY-MM-DDTHH-MM-SS-mmmZ`) stamp to `YYYYMMDD-HHmmss`. */
-export function normalizeBackupStamp(raw: string): string | null {
-  if (/^\d{8}-\d{6}$/.test(raw)) return raw;
-  const iso = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-\d{3})?Z?$/.exec(raw);
-  if (!iso) return null;
-  return `${iso[1]}${iso[2]}${iso[3]}-${iso[4]}${iso[5]}${iso[6]}`;
+/** Parse local canonical stamps and UTC ISO stamps to epoch ms, rejecting impossible dates. */
+export function normalizeBackupStamp(raw: string): number | null {
+  const compact = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})$/.exec(raw);
+  const parts =
+    compact ?? /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?Z?$/.exec(raw);
+  if (!parts) return null;
+  const year = Number(parts[1]);
+  const month = Number(parts[2]) - 1;
+  const day = Number(parts[3]);
+  const hour = Number(parts[4]);
+  const minute = Number(parts[5]);
+  const second = Number(parts[6]);
+  if (compact) {
+    const local = new Date(year, month, day, hour, minute, second);
+    return formatBackupTimestamp(local) === raw ? local.getTime() : null;
+  }
+  const utc = new Date(Date.UTC(year, month, day, hour, minute, second, Number(parts[7] ?? 0)));
+  return utc.getUTCFullYear() === year &&
+    utc.getUTCMonth() === month &&
+    utc.getUTCDate() === day &&
+    hour < 24 &&
+    minute < 60 &&
+    second < 60
+    ? utc.getTime()
+    : null;
 }
 
 /**
@@ -690,10 +722,10 @@ interface SetFile {
 interface BackupSet {
   /** `vacuum-<stamp>` or `<type>-<stamp>`. */
   readonly key: string;
-  /** `YYYYMMDD-HHmmss`. */
-  readonly stamp: string;
-  /** `vacuum`, `snapshot` or `migration`. */
-  readonly kind: string;
+  /** Epoch milliseconds. */
+  readonly stamp: number;
+  /** Snapshot family. */
+  readonly kind: BackupPruneSetKind;
   readonly files: SetFile[];
   bytes: number;
 }
@@ -782,10 +814,23 @@ export function snapshotOpens(path: string): boolean {
   return probeSnapshot(path) === 'ok';
 }
 
+// Future stamps cannot authorize deletion. Safety and ISO sets require an operator preview.
+function retentionStamp(kind: string, raw: string, now: number, operator = false): number | null {
+  if (!operator && (kind === 'safety' || raw.includes('T'))) return null;
+  const stamp = normalizeBackupStamp(raw);
+  return stamp !== null && stamp <= now ? stamp : null;
+}
+
 /** Group a backup directory's files into capped sets; other files belong to none. */
-function backupSets(names: readonly string[]): Map<string, BackupSet> {
+export function backupSets(
+  names: readonly string[],
+  now = Date.now(),
+  operator = false,
+): Map<string, BackupSet> {
   const sets = new Map<string, BackupSet>();
-  const add = (key: string, stamp: string, kind: string, file: SetFile): void => {
+  const add = (key: string, raw: string, kind: BackupPruneSetKind, file: SetFile): void => {
+    const stamp = retentionStamp(kind, raw, now, operator);
+    if (stamp === null) return;
     let set = sets.get(key);
     if (set === undefined) {
       set = { key, stamp, kind, files: [], bytes: 0 };
@@ -802,32 +847,12 @@ function backupSets(names: readonly string[]): Map<string, BackupSet> {
       });
       continue;
     }
-    const typed =
-      /^(.+)\.(snapshot|migration|safety)-(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)$/.exec(
-        name,
-      );
-    if (typed && CAPPED_TYPES.has(typed[2] ?? '')) {
-      const rawStamp = typed[3] ?? '';
-      const stamp = normalizeBackupStamp(rawStamp);
-      if (stamp !== null) {
-        add(`${typed[2]}-${rawStamp}`, stamp, typed[2] ?? '', {
-          name,
-          role: roleOf(typed[2] ?? '', typed[1] ?? ''),
-        });
-      }
-      continue;
-    }
-    const meta =
-      /^(snapshot|migration|safety)-(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)\.meta\.json$/.exec(
-        name,
-      );
-    if (meta) {
-      const rawStamp = meta[2] ?? '';
-      const stamp = normalizeBackupStamp(rawStamp);
-      if (stamp !== null) {
-        add(`${meta[1]}-${rawStamp}`, stamp, meta[1] ?? '', { name, role: null });
-      }
-    }
+    const typed = /^(.+)\.(snapshot|migration|safety)-(.+)$/.exec(name);
+    const meta = /^(snapshot|migration|safety)-(.+)\.meta\.json$/.exec(name);
+    const kind = typed?.[2] ?? meta?.[1];
+    if (kind !== 'snapshot' && kind !== 'migration' && kind !== 'safety') continue;
+    const raw = typed?.[3] ?? meta?.[2] ?? '';
+    add(kind + '-' + raw, raw, kind, { name, role: typed ? roleOf(kind, typed[1] ?? '') : null });
   }
   return sets;
 }
@@ -892,7 +917,8 @@ export function enforceBackupByteCap(
       return 0;
     }
   };
-  const sets = backupSets(names);
+  // A symlink to the oldest snapshot cannot serve as its newer copy.
+  const sets = backupSets(names.filter((name) => lstatSync(join(backupDir, name)).isFile()));
   let total = 0;
   for (const name of names) total += size(name);
   for (const set of sets.values()) set.bytes = set.files.reduce((n, f) => n + size(f.name), 0);
@@ -911,7 +937,7 @@ export function enforceBackupByteCap(
   if (total <= maxBytes) return finish();
 
   // Every copy of each role, newest first.
-  const copiesOf = new Map<string, Array<{ name: string; stamp: string }>>();
+  const copiesOf = new Map<string, Array<{ name: string; stamp: number }>>();
   for (const set of sets.values()) {
     for (const f of set.files) {
       if (f.role === null) continue;
@@ -920,7 +946,7 @@ export function enforceBackupByteCap(
       copiesOf.set(f.role, list);
     }
   }
-  for (const list of copiesOf.values()) list.sort((a, b) => (a.stamp < b.stamp ? 1 : -1));
+  for (const list of copiesOf.values()) list.sort((a, b) => b.stamp - a.stamp);
 
   const markers = readMarkerSnapshots(backupDir);
   const markersUnreadable = markers.error !== null || markers.unreadable.length > 0;
@@ -930,7 +956,7 @@ export function enforceBackupByteCap(
     for (const f of set.files) lookFor.add(f.name);
   }
   const receipts = readReceiptReferences(backupDir, lookFor);
-  const oldestFirst = [...sets.values()].sort((a, b) => (a.stamp < b.stamp ? -1 : 1));
+  const oldestFirst = [...sets.values()].sort((a, b) => a.stamp - b.stamp);
   const candidatePaths = oldestFirst.flatMap((set) =>
     set.files.map((f) => join(backupDir, f.name)),
   );

@@ -17,7 +17,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { macProbeWarnings } from '../worktree/in-use-probe.js';
 
@@ -115,8 +115,8 @@ function probeLinuxOpenFiles(existing: readonly string[]): OpenBackupFilesResult
       const list = inodeToPaths.get(key) ?? [];
       list.push(filePath);
       inodeToPaths.set(key, list);
-    } catch {
-      // File vanished before probe — nothing to protect.
+    } catch (err) {
+      return failClosed(existing, 'open-process probe incomplete: ' + String(err));
     }
   }
   if (inodeToPaths.size === 0) {
@@ -127,6 +127,12 @@ function probeLinuxOpenFiles(existing: readonly string[]): OpenBackupFilesResult
   const holders = new Map<string, Set<number>>();
   let pidDirs: string[];
   try {
+    // hidepid=2 can hide entire process directories, with no per-PID EACCES.
+    const mounts = readFileSync('/proc/self/mounts', 'utf8');
+    const proc = mounts.split('\n').find((line) => line.split(' ')[1] === '/proc');
+    if (!proc || /(?:,|\s)hidepid=(?!0(?:,|\s)|off(?:,|\s))/.test(proc)) {
+      return failClosed(existing, 'open-process probe incomplete: limited /proc visibility');
+    }
     pidDirs = readdirSync('/proc').filter((name) => /^\d+$/.test(name));
   } catch (err) {
     return failClosed(
@@ -140,9 +146,9 @@ function probeLinuxOpenFiles(existing: readonly string[]): OpenBackupFilesResult
     let fds: string[];
     try {
       fds = readdirSync(`/proc/${pidStr}/fd`);
-    } catch {
-      // Another user's process or exited between readdir and inspect.
-      continue;
+    } catch (err) {
+      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') continue;
+      return failClosed(existing, 'open-process probe incomplete: ' + String(err));
     }
     for (const fd of fds) {
       try {
@@ -158,8 +164,9 @@ function probeLinuxOpenFiles(existing: readonly string[]): OpenBackupFilesResult
           }
           set.add(pid);
         }
-      } catch {
-        // Descriptor closed or unreadable.
+      } catch (err) {
+        if (err instanceof Error && 'code' in err && err.code === 'ENOENT') continue;
+        return failClosed(existing, 'open-process probe incomplete: ' + String(err));
       }
     }
   }
@@ -176,23 +183,40 @@ function probeLinuxOpenFiles(existing: readonly string[]): OpenBackupFilesResult
 
 /** Probe candidate files on Windows by attempting non-shared read opens. */
 function probeWindowsOpenFiles(existing: readonly string[]): OpenBackupFilesResult {
-  const openPaths = new Set<string>();
-  for (const filePath of existing) {
-    const script = `$s=[IO.File]::Open('${filePath.replaceAll("'", "''")}','Open','Read','None');$s.Dispose()`;
-    const probe = spawnSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-EncodedCommand',
-        Buffer.from(`$ErrorActionPreference='Stop';${script}`, 'utf16le').toString('base64'),
-      ],
-      { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'pipe'] },
+  // Keep paths out of the command line and PowerShell source, including non-ASCII paths.
+  const script = `$ErrorActionPreference='Stop'
+    $json=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd()))
+    foreach ($path in (ConvertFrom-Json -InputObject $json)) {
+      try { [IO.File]::Open($path,'Open','Read','None').Dispose(); [Console]::Write('0') }
+      catch { [Console]::Write('1') }
+    }`;
+  const probe = spawnSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-EncodedCommand',
+      Buffer.from(script, 'utf16le').toString('base64'),
+    ],
+    {
+      encoding: 'utf8',
+      timeout: 5_000,
+      input: Buffer.from(JSON.stringify(existing)).toString('base64'),
+    },
+  );
+  if (
+    probe.error ||
+    probe.status !== 0 ||
+    probe.stderr ||
+    probe.stdout.length !== existing.length ||
+    /[^01]/.test(probe.stdout)
+  ) {
+    return failClosed(
+      existing,
+      'open-process probe incomplete: PowerShell failed or returned partial results',
     );
-    if (probe.error || probe.status !== 0) {
-      openPaths.add(filePath);
-    }
   }
+  const openPaths = new Set(existing.filter((_, i) => probe.stdout[i] === '1'));
   return { openPaths, holdersByPath: new Map(), error: null };
 }
 

@@ -10,7 +10,7 @@
  *   3. **Total byte budget** — bounds total bytes (`maxBytes`, defaulting to
  *      {@link resolveBackupMaxBytes}).
  *   4. **Legacy backup cleanup** — optionally removes covered legacy
- *      `.cleo/cleo.db.bak-*`, `.cleo/*-pre-cleo.db.bak`, and deprecated
+ *      `.cleo/cleo.db.bak-*` and deprecated
  *      `.cleo/backups/snapshot/` files once a newer verified snapshot covers
  *      their store role.
  *
@@ -35,12 +35,15 @@
  * @task T15784
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   appendFileSync,
+  closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   renameSync,
   unlinkSync,
@@ -58,6 +61,7 @@ import type {
   BackupPruneResult,
   BackupPruneSetKind,
 } from '@cleocode/contracts';
+import { DEFAULT_SOFT_RETENTION_DAYS } from '../doctor/legacy-backups.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import {
   type OpenBackupFilesProbe,
@@ -65,21 +69,23 @@ import {
   probeOpenBackupFiles,
 } from './backup-open-files.js';
 import {
+  backupSets,
   DEFAULT_BACKUP_MAX_BYTES_CEILING,
   EMPTY_COPY,
   formatBackupTimestamp,
   isPinnedBackup,
-  normalizeBackupStamp,
   probeSnapshot,
   readMarkerSnapshots,
   readReceiptReferences,
   resolveBackupMaxBytes,
   resolveBackupMaxCount,
 } from './backup-sidecar.js';
-import { sweepDocsBytePool } from './docs-bytes-backup.js';
+import { acquireLock } from './lock.js';
 import { snapshotRecoveryReason } from './recover-malformed-db.js';
 import {
   DEFAULT_SNAPSHOT_RETENTION,
+  GATE_LOCK_BASENAME,
+  SNAPSHOT_LOCK_STALE_MS,
   type SnapshotRetentionPolicy,
   selectSnapshotsToKeep,
 } from './snapshot-gate.js';
@@ -87,22 +93,14 @@ import {
 /** Subdirectory under `<backupDir>` holding durable JSON prune receipts. */
 export const PRUNE_RECEIPTS_DIR_NAME = 'prune-receipts';
 
-/** Vacuum snapshot prefixes grouped as project store backups. */
-const VACUUM_PREFIXES = new Set(['tasks', 'brain', 'conduit']);
-
-/** Typed system-backup prefixes managed in `.cleo/backups/sqlite/`. */
-const MANAGED_TYPED_KINDS = new Set<'snapshot' | 'migration' | 'safety'>([
-  'snapshot',
-  'migration',
-  'safety',
-]);
-
 /** Options accepted by {@link runBackupPrune}. */
 export interface BackupPruneOptions {
   /** Absolute project root (resolves `.cleo/backups/sqlite/` via {@link resolveStoreCleoDir}). */
   readonly projectRoot: string;
   /** Preview mode: when `true` (default), deletes nothing and writes no receipt. */
   readonly dryRun?: boolean;
+  /** Required on apply to bind deletion to the reviewed dry run. */
+  readonly planHash?: string;
   /** Override maximum retained snapshot set count (defaults to `resolveBackupMaxCount`). */
   readonly maxCount?: number;
   /** Override total byte budget (defaults to `resolveBackupMaxBytes`, or ceiling if store absent). */
@@ -131,209 +129,59 @@ interface PruneSetFile {
 /** Internal representation of a candidate backup set or legacy artefact. */
 interface PruneCandidateSet {
   readonly key: string;
-  readonly stamp: string;
+  readonly stamp: number;
   readonly kind: BackupPruneSetKind;
   readonly files: PruneSetFile[];
   bytes: number;
   readonly isLegacy: boolean;
 }
 
-/** Safe file byte size (0 on stat error). */
-function safeFileSize(filePath: string): number {
-  try {
-    return lstatSync(filePath).size;
-  } catch {
-    return 0;
-  }
-}
-
-/** Safe file mtime-derived `YYYYMMDD-HHmmss` stamp for legacy files without a canonical stamp. */
-function stampFromMtime(filePath: string): string {
-  try {
-    return formatBackupTimestamp(lstatSync(filePath).mtime);
-  } catch {
-    return '19700101-000000';
-  }
-}
-
-/** Map a canonical backup file to its logical store role, or `null` for sidecars. */
-function roleOfCanonical(kind: BackupPruneSetKind, base: string): string | null {
-  if (kind === 'vacuum') return base === 'tasks' ? 'cleo.db' : `${base}.db`;
-  return base;
-}
-
-/** Whether a top-level `.cleo/` filename is a legacy store `.bak` artefact (`cleo.db.bak-*`, `*-pre-cleo.db.bak`). */
-function isLegacyTopLevelBak(name: string): boolean {
-  if (name === 'cleo.db' || name === 'cleo.db-wal' || name === 'cleo.db-shm') return false;
-  if (/^cleo\.db\.bak(?:[-.].+)?$/.test(name)) return true;
-  if (name.endsWith('-pre-cleo.db.bak')) return true;
-  return false;
-}
-
-/** Logical store role for a top-level legacy `.bak` file. */
-function legacyBakRole(name: string): string {
-  if (name.startsWith('cleo.db.bak') || name === 'cleo-pre-cleo.db.bak') return 'cleo.db';
-  if (name === 'tasks-pre-cleo.db.bak') return 'cleo.db';
-  if (name === 'brain-pre-cleo.db.bak') return 'brain.db';
-  if (name === 'conduit-pre-cleo.db.bak') return 'conduit.db';
-  return name.replace(/-pre-cleo\.db\.bak$/, '.db');
-}
-
-/** Discover all canonical backup sets inside `.cleo/backups/sqlite/`. */
-function collectCanonicalSets(backupDir: string): PruneCandidateSet[] {
+/** Use the same stamp validation and grouping for operator and automatic retention. */
+function collectCanonicalSets(backupDir: string, now: number): PruneCandidateSet[] {
   if (!existsSync(backupDir)) return [];
-  const sets = new Map<string, PruneCandidateSet>();
-  const add = (key: string, stamp: string, kind: BackupPruneSetKind, file: PruneSetFile): void => {
-    let set = sets.get(key);
-    if (set === undefined) {
-      set = { key, stamp, kind, files: [], bytes: 0, isLegacy: false };
-      sets.set(key, set);
-    }
-    set.files.push(file);
-    set.bytes += file.bytes;
-  };
-
   const names = readdirSync(backupDir)
-    .filter((n) => !n.endsWith('.tmp') && n !== PRUNE_RECEIPTS_DIR_NAME)
-    .sort();
-  for (const name of names) {
-    const fullPath = join(backupDir, name);
-    try {
-      if (!lstatSync(fullPath).isFile()) continue;
-    } catch {
-      continue;
-    }
-    const bytes = safeFileSize(fullPath);
-
-    const vacuum = /^([a-z][a-z0-9_]*)-(\d{8}-\d{6})\.db$/.exec(name);
-    if (vacuum && VACUUM_PREFIXES.has(vacuum[1] ?? '')) {
-      const stamp = vacuum[2] ?? '';
-      add(`vacuum-${stamp}`, stamp, 'vacuum', {
-        name,
-        path: fullPath,
-        bytes,
-        role: roleOfCanonical('vacuum', vacuum[1] ?? ''),
-      });
-      continue;
-    }
-
-    const typed =
-      /^(.+)\.(snapshot|migration|safety)-(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)$/.exec(
-        name,
-      );
-    if (typed) {
-      const kind = typed[2] as 'snapshot' | 'migration' | 'safety';
-      const rawStamp = typed[3] ?? '';
-      const stamp = normalizeBackupStamp(rawStamp);
-      if (MANAGED_TYPED_KINDS.has(kind) && stamp !== null) {
-        add(`${kind}-${rawStamp}`, stamp, kind, {
-          name,
-          path: fullPath,
-          bytes,
-          role: roleOfCanonical(kind, typed[1] ?? ''),
-        });
-      }
-      continue;
-    }
-
-    const meta =
-      /^(snapshot|migration|safety)-(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)\.meta\.json$/.exec(
-        name,
-      );
-    if (meta) {
-      const kind = meta[1] as 'snapshot' | 'migration' | 'safety';
-      const rawStamp = meta[2] ?? '';
-      const stamp = normalizeBackupStamp(rawStamp);
-      if (MANAGED_TYPED_KINDS.has(kind) && stamp !== null) {
-        add(`${kind}-${rawStamp}`, stamp, kind, {
-          name,
-          path: fullPath,
-          bytes,
-          role: null,
-        });
-      }
-    }
-  }
-  return [...sets.values()];
+    .sort()
+    .filter((name) => lstatSync(join(backupDir, name)).isFile());
+  return [...backupSets(names, now, true).values()].map((set) => {
+    const files = set.files.map((file) => {
+      const path = join(backupDir, file.name);
+      return { ...file, path, bytes: lstatSync(path).size };
+    });
+    return { ...set, files, bytes: files.reduce((sum, f) => sum + f.bytes, 0), isLegacy: false };
+  });
 }
 
-/** Discover legacy `.cleo/cleo.db.bak-*` and `.cleo/backups/snapshot/*` artefacts. */
-function collectLegacySets(cleoDir: string): PruneCandidateSet[] {
+/** Only consider legacy sets when every member is older than the doctor's soft window. */
+function collectLegacySets(cleoDir: string, now: number): PruneCandidateSet[] {
+  const cutoff = now - DEFAULT_SOFT_RETENTION_DAYS * 86_400_000;
   const out: PruneCandidateSet[] = [];
-  if (existsSync(cleoDir)) {
-    for (const name of readdirSync(cleoDir).sort()) {
-      if (!isLegacyTopLevelBak(name)) continue;
-      const fullPath = join(cleoDir, name);
-      try {
-        if (!lstatSync(fullPath).isFile()) continue;
-      } catch {
-        continue;
-      }
-      const bytes = safeFileSize(fullPath);
-      out.push({
-        key: `legacy-bak:${name}`,
-        stamp: stampFromMtime(fullPath),
-        kind: 'legacy-bak',
-        files: [{ name, path: fullPath, bytes, role: legacyBakRole(name) }],
-        bytes,
-        isLegacy: true,
-      });
-    }
+  if (!existsSync(cleoDir)) return out;
+  for (const name of readdirSync(cleoDir).sort()) {
+    if (!/^cleo\.db\.bak(?:[-.].+)?$/.test(name) && !name.endsWith('-pre-cleo.db.bak')) continue;
+    const path = join(cleoDir, name);
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.mtimeMs >= cutoff) continue;
+    out.push({
+      key: 'legacy-bak:' + name,
+      stamp: stat.mtimeMs,
+      kind: 'legacy-bak',
+      files: [{ name, path, bytes: stat.size, role: 'cleo.db' }],
+      bytes: stat.size,
+      isLegacy: true,
+    });
   }
-
-  const legacySnapshotDir = join(cleoDir, 'backups', 'snapshot');
-  if (existsSync(legacySnapshotDir)) {
-    const legacyGroups = new Map<string, PruneCandidateSet>();
-    for (const name of readdirSync(legacySnapshotDir).sort()) {
-      if (name.endsWith('.tmp')) continue;
-      const fullPath = join(legacySnapshotDir, name);
-      try {
-        if (!lstatSync(fullPath).isFile()) continue;
-      } catch {
-        continue;
-      }
-      const bytes = safeFileSize(fullPath);
-      const typed =
-        /^(.+?)\.(snapshot|safety|migration)-(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)$/.exec(
-          name,
-        );
-      const meta =
-        /^(snapshot|safety|migration)-(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)\.meta\.json$/.exec(
-          name,
-        );
-      if (typed || meta) {
-        const groupId = typed ? `${typed[2]}-${typed[3]}` : `${meta?.[1]}-${meta?.[2]}`;
-        const rawStamp = typed ? (typed[3] ?? '') : (meta?.[2] ?? '');
-        const stamp = normalizeBackupStamp(rawStamp) ?? stampFromMtime(fullPath);
-        const role = typed ? (typed[1] === 'tasks.db' ? 'cleo.db' : (typed[1] ?? null)) : null;
-        const key = `legacy-snapshot:${groupId}`;
-        let group = legacyGroups.get(key);
-        if (!group) {
-          group = {
-            key,
-            stamp,
-            kind: 'legacy-snapshot',
-            files: [],
-            bytes: 0,
-            isLegacy: true,
-          };
-          legacyGroups.set(key, group);
-        }
-        group.files.push({ name, path: fullPath, bytes, role });
-        group.bytes += bytes;
-        continue;
-      }
-      const role = name.endsWith('.meta.json') ? null : name.endsWith('.db') ? 'cleo.db' : name;
-      out.push({
-        key: `legacy-snapshot:${name}`,
-        stamp: stampFromMtime(fullPath),
-        kind: 'legacy-snapshot',
-        files: [{ name, path: fullPath, bytes, role }],
-        bytes,
-        isLegacy: true,
-      });
-    }
-    for (const group of legacyGroups.values()) out.push(group);
+  const legacyDir = join(cleoDir, 'backups', 'snapshot');
+  for (const set of collectCanonicalSets(legacyDir, now)) {
+    const stamp = Math.max(set.stamp, ...set.files.map((f) => lstatSync(f.path).mtimeMs));
+    if (stamp >= cutoff) continue;
+    out.push({
+      ...set,
+      key: 'legacy-snapshot:' + set.key,
+      kind: 'legacy-snapshot',
+      stamp,
+      isLegacy: true,
+      files: set.files.map((f) => (f.role === 'tasks.db' ? { ...f, role: 'cleo.db' } : f)),
+    });
   }
   return out;
 }
@@ -349,8 +197,16 @@ function writePruneReceipt(backupDir: string, receipt: BackupPruneReceipt): stri
   mkdirSync(receiptsDir, { recursive: true });
   const dest = join(receiptsDir, `${receipt.receiptId}.json`);
   const tmp = `${dest}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(receipt, null, 2)}\n`, 'utf-8');
+  writeFileSync(tmp, `${JSON.stringify(receipt, null, 2)}\n`, { flag: 'wx', flush: true });
   renameSync(tmp, dest);
+  if (process.platform !== 'win32') {
+    const fd = openSync(receiptsDir, 'r');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  }
   return dest;
 }
 
@@ -367,7 +223,23 @@ function writePruneReceipt(backupDir: string, receipt: BackupPruneReceipt): stri
  * @returns Full structured prune plan or applied result with receipt path.
  * @task T15784
  */
-export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
+export async function runBackupPrune(opts: BackupPruneOptions): Promise<BackupPruneResult> {
+  const cleoDir = resolveStoreCleoDir(opts.projectRoot);
+  const backupDir = join(cleoDir, 'backups', 'sqlite');
+  if (opts.dryRun !== false) return prune(opts, cleoDir, backupDir);
+  mkdirSync(backupDir, { recursive: true });
+  const release = await acquireLock(join(backupDir, GATE_LOCK_BASENAME), {
+    retries: 0,
+    stale: SNAPSHOT_LOCK_STALE_MS,
+  });
+  try {
+    return prune(opts, cleoDir, backupDir);
+  } finally {
+    await release();
+  }
+}
+
+function prune(opts: BackupPruneOptions, cleoDir: string, backupDir: string): BackupPruneResult {
   const dryRun = opts.dryRun !== false;
   const includeLegacy = opts.includeLegacy !== false;
   const nowMs = (opts.now ?? Date.now)();
@@ -375,8 +247,6 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
   const probe = opts.probe ?? probeSnapshot;
   const openFilesProbe = opts.openFilesProbe ?? probeOpenBackupFiles;
 
-  const cleoDir = resolveStoreCleoDir(opts.projectRoot);
-  const backupDir = join(cleoDir, 'backups', 'sqlite');
   const retention = opts.retention ?? DEFAULT_SNAPSHOT_RETENTION;
   const maxCount =
     opts.maxCount !== undefined && Number.isInteger(opts.maxCount) && opts.maxCount >= 0
@@ -396,8 +266,8 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
     daily: retention.daily,
   };
 
-  const canonicalSets = collectCanonicalSets(backupDir);
-  const legacySets = includeLegacy ? collectLegacySets(cleoDir) : [];
+  const canonicalSets = collectCanonicalSets(backupDir, nowMs);
+  const legacySets = includeLegacy ? collectLegacySets(cleoDir, nowMs) : [];
   const allSets: PruneCandidateSet[] = [...canonicalSets, ...legacySets];
   const totalBeforeBytes = allSets.reduce((sum, s) => sum + s.bytes, 0);
 
@@ -412,30 +282,21 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
     return result;
   };
 
-  // Every copy of each role across canonical sets, newest first (legacy files
-  // never cover canonical snapshots, whereas canonical verified snapshots cover
-  // legacy files and older canonical snapshots).
-  const canonicalCopiesByRole = new Map<
+  // Only the newest verified copy can cover another file, so it always survives the plan.
+  const newestVerifiedSetByRole = new Map<
     string,
-    Array<{ name: string; path: string; stamp: string; key: string }>
+    { key: string; stamp: number; file: PruneSetFile }
   >();
-  for (const set of canonicalSets) {
-    for (const f of set.files) {
-      if (f.role === null) continue;
-      const list = canonicalCopiesByRole.get(f.role) ?? [];
-      list.push({ name: f.name, path: f.path, stamp: set.stamp, key: set.key });
-      canonicalCopiesByRole.set(f.role, list);
+  for (const set of [...canonicalSets].sort((a, b) => b.stamp - a.stamp)) {
+    for (const file of set.files) {
+      if (
+        file.role !== null &&
+        !newestVerifiedSetByRole.has(file.role) &&
+        stateOf(file.path) === 'ok'
+      ) {
+        newestVerifiedSetByRole.set(file.role, { key: set.key, stamp: set.stamp, file });
+      }
     }
-  }
-  for (const list of canonicalCopiesByRole.values()) {
-    list.sort((a, b) => (a.stamp < b.stamp ? 1 : a.stamp > b.stamp ? -1 : 0));
-  }
-
-  // Identify the newest VERIFIED copy of every role: its owning set is NEVER deleted.
-  const newestVerifiedSetByRole = new Map<string, { key: string; name: string }>();
-  for (const [role, copies] of canonicalCopiesByRole) {
-    const newestOk = copies.find((c) => stateOf(c.path) === 'ok');
-    if (newestOk) newestVerifiedSetByRole.set(role, { key: newestOk.key, name: newestOk.name });
   }
 
   // Safety metadata: twin-collapse markers, audit receipts, and open-process handles.
@@ -460,6 +321,12 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
   ):
     | { protectedReason: string; coveredBy: null }
     | { protectedReason: null; coveredBy: Record<string, string> } => {
+    if (set.isLegacy && set.files.some((f) => f.name.endsWith('-pre-cleo.db.bak'))) {
+      return {
+        protectedReason: 'pre-consolidation schema requires manual review',
+        coveredBy: null,
+      };
+    }
     // 1. Open process holds any file in this set (or probe failed closed).
     if (openProbe !== null) {
       const openReason = openProcessKeepReason(
@@ -525,32 +392,31 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
     const coveredBy: Record<string, string> = {};
     for (const f of set.files) {
       if (f.role === null) continue;
-      if (stateOf(f.path) === 'empty') {
+      if (!set.isLegacy && stateOf(f.path) === 'empty') {
         coveredBy[f.role] = EMPTY_COPY;
         continue;
       }
-      if (!set.isLegacy && newestVerifiedSetByRole.get(f.role)?.key === set.key) {
+      const cover = newestVerifiedSetByRole.get(f.role);
+      if (cover?.key === set.key) {
         return {
           protectedReason: `newest verified snapshot of ${f.role}`,
           coveredBy: null,
         };
       }
-      const cover = (canonicalCopiesByRole.get(f.role) ?? []).find(
-        (c) =>
-          c.key !== set.key &&
-          (set.isLegacy ? true : c.stamp > set.stamp) &&
-          stateOf(c.path) === 'ok',
-      );
-      if (cover === undefined) {
+      if (
+        !cover ||
+        cover.stamp <= set.stamp ||
+        (set.isLegacy && lstatSync(cover.file.path).mtimeMs <= set.stamp)
+      ) {
         return {
           protectedReason: `no newer verified snapshot of ${f.role}`,
           coveredBy: null,
         };
       }
-      coveredBy[f.role] = cover.name;
+      coveredBy[f.role] = cover.file.name;
     }
 
-    if (!set.isLegacy && Object.keys(coveredBy).length === 0) {
+    if (Object.keys(coveredBy).length === 0) {
       return { protectedReason: 'holds no store copy (sidecars only)', coveredBy: null };
     }
 
@@ -598,31 +464,23 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
   // Stage 2: Age spacing over canonical sets.
   // Use synthetic `set-<stamp>.db` names so `selectSnapshotsToKeep` places every
   // canonical set (vacuum, snapshot, migration, safety) into unified time buckets.
-  const syntheticNameFor = (set: PruneCandidateSet): string => `set-${set.stamp}.db`;
-  const canonicalOldestFirst = [...canonicalSets].sort((a, b) =>
-    a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : a.key.localeCompare(b.key),
-  );
-  // Deduplicate identical stamps by keeping the newest key in the synthetic name map.
-  const keepStamps = new Set<string>();
-  const uniqueSyntheticNames = [...new Set(canonicalOldestFirst.map(syntheticNameFor))];
-  const ageKeptNames = selectSnapshotsToKeep(uniqueSyntheticNames, {
-    policy: retention,
-    nowStamp: formatBackupTimestamp(nowDate),
-  });
-  for (const name of ageKeptNames) {
-    const m = /^set-(\d{8}-\d{6})\.db$/.exec(name);
-    if (m?.[1]) keepStamps.add(m[1]);
-  }
-
-  // When multiple sets share one kept stamp (e.g. a vacuum and manual snapshot
-  // at the same second), only the last one wins the slot.
-  const stampWinner = new Map<string, string>();
+  const oldestFirst = (a: PruneCandidateSet, b: PruneCandidateSet) =>
+    a.stamp - b.stamp || a.key.localeCompare(b.key);
+  const canonicalOldestFirst = [...canonicalSets].sort(oldestFirst);
+  const slotWinners = new Map<string, string>();
   for (const set of canonicalOldestFirst) {
-    if (keepStamps.has(set.stamp)) stampWinner.set(set.stamp, set.key);
+    const utc = new Date(set.stamp)
+      .toISOString()
+      .slice(0, 19)
+      .replaceAll('-', '')
+      .replaceAll(':', '')
+      .replace('T', '-');
+    slotWinners.set('set-' + utc + '.db', set.key);
   }
+  const ageKeptNames = selectSnapshotsToKeep([...slotWinners.keys()], { policy: retention });
+  const ageKept = new Set([...ageKeptNames].map((name) => slotWinners.get(name)));
   for (const set of canonicalOldestFirst) {
-    if (stampWinner.get(set.stamp) === set.key) continue;
-    tryMarkRemoval(set, 'age-spacing');
+    if (!ageKept.has(set.key)) tryMarkRemoval(set, 'age-spacing');
   }
 
   // Stage 3: Count cap over surviving canonical sets (oldest first).
@@ -644,9 +502,7 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
   if (projectedBytes > resolvedMaxBytes) {
     const survivingOldestFirst = [...allSets]
       .filter((s) => !plannedRemovals.has(s.key))
-      .sort((a, b) =>
-        a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : a.key.localeCompare(b.key),
-      );
+      .sort(oldestFirst);
     for (const set of survivingOldestFirst) {
       if (projectedBytes <= resolvedMaxBytes) break;
       if (tryMarkRemoval(set, 'byte-cap')) {
@@ -656,9 +512,7 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
   }
 
   // Build ordered removal and kept lists (oldest first for determinism).
-  const orderedAll = [...allSets].sort((a, b) =>
-    a.stamp < b.stamp ? -1 : a.stamp > b.stamp ? 1 : a.key.localeCompare(b.key),
-  );
+  const orderedAll = [...allSets].sort(oldestFirst);
   const plannedList: BackupPruneRemoval[] = [];
   const kept: BackupPruneKept[] = [];
   for (const set of orderedAll) {
@@ -691,10 +545,19 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
 
   const reclaimableBytes = plannedList.reduce((sum, r) => sum + r.bytes, 0);
 
+  // Bind the preview to file identities as well as names, sizes and coverage decisions.
+  const identities = allPaths.map((path) => {
+    const { dev, ino, mtimeNs, ctimeNs } = lstatSync(path, { bigint: true });
+    return [dev, ino, mtimeNs, ctimeNs].join(':');
+  });
+  const planHash = createHash('sha256')
+    .update(JSON.stringify({ backupDir, policy, includeLegacy, plannedList, kept, identities }))
+    .digest('hex');
   if (dryRun) {
     const totalAfterBytes = totalBeforeBytes - reclaimableBytes;
     return {
       dryRun: true,
+      planHash,
       applied: false,
       backupDir,
       policy,
@@ -717,7 +580,28 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
     };
   }
 
-  // Apply mode: unlink planned files, record rotation log, write receipt.
+  if (opts.planHash !== planHash) {
+    // @sync-invariant none:local-only a changed snapshot inventory needs fresh operator review
+    throw new Error(
+      'Missing or changed backup prune plan. Run `cleo backup prune --dry-run` again and pass its planHash with --apply --plan-hash.',
+    );
+  }
+  const intent: BackupPruneReceipt = {
+    receiptId: `prune-${formatBackupTimestamp(nowDate)}-${randomUUID()}`,
+    status: 'pending',
+    planHash,
+    planned: plannedList,
+    timestamp: nowDate.toISOString(),
+    projectRoot: opts.projectRoot,
+    backupDir,
+    policy,
+    totalBeforeBytes,
+    totalAfterBytes: totalBeforeBytes,
+    reclaimedBytes: 0,
+    removed: [],
+    errors: [],
+  };
+  const receiptPath = writePruneReceipt(backupDir, intent);
   const appliedRemovals: BackupPruneRemoval[] = [];
   const errors: BackupPruneError[] = [];
   let reclaimedBytes = 0;
@@ -770,32 +654,19 @@ export function runBackupPrune(opts: BackupPruneOptions): BackupPruneResult {
     }
   }
 
-  // Best-effort sweep of unreferenced docs byte pool blobs after pruning snapshots.
-  if (existsSync(backupDir)) {
-    try {
-      sweepDocsBytePool(backupDir);
-    } catch {
-      // non-fatal
-    }
-  }
-
   const totalAfterBytes = totalBeforeBytes - reclaimedBytes;
-  const receiptId = `prune-${formatBackupTimestamp(nowDate)}-${randomUUID().slice(0, 8)}`;
   const receipt: BackupPruneReceipt = {
-    receiptId,
-    timestamp: nowDate.toISOString(),
-    projectRoot: opts.projectRoot,
-    backupDir,
-    policy,
-    totalBeforeBytes,
+    ...intent,
+    status: 'complete',
     totalAfterBytes,
     reclaimedBytes,
     removed: appliedRemovals,
     errors,
   };
-  const receiptPath = writePruneReceipt(backupDir, receipt);
+  writePruneReceipt(backupDir, receipt);
 
   return {
+    planHash,
     dryRun: false,
     applied: true,
     backupDir,

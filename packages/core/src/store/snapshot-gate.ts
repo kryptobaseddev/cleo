@@ -73,8 +73,11 @@ export const SESSION_END_LOCK_WAIT_RETRIES = 9;
 /** `tasks_schema_meta` key holding the persisted snapshot gate state. */
 export const SNAPSHOT_GATE_META_KEY = 'sqlite_snapshot_gate';
 
+/** Last complete project checkpoint and its source database/WAL identity. */
+export const SNAPSHOT_COVERAGE_FILE = '.snapshot-coverage.json';
+
 /** Basename of the lock target inside the backup directory. */
-const GATE_LOCK_BASENAME = '.snapshot-gate';
+export const GATE_LOCK_BASENAME = '.snapshot-gate';
 
 /** Persisted state for one prefix: its last satisfied (written or absent) snapshot. */
 interface SnapshotPrefixState {
@@ -175,6 +178,8 @@ export interface SnapshotGateOptions {
    * generation claimed next covers it. Errors are ignored.
    */
   readonly onLockAcquired?: () => void;
+  /** Rotate under the lock. Optionally record coverage after the final gate write. */
+  readonly onRotating?: () => ((generation: number) => void) | undefined;
   /** Clock override for tests (debounce and timestamps only). Defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -397,6 +402,7 @@ export async function runGatedSnapshot(
     }
 
     const satisfied = [...snapshotted, ...absent];
+    const recordCoverage = snapshotted.length > 0 ? opts.onRotating?.() : undefined;
     if (db && claimed && satisfied.length > 0) {
       try {
         const latest = readGateState(db);
@@ -406,6 +412,7 @@ export async function runGatedSnapshot(
           latest.prefixes[p] = { generation, startedAt: startMs, completedAt };
         }
         writeGateState(db, latest, mode);
+        if (failed.length === 0) recordCoverage?.(generation);
       } catch {
         // The snapshot exists; losing its record only makes the next request run.
       }

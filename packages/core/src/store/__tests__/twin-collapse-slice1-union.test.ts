@@ -13,6 +13,7 @@
  * @task T12535
  */
 
+import './fixtures/backup-processes.js';
 import {
   existsSync,
   mkdirSync,

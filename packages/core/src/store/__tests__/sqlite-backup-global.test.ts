@@ -28,6 +28,7 @@
  * @epic T310
  */
 
+import './fixtures/backup-processes.js';
 import {
   copyFileSync,
   existsSync,

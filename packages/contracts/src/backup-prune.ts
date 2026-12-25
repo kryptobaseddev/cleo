@@ -122,6 +122,12 @@ export interface BackupPrunePolicy {
  * @public
  */
 export interface BackupPruneReceipt {
+  /** Pending intent remains available if execution stops before finalization. */
+  readonly status: 'pending' | 'complete';
+  /** Hash of the operator-reviewed dry run. */
+  readonly planHash: string;
+  /** All removals authorized before the first unlink. */
+  readonly planned: readonly BackupPruneRemoval[];
   /** Unique receipt identifier (`prune-YYYYMMDD-HHmmss-<shortId>`). */
   readonly receiptId: string;
   /** ISO-8601 timestamp when the prune ran. */
@@ -174,6 +180,8 @@ export interface BackupPruneSummary {
  * @public
  */
 export interface BackupPruneResult {
+  /** Fingerprint of the scanned files, retention policy and decisions. Required for apply. */
+  readonly planHash: string;
   /** True when running in preview mode (no files deleted). */
   readonly dryRun: boolean;
   /** True when `--apply` executed deletions and wrote a receipt. */

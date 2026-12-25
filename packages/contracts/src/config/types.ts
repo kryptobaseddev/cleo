@@ -58,7 +58,7 @@ export interface BackupConfig {
   /**
    * Minimum interval in milliseconds between full session-end SQLite
    * snapshots (T15784). Repeated session ends within this window reuse or
-   * skip a full copy when a recent verified snapshot already exists on disk.
+   * skip a full copy only when a verified snapshot still covers the unchanged store.
    * Set to 0 to disable cooldown. Defaults to 1_800_000 (30 minutes).
    */
   sessionEndCooldownMs?: number;

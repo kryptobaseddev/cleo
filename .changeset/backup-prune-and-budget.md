@@ -5,22 +5,36 @@ kind: feat
 summary: "Bounded snapshot retention with open-process protection, receipted `cleo backup prune`, and session-end cooldown reuse"
 ---
 
-Adds a unified snapshot retention policy and operator prune surface for project
-store backups after repeated multi-GB session-end snapshots filled disk:
+**First session end after upgrading.** Existing snapshots have no record of
+the database and WAL they covered. The first session end can therefore write a
+new snapshot and rotate existing files immediately, without a preview.
 
-- **Bounded retention (AC1):** snapshot retention enforces age spacing
-  (`latest`, `quarterHourly`, `hourly`, `daily`), a count cap (`backup.maxCount`),
-  and a total byte budget (`backup.maxBytes`, defaulting to 5x live store size
-  capped at 10 GiB), while never deleting the newest verified snapshot of any
-  store role or any snapshot held by an open OS process (batch-probed and
-  fail-closed on incomplete visibility). Legacy ISO-stamped snapshots and
-  `safety-*` backups join the unified policy.
-- **Supported prune command (AC2):** `cleo backup prune --dry-run` lists
-  eligible snapshot sets and covered legacy `.cleo/cleo.db.bak-*` /
-  `.cleo/backups/snapshot/*` files with exact sizes and covering snapshots;
-  `cleo backup prune --apply` removes them and writes a durable JSON receipt
-  under `.cleo/backups/sqlite/prune-receipts/`.
-- **Session-end cooldown reuse (AC3):** repeated session ends within the
-  short cooldown window (`backup.sessionEndCooldownMs`, default 30 minutes)
-  reuse/skip a full `VACUUM INTO` copy when a verified snapshot already exists
-  on disk, logging `session-end-snapshot-reused`.
+- After writing a copy, time-based rotation keeps the latest copy and the
+  newest copy in each of three occupied quarter hours, hours and days per
+  prefix. Older copies outside those slots can go. When one `tasks-*` copy
+  includes brain and conduit, older `brain-*` and `conduit-*` files predating
+  every retained `tasks-*` copy can also go.
+- The directory byte limit defaults to the smaller of five times the size of
+  `cleo.db` and 10 GiB. A positive `backup.maxBytes` overrides this limit.
+  Above it, rotation can also delete the oldest redundant `tasks-*`,
+  `brain-*`, `conduit-*`, `*.snapshot-*` and `*.migration-*` sets with local
+  `YYYYMMDD-HHmmss` stamps, including their metadata. Each nonempty role needs
+  a newer verified copy. Pins, recovery checks and open files can leave the
+  directory over budget. Incomplete process visibility stops deletion.
+- Session end leaves safety sets, ISO-stamped sets, future stamps, top-level
+  `.bak` files and the legacy `backups/snapshot/` directory alone. A missing
+  or changed store generation, database, WAL or snapshot prevents cooldown
+  reuse. An unchanged verified copy can be reused within
+  `backup.sessionEndCooldownMs` (30 minutes by default, 0 disables reuse).
+
+**Operator cleanup.** Run `cleo backup prune --dry-run` to review sizes,
+coverage and the plan hash. This also considers safety and ISO sets, applies
+the count limit (`backup.maxCount`, default 10), and lists legacy files only
+after 30 days. Covered legacy files can go even under budget. Pre-consolidation
+`*-pre-cleo.db.bak` files always stay.
+
+Run `cleo backup prune --apply --plan-hash <planHash>` with the same retention
+options. The command rechecks the plan under the snapshot lock and refuses
+changes. It writes the intent under `.cleo/backups/sqlite/prune-receipts/`
+before deletion, then records removals and errors. A pending receipt means
+execution may have stopped partway through.

@@ -8,13 +8,35 @@
  * @task T15784
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { backupCommand } from '../backup.js';
 import { backupPruneSubCommand } from '../backup-prune.js';
+
+// Exercise the CLI on closed fixture files even on Linux runners with restricted /proc.
+vi.mock(import('@cleocode/core/store/backup-open-files.js'), async (original) => {
+  const probes = await original();
+  if (process.platform !== 'linux') return probes;
+  return {
+    ...probes,
+    probeOpenBackupFiles: () => ({
+      openPaths: new Set<string>(),
+      holdersByPath: new Map(),
+      error: null,
+    }),
+  };
+});
 
 let root: string;
 let cleoDir: string;
@@ -107,6 +129,8 @@ describe('cleo backup prune CLI (T15784 AC2)', () => {
     seedDb(oldSnap, 50);
     seedDb(newest, 50);
     seedDb(legacyBak, 50);
+    const old = new Date('2026-11-01T12:00:00Z');
+    utimesSync(legacyBak, old, old);
 
     const oldSize = statSync(oldSnap).size;
     const bakSize = statSync(legacyBak).size;
@@ -117,6 +141,7 @@ describe('cleo backup prune CLI (T15784 AC2)', () => {
     const dryEnvelope = JSON.parse(dryRun.stdout) as {
       success: boolean;
       data: {
+        planHash: string;
         dryRun: boolean;
         applied: boolean;
         receiptPath: string | null;
@@ -134,8 +159,13 @@ describe('cleo backup prune CLI (T15784 AC2)', () => {
     expect(existsSync(oldSnap)).toBe(true);
     expect(existsSync(legacyBak)).toBe(true);
 
-    // Apply
-    const applyRun = await invokePrune({ apply: true, 'max-count': '1', json: true });
+    expect(dryEnvelope.data.planHash).toMatch(/^[a-f0-9]{64}$/);
+    const applyRun = await invokePrune({
+      apply: true,
+      'plan-hash': dryEnvelope.data.planHash,
+      'max-count': '1',
+      json: true,
+    });
     expect(applyRun.exitCode).toBeUndefined();
     const applyEnvelope = JSON.parse(applyRun.stdout) as {
       success: boolean;
@@ -157,10 +187,27 @@ describe('cleo backup prune CLI (T15784 AC2)', () => {
     const receipt = JSON.parse(readFileSync(applyEnvelope.data.receiptPath ?? '', 'utf-8')) as {
       reclaimedBytes: number;
     };
+    expect(receipt).toMatchObject({
+      status: 'complete',
+      planHash: dryEnvelope.data.planHash,
+      planned: dryEnvelope.data.wouldRemove,
+    });
     expect(receipt.reclaimedBytes).toBe(oldSize + bakSize);
     expect(existsSync(oldSnap)).toBe(false);
     expect(existsSync(legacyBak)).toBe(false);
     expect(existsSync(newest)).toBe(true);
+  });
+
+  it('refuses apply without the dry-run hash or with a stale hash', async () => {
+    const old = join(backupDir, 'tasks-20260101-010000.db');
+    seedDb(old);
+    seedDb(join(backupDir, 'tasks-20260102-010000.db'));
+    const opts = { apply: true, 'max-count': '1', json: true };
+    expect((await invokePrune(opts)).exitCode).toBe(6);
+    const stale = await invokePrune({ ...opts, 'plan-hash': '0'.repeat(64) });
+    expect(stale.exitCode).toBeGreaterThan(0);
+    expect(stale.stdout + stale.stderr).toContain('--dry-run');
+    expect(existsSync(old)).toBe(true);
   });
 
   it('rejects conflicting --dry-run + --apply and invalid numeric flags with exit 6', async () => {
