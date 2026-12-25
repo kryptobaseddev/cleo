@@ -60,6 +60,7 @@ import {
   bindingProcess,
   isBindingProcessLive,
   resolveTerminalKeys,
+  TERMINAL_KEY_SOURCES,
   type TerminalKey,
 } from './terminal-identity.js';
 
@@ -154,6 +155,57 @@ export function sameHarness(a: HarnessSignature, b: HarnessSignature): boolean {
     a.worktree === b.worktree &&
     a.agent === b.agent
   );
+}
+
+/** Identify a restarted caller independently of its old process and conversation id. */
+export async function restartIdentity(root: string, keys: readonly TerminalKey[]) {
+  const { agent } = harnessSignature(keys);
+  if (agent) return { name: agent, source: 'agent' as const };
+  const provider = keys.find((key) => key.kind === 'provider');
+  const role = process.env['CLEO_AGENT_ROLE'];
+  // Inherited provider ids and configured report destinations do not prove ownership.
+  if (
+    !provider ||
+    process.env['CLEO_AGENT_ID'] ||
+    role === 'worker' ||
+    role === 'subagent' ||
+    process.env['CLEO_AGENTMBX_DISABLE'] === '1' ||
+    provider.key !== `env:${provider.source}=${process.env[provider.source]}`
+  )
+    return null;
+  const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
+  const projectId = readDeclaredProjectIdentity(root)?.projectId;
+  if (projectId) {
+    const { observeLeadSeat } = await import('./resume-lead.js');
+    const { held, incumbent } = await observeLeadSeat(root, projectId);
+    if (held && 'head' in incumbent && incumbent.head) {
+      const { readLeadCrashCheckpoint } = await import('./lead-checkpoint.js');
+      const checkpoint = await readLeadCrashCheckpoint(root);
+      // A lead started without --agent can still have a verified seat checkpoint.
+      const unnamed = checkpoint?.phase === 'active' && !checkpoint.agent;
+      return {
+        name: incumbent.head.agent,
+        source: 'seat' as const,
+        seatId: unnamed ? checkpoint.sessionId : undefined,
+      };
+    }
+  }
+  const cli = TERMINAL_KEY_SOURCES.find((s) => s.envVar === provider.source)?.mailboxCli;
+  const session = process.env[provider.source];
+  if (!cli || !session) return null;
+  const { createAgentMbxClient } = await import('../orchestrate/agentmbx.js');
+  const client = createAgentMbxClient();
+  try {
+    const status = await client.status({ cli, session });
+    if (!status.ok || status.value.state !== 'bound' || !status.value.name) return null;
+    const name = status.value.name;
+    const holder = await client.holder(name, root);
+    return holder.ok && holder.value?.cli === cli && holder.value.session === session
+      ? { name, source: 'mailbox' as const }
+      : null;
+  } finally {
+    await client.close?.();
+  }
 }
 
 /** What a closed orphan's handoff records beside its continuation. */

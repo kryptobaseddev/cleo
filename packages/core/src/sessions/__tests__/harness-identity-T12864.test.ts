@@ -74,11 +74,20 @@ vi.mock('../../injection.js', () => ({
   }),
 }));
 
-import { sessionEnd, sessionStart } from '../../session/engine-ops.js';
+import * as mbx from '../../orchestrate/agentmbx.js';
+import { sessionEnd, sessionStart, sessionStatus } from '../../session/engine-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
-import { findSessionStartConflicts, resolveBoundSessionId } from '../../store/session-store.js';
+import {
+  bindTerminalToSession,
+  ensureAgentSession,
+  findSessionStartConflicts,
+  getSession,
+  listSessions,
+  resolveBoundSessionId,
+} from '../../store/session-store.js';
 import { startTask } from '../../task-work/index.js';
-import { SESSION_ENV_KEY_PRECEDENCE } from '../session-id.js';
+import { IMPLICIT_SESSION_NOTE, startImplicitSession } from '../orphan-recovery.js';
+import { generateSessionId, SESSION_ENV_KEY_PRECEDENCE } from '../session-id.js';
 import {
   isCommandStringShell,
   resolveTerminalKeys,
@@ -491,6 +500,118 @@ describe('provider ids inherited from an outer harness (T15661)', () => {
     expect(own.error?.message).toBeUndefined();
     expect(await resolveBoundSessionId(root)).toBe(own.data!.id);
     expect(own.data!.id).not.toBe(lead.data!.id);
+  });
+});
+
+describe('restart in another Orca profile (T15777)', () => {
+  async function profile(pid: number, agent?: string) {
+    const dir = join(root, 'orca', String(pid));
+    await mkdir(dir, { recursive: true });
+    sim.env = { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_SESSION_ID: `thread-${pid}` };
+    if (agent) sim.env.CLEO_AGENT_ID = agent;
+    vi.stubEnv('CLEO_AGENT_ID', agent);
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    for (const [key, value] of Object.entries(sim.env)) vi.stubEnv(key, value);
+    sim.table[pid] = proc(pid, 50, 'claude', 'claude');
+    call(pid);
+  }
+
+  async function crash() {
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    await profile(900001);
+    const lead = await sessionStart(root, { agentHandle: 'axiom-lead' });
+    expect(lead.success).toBe(true);
+    const id = lead.data!.id;
+    await startTask('T1', root);
+    delete sim.table[900001];
+    return id;
+  }
+
+  it('keeps focus and claims and binds the new process to the same named agent', async () => {
+    const id = await crash();
+    const acc = await getTaskAccessor(root);
+    await acc.upsertSingleSession({
+      id: generateSessionId(),
+      name: 'implicit claude',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: new Date().toISOString(),
+      notes: [IMPLICIT_SESSION_NOTE],
+    });
+    await profile(900002, 'axiom-lead');
+    expect(await sessionStatus(root)).toMatchObject({
+      success: true,
+      data: { bindingSource: 'agent', session: { id }, taskWork: { currentTask: 'T1' } },
+    });
+    expect(await ensureAgentSession(root)).toBe(id);
+    expect((await startImplicitSession(root))?.sessionId).toBe(id);
+    expect((await acc.loadSingleTask('T1'))?.claim?.sessionId).toBe(id);
+    expect(await listSessions({}, root)).toHaveLength(2);
+  });
+
+  it('recovers a bare caller from its project mailbox, then resolves the new provider key', async () => {
+    const id = await crash();
+    await profile(900002);
+    const holder = { cli: 'claude', session_id: 'another-thread' };
+    const name = 'axiom-lead';
+    const client = mbx.createAgentMbxClient(async (args) => ({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify(
+        args[0] === 'status'
+          ? { identity: { state: 'bound', name } }
+          : { identities: [{ name, registered: true, retired: false, state: 'held', holder }] },
+      ),
+    }));
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    const spy = vi.spyOn(mbx, 'createAgentMbxClient').mockReturnValue(client);
+    try {
+      expect(await resolveBoundSessionId(root)).toBeNull();
+      holder.session_id = 'thread-900002';
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      expect(await resolveBoundSessionId(root)).toBeNull();
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+      expect(await sessionStatus(root)).toMatchObject({
+        success: true,
+        data: { bindingSource: 'mailbox', session: { id } },
+      });
+    } finally {
+      spy.mockRestore();
+      vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    }
+    expect(await resolveBoundSessionId(root)).toBe(id);
+  });
+
+  it('refuses both reads and implicit starts before changing either candidate', async () => {
+    const id = await crash();
+    const other = generateSessionId();
+    const acc = await getTaskAccessor(root);
+    await acc.upsertSingleSession({ ...(await getSession(id, root))!, id: other });
+    await profile(900003);
+    await bindTerminalToSession(other, root);
+    delete sim.table[900003];
+    await profile(900002, 'axiom-lead');
+    const details = { candidates: [id, other].sort() };
+    expect(await sessionStatus(root)).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_SESSION_AMBIGUOUS',
+        details,
+        fix: expect.stringContaining('cleo session resume'),
+      },
+    });
+    await expect(startImplicitSession(root)).rejects.toMatchObject({ details });
+    await expect(ensureAgentSession(root)).rejects.toMatchObject({ details });
+    expect((await listSessions({}, root)).map((s) => [s.id, s.status]).sort()).toEqual(
+      details.candidates.map((candidate) => [candidate, 'active']),
+    );
+    expect((await acc.loadSingleTask('T1'))?.claim?.sessionId).toBe(id);
+    expect(await sessionStatus(root, id)).toMatchObject({
+      success: true,
+      data: { session: { id } },
+    });
   });
 });
 
