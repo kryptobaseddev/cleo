@@ -47,6 +47,7 @@ export {
   getDefaultCleoHome,
   getGlobalConfigPath,
   getLegacyGlobalConfigPaths,
+  getWarmSocketKey,
   getWarmSocketPath,
   legacyAliasClaimants,
   legacyProjectId,

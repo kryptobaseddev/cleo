@@ -429,31 +429,126 @@ fn warm_socket_path(cleo_home: &Path, xdg_runtime_dir: Option<&str>, uid: Option
     PathBuf::from(format!("/tmp/cleo-w-{hash12}/warm.sock"))
 }
 
-/// Validate that a Unix socket path can be safely used before connecting (T15741).
+/// Derive a 12-character lowercase hex key identifying a warm socket path,
+/// matching `getWarmSocketKey` in `@cleocode/paths` byte-for-byte (T15741).
 #[cfg(unix)]
-fn validate_socket_path(socket_path: &Path, uid: u32) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
+fn warm_socket_key(socket_path: &Path) -> String {
+    let digest = Sha256::digest(socket_path.to_string_lossy().as_bytes());
+    let mut hash12 = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash12, "{byte:02x}");
+    }
+    hash12
+}
+
+/// Result of inspecting a Unix warm socket and its runtime directory before
+/// connecting or sending credentials (T15741).
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum SocketCheck {
+    /// Directory is a non-symlink `0700` dir owned by `uid`, and socket is a non-symlink Unix socket.
+    Ready,
+    /// Base runtime directory is accessible and writable, but the socket dir or socket does not exist yet.
+    NotRunning,
+    /// Path, base directory, runtime directory, or socket entry cannot be safely used.
+    Unusable(String),
+}
+
+#[cfg(unix)]
+fn dir_is_writable_searchable(dir: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    const W_OK: i32 = 2;
+    const X_OK: i32 = 1;
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
+    }
+    let c_path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| "path contains interior NUL byte".to_owned())?;
+    // SAFETY: c_path is a valid NUL-terminated path string; access(2) reads it only.
+    let rc = unsafe { access(c_path.as_ptr(), W_OK | X_OK) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+/// Validate that a Unix socket path and its runtime directory can be safely
+/// used before connecting or sending credentials (T15741).
+#[cfg(unix)]
+fn inspect_socket_path(socket_path: &Path, uid: u32) -> SocketCheck {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let byte_len = socket_path.as_os_str().as_encoded_bytes().len();
     if byte_len > MAX_SOCKET_PATH {
-        return Err(format!(
+        return SocketCheck::Unusable(format!(
             "path length {byte_len} exceeds {MAX_SOCKET_PATH}-byte Unix socket limit"
         ));
     }
-    if let Some(parent) = socket_path.parent() {
-        match std::fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err("socket runtime directory is not a regular directory".to_owned());
-                }
-                if meta.uid() != uid {
-                    return Err("socket runtime directory is owned by another user".to_owned());
+    let Some(parent) = socket_path.parent() else {
+        return SocketCheck::Unusable("socket path has no parent directory".to_owned());
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return SocketCheck::Unusable(
+                    "socket runtime directory is not a regular directory".to_owned(),
+                );
+            }
+            if meta.uid() != uid {
+                return SocketCheck::Unusable(
+                    "socket runtime directory is owned by another user".to_owned(),
+                );
+            }
+            let perms = meta.mode() & 0o777;
+            if perms != 0o700 {
+                return SocketCheck::Unusable(format!(
+                    "socket runtime directory permissions 0{perms:o} must be 0700"
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(base) = parent.parent() {
+                match std::fs::metadata(base) {
+                    Ok(meta) if meta.is_dir() => {
+                        if let Err(access_err) = dir_is_writable_searchable(base) {
+                            return SocketCheck::Unusable(format!(
+                                "socket base directory is unavailable ({access_err}): {}",
+                                base.display()
+                            ));
+                        }
+                    }
+                    Ok(_) => {
+                        return SocketCheck::Unusable(format!(
+                            "socket base directory is not a directory: {}",
+                            base.display()
+                        ));
+                    }
+                    Err(base_err) => {
+                        return SocketCheck::Unusable(format!(
+                            "socket base directory is unavailable ({base_err}): {}",
+                            base.display()
+                        ));
+                    }
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("cannot inspect socket directory: {err}")),
+            return SocketCheck::NotRunning;
+        }
+        Err(err) => {
+            return SocketCheck::Unusable(format!("cannot inspect socket directory: {err}"));
         }
     }
-    Ok(())
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return SocketCheck::Unusable("warm socket path is not a Unix socket".to_owned());
+            }
+            SocketCheck::Ready
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SocketCheck::NotRunning,
+        Err(err) => SocketCheck::Unusable(format!("cannot inspect warm socket: {err}")),
+    }
 }
 
 /// Report an unusable warm socket once on stderr before falling back (T15741).
@@ -486,12 +581,20 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     let uid = current_uid();
     let xdg_runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
     let socket_path = warm_socket_path(&home, xdg_runtime_dir.as_deref(), Some(uid));
-    if let Err(reason) = validate_socket_path(&socket_path, uid) {
-        report_socket_unavailable(&socket_path, &reason);
-        *prime = false;
-        return None;
+    let socket_key = warm_socket_key(&socket_path);
+    match inspect_socket_path(&socket_path, uid) {
+        SocketCheck::Unusable(reason) => {
+            report_socket_unavailable(&socket_path, &reason);
+            *prime = false;
+            return None;
+        }
+        SocketCheck::NotRunning => {
+            *prime = can_prime;
+            return None;
+        }
+        SocketCheck::Ready => {}
     }
-    let token_path = run_dir.join("warm.token");
+    let token_path = run_dir.join(format!("warm-{socket_key}.token"));
     if !token_path.is_file() {
         *prime = can_prime && !token_path.exists();
         return None;
@@ -873,8 +976,8 @@ fn is_tty(fd: i32) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        NativeShowArgs, WARM_SOCKET_MAX_BYTES, parse_native_show_args, read_frame,
-        utc_rfc3339_millis, validate_socket_path, warm_socket_path,
+        NativeShowArgs, SocketCheck, WARM_SOCKET_MAX_BYTES, inspect_socket_path,
+        parse_native_show_args, read_frame, utc_rfc3339_millis, warm_socket_key, warm_socket_path,
     };
     use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
@@ -1008,9 +1111,24 @@ mod tests {
         );
         assert_eq!(xdg_long, mac);
 
-        // validate_socket_path rejects overlong Unix socket paths with a clear reason.
+        // inspect_socket_path rejects overlong Unix socket paths with a clear reason.
         let too_long = Path::new("/tmp/").join("a".repeat(110)).join("warm.sock");
-        let err = validate_socket_path(&too_long, 501).unwrap_err();
-        assert!(err.contains("103-byte"), "{err}");
+        match inspect_socket_path(&too_long, 501) {
+            SocketCheck::Unusable(err) => assert!(err.contains("103-byte"), "{err}"),
+            other => panic!("expected Unusable, got {other:?}"),
+        }
+
+        // inspect_socket_path treats a missing XDG_RUNTIME_DIR base as Unusable, never silent.
+        let bad_base = Path::new("/nonexistent-xdg-base-t15741/cleo-w-0123456789ab/warm.sock");
+        match inspect_socket_path(bad_base, 501) {
+            SocketCheck::Unusable(err) => assert!(err.contains("base directory"), "{err}"),
+            other => panic!("expected Unusable for missing base dir, got {other:?}"),
+        }
+
+        // warm_socket_key produces a deterministic 12-char hex digest.
+        let key1 = warm_socket_key(&mac);
+        let key2 = warm_socket_key(&xdg_short);
+        assert_eq!(key1.len(), 12);
+        assert_ne!(key1, key2);
     }
 }

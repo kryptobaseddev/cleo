@@ -25,11 +25,11 @@
  * @task T15091
  */
 
-import { lstatSync, readFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, lstatSync, readFileSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getWarmSocketPath } from '@cleocode/paths';
+import { getWarmSocketKey, getWarmSocketPath } from '@cleocode/paths';
 import { isWarmCommand } from './warm-commands.js';
 
 export { WARM_COMMANDS } from './warm-commands.js';
@@ -76,15 +76,105 @@ export function _resetWarmSocketWarnings() {
 }
 
 /**
- * Socket and token paths for a CLEO home; must match the daemon's
- * (`getWarmSocketPath`, `WARM_RUN_DIR`, `WARM_TOKEN_NAME`).
+ * Socket, token, and lock paths for a CLEO home; must match the daemon's
+ * (`getWarmSocketPath`, `getWarmSocketKey`, `WARM_RUN_DIR`).
  *
  * @param {string} cleoHome
- * @returns {{ socket: string, token: string }}
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{ socket: string, token: string, lock: string }}
  */
-export function warmPaths(cleoHome) {
+export function warmPaths(cleoHome, env = process.env) {
   const dir = join(cleoHome, 'run');
-  return { socket: getWarmSocketPath(cleoHome), token: join(dir, 'warm.token') };
+  const socket = getWarmSocketPath(cleoHome, { xdgRuntimeDir: env.XDG_RUNTIME_DIR });
+  const key = getWarmSocketKey(socket);
+  return {
+    socket,
+    token: join(dir, `warm-${key}.token`),
+    lock: join(dir, `warm-${key}.lock`),
+  };
+}
+
+/**
+ * Inspect a Unix warm socket path and its runtime directory before connecting
+ * or sending credentials (T15741).
+ *
+ * - `'ready'`: runtime dir is a non-symlink dir owned by the current uid with
+ *   exact mode `0700`, and the socket entry is a non-symlink Unix socket.
+ * - `'not-running'`: base runtime dir is an accessible writable directory, but
+ *   the socket dir or socket entry does not exist yet (never call `connect()`).
+ * - `'unusable'`: path exceeds 103 bytes, base dir is missing/inaccessible,
+ *   lstat fails (`EACCES`, etc.), or dir/socket fails ownership/type/mode checks.
+ *
+ * @param {string} socketPath
+ * @returns {{ status: 'ready' } | { status: 'not-running' } | { status: 'unusable', reason: string }}
+ */
+function inspectUnixSocketPath(socketPath) {
+  const socketBytes = Buffer.byteLength(socketPath, 'utf8');
+  if (socketBytes > MAX_SOCKET_PATH) {
+    return {
+      status: 'unusable',
+      reason: `path length ${socketBytes} exceeds ${MAX_SOCKET_PATH}-byte Unix socket limit`,
+    };
+  }
+  const parent = dirname(socketPath);
+  let parentStat;
+  try {
+    parentStat = lstatSync(parent);
+  } catch (err) {
+    const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+    if (code === 'ENOENT') {
+      const base = dirname(parent);
+      try {
+        const baseStat = statSync(base);
+        if (!baseStat.isDirectory()) {
+          return {
+            status: 'unusable',
+            reason: `socket base directory is not a directory: ${base}`,
+          };
+        }
+        accessSync(base, fsConstants.W_OK | fsConstants.X_OK);
+      } catch (baseErr) {
+        const baseCode = /** @type {NodeJS.ErrnoException} */ (baseErr).code;
+        return {
+          status: 'unusable',
+          reason: `socket base directory is unavailable (${baseCode ?? 'error'}): ${base}`,
+        };
+      }
+      return { status: 'not-running' };
+    }
+    return {
+      status: 'unusable',
+      reason: `cannot inspect socket directory (${code ?? 'error'})`,
+    };
+  }
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    return { status: 'unusable', reason: 'socket runtime directory is not a regular directory' };
+  }
+  if (typeof process.getuid === 'function' && parentStat.uid !== process.getuid()) {
+    return { status: 'unusable', reason: 'socket runtime directory is owned by another user' };
+  }
+  const perms = parentStat.mode & 0o777;
+  if (perms !== 0o700) {
+    return {
+      status: 'unusable',
+      reason: `socket runtime directory permissions 0${perms.toString(8)} must be 0700`,
+    };
+  }
+  let sockStat;
+  try {
+    sockStat = lstatSync(socketPath);
+  } catch (err) {
+    const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+    if (code === 'ENOENT') return { status: 'not-running' };
+    return {
+      status: 'unusable',
+      reason: `cannot inspect warm socket (${code ?? 'error'})`,
+    };
+  }
+  if (sockStat.isSymbolicLink() || !sockStat.isSocket()) {
+    return { status: 'unusable', reason: 'warm socket path is not a Unix socket' };
+  }
+  return { status: 'ready' };
 }
 
 /**
@@ -126,9 +216,10 @@ export async function autostartWarmDaemon(cleoHome, opts = {}) {
       import('node:fs'),
       import('./warm-lock.js'),
     ]);
-    // Must match WARM_RUN_DIR, WARM_LOCK_NAME and WARM_LOG_NAME in src/cli/warm/lifecycle.ts.
+    // Must match WARM_RUN_DIR, per-socket lock key, and WARM_LOG_NAME in src/cli/warm/lifecycle.ts.
     const dir = join(cleoHome, 'run');
-    const lock = join(dir, 'warm.lock');
+    const resolved = warmPaths(cleoHome, env);
+    const lock = resolved.lock;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const nonce = randomBytes(16).toString('hex');
     const release = warmGuard(lock);
@@ -139,7 +230,7 @@ export async function autostartWarmDaemon(cleoHome, opts = {}) {
       const held = fs.statSync(lock, { throwIfNoEntry: false });
       if (held && Date.now() - held.mtimeMs <= WARM_LOCK_STALE_MS) return false;
       // The daemon may have started and released its lock since the client's miss.
-      if (await socketIsLive(warmPaths(cleoHome).socket)) return false;
+      if (await socketIsLive(resolved.socket)) return false;
       if (held) fs.unlinkSync(lock);
       fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce }), {
         flag: 'wx',
@@ -210,33 +301,30 @@ export async function tryWarmCli(args, opts = {}) {
   const canStart = args[0] !== '--version' && args[0] !== '--help';
   const stdout = opts.stdout ?? process.stdout;
   const stderr = opts.stderr ?? process.stderr;
+  const env = opts.env ?? process.env;
   let cleoHome;
   let paths;
   let token;
   let version;
   try {
     cleoHome = opts.cleoHome ?? (await import('@cleocode/paths')).getCleoHome();
-    paths = opts.socketPath ? { ...warmPaths(cleoHome), socket: opts.socketPath } : warmPaths(cleoHome);
+    const derived = warmPaths(cleoHome, env);
+    paths = opts.socketPath
+      ? {
+          ...derived,
+          socket: opts.socketPath,
+          token: join(cleoHome, 'run', `warm-${getWarmSocketKey(opts.socketPath)}.token`),
+        }
+      : derived;
     if (process.platform !== 'win32') {
-      const socketBytes = Buffer.byteLength(paths.socket, 'utf8');
-      if (socketBytes > MAX_SOCKET_PATH) {
-        reportWarmSocketOnce(
-          stderr,
-          paths.socket,
-          `path length ${socketBytes} exceeds ${MAX_SOCKET_PATH}-byte Unix socket limit`,
-        );
+      const check = inspectUnixSocketPath(paths.socket);
+      if (check.status === 'unusable') {
+        reportWarmSocketOnce(stderr, paths.socket, check.reason);
         return null;
       }
-      const sockDirStat = lstatSync(dirname(paths.socket), { throwIfNoEntry: false });
-      if (sockDirStat) {
-        if (sockDirStat.isSymbolicLink() || !sockDirStat.isDirectory()) {
-          reportWarmSocketOnce(stderr, paths.socket, 'socket runtime directory is not a regular directory');
-          return null;
-        }
-        if (typeof process.getuid === 'function' && sockDirStat.uid !== process.getuid()) {
-          reportWarmSocketOnce(stderr, paths.socket, 'socket runtime directory is owned by another user');
-          return null;
-        }
+      if (check.status === 'not-running') {
+        if (canStart) await autostartWarmDaemon(cleoHome, { env: opts.env, entry: opts.daemonEntry });
+        return null;
       }
     }
     try {
@@ -253,7 +341,6 @@ export async function tryWarmCli(args, opts = {}) {
   } catch {
     return null;
   }
-  const env = opts.env ?? process.env;
   const request = {
     v: WARM_PROTOCOL_VERSION,
     token,

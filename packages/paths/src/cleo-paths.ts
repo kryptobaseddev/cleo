@@ -158,6 +158,27 @@ export function getWarmSocketPath(
 }
 
 /**
+ * Derive a 12-character lowercase hex key identifying a warm socket path
+ * (first 12 hex chars of `SHA-256(socketPath)`).
+ *
+ * Used to key per-socket `warm-<key>.token`, `warm-<key>.lock`, and
+ * `warm-<key>.json` files under `<CLEO_HOME>/run/` so daemons bound to
+ * different sockets (e.g. differing `XDG_RUNTIME_DIR` values or a legacy
+ * `<CLEO_HOME>/run/warm.sock` daemon idling out after upgrade) never
+ * overwrite or remove each other's token, lock, or state files (T15741).
+ *
+ * Mirrored verbatim in `crates/cleo-warm-client/src/main.rs`.
+ *
+ * @param socketPath - Resolved warm socket path from {@link getWarmSocketPath}.
+ * @returns 12-character lowercase hex digest.
+ * @public
+ * @task T15741
+ */
+export function getWarmSocketKey(socketPath: string): string {
+  return createHash('sha256').update(socketPath, 'utf8').digest('hex').slice(0, 12);
+}
+
+/**
  * Get the canonical absolute path to CLEO's global `config.json`.
  *
  * Lives in the OS config directory (`getCleoPlatformPaths().config`),

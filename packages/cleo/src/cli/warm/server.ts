@@ -274,19 +274,54 @@ function overrideTty(stream: NodeJS.WriteStream, isTTY: boolean, columns?: numbe
  * @param opts - Socket, token, version, runner and lifecycle limits.
  * @returns A handle that closes the server.
  */
-function ensureSecureDir(dir: string): void {
-  const existing = lstatSync(dir, { throwIfNoEntry: false });
-  if (existing) {
-    if (existing.isSymbolicLink() || !existing.isDirectory()) {
-      throw new Error(`warm runtime directory is not a regular directory: ${dir}`);
-    }
-    if (typeof process.getuid === 'function' && existing.uid !== process.getuid()) {
-      throw new Error(`warm runtime directory is owned by another user: ${dir}`);
-    }
-  } else {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+/**
+ * Verify that `dir` is a regular directory (never a symlink) owned by the
+ * current user with exact `0700` permissions (T15741).
+ */
+function verifySecureDir(dir: string): void {
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`warm runtime directory is not a regular directory: ${dir}`);
   }
-  chmodSync(dir, 0o700);
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error(`warm runtime directory is owned by another user: ${dir}`);
+  }
+  const perms = stat.mode & 0o777;
+  if (perms !== 0o700) {
+    throw new Error(
+      `warm runtime directory has unsafe permissions 0${perms.toString(8)} (expected 0700): ${dir}`,
+    );
+  }
+}
+
+/**
+ * Create `dir` non-recursively with mode `0700` and verify ownership, type,
+ * and permissions without ever following a symlink or chmodding a symlink
+ * target (T15741).
+ */
+function ensureSecureDir(dir: string): void {
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+  }
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`warm runtime directory is not a regular directory: ${dir}`);
+  }
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error(`warm runtime directory is owned by another user: ${dir}`);
+  }
+  const perms = stat.mode & 0o777;
+  if ((perms & 0o077) !== 0) {
+    throw new Error(
+      `warm runtime directory has unsafe permissions 0${perms.toString(8)} (expected 0700): ${dir}`,
+    );
+  }
+  if (perms !== 0o700) {
+    chmodSync(dir, 0o700);
+  }
+  verifySecureDir(dir);
 }
 
 export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServerHandle> {
@@ -475,6 +510,9 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
   if (!release)
     throw new Error(`a warm daemon already listens or is starting on ${opts.socketPath}`);
   try {
+    if (process.platform !== 'win32') {
+      verifySecureDir(dirname(opts.socketPath));
+    }
     if (await socketIsLive(opts.socketPath)) {
       throw new Error(`a warm daemon already listens on ${opts.socketPath}`);
     }

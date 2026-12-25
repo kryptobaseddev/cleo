@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { getWarmSocketPath, WARM_SOCKET_MAX_BYTES } from '../cleo-paths.js';
+import { getWarmSocketKey, getWarmSocketPath, WARM_SOCKET_MAX_BYTES } from '../cleo-paths.js';
 
 describe('getWarmSocketPath (T15741)', () => {
   const longMacHome =
@@ -68,5 +68,23 @@ describe('getWarmSocketPath (T15741)', () => {
     const a = getWarmSocketPath('/tmp/home-a', { platform: 'darwin', xdgRuntimeDir: '', uid: 501 });
     const b = getWarmSocketPath('/tmp/home-b', { platform: 'darwin', xdgRuntimeDir: '', uid: 501 });
     expect(a).not.toBe(b);
+  });
+
+  it('derives distinct 12-hex socket keys for different XDG vs /tmp sockets (T15741)', () => {
+    const xdgSock = getWarmSocketPath(longMacHome, {
+      platform: 'linux',
+      xdgRuntimeDir: '/run/user/1000',
+      uid: 1000,
+    });
+    const tmpSock = getWarmSocketPath(longMacHome, {
+      platform: 'linux',
+      xdgRuntimeDir: '',
+      uid: 1000,
+    });
+    const k1 = getWarmSocketKey(xdgSock);
+    const k2 = getWarmSocketKey(tmpSock);
+    expect(k1).toMatch(/^[0-9a-f]{12}$/);
+    expect(k2).toMatch(/^[0-9a-f]{12}$/);
+    expect(k1).not.toBe(k2);
   });
 });

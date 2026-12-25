@@ -50,23 +50,24 @@ import { startWarmServer, type WarmServerHandle } from '../server.js';
 import { planWarmDaemonLimits, superviseWarmDaemon } from '../supervisor.js';
 
 /** Build a fake daemon listening on the resolved warm socket path (T15741). */
-function buildFakeDaemon(socketPath: string): string {
+function buildFakeDaemon(paths: Pick<WarmRunPaths, 'socket' | 'state' | 'lock'>): string {
   return `
 import { createServer } from 'node:net';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-const dir = process.cwd();
+import { dirname } from 'node:path';
 const nonce = process.env.${WARM_START_NONCE_ENV};
-const socket = ${JSON.stringify(socketPath)};
+const socket = ${JSON.stringify(paths.socket)};
+const stateFile = ${JSON.stringify(paths.state)};
+const lockFile = ${JSON.stringify(paths.lock)};
 mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
 rmSync(socket, { force: true });
 const server = createServer((s) => s.end());
 server.listen(socket, () => {
-  writeFileSync(join(dir, 'warm.json'), JSON.stringify({ pid: process.pid, version: 'fake',
+  writeFileSync(stateFile, JSON.stringify({ pid: process.pid, version: 'fake',
     startedAt: new Date().toISOString(), served: 0, rssMb: 1, lastRequestAt: null }));
   try {
-    if (JSON.parse(readFileSync(join(dir, 'warm.lock'), 'utf8')).nonce === nonce)
-      rmSync(join(dir, 'warm.lock'));
+    if (JSON.parse(readFileSync(lockFile, 'utf8')).nonce === nonce)
+      rmSync(lockFile);
   } catch {}
 });
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
@@ -93,7 +94,7 @@ describe('warm daemon lifecycle (T15091)', () => {
     home = realpathSync(mkdtempSync(join(tmpdir(), 'cwl-')));
     paths = warmRunPaths(home);
     entry = join(home, 'fake-daemon.mjs');
-    writeFileSync(entry, buildFakeDaemon(paths.socket));
+    writeFileSync(entry, buildFakeDaemon(paths));
     handle = null;
   });
 
@@ -180,7 +181,7 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(await tryWarmCli(['current'], { cleoHome: home, env, daemonEntry: entry })).toBeNull();
     expect(JSON.parse(readFileSync(paths.lock, 'utf8')).pid).toBe(pid);
     utimesSync(paths.lock, 0, 0);
-    writeFileSync(entry, buildFakeDaemon(paths.socket));
+    writeFileSync(entry, buildFakeDaemon(paths));
     expect(await autostartWarmDaemon(home, { env, entry })).toBe(true);
     expect(await until(() => socketIsLive(paths.socket))).toBe(true);
   });

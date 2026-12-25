@@ -2,12 +2,14 @@
 /** Measure the installed native launcher on a disposable, populated store (T15232). */
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -117,46 +119,79 @@ function normalizeVersionEnvelope(stdout) {
     .replace(`"timestamp":"${parsed.meta.timestamp}"`, '"timestamp":"<ts>"');
 }
 
+/** Mirror getWarmSocketPath + getWarmSocketKey in @cleocode/paths (T15741). */
+function resolveWarmBenchPaths(cleoHome, env = process.env) {
+  const trimmed = cleoHome.length > 1 ? cleoHome.replace(/[\\/]+$/, '') : cleoHome;
+  const normalized = trimmed.length > 0 ? trimmed : cleoHome;
+  const hash12 = createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12);
+  let socket;
+  if (process.platform === 'win32') {
+    socket = `\\\\.\\pipe\\cleo-w-${hash12}`;
+  } else {
+    const rawXdg = env.XDG_RUNTIME_DIR;
+    if (rawXdg?.startsWith('/')) {
+      const xdg = rawXdg.length > 1 ? rawXdg.replace(/\/+$/, '') : rawXdg;
+      const candidate = `${xdg}/cleo-w-${hash12}/warm.sock`;
+      if (Buffer.byteLength(candidate, 'utf8') < 64) socket = candidate;
+    }
+    if (!socket) {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+      const withUid = uid !== undefined ? `/tmp/cleo-w-${uid}-${hash12}/warm.sock` : '';
+      socket =
+        withUid && Buffer.byteLength(withUid, 'utf8') < 64
+          ? withUid
+          : `/tmp/cleo-w-${hash12}/warm.sock`;
+    }
+  }
+  const key = createHash('sha256').update(socket, 'utf8').digest('hex').slice(0, 12);
+  return { socket, state: join(cleoHome, 'run', `warm-${key}.json`) };
+}
+
 /** Ensure any daemon recorded under this temp CLEO_HOME has exited before cleanup. */
 async function stopAnyWarmDaemon(root) {
-  const statePath = join(root, 'cleo/run/warm.json');
-  if (!existsSync(statePath)) return;
-  let pid;
-  try {
-    pid = json(statePath).pid;
-  } catch {
-    return;
-  }
-  if (!Number.isInteger(pid) || pid <= 0) return;
-  const alive = () => {
+  const runDir = join(root, 'cleo/run');
+  if (!existsSync(runDir)) return;
+  const stateFiles = readdirSync(runDir)
+    .filter((name) => name === 'warm.json' || (name.startsWith('warm-') && name.endsWith('.json')))
+    .map((name) => join(runDir, name));
+  for (const statePath of stateFiles) {
+    let pid;
     try {
-      process.kill(pid, 0);
-      return true;
+      pid = json(statePath).pid;
     } catch {
-      return false;
+      continue;
     }
-  };
-  if (!alive()) return;
-  try {
-    process.kill(pid, 'SIGTERM');
-  } catch {
-    return;
-  }
-  for (let i = 0; i < 100 && alive(); i++) await sleep(50);
-  if (alive()) {
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (!alive()) continue;
     try {
-      process.kill(pid, 'SIGKILL');
+      process.kill(pid, 'SIGTERM');
     } catch {
-      // Already exited between check and signal.
+      continue;
     }
-    for (let i = 0; i < 40 && alive(); i++) await sleep(50);
+    for (let i = 0; i < 100 && alive(); i++) await sleep(50);
+    if (alive()) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already exited between check and signal.
+      }
+      for (let i = 0; i < 40 && alive(); i++) await sleep(50);
+    }
   }
 }
 
 /** The state file updates just after the exit frame. Wait outside the timed interval. */
 async function withDaemon(pkg, options, profile, run) {
   const version = json(join(pkg, 'package.json')).version;
-  const state = join(options.env.CLEO_HOME, 'run/warm.json');
+  const { state } = resolveWarmBenchPaths(options.env.CLEO_HOME, options.env);
   const trace = new URL('./installed-warm-profile.mjs', import.meta.url);
   const daemon = spawn(
     process.execPath,
@@ -433,7 +468,7 @@ async function benchmark(root, dir, report) {
       '| --- | ---: | ---: | ---: | ---: |',
     );
     await withDaemon(pkg, options, true, async (check) => {
-      const path = join(env.CLEO_HOME, 'run/warm.sock');
+      const { socket: path } = resolveWarmBenchPaths(env.CLEO_HOME, env);
       for (const [args, verify] of slow) {
         verify(runChecked(bin, args, options));
         await check(1);
