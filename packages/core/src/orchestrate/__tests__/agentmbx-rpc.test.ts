@@ -744,6 +744,12 @@ describe('AgentMbxClient RPC transport', () => {
       holder: { cli: 'claude', session_id: 'old' },
     };
     const { runner, rpc, call } = adapterFixture({ ok: true, data: { identities: [previous] } });
+    vi.mocked(rpc.capabilities).mockResolvedValue({
+      agentmbx: '0.5.111',
+      rpc: [1],
+      rpcRevision: 1,
+      verbs: [...allVerbs],
+    });
     const client = createAgentMbxClient(runner, rpc);
     expect(await client.holder('lead', '.', 'release')).toEqual({ ok: true, value: null });
     call.mockResolvedValueOnce({ ok: true, data: { identities: [] } }).mockResolvedValueOnce({

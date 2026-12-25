@@ -104,6 +104,8 @@ export interface LeadRecord {
   readonly providerCli: string;
   /** Intended epic mailbox; dispatch verifies the provider holds it before use. */
   readonly mailbox: string | null;
+  /** Issuing lease pinned at live verification. Never infer it from a dead lead. */
+  readonly mailboxProof?: MbxReleaseProof | null;
   /** Missing before the first attempt. A malformed attempt blocks further release. */
   readonly mailboxAttempt?: MailboxAttempt | null;
   /** A detached lead's private temp directory, or `null`. */
@@ -138,6 +140,7 @@ function parseRecord(text: string): LeadRecord | null {
       const v = get(key);
       return typeof v === 'string' ? v : null;
     };
+    const savedProof = get('mailboxProof');
     const rawProcesses = get('processes');
     const epicId = str('epicId');
     const cleoSessionId = str('cleoSessionId');
@@ -167,6 +170,9 @@ function parseRecord(text: string): LeadRecord | null {
       providerSessionId,
       providerCli: str('providerCli') ?? 'claude',
       mailbox: str('mailbox'),
+      ...(savedProof !== undefined && {
+        mailboxProof: isMbxReleaseProof(savedProof) ? savedProof : null,
+      }),
       ...(get('mailboxAttempt') !== undefined && {
         mailboxAttempt: parseAttempt(get('mailboxAttempt')),
       }),
@@ -194,7 +200,16 @@ function parseRecord(text: string): LeadRecord | null {
  */
 export function writeLeadRecord(projectRoot: string, record: LeadRecord): void {
   const file = recordPath(projectRoot, record.epicId);
-  withLockSync(file, () => writeRecordFile(file, record));
+  withLockSync(file, () => {
+    // A child may have verified its lease while the launcher was saving its PID or temp directory.
+    const current = readLeadRecord(projectRoot, record.epicId);
+    writeRecordFile(
+      file,
+      current && sameLead(current, record) && current.mailboxProof !== undefined
+        ? { ...record, mailboxProof: current.mailboxProof, mailboxAttempt: current.mailboxAttempt }
+        : record,
+    );
+  });
 }
 
 function writeRecordFile(file: string, record: LeadRecord): void {
@@ -205,6 +220,49 @@ function writeRecordFile(file: string, record: LeadRecord): void {
   } finally {
     rmSync(staged, { force: true });
   }
+}
+
+function sameLead(a: LeadRecord, b: LeadRecord): boolean {
+  return (
+    a.cleoSessionId === b.cleoSessionId &&
+    a.providerSessionId === b.providerSessionId &&
+    a.providerCli === b.providerCli &&
+    a.mailbox === b.mailbox &&
+    a.startedAt === b.startedAt
+  );
+}
+
+function sameClaim(a: MbxReleaseProof | null | undefined, b: MbxReleaseProof): boolean {
+  return a?.generation === b.generation && a.seatEpoch === b.seatEpoch;
+}
+
+/** Pin the verified live holder once. Cleanup must never adopt a replacement's claim.
+ * @internal
+ */
+export async function rememberLeadMailbox(
+  record: LeadRecord,
+  root: string,
+  client: AgentMbxClient,
+): Promise<boolean> {
+  if (!record.mailbox) return false;
+  const holder = await client.holder(record.mailbox, root, 'release');
+  if (
+    !holder.ok ||
+    holder.value?.cli !== record.providerCli ||
+    holder.value.session !== record.providerSessionId
+  )
+    return false;
+  const proof = holder.value.releaseProof;
+  if (!isMbxReleaseProof(proof)) return false;
+  const file = recordPath(root, record.epicId);
+  return withLockSync(file, () => {
+    const current = readLeadRecord(root, record.epicId);
+    if (!current || !sameLead(current, record) || current.mailboxAttempt !== undefined)
+      return false;
+    if (current.mailboxProof !== undefined) return sameClaim(current.mailboxProof, proof);
+    writeRecordFile(file, { ...current, mailboxProof: proof });
+    return true;
+  });
 }
 
 /** Compare under the same file lock as lead admission and reject concurrent reapers. */
@@ -219,11 +277,8 @@ function saveAttempt(
     const current = readLeadRecord(root, record.epicId);
     if (
       !current ||
-      current.cleoSessionId !== record.cleoSessionId ||
-      current.providerSessionId !== record.providerSessionId ||
-      current.providerCli !== record.providerCli ||
-      current.mailbox !== record.mailbox ||
-      current.startedAt !== record.startedAt ||
+      !sameLead(current, record) ||
+      !sameClaim(current.mailboxProof ?? expected?.proof, next.proof) ||
       JSON.stringify(current.mailboxAttempt) !== JSON.stringify(expected)
     )
       return false;
@@ -458,8 +513,8 @@ export async function releaseLeadMailbox(
   const proof = holder.value.releaseProof;
   if (
     !isMbxReleaseProof(proof) ||
-    (prior &&
-      (prior.proof.generation !== proof.generation || prior.proof.seatEpoch !== proof.seatEpoch))
+    !sameClaim(record.mailboxProof === undefined ? prior?.proof : record.mailboxProof, proof) ||
+    (prior && !sameClaim(prior.proof, proof))
   )
     return keep('The original mailbox generation and seat epoch could not be confirmed.');
   const changed = 'Lead record changed during mailbox cleanup.';

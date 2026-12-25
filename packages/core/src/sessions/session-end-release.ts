@@ -20,6 +20,7 @@ import {
   MBX_NAME,
   type MbxReleaseProof,
 } from '../orchestrate/agentmbx.js';
+import type { LeadRecord } from '../orchestrate/lead-records.js';
 import { hasLeadRecords } from '../orchestrate/lead-records-dir.js';
 import {
   getSession,
@@ -163,10 +164,12 @@ export async function releaseSessionMailbox(
     ),
   );
   const harnesses: Harness[] = [];
+  const leads: LeadRecord[] = [];
   if (hasLeadRecords(projectRoot)) {
     const { listLeadRecords } = await import('../orchestrate/lead-records.js');
     for (const lead of listLeadRecords(projectRoot)) {
       if (lead.cleoSessionId !== session.id) continue;
+      leads.push(lead);
       harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
     }
   }
@@ -262,7 +265,19 @@ export async function releaseSessionMailbox(
       // @sync-invariant none:local-only never infer authority from a later seat
       throw refuse(`AgentMBX could not confirm the original lease for ${claim.name}.`);
     }
-    claim.proof = held.value.releaseProof;
+    const proof = held.value.releaseProof;
+    for (const lead of leads) {
+      if (lead.providerCli !== claim.cli || lead.providerSessionId !== claim.session) continue;
+      if (
+        lead.mailbox !== claim.name ||
+        lead.mailboxProof?.generation !== proof.generation ||
+        lead.mailboxProof.seatEpoch !== proof.seatEpoch
+      ) {
+        // @sync-invariant none:local-only the process that checked this claim may already be gone
+        throw refuse(`The original lead claim for ${claim.name} could not be verified.`);
+      }
+    }
+    claim.proof = proof;
   }
   if (claims.length > pending.length) await save(claims);
   for (const [index, claim] of claims.entries()) {

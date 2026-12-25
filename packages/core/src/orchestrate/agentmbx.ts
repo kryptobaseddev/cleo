@@ -517,14 +517,18 @@ export function createAgentMbxClient(
     };
   };
   const call = async (args: string[], rpcCall?: MbxRpcCall): Promise<MbxOutcome<string>> => {
-    const fenced = rpcCall?.args['expected_epoch'] !== undefined;
+    const generation =
+      rpcCall?.args['expected_generation'] !== undefined ||
+      rpcCall?.args['release_for'] !== undefined;
+    const minimum = generation ? '0.5.111' : MBX_EPOCH_VERSION;
+    const fenced = generation || rpcCall?.args['expected_epoch'] !== undefined;
     if (rpcCall) {
       const rpc = await resolveRpc();
       if (rpc) {
         const capabilities = await rpc.capabilities();
         if (
           capabilities?.verbs.includes(rpcCall.verb) &&
-          (!fenced || mbxVersionAtLeast(capabilities.agentmbx, MBX_EPOCH_VERSION))
+          (!fenced || mbxVersionAtLeast(capabilities.agentmbx, minimum))
         ) {
           const keyedSend =
             rpcCall.verb === 'send' &&
@@ -574,10 +578,10 @@ export function createAgentMbxClient(
     if (fenced) {
       // Older CLIs may ignore an unknown option. Never let that become an unfenced write.
       const version = await runnerOf(runner)(['--version']);
-      if (version.exitCode !== 0 || !mbxVersionAtLeast(version.stdout, MBX_EPOCH_VERSION)) {
+      if (version.exitCode !== 0 || !mbxVersionAtLeast(version.stdout, minimum)) {
         return {
           ok: false,
-          warning: `AgentMBX ${MBX_EPOCH_VERSION}+ required for a fenced identity operation`,
+          warning: `AgentMBX ${minimum}+ required for a fenced identity operation`,
         };
       }
     }

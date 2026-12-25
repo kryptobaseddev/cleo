@@ -138,7 +138,7 @@ function agentmbx({
   });
   box.runner = async (args) => {
     const arg = (flag: string) => args[args.indexOf(flag) + 1];
-    if (args[0] === '--version') return { ...ok(''), stdout: '0.5.110' };
+    if (args[0] === '--version') return { ...ok(''), stdout: '0.5.111' };
     const mine = arg('--cli') === cli && arg('--session') === session;
     if (args[0] === 'status') {
       const bound = mine && box.held && !box.unbound;
@@ -159,9 +159,9 @@ function agentmbx({
       return ok(box.receipt ?? '');
     }
     expect(args.slice(0, 2)).toEqual(['identity', 'release']);
+    box.released.push(`${arg('--cli')}:${arg('--session')}`);
     expect(arg('--expected-generation')).toBe(PROOF.generation);
     expect(arg('--expected-epoch')).toBe('0');
-    box.released.push(`${arg('--cli')}:${arg('--session')}`);
     if (mine && frees) box.held = false;
     return ok(answer);
   };
@@ -468,6 +468,26 @@ describe('session end mailbox (T15648)', () => {
   /** Advice that would end a session with its mailbox unproven. */
   const BYPASS = /agentmbx identity release|CLEO_AGENTMBX_DISABLE|yourself/;
 
+  it('protects a replacement on the very first session end for an old lead', async () => {
+    const box = agentmbx();
+    const { writeLeadRecord } = await import('../../orchestrate/lead-records.js');
+    writeLeadRecord(root, {
+      epicId: 'T100',
+      processes: [],
+      mode: 'detached',
+      cleoSessionId: SID,
+      providerSessionId: HARNESS,
+      providerCli: 'claude',
+      mailbox: MAILBOX,
+      mailboxProof: { generation: 'b'.repeat(64), seatEpoch: 0 },
+      tempDir: null,
+      startedAt: new Date().toISOString(),
+    });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(box.released).toEqual([]);
+    expect(await status()).toBe('active');
+  });
+
   it('does not release a live legacy lease when the issuing proof is missing', async () => {
     const box = agentmbx();
     box.proof = null;
@@ -640,7 +660,7 @@ describe('session end mailbox (T15648)', () => {
     let releases = 0;
     fault.rpc = {
       capabilities: async () => ({
-        agentmbx: '0.5.110',
+        agentmbx: '0.5.111',
         rpc: [1],
         rpcRevision: 1,
         verbs: ['identity.release'],

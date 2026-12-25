@@ -302,6 +302,24 @@ describe('AgentMBX lead epochs (T15774)', () => {
     expect(calls.flat()).not.toContain('--expected-epoch');
   });
 
+  it('requires broker generation support before either transport can release or look up a claim', async () => {
+    const run = vi.fn(async () => version);
+    const call = vi.fn();
+    const client = createAgentMbxClient(run, {
+      capabilities: async () => ({
+        agentmbx: '0.5.110',
+        verbs: ['identity.release', 'identity.list'],
+        rpc: [1],
+        rpcRevision: 1,
+      }),
+      call,
+    });
+    expect((await client.release(session, name, 0, 'a'.repeat(64))).ok).toBe(false);
+    expect((await client.holder(name, '.', 'release')).ok).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    expect(run.mock.calls).toEqual([[['--version']], [['--version']]]);
+  });
+
   it('does not resend a fenced request after an uncertain RPC write', async () => {
     const run = vi.fn(absent);
     const client = createAgentMbxClient(run, {
