@@ -111,9 +111,9 @@ describe('memory find caps a broad term (T14930)', () => {
     );
     const data = result.data as SearchBrainCompactResult;
     expect(data.results).toHaveLength(3);
-    // Both sources read one past the limit: 4 project + 4 global hits.
-    expect(data.truncated?.matched).toBe(8);
-    expect(data.total).toBe(8);
+    // The ranking window includes all six project and four global hits.
+    expect(data.truncated?.matched).toBe(10);
+    expect(data.total).toBe(10);
     // The two title matches outrank every body-only hit, whichever source.
     expect(
       data.results
@@ -123,6 +123,44 @@ describe('memory find caps a broad term (T14930)', () => {
     ).toEqual(['release gate held', 'release train notes']);
     expect(data.truncated?.notice).toContain('0 = up to 1000');
   });
+});
+
+it('keeps the same recovery lesson and ranking prefix across small limits (T15733)', async () => {
+  const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+  const accessor = await getBrainAccessor(env.tempDir);
+  const query = 'Axiom lead recovery';
+  // Short, repeated body matches outscore the longer lesson in full-text
+  // search. Only the lesson has the exact phrase in its title.
+  for (let i = 0; i < 25; i++) {
+    await accessor.addObservation({
+      id: 'O-older' + i,
+      type: 'discovery',
+      title: 'Axiom recovery for lead ' + i,
+      narrative: query,
+      sourceType: 'manual',
+    });
+  }
+  const lesson = await accessor.addObservation({
+    id: 'O-current',
+    type: 'lesson',
+    title: query + ' after a restart',
+    narrative: 'Inspect the current checkpoint. ' + 'Earlier context. '.repeat(100),
+    sourceType: 'manual',
+  });
+
+  const pages: string[][] = [];
+  for (const limit of [5, 10, 25, 5, 1, 25]) {
+    const result = await memoryFind({ query, limit, compact: limit < 10 }, env.tempDir);
+    expect(result.success).toBe(true);
+    const data = result.data as SearchBrainCompactResult;
+    expect(data.results).toHaveLength(limit);
+    expect(data.tokensEstimated).toBe(limit * 50);
+    pages.push(data.results.map((hit) => hit.id));
+  }
+  const wide = pages[2]!;
+  expect(wide[0]).toBe(lesson.id);
+  for (const page of pages) expect(page).toEqual(wide.slice(0, page.length));
+  expect(await accessor.getObservation(lesson.id)).toEqual(lesson);
 });
 
 describe('partial project matches (T15269)', () => {
