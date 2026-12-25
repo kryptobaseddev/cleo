@@ -408,15 +408,19 @@ const warmStopCommand = defineCommand({
   },
 });
 
-/** Print the warm daemon's status: running or starting, PID, version, served count and RSS (T15091). */
+/** Print the warm daemon's status: running or starting, PID, version, served count and RSS (T15091, T15753). */
 async function showWarmStatus(): Promise<void> {
   const status = await warmDaemonStatus();
+  const base = status.running
+    ? `Warm daemon: running (PID ${status.pid}, v${status.version}, served ${status.served}, RSS ${status.rssMb} MB)`
+    : `Warm daemon: ${status.starting ? 'starting' : 'stopped'}`;
+  const legacyNote = status.legacyDaemon
+    ? ` (legacy daemon still running on ${status.legacyDaemon.socket}, PID ${status.legacyDaemon.pid ?? 'unknown'})`
+    : '';
   cliOutput(status, {
     command: 'daemon',
     operation: 'daemon.warm.status',
-    message: status.running
-      ? `Warm daemon: running (PID ${status.pid}, v${status.version}, served ${status.served}, RSS ${status.rssMb} MB)`
-      : `Warm daemon: ${status.starting ? 'starting' : 'stopped'}`,
+    message: `${base}${legacyNote}`,
   });
 }
 

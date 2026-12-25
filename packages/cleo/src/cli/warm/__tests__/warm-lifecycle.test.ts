@@ -19,11 +19,13 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { getWarmSocketKey } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   autostartWarmDaemon,
@@ -32,8 +34,11 @@ import {
   tryWarmCli,
 } from '../../../../bin/warm-client.js';
 import { warmGuard } from '../../../../bin/warm-lock.js';
+import { startWarmDaemonRuntime, type WarmDaemonRuntimeHandle } from '../daemon.js';
 import {
   acquireStartLock,
+  cleanupLegacyWarmFiles,
+  legacyWarmRunPaths,
   pidAlive,
   readWarmState,
   socketIsLive,
@@ -43,6 +48,7 @@ import {
   WARM_LOCK_STALE_MS,
   WARM_START_NONCE_ENV,
   type WarmRunPaths,
+  warmBrokerSocketPath,
   warmDaemonStatus,
   warmRunPaths,
 } from '../lifecycle.js';
@@ -380,4 +386,185 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(closed).toEqual(['memory']);
     handle = null;
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'keys the signing broker per warm socket and closing either daemon never removes the other broker (T15753)',
+    async () => {
+      const shortHome = join('/tmp', `${basename(home)}-h`);
+      const shortXdg = join('/tmp', `${basename(home)}-x`);
+      mkdirSync(shortHome, { recursive: true, mode: 0o700 });
+      mkdirSync(shortXdg, { recursive: true, mode: 0o700 });
+      const pathsA = warmRunPaths(shortHome, {});
+      const pathsB = warmRunPaths(shortHome, { XDG_RUNTIME_DIR: shortXdg });
+      const keyA = getWarmSocketKey(pathsA.socket);
+      const keyB = getWarmSocketKey(pathsB.socket);
+      expect(pathsA.socket).not.toBe(pathsB.socket);
+      expect(keyA).not.toBe(keyB);
+      expect(pathsA.brokerSocket).toContain(`signing-broker-${keyA}`);
+      expect(pathsB.brokerSocket).toContain(`signing-broker-${keyB}`);
+      expect(dirname(pathsA.brokerSocket)).not.toBe(dirname(pathsB.brokerSocket));
+
+      // Long CLEO_HOME falls back beside the hash-shortened warm socket within sun_path limits.
+      const longHome = join(shortHome, 'a'.repeat(80), 'home');
+      const longPaths = warmRunPaths(longHome, {});
+      expect(Buffer.byteLength(longPaths.brokerSocket, 'utf8')).toBeLessThanOrEqual(96);
+      expect(longPaths.brokerSocket).toContain(`sb-${getWarmSocketKey(longPaths.socket)}`);
+
+      let daemonA: WarmDaemonRuntimeHandle | null = null;
+      let daemonB: WarmDaemonRuntimeHandle | null = null;
+      let daemonA2: WarmDaemonRuntimeHandle | null = null;
+      try {
+        const makeOpts = (p: WarmRunPaths) => ({
+          version: '1.0.0',
+          entryPath: '/pkg/dist/cli/index.js',
+          run: async () => {},
+          paths: p,
+        });
+        daemonA = await startWarmDaemonRuntime(makeOpts(pathsA));
+        daemonB = await startWarmDaemonRuntime(makeOpts(pathsB));
+        expect(daemonA.signingBroker?.socketPath).toBe(pathsA.brokerSocket);
+        expect(daemonB.signingBroker?.socketPath).toBe(pathsB.brokerSocket);
+
+        // Starting B must NOT unlink A's broker socket: both brokers are live simultaneously.
+        expect(await socketIsLive(pathsA.brokerSocket)).toBe(true);
+        expect(await socketIsLive(pathsB.brokerSocket)).toBe(true);
+
+        // Closing A removes A's broker socket and dir, leaving B's broker socket and dir live.
+        await daemonA.close('test-a');
+        daemonA = null;
+        expect(existsSync(pathsA.brokerSocket)).toBe(false);
+        expect(existsSync(dirname(pathsA.brokerSocket))).toBe(false);
+        expect(existsSync(pathsB.brokerSocket)).toBe(true);
+        expect(existsSync(dirname(pathsB.brokerSocket))).toBe(true);
+        expect(await socketIsLive(pathsB.brokerSocket)).toBe(true);
+        expect(await socketIsLive(pathsB.socket)).toBe(true);
+
+        // Start a fresh A2, then close B: A2's broker socket and dir stay intact and live.
+        daemonA2 = await startWarmDaemonRuntime(makeOpts(pathsA));
+        expect(await socketIsLive(pathsA.brokerSocket)).toBe(true);
+        await daemonB.close('test-b');
+        daemonB = null;
+        expect(existsSync(pathsB.brokerSocket)).toBe(false);
+        expect(existsSync(dirname(pathsB.brokerSocket))).toBe(false);
+        expect(existsSync(pathsA.brokerSocket)).toBe(true);
+        expect(existsSync(dirname(pathsA.brokerSocket))).toBe(true);
+        expect(await socketIsLive(pathsA.brokerSocket)).toBe(true);
+        expect(await socketIsLive(pathsA.socket)).toBe(true);
+
+        await daemonA2.close('test-a2');
+        daemonA2 = null;
+        expect(existsSync(pathsA.brokerSocket)).toBe(false);
+      } finally {
+        await daemonA?.close('cleanup').catch(() => undefined);
+        await daemonB?.close('cleanup').catch(() => undefined);
+        await daemonA2?.close('cleanup').catch(() => undefined);
+        rmSync(shortHome, { recursive: true, force: true });
+        rmSync(shortXdg, { recursive: true, force: true });
+        rmSync(dirname(pathsA.socket), { recursive: true, force: true });
+        rmSync(dirname(pathsB.socket), { recursive: true, force: true });
+        rmSync(dirname(longPaths.socket), { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'reports a live legacy run/warm.sock daemon, stops it, and cleans dead legacy files after upgrade (T15753)',
+    async () => {
+      const legacy = legacyWarmRunPaths(paths.runDir);
+      mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
+
+      // 1. Live legacy daemon on <home>/run/warm.sock: status reports it and preserves its files.
+      const legacyEntry = join(home, 'legacy-daemon.mjs');
+      writeFileSync(legacyEntry, buildFakeDaemon(legacy));
+      writeFileSync(legacy.token, 'legacy-token', { mode: 0o600 });
+      const startedLegacy = await spawnWarmDaemon({
+        paths: {
+          ...paths,
+          socket: legacy.socket,
+          token: legacy.token,
+          lock: legacy.lock,
+          state: legacy.state,
+          brokerSocket: warmBrokerSocketPath(paths.runDir, legacy.socket),
+        },
+        entry: legacyEntry,
+        waitMs: 5000,
+      });
+      if (!startedLegacy.started) throw new Error('legacy fake daemon did not start');
+      expect(await until(() => readWarmState(legacy.state) !== null)).toBe(true);
+
+      const statusWhileLegacyLive = await warmDaemonStatus(paths);
+      expect(statusWhileLegacyLive.running).toBe(false);
+      expect(statusWhileLegacyLive.legacyDaemon).toMatchObject({
+        pid: startedLegacy.pid,
+        version: 'fake',
+        served: 0,
+        socket: legacy.socket,
+      });
+      expect(existsSync(legacy.token)).toBe(true);
+      expect(existsSync(legacy.state)).toBe(true);
+
+      // Cleanup refuses to delete files while the legacy daemon is live.
+      expect(await cleanupLegacyWarmFiles(paths)).toBe(false);
+      expect(existsSync(legacy.token)).toBe(true);
+
+      // Even when a new daemon runs on the new socket, status reports both daemons.
+      handle = await serve();
+      const statusBothLive = await warmDaemonStatus(paths);
+      expect(statusBothLive.running).toBe(true);
+      expect(statusBothLive.legacyDaemon?.pid).toBe(startedLegacy.pid);
+      await handle.close();
+      handle = null;
+
+      // 2. stopWarmDaemon stops the live legacy daemon and cleans up its legacy files.
+      const stopped = await stopWarmDaemon(paths);
+      expect(stopped).toEqual({
+        stopped: true,
+        pid: startedLegacy.pid,
+        reason: 'terminated',
+      });
+      expect(existsSync(legacy.socket)).toBe(false);
+      expect(existsSync(legacy.token)).toBe(false);
+      expect(existsSync(legacy.state)).toBe(false);
+      expect(existsSync(legacy.lock)).toBe(false);
+
+      // 3. Crashed legacy daemon (SIGKILL leaves dead run/warm.sock + token/state/lock):
+      //    warmDaemonStatus cleans all four legacy files once no legacy daemon is live.
+      const crashedLegacy = await spawnWarmDaemon({
+        paths: {
+          ...paths,
+          socket: legacy.socket,
+          token: legacy.token,
+          lock: legacy.lock,
+          state: legacy.state,
+          brokerSocket: warmBrokerSocketPath(paths.runDir, legacy.socket),
+        },
+        entry: legacyEntry,
+        waitMs: 5000,
+      });
+      if (!crashedLegacy.started) throw new Error('second legacy fake daemon did not start');
+      process.kill(crashedLegacy.pid, 'SIGKILL');
+      expect(await until(() => !pidAlive(crashedLegacy.pid))).toBe(true);
+      expect(existsSync(legacy.socket)).toBe(true);
+      writeFileSync(legacy.token, 'dead-token');
+      writeFileSync(legacy.state, JSON.stringify({ pid: crashedLegacy.pid, version: 'old' }));
+      writeFileSync(legacy.lock, JSON.stringify({ pid: crashedLegacy.pid, nonce: 'dead' }));
+      utimesSync(legacy.lock, 0, 0);
+
+      const statusAfterCleanup = await warmDaemonStatus(paths);
+      expect(statusAfterCleanup.running).toBe(false);
+      expect(statusAfterCleanup.legacyDaemon).toBeNull();
+      expect(existsSync(legacy.socket)).toBe(false);
+      expect(existsSync(legacy.token)).toBe(false);
+      expect(existsSync(legacy.state)).toBe(false);
+      expect(existsSync(legacy.lock)).toBe(false);
+
+      // 4. Safety: cleanup never follows or removes symlinks planted at legacy paths.
+      const decoy = join(home, 'decoy.txt');
+      writeFileSync(decoy, 'keep');
+      symlinkSync(decoy, legacy.token);
+      expect(await cleanupLegacyWarmFiles(paths)).toBe(false);
+      expect(readFileSync(decoy, 'utf8')).toBe('keep');
+      rmSync(legacy.token, { force: true });
+    },
+  );
 });
