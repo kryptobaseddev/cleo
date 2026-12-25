@@ -898,17 +898,22 @@ export async function readResumeLead(
   // Start from the exact board without the wait. Never reflow a root or a
   // hold to make room for timing. An unshown observation cannot be rechecked.
   const withWait = { ...board, ownerWait: wait };
-  const terseWait = { ...withWait, guidance: undefined, recheckCursor: null };
-  const pointer = { ...terseWait, ownerWait: unknownWait };
+  // No observed question means there is no new evidence to withhold. Keep
+  // the board cursor even if the optional absence marker does not fit.
+  const plain = wait.state === 'unknown' && !('reason' in wait);
+  const floor = plain ? board : { ...board, recheckCursor: null };
+  const pointer = { ...floor, ownerWait: unknownWait };
   return fitLeadAddition(
-    { ...board, recheckCursor: null },
+    floor,
     ceiling,
     withWait,
-    terseWait,
-    { ...board, ownerWait: unknownWait, recheckCursor: null },
+    { ...withWait, guidance: undefined },
+    { ...floor, ownerWait: wait, guidance: undefined },
     pointer,
+    { ...pointer, guidance: undefined },
     {
       ...pointer,
+      guidance: undefined,
       next: board.next === 'cleo session board' ? undefined : board.next,
       mcp: undefined,
       leadTransfer: { ...board.leadTransfer, reason: 'No lead transfer.' },
@@ -2474,7 +2479,7 @@ async function leadResumeView(
   // the job count exception (above 8 KiB) on optional metadata.
   const { budget, ...view } = floor;
   const plain = read.wait.state === 'unknown' && !('reason' in read.wait);
-  const unbound = { ...view, cursor: null };
+  const fallback = plain ? view : { ...view, cursor: null };
   const withWait = {
     ...view,
     checkpoint: {
@@ -2482,16 +2487,17 @@ async function leadResumeView(
       ownerWait: plain ? { state: 'unknown' as const } : read.wait,
     },
   };
-  const lookup = {
-    ...unbound,
-    checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
-  };
-  const limitBytes = Math.max(8192, budget.limitBytes);
+  const lookup = plain
+    ? withWait
+    : {
+        ...fallback,
+        checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
+      };
   const fitted = fitLeadAddition(
-    unbound,
-    Math.max(8192 - 48, budget.bytes),
+    fallback,
+    Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes),
     withWait,
-    { ...withWait, cursor: null },
+    { ...fallback, checkpoint: withWait.checkpoint },
     lookup,
     {
       ...lookup,
@@ -2505,7 +2511,7 @@ async function leadResumeView(
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
   return {
     ...fitted,
-    budget: { bytes, limitBytes: bytes + 48 <= budget.limitBytes ? budget.limitBytes : limitBytes },
+    budget: { bytes, limitBytes: budget.limitBytes },
   };
 }
 
