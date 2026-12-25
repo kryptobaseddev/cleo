@@ -27,20 +27,19 @@ import {
   orcaActiveWorkerPageSchema,
 } from '@cleocode/contracts/orca-execution.js';
 import { eq } from 'drizzle-orm';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   listWorkerRecords,
   markWorkerExited,
   recordWorker,
   recordWorkerReport,
-  touchWorkerHeartbeat,
   updateWorkerExecution,
 } from '../../orchestrate/worker-records.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { tasksAgentInstances } from '../../store/schema/cleo-project/runtime.js';
 import { tasksSessions } from '../../store/schema/cleo-project/tasks-core.js';
 import { getDb } from '../../store/sqlite.js';
-import { heartbeatProjectSession } from '../../task-work/claims.js';
+import { heartbeatProjectSession, renewStaleSessionClaims } from '../../task-work/claims.js';
 import { classifyProviderFailure, inspectCrashWorkers } from '../crash-workers.js';
 
 function git(cwd: string, ...args: string[]): string {
@@ -263,10 +262,16 @@ describe('T15780 crash-workers inventory', () => {
         worktree: join(env.tempDir, 'wt', 'T099'),
         leadMailbox: 'lead-mbx',
         sessionId: 'ses_t099',
-        lastReportedSha: 'deadbeef1234',
       },
       env.tempDir,
     );
+    await env.accessor.appendLog({
+      action: 'pr.link',
+      taskId: 'T099',
+      actor: 'fixture',
+      timestamp: '2026-12-25T13:59:00.000Z',
+      details: { headSha: 'deadbeef1234' },
+    });
     await markWorkerExited({ instanceId: 'inst-T099' }, 'complete', env.tempDir);
 
     // Worker 1 (T100): Orca shows ready/unverifiable with no terminal.
@@ -511,6 +516,8 @@ describe('T15780 crash-workers inventory', () => {
       inFlightAtStop: true,
       git: {
         branch: 'task/T300',
+        worktreeState: 'gone',
+        worktreeHeadSha: null,
         remoteRef: 'refs/remotes/origin/task/T300',
         remoteSha: pushedSha,
         commitsAheadOfBase: 2,
@@ -545,9 +552,124 @@ describe('T15780 crash-workers inventory', () => {
       outcome: 'done',
       inFlightAtStop: false,
     });
+
+    // Without a local record the live roster proves neither start time nor project ownership.
+    const unbound = structuredClone(orcaPage);
+    for (const row of unbound.result.workers) {
+      if (!row) continue;
+      row.dispatchId = row.projection.dispatchId = `unbound_${row.taskId}`;
+    }
+    unbound.result.workers[0]!.projection.workspace.id = env.tempDir;
+    const options = {
+      bootAtMs: () => rebootAtMs,
+      readOrcaActiveWorkers: async () => unbound,
+      skipGit: true,
+    };
+    const partial = await inspectCrashWorkers(env.tempDir, options);
+    expect(partial.coverage).toBe('partial');
+    expect(partial.gaps).toEqual(
+      expect.arrayContaining(['orca-unbound-worker', 'orca-unbound-time-unknown']),
+    );
+    expect(partial.workers.every((w) => w.recordId !== null)).toBe(true);
+    const history = await inspectCrashWorkers(env.tempDir, { ...options, all: true });
+    expect(history.workers.filter((w) => w.recordId === null)).toMatchObject([
+      { dispatchId: 'unbound_orca_T100', inFlightAtStop: false },
+    ]);
   });
 
-  it('AC1: refreshes worker lastHeartbeat via heartbeatProjectSession and touchWorkerHeartbeat and extracts SHA from ingested reports', async () => {
+  it('limits crash scope to workers running or last heard from near the reboot', async () => {
+    const boot = Date.parse('2026-12-25T16:00:00Z');
+    const hour = 3_600_000;
+    const at = (offset: number) => new Date(boot + offset).toISOString();
+    const db = await getDb(env.tempDir);
+    await seedTasks(env.accessor, [
+      { id: 'T601', title: 'Old local exit', status: 'active' },
+      { id: 'T602', title: 'Legacy exit without status', status: 'done' },
+    ]);
+    for (const [taskId, start, stop] of [
+      ['T601', -71 * hour, -70 * hour],
+      ['T602', -50 * hour, -49 * hour],
+      ['T603', -hour, null],
+      ['T604', hour, null],
+      ['T605', -hour, -30_000],
+      ['T606', -hour, hour],
+    ] as const) {
+      const worker = await recordWorker(
+        {
+          taskId,
+          instanceId: taskId,
+          agentId: taskId,
+          provider: 'codex',
+          pid: null,
+          pgid: null,
+          worktree: env.tempDir,
+          leadMailbox: null,
+          sessionId: null,
+        },
+        env.tempDir,
+      );
+      db.update(tasksAgentInstances)
+        .set({
+          startedAt: at(start),
+          lastHeartbeat: at(stop ?? start),
+          stoppedAt: stop === null ? null : at(stop),
+          status: stop === null ? 'active' : 'stopped',
+        })
+        .where(eq(tasksAgentInstances.id, worker.recordId))
+        .run();
+    }
+    const options = { bootAtMs: () => boot, skipOrca: true, skipGit: true };
+    const report = await inspectCrashWorkers(env.tempDir, options);
+    expect(report.lastUncleanStop.source).toBe('host-reboot');
+    expect(report.workers.map((w) => w.taskId).sort()).toEqual(['T603', 'T605', 'T606']);
+    const all = await inspectCrashWorkers(env.tempDir, { ...options, all: true });
+    expect(all.workers.find((w) => w.taskId === 'T601')?.inFlightAtStop).toBe(false);
+    expect(all.workers.find((w) => w.taskId === 'T602')).toMatchObject({
+      inFlightAtStop: false,
+      outcome: 'done',
+    });
+  });
+
+  it('checks a live PID against its UTC process start and leaves missing evidence unknown', async () => {
+    const worker = await recordWorker(
+      {
+        taskId: 'T610',
+        instanceId: 'local',
+        agentId: 'local',
+        provider: 'codex',
+        pid: 4242,
+        pgid: 4242,
+        worktree: env.tempDir,
+        leadMailbox: null,
+        sessionId: null,
+      },
+      env.tempDir,
+    );
+    const db = await getDb(env.tempDir);
+    db.update(tasksAgentInstances)
+      .set({ startedAt: '2026-12-25T16:00:00.500Z', lastHeartbeat: '2026-12-25T16:00:00.500Z' })
+      .where(eq(tasksAgentInstances.id, worker.recordId))
+      .run();
+    const inspect = async (start: string | null) =>
+      (
+        await inspectCrashWorkers(env.tempDir, {
+          skipOrca: true,
+          skipGit: true,
+          bootAtMs: () => Date.parse('2026-12-25T15:00:00Z'),
+          isPidAlive: () => true,
+          pidStartedAt: () => start,
+        })
+      ).workers[0];
+    expect(await inspect('Fri Dec 25 16:00:00 2026')).toMatchObject({ liveTerminal: true });
+    expect(await inspect(null)).toMatchObject({ liveTerminal: null, outcome: 'unknown' });
+    expect(await inspect('Fri Dec 25 17:00:00 2026')).toMatchObject({
+      liveTerminal: false,
+      outcome: 'lost',
+      outcomeReason: expect.stringMatching(/reused/i),
+    });
+  });
+
+  it('AC1: throttles worker heartbeats, skips claim reads and extracts SHA from ingested reports', async () => {
     await seedTasks(env.accessor, [
       { id: 'T500', title: 'Heartbeat & SHA worker', status: 'pending' },
       { id: 'T501', title: 'Reported Orca worker', status: 'pending' },
@@ -582,17 +704,39 @@ describe('T15780 crash-workers inventory', () => {
       .run();
 
     const beatMs = Date.parse('2026-12-25T16:12:34.000Z');
+    const updates = vi.spyOn(db, 'update');
+    try {
+      // The session is due, but no worker matches T501 yet.
+      await heartbeatProjectSession(env.tempDir, 'ses_t501', beatMs);
+      expect(updates).not.toHaveBeenCalledWith(tasksAgentInstances);
+    } finally {
+      updates.mockRestore();
+    }
     await heartbeatProjectSession(env.tempDir, 'ses_t500', beatMs);
     const afterSessionBeat = (await listWorkerRecords(env.tempDir)).find(
       (r) => r.recordId === localWorker.recordId,
     );
     expect(afterSessionBeat?.lastHeartbeat).toBe('2026-12-25T16:12:34.000Z');
 
-    const updatedCount = await touchWorkerHeartbeat('ses_t500', env.tempDir, {
-      now: '2026-12-25T16:15:00.000Z',
-      lastReportedSha: 'abcdef1234567',
+    await heartbeatProjectSession(env.tempDir, 'ses_t500', beatMs + 59_999);
+    expect((await listWorkerRecords(env.tempDir))[0]?.lastHeartbeat).toBe(
+      afterSessionBeat?.lastHeartbeat,
+    );
+    await heartbeatProjectSession(env.tempDir, 'ses_t500', beatMs + 60_000);
+    await env.accessor.claimTask('T500', {
+      sessionId: 'ses_t500',
+      agentId: 'agent-T500',
+      mode: 'acquire',
     });
-    expect(updatedCount).toBe(1);
+    await env.accessor.updateTaskFields(
+      'T500',
+      { leaseExpiresAt: '2000-01-01T00:00:00.000Z' },
+      { keepVersion: true },
+    );
+    expect(await renewStaleSessionClaims(env.tempDir, 'ses_t500', beatMs + 120_000)).toBe(1);
+    expect((await listWorkerRecords(env.tempDir))[0]?.lastHeartbeat).toBe(
+      '2026-12-25T16:13:34.000Z',
+    );
 
     // Seed an Orca worker with a settled report carrying a commit SHA in its proof line.
     const wt501 = join(env.tempDir, 'wt', 'T501');
@@ -677,8 +821,8 @@ describe('T15780 crash-workers inventory', () => {
     const r500 = report.workers.find((w) => w.taskId === 'T500');
     expect(r500).toMatchObject({
       taskId: 'T500',
-      lastReportedSha: 'abcdef1234567',
-      lastHeartbeat: '2026-12-25T16:15:00.000Z',
+      lastReportedSha: null,
+      lastHeartbeat: '2026-12-25T16:14:34.000Z',
       outcome: 'lost',
       liveTerminal: false,
     });

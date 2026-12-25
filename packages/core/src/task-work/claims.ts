@@ -18,7 +18,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
-import { and, eq, gt, inArray, isNull, or } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
 import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -29,12 +29,13 @@ import {
   ensureAgentSession,
   getSession,
   resolveBoundSession,
+  SESSION_ACTIVITY_THROTTLE_MS,
   sessionHoldsStaleClaim,
   setSessionSpawnedBy,
   touchSessionActivity,
   updateSession,
 } from '../store/session-store.js';
-import { getDb } from '../store/sqlite.js';
+import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import {
   claimClockNow,
   DISPATCH_TAKEOVER_WINDOW_MS,
@@ -45,6 +46,7 @@ import {
   taskClaimLeaseMs,
 } from '../store/task-claim.js';
 import * as schema from '../store/tasks-schema.js';
+import { runHeartbeatWrite } from '../store/with-retry.js';
 
 /** The identity a claim is recorded under. */
 export interface Claimant {
@@ -201,6 +203,7 @@ export interface SessionHeartbeatResult {
  * @param projectRoot - Project root.
  * @param sessionId - The session that just did work.
  * @param nowMs - Clock override for tests.
+ * @param source - Only a mutation that landed an activity beat may update worker rows.
  * @returns What the beat did.
  * @example
  * ```ts
@@ -212,26 +215,43 @@ export async function heartbeatProjectSession(
   projectRoot: string,
   sessionId: string,
   nowMs: number = Date.now(),
+  source: 'mutation' | 'read' = 'mutation',
 ): Promise<SessionHeartbeatResult> {
   const activityTouched = await touchSessionActivity(sessionId, projectRoot, nowMs).catch(
     () => false,
   );
-  // T15780: keep open worker record heartbeats fresh alongside session activity
-  // without importing worker-records.js or zod on non-worker mutations (gate 39).
-  try {
-    const db = await getDb(projectRoot);
-    db.update(tasksAgentInstances)
-      .set({ lastHeartbeat: new Date(nowMs).toISOString() })
-      .where(
-        and(
-          eq(tasksAgentInstances.sessionId, sessionId),
-          eq(tasksAgentInstances.agentType, 'executor'),
-          isNull(tasksAgentInstances.stoppedAt),
+  if (activityTouched && source === 'mutation') {
+    try {
+      const db = await getDb(projectRoot);
+      const due = and(
+        eq(tasksAgentInstances.sessionId, sessionId),
+        eq(tasksAgentInstances.agentType, 'executor'),
+        isNull(tasksAgentInstances.stoppedAt),
+        lte(
+          tasksAgentInstances.lastHeartbeat,
+          new Date(nowMs - SESSION_ACTIVITY_THROTTLE_MS).toISOString(),
         ),
-      )
-      .run();
-  } catch {
-    // Best-effort: never fail a session heartbeat when no worker row exists.
+      );
+      // Probe the session index first. Even a zero-row UPDATE takes the writer lock.
+      if (
+        db
+          .select({ id: tasksAgentInstances.id })
+          .from(tasksAgentInstances)
+          .where(due)
+          .limit(1)
+          .get()
+      ) {
+        runHeartbeatWrite(db, getNativeTasksDb(projectRoot), () =>
+          db
+            .update(tasksAgentInstances)
+            .set({ lastHeartbeat: new Date(nowMs).toISOString() })
+            .where(due)
+            .run(),
+        );
+      }
+    } catch {
+      // An unavailable worker registry must not prevent claim renewal.
+    }
   }
   const accessor = await getTaskAccessor(projectRoot);
   const leasesRenewed = await renewClaimsForSession(
@@ -347,7 +367,7 @@ function holdsLiveLeadSeat(projectRoot: string): boolean {
  * waiting on CI or a review round makes no mutation for longer than a lease,
  * so its claim lapsed while its dispatch was live.
  *
- * Runs the full {@link heartbeatProjectSession} only when a lease the session
+ * Runs {@link heartbeatProjectSession} without updating workers only when a lease the session
  * holds has less than half its length left (or has already lapsed; the probe
  * is `sessionHoldsStaleClaim`), so an
  * agent whose mutations keep its leases fresh pays one indexed read and no
@@ -373,7 +393,7 @@ export async function renewStaleSessionClaims(
   if (!(await sessionHoldsStaleClaim(sessionId, projectRoot, nowMs))) return 0;
   const { storeWriteBlock } = await import('../store/store-write-guard.js');
   if (await storeWriteBlock(projectRoot, { domain: 'tasks', operation: 'claim' })) return 0;
-  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs)).leasesRenewed;
+  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs, 'read')).leasesRenewed;
 }
 
 /**

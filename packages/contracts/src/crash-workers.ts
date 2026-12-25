@@ -56,7 +56,9 @@ export interface CrashWorkersUncleanStop {
 export interface CrashWorkerGitState {
   /** Branch associated with the worker or its task, or `null` when none was found. */
   branch: string | null;
-  /** Local worktree or local branch HEAD commit SHA, or `null` when unavailable. */
+  /** Whether the assigned worktree is still checked out, or unknown if unassessed. */
+  worktreeState: 'present' | 'gone' | 'unknown';
+  /** HEAD of that checkout only, or `null` when unavailable. */
   worktreeHeadSha: string | null;
   /** Full remote ref name (e.g. `refs/remotes/origin/task/T123`), or `null` when unpushed. */
   remoteRef: string | null;

@@ -22,6 +22,7 @@ refs into one read-only report. Each dispatched worker row includes its `taskId`
 `rate_limit`, `auth_error`, `context_limit`, `overloaded`, `timeout`,
 `agent_unconfigured`, and `runtime_error`), and `git` state flagging
 `pushedWithoutReport` when a remote branch holds unreported commits ahead of
-base. `heartbeatProjectSession` and `updateWorkerExecution` also refresh
-`tasks_agent_instances.last_heartbeat` on open worker records, and
-`WorkerRecord` exposes `lastHeartbeat`, `lastReportedSha`, and `exitStatus`.
+base. The report distinguishes a gone checkout from a surviving branch. It
+takes reported SHAs from worker reports and linked PRs. Bound mutations
+refresh open worker heartbeats at most once a minute. Claim reads skip
+worker writes.

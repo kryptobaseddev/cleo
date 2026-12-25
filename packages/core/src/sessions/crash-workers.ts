@@ -19,7 +19,7 @@
  * @task T15780
  */
 
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import type {
   CrashWorkerGitState,
@@ -36,14 +36,15 @@ import type {
   OrcaAttempt,
 } from '@cleocode/contracts/orca-execution.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull } from 'drizzle-orm';
 import { runBoundedGit } from '../git/bounded-git.js';
 import { listWorkerRecords, type WorkerRecord } from '../orchestrate/worker-records.js';
+import { START_TOLERANCE_MS } from '../resources/process-footprint.js';
 import { loadNodeSqliteDrizzle } from '../store/drizzle-node-sqlite.js';
 import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { tasksAuditLog, tasksSchemaMeta } from '../store/schema/cleo-project/audit.js';
-import { tasksAgentErrorLog } from '../store/schema/cleo-project/runtime.js';
-import { tasksSessions } from '../store/schema/cleo-project/tasks-core.js';
+import { tasksAgentErrorLog, tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
+import { tasksSessions, tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
 import { getDbPath } from '../store/sqlite.js';
 import { assertStorePathIsNotWorktreeResident } from '../store/worktree-isolation-guard.js';
 import { taskIdFromBranch, taskIdFromWorktreeDir } from '../worktree/sentinel-index.js';
@@ -51,8 +52,11 @@ import { hostBackgroundJobProbe } from './background-jobs.js';
 import { LEAD_CHECKPOINT_KEY, LEAD_CHECKPOINT_PREVIOUS_KEY } from './lead-checkpoint.js';
 import { readResumeCheckouts, readResumeRefs } from './resume-git.js';
 
-/** Tolerance between two boot timestamps that represent the same OS boot. */
+// TODO(#3577): share the boot tolerance and PID identity check with background-jobs.ts once merged.
 const SAME_BOOT_TOLERANCE_MS = 120_000;
+
+/** Allow two minute-spaced heartbeats for an abrupt exit just before the stop. */
+const STOP_HEARTBEAT_WINDOW_MS = 120_000;
 
 /** Local ref prefix in `git for-each-ref` output. */
 const LOCAL_PREFIX = 'refs/heads/';
@@ -82,6 +86,8 @@ export interface CrashWorkersDeps {
   bootAtMs?: () => number;
   /** Local PID liveness probe (`false` = confirmed exited, `null` = unknown). */
   isPidAlive?: (pid: number) => boolean | null;
+  /** OS process start (UTC ps lstart or ISO), or null when unavailable. */
+  pidStartedAt?: (pid: number) => string | null;
   /** Passive local Orca active-worker roster reader (read-only). */
   readOrcaActiveWorkers?: (root: string) => Promise<OrcaActiveWorkerPage | OrcaActiveWorkerFailure>;
   /** Worktree checkout inventory reader. */
@@ -117,7 +123,6 @@ interface CheckpointSnapshot {
   phase: string;
   at: string;
   sessionId: string;
-  workerRecordIds: Set<string>;
   transferReason: string | null;
   transferAt: string | null;
 }
@@ -130,6 +135,7 @@ interface PrLinkSnapshot {
 
 interface StoreSnapshot {
   sessions: Map<string, SessionSnapshot>;
+  doneTasks: Set<string>;
   checkpoint: CheckpointSnapshot | null;
   previousCheckpoint: CheckpointSnapshot | null;
   latestPrShaByTask: Map<string, PrLinkSnapshot>;
@@ -303,7 +309,6 @@ function parseCheckpointMeta(raw: string | null | undefined): CheckpointSnapshot
       phase?: unknown;
       at?: unknown;
       sessionId?: unknown;
-      workers?: unknown;
       transfer?: { reason?: unknown; at?: unknown };
     };
     if (
@@ -313,24 +318,10 @@ function parseCheckpointMeta(raw: string | null | undefined): CheckpointSnapshot
     ) {
       return null;
     }
-    const workerRecordIds = new Set<string>();
-    if (Array.isArray(parsed.workers)) {
-      for (const entry of parsed.workers) {
-        if (
-          entry &&
-          typeof entry === 'object' &&
-          'recordId' in entry &&
-          typeof (entry as { recordId?: unknown }).recordId === 'string'
-        ) {
-          workerRecordIds.add((entry as { recordId: string }).recordId);
-        }
-      }
-    }
     return {
       phase: parsed.phase,
       at: parsed.at,
       sessionId: parsed.sessionId,
-      workerRecordIds,
       transferReason: typeof parsed.transfer?.reason === 'string' ? parsed.transfer.reason : null,
       transferAt: typeof parsed.transfer?.at === 'string' ? parsed.transfer.at : null,
     };
@@ -365,6 +356,7 @@ function parseOrphanClosedAt(
 function readStoreSnapshot(projectRoot: string, gaps: Set<string>): StoreSnapshot {
   const empty: StoreSnapshot = {
     sessions: new Map(),
+    doneTasks: new Set(),
     checkpoint: null,
     previousCheckpoint: null,
     latestPrShaByTask: new Map(),
@@ -398,6 +390,16 @@ function readStoreSnapshot(projectRoot: string, gaps: Set<string>): StoreSnapsho
         lastActivity: row.lastActivity ?? null,
         handoffJson: row.handoffJson ?? null,
       });
+    }
+
+    // Older local exits have no recorded exit status or Orca report.
+    for (const task of db
+      .selectDistinct({ id: tasksTasks.id })
+      .from(tasksAgentInstances)
+      .innerJoin(tasksTasks, eq(tasksTasks.id, tasksAgentInstances.taskId))
+      .where(and(isNotNull(tasksAgentInstances.stoppedAt), eq(tasksTasks.status, 'done')))
+      .all()) {
+      empty.doneTasks.add(task.id);
     }
 
     const metaRows = db
@@ -470,6 +472,7 @@ function readStoreSnapshot(projectRoot: string, gaps: Set<string>): StoreSnapsho
   return empty;
 }
 
+// TODO(#3578): use parseResumeRefs from resume-git.ts once merged.
 function parseGitRefs(raw: string | null): ParsedGitRefs {
   if (raw === null) {
     return {
@@ -714,9 +717,9 @@ function resolveWorkerBranch(
   refs: ParsedGitRefs,
 ): { branch: string | null; checkout: CrashWorkerCheckoutEntry | null } {
   const checkout =
-    (record.worktree ? checkoutsByCanonicalPath.get(canonicalPath(record.worktree)) : undefined) ??
-    (record.taskId ? checkoutsByTask.get(record.taskId) : undefined) ??
-    null;
+    (record.worktree
+      ? checkoutsByCanonicalPath.get(canonicalPath(record.worktree))
+      : checkoutsByTask.get(record.taskId)) ?? null;
   if (record.execution?.launch.worktreeBranch) {
     return { branch: record.execution.launch.worktreeBranch, checkout };
   }
@@ -793,6 +796,7 @@ export async function inspectCrashWorkers(
   const gaps = new Set<string>();
   const bootAtMs = (options.bootAtMs ?? hostBackgroundJobProbe.bootAtMs)();
   const isPidAlive = options.isPidAlive ?? hostBackgroundJobProbe.isAlive;
+  const pidStartedAt = options.pidStartedAt ?? hostBackgroundJobProbe.startedAt;
   const projectId = readDeclaredProjectIdentity(root)?.projectId ?? null;
 
   // 1. Read worker records (read-only snapshot) and supplementary store tables.
@@ -819,6 +823,7 @@ export async function inspectCrashWorkers(
         gaps.add(response);
       } else {
         orcaPage = response;
+        if (response.result.workers.includes(null)) gaps.add('orca-unreadable-worker');
         if (response.result.scope.source !== 'all') gaps.add('orca-limited-scope');
         if (
           response.result.page.hasMore ||
@@ -834,7 +839,10 @@ export async function inspectCrashWorkers(
   }
   const liveRuntimeId = orcaPage?._meta.runtimeId ?? null;
   const orcaCompleteScan =
-    orcaPage !== null && !gaps.has('orca-limited-scope') && !gaps.has('orca-incomplete-page');
+    orcaPage !== null &&
+    !gaps.has('orca-limited-scope') &&
+    !gaps.has('orca-incomplete-page') &&
+    !gaps.has('orca-unreadable-worker');
   const orcaByDispatch = new Map<string, OrcaActiveRow>();
   if (orcaPage) {
     for (const row of orcaPage.result.workers) {
@@ -852,6 +860,7 @@ export async function inspectCrashWorkers(
     baseSha: null,
     available: false,
   };
+  let checkoutsAvailable = false;
   if (!options.skipGit) {
     const [checkoutResult, rawRefs] = await Promise.all([
       (options.readCheckouts ?? readResumeCheckouts)(root).catch(() => {
@@ -864,7 +873,10 @@ export async function inspectCrashWorkers(
       }),
     ]);
     if (checkoutResult) {
+      checkoutsAvailable = true;
       for (const entry of checkoutResult.checkouts) {
+        // Git can keep a prunable entry for a directory that has disappeared.
+        if (!options.readCheckouts && !existsSync(entry.path)) continue;
         checkoutsByCanonicalPath.set(canonicalPath(entry.path), entry);
         if (entry.taskId && !checkoutsByTask.has(entry.taskId)) {
           checkoutsByTask.set(entry.taskId, entry);
@@ -887,14 +899,10 @@ export async function inspectCrashWorkers(
   // 4. Detect the last unclean stop.
   const lastUncleanStop = detectLastUncleanStop(records, store, bootAtMs, liveRuntimeId);
   const stopMs = parseIsoMs(lastUncleanStop.at);
-  const checkpointWorkerIds = new Set<string>([
-    ...(store.checkpoint?.workerRecordIds ?? []),
-    ...(store.previousCheckpoint?.workerRecordIds ?? []),
-  ]);
 
   // 5. Build one row per recorded dispatched worker.
   const matchedDispatches = new Set<string>();
-  const allRows: CrashWorkerRow[] = [];
+  const workers: CrashWorkerRow[] = [];
 
   for (const record of records) {
     const execution = record.execution;
@@ -908,24 +916,59 @@ export async function inspectCrashWorkers(
       ...(store.errorsByAgent.get(record.recordId) ?? []),
     ];
 
-    // Last heartbeat across worker record, session activity, and Orca observation.
+    // A reused session can remain active long after its worker stopped.
+    const stoppedMs = parseIsoMs(record.stoppedAt);
+    const activityMs = parseIsoMs(session?.lastActivity);
     const lastHeartbeat = latestIso([
       record.lastHeartbeat,
-      session?.lastActivity,
+      stoppedMs === null || (activityMs !== null && activityMs <= stoppedMs)
+        ? session?.lastActivity
+        : null,
       execution?.observedAt,
       record.report?.ingestedAt,
       record.startedAt,
     ]);
 
-    // Last reported SHA across explicit worker metadata, report text, and task PR links.
-    const prLink = record.taskId ? store.latestPrShaByTask.get(record.taskId) : undefined;
+    const isFailed =
+      record.report?.event.outcome === 'failed' ||
+      record.exitStatus === 'failed' ||
+      execution?.state === 'failed' ||
+      execution?.state === 'circuit_broken' ||
+      orcaRow?.projection.outcome === 'failed' ||
+      orcaRow?.projection.stage.worker === 'failed' ||
+      orcaRow?.projection.stage.dispatch === 'failed';
+
+    const stoppedOnDoneTask = record.stoppedAt !== null && store.doneTasks.has(record.taskId);
+    const isDone =
+      !isFailed &&
+      (record.report?.event.outcome === 'succeeded' ||
+        orcaRow?.projection.outcome === 'succeeded' ||
+        orcaRow?.projection.outcome === 'completed' ||
+        (record.stoppedAt !== null && record.exitStatus === 'complete') ||
+        stoppedOnDoneTask);
+
     const startedMs = parseIsoMs(record.startedAt);
+    // Neither a stale checkpoint nor an unreported push establishes when a worker ran.
+    const heartbeatMs = parseIsoMs(lastHeartbeat);
+    const inFlightAtStop =
+      stopMs !== null &&
+      startedMs !== null &&
+      startedMs <= stopMs &&
+      (record.stoppedAt === null ||
+        (stoppedMs !== null && stoppedMs >= stopMs) ||
+        (!isDone &&
+          heartbeatMs !== null &&
+          heartbeatMs <= stopMs &&
+          heartbeatMs >= stopMs - STOP_HEARTBEAT_WINDOW_MS));
+    if (!options.all && !inFlightAtStop) continue;
+
+    // Last reported SHA from a worker report or a linked PR.
+    const prLink = record.taskId ? store.latestPrShaByTask.get(record.taskId) : undefined;
     const prRecordedMs = parseIsoMs(prLink?.recordedAt);
     const prMatchesRun =
       prLink?.headSha != null &&
       (startedMs === null || prRecordedMs === null || prRecordedMs >= startedMs);
     const lastReportedSha =
-      normalizeSha(record.lastReportedSha) ??
       extractShaFromReportText(record.report?.reportText) ??
       extractShaFromReportText(record.report?.event.body) ??
       (prMatchesRun ? prLink.headSha : null);
@@ -937,8 +980,6 @@ export async function inspectCrashWorkers(
       checkoutsByTask,
       refs,
     );
-    const worktreeHeadSha =
-      checkout?.head ?? (branch ? (refs.localHeads.get(branch) ?? null) : null);
     const remoteSha = branch ? (refs.remoteHeads.get(branch) ?? null) : null;
     const remoteRef = branch && remoteSha ? `${ORIGIN_PREFIX}${branch}` : null;
     let commitsAheadOfBase: number | null = null;
@@ -959,7 +1000,12 @@ export async function inspectCrashWorkers(
     );
     const git: CrashWorkerGitState = {
       branch,
-      worktreeHeadSha,
+      worktreeState: checkout
+        ? 'present'
+        : checkoutsAvailable && record.worktree
+          ? 'gone'
+          : 'unknown',
+      worktreeHeadSha: checkout?.head ?? null,
       remoteRef,
       remoteSha,
       commitsAheadOfBase,
@@ -969,6 +1015,7 @@ export async function inspectCrashWorkers(
     // Determine terminal / process liveness.
     const predatesBoot = startedMs !== null && startedMs < bootAtMs - SAME_BOOT_TOLERANCE_MS;
     let liveTerminal: boolean | null = null;
+    let pidReused = false;
     if (execution) {
       if (record.resourceRelease || execution.resourceState === 'stopped') {
         liveTerminal = false;
@@ -999,6 +1046,17 @@ export async function inspectCrashWorkers(
       liveTerminal = false;
     } else if (record.pid !== null) {
       liveTerminal = isPidAlive(record.pid);
+      if (liveTerminal) {
+        // The row is reserved just before spawn. ps reports whole seconds in UTC.
+        const start = pidStartedAt?.(record.pid);
+        const processMs = parseIsoMs(start?.includes(' ') ? `${start} UTC` : start);
+        if (processMs === null || startedMs === null) {
+          liveTerminal = null;
+        } else {
+          pidReused = Math.abs(processMs - startedMs) > START_TOLERANCE_MS;
+          liveTerminal = !pidReused;
+        }
+      }
     }
 
     // Resolve canonical outcome: done | failed | lost | unknown.
@@ -1006,26 +1064,9 @@ export async function inspectCrashWorkers(
       (record.report?.event.outcome === 'failed' ? record.report.event.body : null) ??
         execution?.lastError ??
         extractReceiptError(execution?.lastReceipt) ??
-        record.exitReason ??
         agentErrors[0]?.message ??
         (orcaRow?.projection.outcome === 'failed' ? orcaRow.projection.liveness.reason : null),
     );
-    const isFailed =
-      record.report?.event.outcome === 'failed' ||
-      record.exitStatus === 'failed' ||
-      execution?.state === 'failed' ||
-      execution?.state === 'circuit_broken' ||
-      orcaRow?.projection.outcome === 'failed' ||
-      orcaRow?.projection.stage.worker === 'failed' ||
-      orcaRow?.projection.stage.dispatch === 'failed';
-
-    const isDone =
-      !isFailed &&
-      (record.report?.event.outcome === 'succeeded' ||
-        orcaRow?.projection.outcome === 'succeeded' ||
-        orcaRow?.projection.outcome === 'completed' ||
-        (record.stoppedAt !== null && record.exitStatus === 'complete'));
-
     let outcome: WorkerFlightOutcome;
     let outcomeReason: string | null = null;
     let failureKind: ProviderFailureKind | null = null;
@@ -1038,7 +1079,11 @@ export async function inspectCrashWorkers(
       outcomeReason = buildFailureReason(failureKind, failureMessage);
     } else if (isDone) {
       outcome = 'done';
-      outcomeReason = record.report ? 'worker_done succeeded' : 'exited complete';
+      outcomeReason = record.report
+        ? 'worker_done succeeded'
+        : stoppedOnDoneTask
+          ? 'stopped with task done'
+          : 'exited complete';
     } else {
       const sessionOrphaned =
         session?.status === 'orphaned' ||
@@ -1073,6 +1118,7 @@ export async function inspectCrashWorkers(
           liveTerminal === false &&
           record.stoppedAt === null
         ) {
+          if (pidReused) return `pid ${record.pid} reused by a different process`;
           return `process exited (pid ${record.pid}) without report`;
         }
         if (record.stoppedAt !== null && !hasReported) {
@@ -1120,24 +1166,7 @@ export async function inspectCrashWorkers(
       outcomeReason = outcomeReason ? `${outcomeReason}; ${pushNote}` : pushNote;
     }
 
-    // Was this worker in flight at the last unclean stop?
-    const stoppedMs = parseIsoMs(record.stoppedAt);
-    const cleanlyFinishedBeforeStop =
-      outcome === 'done' &&
-      stoppedMs !== null &&
-      stopMs !== null &&
-      stoppedMs < stopMs &&
-      !checkpointWorkerIds.has(record.recordId) &&
-      !pushedWithoutReport;
-    const inFlightAtStop =
-      !cleanlyFinishedBeforeStop &&
-      (record.stoppedAt === null ||
-        (stoppedMs !== null && stopMs !== null && stoppedMs >= stopMs) ||
-        checkpointWorkerIds.has(record.recordId) ||
-        pushedWithoutReport ||
-        (!record.retiredAt && outcome !== 'done'));
-
-    allRows.push({
+    workers.push({
       recordId: record.recordId,
       taskId: record.taskId || null,
       sessionId: record.sessionId,
@@ -1165,12 +1194,20 @@ export async function inspectCrashWorkers(
     const canonicalRoot = canonicalPath(root);
     for (const row of orcaPage.result.workers) {
       if (!row || matchedDispatches.has(row.dispatchId)) continue;
-      if (row.projection.host.kind !== 'local') continue;
       const wsPath = workspacePathFromId(row.projection.workspace.id);
-      if (!wsPath) continue;
+      if (row.projection.host.kind !== 'local' || !wsPath) {
+        gaps.add('orca-unbound-worker');
+        continue;
+      }
       const canon = canonicalPath(wsPath);
       const checkout = checkoutsByCanonicalPath.get(canon) ?? null;
-      if (canon !== canonicalRoot && !checkout) continue;
+      if (canon !== canonicalRoot && !checkout) {
+        gaps.add('orca-unbound-worker');
+        continue;
+      }
+      // A live roster provides no dispatch time. Only --all can include it with certainty.
+      gaps.add('orca-unbound-time-unknown');
+      if (!options.all) continue;
       const branch = checkout?.branch ?? null;
       const taskId =
         checkout?.taskId ??
@@ -1209,7 +1246,7 @@ export async function inspectCrashWorkers(
           ? `${baseReason}; pushed ${commitsAheadOfBase} commit(s) to origin/${branch} (${remoteSha.slice(0, 8)}) without reporting`
           : baseReason;
 
-      allRows.push({
+      workers.push({
         recordId: null,
         taskId,
         sessionId: null,
@@ -1227,11 +1264,11 @@ export async function inspectCrashWorkers(
         failureKind,
         failureMessage: isFailed ? sanitizeMessage(reason) : null,
         liveTerminal: verdict === 'live' ? true : isLost ? false : null,
-        inFlightAtStop: true,
+        inFlightAtStop: false,
         git: {
           branch,
-          worktreeHeadSha:
-            checkout?.head ?? (branch ? (refs.localHeads.get(branch) ?? null) : null),
+          worktreeState: checkout ? 'present' : 'unknown',
+          worktreeHeadSha: checkout?.head ?? null,
           remoteRef,
           remoteSha,
           commitsAheadOfBase,
@@ -1242,7 +1279,6 @@ export async function inspectCrashWorkers(
   }
 
   const scope: CrashWorkersReport['scope'] = options.all ? 'all' : 'in-flight-at-unclean-stop';
-  const workers = options.all ? allRows : allRows.filter((row) => row.inFlightAtStop);
   // Order: failed and lost first, then unknown, then done; newest heartbeat/start within each bucket.
   const rank: Record<WorkerFlightOutcome, number> = { failed: 0, lost: 1, unknown: 2, done: 3 };
   workers.sort((a, b) => {
