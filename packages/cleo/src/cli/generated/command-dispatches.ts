@@ -234,7 +234,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
     dispatches: ['tasks.claim', 'tasks.claim.show'],
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
@@ -760,6 +760,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       (await import('../commands/doctor-type-matrix.js')).doctorTypeMatrixCommand as CommandDef,
   },
   {
+    name: 'workers',
+    description:
+      'List every dispatched worker in flight at the last unclean stop with task, last reported SHA, last heartbeat, provider failure kind, and outcome (read-only).',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-workers.js')).doctorWorkersCommand as CommandDef,
+  },
+  {
     name: 'worktree-stores',
     description:
       'List store files (.cleo/*.db, *.bak) stranded inside the project worktrees and report ',
@@ -767,6 +775,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () =>
       (await import('../commands/doctor-worktree-stores.js'))
         .doctorWorktreeStoresCommand as CommandDef,
+  },
+  {
+    name: 'worktrees',
+    description:
+      'List dirty and untracked files, local-only commits, merges, rebases and missing upstreams by worktree and task. Uses local remote-tracking refs without fetching.',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-worktrees.js')).doctorWorktreesCommand as CommandDef,
   },
   {
     name: 'doctor',

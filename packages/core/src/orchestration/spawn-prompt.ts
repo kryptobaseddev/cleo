@@ -52,6 +52,7 @@ import { subjectSlug } from '../docs/doc-name-rule.js';
 import { normalizeSlug } from '../docs/slug-normalize.js';
 import { provisionIsolatedShell } from '../sdk/isolation.js';
 import { resolveSkillLocation, resolveSkillPath } from '../skills/skill-paths.js';
+import { bundledSkillFallbackEnabled, resolveBundledSkillDir } from '../skills/skill-root.js';
 import { publishInstructionLines } from '../spawn/publish-instruction.js';
 import { buildLeanChangeBlock } from './lean-change.js';
 import {
@@ -429,8 +430,8 @@ export interface BuildSpawnPromptInput {
    * Agent role for tier-specific skill selection.
    *
    * Used by {@link buildTierSkillExcerpts} to determine which skill excerpts to
-   * embed. At tier 1 `'lead'` loads ct-cleo + ct-lead; at tier 2
-   * `'orchestrator'` loads ct-cleo + ct-orchestrator (unchanged). For other
+   * embed. At tier 1 `'lead'` selects named ct-lead + ct-orchestrator sections;
+   * at tier 2 `'orchestrator'` loads ct-cleo + ct-orchestrator (unchanged). For other
    * combinations no skill excerpts are emitted.
    *
    * Optional — defaults to `'worker'` (no skill excerpts) when absent.
@@ -573,36 +574,91 @@ function loadCleoReference(): string | null {
   return null;
 }
 
-/**
- * Load an excerpt from a skill's SKILL.md file.
- *
- * Excerpts are trimmed to the first N characters so that tier 2 prompts do
- * not balloon. If the skill is not found (CAAMP not installed, filesystem
- * error) returns `null` and the caller omits the excerpt. A skill read from
- * the bundled `@cleocode/skills` copy because it is not installed is prefixed
- * with a notice saying so (T12646).
- */
-function loadSkillExcerpt(skillName: string, maxChars: number, projectRoot: string): string | null {
-  const location = resolveSkillLocation(skillName, projectRoot);
-  if (!location) return null;
-  const skillFile = join(location.path, 'SKILL.md');
-  if (!existsSync(skillFile)) return null;
-  const notice =
-    location.origin === 'bundled'
-      ? `> [${skillName} is not installed in this environment — excerpt read from the \`@cleocode/skills\` package]\n\n`
-      : '';
+/** Keep named sections in request order, nested under their skill's H3. */
+function selectSkillSections(content: string, headings: string[]) {
+  const found = new Map<string, string[]>();
+  let section: string[] | undefined;
+  let level = 0;
+  let fence = '';
+  for (let line of content.split(/\r?\n/)) {
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+    } else if (!fence) {
+      const depth = /^(#{1,6})\s/.exec(line)?.[1].length;
+      if (depth && (!section || depth <= level)) {
+        const heading = line.trimEnd();
+        section = undefined;
+        if (headings.includes(heading) && !found.has(heading)) {
+          level = depth;
+          section = [heading.replace(/^#+/, '####')];
+          found.set(heading, section);
+        }
+        continue;
+      }
+      // A no-hands lead cannot resolve paths relative to the skill directory.
+      line = line.replace(/(?:^> .*|(?:^| )See )`references\/[^`]+\.md`.*$/, '');
+    }
+    section?.push(line);
+  }
+  return {
+    sections: headings
+      .map((heading) => found.get(heading)?.join('\n').trim() ?? '')
+      .filter(Boolean),
+    missing: headings.filter((heading) => !found.has(heading)),
+  };
+}
+
+function readSkillFile(dir: string | null): string | null {
+  if (!dir) return null;
   try {
-    const content = readFileSync(skillFile, 'utf-8');
-    if (content.length <= maxChars) return `${notice}${content}`;
-    // Truncate at a newline boundary for readability.
-    const sliced = content.slice(0, maxChars);
-    const lastNewline = sliced.lastIndexOf('\n');
-    return lastNewline > 0
-      ? `${notice}${sliced.slice(0, lastNewline)}\n\n> [excerpt — full skill at ${skillFile}]`
-      : `${notice}${sliced}\n\n> [excerpt — full skill at ${skillFile}]`;
+    return readFileSync(join(dir, 'SKILL.md'), 'utf-8');
   } catch {
     return null;
   }
+}
+
+/**
+ * Load an excerpt from a skill's SKILL.md file.
+ *
+ * Numeric limits retain the tier-2 prefix behavior. For leads, prefer one
+ * complete copy per skill and disclose any gaps when fallback is unavailable.
+ */
+function loadSkillExcerpt(
+  skillName: string,
+  maxCharsOrSections: number | string[],
+  projectRoot: string,
+): string[] | null {
+  const location = resolveSkillLocation(skillName, projectRoot);
+  const content = readSkillFile(location?.path ?? null);
+  let bundled = location?.origin === 'bundled';
+  if (Array.isArray(maxCharsOrSections)) {
+    let selected = selectSkillSections(content ?? '', maxCharsOrSections);
+    if (location && !bundled && selected.missing.length && bundledSkillFallbackEnabled()) {
+      const fallback = readSkillFile(resolveBundledSkillDir(skillName));
+      if (fallback) {
+        const candidate = selectSkillSections(fallback, maxCharsOrSections);
+        if (candidate.missing.length < selected.missing.length) {
+          selected = candidate;
+          bundled = true;
+        }
+      }
+    }
+    const { sections, missing } = selected;
+    if (missing.length) sections.unshift(`> Missing ${skillName} sections: ${missing.join(', ')}.`);
+    if (bundled) sections.unshift(`> ${skillName} from \`@cleocode/skills\`.`);
+    return sections;
+  }
+  if (!location || content === null) return null;
+  const notice = bundled
+    ? `> [${skillName} is not installed in this environment — excerpt read from the \`@cleocode/skills\` package]\n\n`
+    : '';
+  if (content.length <= maxCharsOrSections) return [`${notice}${content}`];
+  const sliced = content.slice(0, maxCharsOrSections);
+  const lastNewline = sliced.lastIndexOf('\n');
+  const prefix = lastNewline > 0 ? sliced.slice(0, lastNewline) : sliced;
+  return [`${notice}${prefix}\n\n> [excerpt — full skill at ${join(location.path, 'SKILL.md')}]`];
 }
 
 /**
@@ -1361,6 +1417,7 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
     '```',
     '',
     'blocker: none when complete; required when partial/blocked. No proof: line → `cleo done --report` refuses it.',
+    'Leads/orchestrators log why and run audited `cleo claim <id> --take-over` for expired leases or holders ended or provably dead. Only `--force-claim` on live lease + live holder needs owner approval.',
     buildHitlLine(type, askProviderId),
   ].join('\n');
 }
@@ -1382,19 +1439,13 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
 function buildManifestProtocolBlock(taskId: string, protocol: SpawnProtocolPhase | string): string {
   const { type, manifestType } = resolveSpawnReturnContract(protocol);
   return [
-    '## Manifest Protocol (MANDATORY · ADR-027)',
-    '',
-    'Append ONCE to SQLite `pipeline_manifest`; never write `.cleo/agent-outputs/*.jsonl`. `--status`: completed|partial|blocked.',
-    '',
+    '## Manifest Protocol',
+    'Append once, no JSONL. --status completed|partial|blocked.',
     '```bash',
-    `ENTRY_ID=$(cleo manifest append --task ${taskId} --type ${manifestType} \\`,
-    '  --content "<work, commits, gates>" --status completed \\',
-    '  --field /data/entryId) || exit 1',
-    '[ -n "$ENTRY_ID" ] || exit 1',
-    'cleo manifest show "$ENTRY_ID" >/dev/null || exit 1',
+    `ENTRY_ID=$(cleo manifest append --task ${taskId} --type ${manifestType} --content "<work,sha,gates>" --status completed --field /data/entryId) &&`,
+    '[ -n "$ENTRY_ID" ] && cleo manifest show "$ENTRY_ID" >/dev/null || exit 1',
     '```',
-    '',
-    `Empty \`ENTRY_ID\`/non-zero exit → \`${type} blocked. manifest:none\` + \`blocker: manifest append failed\`. Never claim an entry not read back. Do not append again to verify.`,
+    `Fail: \`${type} blocked. manifest:none\` + \`blocker: manifest append failed\`. No retry.`,
     "Rich `--entry '<json>'` needs id, file, title, date, status, agent_type, topics, actionable (missing → `E_VALIDATION_FAILED`); link via `linked_tasks[]`, not `task_id`. First --task/linked_tasks entry = manifest task id. Capture via `--field /data/entryId`; same guard + readback.",
   ].join('\n');
 }
@@ -1474,7 +1525,7 @@ function buildTier0ProtocolPointer(): string {
 }
 
 /** Build the tier 1 CLEO-INJECTION embed. */
-function buildTier1InjectionEmbed(): string {
+function buildTier1InjectionEmbed(lead = false): string {
   const content = loadCleoInjection();
   if (!content) {
     return [
@@ -1489,7 +1540,13 @@ function buildTier1InjectionEmbed(): string {
     '',
     '<details><summary>Click to expand core protocol</summary>',
     '',
-    content,
+    // Strip only the worker rituals, keeping the owner rule and on-demand references.
+    lead
+      ? content.replace(
+          /<!-- CLEO-INJECTION:section=(work-loop|triggers|pre-complete-gate) -->[\s\S]*?<!-- \/CLEO-INJECTION:section=\1 -->\s*/g,
+          '',
+        )
+      : content,
     '',
     '</details>',
   ].join('\n');
@@ -1542,7 +1599,7 @@ function buildTier1InjectionPointer(): string {
  * Build tier-specific skill excerpts for spawn prompts.
  *
  * Routing:
- * - tier=1, role='lead'        → ct-cleo + ct-lead
+ * - tier=1, role='lead'        → named no-hands sections from ct-lead + ct-orchestrator
  * - tier=2, role='orchestrator' → ct-cleo + ct-orchestrator + subagent protocol block (legacy behavior)
  * - all other combinations      → empty string (no excerpts)
  *
@@ -1555,28 +1612,45 @@ function buildTier1InjectionPointer(): string {
  */
 export function buildTierSkillExcerpts(tier: number, role: string, projectRoot: string): string {
   if (tier === 1 && role === 'lead') {
-    const ctCleo = loadSkillExcerpt('ct-cleo', 6000, projectRoot);
-    const ctLead = loadSkillExcerpt('ct-lead', 6000, projectRoot);
+    const ctLead = loadSkillExcerpt(
+      'ct-lead',
+      [
+        '## Core Identity (IMMUTABLE)',
+        '## Operational Rules',
+        '### 2. Parallel Fanout (one batch)',
+        '#### Completion drain',
+      ],
+      projectRoot,
+    );
+    const ctOrchestrator = loadSkillExcerpt(
+      'ct-orchestrator',
+      ['#### PR review', '## Handoff Chain Protocol'],
+      projectRoot,
+    );
 
-    const parts: string[] = ['## Skill Excerpts (tier 1 — lead)', ''];
-    if (ctCleo) {
-      parts.push('### ct-cleo (CLEO protocol guide)');
-      parts.push('');
-      parts.push(ctCleo);
-      parts.push('');
-    }
-    if (ctLead) {
-      parts.push('### ct-lead (phase lead orchestration)');
-      parts.push('');
-      parts.push(ctLead);
-      parts.push('');
-    }
-    if (parts.length === 2) {
-      parts.push(
-        '> Skills not installed in this environment. Run `cleo skill install ct-cleo` and `cleo skill install ct-lead` for offline tier-1 lead prompts.',
-      );
-    }
-    return parts.join('\n');
+    const parts = [
+      '## Skill Excerpts (tier 1 — lead)',
+      '### ct-lead (phase lead orchestration)',
+      ...(ctLead ?? []),
+      '### ct-orchestrator (review and handoff)',
+      ...(ctOrchestrator ?? []),
+    ];
+    const full = parts.join('\n\n');
+    const limit = 6000;
+    if (Buffer.byteLength(full) <= limit) return full;
+
+    // Reserve the skill labels and notices even if an early section fills the budget.
+    const notice = '> Whole sections omitted to fit the 6,000-byte skill limit.';
+    const fixed = parts.filter((part) => !part.startsWith('#### '));
+    let remaining = limit - Buffer.byteLength([...fixed, notice].join('\n\n'));
+    const kept = parts.filter((part) => {
+      if (!part.startsWith('#### ')) return true;
+      const bytes = Buffer.byteLength(part) + 2;
+      if (bytes > remaining) return false;
+      remaining -= bytes;
+      return true;
+    });
+    return [...kept, notice].join('\n\n');
   }
 
   if (tier === 2) {
@@ -1588,13 +1662,13 @@ export function buildTierSkillExcerpts(tier: number, role: string, projectRoot: 
     if (ctCleo) {
       parts.push('### ct-cleo (CLEO protocol guide)');
       parts.push('');
-      parts.push(ctCleo);
+      parts.push(...ctCleo);
       parts.push('');
     }
     if (ctOrch) {
       parts.push('### ct-orchestrator (multi-agent coordination)');
       parts.push('');
-      parts.push(ctOrch);
+      parts.push(...ctOrch);
       parts.push('');
     }
     if (block) {
@@ -1913,13 +1987,16 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
       authoredSections.push(docsBlock);
     }
   }
-  authoredSections.push(buildStageGuidance(protocol, outputDir));
-  authoredSections.push(buildEvidenceGateBlock(taskId));
-  authoredSections.push(
-    buildQualityGateBlock(taskId, readProjectCommands(input.projectRoot), input.workerPolicy),
-  );
-  const leanBlock = buildLeanChangeBlock(input.leanLevel ?? 'full');
-  if (leanBlock !== null) authoredSections.push(leanBlock);
+  const isLead = input.role === 'lead';
+  if (!isLead) {
+    authoredSections.push(buildStageGuidance(protocol, outputDir));
+    authoredSections.push(buildEvidenceGateBlock(taskId));
+    authoredSections.push(
+      buildQualityGateBlock(taskId, readProjectCommands(input.projectRoot), input.workerPolicy),
+    );
+    const leanBlock = buildLeanChangeBlock(input.leanLevel ?? 'full');
+    if (leanBlock !== null) authoredSections.push(leanBlock);
+  }
 
   // Tier-specific content — tier 0 pointer is authored; tier 1/2 embeds
   // are verbatim and therefore land in `embeddedSections`.
@@ -1935,10 +2012,10 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     if (shouldDedupInjection) {
       authoredSections.push(buildTier1InjectionPointer());
     } else {
-      embeddedSections.push(buildTier1InjectionEmbed());
+      embeddedSections.push(buildTier1InjectionEmbed(isLead));
     }
-    // tier-1 lead spawns get ct-cleo + ct-lead skill excerpts (T9213)
-    if (input.role === 'lead') {
+    // Tier-1 lead spawns get role-selected ct-lead + ct-orchestrator sections (T15670).
+    if (isLead) {
       embeddedSections.push(buildTierSkillExcerpts(1, 'lead', input.projectRoot));
     }
   } else {

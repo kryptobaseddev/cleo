@@ -135,6 +135,9 @@ function jobRow(job: ResumeHarnessJobs['items'][number], readOnly: boolean): Res
 }
 
 function noteOf({ at, text, read }: LeadNoteSource, bytes: number): ResumeLeadNote {
+  // A short root instruction can cost less than the pointer that would replace it.
+  if (!bytes && text.length <= read.length && !text.endsWith('…') && size(text) <= size(read))
+    return { at, text };
   const kept = cut(text, bytes);
   // A task note arrives already cut to one line, marked with the same ellipsis.
   return { at, text: kept, ...((kept !== text || text.endsWith('…')) && { read }) };
@@ -237,7 +240,7 @@ function build(
   omit(
     'prHeads',
     heads.length - kept.heads,
-    `gh pr list${kept.compactReads ? '' : ' --state open'} --limit ${heads.length} --json number,headRefOid`,
+    `gh pr list${kept.compactReads ? ' -L' : ' --state open --limit'} ${heads.length} --json number,headRefOid`,
   );
   // Each adoption or release is one audit row, and this call wrote the newest ones.
   const log = (action: string, count: number) => `cleo log --operation ${action} --limit ${count}`;
@@ -249,7 +252,13 @@ function build(
   );
   return {
     ...(source.notice && { notice: source.notice }),
-    savedNextAction: kept.action,
+    ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.historicalContext && {
+      historicalContext: {
+        ...source.historicalContext,
+        text: cut(source.historicalContext.text, noteBytes),
+      },
+    }),
     // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
     status: partial && source.status === 'checked' ? 'partial' : source.status,
     ...(partial && source.status !== 'checked' && { partial: true as const }),
@@ -265,7 +274,8 @@ function build(
       return kept.brief === 'id' ? { directiveId, text } : { text };
     }),
     blockers,
-    ...(kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
+    ...(source.savedNextAction &&
+      kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
     checkpoint: source.checkpoint,
     directives: kept.directives
       ? source.directives.map((d) => ({ taskId: d.taskId, ...noteOf(d, noteBytes) }))
@@ -358,7 +368,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     heads: 0,
     holds: source.holds,
     blockers: source.blockers,
-    action: source.savedNextAction,
+    action: source.savedNextAction ?? '',
     reason: source.statusReason,
     directives: true,
   };
@@ -426,7 +436,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   };
   let kept = bare;
   for (const bytes of [Number.POSITIVE_INFINITY, 4096, 2048, 1024]) {
-    const action = cut(source.savedNextAction, bytes);
+    const action = cut(whole.action, bytes);
     kept = { ...bare, action };
     if (fits(kept, limit)) break;
     kept = { ...kept, directives: false };

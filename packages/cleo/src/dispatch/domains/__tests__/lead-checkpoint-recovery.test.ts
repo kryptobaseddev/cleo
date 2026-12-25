@@ -169,8 +169,8 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
         expect(hook.status, hook.stderr).toBe(0);
       };
       sendHook('lead-session', 'PreToolUse', 'first-private-id', true);
-      const readWait = () =>
-        cli(['session', 'board', '--lead'], undefined, undefined, {
+      const readWait = (...args: string[]) =>
+        cli(['session', 'board', '--lead', ...args], undefined, undefined, {
           CLEO_AGENTMBX_BIN: binary,
           CLEO_AGENTMBX_DISABLE: '0',
         });
@@ -190,6 +190,8 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
       sendHook('lead-session', 'PreToolUse', 'same', false);
       const pending = { ownerWait: { state: 'pending', sessionId: session.id, count: 1 } };
       expect(readWait()).toMatchObject(pending);
+      expect(readWait('--crash-checkpoint')).toMatchObject(pending);
+      expect(readWait('--crash-checkpoint', '--cursor', 'previous')).not.toMatchObject(pending);
       sendHook('nested-session', 'Interrupt', 'same', false);
       sendHook('nested-session', 'PreToolUse', 'same', true);
       sendHook('nested-session', 'PostToolUse', 'same', true);

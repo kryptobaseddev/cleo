@@ -152,6 +152,7 @@ const closeCommand = defineCommand({
         const commit = task.completionCommit ? { commit: task.completionCommit } : {};
         for (const { taskId, result } of await recordTasksDone([task.taskId], {
           projectRoot,
+          runTyped: true,
           ...commit,
         })) {
           completions.push(await doneBatchEntry(taskId, result, { taskId }));
