@@ -887,7 +887,7 @@ async function readLeadBoard(
   ]);
   /** The board before any directive takes room from its notes. */
   const plain = () => projectLeadSnapshot(projectRoot, compact, refresh, sources);
-  const project = async (fit: Parameters<typeof fitDirectives>[1]) =>
+  const project = async (fit: Parameters<typeof fitDirectives>[1], lean = false) =>
     withSessionHolds(
       await projectLeadSnapshot(
         projectRoot,
@@ -895,7 +895,7 @@ async function readLeadBoard(
         refresh,
         sources,
         fitDirectives(all, fit),
-        fit.otherBytes === 0,
+        lean,
       ),
       holds,
     );
@@ -906,55 +906,62 @@ async function readLeadBoard(
 }
 
 /**
- * The lead board that shows the most with every STOP and HOLD whole (T15642). Rows lose
- * timestamps, then sources, then ids. Other directives give way before a hold text does.
- * If the texts alone pass the board's limit, the newest that fit stay and the rest are counted.
+ * Keep whole STOPs and HOLDs, the handoff and its evidence. Measure the remaining
+ * room on the actual board, then restore fields newest first and ordinary rules last.
  */
 async function fitLeadDirectives(
-  project: (fit: {
-    holdBytes: number;
-    otherBytes?: number;
-    detail?: DirectiveDetail;
-  }) => Promise<ReturnType<typeof withSessionHolds>>,
+  project: (
+    fit: {
+      holdBytes: number;
+      otherBytes: number;
+      detail: DirectiveDetail | 'board';
+    },
+    lean?: boolean,
+  ) => Promise<ReturnType<typeof withSessionHolds>>,
 ) {
   type Board = Awaited<ReturnType<typeof project>>;
-  const all = Number.POSITIVE_INFINITY;
-  const fits = (board: Board) =>
-    Buffer.byteLength(JSON.stringify(board)) <=
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  const room = (board: Board) =>
     leadByteLimit(
       board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
-    );
-  // What each attempt leaves out, worst first.
+    ) - bytes(board);
   const gaps = (board: Board) => [
-    board.directives?.omitted?.others ?? 0,
+    board.directives?.omitted?.holds ?? 0,
     Number('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string'),
     Number(!board.recheckCursor),
     board.roots.filter((row) => row.withheld).length,
     Number(board.prCheck.state === 'live' && Boolean(board.prCheck.headsOmitted)),
   ];
-  let best: { board: Board; gaps: number[] } | undefined;
-  const { DIRECTIVE_DETAILS } = await import('../store/lead-directives.js');
-  for (const detail of DIRECTIVE_DETAILS) {
-    const board = await project({ holdBytes: all, detail });
-    if (!fits(board)) continue;
-    const found = gaps(board);
-    const order = best?.gaps.map((gap, i) => (found[i] ?? 0) - gap).find((gap) => gap !== 0) ?? 0;
-    if (!best || order < 0) best = { board, gaps: found };
-    if (found.every((gap) => gap === 0)) break;
-  }
-  if (best) return best.board;
+  const full = await project({ holdBytes: 8192, otherBytes: 8192, detail: 'full' });
+  if (room(full) >= 0 && !full.directives?.omitted && gaps(full).every((n) => !n)) return full;
+
+  // Measure without ordinary rules. The briefing's 2 KiB default is not the
+  // board budget. Keep titles until even the hold texts alone require the room.
   const bare = { otherBytes: 0, detail: 'text' as const };
-  let board = await project({ ...bare, holdBytes: all });
-  if (fits(board)) return board;
-  let [low, high] = [0, 8192];
-  board = await project({ ...bare, holdBytes: low });
-  while (high - low > 16) {
-    const middle = (low + high) >> 1;
-    const next = await project({ ...bare, holdBytes: middle });
-    if (fits(next)) [low, board] = [middle, next];
-    else high = middle;
+  let base = await project({ ...bare, holdBytes: 8192 });
+  const lean = room(base) < 0;
+  if (lean) base = await project({ ...bare, holdBytes: 8192 }, true);
+  if (room(base) < 0) {
+    let [low, high] = [0, 8192];
+    base = await project({ ...bare, holdBytes: low }, true);
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      const next = await project({ ...bare, holdBytes: middle }, true);
+      if (room(next) >= 0) [low, base] = [middle, next];
+      else high = middle;
+    }
   }
-  return board;
+  // fitDirectives counts one separator per row, including the last one.
+  const rows = base.directives?.current ?? [];
+  const budget = bytes(rows) + Number(rows.length > 0) + room(base);
+  const required = gaps(base);
+  const acceptable = (board: Board) =>
+    room(board) >= 0 && gaps(board).every((gap, i) => gap <= required[i]!);
+  // A complete list also saves the omission notice. Try that space first.
+  if (base.directives?.omitted?.others && !base.directives.omitted.holds && acceptable(full))
+    return full;
+  const fitted = await project({ detail: 'board', holdBytes: budget, otherBytes: budget }, lean);
+  return acceptable(fitted) ? fitted : base;
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */

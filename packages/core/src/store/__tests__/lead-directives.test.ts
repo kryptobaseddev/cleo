@@ -196,6 +196,16 @@ describe('lead history replay (T15725)', () => {
     expect(new Set(all.map((row) => row.createdAt))).toEqual(new Set([AT]));
   });
 
+  it('reads legacy captureOrder beside writeOrder and prefers the canonical field', async () => {
+    const add = getNativeTasksDb(root)!.prepare(
+      "INSERT INTO tasks_lead_records (id, kind, body_json, created_at) VALUES (?, 'directive', ?, ?)",
+    );
+    add.run('c', JSON.stringify({ text: 'first' }), AT);
+    add.run('b', JSON.stringify({ text: 'second', captureOrder: 1 }), AT);
+    add.run('a', JSON.stringify({ text: 'third', writeOrder: 2, captureOrder: 0 }), AT);
+    expect((await listLeadDirectives(root)).map((row) => row.id)).toEqual(['c', 'b', 'a']);
+  });
+
   it('reads once for a batch and deduplicates on redacted text inside the transaction', async () => {
     const blockers = Array.from({ length: 128 }, (_, i) => 'STOP release ' + i);
     for (const digits of ['a1B2', 'b3C4'])
@@ -314,6 +324,35 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
       current: first?.current,
       omitted: { holds: 0, others: 1, read: 'cleo session directive list' },
     });
+  });
+
+  it('T15716 preserves all twelve board authors and timestamps beside an ordinary rule', async () => {
+    for (let i = 0; i < 12; i++)
+      await captureSessionHolds(root, 'ses_' + i, { note: ('STOP release ' + i).padEnd(36, 'x') });
+    const before = (await readResumeLead(root, false)).directives!.current;
+    expect(before).toHaveLength(12);
+    expect(before.every((row, i) => row.id && row.sessionId === 'ses_' + i && row.createdAt)).toBe(
+      true,
+    );
+    const text = 'Ordinary rule. '.padEnd(86, 'x');
+    await addLeadDirective(root, { text });
+    const board = await readResumeLead(root, false);
+    expect(board.directives?.current).toEqual([...before, expect.objectContaining({ text })]);
+    expect(board.directives?.omitted).toBeUndefined();
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+  });
+
+  it('T15716 sheds only the oldest board timestamps when space is tight', async () => {
+    const blockers = Array.from({ length: 28 }, (_, i) => ('STOP release ' + i).padEnd(86, 'x'));
+    await captureSessionHolds(root, 'ses_20261224202800_868802', { continuation: { blockers } });
+    const board = await readResumeLead(root, false);
+    const rows = board.directives!.current;
+    expect(rows.map((row) => row.text)).toEqual(blockers);
+    const dated = rows.filter((row) => row.createdAt);
+    expect(dated.length).toBeGreaterThan(0);
+    expect(dated.length).toBeLessThan(rows.length);
+    expect(dated).toEqual(rows.slice(-dated.length));
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
   });
 
   it('stay in full on the board, resume and the hook evidence behind 30 later notes', async () => {

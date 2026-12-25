@@ -53,7 +53,9 @@ function readAll(db: Reader): LeadDirective[] {
       // Session ends can share a millisecond. Retain the writer's order on
       // replay and use the id for ties between devices or legacy records.
       sql`CASE WHEN json_valid(${schema.leadRecords.bodyJson})
-            THEN json_extract(${schema.leadRecords.bodyJson}, '$.captureOrder') END`,
+            THEN coalesce(json_extract(${schema.leadRecords.bodyJson}, '$.writeOrder'),
+                          json_extract(${schema.leadRecords.bodyJson}, '$.captureOrder'), 0)
+            ELSE 0 END`,
       asc(schema.leadRecords.id),
     )
     .all();
@@ -153,12 +155,12 @@ export type DirectiveDetail = (typeof DIRECTIVE_DETAILS)[number];
  */
 export function fitDirectives(
   all: readonly LeadDirective[],
-  fit: { holdBytes: number; otherBytes?: number; detail?: DirectiveDetail },
+  fit: { holdBytes: number; otherBytes?: number; detail?: DirectiveDetail | 'board' },
 ): ResumeDirectives | undefined {
   if (!all.length) return undefined;
   const { holdBytes, otherBytes = DIRECTIVE_BUDGET_BYTES, detail = 'full' } = fit;
   const rows: ResumeDirectives['current'] = boardRows(all).map((row) => {
-    if (detail === 'full') return row;
+    if (detail === 'full' || detail === 'board') return row;
     const { createdAt: _time, ...source } = row;
     if (detail === 'source') return source;
     return { ...(detail === 'id' && { id: row.id }), text: row.text };
@@ -180,20 +182,23 @@ export function fitDirectives(
     shown.set(row, value);
     used = total;
   };
-  if (fit.detail) {
+  if (fit.detail && fit.detail !== 'board') {
     // The board tries explicit detail levels against its complete envelope.
     for (const row of holds) put(row, row, holdBytes);
   } else {
     // A briefing has its own byte cap. Reserve the authors the source-only
     // projection could show before admitting extra whole STOPs. Identifiers
     // are recoverable from the ledger and must not displace that text.
-    let reserved = 2;
     const sources = holds.map(({ createdAt: _time, ...source }) => source);
-    for (const [i, row] of holds.entries()) {
-      const size = cost(sources[i]!);
-      if (reserved + size > holdBytes) continue;
-      reserved += size;
-      put(row, { text: row.text, ...(row.sessionId && { sessionId: row.sessionId }) }, holdBytes);
+    // The board already reserved room for whole texts in its measured envelope.
+    if (detail !== 'board') {
+      let reserved = 2;
+      for (const [i, row] of holds.entries()) {
+        const size = cost(sources[i]!);
+        if (reserved + size > holdBytes) continue;
+        reserved += size;
+        put(row, { text: row.text, ...(row.sessionId && { sessionId: row.sessionId }) }, holdBytes);
+      }
     }
     for (const row of holds) if (!shown.has(row)) put(row, { text: row.text }, holdBytes);
     // Restore fields newest first. A timestamp or ordinary rule must not
@@ -270,7 +275,7 @@ function insert(
   tx: Pick<Db, 'insert'>,
   author: Author,
   row: { kind: 'directive' | 'retire'; taskId: string | null; supersedes?: string },
-  value: { text?: string; reason?: string; source?: 'session-end'; captureOrder?: number },
+  value: { text?: string; reason?: string; source?: 'session-end'; writeOrder?: number },
   at = Date.now(),
 ): string {
   const id = uuidv7();
@@ -529,13 +534,13 @@ export async function captureSessionHolds(
     );
     // The ledger is append-only and this transaction is the sole writer.
     // A skipped duplicate consumes no position. Do not invent future timestamps.
-    let captureOrder = history.length;
+    let writeOrder = history.length;
     const at = Date.now();
     return holds.flatMap((hold) => {
       const text = redactContent(hold).content;
       if (seen.has(text)) return [];
       seen.add(text);
-      const value = { text, source: 'session-end' as const, captureOrder: captureOrder++ };
+      const value = { text, source: 'session-end' as const, writeOrder: writeOrder++ };
       return [insert(tx, author, { kind: 'directive', taskId }, value, at)];
     });
   };
