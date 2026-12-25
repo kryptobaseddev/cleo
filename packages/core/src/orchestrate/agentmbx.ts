@@ -445,8 +445,9 @@ function provesRelease(
     (expectedName === undefined || target['agent'] === expectedName) &&
     result['agent'] === target['agent'] &&
     result['released'] === true &&
-    (epoch === undefined ||
-      (receipt['expected_epoch'] === epoch && result['seat_epoch'] === epoch)) &&
+    (epoch === undefined
+      ? receipt['expected_epoch'] == null && result['seat_epoch'] == null
+      : receipt['expected_epoch'] === epoch && result['seat_epoch'] === epoch) &&
     !result['co_use']
   );
 }
@@ -579,7 +580,7 @@ export function createAgentMbxClient(
   };
   // An epoch belongs to a claim, never a later status read. A session can hold only
   // one name. Keep an unconfirmed or released binding closed until a new claim.
-  const seats = new Map<string, { name: string; epoch: number } | null>();
+  const seats = new Map<string, { name: string; epoch?: number } | null>();
   const seatKey = (s: Required<MbxSession>) => JSON.stringify([s.cli, s.session]);
   const invalidSeat = {
     ok: false,
@@ -782,7 +783,7 @@ export function createAgentMbxClient(
         }
         seats.set(key, { name, epoch: value.seatEpoch });
       } else if (value.name === name && value.state === 'bound') {
-        seats.delete(key); // legacy claim with no issued epoch
+        seats.set(key, { name }); // Only this client observed the legacy claim.
       }
       return { ok: true, value };
     },
@@ -791,7 +792,11 @@ export function createAgentMbxClient(
       const prior = seats.get(key);
       const epoch = expectedEpoch === undefined ? prior?.epoch : expectedEpoch;
       const name = expectedName ?? prior?.name;
-      if (prior === null || (prior && (prior.name !== name || prior.epoch !== epoch)))
+      if (
+        prior === null ||
+        (!prior && epoch === undefined) ||
+        (prior && (prior.name !== name || prior.epoch !== epoch))
+      )
         return invalidSeat;
       if (epoch !== undefined) {
         if (!isSeatEpoch(epoch) || !name || !MBX_NAME.test(name)) return invalidSeat;
@@ -825,7 +830,7 @@ export function createAgentMbxClient(
           ...receiptIdOf(r.value),
         };
       }
-      if (epoch !== undefined) seats.set(key, null);
+      seats.set(key, null);
       return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
     },
     async releaseReceipt(receiptId, session, expectedName) {
