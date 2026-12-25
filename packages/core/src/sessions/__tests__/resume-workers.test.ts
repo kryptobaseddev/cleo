@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -539,7 +540,7 @@ describe('T15592 local active Orca evidence', () => {
     });
   });
 
-  it('acknowledges an exact live retry only for this roster without proving predecessor exit', async () => {
+  function retryPair() {
     const previous = record(root, 'ctx_old');
     const current = record();
     const first = {
@@ -566,6 +567,68 @@ describe('T15592 local active Orca evidence', () => {
         startBinding: { retryOf: 'ctx_old', runId: 'run_one', orcaTaskId: 'task_one' },
       },
     };
+    return { first, retry, previous };
+  }
+
+  it('reviews a settled retry only with matching release and report, never crediting the predecessor', async () => {
+    const { first, retry } = retryPair();
+    const receipt = 'private-receipt';
+    const releasedAt = '2026-12-24T00:00:00.000Z';
+    const { dispatchId, runId, orcaTaskId, context } = retry.execution;
+    const settled = {
+      ...retry,
+      execution: { ...retry.execution, resourceState: 'stopped', lastReceipt: receipt },
+      resourceRelease: {
+        dispatchId,
+        releasedAt,
+        receipt,
+        receiptDigest: hash('sha256', receipt, 'hex'),
+      },
+      report: {
+        manifestId: 'manifest',
+        ingestedAt: releasedAt,
+        event: { dispatchId, runId, orcaTaskId, runtimeId: context.runtimeId, outcome: 'failed' },
+      },
+    };
+    records.mockResolvedValue([first, settled]);
+    const pending = await read(page());
+    expect(pending).toMatchObject({
+      data: {
+        coverage: 'partial',
+        reconciliation: {
+          finished: [{ dispatchId, lastReport: { outcome: 'failed' } }],
+          superseded: [{ dispatchId: 'ctx_old', retry: dispatchId, exit: 'unknown' }],
+        },
+      },
+    });
+    const token = /--cursor (ack-retries\.[\w-]{43})"/.exec(JSON.stringify(pending))?.[1];
+    if (!token) throw Error('Missing retry review');
+    const cursor = cursorOf(await read(page(), token));
+    expect(await read(page(), cursor)).toMatchObject({ data: { unchanged: true } });
+    expect(JSON.stringify(pending)).not.toContain(receipt);
+    for (const changed of [
+      { ...settled, report: undefined },
+      { ...settled, resourceRelease: undefined },
+      { ...settled, resourceRelease: { ...settled.resourceRelease, dispatchId: 'wrong' } },
+      {
+        ...settled,
+        resourceRelease: { ...settled.resourceRelease, receiptDigest: '0'.repeat(64) },
+      },
+      { ...settled, execution: { ...settled.execution, lastReceipt: 'other' } },
+      {
+        ...settled,
+        report: { ...settled.report, event: { ...settled.report.event, runtimeId: 'other' } },
+      },
+      { ...settled, worktree: '/other' },
+    ]) {
+      records.mockResolvedValue([first, changed]);
+      expect(JSON.stringify(await read(page()))).not.toContain('reviewRetries');
+      expect(await read(page(), token)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    }
+  });
+
+  it('acknowledges an exact live retry only for this roster without proving predecessor exit', async () => {
+    const { first, retry, previous } = retryPair();
     const live = row();
     live.projection.liveness.verdict = 'live';
     const snapshot = page(live);
