@@ -449,6 +449,7 @@ describe('warm CLI daemon (T15090)', () => {
   it.skipIf(process.platform === 'win32')(
     'isolates token/lock/state across distinct XDG_RUNTIME_DIR values and legacy warm.token (T15741)',
     async () => {
+      const isoHome = realpathSync(mkdtempSync(join(tmpdir(), 'cw-iso-')));
       const shortXdg = mkdtempSync('/tmp/cx-');
       chmodSync(shortXdg, 0o700);
       const envA = {
@@ -463,8 +464,8 @@ describe('warm CLI daemon (T15090)', () => {
         CLEO_WARM: '1',
         CLEO_WARM_AUTOSTART: '0',
       };
-      const pathsA = warmPaths(home, envA);
-      const pathsB = warmPaths(home, envB);
+      const pathsA = warmPaths(isoHome, envA);
+      const pathsB = warmPaths(isoHome, envB);
       expect(pathsA.socket).not.toBe(pathsB.socket);
       expect(pathsA.token).not.toBe(pathsB.token);
       expect(pathsA.lock).not.toBe(pathsB.lock);
@@ -473,7 +474,7 @@ describe('warm CLI daemon (T15090)', () => {
         socketPath: pathsA.socket,
         tokenPath: pathsA.token,
         version: VERSION,
-        entryPath: join(home, 'index.js'),
+        entryPath: join(isoHome, 'index.js'),
         run: async () => {
           process.stdout.write('from-a\n');
         },
@@ -482,22 +483,22 @@ describe('warm CLI daemon (T15090)', () => {
         socketPath: pathsB.socket,
         tokenPath: pathsB.token,
         version: VERSION,
-        entryPath: join(home, 'index.js'),
+        entryPath: join(isoHome, 'index.js'),
         run: async () => {
           process.stdout.write('from-b\n');
         },
       });
       try {
         // Legacy daemon deleting run/warm.token or daemon B closing must not affect daemon A.
-        writeFileSync(join(home, 'run', 'warm.token'), 'legacy', { mode: 0o600 });
-        rmSync(join(home, 'run', 'warm.token'), { force: true });
+        writeFileSync(join(isoHome, 'run', 'warm.token'), 'legacy', { mode: 0o600 });
+        rmSync(join(isoHome, 'run', 'warm.token'), { force: true });
         await handleB.close();
         expect(existsSync(pathsA.token)).toBe(true);
 
         const stdout = sink();
         const stderr = sink();
         const code = await tryWarmCli(['show', 'T1'], {
-          cleoHome: home,
+          cleoHome: isoHome,
           version: VERSION,
           cwd: project,
           env: envA,
@@ -510,6 +511,7 @@ describe('warm CLI daemon (T15090)', () => {
       } finally {
         await handleA.close();
         await handleB.close();
+        rmSync(isoHome, { recursive: true, force: true });
         rmSync(shortXdg, { recursive: true, force: true });
         rmSync(dirname(pathsB.socket), { recursive: true, force: true });
       }
