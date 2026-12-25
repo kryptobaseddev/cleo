@@ -1028,7 +1028,7 @@ fn native_session_status_avoids_node_when_bound_and_falls_back_when_ineligible()
                 claimed_by_session TEXT,
                 lease_expires_at TEXT
             );
-            CREATE TABLE main.schema_meta (
+            CREATE TABLE main.tasks_schema_meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
@@ -1079,6 +1079,16 @@ fn native_session_status_avoids_node_when_bound_and_falls_back_when_ineligible()
             )
             .unwrap();
         }
+        conn.execute(
+            "INSERT INTO main.tasks_tasks (id, title, status) VALUES ('T1', 'native focus task', 'pending')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, '{\"currentTask\":\"T1\",\"sessionNotes\":[]}')",
+            [format!("focus_state:{sid}")],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO main.tasks_sessions (id, name, status, scope_json, started_at)
              VALUES (?1, 'native-status', 'active', '{\"type\":\"global\"}', '2026-12-25T06:00:17.000Z')",
@@ -1138,6 +1148,7 @@ fn native_session_status_avoids_node_when_bound_and_falls_back_when_ineligible()
     assert_eq!(parsed["data"]["session"]["hasActiveSession"], true);
     assert_eq!(parsed["data"]["session"]["session"]["id"], sid);
     assert_eq!(parsed["data"]["session"]["bindingSource"], "env");
+    assert_eq!(parsed["data"]["session"]["taskWork"]["currentTask"], "T1");
     assert_eq!(parsed["meta"]["operation"], "session.status");
 
     // 2. Launcher routes `session status` natively unless CLEO_NATIVE=0.

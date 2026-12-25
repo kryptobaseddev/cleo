@@ -80,18 +80,60 @@ function resolveNodeCli(): { cmd: string; prefixArgs: string[]; directBinDir: st
       directBinDir: BIN_DIR,
     };
   }
+  const npmRoot = spawnSync('npm', ['root', '-g'], { encoding: 'utf8', timeout: 5_000 });
+  if (npmRoot.status === 0) {
+    const globalBinDir = join(npmRoot.stdout.trim(), '@cleocode/cleo/bin');
+    const globalCleoJs = join(globalBinDir, 'cleo.js');
+    if (existsSync(globalCleoJs)) {
+      return {
+        cmd: process.execPath,
+        prefixArgs: ['--disable-warning=ExperimentalWarning', globalCleoJs],
+        directBinDir: globalBinDir,
+      };
+    }
+  }
+  const whichCmd = process.platform === 'win32' ? 'where' : 'which';
+  const which = spawnSync(whichCmd, ['cleo'], { encoding: 'utf8', timeout: 5_000 });
+  const installedBin = which.status === 0 ? which.stdout.trim().split(/\r?\n/)[0] : '';
+  if (installedBin && existsSync(installedBin)) {
+    const resolvedBin = realpathSync(installedBin);
+    const installedDir = dirname(resolvedBin);
+    const cleoJs = join(installedDir, 'cleo.js');
+    if (existsSync(cleoJs)) {
+      return {
+        cmd: process.execPath,
+        prefixArgs: ['--disable-warning=ExperimentalWarning', cleoJs],
+        directBinDir: installedDir,
+      };
+    }
+  }
   return null;
 }
 
 const nativeBin = resolveNativeBinary();
 const nodeCli = resolveNodeCli();
+const posix = process.platform !== 'win32';
+const requireNativeParity = process.env.CLEO_TEST_REQUIRE_NATIVE_PARITY === '1';
+
+describe('native session status parity CI guard (T15801)', () => {
+  it('never skips native session status parity tests when CLEO_TEST_REQUIRE_NATIVE_PARITY=1', () => {
+    if (!requireNativeParity) return;
+    expect(posix, 'CI native parity requires a POSIX runner').toBe(true);
+    expect(nativeBin, 'cleo-warm binary must be built for CI parity').toBeTruthy();
+    expect(nodeCli, 'Node CLI (dist/cli/index.js) must be built for CI parity').toBeTruthy();
+  });
+});
 
 describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)', () => {
   const activeId = generateSessionId();
+  const startedViaCliId = generateSessionId();
   const endedId = generateSessionId();
   const hugeId = generateSessionId();
   const legacyId = generateSessionId();
   const heartbeatId = generateSessionId();
+  const surrogateId = generateSessionId();
+  const floatStatsId = generateSessionId();
+  const nullScopeId = generateSessionId();
   const missingId = generateSessionId();
   const hugeDebrief = JSON.stringify({ handoff: { note: '界'.repeat(10000) } });
 
@@ -135,6 +177,13 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
     await acc.upsertSingleSession(baseSession);
     await acc.upsertSingleSession({
       ...baseSession,
+      id: startedViaCliId,
+      name: 'cli-start-parity',
+      notes: [],
+      agentHandle: null,
+    });
+    await acc.upsertSingleSession({
+      ...baseSession,
       id: endedId,
       name: 'ended-parity',
       status: 'ended',
@@ -162,6 +211,30 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
       ...baseSession,
       id: heartbeatId,
       name: 'heartbeat-parity',
+      status: 'active',
+      notes: [],
+      agentHandle: null,
+    });
+    await acc.upsertSingleSession({
+      ...baseSession,
+      id: surrogateId,
+      name: 'surrogate-parity',
+      status: 'active',
+      notes: [],
+      agentHandle: null,
+    });
+    await acc.upsertSingleSession({
+      ...baseSession,
+      id: floatStatsId,
+      name: 'float-stats-parity',
+      status: 'active',
+      notes: [],
+      agentHandle: null,
+    });
+    await acc.upsertSingleSession({
+      ...baseSession,
+      id: nullScopeId,
+      name: 'null-scope-parity',
       status: 'active',
       notes: [],
       agentHandle: null,
@@ -215,12 +288,24 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
       join(projectRoot, '.cleo', 'audit', `session-override-count.${activeId}.json`),
       JSON.stringify({ sessionId: activeId, count: 2 }),
     );
-    // db-open-allowed: test fixture seeds a stale claim lease directly for heartbeat fallback proof
+    // db-open-allowed: test fixture seeds a stale claim lease and edge-case JSON rows for parity/fallback proof
     const db = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'));
     const nearExpiry = new Date(Date.now() + 60_000).toISOString();
     db.prepare(
       'UPDATE tasks_tasks SET claimed_by_session = ?, claimed_by_agent = ?, claimed_at = ?, lease_expires_at = ? WHERE id = ?',
     ).run(heartbeatId, 'agent-hb', nowIso, nearExpiry, 'T3');
+    // Unpaired UTF-16 surrogate in notes_json (accepted by Node JSON.parse, rejected by serde_json).
+    db.prepare('UPDATE tasks_sessions SET notes_json = ? WHERE id = ?').run(
+      '["lone-\\ud83d"]',
+      surrogateId,
+    );
+    // Float that serde_json formats differently from JS JSON.stringify (`0.000001` vs `1e-6`).
+    db.prepare('UPDATE tasks_sessions SET stats_json = ? WHERE id = ?').run(
+      '{"ratio":0.000001}',
+      floatStatsId,
+    );
+    // `scope_json = 'null'` (Node defaults scope to `{type:"global"}`).
+    db.prepare('UPDATE tasks_sessions SET scope_json = ? WHERE id = ?').run('null', nullScopeId);
     db.close();
   });
 
@@ -271,7 +356,7 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
     return { exit: r.status, stdout: r.stdout, stderr: r.stderr };
   }
 
-  it('AC1: bound active session status finishes without starting Node', () => {
+  it('AC1: bound active session status finishes without starting Node and reports tasks_schema_meta focus', () => {
     const r = runNative(['session', 'status'], {
       CLEO_SESSION_ID: activeId,
       PATH: `${fakeNodeDir}:/bin:/usr/bin`,
@@ -280,11 +365,36 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
     expect(r.stderr).toBe('');
     const parsed = JSON.parse(r.stdout) as {
       success: boolean;
-      data: { session: { hasActiveSession: boolean; session: { id: string } } };
+      data: {
+        session: {
+          hasActiveSession: boolean;
+          session: { id: string };
+          taskWork: { currentTask: string | null };
+        };
+      };
     };
     expect(parsed.success).toBe(true);
     expect(parsed.data.session.hasActiveSession).toBe(true);
     expect(parsed.data.session.session.id).toBe(activeId);
+    expect(parsed.data.session.taskWork.currentTask).toBe('T1');
+
+    // End-to-end `cleo start T1` -> native `cleo session status` (verifies tasks_schema_meta).
+    const started = runDirect(['start', 'T1'], { CLEO_SESSION_ID: startedViaCliId });
+    expect(started.exit).toBe(0);
+    const afterStartNative = runNative(['session', 'status'], {
+      CLEO_SESSION_ID: startedViaCliId,
+      PATH: `${fakeNodeDir}:/bin:/usr/bin`,
+    });
+    expect(afterStartNative.exit).toBe(0);
+    expect(afterStartNative.stderr).toBe('');
+    const afterStartDirect = runDirect(['session', 'status'], {
+      CLEO_SESSION_ID: startedViaCliId,
+    });
+    expect(afterStartDirect.exit).toBe(0);
+    expect(normalizeEnvelope(afterStartNative.stdout)).toBe(
+      normalizeEnvelope(afterStartDirect.stdout),
+    );
+    expect(JSON.parse(afterStartNative.stdout).data.session.taskWork.currentTask).toBe('T1');
   });
 
   it('AC2: direct and native envelopes match byte-for-byte across active, ended, explicit, field, full, capped, missing, and invalid sessions', () => {
@@ -350,6 +460,30 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
         expectedExit: 2,
       },
       {
+        label: 'multi-byte UTF-8 --session does not panic (E_INVALID_INPUT, exit 2)',
+        args: ['session', 'status', '--session', 'ses_1234567890123é_abcde'],
+        env: { CLEO_SESSION_ID: activeId },
+        expectedExit: 2,
+      },
+      {
+        label: 'unpaired UTF-16 surrogate in notes_json falls back and preserves note',
+        args: ['session', 'status'],
+        env: { CLEO_SESSION_ID: surrogateId },
+        expectedExit: 0,
+      },
+      {
+        label: 'JS-divergent float 0.000001 in stats_json falls back cleanly',
+        args: ['session', 'status'],
+        env: { CLEO_SESSION_ID: floatStatsId },
+        expectedExit: 0,
+      },
+      {
+        label: 'null scope_json falls back to Node default scope',
+        args: ['session', 'status'],
+        env: { CLEO_SESSION_ID: nullScopeId },
+        expectedExit: 0,
+      },
+      {
         label: 'ambiguous / unprovable CLEO_AGENT_ID without provider falls back identically',
         args: ['session', 'status'],
         env: { CLEO_AGENT_ID: 'agent-active' },
@@ -387,16 +521,47 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
     expect(isoNative.exit).toBe(isoDirect.exit);
     expect(normalizeEnvelope(isoNative.stdout)).toBe(normalizeEnvelope(isoDirect.stdout));
 
-    // 2. Legacy focus adoption write runs via Node fallback for legacyId.
+    // 2. Legacy focus adoption write runs via Node fallback for legacyId (never served natively).
+    // Re-seed legacy `focus_state` directly before testing so earlier tests (e.g. `cleo start` in AC1)
+    // cannot consume it first.
+    // db-open-allowed: test seeds legacy focus_state row in tasks_schema_meta for adoption proof
+    const dbSeedLegacy = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'));
+    dbSeedLegacy
+      .prepare(
+        'INSERT INTO tasks_schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      )
+      .run('focus_state', JSON.stringify({ currentTask: 'T1' }));
+    dbSeedLegacy.close();
+
+    const legSpy = runNative(['session', 'status'], {
+      CLEO_SESSION_ID: legacyId,
+      PATH: `${fakeNodeDir}:/bin:/usr/bin`,
+    });
+    expect(legSpy.exit).toBe(97);
+
     const leg = runNative(['session', 'status'], { CLEO_SESSION_ID: legacyId });
     expect(leg.exit).toBe(0);
-    // db-open-allowed: test verifies Node fallback persisted legacy focus adoption row
+    // db-open-allowed: test verifies Node fallback persisted legacy focus adoption row in tasks_schema_meta
     const dbCheck = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'), { readOnly: true });
     const adopted = dbCheck
-      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .prepare('SELECT value FROM tasks_schema_meta WHERE key = ?')
       .get(`focus_state:${legacyId}`) as { value: string } | undefined;
     expect(adopted).toBeDefined();
     expect(JSON.parse(adopted!.value).currentTask).toBe('T1');
+    const legacyAfter = dbCheck
+      .prepare('SELECT value FROM tasks_schema_meta WHERE key = ?')
+      .get('focus_state') as { value: string } | undefined;
+    expect(legacyAfter).toBeDefined();
+    expect(JSON.parse(legacyAfter!.value).currentTask).toBeNull();
+
+    // 2b. Edge-case JSON rows (unpaired surrogate, float 0.000001, null scope) all trigger Node fallback.
+    for (const sid of [surrogateId, floatStatsId, nullScopeId]) {
+      const spy = runNative(['session', 'status'], {
+        CLEO_SESSION_ID: sid,
+        PATH: `${fakeNodeDir}:/bin:/usr/bin`,
+      });
+      expect(spy.exit, `expected fallback for ${sid}`).toBe(97);
+    }
 
     // 3. Stale claim-lease heartbeat renews T3's lease via Node fallback for heartbeatId.
     const beforeLease = (
@@ -457,5 +622,21 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
       expect(launched.status).toBe(0);
       expect(JSON.parse(launched.stdout).data.session.session.id).toBe(activeId);
     }
+
+    // 5. Undrained bare `schema_meta` row triggers Node fallback so Node performs T12535 drain.
+    // db-open-allowed: test seeds an undrained bare schema_meta row to prove native fallback
+    const dbDrain = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'));
+    dbDrain.exec(
+      "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO schema_meta (key, value) VALUES ('legacy_drain_probe', '{\"ok\":true}') ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+    );
+    dbDrain.close();
+    const drainSpy = runNative(['session', 'status'], {
+      CLEO_SESSION_ID: activeId,
+      PATH: `${fakeNodeDir}:/bin:/usr/bin`,
+    });
+    expect(drainSpy.exit).toBe(97);
+    const drainNative = runNative(['session', 'status'], { CLEO_SESSION_ID: activeId });
+    expect(drainNative.exit).toBe(0);
+    expect(JSON.parse(drainNative.stdout).data.session.taskWork.currentTask).toBe('T1');
   });
 });

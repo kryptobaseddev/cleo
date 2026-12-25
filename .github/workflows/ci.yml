@@ -389,12 +389,18 @@ jobs:
               - 'packages/core/src/store/restore-marker.ts'
               - 'packages/core/src/project-scope.ts'
               - 'packages/core/src/project-tombstone.ts'
+              - 'packages/core/src/security/override-cap.ts'
+              - 'packages/core/src/session/status-op.ts'
+              - 'packages/core/src/sessions/focus-state-store.ts'
               - 'packages/core/src/sessions/terminal-identity.ts'
+              - 'packages/core/src/store/session-store.ts'
               - 'packages/cleo/bin/**'
+              - 'packages/cleo/src/cli/commands/session.ts'
               - 'packages/cleo/src/cli/commands/show.ts'
               - 'packages/cleo/src/cli/warm/**'
               - 'packages/cleo/src/cli/help-renderer.ts'
               - 'packages/cleo/src/cli/__tests__/native-show-parity.test.ts'
+              - 'packages/cleo/src/cli/__tests__/native-session-status-parity.test.ts'
               - 'scripts/bench/installed-warm*.mjs'
               - 'scripts/render-warm-help.sh'
               - '.github/workflows/cleo-warm-prebuild.yml'
@@ -2973,13 +2979,13 @@ jobs:
         with:
           pattern: warm-*
           path: packages/cleo/bin/native
-      - name: Run native cleo show parity & safety tests (T15412)
+      - name: Run native cleo show & session status parity & safety tests (T15412, T15801)
         env:
           CLEO_TEST_NATIVE_BIN: ${{ github.workspace }}/packages/cleo/bin/native/warm-linux-x64/cleo-warm
           CLEO_TEST_REQUIRE_NATIVE_PARITY: '1'
         run: |
           chmod +x "$CLEO_TEST_NATIVE_BIN"
-          pnpm exec vitest run packages/cleo/src/cli/__tests__/native-show-parity.test.ts
+          pnpm exec vitest run packages/cleo/src/cli/__tests__/native-show-parity.test.ts packages/cleo/src/cli/__tests__/native-session-status-parity.test.ts
       - run: node scripts/bench/installed-warm.mjs --pack "$RUNNER_TEMP/cohort" "$RUNNER_TEMP/before"
       - uses: actions/upload-artifact@v4
         with:

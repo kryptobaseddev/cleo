@@ -22,6 +22,9 @@ use crate::session::{
 };
 use crate::{ProjectStore, StoreError, utc_rfc3339_millis};
 use rusqlite::{Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -37,6 +40,9 @@ const LEGACY_FOCUS_STATE_KEY: &str = "focus_state";
 /// `packages/contracts/src/status-registry.ts`).
 const TERMINAL_TASK_STATUSES: [&str; 3] = ["done", "cancelled", "archived"];
 
+/// Maximum safe JS integer (`Number.MAX_SAFE_INTEGER = 2^53 - 1`).
+const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
 /// Input parameters for a native `cleo session status` execution.
 #[derive(Debug, Clone)]
 pub struct SessionStatusRequest<'a> {
@@ -48,8 +54,8 @@ pub struct SessionStatusRequest<'a> {
     pub field_pointer: Option<&'a str>,
     /// Display `meta.projectRoot` string (home-collapsed as `~/...`).
     pub project_root_display: Option<&'a str>,
-    /// Absolute `.cleo` directory path (used for `audit/session-override-count.*.json`).
-    pub cleo_dir: &'a Path,
+    /// Absolute project root path (used for `<projectRoot>/.cleo/audit/session-override-count.*.json`).
+    pub project_root: &'a Path,
     /// Canonical linked git worktree root containing the caller's `cwd`, if any.
     pub caller_worktree_root: Option<&'a Path>,
 }
@@ -103,6 +109,10 @@ struct SessionRow {
 /// - V1: `^session-\d+-[0-9a-f]{6}$`
 #[must_use]
 pub fn is_valid_session_id(id: &str) -> bool {
+    // Guard every byte slice against multi-byte UTF-8 inputs (e.g. `é`).
+    if !id.is_ascii() {
+        return false;
+    }
     let is_lower_hex = |s: &str, len: usize| {
         s.len() == len
             && s.bytes()
@@ -252,13 +262,14 @@ where
         return Err(StoreError::Unsupported("session-not-found"));
     };
 
-    // Read per-session focus state and check whether legacy adoption would write.
+    // Read per-session focus state and check whether legacy adoption or
+    // bare `schema_meta` draining would write.
     let (focus_state, stale_focus) = read_live_focus_readonly(conn, &target_id, !explicit)?;
 
     tx.finish();
 
-    let session_obj = build_session_object(&row);
-    let override_count = read_session_override_count(req.cleo_dir, &row.id);
+    let session_obj = build_session_object(&row)?;
+    let override_count = read_session_override_count(req.project_root, &row.id)?;
 
     let mut inner: Vec<(String, OrderedJson)> = Vec::with_capacity(7);
     inner.push((
@@ -393,10 +404,19 @@ fn load_session_row(conn: &Connection, session_id: &str) -> Result<Option<Sessio
 
 /// Convert a [`SessionRow`] into an [`OrderedJson`] matching `rowToSession` in
 /// `packages/core/src/store/converters.ts` key-for-key.
-fn build_session_object(row: &SessionRow) -> OrderedJson {
-    let scope = safe_parse_json(&row.scope_json).unwrap_or_else(|| {
-        OrderedJson::object(vec![("type".to_owned(), OrderedJson::string("global"))])
-    });
+///
+/// Any JSON parse failure (e.g. unpaired UTF-16 surrogates accepted by Node's
+/// `JSON.parse`), non-safe JS number (`0.000001`, `1.0`, `-0`, `|n| > 2^53-1`),
+/// or `scope_json = 'null'` returns `Err(StoreError::Unsupported(_))` so Node
+/// answers identically without dropping data.
+fn build_session_object(row: &SessionRow) -> Result<OrderedJson, StoreError> {
+    if row.scope_json.is_empty() {
+        return Err(StoreError::Unsupported("empty-scope-json"));
+    }
+    let scope = parse_strict_js_safe_json(&row.scope_json)?;
+    if matches!(scope, OrderedJson::Null) {
+        return Err(StoreError::Unsupported("null-scope-json"));
+    }
     let task_work = OrderedJson::object(vec![
         (
             "taskId".to_owned(),
@@ -421,13 +441,13 @@ fn build_session_object(row: &SessionRow) -> OrderedJson {
     if let Some(ref agent) = row.agent {
         fields.push(("agent".to_owned(), OrderedJson::string(agent)));
     }
-    if let Some(notes) = safe_parse_non_empty_json_array(row.notes_json.as_deref()) {
+    if let Some(notes) = parse_non_empty_json_array(row.notes_json.as_deref())? {
         fields.push(("notes".to_owned(), notes));
     }
-    if let Some(completed) = safe_parse_non_empty_json_array(row.tasks_completed_json.as_deref()) {
+    if let Some(completed) = parse_non_empty_json_array(row.tasks_completed_json.as_deref())? {
         fields.push(("tasksCompleted".to_owned(), completed));
     }
-    if let Some(created) = safe_parse_non_empty_json_array(row.tasks_created_json.as_deref()) {
+    if let Some(created) = parse_non_empty_json_array(row.tasks_created_json.as_deref())? {
         fields.push(("tasksCreated".to_owned(), created));
     }
     fields.push((
@@ -466,10 +486,13 @@ fn build_session_object(row: &SessionRow) -> OrderedJson {
         "debriefJson".to_owned(),
         opt_str_or_null(row.debrief_json.as_deref()),
     ));
-    if let Some(stats) = row.stats_json.as_deref().and_then(safe_parse_json) {
+    if let Some(stats) = parse_optional_json(row.stats_json.as_deref())? {
         fields.push(("stats".to_owned(), stats));
     }
     if let Some(rc) = row.resume_count {
+        if !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&rc) {
+            return Err(StoreError::Unsupported("non-safe-js-number"));
+        }
         fields.push(("resumeCount".to_owned(), OrderedJson::int(rc)));
     }
     if row.grade_mode.is_some_and(|v| v != 0) {
@@ -496,7 +519,7 @@ fn build_session_object(row: &SessionRow) -> OrderedJson {
         opt_str_or_null(row.injection_version.as_deref()),
     ));
 
-    OrderedJson::Object(fields)
+    Ok(OrderedJson::Object(fields))
 }
 
 fn opt_str_or_null(value: Option<&str>) -> OrderedJson {
@@ -506,32 +529,194 @@ fn opt_str_or_null(value: Option<&str>) -> OrderedJson {
     }
 }
 
-fn safe_parse_json(raw: &str) -> Option<OrderedJson> {
-    if raw.is_empty() {
-        return None;
+/// Reject any JSON number whose `serde_json` stringification can diverge from
+/// JavaScript `JSON.stringify` (floats like `0.000001` / `1.0`, exponents,
+/// `-0`, or integers outside `±Number.MAX_SAFE_INTEGER`).
+fn ensure_js_safe_numbers(val: &OrderedJson) -> Result<(), StoreError> {
+    match val {
+        OrderedJson::Null | OrderedJson::Bool(_) | OrderedJson::String(_) => Ok(()),
+        OrderedJson::Number(num) => {
+            let repr = num.to_string();
+            if repr.contains('.') || repr.contains('e') || repr.contains('E') || repr == "-0" {
+                return Err(StoreError::Unsupported("non-safe-js-number"));
+            }
+            let Some(i) = num.as_i64() else {
+                return Err(StoreError::Unsupported("non-safe-js-number"));
+            };
+            if !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&i) {
+                return Err(StoreError::Unsupported("non-safe-js-number"));
+            }
+            Ok(())
+        }
+        OrderedJson::Array(items) => {
+            for item in items {
+                ensure_js_safe_numbers(item)?;
+            }
+            Ok(())
+        }
+        OrderedJson::Object(entries) => {
+            for (_, v) in entries {
+                ensure_js_safe_numbers(v)?;
+            }
+            Ok(())
+        }
     }
-    OrderedJson::parse(raw).ok()
 }
 
-/// Mirror `safeParseJsonArray` in `packages/core/src/store/parsers.ts`:
-/// returns `None` for null, empty string, empty array `[]`, or parse error.
-fn safe_parse_non_empty_json_array(raw: Option<&str>) -> Option<OrderedJson> {
-    let raw = raw?;
-    if raw.is_empty() {
-        return None;
-    }
-    let parsed = OrderedJson::parse(raw).ok()?;
-    if matches!(&parsed, OrderedJson::Array(items) if items.is_empty()) {
-        return None;
-    }
-    Some(parsed)
+/// Strictly parse non-empty JSON and verify every number formats identically to JS.
+/// Any parse failure (e.g. unpaired UTF-16 surrogates) returns `Unsupported`.
+fn parse_strict_js_safe_json(raw: &str) -> Result<OrderedJson, StoreError> {
+    let parsed =
+        OrderedJson::parse(raw).map_err(|_| StoreError::Unsupported("json-parse-fallback"))?;
+    ensure_js_safe_numbers(&parsed)?;
+    Ok(parsed)
 }
 
-/// Read one JSON value from `main.schema_meta`.
+fn parse_optional_json(raw: Option<&str>) -> Result<Option<OrderedJson>, StoreError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let parsed = parse_strict_js_safe_json(raw)?;
+    if matches!(parsed, OrderedJson::Null) {
+        return Err(StoreError::Unsupported("null-optional-json"));
+    }
+    Ok(Some(parsed))
+}
+
+/// Mirror `safeParseJsonArray` in `packages/core/src/store/parsers.ts`, falling
+/// back to Node on any parse failure or non-array value rather than dropping data.
+fn parse_non_empty_json_array(raw: Option<&str>) -> Result<Option<OrderedJson>, StoreError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let parsed = parse_strict_js_safe_json(raw)?;
+    match &parsed {
+        OrderedJson::Array(items) if items.is_empty() => Ok(None),
+        OrderedJson::Array(_) => Ok(Some(parsed)),
+        _ => Err(StoreError::Unsupported("non-array-json")),
+    }
+}
+
+/// Compute lowercase SHA-256 hex matching `sha()` in `twin-collapse.ts`.
+fn sha256_hex(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Keys in bare `main.schema_meta` that never carry uncollapsed focus/session
+/// state: non-carried `backfill:*` / `twin_collapse*` keys, plus the three
+/// monotonic counter keys (`SCHEMA_META_COUNTER_FIELDS` in `twin-collapse.ts`)
+/// that this build itself mirrors into bare `schema_meta` on writes
+/// (`mirrorCounterToBare`).
+fn is_ignored_bare_schema_meta_key(k: &str) -> bool {
+    k.starts_with("backfill:")
+        || k.starts_with("twin_collapse")
+        || matches!(k, "task_id_sequence" | "sqlite_snapshot_gate" | "file_meta")
+}
+
+/// Detect whether the legacy bare `main.schema_meta` table needs a T12535
+/// twin-collapse merge into `main.tasks_schema_meta` (`twinTablesCurrent` /
+/// `bareChanged` in `packages/core/src/store/twin-collapse.ts`).
+///
+/// Legacy migrations always seed non-carried `backfill:*` rows into bare
+/// `main.schema_meta`, writes mirror monotonic counter keys there via
+/// `mirrorCounterToBare`, and upgraded stores keep already-collapsed bare rows
+/// whose hashes match `twin_collapse:schema_meta.hashes.bare`. Only fall back
+/// when a failure marker exists, a non-counter carried bare row has not been
+/// collapsed, or its hash differs from the recorded collapse marker.
+fn needs_bare_schema_meta_collapse(conn: &Connection) -> Result<bool, StoreError> {
+    let table_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'schema_meta' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if table_exists.is_none() {
+        return Ok(false);
+    }
+
+    // Degraded twin-collapse state forces fallback so Node serves merged TEMP shadows.
+    let failed: Option<String> = conn
+        .query_row(
+            "SELECT value FROM main.tasks_schema_meta WHERE key = 'twin_collapse_failed:schema_meta' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if failed.is_some() {
+        return Ok(true);
+    }
+
+    // Load non-counter carried bare rows.
+    let mut stmt = conn.prepare("SELECT key, value FROM main.schema_meta")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut bare_hashes: HashMap<String, String> = HashMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        if is_ignored_bare_schema_meta_key(&k) {
+            continue;
+        }
+        bare_hashes.insert(k, sha256_hex(&v));
+    }
+
+    let marker_raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM main.tasks_schema_meta WHERE key = 'twin_collapse:schema_meta' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(marker_raw) = marker_raw else {
+        // No collapse marker yet: current iff no non-counter carried bare rows exist.
+        return Ok(!bare_hashes.is_empty());
+    };
+
+    let Ok(marker) = serde_json::from_str::<serde_json::Value>(&marker_raw) else {
+        return Ok(true);
+    };
+    if marker.get("version").and_then(serde_json::Value::as_i64) != Some(3) {
+        return Ok(true);
+    }
+    let Some(recorded) = marker
+        .get("hashes")
+        .and_then(|h| h.get("bare"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(true);
+    };
+    let recorded_filtered: HashMap<&str, &str> = recorded
+        .iter()
+        .filter(|(k, _)| !is_ignored_bare_schema_meta_key(k))
+        .filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)))
+        .collect();
+    if recorded_filtered.len() != bare_hashes.len() {
+        return Ok(true);
+    }
+    for (k, actual_hash) in &bare_hashes {
+        if recorded_filtered.get(k.as_str()) != Some(&actual_hash.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Read one JSON value from `main.tasks_schema_meta` (T12535 twin table),
+/// falling back on any JSON parse failure or unsafe JS number.
 fn read_meta_json(conn: &Connection, key: &str) -> Result<Option<OrderedJson>, StoreError> {
     let raw: Option<String> = conn
         .query_row(
-            "SELECT value FROM main.schema_meta WHERE key = ?1 LIMIT 1",
+            "SELECT value FROM main.tasks_schema_meta WHERE key = ?1 LIMIT 1",
             [key],
             |r| r.get(0),
         )
@@ -539,7 +724,10 @@ fn read_meta_json(conn: &Connection, key: &str) -> Result<Option<OrderedJson>, S
     let Some(raw) = raw else {
         return Ok(None);
     };
-    Ok(OrderedJson::parse(&raw).ok())
+    if raw.is_empty() {
+        return Err(StoreError::Unsupported("meta-json-parse-fallback"));
+    }
+    Ok(Some(parse_strict_js_safe_json(&raw)?))
 }
 
 /// Look up one task's stored status from `main.tasks_tasks`.
@@ -565,17 +753,24 @@ fn stale_focus_pointer(task_id: &str, live_status: Option<&str>) -> Option<(Stri
     }
 }
 
-/// Mirror `readLiveFocus` strictly read-only.
+/// Pair of `(focus_state_object, stale_focus_pointer)` returned by
+/// [`read_live_focus_readonly`].
+type LiveFocusRead = (Option<OrderedJson>, Option<(String, String)>);
+
+/// Mirror `readLiveFocus` strictly read-only against `main.tasks_schema_meta`.
 ///
-/// When `adopt_legacy` is true and the session's own `focus_state:<id>` key is
-/// absent, checks whether the legacy global `focus_state` key holds a live
-/// `currentTask` pointer; if so, returns `Err(StoreError::Unsupported)` so Node
-/// executes the one-time legacy adoption write cleanly (T15801 AC3).
+/// Falls back to Node whenever bare `main.schema_meta` has undrained rows
+/// (T12535) or when `adopt_legacy` is true, `focus_state:<id>` is absent, and
+/// legacy `focus_state` holds a live `currentTask` pointer so Node executes
+/// the one-time adoption write cleanly (T15801 AC3).
 fn read_live_focus_readonly(
     conn: &Connection,
     session_id: &str,
     adopt_legacy: bool,
-) -> Result<(Option<OrderedJson>, Option<(String, String)>), StoreError> {
+) -> Result<LiveFocusRead, StoreError> {
+    if needs_bare_schema_meta_collapse(conn)? {
+        return Err(StoreError::Unsupported("legacy-schema-meta-drain"));
+    }
     let key = format!("{LEGACY_FOCUS_STATE_KEY}:{session_id}");
     let own = read_meta_json(conn, &key)?;
     let Some(state) = own else {
@@ -595,7 +790,7 @@ fn read_live_focus_readonly(
     };
 
     let OrderedJson::Object(mut entries) = state else {
-        return Ok((None, None));
+        return Err(StoreError::Unsupported("non-object-focus-state"));
     };
 
     let pointer = entries
@@ -626,8 +821,13 @@ fn read_live_focus_readonly(
     Ok((Some(OrderedJson::Object(entries)), stale_focus))
 }
 
-/// Mirror `readSessionOverrideCount` in `packages/core/src/security/override-cap.ts`.
-fn read_session_override_count(cleo_dir: &Path, session_id: &str) -> OrderedJson {
+/// Mirror `readSessionOverrideCount` in `packages/core/src/security/override-cap.ts`
+/// reading `<projectRoot>/.cleo/audit/session-override-count.<safeId>.json`,
+/// falling back on any parse failure or unsafe JS number.
+fn read_session_override_count(
+    project_root: &Path,
+    session_id: &str,
+) -> Result<OrderedJson, StoreError> {
     let safe_id: String = session_id
         .chars()
         .map(|c| {
@@ -638,19 +838,25 @@ fn read_session_override_count(cleo_dir: &Path, session_id: &str) -> OrderedJson
             }
         })
         .collect();
-    let path = cleo_dir
+    let path = project_root
+        .join(".cleo")
         .join("audit")
         .join(format!("session-override-count.{safe_id}.json"));
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return OrderedJson::int(0);
+    let raw = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(OrderedJson::int(0));
+        }
+        Err(_) => return Err(StoreError::Unsupported("override-count-read-error")),
     };
-    let Ok(OrderedJson::Object(entries)) = OrderedJson::parse(&raw) else {
-        return OrderedJson::int(0);
+    let parsed = parse_strict_js_safe_json(&raw)?;
+    let OrderedJson::Object(entries) = parsed else {
+        return Ok(OrderedJson::int(0));
     };
     if let Some((_, OrderedJson::Number(num))) = entries.into_iter().find(|(k, _)| k == "count") {
-        return OrderedJson::Number(num);
+        return Ok(OrderedJson::Number(num));
     }
-    OrderedJson::int(0)
+    Ok(OrderedJson::int(0))
 }
 
 /// Build the in-memory envelope used for `--field <ptr>` resolution
@@ -732,5 +938,8 @@ mod tests {
         assert!(!is_valid_session_id("ses_20261225060017_19AB4E"));
         assert!(!is_valid_session_id("ses_2026122506001_19ab4e"));
         assert!(!is_valid_session_id("session--19ab4e"));
+        // Multi-byte UTF-8 inputs must return false without slicing panics.
+        assert!(!is_valid_session_id("ses_1234567890123é_abcde"));
+        assert!(!is_valid_session_id("session_2026122é_060017_19ab4e"));
     }
 }

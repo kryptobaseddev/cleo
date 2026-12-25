@@ -471,7 +471,7 @@ fn try_native_session_status(parsed: &NativeSessionStatusArgs<'_>, debug: bool) 
         full: parsed.full,
         field_pointer: parsed.field_pointer,
         project_root_display: paths.display_root.as_deref(),
-        cleo_dir: &paths.cleo_dir,
+        project_root: &paths.project_root,
         caller_worktree_root: paths.caller_worktree_root.as_deref(),
     };
     let response = match execute_session_status_with_hooks(
