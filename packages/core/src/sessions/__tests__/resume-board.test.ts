@@ -3306,6 +3306,107 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
+        it('T15776 rechecks live CI in one call without changing a saved five-head queue', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          const states = ['FAILURE', 'PENDING', 'SUCCESS', 'ERROR', 'SUCCESS'];
+          const listingWithChecks = () => {
+            const payload = JSON.parse(listing());
+            const nodes = states
+              .map((state, i) => ({
+                number: 430 + i,
+                headRefOid: head,
+                commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state } } }] },
+              }))
+              .reverse();
+            Object.assign(payload.data.repository.pullRequests, {
+              totalCount: nodes.length,
+              nodes,
+            });
+            return JSON.stringify(payload);
+          };
+          const gh = vi
+            .spyOn(train, 'runMergeTrainGh')
+            .mockImplementation(async () => listingWithChecks());
+          try {
+            await link();
+            note('T9002', 'Review before acting');
+            note('T9003', 'STOP until independently verified.');
+            await save();
+            expect(JSON.stringify(gh.mock.calls)).not.toContain('statusCheckRollup');
+            gh.mockClear();
+            const ci = { failed: [430, 433], pending: [431], passed: 2, unknown: [] };
+            const before = await live();
+            expect(gh).toHaveBeenCalledTimes(1);
+            expect(gh.mock.calls[0]?.[0].join(' ')).toContain(
+              'commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}',
+            );
+            expect(before.prCheck).toMatchObject({ savedQueue: 'matches', ci });
+            expect(before.recheckCursor).toBeTruthy();
+            expect(before.leadTransfer.authorized).toBe(false);
+            expect(before.roots[2]?.note).toContain('STOP');
+            expect(JSON.stringify(before)).not.toContain('statusCheckRollup');
+            expect((await live()).recheckCursor).toBe(before.recheckCursor);
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view).toMatchObject({ prs: { ci }, transferAuthorized: false });
+            if (!view) throw new Error('Expected lead view');
+            const { budget, ...body } = view;
+            expect(budget.bytes).toBe(Buffer.byteLength(JSON.stringify(body)));
+            expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(budget.limitBytes);
+            states[1] = 'SUCCESS';
+            const after = await live();
+            expect(after.recheckCursor).toBeTruthy();
+            expect(after.recheckCursor).not.toBe(before.recheckCursor);
+            expect(after.prCheck).toMatchObject({
+              savedQueue: 'matches',
+              ci: { ...ci, pending: [], passed: 3 },
+            });
+            expect(gh).toHaveBeenCalledTimes(4);
+            expect(after.openPrHeads).toEqual(before.openPrHeads);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15776 never treats absent, malformed or wrong-head checks as passing', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const ok = { commit: { oid: head, statusCheckRollup: { state: 'SUCCESS' } } };
+          const commits = [
+            null,
+            { nodes: [] },
+            { nodes: [ok, ok] },
+            { nodes: [{ commit: { ...ok.commit, oid: other } }] },
+            { nodes: [{ commit: { oid: head, statusCheckRollup: null } }] },
+            { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'invalid payload' } } }] },
+            { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'EXPECTED' } } }] },
+          ];
+          const nodes = commits.map((entry, i) => ({
+            number: 430 + i,
+            headRefOid: head,
+            commits: entry,
+          }));
+          Object.assign(payload.data.repository.pullRequests, { totalCount: nodes.length, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            const board = await live();
+            expect(board.prCheck).toMatchObject({
+              state: 'live',
+              ci: {
+                passed: 0,
+                failed: [],
+                pending: [436],
+                unknown: [430, 431, 432, 433, 434, 435],
+              },
+            });
+            expect(JSON.stringify(board)).not.toContain('invalid payload');
+            gh.mockResolvedValue(JSON.stringify({ ...payload, errors: [{ type: 'FORBIDDEN' }] }));
+            expect((await live()).prCheck).toEqual({ state: 'unavailable' });
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
         it('T15773 flags a missing watcher number on a refused legacy checkpoint without inferring its state', async () => {
           const train = await import('../../tasks/merge-train.js');
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
@@ -3825,7 +3926,12 @@ describe('project anchors beyond recent sessions', () => {
         expect(gh).not.toHaveBeenCalled();
         feed([row, second]);
         const first = await live();
-        expect(first.prCheck).toEqual({ state: 'live', open: 2, savedQueue: 'matches' });
+        expect(first.prCheck).toEqual({
+          state: 'live',
+          open: 2,
+          savedQueue: 'matches',
+          ci: { passed: 0, failed: [], pending: [], unknown: [401, 430] },
+        });
         expect(first).toMatchObject({ openPrHeads: [second, row] });
         expect(first.handoff).toEqual({ success: true, data: saved });
         expect(first.recheckCursor).toBeTruthy();
@@ -4207,7 +4313,7 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
-    it('T15477 binds all 100 heads when there is no room for the list', async () => {
+    it('T15477 T15776 binds all 100 heads when there is no room for the list', async () => {
       const train = await import('../../tasks/merge-train.js');
       const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, headRefOid: head }));
       note('T9001', 'x'.repeat(3500));
@@ -4226,6 +4332,7 @@ describe('project anchors beyond recent sessions', () => {
         expect(first.prCheck).toEqual({
           state: 'live',
           open: 100,
+          ci: { passed: 0, failed: [], pending: [], unknown: nodes.map((row) => row.number) },
           savedQueue: 'differs',
           headsOmitted: true,
         });

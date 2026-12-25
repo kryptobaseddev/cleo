@@ -13,6 +13,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   ActionPrStatus,
   ResumeLeadCheckpoint,
+  ResumeLeadChecks,
   ResumeLeadHandoff,
   ResumeLeadHolds,
   ResumeProjectAnchors,
@@ -636,6 +637,13 @@ async function readCheckpointSource(
 
 // A successful empty connection and an incomplete response must never be
 // confused. Query the count and the heads together, without bodies or cache.
+const lastCommit = z.object({
+  nodes: z.tuple([
+    z.object({
+      commit: z.object({ oid: revision, statusCheckRollup: z.object({ state: z.string() }) }),
+    }),
+  ]),
+});
 const liveRepository = z.object({
   errors: z
     .array(
@@ -653,7 +661,14 @@ const liveRepository = z.object({
         .object({
           totalCount: z.number().int().nonnegative(),
           pageInfo: z.object({ hasNextPage: z.literal(false) }),
-          nodes: z.array(z.object({ number, headRefOid: revision })),
+          nodes: z.array(
+            z.object({
+              number,
+              headRefOid: revision,
+              // A missing or malformed rollup cannot substantiate a passing check.
+              commits: lastCommit.nullish().catch(null),
+            }),
+          ),
         })
         .optional(),
     }),
@@ -868,7 +883,7 @@ function missingActionsOnly(out: string, ids: number[]): boolean {
 export async function readLeadPrHeads(
   projectRoot: string,
   ids: number[] = [],
-  includeHeads = true,
+  includeHeads: boolean | 'withChecks' = true,
 ) {
   try {
     const { resolveEvidenceExecutionRoot } = await import('../tasks/evidence.js');
@@ -876,8 +891,12 @@ export async function readLeadPrHeads(
     if (ids.length > 32 || ids.some((id) => !Number.isSafeInteger(id) || id < 1 || id > 2147483647))
       return null;
     const actions = ids.map((id) => `p${id}:pullRequest(number:${id}){number state}`).join(' ');
+    const checks =
+      includeHeads === 'withChecks'
+        ? ' commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}'
+        : '';
     const heads = includeHeads
-      ? 'pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid}}'
+      ? `pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid${checks}}}`
       : '';
     const out = await runMergeTrainGh(
       [
@@ -915,7 +934,20 @@ export async function readLeadPrHeads(
         return null;
       states[number] = pr ? statuses[pr.state] : 'unknown';
     }
-    return { id, nodes, states };
+    // Bind CI to the live recheck cursor only. Queue digests and checkpoint
+    // listings describe the revisions, which survive a re-run on the same SHA.
+    const headsOnly = nodes.map(({ number, headRefOid }) => ({ number, headRefOid }));
+    if (!checks || !nodes.length) return { id, nodes: headsOnly, states };
+    const ci: ResumeLeadChecks = { passed: 0, failed: [], pending: [], unknown: [] };
+    for (const { number, headRefOid, commits } of nodes) {
+      const commit = commits?.nodes[0].commit;
+      const state = commit?.oid === headRefOid ? commit.statusCheckRollup.state : undefined;
+      if (state === 'SUCCESS') ci.passed++;
+      else if (state === 'FAILURE' || state === 'ERROR') ci.failed.push(number);
+      else if (state === 'PENDING' || state === 'EXPECTED') ci.pending.push(number);
+      else ci.unknown.push(number);
+    }
+    return { id, nodes: headsOnly, states, ci };
   } catch {
     // API diagnostics may contain private repository or account details.
     return null;
