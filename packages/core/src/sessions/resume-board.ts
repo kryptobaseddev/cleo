@@ -55,6 +55,7 @@ import type {
   UnownedClaimsReport,
 } from '@cleocode/contracts';
 import type {
+  LeadDirective,
   ResumeDirectives,
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
@@ -907,9 +908,7 @@ async function readLeadBoard(
   refresh = false,
 ) {
   await getTaskAccessor(projectRoot);
-  const { fitDirectives, listLeadDirectives, readRecordedHolds } = await import(
-    '../store/lead-directives.js'
-  );
+  const { listLeadDirectives, readRecordedHolds } = await import('../store/lead-directives.js');
   // Use exactly the same directives for display and for suppressing session
   // duplicates. A capture between independent reads could hide a new hold in both.
   const ledger = listLeadDirectives(projectRoot);
@@ -923,19 +922,84 @@ async function readLeadBoard(
       .catch(() => null),
     readRegisteredJobs(projectRoot, [], Number.MAX_SAFE_INTEGER),
   ]);
-  const render = async (directives?: ResumeDirectives, lean = false) => {
+  const { board, plain } = await projectLeadEvidence(input, all, holds, compact, refresh);
+  /** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
+  async function withRegisteredJobs() {
+    if (!jobs) return board;
+    const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
+    const limit = leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    // Jobs only spend what the finished evidence left. They never evict the
+    // handoff, a hold, a note, the checkpoint history or a cursor.
+    const room = limit - size({ ...board, localOrca: undefined }) - ',"harnessJobs":'.length;
+    const { fitHarnessJobs } = await import('./background-jobs.js');
+    const harnessJobs = fitHarnessJobs(jobs, Math.max(1, Math.min(900, room)));
+    const { recheckCursor } = board;
+    const withJobs = {
+      ...board,
+      harnessJobs,
+      // A job that stopped since the last read must make the retained board stale.
+      recheckCursor:
+        recheckCursor &&
+        `lead.${hash('sha256', JSON.stringify([recheckCursor, jobs]), 'base64url')}`,
+    };
+    // With no room for a row the view is only a count and its lookup. Drop the
+    // worker hint, the titles, then the fixed guidance to print it.
+    if (size(withJobs) <= limit) return withJobs;
+    const unhinted = { ...withJobs, localOrca: undefined };
+    if (size(unhinted) <= limit) return unhinted;
+    const terse = { ...unhinted, roots: board.roots.map((row) => ({ ...row, title: undefined })) };
+    if (size(terse) <= limit) return terse;
+    const bare = { ...terse, guidance: undefined };
+    if (size(bare) <= limit) return bare;
+    // Shorter than the two board pointers it replaces, so it fits any board.
+    const count = harnessJobs.available ? `${harnessJobs.omitted} jobs` : 'Jobs unreadable';
+    return {
+      ...bare,
+      harnessJobs: undefined,
+      next: `${count}: ${harnessJobs.cli}`,
+      mcp: undefined,
+    };
+  }
+  return {
+    board: await withRegisteredJobs(),
+    plain,
+    pages: input.pages,
+    live: input.live,
+    holds,
+    directives: all,
+    jobs,
+  };
+}
+
+/**
+ * Fit a pinned observation, retaining both the evidence needed for continuity
+ * and the enriched board. The bare resume reuses the same inputs.
+ * @internal
+ */
+export async function projectLeadEvidence(
+  input: Awaited<ReturnType<typeof leadInputs>>,
+  all: readonly LeadDirective[],
+  holds: SessionHoldPage | null,
+  compact = false,
+  refresh = false,
+) {
+  const { fitDirectives } = await import('../store/lead-directives.js');
+  const render = async (directives?: ResumeDirectives, lean = false, compress = false) => {
     // Fit the complete set of holds before spending any bytes on an optional
     // queue copy. Both projections use this same immutable observation.
     const evidence: QueueEvidence = {};
     const project = (queueReference: boolean) =>
       projectLeadSnapshot(
         input,
-        compact || lean,
+        compact || compress,
         refresh,
         queueReference,
         evidence,
         directives,
         lean,
+        compress,
       );
     const original = await project(false);
     let board = withSessionHolds(original, holds);
@@ -1023,152 +1087,125 @@ async function readLeadBoard(
     }
     return board;
   };
-  const board = all.length
-    ? await fitLeadDirectives((fit, lean) => render(fitDirectives(all, fit), lean))
-    : await render();
-  // Bare resume fits standing directives independently, against the same sources.
-  const plain = async () => (all.length ? render() : board);
-  /** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
-  async function withRegisteredJobs() {
-    if (!jobs) return board;
-    const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
-    const limit = leadByteLimit(
-      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
-    );
-    // Jobs only spend what the finished evidence left. They never evict the
-    // handoff, a hold, a note, the checkpoint history or a cursor.
-    const room = limit - size({ ...board, localOrca: undefined }) - ',"harnessJobs":'.length;
-    const { fitHarnessJobs } = await import('./background-jobs.js');
-    const harnessJobs = fitHarnessJobs(jobs, Math.max(1, Math.min(900, room)));
-    const { recheckCursor } = board;
-    const withJobs = {
-      ...board,
-      harnessJobs,
-      // A job that stopped since the last read must make the retained board stale.
-      recheckCursor:
-        recheckCursor &&
-        `lead.${hash('sha256', JSON.stringify([recheckCursor, jobs]), 'base64url')}`,
-    };
-    // With no room for a row the view is only a count and its lookup. Drop the
-    // worker hint, the titles, then the fixed guidance to print it.
-    if (size(withJobs) <= limit) return withJobs;
-    const unhinted = { ...withJobs, localOrca: undefined };
-    if (size(unhinted) <= limit) return unhinted;
-    const terse = { ...unhinted, roots: board.roots.map((row) => ({ ...row, title: undefined })) };
-    if (size(terse) <= limit) return terse;
-    const bare = { ...terse, guidance: undefined };
-    if (size(bare) <= limit) return bare;
-    // Shorter than the two board pointers it replaces, so it fits any board.
-    const count = harnessJobs.available ? `${harnessJobs.omitted} jobs` : 'Jobs unreadable';
-    return {
-      ...bare,
-      harnessJobs: undefined,
-      next: `${count}: ${harnessJobs.cli}`,
-      mcp: undefined,
-    };
+  if (!all.length) {
+    const board = await render();
+    return { board, floor: board, plain: async () => board };
   }
-  return {
-    board: await withRegisteredJobs(),
-    plain,
-    pages: input.pages,
-    live: input.live,
-    holds,
-    directives: all,
-    jobs,
-  };
+  const selection = await fitLeadDirectives((fit, compress) =>
+    render(fitDirectives(all, fit), compress || fit.otherBytes === 0, compress),
+  );
+  return { ...selection, plain: () => render() };
 }
 
 /**
- * Keep whole STOPs and HOLDs, the handoff and its evidence. Measure the remaining
- * room on the actual board, then restore fields newest first and ordinary rules last.
+ * Select the original evidence before adding attribution. All projections share
+ * one snapshot. Metadata may use space freed by layout changes only when every
+ * previously visible source, instruction and author survives the change.
  */
 async function fitLeadDirectives<
   Board extends Pick<
     ReturnType<typeof withSessionHolds>,
     'directives' | 'incumbent' | 'recheckCursor' | 'prCheck' | 'handoff' | 'holds'
-  > & { roots: readonly { withheld?: boolean }[]; omittedSessionHolds?: number },
+  > & {
+    roots: readonly { id: string; withheld?: boolean; note?: string; noteParts?: object }[];
+    omittedSessionHolds?: number;
+  },
 >(
   project: (
-    fit: {
-      holdBytes: number;
-      otherBytes: number;
-      detail: DirectiveDetail | 'board';
-    },
-    lean?: boolean,
+    fit: { holdBytes: number; otherBytes?: number; detail: DirectiveDetail | 'board' },
+    compress?: boolean,
   ) => Promise<Board>,
 ) {
+  const all = Number.POSITIVE_INFINITY;
   const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
   const room = (board: Board) =>
     leadByteLimit(
       board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
     ) - bytes(board);
+  // The pre-timestamp layout (T15642). 'source' contains exactly the original
+  // full rows. Keep the original ordinary-rule budget and tie-breaking order.
   const gaps = (board: Board) => [
-    board.directives?.omitted?.holds ?? 0,
+    board.directives?.omitted?.others ?? 0,
     board.omittedSessionHolds ?? 0,
     Number('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string'),
     Number(!board.recheckCursor),
     board.roots.filter((row) => row.withheld).length,
     Number(board.prCheck.state === 'live' && Boolean(board.prCheck.headsOmitted)),
   ];
-  const full = await project({ holdBytes: 8192, otherBytes: 8192, detail: 'full' });
-  if (room(full) >= 0 && !full.directives?.omitted && gaps(full).every((n) => !n)) return full;
-
-  // Measure without ordinary rules. The briefing's 2 KiB default is not the
-  // board budget. Keep titles until even the hold texts alone require the room.
-  const bare = { otherBytes: 0, detail: 'text' as const };
-  let base = await project({ ...bare, holdBytes: 8192 });
-  let lean = room(base) < 0;
-  if (lean) base = await project({ ...bare, holdBytes: 8192 }, true);
-  if (room(base) < 0) {
+  const original = async () => {
+    let best: { board: Board; gaps: number[] } | undefined;
+    for (const detail of ['source', 'id', 'text'] as const) {
+      const board = await project({ holdBytes: all, detail });
+      if (room(board) < 0) continue;
+      const found = gaps(board);
+      const order = best?.gaps.map((gap, i) => (found[i] ?? 0) - gap).find((gap) => gap !== 0) ?? 0;
+      if (!best || order < 0) best = { board, gaps: found };
+      if (found.every((gap) => gap === 0)) break;
+    }
+    if (best) return best.board;
+    const bare = { otherBytes: 0, detail: 'text' as const };
+    let board = await project({ ...bare, holdBytes: all });
+    if (room(board) >= 0) return board;
     let [low, high] = [0, 8192];
-    base = await project({ ...bare, holdBytes: low }, true);
-    while (high - low > 1) {
+    board = await project({ ...bare, holdBytes: low });
+    while (high - low > 16) {
       const middle = (low + high) >> 1;
-      const next = await project({ ...bare, holdBytes: middle }, true);
-      if (room(next) >= 0) [low, base] = [middle, next];
+      const next = await project({ ...bare, holdBytes: middle });
+      if (room(next) >= 0) [low, board] = [middle, next];
       else high = middle;
     }
-  }
-  // Judge every proposed replacement against the board it would displace.
-  // Checking only after promotion could spend the room freed by paging a
-  // root STOP on ordinary rules. A count alone cannot detect a swapped root.
-  const acceptable = (board: Board) => {
-    if (room(board) < 0 || (base.handoff.success && !board.handoff.success)) return false;
-    if ((board.holds?.notes.length ?? 0) < (base.holds?.notes.length ?? 0)) return false;
-    if (board.roots.some((row, i) => row.withheld && !base.roots[i]?.withheld)) return false;
-    const required = gaps(base);
-    return gaps(board).every((gap, i) => gap <= required[i]!);
+    return board;
   };
-  // A short projection can recover an inline session hold, a root or the cursor.
-  // Share an exact checkpoint before reserving room for the authors.
-  if (!lean && (gaps(base).some(Boolean) || base.handoff.success)) {
-    const shared = await project({ ...bare, holdBytes: 8192 }, true);
-    if (
-      acceptable(shared) &&
-      (room(shared) > room(base) || gaps(shared).some((n, i) => n < gaps(base)[i]!))
-    ) {
-      base = shared;
-      lean = true;
+  const floor = await original();
+  // Session and quoted task holds are prefixes of the same immutable pages.
+  const sessions = (b: Board) =>
+    'recentSessionHolds' in b && Array.isArray(b.recentSessionHolds)
+      ? b.recentSessionHolds.length
+      : 0;
+  const stops = (b: Board) => b.directives?.current.filter((row) => isSessionHold(row.text)) ?? [];
+  const required = stops(floor);
+  const preserves = (b: Board) => {
+    if (room(b) < 0 || (floor.handoff.success && !b.handoff.success)) return false;
+    if (floor.recheckCursor && !b.recheckCursor) return false;
+    if ('openPrHeads' in floor && floor.openPrHeads && !('openPrHeads' in b && b.openPrHeads))
+      return false;
+    if (sessions(b) < sessions(floor)) return false;
+    if ((b.holds?.notes.length ?? 0) < (floor.holds?.notes.length ?? 0)) return false;
+    // Comparing withheld counts would allow a large earlier root to replace a STOP.
+    for (const [i, row] of floor.roots.entries()) {
+      const next = b.roots[i];
+      if (!next || next.id !== row.id || (!row.withheld && next.withheld)) return false;
+      if (row.note && next.note !== row.note && !next.noteParts) return false;
     }
-  }
-  // Measure whole attributed holds before spending space on optional fields.
-  if (!base.directives?.omitted?.holds && base.directives?.current.length) {
-    for (const detail of ['full', 'source'] as const) {
-      const candidate = await project({ detail, holdBytes: 8192, otherBytes: 0 }, true);
-      if (!acceptable(candidate)) continue;
-      base = candidate;
-      lean = true;
-      break;
+    // Preserve duplicates in ledger order, including distinct authors of identical text.
+    const visible = stops(b);
+    let i = 0;
+    for (const row of required) {
+      while (i < visible.length) {
+        const next = visible[i]!;
+        if (next.text === row.text && (!row.sessionId || next.sessionId === row.sessionId)) break;
+        i++;
+      }
+      if (i === visible.length) return false;
+      i++;
     }
-  }
-  // fitDirectives counts one separator per row, including the last one.
-  const rows = base.directives?.current ?? [];
-  const budget = bytes(rows) + Number(rows.length > 0) + room(base);
-  // A complete list also saves the omission notice. Try that space first.
-  if (base.directives?.omitted?.others && !base.directives.omitted.holds && acceptable(full))
-    return full;
-  const fitted = await project({ detail: 'board', holdBytes: budget, otherBytes: budget }, lean);
-  return acceptable(fitted) ? fitted : base;
+    return true;
+  };
+
+  const full = await project({ holdBytes: 8192, otherBytes: 8192, detail: 'full' });
+  if (!full.directives?.omitted && preserves(full)) return { floor, board: full };
+  // Measure the spare room with whole STOPs first. Only a fresh projection can
+  // bind its cursor to the final fields. Never splice rows into a checked board.
+  const bare = await project({ holdBytes: 8192, otherBytes: 0, detail: 'text' }, true);
+  const rows = bare.directives?.current ?? [];
+  const budget = bytes(rows) + Number(rows.length > 0) + room(bare);
+  const richer = await project({ holdBytes: budget, otherBytes: budget, detail: 'board' }, true);
+  if (preserves(richer)) return { floor, board: richer };
+  // Repacking may move a source. Upgrade within the original layout instead.
+  const kept = floor.directives?.current ?? [];
+  const available = bytes(kept) + Number(kept.length > 0) + room(floor);
+  const extra = await project({ holdBytes: available, otherBytes: available, detail: 'board' });
+  return { floor, board: preserves(extra) ? extra : floor };
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
@@ -1363,6 +1400,7 @@ async function projectLeadSnapshot(
   evidence: QueueEvidence,
   directives?: ResumeDirectives,
   lean = false,
+  compress = false,
 ) {
   const { projectRoot, projectId, a, continuation, pages, target, observation, live, open } = input;
   const holds = input.holds && { ...input.holds };
@@ -1795,7 +1833,7 @@ async function projectLeadSnapshot(
   };
   // An optional discovery hint must never evict a note, PR head or cursor.
   const hint = <T extends object>(board: T) => {
-    if (lean) return board;
+    if (compress) return board;
     const expanded = {
       ...board,
       localOrca: {

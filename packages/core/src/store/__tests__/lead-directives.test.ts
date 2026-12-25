@@ -9,7 +9,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import type { Session, Task } from '@cleocode/contracts';
+import type { LeadDirective, Session, Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +26,7 @@ import {
   computeFittedResumeBoard,
   computeLeadContinuity,
   computeResumeSummary,
+  projectLeadEvidence,
   readResumeLead,
 } from '../../sessions/resume-board.js';
 import { updateTask } from '../../tasks/update.js';
@@ -227,6 +228,153 @@ describe('lead history replay (T15725)', () => {
 });
 
 describe('standing directives on every lead read (T15642 AC1)', () => {
+  it('T15716 keeps every original source across 7,380 lead layouts', async () => {
+    // Replay the three #3545 review matrices. Pin the observation once so
+    // changing the wall clock, a job or a PR cannot explain a lost source.
+    const a = (await computeResumeSummary(root)).projectAnchors;
+    if (!a.sha256) throw Error('Missing fixture manifest');
+    const { linkedCheckpointNote } = await import('../../sessions/resume-lead.js');
+    const stamp = '2026-12-23 10:00:00 UTC: ';
+    const sessionId = 'ses_20261224202800_8688';
+    const manifest = a.sha256;
+    const counts = [0, 0, 0];
+    async function sweep(
+      matrix: number,
+      first: number,
+      second: number,
+      width: number,
+      rules: number,
+      ruleWidth: number,
+      typed = false,
+      stop = false,
+      legacy = 0,
+    ) {
+      const note = stamp + (stop ? 'STOP root ' : '') + 'm'.repeat(second);
+      const pages = new Map<string, { beforeNote: number; total: number; note: string }>();
+      if (second) pages.set('T2', { beforeNote: 1, total: 1, note });
+      if (first || typed) {
+        const source = typed
+          ? await linkedCheckpointNote(
+              root,
+              'T1',
+              new Map([['T2', note]]),
+              manifest,
+              {
+                checkpointTask: 'T2',
+                notes: 'Check T2 before shipping. ' + 'n'.repeat(Math.min(first, 600)),
+              },
+              { T2: 1 },
+            )
+          : 'n'.repeat(first);
+        if (!source) throw Error('Missing task checkpoint');
+        pages.set('T1', { beforeNote: 1, total: 1, note: stamp + source });
+      }
+      const input = {
+        projectRoot: root,
+        projectId: PROJECT,
+        a,
+        continuation: 'T1',
+        pages,
+        target: undefined,
+        observation: { state: 'skipped' as const },
+        live: undefined,
+        open: 2,
+        holds: undefined,
+      };
+      const history = legacy
+        ? [
+            {
+              sessionId: 'ses_hold',
+              endedAt: '2026-12-22T00:00:00.000Z',
+              note: 'STOP legacy '.padEnd(legacy, 'y'),
+            },
+          ]
+        : [];
+      const ledger: LeadDirective[] = [];
+      for (let i = -rules; i < (matrix ? 24 : 30); i++) {
+        const hold = i >= 0;
+        const n = hold ? i + 1 : rules + i;
+        const suffix = String(n).padStart(2, '0');
+        ledger.push({
+          id: '01900000-0000-7000-8000-000000000' + (hold ? '0' : '9') + suffix,
+          text: hold
+            ? ('STOP release ' + n + ' ').padEnd(width, 'x')
+            : ('Ordinary rule ' + n + ' ').padEnd(ruleWidth, 'x'),
+          taskId: 'T1',
+          state: 'current',
+          agent: null,
+          createdAt: AT,
+          sessionId: sessionId + (hold ? suffix : n),
+          ...(hold && { source: 'session-end' as const }),
+        });
+        if (!hold) continue;
+        const { floor, board } = await projectLeadEvidence(input, ledger, {
+          holds: history,
+          nextCursor: null,
+          authority: 'evidence-only',
+        });
+        // Compare identities. Replacing T2 by T1 leaves a count unchanged.
+        const visible = (view: typeof board) => {
+          const rows = view.directives?.current.filter((d) => d.text.startsWith('STOP')) ?? [];
+          const sessions =
+            'recentSessionHolds' in view && Array.isArray(view.recentSessionHolds)
+              ? view.recentSessionHolds
+              : [];
+          return [
+            ...view.roots.filter((r) => r.note || r.noteParts).map((r) => r.id),
+            ...rows.map((d) => d.text),
+            ...rows.filter((d) => d.sessionId).map((d) => d.sessionId + '/' + d.text),
+            ...sessions.map((s) => JSON.stringify(s)),
+            ...(view.recheckCursor ? ['cursor'] : []),
+            ...(view.handoff.success ? ['handoff'] : []),
+          ];
+        };
+        const shown = new Set(visible(board));
+        const lost = visible(floor).filter((id) => !shown.has(id));
+        // Lock the reference itself to both observed failures. Comparing two
+        // identical broken layouts must not make this test pass.
+        if (matrix === 2 && first === 3355 && n === 6)
+          expect(visible(floor)).toEqual(expect.arrayContaining(['T1', 'T2', 'cursor']));
+        if (matrix === 2 && first === 3936 && n === 9) {
+          expect(visible(floor)).toContain('T2');
+          expect(floor.directives?.current.filter((d) => d.sessionId)).toHaveLength(9);
+        }
+        const bytes = Buffer.byteLength(JSON.stringify(board));
+        if (lost.length || bytes > 8192) {
+          const context = { matrix, first, second, width, rules, n, legacy, lost, bytes };
+          throw Error(JSON.stringify(context));
+        }
+        counts[matrix] = counts[matrix]! + 1;
+      }
+    }
+    for (const [x, y] of [
+      [0, 0],
+      [1000, 400],
+      [3000, 1500],
+    ] as const)
+      for (const width of [36, 86, 400])
+        for (const rw of [86, 600])
+          for (const rules of rw === 600 ? [1, 3] : [0, 1, 2, 3])
+            await sweep(0, x, y, width, rules, rw);
+    for (const matrix of [1, 2]) {
+      let seed = matrix === 1 ? 7 : 4242;
+      const random = (limit: number) => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return Math.floor((seed / 2147483648) * limit);
+      };
+      for (let t = 0; t < 120; t++) {
+        const x = random(5000);
+        const y = random(4000);
+        const width = [60, 120, 250, 400][random(4)]!;
+        const rules = random(3);
+        const legacy = matrix === 2 && t % 4 < 2 ? 200 + random(1800) : 0;
+        const stop = matrix === 2 && t % 2 === 1;
+        await sweep(matrix, x, y, width, rules, 120, t % 3 === 2, stop, legacy);
+      }
+    }
+    expect(counts).toEqual([1620, 2880, 2880]);
+  }, 120_000);
+
   it('T15716 fits all nine original STOPs in a briefing and retains session identities before timestamps on the board', async () => {
     const sessionId = 'ses_20261224202800_868802';
     const stops = Array.from({ length: 26 }, (_, i) =>
