@@ -251,9 +251,12 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   const finished = [];
   const released = [];
   const unreported = [];
+  // Only an exact live row already carries its release evidence. A duplicate
+  // Orca row or a reused ID from another runtime cannot stand in for it.
+  const releaseShown = (id: string) => conflicts.get(id) === 'released-but-active';
   for (const [dispatchId, record] of current) {
-    if (counts.has(dispatchId)) continue;
     const { execution, recordId, taskId, resourceRelease } = record;
+    if (resourceRelease ? releaseShown(dispatchId) : counts.has(dispatchId)) continue;
     // A release receipt proves the exit, even after Orca restarts under a new runtime.
     const runtimeId = resourceRelease ? execution?.context.runtimeId : _meta.runtimeId;
     if (!execution || !runtimeId || execution.context.runtimeId !== runtimeId) {
@@ -281,15 +284,15 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
   // dispatch receipt. Never infer a successor from the task or row order alone.
   for (const [dispatchId, record] of retiredReleases) {
     const a = record.execution;
-    if (!a || !record.resourceRelease || counts.has(dispatchId)) continue;
+    if (!a || !record.resourceRelease || releaseShown(dispatchId)) continue;
     if (lastReport(record.report, a, a.context.runtimeId, gaps)) continue;
     const next = retries.get(dispatchId);
     const retry = next?.execution;
     const successor =
       next &&
       retry &&
-      !conflicts.has(dispatchId) &&
-      (!retry.dispatchId || !conflicts.has(retry.dispatchId)) &&
+      conflicts.get(dispatchId) !== 'ambiguous-binding' &&
+      (!retry.dispatchId || conflicts.get(retry.dispatchId) !== 'ambiguous-binding') &&
       record.resourceRelease.dispatchId === dispatchId &&
       launchMatches(record, a) &&
       launchMatches(next, retry) &&
@@ -360,11 +363,18 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
  * Read the active local Orca roster for this project, optionally rechecking an
  * earlier complete read. Workers include local active dispatches linked by a
  * saved launch or project workspace. A release still listed active prevents reuse.
- * Reconciliation lists missing assignments and finished workers without a release
- * only on a complete inventory. It also shows the ten latest reported current
- * releases and every unreported release, including retired attempts and their
- * immediate retry. Duplicate dispatch identities prevent reuse and attribution.
- * Other retired attempts appear only while listed active.
+ * Complete coverage describes the local inventory, not every binding. Only
+ * a complete scan can show absent current-runtime assignments as missing
+ * or reported without release. Unreleased assignments from earlier runtimes
+ * are unverifiable by dispatch ID. Starts without a receipt or a definitive
+ * refusal appear in unverifiableRecords and block reuse.
+ *
+ * A release on an exact active row appears there. Otherwise reconciliation
+ * keeps the ten newest reported current releases and counts the rest. It
+ * lists unreported releases including retired attempts and their exact retry
+ * even if Orca repeats a row or changes runtime. Duplicate saved identities
+ * prevent attribution. Retired attempts with a report or without a release
+ * appear only while listed active. They do not contribute to the release count.
  * Heartbeat times and unrelated workspaces do not replay it.
  * @internal
  * @task T15592

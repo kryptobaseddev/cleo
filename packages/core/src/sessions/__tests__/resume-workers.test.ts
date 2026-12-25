@@ -597,6 +597,40 @@ describe('T15592 local active Orca evidence', () => {
     if (!result.success || !('recheckCursor' in result.data) || !result.data.recheckCursor)
       throw new Error('missing roster cursor');
     const cursor = result.data.recheckCursor;
+    // A conflict with Orca's live state does not invalidate the stored retry link.
+    const releasedRetry = {
+      ...retry,
+      resourceRelease: { dispatchId: 'ctx_two', releasedAt: 'later' },
+    };
+    records.mockResolvedValue([first, releasedRetry]);
+    expect(await read(page(worker))).toMatchObject({
+      data: {
+        coverage: 'partial',
+        gaps: ['released-but-active'],
+        workers: [{ binding: 'released-but-active' }],
+        reconciliation: { finished: [retired] },
+        recheckCursor: null,
+      },
+    });
+    const restarted = page(worker);
+    restarted._meta.runtimeId = 'new-runtime';
+    for (const snapshot of [restarted, page(worker, worker)]) {
+      expect(await read(snapshot)).toMatchObject({
+        data: {
+          coverage: 'partial',
+          reconciliation: {
+            finished: [
+              { recordId: 'second', taskId: retry.taskId, status: 'released, no report' },
+              retired,
+            ],
+          },
+          recheckCursor: null,
+        },
+      });
+    }
+    expect(await read(restarted)).toMatchObject({
+      data: { workers: [{ binding: 'unbound', bindingReason: 'spawn-mismatch' }] },
+    });
     records.mockResolvedValue([retry]);
     expect(await read(page(worker), cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
     const lost = { ...retry, execution: { ...retry.execution, dispatchId: null } };
