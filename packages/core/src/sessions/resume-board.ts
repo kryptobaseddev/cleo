@@ -976,6 +976,40 @@ const workerLookup = {
   params: { workers: true },
 } as const;
 
+/** T15798. Only stored parent links select reports. Child text never becomes a directive. */
+async function childReports({
+  projectRoot,
+  a,
+  pages,
+  continuation,
+}: Awaited<ReturnType<typeof leadInputs>>) {
+  if (!continuation) return;
+  const sources = openLeadSources(a, pages);
+  const note = sources?.notes.get(continuation);
+  if (!sources || !note) return;
+  const { parseLeadCheckpointNote } = await import('./resume-lead.js');
+  if (parseLeadCheckpointNote(note)?.leadHandoff.sourceTaskIds[0] !== continuation) return;
+  const { isoOf } = await import('./resume-intent.js');
+  const at = splitNote(note, isoOf).at;
+  const gap = { reviewChildTasks: 'incomplete' as const, digest: null };
+  try {
+    const { recentDescendantReports } = await import('../store/tasks-sqlite.js');
+    const limit = 8;
+    const rows = recentDescendantReports(projectRoot, [...sources.notes.keys()], at, limit + 1);
+    if (!rows) return gap;
+    if (!rows.length) return;
+    const children = rows.slice(0, limit).map((row) => text(row, 'id'));
+    if (!children.every((id) => /^[A-Za-z0-9_-]{1,80}$/.test(id))) return gap;
+    const more = rows.length > children.length;
+    return {
+      reviewChildTasks: { ids: children, ...(more && { more: true as const }) },
+      digest: more ? null : hash('sha256', JSON.stringify(rows), 'base64url'),
+    };
+  } catch {
+    return gap;
+  }
+}
+
 /** The passive lead view with the uncut sources behind it, for a caller that fits them itself. */
 async function readLeadBoard(
   projectRoot: string,
@@ -1164,8 +1198,34 @@ async function readLeadBoard(
     // Omitted evidence cannot authorize an unchanged response.
     return { ...settled, recheckCursor: null };
   }
+  const current = withRuns();
+  const reports = await childReports(input);
+  function withChildReports() {
+    if (!reports) return current;
+    const limit = leadByteLimit(
+      current.incumbent.state === 'live' ? current.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    const fits = (page: object) => Buffer.byteLength(JSON.stringify(page)) <= limit;
+    const recheckCursor =
+      current.recheckCursor &&
+      reports.digest &&
+      'lead.' +
+        hash('sha256', JSON.stringify([current.recheckCursor, reports.digest]), 'base64url');
+    const expanded = { ...current, reviewChildTasks: reports.reviewChildTasks, recheckCursor };
+    if (fits(expanded)) return expanded;
+    const terse = { ...expanded, guidance: undefined };
+    if (fits(terse)) return terse;
+    // The CLI pointer still names the same board when the optional MCP hint does not fit.
+    const linked = { ...terse, mcp: undefined };
+    if (fits(linked)) return linked;
+    const gap = { ...linked, reviewChildTasks: 'incomplete' as const, recheckCursor: null };
+    if (fits(gap)) return gap;
+    // Keep the refusal and the incumbent record. The shorter reason pays for the gap.
+    return { ...gap, leadTransfer: { ...gap.leadTransfer, reason: 'No takeover.' } };
+  }
   return {
-    board: withRuns(),
+    board: withChildReports(),
+    reviewChildTasks: reports?.reviewChildTasks,
     anchors: input.a,
     governed: governed?.summary,
     plain,
@@ -2626,12 +2686,40 @@ export async function computeLeadContinuity(
   }
   const read = await readLeadBoard(projectRoot, false, prs, false);
   const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
-  if (!view || !read.governed) return view;
-  // The short view always carries the worker lookup. Only add counts
-  // after fitting the original evidence and measure the final JSON.
+  if (!view || (!read.governed && !read.reviewChildTasks)) return view;
+  // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
-  const workers = { ...view.workers, governed: read.governed };
-  const bytes = Buffer.byteLength(JSON.stringify({ ...base, workers }));
+  let expanded = {
+    ...base,
+    ...(read.governed && { workers: { ...view.workers, governed: read.governed } }),
+    ...(read.reviewChildTasks && { reviewChildTasks: read.reviewChildTasks }),
+  };
+  let bytes = Buffer.byteLength(JSON.stringify(expanded));
+  if (bytes + 48 > 8192 && read.reviewChildTasks && base.omitted) {
+    // Keep each exact note selector. Its optional field projection costs 28 bytes per read.
+    expanded = {
+      ...expanded,
+      omitted: base.omitted.map((item) => ({
+        ...item,
+        read: item.read.replace(/ --field \/data\/task\/notePage$/, ''),
+      })),
+    };
+    bytes = Buffer.byteLength(JSON.stringify(expanded));
+  }
+  if (bytes + 48 > 8192 && read.reviewChildTasks) {
+    expanded = { ...expanded, reviewChildTasks: 'incomplete', cursor: null };
+    bytes = Buffer.byteLength(JSON.stringify(expanded));
+    if (bytes + 48 > 8192) {
+      // The unbound recheck link costs more than the gap. Keep the full board read.
+      const gap = {
+        ...base,
+        reviewChildTasks: 'incomplete' as const,
+        cursor: null,
+        more: { board: base.more.board },
+      };
+      return { ...gap, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(gap)) } };
+    }
+  }
   if (bytes + 48 > 8192)
     return {
       ...view,
@@ -2639,8 +2727,7 @@ export async function computeLeadContinuity(
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
   return {
-    ...base,
-    workers,
+    ...expanded,
     budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
   };
 }

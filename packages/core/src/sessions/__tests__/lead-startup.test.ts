@@ -64,6 +64,26 @@ describe('lead startup host', () => {
     params: { workers: true },
   };
 
+  it('T15798 retains bounded child IDs and refuses to reuse partial or malformed reports', async () => {
+    const valid = { ids: ['T12'] };
+    for (const reviewChildTasks of [valid, { ...valid, more: true }, { ids: ['private text'] }]) {
+      const read = vi.fn().mockResolvedValue(ok({ ...full, reviewChildTasks }));
+      const start = createLeadStartup(read);
+      const result = await start(project);
+      expect(result.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+      expect(JSON.stringify(result)).not.toContain('private text');
+      expect(result.incomplete.includes('child task updates')).toBe(reviewChildTasks !== valid);
+      if (reviewChildTasks === valid)
+        expect(result.board).toHaveProperty('reviewChildTasks', valid);
+      await start(project);
+      expect(read).toHaveBeenNthCalledWith(
+        2,
+        project.projectRoot,
+        reviewChildTasks === valid ? { ...query, cursor } : query,
+      );
+    }
+  });
+
   it('T15763 retains local counts on a verified cursor and discards them on replacement', async () => {
     const read = vi
       .fn()

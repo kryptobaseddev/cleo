@@ -44,6 +44,7 @@ export interface LeadViewSource
     | 'partial'
     | 'budget'
   > {
+  more: { lead: string; board: string };
   /** The command that prints the handoff note whole. */
   handoffRead: string;
   /** Most important first: the last ones are the first left out. */
@@ -491,6 +492,8 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.clipped) gaps.add('action text');
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
+  if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
+    gaps.add('child task updates');
   const { governed } = view.workers;
   if (governed && (governed.unknown || governed.unregistered || governed.gaps?.length))
     gaps.add('governed runs');
