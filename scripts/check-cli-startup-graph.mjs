@@ -487,6 +487,22 @@ export const PROBES = Object.freeze([
     maxRssMb: 295,
   },
   {
+    // T15740: `cleo complete` on a task with unmet verification gates exits 45
+    // (E_CLEO_GATE_DEPENDENCY) and projects a task/v1 refusal through
+    // `@cleocode/runtime/gateway/mcp`. When `runtime/gateway/mcp/server.ts`
+    // imported `getLogger` from `@cleocode/core`, this path loaded 2,054 modules
+    // and ~271-282 MiB RSS (with the CORE barrel, contracts barrel, and model SDKs).
+    // Measured after importing `@cleocode/core/logger`: 850 modules, 183 MB RSS.
+    name: 'complete-gate-fail',
+    args: ['complete', 'T001'],
+    needsProject: true,
+    session: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 45,
+    maxModules: 920,
+    maxRssMb: 240,
+  },
+  {
     name: 'deps-show',
     args: ['deps', 'show', 'T001'],
     needsProject: true,
