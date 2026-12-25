@@ -1232,7 +1232,7 @@ export class TasksHandler implements DomainHandler {
               operation,
               // @sync-invariant none:input-shape a missing REQ-ID or gate is refused before any read; nothing is written
               'E_INVALID_INPUT',
-              'req (REQ-ID) and gate (AcceptanceGate JSON text) are required; use req replace <task> <REQ-ID> --gate',
+              'Use req replace <task> <REQ-ID|ACn> --gate with gate JSON. For an unnamed ACn supply a unique "req" such as "HOOK-01".',
               startTime,
             );
           }

@@ -3,7 +3,7 @@
  *
  * Subcommands:
  *   cleo req add <taskId> --gate '<json>'   — add a typed AcceptanceGate with a REQ-ID
- *   cleo req replace <taskId> <REQ-ID> --gate '<json>' [--reason] — replace a gate in place
+ *   cleo req replace <taskId> <REQ-ID|ACn> --gate '<json>' [--reason] — replace a gate in place
  *   cleo req move <taskId> <ACn> --to <taskId> — move a criterion to another task
  *   cleo req list <taskId>                  — list all REQ-ID gates on a task
  *   cleo req migrate <taskId> [--apply]     — heuristic migrator for free-text criteria
@@ -83,7 +83,7 @@ const replaceCommand = defineCommand({
     gate: {
       type: 'string',
       description:
-        'Replacement gate JSON. Supply a unique "req" when naming an unnamed gate by AC number. Otherwise omit "req" or keep its existing value.',
+        'Replacement gate JSON. Use a unique "req" such as "HOOK-01" to name an unnamed gate. AC numbers are reserved. Otherwise omit "req" or keep its existing value.',
       required: true,
     },
     reason: {

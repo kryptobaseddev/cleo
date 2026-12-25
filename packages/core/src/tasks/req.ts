@@ -237,6 +237,7 @@ export async function reqAdd(
   accessor?: DataAccessor,
 ): Promise<{ task: { id: string; acceptance: AcceptanceItem[] } }> {
   const validated = validateGate(gate);
+  if (validated.req) refuseOrdinalName(validated.req);
   refuseArgsInCmd(validated, projectRoot);
   refuseUncountableMinCount(validated);
   const acc = accessor ?? (await getTaskAccessor(projectRoot));
@@ -320,7 +321,7 @@ export async function reqReplace(
   options: { reason?: string; accessor?: DataAccessor } = {},
 ): Promise<ReqReplaceResult> {
   const selector = req.trim();
-  const ordinal = /^AC([1-9]\d*)$/.exec(selector)?.[1];
+  const ordinal = /^AC([1-9]\d*)$/i.exec(selector)?.[1];
   const assign = ordinal !== undefined && gate.req !== undefined && gate.req !== selector;
   const reqId = assign ? (gate.req?.trim() ?? '') : selector;
   if (!reqId || (gate.req !== undefined && gate.req !== reqId)) {
@@ -331,6 +332,7 @@ export async function reqReplace(
       { fix: `Set "req":"${reqId}" in the gate JSON, or omit it` },
     );
   }
+  if (assign) refuseOrdinalName(reqId);
   const validated = validateGate({ ...gate, req: reqId });
   refuseArgsInCmd(validated, projectRoot);
   refuseUncountableMinCount(validated);
@@ -351,7 +353,9 @@ export async function reqReplace(
         typeof target !== 'object' ||
         target.req?.trim() ||
         named >= 0 ||
-        existing.some((item) => typeof item === 'object' && item.req === selector)
+        existing.some(
+          (item) => typeof item === 'object' && item.req?.toUpperCase() === `AC${ordinal}`,
+        )
       ) {
         // @sync-invariant none:input-shape only an unambiguous unnamed gate can acquire a REQ-ID
         throw new CleoError(
@@ -362,6 +366,16 @@ export async function reqReplace(
           },
         );
       }
+    }
+    if (index < 0 && ordinal) {
+      // @sync-invariant none:input-shape require a distinct permanent name before changing an unnamed gate
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `Naming ${selector} requires a new REQ-ID in the gate JSON`,
+        {
+          fix: `Run cleo req replace ${taskId} AC${ordinal} --gate '<json>' with a unique "req" such as "HOOK-01"`,
+        },
+      );
     }
     if (index < 0) {
       const known = existing.flatMap((item) =>
@@ -935,6 +949,16 @@ export function parseGateJson(raw: string): AcceptanceGate {
   }
 
   return validateGate(parsed);
+}
+
+// Keep existing names usable, but never let a new name hide an AC selector.
+function refuseOrdinalName(name: string): void {
+  if (/^AC\d+$/i.test(name.trim())) {
+    // @sync-invariant none:input-shape reserved names are rejected before any mutation
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `REQ-ID "${name}" is reserved for AC numbers`, {
+      fix: 'Choose a distinct REQ-ID such as "HOOK-01"',
+    });
+  }
 }
 
 /**

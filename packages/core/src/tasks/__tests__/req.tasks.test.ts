@@ -289,13 +289,71 @@ describe('typed requirement persistence', () => {
       ).toBe(true);
     });
 
-    it('refuses a selector that already names another gate', async () => {
+    it('preserves a legacy AC-shaped name but refuses an ambiguous ordinal (T15785)', async () => {
+      const { req: _req, ...old } = gate();
+      const base = await accessor.loadSingleTask('T121');
+      if (!base) throw new Error('Missing fixture task');
+      const acceptance = [...original, old, gate('AC3')];
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...base, id: 'T122', acceptance });
+        await tx.insertAcRows(buildFreshAcRows('T122', acceptance));
+      });
+      const before = await accessor.getAcRows('T122');
+      await expect(reqReplace(root, 'T122', 'ac3', gate('NEW-1'), { accessor })).rejects.toThrow();
+      expect(await accessor.getAcRows('T122')).toEqual(before);
+      expect((await reqReplace(root, 'T122', 'AC3', relative('AC3'), { accessor })).index).toBe(3);
+    });
+
+    it('keeps AC selectors reachable when naming an earlier gate (T15785)', async () => {
       const { req: _req, ...old } = gate();
       await reqAdd(root, 'T121', old, accessor);
-      await reqAdd(root, 'T121', gate('AC3'), accessor);
-      await expect(reqReplace(root, 'T121', 'AC3', gate('NEW-1'), { accessor })).rejects.toThrow(
-        /Cannot assign/,
+      await reqAdd(root, 'T121', { ...old, description: 'Independent recovery check' }, accessor);
+      const before = await accessor.getAcRows('T121');
+      for (const name of ['AC4', 'ac4', 'AC0', 'Ac03']) {
+        await expect(reqAdd(root, 'T121', gate(name), accessor)).rejects.toThrow(/reserved/);
+        await expect(reqReplace(root, 'T121', 'AC3', gate(name), { accessor })).rejects.toThrow(
+          /reserved/,
+        );
+      }
+      await expect(reqReplace(root, 'T121', 'ac3', old, { accessor })).rejects.toThrow(
+        /new REQ-ID in the gate JSON/,
       );
+      expect(await accessor.getAcRows('T121')).toEqual(before);
+      expect((await reqReplace(root, 'T121', 'ac4', gate('NEXT-4'), { accessor })).index).toBe(3);
+    });
+
+    it.each([
+      ['HOOK-1035', 'test/hook-connection.test.ts', 12],
+      ['SEAT-1036', 'test/identity-seat-epoch.test.ts', 8],
+    ] as const)('repairs the shell assignment on %s without moving AC4 (T15785)', async (req, file, minCount) => {
+      await reqAdd(root, 'T121', gate(), accessor);
+      const old = {
+        kind: 'test',
+        command: `AGENTMBX_DEV=1 node --test ${file}`,
+        expect: 'pass',
+        description: 'Verify recovery',
+      } as const;
+      await reqAdd(root, 'T121', old, accessor);
+      const before = await accessor.getAcRows('T121');
+      const repaired = {
+        ...old,
+        req,
+        command: 'node',
+        args: [
+          '--test',
+          '--test-reporter=tap',
+          '--test-concurrency=1',
+          '--test-timeout=240000',
+          '--test-force-exit',
+          file,
+        ],
+        env: { AGENTMBX_DEV: '1' },
+        minCount,
+      };
+      const out = await reqReplace(root, 'T121', 'ac4', repaired, { accessor });
+      expect(out.superseded).toEqual(old);
+      expect((await accessor.loadSingleTask('T121'))?.acceptance?.[3]).toEqual(repaired);
+      expect((await accessor.getAcRows('T121'))[3]?.uid).toBe(before[3]?.uid);
     });
 
     it('is a no-op for an identical gate', async () => {

@@ -74,6 +74,25 @@ describe('req argv routing', () => {
     );
   });
 
+  it('routes an AC selector and the new gate name separately (T15785)', async () => {
+    const gate = JSON.stringify({
+      kind: 'test',
+      command: 'node',
+      args: ['--test'],
+      req: 'HOOK-01',
+      description: 'Check recovery',
+      expect: 'pass',
+    });
+    await runCommand(reqCommand, { rawArgs: ['replace', 'T121', 'ac4', '--gate', gate] });
+    expect(dispatchFromCli).toHaveBeenCalledExactlyOnceWith(
+      'mutate',
+      'tasks',
+      'req.replace',
+      { taskId: 'T121', req: 'ac4', gate },
+      { command: 'req replace' },
+    );
+  });
+
   it('routes req move with the criterion and the target task (T14200)', async () => {
     await runCommand(reqCommand, { rawArgs: ['move', 'T121', 'AC2', '--to', 'T122'] });
     expect(dispatchFromCli).toHaveBeenCalledExactlyOnceWith(
