@@ -99,12 +99,30 @@ describe('spawn-prompt / stage-guidance skill resolution (T12646)', () => {
   it('tier-1 lead and tier-2 excerpts carry their skills, not the not-installed notice', () => {
     const lead = buildTierSkillExcerpts(1, 'lead', emptyProject);
     expect(lead).not.toContain('Skills not installed');
-    expect(lead).toContain('### ct-cleo');
     expect(lead).toContain('### ct-lead');
+    expect(lead).toContain('### ct-orchestrator (review and handoff)');
+    expect(lead).not.toContain('### ct-cleo');
 
     const orchestrator = buildTierSkillExcerpts(2, 'orchestrator', emptyProject);
     expect(orchestrator).toContain('### ct-cleo');
     expect(orchestrator).toContain('### ct-orchestrator');
+  });
+
+  it('selects complete no-hands lead sections within the shared byte budget (T15670)', () => {
+    const lead = buildTierSkillExcerpts(1, 'lead', emptyProject);
+
+    expect(Buffer.byteLength(lead, 'utf8')).toBeLessThanOrEqual(6000);
+    expect(lead).toContain('## Operational Rules');
+    expect(lead).toContain('Name your mailbox BEFORE spawn');
+    expect(lead).toContain('Parallel fanout');
+    expect(lead).toContain('Convergence over polling');
+    expect(lead).toContain(`cleo orchestrate roll-up "\${EPIC}" --wave "\${WAVE}" --json`);
+    expect(lead).toContain('#### PR review');
+    expect(lead).toContain('cleo review verdict');
+    expect(lead).toContain('## Handoff Chain Protocol');
+    expect(lead).not.toMatch(/signing broker|broker\.sock/i);
+    expect(lead).not.toContain('excerpt — full skill at');
+    expect(lead).not.toMatch(/pnpm (biome|run build)|cleo complete/);
   });
 
   it('says when it used the bundled copy', () => {

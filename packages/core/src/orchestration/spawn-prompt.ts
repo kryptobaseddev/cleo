@@ -429,8 +429,8 @@ export interface BuildSpawnPromptInput {
    * Agent role for tier-specific skill selection.
    *
    * Used by {@link buildTierSkillExcerpts} to determine which skill excerpts to
-   * embed. At tier 1 `'lead'` loads ct-cleo + ct-lead; at tier 2
-   * `'orchestrator'` loads ct-cleo + ct-orchestrator (unchanged). For other
+   * embed. At tier 1 `'lead'` selects named ct-lead + ct-orchestrator sections;
+   * at tier 2 `'orchestrator'` loads ct-cleo + ct-orchestrator (unchanged). For other
    * combinations no skill excerpts are emitted.
    *
    * Optional — defaults to `'worker'` (no skill excerpts) when absent.
@@ -574,15 +574,58 @@ function loadCleoReference(): string | null {
 }
 
 /**
+ * Extract named Markdown sections without treating headings inside code fences
+ * as section boundaries. Returns `null` when any requested heading is absent.
+ */
+function selectSkillSections(content: string, headings: string[]): string | null {
+  const lines = content.split('\n');
+  const selected: string[] = [];
+
+  for (const heading of headings) {
+    const level = heading.match(/^#+/)?.[0].length ?? 0;
+    let start = -1;
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i]?.startsWith('```')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (!inFence && lines[i] === heading) {
+        start = i;
+        break;
+      }
+    }
+    if (start < 0 || level === 0) return null;
+
+    let end = start + 1;
+    inFence = false;
+    for (; end < lines.length; end++) {
+      const line = lines[end] ?? '';
+      if (line.startsWith('```')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (!inFence && new RegExp(`^#{1,${level}} `).test(line)) break;
+    }
+    selected.push(lines.slice(start, end).join('\n').trim());
+  }
+
+  return selected.join('\n\n');
+}
+
+/**
  * Load an excerpt from a skill's SKILL.md file.
  *
- * Excerpts are trimmed to the first N characters so that tier 2 prompts do
- * not balloon. If the skill is not found (CAAMP not installed, filesystem
- * error) returns `null` and the caller omits the excerpt. A skill read from
- * the bundled `@cleocode/skills` copy because it is not installed is prefixed
- * with a notice saying so (T12646).
+ * A numeric limit retains the legacy tier-2 prefix behavior. A heading list
+ * selects complete named sections for role-specific prompts. If the skill or a
+ * requested section is not found, returns `null` and the caller omits the
+ * excerpt. A bundled fallback is identified with a notice (T12646).
  */
-function loadSkillExcerpt(skillName: string, maxChars: number, projectRoot: string): string | null {
+function loadSkillExcerpt(
+  skillName: string,
+  maxCharsOrSections: number | string[],
+  projectRoot: string,
+): string | null {
   const location = resolveSkillLocation(skillName, projectRoot);
   if (!location) return null;
   const skillFile = join(location.path, 'SKILL.md');
@@ -593,9 +636,13 @@ function loadSkillExcerpt(skillName: string, maxChars: number, projectRoot: stri
       : '';
   try {
     const content = readFileSync(skillFile, 'utf-8');
-    if (content.length <= maxChars) return `${notice}${content}`;
+    if (Array.isArray(maxCharsOrSections)) {
+      const sections = selectSkillSections(content, maxCharsOrSections);
+      return sections === null ? null : `${notice}${sections}`;
+    }
+    if (content.length <= maxCharsOrSections) return `${notice}${content}`;
     // Truncate at a newline boundary for readability.
-    const sliced = content.slice(0, maxChars);
+    const sliced = content.slice(0, maxCharsOrSections);
     const lastNewline = sliced.lastIndexOf('\n');
     return lastNewline > 0
       ? `${notice}${sliced.slice(0, lastNewline)}\n\n> [excerpt — full skill at ${skillFile}]`
@@ -1542,7 +1589,7 @@ function buildTier1InjectionPointer(): string {
  * Build tier-specific skill excerpts for spawn prompts.
  *
  * Routing:
- * - tier=1, role='lead'        → ct-cleo + ct-lead
+ * - tier=1, role='lead'        → named no-hands sections from ct-lead + ct-orchestrator
  * - tier=2, role='orchestrator' → ct-cleo + ct-orchestrator + subagent protocol block (legacy behavior)
  * - all other combinations      → empty string (no excerpts)
  *
@@ -1555,25 +1602,38 @@ function buildTier1InjectionPointer(): string {
  */
 export function buildTierSkillExcerpts(tier: number, role: string, projectRoot: string): string {
   if (tier === 1 && role === 'lead') {
-    const ctCleo = loadSkillExcerpt('ct-cleo', 6000, projectRoot);
-    const ctLead = loadSkillExcerpt('ct-lead', 6000, projectRoot);
+    const ctLead = loadSkillExcerpt(
+      'ct-lead',
+      [
+        '## Core Identity (IMMUTABLE)',
+        '## Operational Rules',
+        '### 2. Parallel Fanout (one batch)',
+        '#### Completion drain',
+      ],
+      projectRoot,
+    );
+    const ctOrchestrator = loadSkillExcerpt(
+      'ct-orchestrator',
+      ['#### PR review', '## Handoff Chain Protocol'],
+      projectRoot,
+    );
 
     const parts: string[] = ['## Skill Excerpts (tier 1 — lead)', ''];
-    if (ctCleo) {
-      parts.push('### ct-cleo (CLEO protocol guide)');
-      parts.push('');
-      parts.push(ctCleo);
-      parts.push('');
-    }
     if (ctLead) {
       parts.push('### ct-lead (phase lead orchestration)');
       parts.push('');
       parts.push(ctLead);
       parts.push('');
     }
+    if (ctOrchestrator) {
+      parts.push('### ct-orchestrator (review and handoff)');
+      parts.push('');
+      parts.push(ctOrchestrator);
+      parts.push('');
+    }
     if (parts.length === 2) {
       parts.push(
-        '> Skills not installed in this environment. Run `cleo skill install ct-cleo` and `cleo skill install ct-lead` for offline tier-1 lead prompts.',
+        '> Skills not installed in this environment. Run `cleo skill install ct-lead` and `cleo skill install ct-orchestrator` for offline tier-1 lead prompts.',
       );
     }
     return parts.join('\n');
@@ -1937,7 +1997,7 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     } else {
       embeddedSections.push(buildTier1InjectionEmbed());
     }
-    // tier-1 lead spawns get ct-cleo + ct-lead skill excerpts (T9213)
+    // Tier-1 lead spawns get role-selected ct-lead + ct-orchestrator sections (T15670).
     if (input.role === 'lead') {
       embeddedSections.push(buildTierSkillExcerpts(1, 'lead', input.projectRoot));
     }
