@@ -2616,12 +2616,10 @@ describe('project anchors beyond recent sessions', () => {
         // The next six limits are the largest visible session STOP at each
         // root size, followed by compact limits only where they differ.
         // Require every previously visible STOP, allow improvements.
-        if (process.env.LEAD_CONTINUITY_REPLAY === '1') {
-          it.each([
-            'none',
-            'primary',
-            'secondary',
-          ] as const)('preserves both kinds of STOP across 960 queue and hold sizes with %s movement', async (movement) => {
+        const replay = process.env.LEAD_CONTINUITY_REPLAY === '1';
+        it.each(['none', 'primary', 'secondary'] as const)(
+          'preserves both kinds of STOP across queue and hold sizes with %s movement',
+          async (movement) => {
             const limits = {
               listing: [
                 [6000, [4200, 4200, 2500, 1000, 1000, 0], [4200, 4200, 2500, 2500, 1000, 0]],
@@ -2668,6 +2666,16 @@ describe('project anchors beyond recent sessions', () => {
                   const [root, full, compact = full] = row;
                   for (const [i, bytes] of [0, 1500, 3000, 4000, 5000, 6000].entries()) {
                     for (const sessionBytes of [0, 1000, 2500, 4200]) {
+                      // Keep both queue sources, both boundary sizes and all
+                      // movement types in CI. The complete grid is local.
+                      if (
+                        !replay &&
+                        !(
+                          (count === 2 && kb === 0 && bytes === 6000 && sessionBytes === 1000) ||
+                          (count === 40 && kb === 3 && bytes === 4000 && sessionBytes === 2500)
+                        )
+                      )
+                        continue;
                       await checkHolds(
                         source,
                         count,
@@ -2687,9 +2695,62 @@ describe('project anchors beyond recent sessions', () => {
                 }
               }
             }
-            expect(cases).toBe(960);
-          }, 1800000);
-        }
+            expect(cases).toBe(replay ? 960 : 4);
+          },
+          replay ? 1800000 : 120000,
+        );
+
+        it.each([
+          'none',
+          'secondary',
+          'merged',
+        ] as const)('fits root and standing STOPs before an ordinary rule and saved queue (%s)', async (movement) => {
+          const { addLeadDirective } = await import('../../store/lead-directives.js');
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const repo = payload.data.repository;
+          const items = Array.from({ length: 40 }, (_, i) => ({
+            number: 430 + i,
+            head,
+            disposition: 'HOLD ' + i,
+          }));
+          const nodes = items.map(({ number, head }) => ({ number, headRefOid: head }));
+          Object.assign(repo.pullRequests, { totalCount: nodes.length, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+            await link();
+            const rootStop = 'STOP '.padEnd(6000, 'x');
+            const directive = 'STOP '.padEnd(800, 'd');
+            await addLeadDirective(root, { text: directive });
+            await addLeadDirective(root, { text: 'Rule '.padEnd(300, 'r') });
+            note('T9002', stamp + JSON.stringify({ openPRs: items, detail: long }));
+            note('T9003', rootStop);
+            await save();
+            if (movement === 'secondary') nodes[1]!.headRefOid = other;
+            if (movement === 'merged') {
+              repo.p430.state = 'MERGED';
+              nodes.shift();
+              repo.pullRequests.totalCount = nodes.length;
+            }
+            gh.mockResolvedValue(JSON.stringify(payload));
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view?.holds.map((row) => row.text)).toEqual(
+              expect.arrayContaining([directive, rootStop]),
+            );
+            expect(view?.omitted).toContainEqual({
+              section: 'savedPrQueue',
+              count: items.length,
+              read: expect.stringContaining('cleo show T9001 --recent-notes 1 --before-note 2'),
+            });
+            expect(view?.transferAuthorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+            if (movement !== 'none') expect(view?.status).toBe('unconfirmed');
+          } finally {
+            gh.mockRestore();
+          }
+        });
 
         it.each([
           ['root', 40, 5000],

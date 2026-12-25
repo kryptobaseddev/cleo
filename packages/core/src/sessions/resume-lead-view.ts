@@ -310,16 +310,17 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
 
   // A changed queue is already identified in prs.savedQueue. Keep the
   // refusal and exact hold texts before timestamps or longer recovery advice.
+  const refusal =
+    source.status !== 'unconfirmed'
+      ? guarded.reason
+      : source.checkpoint.pr?.state === 'merged'
+        ? 'Checkpoint PR merged.'
+        : source.prs.savedQueue === 'differs'
+          ? 'PR queue changed.'
+          : guarded.reason;
   if (compactReads) {
     for (const brief of ['id', 'text'] as const) {
-      const small = {
-        ...guarded,
-        brief,
-        reason:
-          source.status === 'unconfirmed' && source.prs.savedQueue === 'differs'
-            ? 'PR queue changed.'
-            : guarded.reason,
-      };
+      const small = { ...guarded, brief, reason: refusal };
       if (fits(small, limit)) return done(small, limit);
     }
   }
@@ -347,6 +348,13 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       if (Boolean(hold.rule) !== rule || size(hold) > limit) continue;
       const next = { ...kept, holds: [...kept.holds, hold] };
       if (fits(next, limit)) kept = next;
+      else if (!rule && compactReads) {
+        // A queue marker costs bytes too. Drop ordinary root previews and
+        // shorten the refusal before leaving a whole STOP off this page.
+        // Keep the queue count and its exact read even at the byte boundary.
+        const priority = { ...next, directives: false, reason: refusal };
+        if (fits(priority, limit)) kept = priority;
+      }
     }
   };
   addHolds(false);
