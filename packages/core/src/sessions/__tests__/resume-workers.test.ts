@@ -597,6 +597,26 @@ describe('T15592 local active Orca evidence', () => {
     if (!result.success || !('recheckCursor' in result.data) || !result.data.recheckCursor)
       throw new Error('missing roster cursor');
     const cursor = result.data.recheckCursor;
+    // The predecessor's contradictory liveness does not erase an absent retry.
+    const predecessor = page(row());
+    expect(await read(predecessor, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    expect(await read(predecessor)).toMatchObject({
+      data: {
+        coverage: 'partial',
+        gaps: ['released-but-active'],
+        workers: [{ dispatchId: 'ctx_one', binding: 'released-but-active' }],
+        reconciliation: {
+          retired: ['ctx_one'],
+          finished: [retired],
+          missing: [{ recordId: 'second', dispatchId: 'ctx_two' }],
+        },
+        recheckCursor: null,
+      },
+    });
+    predecessor.result.page.hasMore = true;
+    expect(await read(predecessor)).toMatchObject({
+      data: { reconciliation: { finished: [retired], missing: null } },
+    });
     // A conflict with Orca's live state does not invalidate the stored retry link.
     const releasedRetry = {
       ...retry,
@@ -736,6 +756,42 @@ describe('T15592 local active Orca evidence', () => {
     });
   });
 
+  it('preserves both current releases and never chooses a binding by record order', async () => {
+    const pair = ['first', 'second'].map((recordId) => ({
+      ...record(),
+      recordId,
+      resourceRelease: { dispatchId: 'ctx_one', releasedAt: 'then' },
+    }));
+    for (const order of [pair, pair.toReversed()]) {
+      records.mockResolvedValue(order);
+      for (const snapshot of [page(), page(row())]) {
+        expect(await read(snapshot)).toMatchObject({
+          data: {
+            coverage: 'partial',
+            gaps: expect.arrayContaining(['ambiguous-binding']),
+            reconciliation: {
+              finished: order.map(({ recordId }) => ({ recordId, status: 'released, no report' })),
+              unverifiable: ['ctx_one'],
+            },
+            recheckCursor: null,
+          },
+        });
+      }
+    }
+    for (const mixed of [
+      [pair[0], record()],
+      [record(), pair[0]],
+    ]) {
+      records.mockResolvedValue(mixed);
+      expect(await read(page(row()))).toMatchObject({
+        data: {
+          workers: [{ binding: 'ambiguous' }],
+          reconciliation: { finished: [{ recordId: 'first', status: 'released, no report' }] },
+        },
+      });
+    }
+  });
+
   it('reports a live dispatch from a lost start whose worktree is no longer linked', async () => {
     const path = '/unlinked/lost';
     const lost = record(path, 'ctx_lost', 'T200');
@@ -854,6 +910,35 @@ describe('T15592 local active Orca evidence', () => {
     }
   });
 
+  it('keeps a repeated local dispatch once without choosing a row or a task', async () => {
+    records.mockResolvedValue([record()]);
+    const cursor = cursorOf(await read(page(row())));
+    const other = row('ctx_one', '/private/elsewhere');
+    const foreign = row('ctx_foreign', '/private/elsewhere');
+    for (const snapshot of [page(row(), other), page(other, row(), foreign, foreign)]) {
+      expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+      const result = await read(snapshot);
+      expect(result).toMatchObject({
+        data: {
+          coverage: 'partial',
+          workers: [
+            { dispatchId: 'ctx_one', binding: 'ambiguous', bindingReason: 'duplicate-dispatch' },
+          ],
+          reconciliation: { new: [], unverifiable: ['ctx_one'] },
+          recheckCursor: null,
+        },
+      });
+      expect(JSON.stringify(result)).not.toMatch(/T123|ctx_foreign|elsewhere|input_accepted/);
+    }
+    records.mockResolvedValue([]);
+    expect(await read(page(other, row()))).toMatchObject({
+      data: {
+        workers: [{ dispatchId: 'ctx_one', binding: 'ambiguous' }],
+        reconciliation: { new: [], unverifiable: ['ctx_one'] },
+      },
+    });
+  });
+
   it('refuses ambiguous, duplicate and contradictory evidence', async () => {
     records.mockResolvedValue([record(), record()]);
     expect(await read(page(row()))).toMatchObject({
@@ -864,7 +949,11 @@ describe('T15592 local active Orca evidence', () => {
     const wrong = row('wrong');
     wrong.workerState = 'stopped';
     expect(await read(page(row(), row(), bad, wrong))).toMatchObject({
-      data: { coverage: 'partial', workers: [], recheckCursor: null },
+      data: {
+        coverage: 'partial',
+        workers: [{ dispatchId: 'ctx_one', binding: 'ambiguous' }],
+        recheckCursor: null,
+      },
     });
   });
 
