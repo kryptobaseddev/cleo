@@ -360,26 +360,46 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
   });
 
-  it('T15725 pages a 5 KB plain note before dropping fourteen STOP authors', async () => {
+  it('T15725 keeps a visible root and restores STOP authors after paging', async () => {
     const note = 'Ordinary update. '.padEnd(5000, 'x');
     await updateTask({ taskId: 'T1', notes: note }, root);
     const blockers = Array.from({ length: 14 }, (_, i) => ('STOP release ' + i).padEnd(86, 'x'));
     const sessionId = 'ses_20261224202800_868802';
     await captureSessionHolds(root, sessionId, { continuation: { blockers } });
+    // Never classify a free-text note as expendable. If its text fits alongside
+    // the STOPs, keep it and the cursor. The ledger retains the full provenance.
+    const visible = await readResumeLead(root, false);
+    expect(visible.roots[0]?.note).toContain(note);
+    expect(visible.recheckCursor).toMatch(/^lead\./);
+    expect(visible.directives?.current.map((row) => row.text)).toEqual(blockers);
+    expect(Buffer.byteLength(JSON.stringify(visible))).toBeLessThanOrEqual(8192);
+    const ledger = await listLeadDirectives(root);
+    expect(ledger.map((row) => row.text)).toEqual(blockers);
+    expect(ledger.every((row) => row.sessionId === sessionId && row.createdAt)).toBe(true);
+    // A longer root cannot fit even with text-only directives.
+    await updateTask({ taskId: 'T1', notes: note.padEnd(6000, 'x') }, root);
     const board = await readResumeLead(root, false);
     const rows = board.directives!.current;
     expect(rows.map((row) => row.text)).toEqual(blockers);
     expect(rows.every((row) => row.sessionId === sessionId && row.createdAt)).toBe(true);
-    expect(board.roots[0]).toMatchObject({ id: 'T1', withheld: true, beforeNote: 1 });
+    expect(board.roots[0]).toMatchObject({ id: 'T1', withheld: true, beforeNote: 2 });
+    expect(board.recheckCursor).toBeNull();
     expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
   });
 
   it('T15716 sheds only the oldest board timestamps when space is tight', async () => {
     const blockers = Array.from({ length: 28 }, (_, i) => ('STOP release ' + i).padEnd(86, 'x'));
     await captureSessionHolds(root, 'ses_20261224202800_868802', { continuation: { blockers } });
+    const initial = await readResumeLead(root, false);
+    expect(initial.directives?.current.filter((row) => row.createdAt)).toHaveLength(28);
+    // The lean projection now fits all 28 dates. Cross the actual boundary.
+    const extra = Array.from({ length: 3 }, (_, i) => ('STOP later ' + i).padEnd(86, 'x'));
+    await captureSessionHolds(root, 'ses_20261224202800_868803', {
+      continuation: { blockers: extra },
+    });
     const board = await readResumeLead(root, false);
     const rows = board.directives!.current;
-    expect(rows.map((row) => row.text)).toEqual(blockers);
+    expect(rows.map((row) => row.text)).toEqual([...blockers, ...extra]);
     const dated = rows.filter((row) => row.createdAt);
     expect(dated.length).toBeGreaterThan(0);
     expect(dated.length).toBeLessThan(rows.length);
