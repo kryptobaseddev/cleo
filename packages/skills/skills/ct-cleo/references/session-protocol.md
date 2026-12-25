@@ -77,9 +77,16 @@ STOP or HOLD is out of sight, `handoffState` (or `status` in `cleo resume`) is n
 `checked` but `partial`, and there is no cursor. A `STOP` or `HOLD`
 line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
 
-A hold from a session that ended before directives existed is found by a scan of the newest
-50 ended sessions. When more exist, the lead board gives their count (`unscannedSessions`)
-and the command that reads on (`sessionHoldsIncomplete`).
+To find holds that predate the directive ledger, the lead board walks a partial index of
+ended sessions, newest first. Each batch starts after the previous end time and session ID.
+It checks handoffs and debriefs, skips harmless matches and already recorded instructions,
+and stops after 51 unresolved matches or the end of the index. It can show up to 50.
+Follow `sessionHoldsIncomplete` before acting. `unscannedSessions` counts older sessions
+with handoff data beyond the page boundary. Some may contain no hold.
+
+Memory use for the walk stays bounded to a batch plus the results. Source reads can grow
+linearly with the number of candidates. The T15726 review measured 43 ms for 5,000 false
+positives on its local fixture. A missing or incompatible index prevents cursor reuse.
 
 ### STOP (nothing required)
 

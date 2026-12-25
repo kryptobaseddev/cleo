@@ -1726,7 +1726,15 @@ describe('project anchors beyond recent sessions', () => {
         note: 'STOP: oldest',
       });
       const db = getNativeTasksDb(root)!;
-      db.exec('BEGIN; DROP INDEX idx_tasks_sessions_hold_candidates');
+      // An outer transaction would itself break the read snapshot, so a
+      // missing index could appear to be handled even without the DROP.
+      const create = db
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_tasks_sessions_hold_candidates'",
+        )
+        .get()?.['sql'];
+      if (typeof create !== 'string') throw new Error('Missing candidate index in fixture');
+      db.exec('DROP INDEX idx_tasks_sessions_hold_candidates');
       try {
         const incomplete = {
           recentSessionHolds: 'cleo session board --lead --cursor holds.first',
@@ -1739,7 +1747,8 @@ describe('project anchors beyond recent sessions', () => {
         );
         expect(await read()).toMatchObject(incomplete);
       } finally {
-        db.exec('ROLLBACK');
+        db.exec('DROP INDEX IF EXISTS idx_tasks_sessions_hold_candidates');
+        db.exec(create);
       }
       expect(await read()).toMatchObject({ recheckCursor: null, sessionHoldsIncomplete: cmd });
     });
