@@ -156,6 +156,8 @@ export interface TaskV1RpcAdapterOptions {
   ownerId?: string;
   /** Pending heartbeat age after which an unapplied operation may be finalized as not applied. */
   ownerStaleAfterMs?: number;
+  /** Report every authenticated result to its task group, including durable replay results. */
+  reportResult?: (result: TaskV1ResultMessage) => Promise<void>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -860,7 +862,11 @@ export function createTaskV1RpcAdapter(options: TaskV1RpcAdapterOptions): TaskV1
   return {
     ...adapter,
     handle(input) {
-      return withCleoRpcWriteQueue(handler, () => adapter.handle(input));
+      return withCleoRpcWriteQueue(handler, async () => {
+        const result = await adapter.handle(input);
+        if (result) await options.reportResult?.(result);
+        return result;
+      });
     },
   };
 }
