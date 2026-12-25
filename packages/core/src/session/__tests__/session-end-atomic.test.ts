@@ -7,6 +7,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MbxRunner } from '../../orchestrate/agentmbx.js';
+import { type MbxRpcClient, MbxRpcTransportError } from '../../orchestrate/agentmbx-rpc.js';
 
 const fault = vi.hoisted(() => ({
   decisions: null as Error | null,
@@ -17,6 +18,7 @@ const fault = vi.hoisted(() => ({
   /** Project id the office lookup returns; null means no office. */
   project: null as string | null,
   mbx: null as MbxRunner | null,
+  rpc: null as MbxRpcClient | null,
 }));
 
 vi.mock('../../sessions/decisions.js', async (original) => {
@@ -57,7 +59,7 @@ vi.mock('../../orchestrate/agentmbx.js', async (original) => {
   return {
     ...real,
     createAgentMbxClient: () =>
-      fault.mbx ? real.createAgentMbxClient(fault.mbx, null) : real.createAgentMbxClient(),
+      fault.mbx ? real.createAgentMbxClient(fault.mbx, fault.rpc) : real.createAgentMbxClient(),
   };
 });
 
@@ -87,6 +89,7 @@ const RECEIPT = {
   target: { cli: 'claude', session_id: HARNESS, agent: MAILBOX },
   result: { agent: MAILBOX, released: true, detached: true },
 };
+const PENDING_RELEASE = { ...RECEIPT, status: 'pending', result: undefined };
 
 /**
  * A fake `agentmbx` holding {@link MAILBOX} for one provider session.
@@ -173,6 +176,7 @@ beforeEach(async () => {
     seat: false,
     project: null,
     mbx: null,
+    rpc: null,
   });
   root = allocateScratch({ owner: 'session.end', purpose: 'atomic' });
   mkdirSync(join(root, '.cleo'));
@@ -312,7 +316,14 @@ describe('session end (T15648)', () => {
       () => exec('DROP TRIGGER probe'),
     ],
     ['save.verify', () => (fault.readBack = 1), () => (fault.readBack = 0)],
-    ['mail.release', () => void agentmbx({ answer: {}, frees: false }), () => void agentmbx()],
+    [
+      'mail.release',
+      () => void agentmbx({ answer: PENDING_RELEASE, frees: false }),
+      () => {
+        // The original request completed while the end was interrupted.
+        agentmbx().held = false;
+      },
+    ],
     ['seat.release', () => (fault.seat = true), () => (fault.seat = false)],
     [
       'commit',
@@ -549,6 +560,63 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toHaveLength(1);
   });
 
+  it.each([
+    'pending',
+    'lost',
+    'malformed',
+    'wrong mailbox',
+  ])('does not reissue an uncertain RPC release on session end (%s)', async (mode) => {
+    const box = agentmbx({ frees: false });
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    box.receipt =
+      mode === 'wrong mailbox'
+        ? { ...RECEIPT, status: 'failed', target: { ...RECEIPT.target, agent: 'another' } }
+        : { ...RECEIPT, status: 'pending', result: undefined };
+    const lookups: string[] = [];
+    fault.mbx = async (args) => {
+      if (args[1] === 'result') lookups.push(args[2]!);
+      return runner(args);
+    };
+    let releases = 0;
+    fault.rpc = {
+      capabilities: async () => ({
+        agentmbx: '0.5.108',
+        rpc: [1],
+        rpcRevision: 1,
+        verbs: ['identity.release'],
+      }),
+      async call() {
+        releases++;
+        if (mode === 'lost') throw new MbxRpcTransportError('lost response', true);
+        const id = mode === 'malformed' ? '--all' : RECEIPT.id;
+        return {
+          ok: false,
+          code: 'IDENTITY_PENDING',
+          outcome: 'unknown',
+          message: `identity request ${id} is still pending; do not resubmit`,
+          fix: `agentmbx identity result ${id} --json`,
+        };
+      },
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(await sessionEnd(root)).toMatchObject({
+      ...refused,
+      error: { ...refused.error, details: { mailbox: { state: 'unresolved' } } },
+    });
+    expect(await status()).toBe('active');
+    const identifiable = mode === 'pending' || mode === 'wrong mailbox';
+    expect(lookups).toEqual(identifiable ? [RECEIPT.id] : []);
+    if (mode === 'pending') {
+      box.receipt = RECEIPT;
+      box.held = false;
+      expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
+      expect(lookups).toEqual([RECEIPT.id, RECEIPT.id]);
+    }
+    expect(releases).toBe(1);
+    expect(box.released).toEqual([]);
+  });
+
   it.each<[proof: string, receipt: unknown]>([
     ['empty', {}],
     ['not JSON', 'locked'],
@@ -601,8 +669,11 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toHaveLength(1);
   });
 
-  it('says that nothing can be looked up when AgentMBX returned no receipt id', async () => {
-    const box = agentmbx({ answer: '', frees: true });
+  it.each([
+    { answer: '', frees: true },
+    { answer: {}, frees: false },
+  ])('keeps an end without a receipt id unresolved even on retry (frees=$frees)', async (input) => {
+    const box = agentmbx(input);
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(await sessionEnd(root)).toMatchObject({
       ...refused,
@@ -700,13 +771,13 @@ describe('session end mailbox (T15648)', () => {
     };
     claim();
     const epoch = seat().epoch;
-    agentmbx({ answer: {}, frees: false });
+    agentmbx({ answer: PENDING_RELEASE, frees: false });
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(seat()).toMatchObject({ holder: 'lead', epoch });
 
     office.releaseOffice(db, { scope, agent: 'lead' });
     claim();
-    agentmbx();
+    agentmbx().held = false;
     expect(await sessionEnd(root)).toMatchObject({
       success: false,
       error: {

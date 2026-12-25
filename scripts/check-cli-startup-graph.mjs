@@ -111,12 +111,14 @@ const OUTPUT_CONTRACTS = /\/core\/dist\/dispatch\/contracts\/output-contracts\.j
 const DRIZZLE_ESM_DRIVER = /\/drizzle-orm\/node-sqlite\/driver\.js$/;
 /** Any file of drizzle's CommonJS build: the store falls back to it only when require(esm) fails. */
 const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
-/**
- * A second YAML parser beside core's `yaml`: js-yaml, or gray-matter (which
+/** A second YAML parser beside core's `yaml`: js-yaml, or gray-matter (which
  * bundles js-yaml 3). `docs fetch` loaded all three through the CAAMP skill
  * library until T15077.
  */
 const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
+/** Lead handoff / crash-checkpoint modules plain `update --note` must never load (T15739). */
+const RESUME_LEAD = /\/core\/dist\/sessions\/resume-lead\.js$/;
+const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
 
 /**
  * @typedef {object} Probe
@@ -380,6 +382,23 @@ export const PROBES = Object.freeze([
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
     maxModules: 860,
+    maxRssMb: 240,
+  },
+  {
+    // T15739: a plain `cleo update --note` (even on a task with typed
+    // leadHandoff history, prose mentioning "leadHandoff", and
+    // CLEO_AGENT_ROLE=lead) must load neither resume-lead / lead-checkpoint
+    // (isHandoffNote and newestLeadHandoff live in leaf sessions/handoff-note.js)
+    // nor the CORE barrel via task-v1-projection.
+    name: 'update-note',
+    args: ['update', 'T600001', '--note', 'probe note mentioning "leadHandoff"'],
+    env: { CLEO_AGENT_ROLE: 'lead' },
+    needsProject: true,
+    seedLeadHandoff: true,
+    ownSession: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS, RESUME_LEAD, LEAD_CHECKPOINT],
+    expectExit: 0,
+    maxModules: 980,
     maxRssMb: 240,
   },
   {

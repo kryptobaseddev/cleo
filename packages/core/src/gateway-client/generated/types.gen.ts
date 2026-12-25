@@ -253,7 +253,7 @@ export type QueryTasksShowData = {
          */
         recentNotes?: number;
         /**
-         * With recentNotes, pass notePage.nextBeforeNote to read the preceding page.
+         * With recentNotes, use notePage.nextBeforeNote for older notes. For later updates, follow notePage.newer.params until absent.
          */
         beforeNote?: number;
     };
@@ -321,6 +321,17 @@ export type QueryTasksShowResponses = {
                     items: Array<string>;
                     total: number;
                     nextBeforeNote: number | null;
+                    /**
+                     * Later notes and the next tasks.show read in storage order.
+                     */
+                    newer?: {
+                        count: number;
+                        params: {
+                            taskId: string;
+                            recentNotes: number;
+                            beforeNote: number;
+                        };
+                    };
                 };
                 labels?: Array<unknown>;
                 /**
@@ -2041,6 +2052,10 @@ export type QuerySessionBoardData = {
          * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.
          */
         lead?: boolean;
+        /**
+         * Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.
+         */
+        crashCheckpoint?: boolean;
         /**
          * What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.
          */

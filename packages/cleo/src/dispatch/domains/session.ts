@@ -227,6 +227,7 @@ async function sessionBoardOp(
   if (params.workers) {
     if (
       params.lead ||
+      params.crashCheckpoint ||
       params.jobs ||
       params.compact ||
       state !== undefined ||
@@ -236,9 +237,14 @@ async function sessionBoardOp(
       prs ||
       mbx
     )
-      return invalid('Use workers alone or with its recheck cursor');
-    if (cursor !== undefined && !/^workers\.[A-Za-z0-9_-]{43}$/.test(cursor))
-      return invalid('Pass recheckCursor from the retained worker list or omit cursor');
+      return invalid('Use workers alone or with its recheck, retry review or release page cursor');
+    if (
+      cursor !== undefined &&
+      !/^(?:workers|ack-retries|releases\.[1-9]\d{0,14})\.[A-Za-z0-9_-]{43}$/.test(cursor)
+    )
+      return invalid(
+        'Pass a worker recheck cursor or a cursor from reviewRetries or finishedOmitted',
+      );
     const [{ readResumeWorkers }, { OrcaExecutionBackend }] = await Promise.all([
       import('@cleocode/core/sessions/resume-workers.js'),
       import('@cleocode/adapters/orca-execution'),

@@ -866,10 +866,38 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ) {
-  const { board, saved, wait } = await readLeadWithWait(projectRoot, mbx, prs, compact, refresh);
+  const { board, live, saved, wait } = await readLeadWithWait(
+    projectRoot,
+    mbx,
+    prs,
+    compact,
+    refresh,
+  );
   const ceiling = leadByteLimit(
     board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
   );
+  const limit = ceiling - 144;
+  const explain = async <
+    T extends Pick<typeof board, 'handoff' | 'prCheck' | 'roots' | 'continuation'>,
+  >(
+    page: T,
+  ) => {
+    if (page.handoff.success || !live || page.prCheck.state !== 'live') return page;
+    const first = page.roots[0];
+    const note = first?.history?.historicalCheckpoint ?? first?.note;
+    if (!note || first?.id !== page.continuation) return page;
+    const { parseLeadCheckpointNote, leadPrMismatch } = await import('./resume-lead.js');
+    const action = parseLeadCheckpointNote(note)?.leadHandoff;
+    if (!action || action.sourceTaskIds[0] !== page.continuation) return page;
+    const hint = leadPrMismatch(action, live.nodes);
+    if (!hint) return page;
+    const { error } = page.handoff;
+    const expanded = {
+      ...page,
+      handoff: { ...page.handoff, error: { ...error, message: error.message + ' ' + hint } },
+    };
+    return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
+  };
   if (saved) {
     const { recovery, ...age } = saved;
     let checkpointAge: ResumeLeadCheckpointAge = saved;
@@ -886,13 +914,12 @@ export async function readResumeLead(
       if (shownAt) checkpointAge = { ...age, recovery: { ...recovery, intent: { shownAt } } };
     }
     // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
-    const limit = ceiling - 144;
     const pointer = { ...age, recovery: { read: recovery.read } };
     // A held action is never followed, so the preview does not repeat it.
     const held = board.handoffState === 'held' || board.handoffState === 'partial';
     for (const entry of held ? [pointer] : [checkpointAge, pointer]) {
       const placed = { ...board, checkpointAge: entry };
-      if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return placed;
+      if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return explain(placed);
     }
   }
   // Start from the exact board without the wait. Never reflow a root or a
@@ -903,20 +930,22 @@ export async function readResumeLead(
   const plain = wait.state === 'unknown' && !('reason' in wait);
   const floor = plain ? board : { ...board, recheckCursor: null };
   const pointer = { ...floor, ownerWait: unknownWait };
-  return fitLeadAddition(
-    floor,
-    ceiling,
-    withWait,
-    { ...withWait, guidance: undefined },
-    { ...floor, ownerWait: wait, guidance: undefined },
-    pointer,
-    { ...pointer, guidance: undefined },
-    {
-      ...pointer,
-      guidance: undefined,
-      next: board.next === 'cleo session board' ? undefined : board.next,
-      mcp: undefined,
-    },
+  return explain(
+    fitLeadAddition(
+      floor,
+      ceiling,
+      withWait,
+      { ...withWait, guidance: undefined },
+      { ...floor, ownerWait: wait, guidance: undefined },
+      pointer,
+      { ...pointer, guidance: undefined },
+      {
+        ...pointer,
+        guidance: undefined,
+        next: board.next === 'cleo session board' ? undefined : board.next,
+        mcp: undefined,
+      },
+    ),
   );
 }
 
@@ -2235,7 +2264,7 @@ async function leadResumeView(
   const { continuation, prCheck, handoff } = board;
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
-  const [{ fitLeadView, notesRead }, { isoOf, noteIntent }, { newestLeadHandoff }] =
+  const [{ fitLeadView, notesRead }, { isoOf, noteIntent }, { newestLeadHandoff, leadPrMismatch }] =
     await Promise.all([
       import('./resume-lead-view.js'),
       import('./resume-intent.js'),
@@ -2473,6 +2502,28 @@ async function leadResumeView(
       board: notice ? 'cleo session board' : 'cleo resume --board',
     },
   };
+  const explain = (view: ResumeLeadView): ResumeLeadView => {
+    // Match the passive board without changing which evidence fits the lead's first read.
+    if (
+      !handoff.success &&
+      view.statusReason &&
+      !view.clipped &&
+      live &&
+      prCheck.state === 'live'
+    ) {
+      const hint = leadPrMismatch(saved, live.nodes);
+      if (hint) {
+        const { budget, ...body } = view;
+        body.statusReason += ' ' + hint;
+        const expanded = {
+          ...body,
+          budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(body)) },
+        };
+        if (Buffer.byteLength(JSON.stringify(expanded)) <= budget.limitBytes) return expanded;
+      }
+    }
+    return view;
+  };
   const floor = fitLeadView(source);
   // The no-wait view decides which holds, directives, and tasks are shown.
   // Recount the exact UTF-8 bytes including any cursor change. Do not spend
@@ -2518,13 +2569,13 @@ async function leadResumeView(
       view.blockers.every((row, i) => alternate.blockers[i] === row) &&
       view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
     )
-      return alternate;
+      return explain(alternate);
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return {
+  return explain({
     ...fitted,
     budget: { bytes, limitBytes: budget.limitBytes },
-  };
+  });
 }
 
 /**

@@ -324,7 +324,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'beforeNote',
         type: 'number',
         required: false,
-        description: 'With recentNotes, pass notePage.nextBeforeNote to read the preceding page.',
+        description:
+          'With recentNotes, use notePage.nextBeforeNote for older notes. For later updates, follow notePage.newer.params until absent.',
         cli: { flag: 'before-note' },
       },
     ] satisfies ParamDef[],
@@ -1276,6 +1277,13 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.',
+      },
+      {
+        name: 'crashCheckpoint',
+        type: 'boolean',
+        required: false,
+        description:
+          'Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.',
       },
       {
         name: 'resume',
