@@ -312,7 +312,9 @@ describe('T15592 local active Orca evidence', () => {
     expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
     expect(await read(snapshot)).toMatchObject({
       data: {
-        coverage: 'complete, 1 without report',
+        coverage: 'partial',
+        gaps: ['prior-runtime-unreleased'],
+        recheckCursor: null,
         workers: [],
         reconciliation: {
           new: [],
@@ -322,6 +324,28 @@ describe('T15592 local active Orca evidence', () => {
         },
       },
     });
+  });
+
+  it('never reuses a roster hiding an earlier runtime assignment, even after retirement', async () => {
+    const old = record();
+    old.execution.context.runtimeId = 'prior-runtime';
+    const snapshot = page();
+    const cursor = cursorOf(await read(snapshot));
+    for (const saved of [old, { ...old, retiredAt: 'then' }]) {
+      records.mockResolvedValue([saved]);
+      expect(await read(snapshot, cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+      expect(await read(snapshot)).toMatchObject({
+        data: {
+          coverage: 'partial',
+          gaps: ['prior-runtime-unreleased'],
+          reconciliation: { missing: [], unverifiable: ['ctx_one'] },
+          recheckCursor: null,
+        },
+      });
+    }
+    const event = { ...old.execution, runtimeId: 'prior-runtime', outcome: 'succeeded' };
+    records.mockResolvedValue([{ ...old, retiredAt: 'then', report: { event } }]);
+    expect(cursorOf(await read(snapshot))).toBe(cursor);
   });
 
   it('rechecks the last report without exposing prose or borrowing another dispatch’s report', async () => {
@@ -504,19 +528,54 @@ describe('T15592 local active Orca evidence', () => {
       },
     });
     expect(JSON.stringify(result)).not.toMatch(/private|finishedOmitted/);
-    const cursor = cursorOf(result);
-    records.mockResolvedValue(Array.from({ length: 12 }, (_, i) => released(i)));
+    const saved = Array.from({ length: 22 }, (_, i) => released(i));
+    records.mockResolvedValue(saved.slice(0, 10));
+    const cursor = cursorOf(await read(page()));
+    records.mockResolvedValue(saved);
     expect(await read(page(), cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
-    expect(await read(page())).toMatchObject({
+    const first = await read(page());
+    expect(first).toMatchObject({
       data: {
-        coverage: 'complete',
+        coverage: 'partial',
+        gaps: ['releases-omitted'],
+        recheckCursor: null,
         reconciliation: {
-          finished: Array.from({ length: 10 }, (_, i) => finished(11 - i)),
-          finishedOmitted: { count: 2, command: 'cleo orchestrate status --field /data/workers' },
+          finished: Array.from({ length: 10 }, (_, i) => finished(21 - i)),
+          finishedOmitted: { count: 12 },
           missing: [],
         },
       },
     });
+    function next(result: Awaited<ReturnType<typeof read>>) {
+      const match = /cleo session board --workers --cursor (releases\.\d+\.[\w-]{43})"/.exec(
+        JSON.stringify(result),
+      );
+      if (!match) throw Error('Expected a passive release page command');
+      return match[1];
+    }
+    const token = next(first);
+    records.mockResolvedValue([...saved].reverse());
+    const second = await read(page(), token);
+    expect(second).toMatchObject({
+      data: {
+        section: 'released',
+        coverage: 'partial',
+        recheckCursor: null,
+        finished: Array.from({ length: 10 }, (_, i) => finished(11 - i)),
+        finishedOmitted: { count: 2 },
+      },
+    });
+    const last = await read(page(), next(second));
+    expect(last).toMatchObject({
+      data: { section: 'released', finished: [finished(1), finished(0)], recheckCursor: null },
+    });
+    expect(JSON.stringify(last)).not.toMatch(/private|finishedOmitted|unchanged/);
+    const stale = { error: { code: 'E_CURSOR_STALE' } };
+    expect(await read(page(), token.replace('.10.', '.20.'))).toMatchObject(stale);
+    expect(await read('orca-timeout', token)).toMatchObject(stale);
+    // Even a change outside the first two pages invalidates the continuation.
+    records.mockResolvedValue(saved.slice(1));
+    expect(await read(page(), token)).toMatchObject(stale);
   });
 
   it('never hides a released worker without a report or calls that coverage complete', async () => {

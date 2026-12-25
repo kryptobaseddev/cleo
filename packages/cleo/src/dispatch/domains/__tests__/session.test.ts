@@ -13,6 +13,37 @@ import { closeAllDatabases, getNativeTasksDb } from '@cleocode/core/store/sqlite
 import { expect, it, vi } from 'vitest';
 import { SessionHandler } from '../session.js';
 
+it('accepts a release page on the shared worker board and refuses to replay it offline', async () => {
+  const { OrcaExecutionBackend } = await import('@cleocode/adapters/orca-execution');
+  const probe = vi
+    .spyOn(OrcaExecutionBackend.prototype, 'activeWorkers')
+    .mockResolvedValue('orca-timeout');
+  try {
+    const board = new SessionHandler();
+    const digest = 'a'.repeat(43);
+    expect(await board.query('board', { workers: true, crashCheckpoint: true })).toMatchObject({
+      success: false,
+      error: { code: 'E_VALIDATION' },
+    });
+    for (const cursor of ['releases.0.' + digest, 'releases.10.short', 'releases.-1.' + digest]) {
+      expect(await board.query('board', { workers: true, cursor })).toMatchObject({
+        success: false,
+        error: { code: 'E_VALIDATION' },
+      });
+    }
+    expect(probe).not.toHaveBeenCalled();
+    expect(
+      await board.query('board', { workers: true, cursor: 'releases.10.' + digest }),
+    ).toMatchObject({
+      success: false,
+      error: { code: 'E_CURSOR_STALE' },
+    });
+    expect(probe).toHaveBeenCalledTimes(1);
+  } finally {
+    probe.mockRestore();
+  }
+});
+
 it('dispatch and the session reader honor an explicit session without changing the caller', async () => {
   const root = allocateScratch({ owner: 'session.status', purpose: 'dispatch' });
   try {
