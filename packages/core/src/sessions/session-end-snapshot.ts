@@ -262,6 +262,24 @@ function logReused(
   }
 }
 
+/** An unreadable generation rules out reuse, but must not skip the snapshot or daily prune. */
+async function sessionEndGeneration(projectRoot: string): Promise<number | null> {
+  try {
+    const { readProjectSnapshotGeneration } = await import('../store/sqlite-backup.js');
+    return await readProjectSnapshotGeneration(projectRoot);
+  } catch {
+    return null;
+  }
+}
+
+/** Snapshot reuse does not reset the hourly global backup or daily audit prune intervals. */
+async function runSessionEndMaintenance(projectRoot: string): Promise<void> {
+  const { autoGlobalBackup } = await import('../system/backup.js');
+  await autoGlobalBackup();
+  const { autoPruneAuditLog } = await import('../audit-prune.js');
+  await autoPruneAuditLog(projectRoot);
+}
+
 /**
  * Take the session-end snapshot in THIS process through the gate's
  * `required` mode. Used by the detached worker and by the inline fallback.
@@ -292,8 +310,7 @@ export async function snapshotAfterSessionEnd(
     if (checkCooldown) {
       const cooldownMs = resolveSessionEndCooldownMs(projectRoot, opts.cooldownMs);
       const backupDir = join(resolveStoreCleoDir(projectRoot), 'backups', 'sqlite');
-      const { readProjectSnapshotGeneration } = await import('../store/sqlite-backup.js');
-      const generation = await readProjectSnapshotGeneration(projectRoot);
+      const generation = await sessionEndGeneration(projectRoot);
       const recent = findRecentVerifiedSnapshot(backupDir, cooldownMs, nowMs, generation);
       if (recent !== null) {
         logReused(projectRoot, recent, cooldownMs, nowMs);
@@ -323,13 +340,7 @@ export async function snapshotAfterSessionEnd(
       const miss = describeSnapshotMiss(result);
       if (miss) log.warn({ projectRoot, cause: miss }, 'Session-end snapshot not taken');
     }
-    // T13245: the global store (global brain, nexus, agent registry) had no
-    // backup at all; it gets an hourly-debounced one here.
-    const { autoGlobalBackup } = await import('../system/backup.js');
-    await autoGlobalBackup();
-    // T13828: the audit retention prune, at most once a day per project.
-    const { autoPruneAuditLog } = await import('../audit-prune.js');
-    await autoPruneAuditLog(projectRoot);
+    await runSessionEndMaintenance(projectRoot);
     return result;
   } catch (err) {
     log.warn({ err, projectRoot }, 'Session-end snapshot failed');
@@ -651,13 +662,7 @@ export async function requestSessionEndSnapshot(
     log.warn({ err, projectRoot: sessionRoot }, 'Session-end snapshot skipped: project root gone');
     return { mode: 'inline', seenGeneration: null, result: null };
   }
-  let seenGeneration: number | null = null;
-  try {
-    const { readProjectSnapshotGeneration } = await import('../store/sqlite-backup.js');
-    seenGeneration = await readProjectSnapshotGeneration(projectRoot);
-  } catch {
-    // Unknown generation: an inline snapshot is then never considered covered.
-  }
+  const seenGeneration = await sessionEndGeneration(projectRoot);
 
   // T15784 AC3: repeated session ends within the short cooldown window reuse
   // the recent verified snapshot instead of spawning another multi-GB copy.
@@ -668,6 +673,7 @@ export async function requestSessionEndSnapshot(
     const recent = findRecentVerifiedSnapshot(backupDir, cooldownMs, nowMs, seenGeneration);
     if (recent !== null) {
       logReused(projectRoot, recent, cooldownMs, nowMs);
+      await runSessionEndMaintenance(projectRoot);
       return {
         mode: 'reused',
         seenGeneration,

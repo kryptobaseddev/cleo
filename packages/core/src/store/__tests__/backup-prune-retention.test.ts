@@ -671,6 +671,23 @@ describe('T15784 AC3 — repeated session ends within a short window reuse/skip 
     }
   });
 
+  it('still attempts the required snapshot and daily prune if the cooldown generation read fails', async () => {
+    rmSync(join(cleoDir, 'cleo.db'));
+    const { getDb } = await import('../sqlite.js');
+    await getDb(root);
+    const backup = await import('../sqlite-backup.js');
+    const { AUTO_AUDIT_PRUNE_STAMP } = await import('../../audit-prune.js');
+    const generation = vi.spyOn(backup, 'readProjectSnapshotGeneration');
+    try {
+      generation.mockRejectedValueOnce(new Error('generation unavailable'));
+      const result = await snapshotAfterSessionEnd(root);
+      expect(result?.snapshotted).toContain('tasks');
+      expect(existsSync(join(cleoDir, 'logs', AUTO_AUDIT_PRUNE_STAMP))).toBe(true);
+    } finally {
+      generation.mockRestore();
+    }
+  });
+
   it('backs up SQL writes made 25 minutes inside the cooldown even when the gate generation is unchanged', async () => {
     rmSync(join(cleoDir, 'cleo.db'));
     const { getDb } = await import('../sqlite.js');
@@ -714,11 +731,17 @@ describe('T15784 AC3 — repeated session ends within a short window reuse/skip 
     expect(afterFirst).toHaveLength(1);
     const firstSnapName = afterFirst[0] ?? '';
 
+    // Make the daily prune due again without changing the snapshot's source database.
+    const { AUTO_AUDIT_PRUNE_STAMP } = await import('../../audit-prune.js');
+    const pruneStamp = join(cleoDir, 'logs', AUTO_AUDIT_PRUNE_STAMP);
+    rmSync(pruneStamp);
+
     // Repeated session ends within the short window (e.g. 5 minutes later,
     // default cooldown 30 min) MUST reuse/skip instead of writing more copies.
     const fiveMinLater = Date.now() + 5 * 60_000;
     const second = await requestSessionEndSnapshot(root, { now: () => fiveMinLater });
     expect(second.mode).toBe('reused');
+    expect(existsSync(pruneStamp)).toBe(true);
     expect(
       findRecentVerifiedSnapshot(
         backupDir,
