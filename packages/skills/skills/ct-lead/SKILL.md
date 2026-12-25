@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.19.0
+  version: 1.20.0
   tier: core
   install: harness
   covers:
@@ -68,8 +68,9 @@ names a read for it that changes nothing (`--cursor tasks`, `--cursor workers`).
 Register harness work with `cleo session job add`. Record its kind, owner,
 task or PR target, local PID or external ID, and a secret-free restart command.
 On `cleo resume`, review `harnessJobs` and check `cleo session job list` for
-omissions or holds. Verify the target and owner before manually re-arming
-a gone job. Check unknown jobs at the source to avoid duplicate workers.
+omissions or holds. For `gone` and `died-with-host` jobs, verify `needsRearm`,
+the target and the owner before manually re-arming. Check unknown jobs at
+the source to avoid duplicate workers.
 
 Orca lead admission records the verified owner terminal and guarded shell PID
 before releasing the first turn. The shell must be Orca's reported process or

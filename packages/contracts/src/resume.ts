@@ -829,6 +829,7 @@ export interface ResumeLeadJob {
   id?: string;
   host?: string;
   remoteId?: string;
+  /** True for unheld `gone` and `died-with-host` jobs. */
   needsRearm?: boolean;
   /** Redacted. Never run it when `rearmBytes` is set. */
   rearmCommand?: string;
@@ -984,7 +985,7 @@ export interface ResumeLeadView {
     failed: number;
   };
   /**
-   * Jobs registered against a task or PR (T15643): gone, then unknown, then live. Rows go
+   * Jobs registered against a task or PR (T15643) follow the order in {@link ResumeHarnessJobs}. Rows go
    * after holds, blockers, directives, tasks and a PR head list that fits whole. When that
    * list does not fit, jobs go first and the heads they displace are counted in `omitted`,
    * as are jobs without room.
@@ -1390,14 +1391,17 @@ export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
   };
 }
 
-/** Targeted registrations, gone first then newest first within each group. Commands are inert operator guidance. */
+/**
+ * Targeted jobs appear in groups of `died-with-host`, `gone`, `unknown`, then `live`,
+ * newest first within each group. Commands are inert operator guidance.
+ */
 export interface ResumeHarnessJobs {
   /** An unreadable registry cannot establish that there is no work to recover. */
   available: boolean;
   /** Complete rows only. A held job never includes a re-arm command. */
   items: Array<
     Pick<SessionBackgroundJobStatus, 'id' | 'kind' | 'owner' | 'target' | 'remoteId' | 'host'> & {
-      status: 'live' | 'gone' | 'died-with-host' | 'unknown';
+      status: ResumeLeadJob['status'];
       needsRearm: boolean;
       rearmCommand?: string;
       holdReason?: string;
