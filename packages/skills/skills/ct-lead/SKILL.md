@@ -11,7 +11,7 @@ metadata:
     - packages/core/src/orchestrate/lead.ts
     - packages/adapters/src/providers/claude-code/lead-session.ts
     - packages/adapters/src/providers/claude-sdk/spawn.ts
-  lastReviewed: 2026-12-23
+  lastReviewed: 2026-12-24
   stability: stable
 ---
 
@@ -60,6 +60,12 @@ A session CLEO started implicitly never takes the seat or starts a goal: start y
 room for your own claims, PRs and workers first; `omitted` counts the rest and `expansion`
 names a read for it that changes nothing (`--cursor tasks`, `--cursor workers`).
 `dirty: true` means a later change is not saved yet; the next turn end saves it.
+
+Register harness work with `cleo session job add`. Record its kind, owner,
+task or PR target, local PID or external ID, and a secret-free restart command.
+On `cleo resume`, review `harnessJobs` and check `cleo session job list` for
+omissions or holds. Verify the target and owner before manually re-arming
+a gone job. Check unknown jobs at the source to avoid duplicate workers.
 
 Orca lead admission records the verified owner terminal and guarded shell PID
 before releasing the first turn. The shell must be Orca's reported process or

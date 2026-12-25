@@ -907,12 +907,14 @@ async function readLeadBoard(
   const { fitDirectives, listLeadDirectives, readRecordedHolds } = await import(
     '../store/lead-directives.js'
   );
-  const [sources, all, holds] = await Promise.all([
+  // One registry read, so the jobs a caller shows are the ones the cursor covers.
+  const [sources, all, holds, { harnessJobs: jobs }] = await Promise.all([
     readLeadSources(projectRoot, mbx, prs),
     listLeadDirectives(projectRoot),
     readRecordedHolds(projectRoot)
       .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
       .catch(() => null),
+    readRegisteredJobs(projectRoot, [], Number.MAX_SAFE_INTEGER),
   ]);
   /** The board before any directive takes room from its notes. */
   const plain = () => projectLeadSnapshot(projectRoot, compact, refresh, sources);
@@ -931,7 +933,14 @@ async function readLeadBoard(
   const board = all.length
     ? await fitLeadDirectives(project)
     : withSessionHolds(await plain(), holds);
-  return { board, plain, pages: sources.pages, live: sources.live, holds };
+  return {
+    board: jobs ? await withRegisteredJobs(board, jobs) : board,
+    plain,
+    pages: sources.pages,
+    live: sources.live,
+    holds,
+    jobs,
+  };
 }
 
 /**
@@ -983,6 +992,47 @@ async function fitLeadDirectives(
     else high = middle;
   }
   return board;
+}
+
+/** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
+async function withRegisteredJobs(
+  board: ReturnType<typeof withSessionHolds>,
+  jobs: NonNullable<ResumeBoard['harnessJobs']>,
+) {
+  const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
+  const limit = leadByteLimit(
+    board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+  );
+  // Jobs only spend what the finished evidence left. They never evict the
+  // handoff, a hold, a note, the checkpoint history or a cursor.
+  const room = limit - size({ ...board, localOrca: undefined }) - ',"harnessJobs":'.length;
+  const { fitHarnessJobs } = await import('./background-jobs.js');
+  const harnessJobs = fitHarnessJobs(jobs, Math.max(1, Math.min(900, room)));
+  const { recheckCursor } = board;
+  const withJobs = {
+    ...board,
+    harnessJobs,
+    // A job that stopped since the last read must make the retained board stale.
+    recheckCursor:
+      recheckCursor && `lead.${hash('sha256', JSON.stringify([recheckCursor, jobs]), 'base64url')}`,
+  };
+  // With no room for a row the view is only a count and its lookup. Drop the
+  // worker hint, the titles, then the fixed guidance to print it.
+  if (size(withJobs) <= limit) return withJobs;
+  const unhinted = { ...withJobs, localOrca: undefined };
+  if (size(unhinted) <= limit) return unhinted;
+  const terse = { ...unhinted, roots: board.roots.map((row) => ({ ...row, title: undefined })) };
+  if (size(terse) <= limit) return terse;
+  const bare = { ...terse, guidance: undefined };
+  if (size(bare) <= limit) return bare;
+  // Shorter than the two board pointers it replaces, so it fits any board.
+  const count = harnessJobs.available ? `${harnessJobs.omitted} jobs` : 'Jobs unreadable';
+  return {
+    ...bare,
+    harnessJobs: undefined,
+    next: `${count}: ${harnessJobs.cli}`,
+    mcp: undefined,
+  };
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
@@ -1240,6 +1290,7 @@ async function projectLeadSnapshot(
     open: stateCounts(db, now).open,
     continuation,
     roots,
+    harnessJobs: undefined as ResumeBoard['harnessJobs'],
     prCheck,
     // A PR's live state never validates the instruction or grants transfer.
     actionPrStatus: (target && live?.states[target]) || ('unknown' as const),
@@ -1805,7 +1856,7 @@ async function leadResumeView(
   notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
-  const { pages, live } = read;
+  const { pages, live, jobs } = read;
   // This view carries the directives itself, so their size on the board never decides
   // whether the saved action still matches.
   const board = await read.plain();
@@ -2021,6 +2072,7 @@ async function leadResumeView(
         },
       }),
     workers: { recorded: workers, read: 'cleo session board --workers' },
+    harnessJobs: jobs,
     omitted: [...unshown, ...fromSessions.omitted],
     cursor: read.board.recheckCursor,
     more: {
@@ -2213,18 +2265,18 @@ export async function computeResumeSummary(projectRoot: string): Promise<ResumeS
   return summary;
 }
 
-async function readRegisteredJobs(projectRoot: string, warnings: string[]) {
+async function readRegisteredJobs(projectRoot: string, warnings: string[], harnessBudget?: number) {
   // Keep the registry and its lock machinery off the normal briefing startup graph.
   // Other failures go through the reader so inaccessible jobs stay visible.
   try {
     await access(join(projectRoot, BACKGROUND_JOBS_FILE));
   } catch (error) {
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      return { stoppedJobs: [], registeredJobs: undefined };
+      return { stoppedJobs: [], registeredJobs: undefined, harnessJobs: undefined };
     }
   }
   const { registeredJobRecovery } = await import('./background-jobs.js');
-  return registeredJobRecovery(projectRoot, warnings);
+  return registeredJobRecovery(projectRoot, warnings, harnessBudget);
 }
 
 function atomLabel(atom: EvidenceAtom): string {
@@ -3494,7 +3546,7 @@ async function readResumeBoardSnapshot(
         },
         [],
       ),
-      readRegisteredJobs(projectRoot, warnings),
+      readRegisteredJobs(projectRoot, warnings, 8192),
       // T14926: claims whose agent went offline past the threshold, with the one release command.
       guarded(
         warnings,
@@ -3752,6 +3804,7 @@ async function readResumeBoardSnapshot(
     ...(projectLesson && { projectLesson }),
     ...(taskMemory && { taskMemory }),
     summary,
+    ...(registered.harnessJobs && { harnessJobs: registered.harnessJobs }),
     ...(mail && { mail }),
     tasks: { coverage: pageCoverage(page.rows, page.more, matched, limit, page.revision), items },
     epics: epicRollups,

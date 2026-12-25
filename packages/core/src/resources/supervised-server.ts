@@ -488,7 +488,7 @@ async function hostDispatchLive(
 /** The real host. */
 export const hostSupervisorDeps: SupervisorDeps = {
   sample: (pid) => processTreeFootprint(pid),
-  isAlive: (pid) => hostBackgroundJobProbe.isAlive(pid),
+  isAlive: (pid) => hostBackgroundJobProbe.isAlive(pid) !== false,
   groupAlive: groupProbe,
   signalGroup: killProcessGroup,
   fileSize(path) {

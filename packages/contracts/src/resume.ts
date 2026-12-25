@@ -790,6 +790,24 @@ export interface ResumeLeadHold {
   text: string;
 }
 
+/** One registered job in the lead resume (T15643). Every text is one bounded line; a cut one ends in `…`. */
+export interface ResumeLeadJob {
+  kind?: string;
+  owner?: string;
+  target?: string;
+  status: 'live' | 'gone' | 'unknown';
+  /** A live job stops at `status`. */
+  id?: string;
+  host?: string;
+  remoteId?: string;
+  needsRearm?: boolean;
+  /** Redacted. Never run it when `rearmBytes` is set. */
+  rearmCommand?: string;
+  /** UTF-8 bytes of the whole command, set when `rearmCommand` shows only its start. */
+  rearmBytes?: number;
+  holdReason?: string;
+}
+
 /** Something the lead resume left out, with the command that lists it (T15646). */
 export interface ResumeLeadOmission {
   section:
@@ -807,7 +825,9 @@ export interface ResumeLeadOmission {
     /** Blockers ended sessions recorded, which are not STOP or HOLD notes. */
     | 'sessionBlockers'
     /** Ended sessions not checked for a STOP or HOLD. */
-    | 'sessions';
+    | 'sessions'
+    /** Registered jobs. */
+    | 'jobs';
   /** How many; null when the source could not be read. */
   count: number | null;
   read: string;
@@ -902,6 +922,14 @@ export interface ResumeLeadView {
     released: string[];
     failed: number;
   };
+  /**
+   * Jobs registered against a task or PR (T15643): gone, then unknown, then live. Rows go
+   * after holds, blockers, directives, tasks and a PR head list that fits whole. When that
+   * list does not fit, jobs go first and the heads they displace are counted in `omitted`,
+   * as are jobs without room.
+   * A `notice` withholds every re-arm command. Nothing here runs a command.
+   */
+  harnessJobs?: { items: ResumeLeadJob[]; cli: string };
   /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
   workers: { recorded: number | null; read: string };
   /** Everything that did not fit or was not checked. Absent when the view is whole. */
@@ -910,7 +938,10 @@ export interface ResumeLeadView {
   cursor: string | null;
   /** The longer reads: every root note, and the full board. */
   more: { lead: string; board: string };
-  /** Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to. */
+  /**
+   * Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to:
+   * 4096, 8192, or 8288 when only the count of jobs left out passes 8192.
+   */
   budget: { bytes: number; limitBytes: number };
 }
 
@@ -1286,6 +1317,25 @@ export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
   };
 }
 
+/** Targeted registrations, gone first then newest first within each group. Commands are inert operator guidance. */
+export interface ResumeHarnessJobs {
+  /** An unreadable registry cannot establish that there is no work to recover. */
+  available: boolean;
+  /** Complete rows only. A held job never includes a re-arm command. */
+  items: Array<
+    Pick<SessionBackgroundJobStatus, 'id' | 'kind' | 'owner' | 'target' | 'remoteId' | 'host'> & {
+      status: 'live' | 'gone' | 'unknown';
+      needsRearm: boolean;
+      rearmCommand?: string;
+      holdReason?: string;
+    }
+  >;
+  /** Number of rows outside the view's byte budget. */
+  omitted: number;
+  /** Fetch all registrations, including omitted rows. */
+  cli: string;
+}
+
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
   /** When it was computed. */
@@ -1312,6 +1362,8 @@ export interface ResumeBoard {
   };
   /** Whole-board counts. */
   summary: ResumeSummary;
+  /** Jobs explicitly registered against a PR or task. */
+  harnessJobs?: ResumeHarnessJobs;
   /** First page only. A missing probe never implies an empty inbox or a vacant lead seat. */
   mail?: {
     /** Project member work, with separate private counts when available. */

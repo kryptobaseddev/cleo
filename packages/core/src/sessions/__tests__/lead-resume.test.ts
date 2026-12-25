@@ -711,6 +711,133 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect((await readLeadStartup(root))?.resume).toBeNull();
   });
 
+  it('T15643: plain resume lists a gone job with its re-arm command, then unknown and live ones', async () => {
+    const { registerBackgroundJob } = await import('../background-jobs.js');
+    const job = { sessionId: 'previous', owner: 'lead', purpose: 'watch CI', command: './watch' };
+    const live = {
+      ...job,
+      kind: 'watcher',
+      target: '#42',
+      restartHint: './live',
+      pid: process.pid,
+    };
+    await registerBackgroundJob(root, live);
+    const lost = { ...job, kind: 'worker', remoteId: 'orca-12', target: 'T5002' };
+    await registerBackgroundJob(root, { ...lost, restartHint: 'check orca-12' });
+    const restartHint = 'DB_PASS=hunter2 ./watch 334 --token $TOKEN';
+    await registerBackgroundJob(
+      root,
+      { ...job, kind: 'watcher', target: '#334', restartHint },
+      { bootAtMs: () => 0, isAlive: () => false },
+    );
+    const resume = (mbx: boolean) =>
+      computeLeadContinuity(root, { prs: false, mbx, reconcile: true });
+    const view = await resume(false);
+    expect(view).toMatchObject({ savedNextAction: ACTION, status: 'checked' });
+    expect(view?.harnessJobs).toMatchObject({
+      items: [
+        {
+          kind: 'watcher',
+          owner: 'lead',
+          target: '#334',
+          status: 'gone',
+          needsRearm: true,
+          rearmCommand: 'DB_PASS=[REDACTED] ./watch 334 --token $TOKEN',
+        },
+        { kind: 'worker', owner: 'lead', target: 'T5002', status: 'unknown', needsRearm: false },
+        {},
+      ],
+      cli: 'cleo session job list',
+    });
+    expect(view?.harnessJobs?.items.slice(2)).toEqual([
+      { kind: 'watcher', owner: 'lead', target: '#42', status: 'live' },
+    ]);
+    expect(view?.harnessJobs?.items[1]?.rearmCommand).toBe('check orca-12');
+    // Another live lead: the job stays visible, the command that writes does not.
+    await seat('lead-session');
+    const watching = await resume(true);
+    expect(watching).toMatchObject({
+      notice: expect.stringContaining('read-only'),
+      harnessJobs: {
+        items: [{ status: 'gone', needsRearm: true }, { status: 'unknown' }, { status: 'live' }],
+      },
+    });
+    expect(JSON.stringify(watching)).not.toContain('rearmCommand');
+    // An unreadable registry is a gap, never an empty list.
+    await writeFile(join(root, '.cleo', 'background-jobs.json'), '{broken');
+    const unreadable = await resume(false);
+    expect(unreadable).not.toHaveProperty('harnessJobs');
+    expect(leadViewIncomplete(unreadable!)).toContain('jobs');
+  });
+
+  it('T15643: the resume cursor is the one session board --lead checks, jobs included', async () => {
+    const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+    const before = (await read())?.cursor;
+    const job = { sessionId: 's', target: '#334', purpose: 'CI', command: './watch' };
+    const jobs = [];
+    // More than the lead board's job budget shows, so its cursor must cover hidden rows too.
+    for (let i = 0; i < 8; i++)
+      jobs.push(
+        await registerBackgroundJob(
+          root,
+          { ...job, restartHint: `./watch ${i} ${'x'.repeat(150)}` },
+          { bootAtMs: () => 0, isAlive: () => false },
+        ),
+      );
+    const view = await read();
+    const board = await readResumeLead(root, false, true);
+    expect(view?.more.lead).toBe('cleo session board --lead --prs --no-mbx');
+    expect(view?.cursor).toMatch(/^lead\.[\w-]{43}$/);
+    expect(view?.cursor).not.toBe(before);
+    expect(board.recheckCursor).toBe(view?.cursor);
+    expect(view?.harnessJobs?.items).toHaveLength(8);
+    expect(board.harnessJobs?.omitted).toBeGreaterThan(0);
+    // The oldest row is hidden on the board. A change to it still moves both cursors.
+    expect(board.harnessJobs?.items.map(({ id }) => id)).not.toContain(jobs[0]?.id);
+    await holdBackgroundJob(root, jobs[0]!.id, 'wait');
+    const held = await read();
+    expect(held?.cursor).not.toBe(view?.cursor);
+    expect((await readResumeLead(root, false, true)).recheckCursor).toBe(held?.cursor);
+  });
+
+  it('T15643: jobs leave every STOP, the partial state and the cursors as they are without jobs', async () => {
+    const { registerBackgroundJob, BACKGROUND_JOBS_FILE } = await import('../background-jobs.js');
+    const registry = join(root, BACKGROUND_JOBS_FILE);
+    const evidence = async () => {
+      const view = await read();
+      const board = await readResumeLead(root, false, true);
+      expect(bytes(board)).toBeLessThanOrEqual(8192);
+      expect(view?.cursor).toBe(board.recheckCursor);
+      return {
+        jobs: Boolean(board.harnessJobs) || board.next === '3 jobs: cleo session job list',
+        view: [view?.savedNextAction, view?.status, view?.holds, view?.blockers, view?.directives],
+        board: [board.directives, board.handoffState, board.handoff, board.recheckCursor === null],
+      };
+    };
+    for (const [from, to, padding, partial] of [
+      [0, 45, '', false],
+      [45, 70, 'x'.repeat(200), true],
+    ] as const) {
+      await rm(registry, { force: true });
+      for (let i = from; i < to; i++)
+        await captureSessionHolds(root, `ses_${i}`, { note: `${stopText(i)} ${padding}` });
+      const without = await evidence();
+      expect(without.jobs).toBe(false);
+      expect(without.board[3]).toBe(partial);
+      expect(without.view[1]).toBe(partial ? 'partial' : 'checked');
+      for (let i = 0; i < 3; i++)
+        await registerBackgroundJob(root, {
+          sessionId: 's',
+          target: '#334',
+          kind: 'worker',
+          command: './watch',
+          purpose: 'CI',
+          restartHint: './watch 334',
+        });
+      expect(await evidence()).toEqual({ ...without, jobs: true });
+    }
+  });
+
   it('recovers sessions only when asked and never lets recovery hide the handoff', async () => {
     const orphans = await import('../orphan-recovery.js');
     const reconcile = vi.spyOn(orphans, 'reconcileOnResume');
@@ -783,6 +910,190 @@ describe('fitLeadView', () => {
     expect(view.inFlight.length + (left.get('tasks')?.count ?? 0)).toBe(60);
     expect((view.prs.heads?.length ?? 0) + (left.get('prHeads')?.count ?? 0)).toBe(100);
     for (const { read: command } of left.values()) expect(command).toMatch(/^(cleo|gh) /);
+  });
+
+  const jobs = (count: number, over: object = {}): LeadViewSource['harnessJobs'] => ({
+    available: true,
+    omitted: 0,
+    cli: 'cleo session job list',
+    items: Array.from({ length: count }, (_, i) => ({
+      id: `job_${i}`,
+      kind: 'worker' as const,
+      owner: 'lead',
+      target: 'T5001',
+      status: 'unknown' as const,
+      needsRearm: false,
+      rearmCommand: './start',
+      ...over,
+    })),
+  });
+
+  it('T15643: jobs never cut a directive or hide a task, and what is left out is counted', () => {
+    let counted = 0;
+    // Every size of standing directive, across both ceilings.
+    for (let length = 100; length <= 6000; length += 100) {
+      const over = {
+        directives: [{ taskId: 'T1', at: AT, text: 'd'.repeat(length), read: 'cleo show T1' }],
+        inFlight: source().inFlight.slice(0, 6),
+        prs: { state: 'live' as const, heads: [{ number: 1, headRefOid: HEAD }] },
+        blockers: ['b'.repeat(length)],
+      };
+      const without = fitLeadView(source(over));
+      for (const harnessJobs of [
+        jobs(10),
+        jobs(60, { status: 'gone', rearmCommand: `./start ${'x'.repeat(400)}` }),
+        jobs(1, { rearmCommand: 'x'.repeat(9000) }),
+        { ...jobs(0)!, available: false },
+      ]) {
+        const view = fitLeadView(source({ ...over, harnessJobs }));
+        expect(view.directives, String(length)).toEqual(without.directives);
+        expect(view.inFlight.map(({ id }) => id)).toEqual(without.inFlight.map(({ id }) => id));
+        expect(view.blockers).toEqual(without.blockers);
+        const shown = view.harnessJobs?.items.length ?? 0;
+        // Only the job count has room past the ceiling. A job row never does.
+        expect(bytes(view)).toBeLessThanOrEqual(shown ? 8192 : 8192 + 96);
+        const left = view.omitted?.find((entry) => entry.section === 'jobs');
+        if (!harnessJobs.available) expect(left?.count).toBeNull();
+        else expect(shown + (left?.count ?? 0)).toBe(harnessJobs.items.length);
+        if (left) {
+          counted++;
+          expect(left.read).toBe('cleo session job list');
+          expect(leadViewIncomplete(view)).toContain('jobs');
+        }
+      }
+    }
+    expect(counted).toBeGreaterThan(0);
+  });
+
+  it('T15643: with no jobs, a 7.5 KB STOP fills the whole ceiling and prints verbatim', () => {
+    const over = {
+      blockers: [],
+      directives: [],
+      inFlight: [],
+      prs: { state: 'live' as const, heads: [] },
+    };
+    const stop = (length: number) => [
+      { taskId: 'T4010', noteNumber: 3, at: AT, text: `STOP. ${'x'.repeat(length)}` },
+    ];
+    // The fitter keeps 48 bytes for `budget`, so this is the largest hold it ever printed.
+    const room = 8192 - 48 - fitLeadView(source({ ...over, holds: stop(0) })).budget.bytes;
+    expect(room).toBeGreaterThan(7000);
+    for (const harnessJobs of [undefined, jobs(0)]) {
+      const view = fitLeadView(source({ ...over, holds: stop(room), harnessJobs }));
+      expect(view.budget).toEqual({ bytes: 8144, limitBytes: 8192 });
+      expect(view.holds).toEqual([{ taskId: 'T4010', at: AT, text: `STOP. ${'x'.repeat(room)}` }]);
+      expect(view).not.toHaveProperty('omitted');
+      const past = fitLeadView(source({ ...over, holds: stop(room + 1), harnessJobs }));
+      expect(past.holds).toEqual([]);
+      expect(past.omitted).toMatchObject([{ section: 'holds', count: 1 }]);
+    }
+  });
+
+  it.each([
+    ['one job', jobs(1), 1],
+    ['an unreadable registry', { ...jobs(0)!, available: false }, null],
+  ])('T15643: with %s, a STOP and a directive that need the last 96 bytes stay whole', (_, harnessJobs, count) => {
+    const over = {
+      blockers: [],
+      directives: [],
+      inFlight: [],
+      prs: { state: 'live' as const, heads: [] },
+    };
+    const stop = (length: number) => ({
+      holds: [{ taskId: 'T4010', noteNumber: 3, at: AT, text: `STOP. ${'x'.repeat(length)}` }],
+    });
+    // One directive at its 1600-byte maximum, beside a STOP that takes the rest.
+    const directed = (length: number) => ({
+      ...stop(length),
+      directives: [{ taskId: 'T1', at: AT, text: 'd'.repeat(1600), read: 'cleo show T1' }],
+    });
+    for (const fill of [stop, directed]) {
+      const room = 8192 - 48 - fitLeadView(source({ ...over, ...fill(0) })).budget.bytes;
+      for (const spare of [0, 1, 40, 95, 96]) {
+        const evidence = { ...over, ...fill(room - spare) };
+        const plain = fitLeadView(source(evidence));
+        const view = fitLeadView(source({ ...evidence, harnessJobs }));
+        expect(plain.budget.bytes).toBe(8192 - 48 - spare);
+        expect(view.holds).toEqual([
+          { taskId: 'T4010', at: AT, text: `STOP. ${'x'.repeat(room - spare)}` },
+        ]);
+        expect(view.directives).toEqual(plain.directives);
+        if (fill === directed) expect(view.directives[0]?.text).toBe('d'.repeat(1600));
+        expect(view.omitted).toEqual([{ section: 'jobs', count, read: 'cleo session job list' }]);
+        expect(leadViewIncomplete(view)).toContain('jobs');
+        expect(bytes(view)).toBeLessThanOrEqual(view.budget.limitBytes);
+        expect(view.budget.limitBytes).toBeLessThanOrEqual(8192 + 96);
+      }
+    }
+  });
+
+  it('T15643: PR heads never use the room kept for the job count', () => {
+    const over = {
+      blockers: [],
+      directives: [],
+      inFlight: [],
+      prs: {
+        state: 'live' as const,
+        heads: [1, 2].map((number) => ({ number, headRefOid: HEAD })),
+      },
+    };
+    const stop = (length: number) => [
+      { taskId: 'T4010', noteNumber: 3, at: AT, text: `STOP. ${'x'.repeat(length)}` },
+    ];
+    let counted = 0;
+    for (let length = 7000; length <= 7600; length += 10) {
+      const evidence = { ...over, holds: stop(length) };
+      const plain = fitLeadView(source(evidence));
+      for (const harnessJobs of [jobs(1), { ...jobs(0)!, available: false }]) {
+        const { omitted, budget, ...view } = fitLeadView(source({ ...evidence, harnessJobs }));
+        if (budget.limitBytes <= 8192) continue;
+        counted++;
+        const { omitted: gaps = [], budget: _, ...same } = plain;
+        expect(view, String(length)).toEqual(same);
+        const line = { section: 'jobs', count: harnessJobs.available ? 1 : null };
+        expect(omitted).toHaveLength(gaps.length + 1);
+        expect(omitted).toEqual(expect.arrayContaining([...gaps, expect.objectContaining(line)]));
+      }
+    }
+    expect(counted).toBeGreaterThan(0);
+  });
+
+  it('T15643: ten unknown workers use the second ceiling instead of cutting a 900 byte directive', () => {
+    const over = {
+      directives: [{ taskId: 'T1', at: AT, text: 'd'.repeat(900), read: 'cleo show T1' }],
+      inFlight: source().inFlight.slice(0, 6),
+      prs: { state: 'live' as const, heads: [] },
+    };
+    const view = fitLeadView(source({ ...over, harnessJobs: jobs(10) }));
+    expect(view.directives).toEqual([{ taskId: 'T1', at: AT, text: 'd'.repeat(900) }]);
+    expect(view.inFlight).toHaveLength(6);
+    expect(view.harnessJobs?.items).toHaveLength(10);
+  });
+
+  it('T15643: shows a long command by its first line and size, and a live job in one short row', () => {
+    const over = { directives: [], inFlight: [], prs: { state: 'live' as const, heads: [] } };
+    const command = `./watch\n${'x'.repeat(9000)}`;
+    const row = (fields: object, notice?: string) =>
+      fitLeadView(source({ ...over, notice, harnessJobs: jobs(1, fields) })).harnessJobs?.items[0];
+    expect(row({ rearmCommand: command })).toMatchObject({
+      rearmCommand: './watch…',
+      rearmBytes: 9008,
+    });
+    expect(row({ rearmCommand: './start' })).not.toHaveProperty('rearmBytes');
+    expect(row({ rearmCommand: 'Δ'.repeat(4500) })).toMatchObject({
+      rearmCommand: `${'Δ'.repeat(120)}…`,
+      rearmBytes: 9000,
+    });
+    expect(row({ rearmCommand: command }, 'read-only')).not.toHaveProperty('rearmCommand');
+    expect(row({ rearmCommand: undefined, holdReason: 'wait\nfor it' })).toMatchObject({
+      holdReason: 'wait…',
+    });
+    expect(row({ status: 'live', rearmCommand: command })).toEqual({
+      kind: 'worker',
+      owner: 'lead',
+      target: 'T5001',
+      status: 'live',
+    });
   });
 
   it('review 6: never gives up the action or a hold for 900 released claims', () => {

@@ -37,6 +37,27 @@ const checkpoint = z.looseObject({
   savedNextAction: z.string().min(1),
   blockers: z.array(z.string()),
 });
+const JOB_LOOKUP = 'cleo session job list';
+const JOB_COUNT = /^(?:\d+ jobs|Jobs unreadable): cleo session job list$/;
+const harnessJobs = z.object({
+  available: z.boolean(),
+  items: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.string().optional(),
+      owner: z.string().optional(),
+      target: z.string().optional(),
+      host: z.string().optional(),
+      remoteId: z.string().optional(),
+      status: z.enum(['live', 'gone', 'unknown']),
+      needsRearm: z.boolean(),
+      rearmCommand: z.string().optional(),
+      holdReason: z.string().optional(),
+    }),
+  ),
+  omitted: z.number().int().nonnegative(),
+  cli: z.literal(JOB_LOOKUP),
+});
 const board = observation.extend({
   anchors: z.string(),
   source: z.string().nullish(),
@@ -77,7 +98,11 @@ const board = observation.extend({
   handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
-  next: z.literal('cleo session board').optional().catch(undefined),
+  // A full board replaces its pointer with the job count.
+  next: z
+    .union([z.literal('cleo session board'), z.string().regex(JOB_COUNT)])
+    .optional()
+    .catch(undefined),
   mcp: z.literal('cleo_session_board').optional().catch(undefined),
   // Retain the fixed passive worker lookup only. A changed or unrecognized
   // hint must not discard the checkpoint or inject a command into the host.
@@ -89,6 +114,10 @@ const board = observation.extend({
     })
     .optional()
     .catch(undefined),
+  // An unrecognized shape is a gap to look up, not a reason to lose the checkpoint.
+  harnessJobs: harnessJobs
+    .optional()
+    .catch({ available: false, items: [], omitted: 0, cli: JOB_LOOKUP }),
   openPrHeads: z
     .array(
       z.object({
@@ -164,6 +193,9 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
+  const { harnessJobs: jobs, next } = data;
+  if ((jobs && (!jobs.available || jobs.omitted)) || (next && next !== 'cleo session board'))
+    incomplete.push('jobs');
   if (data.directives?.omitted) incomplete.push('directives');
   if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
     incomplete.push('session holds');
