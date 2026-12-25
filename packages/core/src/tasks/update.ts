@@ -139,7 +139,7 @@ export interface UpdateTaskOptions {
   /** Save the note as a lead action, bound to a current linked PR receipt. */
   checkpointPr?: number;
   /** Pin the exact ambiguous checkpoint before confirming its PR for review. */
-  confirmDirection?: string;
+  confirmDirection?: TasksUpdateQueryParams['confirmDirection'];
   /** Bind to a distinct unclaimed task on the same project board. */
   checkpointTask?: string;
   /** Holds to retain without changing the task's blocked status. */
@@ -1232,10 +1232,11 @@ export async function updateTask(
  * ```
  */
 export function toTaskUpdateOptions(params: TasksUpdateQueryParams): UpdateTaskOptions {
-  const { parent, ...fields } = params;
+  const { parent, confirmDirection, ...fields } = params;
   return {
     ...fields,
     parentId: parent,
+    ...(confirmDirection !== undefined && { confirmDirection }),
     status: params.status as TaskStatus | undefined,
     priority: params.priority as TaskPriority | undefined,
     size: params.size as TaskSize | undefined,
