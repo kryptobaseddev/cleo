@@ -237,6 +237,13 @@ afterEach(async () => {
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
   it('T15725 keeps eight STOP authors beside a typed checkpoint and an ordinary rule', async () => {
+    // Repeating this action in both the source note and the typed handoff
+    // consumes the space for the authors. The exact noteParts share it once.
+    const action = ACTION.padEnd(850, 'x');
+    await updateTask(
+      { taskId: 'T4009', notes: action, checkpointPr: 334, checkpointBlockers: BLOCKERS },
+      root,
+    );
     const blockers = Array.from({ length: 8 }, (_, i) => ('STOP release ' + i).padEnd(400, 'x'));
     const sessionId = 'ses_20261224202800_868802';
     await captureSessionHolds(root, sessionId, { continuation: { blockers } });
@@ -245,7 +252,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     const rows = board.directives!.current.filter((row) => row.text.startsWith('STOP'));
     expect(rows.map((row) => row.text)).toEqual(blockers);
     expect(rows.every((row) => row.sessionId === sessionId)).toBe(true);
-    expect(board.handoff.success).toBe(true);
+    expect(board.handoff).toMatchObject({ success: true, data: { savedNextAction: action } });
+    expect(board.roots[0]?.noteParts?.jsonPointer).toBe('/handoff/data');
+    expect(board.recheckCursor).toMatch(/^lead\./);
     expect(bytes(board)).toBeLessThanOrEqual(8192);
   });
 

@@ -342,6 +342,24 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
   });
 
+  it('T15725 keeps a second root STOP and the cursor before spending room on rules', async () => {
+    const progress = 'Progress. '.padEnd(3400, 'p');
+    const stop = 'STOP root two until the audit completes. '.padEnd(1100, 's');
+    await updateTask({ taskId: 'T1', notes: progress }, root);
+    await updateTask({ taskId: 'T2', notes: stop }, root);
+    const blockers = Array.from({ length: 6 }, (_, i) => ('STOP release ' + i).padEnd(180, 'x'));
+    await captureSessionHolds(root, 'ses_20261224202800_868802', { continuation: { blockers } });
+    for (const i of [1, 2]) await addLeadDirective(root, { text: ('Rule ' + i).padEnd(86, 'x') });
+    const board = await readResumeLead(root, false);
+    expect(board.roots.map((row) => row.note)).toEqual([
+      expect.stringContaining(progress),
+      expect.stringContaining(stop),
+    ]);
+    expect(board.directives?.current.slice(0, 6).map((row) => row.text)).toEqual(blockers);
+    expect(board.recheckCursor).toMatch(/^lead\./);
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+  });
+
   it('T15725 pages a 5 KB plain note before dropping fourteen STOP authors', async () => {
     const note = 'Ordinary update. '.padEnd(5000, 'x');
     await updateTask({ taskId: 'T1', notes: note }, root);

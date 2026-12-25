@@ -891,7 +891,7 @@ async function readLeadBoard(
     withSessionHolds(
       await projectLeadSnapshot(
         projectRoot,
-        compact,
+        compact || lean,
         refresh,
         sources,
         fitDirectives(all, fit),
@@ -939,7 +939,7 @@ async function fitLeadDirectives(
   // board budget. Keep titles until even the hold texts alone require the room.
   const bare = { otherBytes: 0, detail: 'text' as const };
   let base = await project({ ...bare, holdBytes: 8192 });
-  const lean = room(base) < 0;
+  let lean = room(base) < 0;
   if (lean) base = await project({ ...bare, holdBytes: 8192 }, true);
   if (room(base) < 0) {
     let [low, high] = [0, 8192];
@@ -951,26 +951,41 @@ async function fitLeadDirectives(
       else high = middle;
     }
   }
+  // Judge every proposed replacement against the board it would displace.
+  // Checking only after promotion could spend the room freed by paging a
+  // root STOP on ordinary rules. A count alone cannot detect a swapped root.
+  const acceptable = (board: Board) => {
+    if (room(board) < 0 || (base.handoff.success && !board.handoff.success)) return false;
+    if ((board.holds?.notes.length ?? 0) < (base.holds?.notes.length ?? 0)) return false;
+    if (board.roots.some((row, i) => row.withheld && !base.roots[i]?.withheld)) return false;
+    const required = gaps(base);
+    return gaps(board).every((gap, i) => gap <= required[i]!);
+  };
+  // A short projection can recover an inline session hold, a root or the cursor.
+  // Share an exact checkpoint before reserving room for the authors.
+  if (!lean && (gaps(base).some(Boolean) || base.handoff.success)) {
+    const shared = await project({ ...bare, holdBytes: 8192 }, true);
+    if (
+      acceptable(shared) &&
+      (room(shared) > room(base) || gaps(shared).some((n, i) => n < gaps(base)[i]!))
+    ) {
+      base = shared;
+      lean = true;
+    }
+  }
   // Measure whole attributed holds before spending space on optional fields.
-  // Let the projector share an exact note via noteParts or page a plain note.
-  // Never trade a STOP, a session hold or a usable handoff for metadata.
   if (!base.directives?.omitted?.holds && base.directives?.current.length) {
     for (const detail of ['full', 'source'] as const) {
-      const candidate = await project({ detail, holdBytes: 8192, otherBytes: 0 }, lean);
-      if (room(candidate) < 0 || candidate.directives?.omitted?.holds) continue;
-      if (base.handoff.success && !candidate.handoff.success) continue;
-      if (gaps(candidate)[1]! > gaps(base)[1]!) continue;
-      if ((candidate.holds?.notes.length ?? 0) < (base.holds?.notes.length ?? 0)) continue;
+      const candidate = await project({ detail, holdBytes: 8192, otherBytes: 0 }, true);
+      if (!acceptable(candidate)) continue;
       base = candidate;
+      lean = true;
       break;
     }
   }
   // fitDirectives counts one separator per row, including the last one.
   const rows = base.directives?.current ?? [];
   const budget = bytes(rows) + Number(rows.length > 0) + room(base);
-  const required = gaps(base);
-  const acceptable = (board: Board) =>
-    room(board) >= 0 && gaps(board).every((gap, i) => gap <= required[i]!);
   // A complete list also saves the omission notice. Try that space first.
   if (base.directives?.omitted?.others && !base.directives.omitted.holds && acceptable(full))
     return full;
@@ -1467,6 +1482,7 @@ async function projectLeadSnapshot(
   };
   // An optional discovery hint must never evict a note, PR head or cursor.
   const hint = <T extends object>(board: T) => {
+    if (lean) return board;
     const expanded = {
       ...board,
       localOrca: {
