@@ -32,6 +32,15 @@ function workspacePath(id: string) {
 
 /** Newest released finished workers to list; the rest are counted. */
 const RELEASED_LIMIT = 10;
+const RELEASE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function workerRead(cursor: string) {
+  return {
+    command: 'cleo session board --workers --cursor ' + cursor,
+    mcp: 'cleo_session_board',
+    params: { workers: true, cursor },
+  };
+}
 
 /** Keep the manifest pointer, never worker prose or mail. Only finished workers add the path. */
 function lastReport(
@@ -66,7 +75,8 @@ function launchMatches(record: WorkerRecord, { launch }: OrcaAttempt) {
   );
 }
 
-async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseCursor?: string) {
+async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?: string) {
+  const releaseCursor = cursor?.startsWith('releases.') ? cursor : undefined;
   const { result, _meta } = page;
   const projectId = readDeclaredProjectIdentity(root)?.projectId;
   const gaps = new Set<string>();
@@ -108,8 +118,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
     if (!isCurrentOrcaWorker(record)) {
       if (dispatchId) retired.set(dispatchId, record);
       if (dispatchId && record.resourceRelease) retiredReleases.push([dispatchId, record]);
-      // An earlier runtime cannot prove exit. A retired attempt with its own
-      // matching report is historical, but keep the unresolved ones visible.
+      // The same runtime can show retired dispatches still active. Its absent
+      // retired attempts no longer own assignments. A new runtime cannot do that.
       if (
         dispatchId &&
         !record.resourceRelease &&
@@ -279,6 +289,13 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
   const finished = [];
   const released = [];
   const unreported = [];
+  const live = new Set(
+    workers
+      .filter((w) => w.binding === 'verified' && w.liveness === 'live')
+      .map((w) => w.dispatchId),
+  );
+  const superseded = [];
+  const retryEvidence = [];
   // Only an exact active row already carries its current release evidence. A duplicate
   // Orca row or a reused ID from another runtime cannot stand in for it.
   for (const [dispatchId, record] of assignments) {
@@ -288,6 +305,45 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
     const runtimeId = resourceRelease ? execution?.context.runtimeId : _meta.runtimeId;
     if (!execution || !runtimeId || execution.context.runtimeId !== runtimeId) {
       unverifiable.add(dispatchId);
+      // An explicit review can acknowledge lost history, never infer an exit or
+      // act on a matching task ID. Require the original retry reservation and
+      // the exact successor on this complete live roster.
+      const next = retries.get(dispatchId);
+      const retry = next?.execution;
+      if (
+        absenceProven &&
+        execution &&
+        record.retiredAt &&
+        !record.report &&
+        !resourceRelease &&
+        execution.resourceState === 'stopped' &&
+        ['failed', 'stopped'].includes(execution.state) &&
+        execution.runId &&
+        execution.orcaTaskId &&
+        launchMatches(record, execution) &&
+        next &&
+        next.recordId !== recordId &&
+        retry?.dispatchId &&
+        live.has(retry.dispatchId) &&
+        retry.startBinding?.retryOf === dispatchId &&
+        retry.startBinding.runId === execution.runId &&
+        retry.runId === execution.runId &&
+        retry.startBinding.orcaTaskId === execution.orcaTaskId &&
+        retry.orcaTaskId === execution.orcaTaskId &&
+        retry.workspaceId === execution.workspaceId &&
+        retry.workspaceSelector === execution.workspaceSelector &&
+        retry.promptDigest === execution.promptDigest &&
+        retry.launch.instanceId !== execution.launch.instanceId &&
+        JSON.stringify({ ...retry.launch, instanceId: execution.launch.instanceId }) ===
+          JSON.stringify(execution.launch) &&
+        JSON.stringify({ ...retry.context, runtimeId: execution.context.runtimeId }) ===
+          JSON.stringify(execution.context)
+      ) {
+        superseded.push({ taskId, recordId, dispatchId, retry: retry.dispatchId, exit: 'unknown' });
+        // Bind even the private assignment details without returning them.
+        retryEvidence.push([record.retiredAt, execution, retry]);
+        continue;
+      }
       gaps.add('prior-runtime-unreleased');
       continue;
     }
@@ -356,7 +412,16 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
       ? hash('sha256', JSON.stringify([root, projectId, _meta.runtimeId, ordered]), 'base64url')
       : null;
   if (lost.length) gaps.add('missing-dispatch-id');
-  if (history) gaps.add('releases-omitted');
+  // Only properly dated reported releases can age out. A release without
+  // a matching report never enters this window, regardless of its age.
+  const cutoff = Date.now() - RELEASE_WINDOW_MS;
+  const lastRelevant = history
+    ? ordered.findLastIndex(({ releasedAt }) => {
+        const date = Date.parse(releasedAt);
+        return !(date < cutoff && new Date(date).toISOString() === releasedAt);
+      })
+    : -1;
+  if (lastRelevant >= RELEASED_LIMIT) gaps.add('releases-omitted');
   const pageToken = (start: number) =>
     'releases.' + start + '.' + hash('sha256', history + ':' + start, 'base64url');
   const offset = releaseCursor ? Number(releaseCursor.split('.')[1]) : 0;
@@ -372,7 +437,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
   const recent = ordered.slice(offset, end).map(({ entry }) => entry);
   const finishedOmitted = ordered.length > end && {
     count: ordered.length - end,
-    command: 'cleo session board --workers --cursor ' + pageToken(end),
+    historicalOnly: lastRelevant < end,
+    ...workerRead(pageToken(end)),
   };
   if (releaseCursor) {
     return {
@@ -395,6 +461,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
     missing: absenceProven ? missing : null,
     finished: absenceProven ? [...finished, ...exited] : exited.length ? exited : null,
     ...(finishedOmitted && { finishedOmitted }),
+    ...(superseded.length && { superseded }),
     retired: workers.flatMap(({ binding, dispatchId }) =>
       binding === 'retired' || (releasedActive.has(dispatchId) && retired.has(dispatchId))
         ? [dispatchId]
@@ -408,7 +475,22 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
     })),
   };
   // A new workspace can reuse an old path. Bind it without disclosing its ID.
-  const snapshot = JSON.stringify([root, projectId, _meta.runtimeId, scoped, reconciliation]);
+  const snapshot = JSON.stringify([
+    root,
+    projectId,
+    _meta.runtimeId,
+    scoped,
+    reconciliation,
+    ...retryEvidence,
+  ]);
+  const recheck = 'workers.' + hash('sha256', snapshot, 'base64url');
+  const canReview = superseded.length > 0 && !gaps.size;
+  const review = canReview
+    ? 'ack-retries.' + hash('sha256', 'review:' + snapshot, 'base64url')
+    : null;
+  const acknowledged = canReview && (cursor === review || cursor === recheck);
+  if (cursor?.startsWith('ack-retries.') && !acknowledged) return null;
+  if (superseded.length && !acknowledged) gaps.add('prior-runtime-unreleased');
   const complete = unreported.length
     ? 'complete, ' + unreported.length + ' without report'
     : 'complete';
@@ -417,7 +499,9 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
     gaps: [...gaps],
     workers,
     reconciliation,
-    recheckCursor: gaps.size ? null : 'workers.' + hash('sha256', snapshot, 'base64url'),
+    ...(review && !acknowledged && { reviewRetries: workerRead(review) }),
+    ...(acknowledged && { retriesAcknowledged: true }),
+    recheckCursor: gaps.size ? null : recheck,
   };
 }
 
@@ -433,14 +517,18 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseC
  *
  * A repeated local dispatch appears once, as ambiguous, without task or stage.
  * A current release on an exact active row appears there. Otherwise reconciliation
- * shows the ten newest reported current releases. Further read-only pages
+ * shows the ten newest reported current releases. Only omitted releases within
+ * 24 hours or with uncertain dates block reuse. Further read-only pages
  * are partial evidence, never a roster recheck. The board lists unreported
  * releases including retired attempts and their exact retry
  * even if Orca still lists the predecessor, repeats a row or changes runtime.
  * Duplicate saved identities prevent attribution. Retired attempts with a
  * matching report appear only while listed active and do not contribute
  * to the release count. Prior-runtime attempts lacking both a report and
- * a release remain unverifiable even after retirement.
+ * a release remain unverifiable even after retirement. A same-runtime retired
+ * attempt with neither is excluded when absent from the roster. Review an
+ * exact live retry with reviewRetries to acknowledge history for this snapshot
+ * only. Retain its recheck cursor. No worker record or exit evidence changes.
  * Heartbeat times and unrelated workspaces do not replay it.
  * @internal
  * @task T15592
@@ -458,11 +546,7 @@ export async function readResumeWorkers(
   }
   const roster =
     typeof page !== 'string'
-      ? await projectWorkers(
-          projectRoot,
-          page,
-          cursor?.startsWith('releases.') ? cursor : undefined,
-        )
+      ? await projectWorkers(projectRoot, page, cursor)
       : {
           coverage: 'unavailable',
           gaps: [page],
@@ -471,7 +555,12 @@ export async function readResumeWorkers(
           recheckCursor: null,
         };
   const evidence = { authority: 'evidence-only', source: 'orca', scope: 'local-active' };
-  if (roster && (cursor === undefined || 'section' in roster))
+  if (
+    roster &&
+    (cursor === undefined ||
+      'section' in roster ||
+      (cursor.startsWith('ack-retries.') && 'retriesAcknowledged' in roster))
+  )
     return engineSuccess({ ...evidence, ...roster });
   if (!roster || cursor !== roster.recheckCursor) {
     // @sync-invariant none:local-only A changed or unavailable observation cannot confirm an earlier roster.
