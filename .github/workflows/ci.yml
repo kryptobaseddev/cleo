@@ -1804,16 +1804,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kryptobaseddev/agentmbx
-          ref: e802614a437b98360b1e6976b8153a7974d0cdd6
+          ref: 42a9e75c800400cd1bb6cc01fcd5ccc2362c2381
           path: .agentmbx-conformance
       - name: "Task/v1 Harness Conformance (T15475): Build the real provider fixture"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         working-directory: .agentmbx-conformance
-        run: |
-          # T1038: AgentMBX 0.5.108's Linux MBXRPC1 peer proof requires lsof.
-          sudo apt-get install -y lsof
-          npm ci
-          npm run build
+        run: npm ci && npm run build
       - name: "Task/v1 Harness Conformance (T15475): Run all provider MCP paths"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         env:

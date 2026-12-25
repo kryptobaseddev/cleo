@@ -467,7 +467,11 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
     vi.stubEnv('MBX_HOME', mbxHome);
     vi.stubEnv('CLEO_AGENTMBX_CORE', pathToFileURL(join(agentmbxRoot, 'dist/core.js')).href);
     const processEnv = {
-      ...process.env,
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !key.startsWith('ORCA_')),
+      ),
+      CLAUDE_CONFIG_DIR: undefined,
+      CODEX_HOME: undefined,
       HOME: join(env.tempDir, 'home'),
       XDG_CONFIG_HOME: join(env.tempDir, 'xdg-config'),
       XDG_DATA_HOME: join(env.tempDir, 'xdg-data'),
