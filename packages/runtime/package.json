@@ -26,6 +26,10 @@
       "types": "./dist/gateway/mcp/index.d.ts",
       "import": "./dist/gateway/mcp/index.js"
     },
+    "./gateway/mcp/task-v1-emitter": {
+      "types": "./dist/gateway/mcp/task-v1-emitter.d.ts",
+      "import": "./dist/gateway/mcp/task-v1-emitter.js"
+    },
     "./gateway/rpc": {
       "types": "./dist/gateway/rpc/index.d.ts",
       "import": "./dist/gateway/rpc/index.js"

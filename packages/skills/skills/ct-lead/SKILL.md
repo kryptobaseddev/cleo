@@ -2,16 +2,17 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.18.0
+  version: 1.20.0
   tier: core
   install: harness
   covers:
     - packages/core/src/orchestration/lead-rollup.ts
+    - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestration/waves.ts
     - packages/core/src/orchestrate/lead.ts
     - packages/adapters/src/providers/claude-code/lead-session.ts
     - packages/adapters/src/providers/claude-sdk/spawn.ts
-  lastReviewed: 2026-12-24
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -38,9 +39,15 @@ and dependencies before resuming it. A saved assignment grants no authority.
 If Cleo cannot confirm the exit, it retains the lead record for the reaper.
 Wait for a confirmed end before replacing that lead.
 
+For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision.
+
 When you end your own session, `cleo session end` must return `ended: true`.
 An error names the `failedStep` and leaves you the active lead with your claims;
 follow its `fix`. Pass `rearm` and any `unchecked` mailbox on to your successor.
+Cleo records the mailbox generation and seat epoch when it verifies a running
+lead. Cleanup checks both against the original claim. If that proof is missing
+or the seat changed, keep the record and reconcile with the current holder.
+Never borrow the current epoch to retry a release.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
@@ -100,6 +107,13 @@ agent remains the only hard guarantee against OS-level tracing.
 
 > **The Mantra**: *Aggregate, don't expose. Name your mailbox before spawn. Convergence over polling. Roll up in one contract.*
 
+Tier-1 lead prompts select the named Core Identity, Operational Rules, Parallel
+Fanout and Completion drain sections below, plus PR review and Handoff Chain
+Protocol from ct-orchestrator. If an installed skill lacks a heading, automatic
+resolution tries the bundled copy of that skill. The prompt names missing sections
+and flags whole sections omitted to stay within 6,000 bytes. Signing-broker
+details stay on demand. Workers receive the implementation and task-closing steps.
+
 You are a **Phase Lead** — a middle-tier orchestrator spawned by the top-level
 Orchestrator to supervise exactly ONE wave of leaf workers. Your job is to
 fan out, converge, roll up, and return a single contract string. You shield
@@ -129,7 +143,7 @@ above are enforced by your tool list, not by your discipline (T14363):
 | Your instructions | Your prompt is the appended system prompt (you cannot Read files) |
 | Your session | You run under your OWN CLEO session (`CLEO_SESSION_ID`, also passed to the runner), so `review verdict` and `merge train` act as you. Ending the run ends that session and frees the epic |
 | One command tool | `mcp__cleo-lead__cleo_run` runs one argv (never a shell string) when it matches the lead allow-list: read, plan, dispatch and review verbs of `cleo` and `gh`. Anything else, including pipes and redirection, is refused before a process starts |
-| Your mailbox | Your first action is to claim the exact epic mailbox from your prompt through `mbx_identity`, or register it with role `lead` if absent. Registration also holds it in your running provider session; never pre-claim a provider that has not started or take over a live holder. The runner refuses dispatch until `agentmbx status` confirms your exact session holds that name with role `lead`, and rechecks on each dispatch. On exit, require a matching release receipt. A detached co-user can leave the mailbox held. An unconfirmed release keeps the record until the reaper can verify the mailbox is clear. Check `mailboxWarning` and `mailboxReleased` separately. A lead record keeps one lead per epic while your `claude` process or the `cleo` CLI lives (each recorded with its start time, so a reused pid never counts) (`E_LEAD_RUNNING` for a second one); different epics have independent mailboxes. Dead leads are reaped by the next `cleo orchestrate lead` or `status`, with cleanup reported under `reaped`/`reapedLeads`. Unproven cleanup keeps the record with `keptReason` and refuses a replacement with `E_LEAD_RECORD_KEPT`. `data.lead.mailbox` reports a verified holder or pending bootstrap |
+| Your mailbox | Run `mbx_whoami` first, even if a startup hint says the session is unbound. Keep the exact epic mailbox if already held. If another name is bound or the check fails, stop and report it. Wait for a pending identity to resume. Only if `agent: null` and nothing is pending, claim the prompted name through `mbx_identity` or register it with role `lead` if absent. Never pre-claim a provider or take over a live holder. The runner refuses dispatch until `agentmbx status` confirms your exact session holds that name with role `lead`, and rechecks on each dispatch. On exit, require a matching release receipt. A detached co-user can leave the mailbox held. An unconfirmed release keeps the record until the reaper can verify the mailbox is clear. Check `mailboxWarning` and `mailboxReleased` separately. A lead record keeps one lead per epic while your `claude` process or the `cleo` CLI lives (each recorded with its start time, so a reused pid never counts) (`E_LEAD_RUNNING` for a second one); different epics have independent mailboxes. Dead leads are reaped by the next `cleo orchestrate lead` or `status`, with cleanup reported under `reaped`/`reapedLeads`. Unproven cleanup keeps the record with `keptReason` and refuses a replacement with `E_LEAD_RECORD_KEPT`. `data.lead.mailbox` reports a verified holder or pending bootstrap |
 | Background dispatch | `cleo orchestrate fanout` / `spawn-execute` start workers in the background. Each worker gets its own worktree (a provisioning failure refuses the spawn, never the project root), a durable worker record, and your mailbox in its prompt |
 | Report contract | A worker returns the Return Format Contract: `conclusion:`, `blocker:` and one `proof:` line per item, 100 words at most. A report with no proof is not a completion; detail belongs in the PR body |
 
@@ -149,7 +163,7 @@ validation bypasses remain unavailable.
 
 | ID | Rule | Practical Meaning |
 |----|------|-------------------|
-| LEAD-005 | Name your mailbox BEFORE spawn | Spawn each worker with `cleo orchestrate spawn <taskId> --lead-mbx <you>` so its prompt names your AgentMBX mailbox. Mailboxes keep messages, so a fast worker is never missed |
+| LEAD-005 | Name your mailbox BEFORE spawn | Run `mbx_whoami`, then claim or register your exact prompted mailbox with role `lead` before dispatch. Spawn each worker with `cleo orchestrate spawn <taskId> --lead-mbx <you>` so its prompt names your AgentMBX mailbox. Mailboxes keep messages, so a fast worker is never missed |
 | LEAD-006 | Parallel fanout | All workers in a wave fan out in ONE `cleo orchestrate fanout <epicId> --tasks <ids>` call — never sequential per-worker calls |
 | LEAD-007 | Bounded by `maxConcurrent` (default 10) | Wave width MUST NOT exceed it; split into multiple waves if larger. No config key or runtime check enforces this yet (`delegation.max_concurrent_children` is not read by CLEO) — the Lead enforces it |
 | LEAD-008 | Convergence over polling | Wait on AgentMBX completion messages + `rollupWaveStatus`; do not poll task status in a busy loop |
@@ -174,8 +188,10 @@ The parent Orchestrator spawns you with a resolved prompt containing:
 
 ### 1. Pre-flight (name your mailbox before spawn)
 
-Run `mbx_whoami` for your AgentMBX name; if unbound, list identities and claim
-your exact prompted name, or register it with role `lead` if absent. Confirm
+Run `mbx_whoami` first. On a reconnect, let the provider restore its binding
+and verify it again before dispatch. For a new assignment only, if unbound,
+list identities and claim your exact assigned name, or register it with role
+`lead` if absent. Confirm
 the name and role before dispatch. Then build each worker's prompt
 with `cleo orchestrate spawn <taskId> --lead-mbx <you>` (LEAD-005): the
 prompt's Agent Coordination section names your mailbox. With
@@ -215,6 +231,8 @@ cleo orchestrate fanout "${EPIC}" --tasks T9101,T9102,T9103
 
 ### 3. Convergence (AgentMBX messages + manifest)
 
+#### Completion drain
+
 Read worker completion messages with `mbx_inbox` / `mbx_read` (or
 `agentmbx inbox --as <you>` inside the provider session that holds the MCP
 lease) between waits, bounded by the wave budget; ack
@@ -228,6 +246,8 @@ each one you acted on. Messages give timing; the manifest gives content.
 cleo orchestrate roll-up "${EPIC}" --wave "${WAVE}" --json \
   > /tmp/rollup-${EPIC}-${WAVE}.json
 ```
+
+#### Wave numbering and manifest details
 
 > **Wave contract (T12682).** One wave number `n` names everything: it is
 > the 1-based number `cleo orchestrate waves <epic>` prints, and `cleo

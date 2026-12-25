@@ -56,7 +56,7 @@ on:
           - rc
           - canary
       skip-tests:
-        description: 'Skip the Linux test shards in Preflight (use when main CI is already green for this commit — `cleo release open` sets it after checking). Honoured only with a reused-ci-run that re-verifies here. Lint, typecheck and build still run.'
+        description: 'Reuse Linux floor shards only when Preflight re-verifies reused-ci-run. Other Node versions, lint, typecheck and build still run.'
         type: boolean
         required: false
         default: false
@@ -106,7 +106,7 @@ jobs:
   # T11490 — DHQ-042: the full unsharded test suite can exceed 10 min and
   # time out the preflight. Two mitigations:
   #   (a) `skip-tests` input (default false) — when the caller knows main CI
-  #       is already green, tests can be skipped to avoid the redundant run.
+  #       is already green, its Linux floor shards can be reused.
   #   (b) The test step is sharded across 8 parallel matrix workers, keeping
   #       each shard under 10 min even without skipping.
   # T12309: a dispatch that CANNOT succeed must not cost a full preflight.
@@ -127,7 +127,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
-      run-linux-tests: ${{ steps.tests.outputs.linux }}
+      test-nodes: ${{ steps.tests.outputs.nodes }}
       reused-ci-run-url: ${{ steps.tests.outputs.reused_url }}
     steps:
       - uses: actions/checkout@v4
@@ -147,6 +147,7 @@ jobs:
       - name: Decide which preflight test suites run
         id: tests
         env:
+          FLOOR_NODE: '24'
           SKIP_TESTS: ${{ inputs.skip-tests }}
           VERIFIED_SHA: ${{ inputs.verified-sha }}
           SKIP_REASON: ${{ inputs.skip-reason }}
@@ -218,23 +219,32 @@ jobs:
               fi
             fi
           fi
-          echo "linux=$linux" >> "$GITHUB_OUTPUT"
+          # T15792: main can only cover the floor. Projects without a CI
+          # matrix keep their configured Node version and existing skip rule.
+          nodes=$(node --input-type=module -e '
+            import { existsSync } from "node:fs";
+            const nodes = process.argv[1] === "true" ? [process.env.FLOOR_NODE] : [];
+            if (existsSync("scripts/ci-platform-matrix.mjs")) {
+              const { nodeVersions } = await import("./scripts/ci-platform-matrix.mjs");
+              const push = nodeVersions("push");
+              nodes.push(...nodeVersions("workflow_dispatch").filter(v => !push.includes(v)));
+            }
+            console.log(JSON.stringify(nodes));
+          ' "$linux")
+          echo "nodes=$nodes" >> "$GITHUB_OUTPUT"
           echo "reused_url=$reused_url" >> "$GITHUB_OUTPUT"
-          describe() { if [ "$1" = "true" ]; then echo "runs"; else echo "skipped"; fi; }
           {
             echo "## Preflight test decision"
             echo ""
-            echo "| suite | decision |"
-            echo "|---|---|"
-            echo "| Linux test shards | $(describe "$linux") |"
+            echo "Linux test shards run on Node versions: \`$nodes\`"
             echo ""
             echo "Commit: \`$HEAD_SHA\`"
             if [ -n "$VERIFIED_SHA" ]; then echo "Skips verified against: \`$VERIFIED_SHA\`"; fi
-            if [ -n "$reused_url" ]; then echo "Linux shards reused from main CI run: $reused_url"; fi
+            if [ -n "$reused_url" ]; then echo "Linux floor shards reused from main CI run: $reused_url"; fi
             if [ -n "$SKIP_REASON" ]; then echo ""; echo "Reason: $SKIP_REASON"; fi
             if [ -n "$note" ]; then echo ""; echo "**$note**"; fi
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "linux tests: $(describe "$linux"); macOS tests: never on the release path (T14104)"
+          echo "Linux test Node versions: $nodes"
           if [ -n "$note" ]; then echo "::warning::$note"; fi
       - name: A scoped dispatch needs a committed plan
         run: |
@@ -290,11 +300,10 @@ jobs:
         timeout-minutes: 5
 
   # T11490 — DHQ-042: test shards run in parallel to stay under 10 min.
-  # Skipped when skip-tests=true (e.g. dispatched after a green main CI for
-  # this exact commit) — see "Decide which preflight test suites run".
+  # A verified main run covers only the floor, so Node 26 still runs.
   preflight-test:
-    name: Preflight (test shard ${{ matrix.shard }}/8)
-    if: ${{ needs.dispatch-preconditions.outputs.run-linux-tests == 'true' }}
+    name: Preflight (Node ${{ matrix.node }}, test shard ${{ matrix.shard }}/8)
+    if: ${{ needs.dispatch-preconditions.outputs.test-nodes != '[]' }}
     needs: [dispatch-preconditions]
     runs-on: ubuntu-latest
     # T12309: the job ceiling has to clear the step ceiling it contains. The
@@ -304,6 +313,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        node: ${{ fromJSON(needs.dispatch-preconditions.outputs.test-nodes) }}
         # 8 shards, matching ci.yml's ubuntu sweep (#1716, T13143).
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
@@ -320,7 +330,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: ${{ matrix.node }}
         timeout-minutes: 3
 
       - name: Build worktree-napi native addon BEFORE pnpm install (T9982)
@@ -446,7 +456,8 @@ jobs:
       needs.dispatch-preconditions.result == 'success' &&
       needs.preflight-lint-typecheck.result == 'success' &&
       needs.preflight-build.result == 'success' &&
-      (needs.preflight-test.result == 'success' || needs.preflight-test.result == 'skipped')
+      (needs.preflight-test.result == 'success' ||
+        (needs.preflight-test.result == 'skipped' && needs.dispatch-preconditions.outputs.test-nodes == '[]'))
     timeout-minutes: 20
     outputs:
       branch: ${{ steps.branch.outputs.name }}
@@ -665,11 +676,12 @@ jobs:
       # the rendered notes at `meta.releaseNotes` (the same text that lands in
       # CHANGELOG.md) — use that, and fall back to the JSON only if absent.
       # T13823: the body ends with the preflight evidence, naming the main CI
-      # run whose Linux shards were reused when they were skipped.
+      # run whose floor shards were reused and the versions tested here.
       - name: Render PR body
         id: body
         env:
           REUSED_URL: ${{ needs.dispatch-preconditions.outputs.reused-ci-run-url }}
+          TEST_NODES: ${{ needs.dispatch-preconditions.outputs.test-nodes }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           node -e '
@@ -679,9 +691,8 @@ jobs:
             const reused = process.env.REUSED_URL;
             const evidence =
               "\n\n## Preflight evidence\n\n" +
-              (reused
-                ? "Linux test shards reused from main CI run " + reused + " (re-verified by " + process.env.RUN_URL + ").\n"
-                : "Linux test shards ran in " + process.env.RUN_URL + ".\n");
+              (reused ? "Linux floor shards reused from main CI run " + reused + ".\n" : "") +
+              "Linux test Node versions in " + process.env.RUN_URL + ": " + process.env.TEST_NODES + ".\n";
             fs.writeFileSync(
               "/tmp/bump-pr-body.md",
               (typeof notes === "string" && notes.trim().length > 0

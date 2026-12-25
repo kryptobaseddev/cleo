@@ -1,3 +1,4 @@
+import { hash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,8 @@ import {
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readResumeWorkers } from '../resume-workers.js';
 
+const localRuns = vi.hoisted(() => vi.fn());
+vi.mock('../resume-governed.js', () => ({ readGovernedRuns: localRuns }));
 const records = vi.hoisted(() => vi.fn());
 const worktrees = vi.hoisted(() => vi.fn());
 vi.mock('../resume-git.js', () => ({
@@ -105,9 +108,56 @@ function cursorOf(result: Awaited<ReturnType<typeof read>>) {
 
 describe('T15592 local active Orca evidence', () => {
   beforeEach(() => {
+    localRuns.mockReset();
     records.mockReset().mockResolvedValue([]);
     worktrees.mockReset().mockReturnValue([{ path: root }]);
     identity.mockReset().mockReturnValue({ projectId: 'p1' });
+  });
+
+  it('T15760 shows local evidence through an Orca outage without claiming any dispatch absence', async () => {
+    const summary = { active: 3, waiting: 0, historical: 0, unknown: 0, unregistered: 0 };
+    const runs = ['T4424', 'T4506', null].map((taskId, i) => ({
+      attempt: 'attempt-' + i,
+      taskId,
+      state: 'active',
+    }));
+    localRuns.mockResolvedValue({ summary, runs, reusable: true, digest: 'internal' });
+    const result = await readResumeWorkers(root, async () => {
+      throw Error('runtime unavailable');
+    });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        coverage: 'unavailable',
+        workers: null,
+        reconciliation: null,
+        recheckCursor: null,
+        governed: { summary, runs },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('internal');
+  });
+
+  it('T15760 binds attempts even when worker counts do not change and rejects incomplete reads', async () => {
+    const before = cursorOf(await read(page()));
+    const observed = {
+      summary: { active: 1 },
+      runs: [{ taskId: 'T4424' }],
+      reusable: true,
+      digest: 'one',
+    };
+    localRuns.mockResolvedValue(observed);
+    const cursor = cursorOf(await read(page()));
+    expect(cursor).not.toBe(before);
+    expect(await read(page(), cursor)).toMatchObject({ data: { unchanged: true } });
+    localRuns.mockResolvedValue({ ...observed, digest: 'two' });
+    expect(await read(page(), cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    localRuns.mockResolvedValue({ ...observed, reusable: false });
+    expect(await read(page())).toMatchObject({
+      data: { coverage: 'partial', gaps: ['governed-runs-unverified'], recheckCursor: null },
+    });
+    localRuns.mockResolvedValue(undefined);
+    expect(await read(page(), cursor)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
   });
 
   it('keeps stage, liveness and outcome separate, with no task guess or private data', async () => {
@@ -490,7 +540,7 @@ describe('T15592 local active Orca evidence', () => {
     });
   });
 
-  it('acknowledges an exact live retry only for this roster without proving predecessor exit', async () => {
+  function retryPair() {
     const previous = record(root, 'ctx_old');
     const current = record();
     const first = {
@@ -517,6 +567,68 @@ describe('T15592 local active Orca evidence', () => {
         startBinding: { retryOf: 'ctx_old', runId: 'run_one', orcaTaskId: 'task_one' },
       },
     };
+    return { first, retry, previous };
+  }
+
+  it('reviews a settled retry only with matching release and report, never crediting the predecessor', async () => {
+    const { first, retry } = retryPair();
+    const receipt = 'private-receipt';
+    const releasedAt = '2026-12-24T00:00:00.000Z';
+    const { dispatchId, runId, orcaTaskId, context } = retry.execution;
+    const settled = {
+      ...retry,
+      execution: { ...retry.execution, resourceState: 'stopped', lastReceipt: receipt },
+      resourceRelease: {
+        dispatchId,
+        releasedAt,
+        receipt,
+        receiptDigest: hash('sha256', receipt, 'hex'),
+      },
+      report: {
+        manifestId: 'manifest',
+        ingestedAt: releasedAt,
+        event: { dispatchId, runId, orcaTaskId, runtimeId: context.runtimeId, outcome: 'failed' },
+      },
+    };
+    records.mockResolvedValue([first, settled]);
+    const pending = await read(page());
+    expect(pending).toMatchObject({
+      data: {
+        coverage: 'partial',
+        reconciliation: {
+          finished: [{ dispatchId, lastReport: { outcome: 'failed' } }],
+          superseded: [{ dispatchId: 'ctx_old', retry: dispatchId, exit: 'unknown' }],
+        },
+      },
+    });
+    const token = /--cursor (ack-retries\.[\w-]{43})"/.exec(JSON.stringify(pending))?.[1];
+    if (!token) throw Error('Missing retry review');
+    const cursor = cursorOf(await read(page(), token));
+    expect(await read(page(), cursor)).toMatchObject({ data: { unchanged: true } });
+    expect(JSON.stringify(pending)).not.toContain(receipt);
+    for (const changed of [
+      { ...settled, report: undefined },
+      { ...settled, resourceRelease: undefined },
+      { ...settled, resourceRelease: { ...settled.resourceRelease, dispatchId: 'wrong' } },
+      {
+        ...settled,
+        resourceRelease: { ...settled.resourceRelease, receiptDigest: '0'.repeat(64) },
+      },
+      { ...settled, execution: { ...settled.execution, lastReceipt: 'other' } },
+      {
+        ...settled,
+        report: { ...settled.report, event: { ...settled.report.event, runtimeId: 'other' } },
+      },
+      { ...settled, worktree: '/other' },
+    ]) {
+      records.mockResolvedValue([first, changed]);
+      expect(JSON.stringify(await read(page()))).not.toContain('reviewRetries');
+      expect(await read(page(), token)).toMatchObject({ error: { code: 'E_CURSOR_STALE' } });
+    }
+  });
+
+  it('acknowledges an exact live retry only for this roster without proving predecessor exit', async () => {
+    const { first, retry, previous } = retryPair();
     const live = row();
     live.projection.liveness.verdict = 'live';
     const snapshot = page(live);
@@ -555,6 +667,17 @@ describe('T15592 local active Orca evidence', () => {
     expect(await read(page(row()), token)).toMatchObject(stale);
     expect(await read('orca-unavailable', token)).toMatchObject(stale);
     expect(await read(page(live, row('ctx_extra')), token)).toMatchObject(stale);
+    const runs = [{ taskId: 'T4424' }];
+    localRuns.mockResolvedValue({ summary: { active: 1 }, runs, reusable: true, digest: 'later' });
+    expect(await read(snapshot, token)).toMatchObject(stale);
+    expect(await read(snapshot, cursor)).toMatchObject(stale);
+    const fresh = await read(snapshot);
+    const review = /--cursor (ack-retries\.[\w-]{43})"/.exec(JSON.stringify(fresh))?.[1];
+    if (!review) throw Error('Missing retry review for the new governed attempt');
+    expect(await read(snapshot, review)).toMatchObject({
+      data: { retriesAcknowledged: true, governed: { runs } },
+    });
+    localRuns.mockReset();
     records.mockResolvedValue([{ ...first, retiredAt: 'later' }, retry]);
     expect(await read(snapshot, token)).toMatchObject(stale);
     expect(await read(snapshot, cursor)).toMatchObject(stale);

@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.41.0
+  version: 4.43.0
   tier: core
   install: harness
   covers:
@@ -10,7 +10,7 @@ metadata:
     - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestrate/orca-routing.ts
     - packages/core/src/orchestrate/spawn-ops.ts
-  lastReviewed: 2026-12-22
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -240,6 +240,8 @@ the stage gate (see Plan).
 
 ### Verify
 
+#### PR review
+
 - PR work (ADR-099): the worker's PR body names each task and its ACs
   (`Closes: T#### AC1,AC2`, or `Refs:` for partial delivery). A reviewer agent that is
   not the author reviews the PR head from `cleo review packet <pr> --task <id>` and
@@ -257,6 +259,9 @@ the stage gate (see Plan).
   an agent's `cleo config set` of it is refused and audited).
   Merge on green `CI`; the merge sweep closes the task. A worker that fails its
   criteria is re-spawned with the feedback.
+
+#### No-PR completion
+
 - No-PR work: `cleo done <id> --plan`, then `cleo verify` per gate, then `cleo complete`.
 
 ### Contribution (cross-cutting)
@@ -491,7 +496,11 @@ cannot apply), current `LEAD_DENIED_TOOLS` names denied as a second layer (the r
 binary on an absolute path outside the project with args `mcp`, so a repo's `.mcp.json` cannot
 plant it; otherwise the lead gets the runner alone and `data.lead.mcpWarning` says why. A
 provider that cannot strip tools refuses the spawn (`E_LEAD_TOOLS_UNSTRIPPED`). The lead's prompt
-is composed with role `lead` (ct-lead excerpts) and passed as its appended system prompt. It runs
+is composed with role `lead` from named ct-lead sections plus this skill's PR review and Handoff
+Chain Protocol sections, within a shared 6,000-byte skill-text budget. The lead's
+appended system prompt keeps the owner-decision rules and omits signing-broker
+internals. Workers receive the implementation, quality gate and task-closing
+instructions. The lead runs
 in the project root under its OWN CLEO session (no worktree, no worker record). Admission records
 an epic mailbox generated from the configured base, project id and epic id. Names follow
 AgentMBX's 2–40 character lowercase letter/digit/hyphen rule, retaining a full-input hash
@@ -577,13 +586,15 @@ reviewers. Use a decision tool (`ct-council`, `ct-consensus-voter`, a non-author
 review or the goal engine, `cleo goal`), record the rationale
 (`cleo memory decision-store` or a task note) and proceed.
 
+For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision.
+
 Ask the owner ONLY for this closed list:
 
 - money or spend;
 - irreversible harm or data loss on ANY data, the owner's own included (force or
   destructive operations, deletions without a backup, public posts as the owner);
 - secrets or credentials;
-- owner-reserved items: force/takeOver grants (never self-issued), branch-protection or
+- owner-reserved items: branch-protection or
   deploy bypasses, kind:human goal criteria that name the owner, and anything the owner
   explicitly reserved.
 
@@ -629,7 +640,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 
 **Autonomous scope**: task execution, dependency resolution, manifest writes, wave-order spawning, advancing a new epic to implementation before its children exist (when the stage gate is on).
 
-**Decide and record**: architecture, scope changes, cross-epic work, breaking changes, retries, blocked work. **Requires HITL**: only the closed list in Asking the Owner, which includes force or destructive operations and owner-reserved items (force/takeOver grants, branch-protection or deploy bypasses). Never push to main directly; open a PR.
+**Decide and record**: architecture, scope changes, cross-epic work, breaking changes, retries, blocked work. **Requires HITL**: only the closed list in Asking the Owner, which includes force or destructive operations and owner-reserved items (branch-protection or deploy bypasses). Never push to main directly; open a PR.
 
 > Full autonomous constraints and injection templates: `references/autonomous-operation.md`
 
