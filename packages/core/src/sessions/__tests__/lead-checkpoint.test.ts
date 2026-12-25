@@ -18,7 +18,7 @@ import { leadRecordsDir } from '../../orchestrate/lead-records-dir.js';
 import { recordWorker } from '../../orchestrate/worker-records.js';
 import { drainWarnings } from '../../output.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
-import { sessionStart } from '../../session/engine-ops.js';
+import { sessionStart, sessionStatus } from '../../session/engine-ops.js';
 import {
   bindTestSession,
   createTestDb,
@@ -947,6 +947,23 @@ describe('lead crash checkpoint (T15649)', () => {
     if (!lead || !worker) throw new Error('sessions were not seeded');
     expect(await isLeadSession(env.tempDir, { ...worker, startedAt: later })).toBe(false);
     expect(await isLeadSession(env.tempDir, lead)).toBe(true);
+  });
+
+  it('T15777: a fresh provider holding the live project seat recovers an unnamed checkpointed lead', async () => {
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
+    await saveAction();
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
+      sessionId: LEAD,
+      agent: null,
+    });
+    await bindProcess(LEAD, 'harness:claude:999999999@gone');
+    actAs('', 'restarted');
+    seat('restarted');
+    expect(await sessionStatus(env.tempDir)).toMatchObject({
+      success: true,
+      data: { bindingSource: 'seat', session: { id: LEAD } },
+    });
+    expect(await resolveBoundSessionId(env.tempDir)).toBe(LEAD);
   });
 
   it('keeps the seat from the next lead while the holder may live, and saves its note', async () => {

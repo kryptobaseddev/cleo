@@ -7,6 +7,7 @@ metadata:
   install: harness
   covers:
     - packages/core/src/orchestration/lead-rollup.ts
+    - packages/core/src/orchestration/spawn-prompt.ts
     - packages/core/src/orchestration/waves.ts
     - packages/core/src/orchestrate/lead.ts
     - packages/adapters/src/providers/claude-code/lead-session.ts
@@ -104,6 +105,13 @@ agent remains the only hard guarantee against OS-level tracing.
 
 > **The Mantra**: *Aggregate, don't expose. Name your mailbox before spawn. Convergence over polling. Roll up in one contract.*
 
+Tier-1 lead prompts select the named Core Identity, Operational Rules, Parallel
+Fanout and Completion drain sections below, plus PR review and Handoff Chain
+Protocol from ct-orchestrator. If an installed skill lacks a heading, automatic
+resolution tries the bundled copy of that skill. The prompt names missing sections
+and flags whole sections omitted to stay within 6,000 bytes. Signing-broker
+details stay on demand. Workers receive the implementation and task-closing steps.
+
 You are a **Phase Lead** — a middle-tier orchestrator spawned by the top-level
 Orchestrator to supervise exactly ONE wave of leaf workers. Your job is to
 fan out, converge, roll up, and return a single contract string. You shield
@@ -153,7 +161,7 @@ validation bypasses remain unavailable.
 
 | ID | Rule | Practical Meaning |
 |----|------|-------------------|
-| LEAD-005 | Name your mailbox BEFORE spawn | Spawn each worker with `cleo orchestrate spawn <taskId> --lead-mbx <you>` so its prompt names your AgentMBX mailbox. Mailboxes keep messages, so a fast worker is never missed |
+| LEAD-005 | Name your mailbox BEFORE spawn | Run `mbx_whoami`, then claim or register your exact prompted mailbox with role `lead` before dispatch. Spawn each worker with `cleo orchestrate spawn <taskId> --lead-mbx <you>` so its prompt names your AgentMBX mailbox. Mailboxes keep messages, so a fast worker is never missed |
 | LEAD-006 | Parallel fanout | All workers in a wave fan out in ONE `cleo orchestrate fanout <epicId> --tasks <ids>` call — never sequential per-worker calls |
 | LEAD-007 | Bounded by `maxConcurrent` (default 10) | Wave width MUST NOT exceed it; split into multiple waves if larger. No config key or runtime check enforces this yet (`delegation.max_concurrent_children` is not read by CLEO) — the Lead enforces it |
 | LEAD-008 | Convergence over polling | Wait on AgentMBX completion messages + `rollupWaveStatus`; do not poll task status in a busy loop |
@@ -221,6 +229,8 @@ cleo orchestrate fanout "${EPIC}" --tasks T9101,T9102,T9103
 
 ### 3. Convergence (AgentMBX messages + manifest)
 
+#### Completion drain
+
 Read worker completion messages with `mbx_inbox` / `mbx_read` (or
 `agentmbx inbox --as <you>` inside the provider session that holds the MCP
 lease) between waits, bounded by the wave budget; ack
@@ -234,6 +244,8 @@ each one you acted on. Messages give timing; the manifest gives content.
 cleo orchestrate roll-up "${EPIC}" --wave "${WAVE}" --json \
   > /tmp/rollup-${EPIC}-${WAVE}.json
 ```
+
+#### Wave numbering and manifest details
 
 > **Wave contract (T12682).** One wave number `n` names everything: it is
 > the 1-based number `cleo orchestrate waves <epic>` prints, and `cleo
