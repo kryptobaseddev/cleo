@@ -89,6 +89,7 @@ const RECEIPT = {
   target: { cli: 'claude', session_id: HARNESS, agent: MAILBOX },
   result: { agent: MAILBOX, released: true, detached: true },
 };
+const PENDING_RELEASE = { ...RECEIPT, status: 'pending', result: undefined };
 
 /**
  * A fake `agentmbx` holding {@link MAILBOX} for one provider session.
@@ -315,7 +316,14 @@ describe('session end (T15648)', () => {
       () => exec('DROP TRIGGER probe'),
     ],
     ['save.verify', () => (fault.readBack = 1), () => (fault.readBack = 0)],
-    ['mail.release', () => void agentmbx({ answer: {}, frees: false }), () => void agentmbx()],
+    [
+      'mail.release',
+      () => void agentmbx({ answer: PENDING_RELEASE, frees: false }),
+      () => {
+        // The original request completed while the end was interrupted.
+        agentmbx().held = false;
+      },
+    ],
     ['seat.release', () => (fault.seat = true), () => (fault.seat = false)],
     [
       'commit',
@@ -661,8 +669,11 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toHaveLength(1);
   });
 
-  it('says that nothing can be looked up when AgentMBX returned no receipt id', async () => {
-    const box = agentmbx({ answer: '', frees: true });
+  it.each([
+    { answer: '', frees: true },
+    { answer: {}, frees: false },
+  ])('keeps an end without a receipt id unresolved even on retry (frees=$frees)', async (input) => {
+    const box = agentmbx(input);
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(await sessionEnd(root)).toMatchObject({
       ...refused,
@@ -760,13 +771,13 @@ describe('session end mailbox (T15648)', () => {
     };
     claim();
     const epoch = seat().epoch;
-    agentmbx({ answer: {}, frees: false });
+    agentmbx({ answer: PENDING_RELEASE, frees: false });
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(seat()).toMatchObject({ holder: 'lead', epoch });
 
     office.releaseOffice(db, { scope, agent: 'lead' });
     claim();
-    agentmbx();
+    agentmbx().held = false;
     expect(await sessionEnd(root)).toMatchObject({
       success: false,
       error: {
