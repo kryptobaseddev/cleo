@@ -49,7 +49,7 @@ import { setFormatContext } from './format-context.js';
 import { COMMAND_MANIFEST } from './generated/command-manifest.js';
 import { buildAliasMap, createCustomShowUsage } from './help-renderer.js';
 import { extractIdempotencyKeyArg, setIdempotencyKeyContext } from './idempotency-context.js';
-import { lazyCommand } from './lazy-command.js';
+import { lazyCommand, preflightCommand } from './lazy-command.js';
 import { releaseCliThreadpoolEnv } from './lib/cli-threadpool-env.js';
 import { didYouMean, suggestCommands } from './lib/did-you-mean.js';
 import {
@@ -61,7 +61,7 @@ import {
 import { maybePromptFirstRun } from './lib/first-run-detection.js';
 import { isInteractiveInvocation } from './lib/interactive-commands.js';
 import { isWarmDaemonProcess, settleThenExit } from './lib/settle-then-exit.js';
-import { normalizeGlobalValueFlags } from './lib/strict-args.js';
+import { DESCRIBE_SENTINEL, normalizeGlobalValueFlags } from './lib/strict-args.js';
 import { isSyncProbeInvocation } from './lib/sync-probe-commands.js';
 import { resolveFormat } from './middleware/output-format.js';
 import { installModuleResolveFastPath } from './module-resolve-fast-path.js';
@@ -427,7 +427,7 @@ async function startCli(): Promise<void> {
   // the flag; the scan still sees the original vector.
   const normalizedArgv = normalizeGlobalValueFlags(argv);
   const dispatchArgv =
-    describeFlag && !isHelpOrVersion ? [...normalizedArgv, '__cleo_describe__'] : normalizedArgv;
+    describeFlag && !isHelpOrVersion ? [...normalizedArgv, DESCRIBE_SENTINEL] : normalizedArgv;
 
   await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage);
 }
@@ -568,6 +568,10 @@ async function runMainWithLafsEnvelope(
   preloadExitPath();
 
   await withWarningCollector(collector, async () => {
+    // T15764 — refuse an unknown flag or a stray positional BEFORE the startup
+    // bookkeeping below: a refused `cleo cloud sync status` must write no
+    // encounter or heartbeat row and start no presence refresh or auto-sync.
+    await preflightCommand(subCommands, rawArgs);
     // T12354 — record this checkout in the registry path map and WAIT for it,
     // BEFORE the command runs: many commands leave through process.exit (an
     // empty `cleo list` exits 100), skipping any hook placed after them, and a

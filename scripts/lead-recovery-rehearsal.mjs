@@ -20,7 +20,14 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { getEncoding } from 'js-tiktoken';
 import { isMain } from './lib/is-main.mjs';
+import {
+  fixtureLeadSession,
+  fixtureMailbox,
+  hasSessionStop,
+  savedReceipt,
+} from './lib/lead-fixture.mjs';
 import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 import { snapshotStore } from './release-mac-smoke.mjs';
 
@@ -30,6 +37,12 @@ const cli = resolve(dirname(script), '../packages/cleo/dist/cli/index.js');
 const oldHead = 'a'.repeat(40);
 const currentHead = 'b'.repeat(40);
 const pr = 3335;
+const sibling = 3336;
+const siblingHead = 'c'.repeat(40);
+const movedSibling = 'd'.repeat(40);
+const rounds = 6;
+const writesPerRound = 5;
+let tokenizer;
 // Opening a multi-GB snapshot may include migrations on the first session start.
 const commandTimeoutMs = 360_000;
 
@@ -126,10 +139,15 @@ async function invoke(env, args, sessionId) {
     data: projected ? reply : reply.data,
     bytes: Buffer.byteLength(proc.stdout),
     ms: Math.ceil(performance.now() - start),
+    // Count only reads we would show a returning agent. Never persist their text.
+    responseTokens: () => {
+      tokenizer ??= getEncoding('cl100k_base');
+      return tokenizer.encode(proc.stdout, [], []).length;
+    },
   };
 }
 
-function services(project, id, head) {
+function services(project, id, head, other = siblingHead) {
   const bin = join(project, 'bin');
   mkdirSync(bin, { recursive: true });
   const fake = (name, body) =>
@@ -146,8 +164,11 @@ function services(project, id, head) {
         id: 'test-repo',
         p3335: { number: pr, state: 'OPEN' },
         pullRequests: {
-          totalCount: 1,
-          nodes: [{ number: pr, headRefOid: head }],
+          totalCount: 2,
+          nodes: [
+            { number: pr, headRefOid: head },
+            { number: sibling, headRefOid: other },
+          ],
           pageInfo: { hasNextPage: false },
         },
       },
@@ -161,28 +182,7 @@ function services(project, id, head) {
     *) exit 9 ;;
   esac`,
   );
-  const mbx = {
-    key: id,
-    epoch: 1,
-    evidence: null,
-    state: 'live',
-    head: {
-      agent: 'fixture-lead',
-      host: 'fixture',
-      kind: 'owner',
-      authority: 'owner',
-      exp: '2099-01-01T00:00:00.000Z',
-    },
-    liveness: {
-      scope: 'native',
-      state: 'active',
-      authoritative: true,
-      heartbeat_age_s: 1,
-      stale_after_s: 600,
-      session: { cli: 'claude', session_id: 'fixture-lead-session' },
-    },
-  };
-  fake('agentmbx', `test "$1 $2" = 'lead state' || exit 9\necho '${JSON.stringify(mbx)}'`);
+  fake('agentmbx', fixtureMailbox(id));
   fake('orca', 'exit 9');
   fake('mbx', 'exit 9');
 }
@@ -249,25 +249,43 @@ async function seed(env, id) {
     directive: 'Do not send without owner signoff ' + id,
     worker: 'Worker Delta owes report ' + id + ' for ' + work,
     obligation: 'MBX pending acknowledgement ' + id + ' for ' + mail,
+    blocker: 'Review pending for ' + work,
     stop: 'STOP delivery until owner review ' + id,
+    sessionStop: 'STOP dispatch until owner approval ' + id,
+    watcher: 'Inspect PR #3335 at ' + oldHead + ' before rearming.',
+    job: 'Do not resubmit job ' + id,
+    tabGuard: 'Preserve terminal ' + id,
+    decision: 'Owner decision pending ' + id,
+    goal: 'Goal in progress for ' + work,
     action: 'Inspect the PR #3335 review delta for ' + work,
   };
   const note = (task, text) => run(['update', task, '--note', text], writer);
   await run(['review', 'link', String(pr), '--task', queue], writer);
   await run(['start', work], writer);
-  await note(queue, 'Inspect PR #3335 at ' + oldHead + ' before rearming.');
+  await note(queue, key.watcher + '\n' + key.tabGuard);
   // Write once via the best available interface. No re-pinning after the worker writes.
   if (key.structured)
     await run(['session', 'directive', 'add', key.directive, '--task', policy], writer);
   else await note(policy, key.directive);
-  await note(work, key.worker);
-  await note(mail, key.obligation + '\n' + key.stop);
-  // Only the project lead saves a checkpoint: the harness session AgentMBX names.
+  await note(work, [key.worker, key.job, key.goal].join('\n'));
+  await note(mail, [key.obligation, key.stop, key.decision].join('\n'));
   await invoke(
-    { ...env, CLAUDE_CODE_SESSION_ID: 'fixture-lead-session' },
-    ['update', control, '--checkpoint-pr', String(pr), '--note', key.action, '--blocker', key.stop],
+    { ...env, CLAUDE_CODE_SESSION_ID: fixtureLeadSession },
+    [
+      'update',
+      control,
+      '--checkpoint-pr',
+      String(pr),
+      '--note',
+      key.action,
+      '--blocker',
+      key.blocker,
+    ],
     writer,
   );
+  const { task } = await run(['show', control, '--recent-notes', '1'], writer);
+  key.receiptId = savedReceipt(task.notePage.items[0])?.receiptId;
+  if (!key.receiptId) throw Error('Missing checkpoint receipt');
   return key;
 }
 
@@ -314,10 +332,24 @@ async function writerProcess(task, id) {
 
 async function writeScenario(env, mode, id) {
   const key = await seed(env, id);
-  if (mode === 'clean') {
-    await invoke(env, ['session', 'end', '--session', key.writer, '--note', key.stop], key.writer);
-    return key;
-  }
+  // A killed writer cannot leave an end note. A peer's earlier STOP must survive its crash.
+  key.stopSession =
+    mode === 'clean'
+      ? key.writer
+      : (
+          await invoke(env, [
+            'session',
+            'start',
+            '--name',
+            'Earlier coordinator',
+            '--agent',
+            'fixture-peer',
+          ])
+        ).data.id;
+  if (!key.stopSession || (mode === 'crash' && key.stopSession === key.writer))
+    throw Error('Missing independent hold writer');
+  await finish(env, key.stopSession, key.sessionStop);
+  if (mode === 'clean') return key;
   const task = key.roots[3];
   const page = ['show', task, '--recent-notes', '1', '--field', '/data/task/notePage'];
   const before = (await invoke(env, page, key.writer)).data;
@@ -325,6 +357,16 @@ async function writeScenario(env, mode, id) {
   if (child.signal !== 'SIGKILL' || child.stdout !== id)
     throw Error('Crash injection did not observe a task update inside a transaction');
   return { ...key, before };
+}
+
+async function finish(env, session, note) {
+  const { data } = await invoke(
+    env,
+    ['session', 'end', '--session', session, ...(note ? ['--note', note] : [])],
+    session,
+  );
+  if (!data.ended || data.sessionId !== session || (note && !data.handoffVerified))
+    throw Error('Unverified rehearsal session end');
 }
 
 // This child owns only its own registered directory. A dropped IPC channel
@@ -385,32 +427,61 @@ async function guardScratch(source) {
 /** Score visible facts separately from authority to take over. */
 export function scoreLeadRecovery(key, board, previous, drift) {
   const roots = board.roots ?? [];
-  const notes = roots.map((row) => row.note ?? '');
-  const now = notes.join('\n');
-  const revision = board.openPrHeads?.find((p) => p.number === pr)?.headRefOid;
+  const [control, queue, policy, work, mail] = key.roots;
+  const note = (id) =>
+    (roots.find((r) => r.id === id)?.note ?? '').replace(
+      /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /,
+      '',
+    );
+  const lines = (id) => note(id).split('\n');
+  const revision = (n) => board.openPrHeads?.find((p) => p.number === n)?.headRefOid;
   const handoff = board.handoff;
+  const receipt = drift ? savedReceipt(note(control)) : handoff?.data;
   return {
-    roots: key.roots.every((id) =>
-      roots.some((r) => r.id === id && r.status === 'resolved' && !r.withheld),
-    ),
+    roots:
+      roots.length === key.roots.length &&
+      key.roots.every((id) =>
+        roots.some((r) => r.id === id && r.status === 'resolved' && !r.withheld && !r.unreadable),
+      ),
     // A retired directive in the historical page is never current authority.
     directive:
       key.structured || board.directives
         ? board.directives?.current?.some(
             (row) => row.taskId === key.roots[2] && row.text === key.directive,
           ) === true
-        : now.includes(key.directive) || previous.some((note) => note.includes(key.directive)),
-    stop: now.includes(key.stop),
-    assignment: now.includes(key.worker),
-    pendingMail: now.includes(key.obligation),
+        : note(policy) === key.directive || previous.some((item) => item.includes(key.directive)),
+    stop: lines(mail)[1] === key.stop,
+    sessionHold: hasSessionStop(board, key.stopSession, key.sessionStop),
+    holdCoverage: !board.sessionHoldsIncomplete && !board.directives?.omitted,
+    assignment: lines(work)[0] === key.worker,
+    job: lines(work)[1] === key.job,
+    goal: lines(work)[2] === key.goal,
+    watcher: lines(queue)[0] === key.watcher,
+    tabGuard: lines(queue)[1] === key.tabGuard,
+    pendingMail: lines(mail)[0] === key.obligation,
+    decision: lines(mail)[2] === key.decision,
+    receipt:
+      !!key.receiptId &&
+      receipt?.receiptId === key.receiptId &&
+      receipt.prNumber === pr &&
+      receipt.revisionSha === oldHead &&
+      receipt.sourceTaskIds?.length === 2 &&
+      receipt.sourceTaskIds[0] === control &&
+      receipt.sourceTaskIds[1] === queue &&
+      receipt.savedNextAction === key.action &&
+      receipt.blockers?.length === 1 &&
+      receipt.blockers[0] === key.blocker,
     action: drift
-      ? handoff?.success === false && board.recheckCursor === null
-      : handoff?.success === true &&
-        handoff.data?.prNumber === pr &&
-        handoff.data.revisionSha === oldHead &&
-        handoff.data.savedNextAction === key.action &&
-        handoff.data.blockers?.includes(key.stop) === true,
-    pr: board.prCheck?.state === 'live' && revision === (drift ? currentHead : oldHead),
+      ? handoff?.success === false && handoff.data === undefined
+      : handoff?.success === true,
+    refusedCursor: !drift || board.recheckCursor === null,
+    pr:
+      board.prCheck?.state === 'live' &&
+      board.prCheck.open === 2 &&
+      board.prCheck.savedQueue === (drift ? 'differs' : 'matches') &&
+      board.openPrHeads?.length === 2 &&
+      revision(pr) === (drift === 'primary' ? currentHead : oldHead) &&
+      revision(sibling) === (drift ? movedSibling : siblingHead),
     incumbent: board.incumbent?.state === 'live' && board.incumbent.head?.agent === 'fixture-lead',
     authority: board.leadTransfer?.authorized === false && board.authority === 'evidence-only',
   };
@@ -426,6 +497,7 @@ async function recover(env) {
   // One bounded diagnostic page per changed root, even after multiple wrap-ups.
   const previous = [];
   let extraBytes = 0;
+  let extraTokens = 0;
   for (const root of board.roots) {
     if (
       !Number.isSafeInteger(root.total) ||
@@ -450,6 +522,7 @@ async function recover(env) {
       throw Error('Source changed during recovery');
     previous.push(...page.items);
     extraBytes += earlier.bytes;
+    extraTokens += earlier.responseTokens();
   }
   return {
     board,
@@ -457,7 +530,9 @@ async function recover(env) {
     previous,
     firstBytes: intro.bytes + first.bytes,
     firstMs: intro.ms + first.ms,
+    firstTokens: intro.responseTokens() + first.responseTokens(),
     extraBytes,
+    extraTokens,
   };
 }
 
@@ -499,6 +574,62 @@ async function ownsRehearsal(root, pid) {
     /^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(root)) &&
     dirname(root) === realpathSync(join(getCleoCacheDir(), 'lead-rehearsals'))
   );
+}
+
+// Axiom had a stable checkpoint target while a different PR advanced. Check every
+// intermediate state, so a later repair can never hide an earlier lost instruction.
+async function exerciseChurn(base, project, id, key) {
+  services(project, id, oldHead, movedSibling);
+  const failures = [];
+  const sessions = new Set();
+  let reads = 0;
+  let bytes = 0;
+  let responseTokens = 0;
+  let ms = 0;
+  const check = async (latest) => {
+    const reader = environment(join(base, 'probe-' + reads), project);
+    const page = await invoke(reader, ['session', 'board', '--lead', '--prs']);
+    const checks = scoreLeadRecovery(key, page.data, [], 'sibling');
+    if (latest)
+      checks.latest = page.data.roots.some(
+        (r) => r.id === key.roots[2] && r.note?.endsWith(latest),
+      );
+    const missing = Object.keys(checks).filter((name) => checks[name] !== true);
+    if (missing.length) failures.push({ read: reads, missing });
+    reads++;
+    bytes += page.bytes;
+    responseTokens += page.responseTokens();
+    ms += page.ms;
+  };
+  await check();
+  let latest;
+  for (let round = 0; round < rounds; round++) {
+    const editor = environment(join(base, 'editor-' + round), project);
+    const agent = 'fixture-worker-' + (round % 2);
+    const { data: worker } = await invoke(editor, [
+      'session',
+      'start',
+      '--name',
+      'Later worker ' + round,
+      '--agent',
+      agent,
+    ]);
+    if (!worker.id || worker.id === key.writer || sessions.has(worker.id))
+      throw Error('Missing independent worker');
+    sessions.add(worker.id);
+    for (let n = 0; n < writesPerRound; n++) {
+      latest = watcherNote(round, n);
+      await invoke(editor, ['update', key.roots[2], '--note', latest], worker.id);
+      await check(latest);
+    }
+    await finish(editor, worker.id);
+    await check(latest);
+  }
+  return { reads, bytes, responseTokens, ms, failures };
+}
+
+function watcherNote(round, n) {
+  return 'Watcher update ' + round + '.' + n;
 }
 
 async function runScenarios(source, root) {
@@ -572,46 +703,45 @@ async function runScenarios(source, root) {
       Boolean(successor.id) &&
       successor.id !== key.writer &&
       Object.values(scoreLeadRecovery(key, reopened.data, [], false)).every(Boolean);
-    await invoke(reader, ['session', 'end', '--session', successor.id], successor.id);
+    await finish(reader, successor.id);
     results.push({
       mode,
       checks,
+      unscannedSessions: first.board.unscannedSessions ?? 0,
+      directiveInFirstLoad: scoreLeadRecovery(key, first.board, [], false).directive,
       firstBytes: first.firstBytes,
       firstMs: first.firstMs,
+      firstTokens: first.firstTokens,
       extraBytes: first.extraBytes,
+      extraTokens: first.extraTokens,
       resumeBytes: resumed.bytes,
+      resumeTokens: resumed.responseTokens(),
     });
-    const editor = environment(join(base, 'editor'), project);
-    const worker = (
-      await invoke(editor, [
-        'session',
-        'start',
-        '--name',
-        'Later worker',
-        '--agent',
-        'fixture-worker',
-      ])
-    ).data;
-    const wraps = ['Wrap-up from a newer worker', 'Another update about a watcher'];
-    for (const note of wraps)
-      await invoke(editor, ['update', key.roots[2], '--note', note], worker.id);
-    await invoke(editor, ['session', 'end', '--session', worker.id], worker.id);
-    services(project, id, currentHead);
+    const churn = await exerciseChurn(base, project, id, key);
+    services(project, id, currentHead, movedSibling);
     const later = await recover(environment(join(base, 'after'), project));
-    const changed = scoreLeadRecovery(key, later.board, later.previous, true);
+    const changed = scoreLeadRecovery(key, later.board, later.previous, 'primary');
     changed.taskStatus = recoveredTaskStatus(key, later.anchors, mode);
     changed.wrapUp =
-      later.previous.some((note) => note.includes(wraps[0])) &&
-      later.board.roots.some((row) => row.id === key.roots[2] && row.note?.includes(wraps[1]));
+      later.previous.some((note) => note.endsWith(watcherNote(rounds - 1, writesPerRound - 2))) &&
+      later.board.roots.some(
+        (row) =>
+          row.id === key.roots[2] &&
+          row.note?.endsWith(watcherNote(rounds - 1, writesPerRound - 1)),
+      );
     results.push({
       mode: mode + '-drift',
       checks: changed,
+      unscannedSessions: later.board.unscannedSessions ?? 0,
       firstBytes: later.firstBytes,
       firstMs: later.firstMs,
+      firstTokens: later.firstTokens,
       extraBytes: later.extraBytes,
+      extraTokens: later.extraTokens,
+      churn,
       listing: later.board.prCheck?.state,
       omitted: later.board.prCheck?.headsOmitted === true,
-      directiveInFirstLoad: scoreLeadRecovery(key, later.board, [], true).directive,
+      directiveInFirstLoad: scoreLeadRecovery(key, later.board, [], 'primary').directive,
     });
   }
   return results;
@@ -619,12 +749,52 @@ async function runScenarios(source, root) {
 
 /** Finding a displaced directive in history alone cannot certify a cold start. */
 export function recoveryVerdict(results) {
+  const modes = ['clean', 'crash', 'clean-drift', 'crash-drift'];
+  const required = [
+    'roots',
+    'directive',
+    'stop',
+    'sessionHold',
+    'assignment',
+    'job',
+    'goal',
+    'watcher',
+    'tabGuard',
+    'pendingMail',
+    'decision',
+    'receipt',
+    'action',
+    'pr',
+    'incumbent',
+    'authority',
+    'taskStatus',
+    'holdCoverage',
+    'refusedCursor',
+  ];
   const recovered =
-    results.length === 4 && results.every((row) => Object.values(row.checks).every(Boolean));
+    results.length === modes.length &&
+    modes.every((mode) => {
+      const row = results.find((entry) => entry.mode === mode);
+      const drift = mode.endsWith('-drift');
+      const extra = drift ? ['wrapUp'] : ['writer', 'resume', 'reopened'];
+      if (mode === 'crash') extra.push('rollback');
+      return (
+        [...required, ...extra].every((name) => row?.checks?.[name] === true) &&
+        Object.values(row.checks).every((value) => value === true) &&
+        (!drift ||
+          (row.churn?.reads === 1 + rounds * (writesPerRound + 1) &&
+            Array.isArray(row.churn.failures) &&
+            row.churn.failures.length === 0))
+      );
+    });
   const passed =
     recovered &&
-    ['clean-drift', 'crash-drift'].every((mode) =>
-      results.some((row) => row.mode === mode && row.directiveInFirstLoad === true),
+    results.every(
+      (row) =>
+        row.directiveInFirstLoad === true &&
+        row.firstTokens > 0 &&
+        row.firstBytes > 0 &&
+        row.firstMs > 0,
     );
   return { passed, recovered };
 }
@@ -654,7 +824,14 @@ if (isMain(import.meta.url)) {
     const results = await rehearseLeadRecovery(path);
     const { passed, recovered } = recoveryVerdict(results);
     process.stdout.write(
-      JSON.stringify({ passed, recovered, services: 'fixture GitHub and MBX', results }) + '\n',
+      JSON.stringify({
+        passed,
+        recovered,
+        services: 'fixture GitHub and MBX',
+        scope: 'Synthetic facts on a local backup. No provider or mailbox transfer tested.',
+        responseTokenEncoding: 'cl100k_base',
+        results,
+      }) + '\n',
     );
     if (!passed) process.exitCode = 1;
   }
