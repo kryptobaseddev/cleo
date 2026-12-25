@@ -39,7 +39,13 @@ case ${1-} in
   find|current|next|list|session)
     # Match warmEnabled in warm-client.js. Missing token goes through the JS
     # client's guarded autostart so the first read can prime later calls.
-    # The native client checks the complete lead arguments before connecting.
+    # Native read-only `session status` bypasses warm gating unless CLEO_NATIVE=0 (T15801);
+    # the native client checks the complete lead arguments before connecting.
+    if [ "$1" = session ] && [ "${2-}" = status ] && [ "${CLEO_NATIVE-}" != 0 ] &&
+      [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
+      CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
+        exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
+    fi
     if { [ "$1" != session ] || { [ "${2-}" = board ] && [ "${3-}" = --lead ]; }; } &&
       [ "${CLEO_WARM-}" != 0 ] && {
       [ "${CLEO_WARM-}" = 1 ] || [ "${CLEO_WARM_AUTOSTART-}" = 1 ] ||

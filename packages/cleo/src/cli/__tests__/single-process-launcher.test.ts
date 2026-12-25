@@ -107,6 +107,15 @@ if [ "$1" = --version ]; then echo '{"data":{"version":"1"}}'; else echo native;
     // and falls back to Node when CLEO_NATIVE=0 (with CLEO_WARM=0).
     expect(exec(bin, ['show', 'T1'], { CLEO_WARM: '0', CI: 'true' }).stdout).toBe('native\n');
     expect(exec(bin, ['show', 'T1'], { CLEO_WARM: '0', CLEO_NATIVE: '0' }).stdout).toBe('node');
+    // T15801: `session status` routes through the native front door unless CLEO_NATIVE=0;
+    // other session subcommands stay on the Node path when warm is off.
+    expect(exec(bin, ['session', 'status'], { CLEO_WARM: '0', CI: 'true' }).stdout).toBe(
+      'native\n',
+    );
+    expect(exec(bin, ['session', 'status'], { CLEO_WARM: '0', CLEO_NATIVE: '0' }).stdout).toBe(
+      'node',
+    );
+    expect(exec(bin, ['session', 'list'], { CLEO_WARM: '0' }).stdout).toBe('node');
     expect(exec(bin, ['add'], { CLEO_WARM: '1' }).stdout).toBe('node');
     // Unloadable / broken binary fails the probe and is dropped so Node handles everything.
     writeFileSync(join(native, 'cleo-warm'), 'NOT_AN_EXECUTABLE_BINARY');
