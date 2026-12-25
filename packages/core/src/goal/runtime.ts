@@ -57,7 +57,14 @@ export const GOAL_BINS = ['cleo-goal', 'ocg'] as const;
 export const GOAL_INSTALL_COMMAND = `npm i -g ${GOAL_PACKAGE}@latest`;
 
 /** Harnesses `cleo goal install` accepts, in rollout order (owner decision). */
-export const GOAL_HARNESSES = ['opencode', 'claude', 'codex', 'hermes', 'kimi'] as const;
+export const GOAL_HARNESSES = [
+  'opencode',
+  'claude',
+  'codex',
+  'hermes',
+  'kimi',
+  'antigravity',
+] as const;
 
 /** One of {@link GOAL_HARNESSES}. */
 export type GoalHarness = (typeof GOAL_HARNESSES)[number];
@@ -709,8 +716,8 @@ export interface GoalInstallResult {
   readonly bin: string;
   /** `opencode`: the `cleo-goal install --project --json` reply. */
   readonly goal?: GoalRuntimeInstall;
-  /** Stop dispatcher outcome for Claude Code, Codex or Kimi. */
-  readonly delivery?: HeavyHookDeliveryOutcome;
+  /** Stop dispatcher outcome for Claude Code, Codex, Kimi or Antigravity. */
+  readonly delivery?: HeavyHookDeliveryOutcome | HeavyHookDeliveryOutcome<'antigravity'>;
   /** Launch Kimi with the project's isolated config and session history. */
   readonly launch?: string;
 }
@@ -727,6 +734,7 @@ export interface GoalInstallResult {
  *   stop`, T13796), which runs the goal tick, whatever the heavy-command mode;
  *   no separate Stop hook and no `PreToolUse` hook.
  * - `kimi`: install Stop in an isolated project home and return the launch command.
+ * - `antigravity`: install Stop in the project's `.agents/hooks.json`.
  * - `hermes`: `E_NOT_IMPLEMENTED` until the pilot (T13822).
  *
  * @param projectRoot - absolute project root
@@ -784,9 +792,14 @@ export async function installGoalForHarness(
   const { loadHeavyHookDelivery } = await import('../resources/heavy-command-hook-delivery.js');
   const api = await loadHeavyHookDelivery();
   const delivery =
-    h === 'kimi'
-      ? api.syncProjectKimiStop?.(projectRoot)
-      : await api.syncProjectStopDispatch?.(projectRoot, h === 'claude' ? 'claude-code' : 'codex');
+    h === 'antigravity'
+      ? await api.syncProjectAntigravityStop?.(projectRoot)
+      : h === 'kimi'
+        ? api.syncProjectKimiStop?.(projectRoot)
+        : await api.syncProjectStopDispatch?.(
+            projectRoot,
+            h === 'claude' ? 'claude-code' : 'codex',
+          );
   if (delivery === undefined) {
     // @sync-invariant none:local-only the installed adapters package predates Stop-only delivery; nothing is written
     return engineError(

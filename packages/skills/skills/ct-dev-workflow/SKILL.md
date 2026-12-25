@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.28.0
+version: 3.29.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.28.0
+  version: 3.29.0
   tier: core
   install: harness
   covers:
@@ -705,7 +705,7 @@ Launcher faults allow locally regardless of checker error policy. File inputs an
 provider records use bounded regular-file reads; FIFOs are rejected. Unsupported
 provider bindings remain unsupported in delivery summaries, including mixed bindings.
 
-The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claude-code|codex|kimi`
+The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claude-code|codex|kimi|antigravity`
 (T13796), in order goal tick → ask-enforce. Stop fires at every turn end, so it NEVER ends the CLEO
 session (T13913): ending there deleted the terminal binding every turn. Claude Code's `SessionEnd`
 hook (`cleo hook session-end`, always installed) runs `cleo session end --quiet` detached, waited for
@@ -721,6 +721,11 @@ The third warns and falls through to ask-enforce, as do missing and failed ticks
 For Kimi, run `cleo goal install --harness kimi` and use the receipt's launch command.
 It selects a separate project `KIMI_CODE_HOME` with its own login and history. Kimi allows
 one continuation. Check `cleo goal status` for goals that need another prompt.
+For Antigravity, `cleo goal install --harness antigravity` adds a project Stop command to
+`.agents/hooks.json`. Live continuation still needs confirmation. If open-goal refuses
+independent verification, a lead or orchestrator can delegate the goal with
+`cleo goal start <slug> --session <id>` using an active Claude Code or Codex harness
+session bound to this project. Keep the verifier criteria intact.
 `CLEO_GOAL_TICK=off` skips the tick. `CLEO_ASK_ENFORCE=off` or heavy-command
 mode `off` (`CLEO_HEAVY_COMMAND_HOOK` / `resources.heavyCommandHook`, read at run time) skips the
 ask check, as they removed its separate hook before.

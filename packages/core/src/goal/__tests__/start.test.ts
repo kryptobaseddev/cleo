@@ -1,5 +1,5 @@
 /** Who may start a goal, what is recorded, and the open-goal JSON boundary (T15448). */
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -10,9 +10,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
-import { formatProjectManifest } from '@cleocode/paths';
+import { boundedExecOptions, formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
@@ -64,7 +65,7 @@ let trace: string;
 let journal: string;
 
 function runtime(
-  start = `echo '${JSON.stringify(receipt)}'`,
+  start = `if [ "$CLEO_HOOK_PROVIDER" = claude-code ]; then echo '${JSON.stringify({ ...receipt, harness: 'claude' })}'; else echo '${JSON.stringify(receipt)}'; fi`,
   probe = JSON.stringify(status),
   exit = 0,
 ) {
@@ -126,7 +127,7 @@ beforeEach(async () => {
   writeFileSync(path, draft);
   runtime();
   vi.stubEnv('CLEO_HOME', join(root, '.cleo-home'));
-  for (const key of ['CLEO_AGENT_ROLE', 'CLEO_AGENT_ID', 'CLEO_SESSION'])
+  for (const key of ['CLEO_AGENT_ROLE', 'CLEO_AGENT_ID', 'CLEO_SESSION', 'CLEO_HOOK_PROVIDER'])
     vi.stubEnv(key, undefined);
   for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
   // The one provider key set, with no ancestry: the harness that runs this
@@ -152,6 +153,135 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await env.cleanup();
+});
+
+describe('goal harness and independent verifier routing (T15744)', () => {
+  const cli = join(
+    dirname(createRequire(import.meta.url).resolve('@cleocode/goal/status')),
+    'cli.js',
+  );
+  const providerSessions = [
+    ['ANTIGRAVITY_CONVERSATION_ID', 'antigravity'],
+    ['KIMI_CODE_SESSION_ID', 'kimi'],
+    ['OPENCODE_SESSION_ID', 'opencode'],
+  ] as const;
+  const runFile = () => join(dirname(path), 'run.json');
+  const bind = (source: string, id: string) =>
+    bindTerminalToSession(WORKER, root, [{ key: `env:${source}=${id}`, kind: 'provider', source }]);
+
+  beforeEach(() => {
+    vi.stubEnv('GEMINI_SESSION_ID', undefined);
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('XDG_DATA_HOME', join(root, 'data'));
+    vi.stubEnv('XDG_CACHE_HOME', join(root, 'cache'));
+    vi.stubEnv('PATH', `${root}:/usr/bin:/bin`);
+    execFileSync('git', ['init', '-q'], { ...boundedExecOptions(), cwd: root });
+    writeFileSync(
+      path,
+      draft
+        .replace(/check: \{kind: command, .*/g, 'check: {kind: command, run: "true"}')
+        .replace('essential: false', 'essential: true'),
+    );
+    writeFileSync(join(root, 'cleo-goal'), `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`);
+  });
+
+  it.each(
+    providerSessions,
+  )('refuses an unsupported verifier on %s, then permits explicit delegation', async (source, origin) => {
+    vi.stubEnv(source, HARNESS);
+    vi.stubEnv('CLEO_HOOK_PROVIDER', 'codex');
+    const spawn = vi.mocked(spawnSync);
+    spawn.mockClear();
+    const refused = await startAs(LEAD);
+    expect(
+      spawn.mock.calls.find(([, args]) => args?.[0] === 'start')?.[2]?.env?.['CLEO_HOOK_PROVIDER'],
+    ).toBe(origin);
+    expect(refused).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_CAPABILITY',
+        fix: expect.stringContaining(`cleo goal start ${slug} --session`),
+      },
+    });
+    if (refused.success) throw new Error('Unexpected admission');
+    expect(refused.error.fix).toContain(origin);
+    expect(refused.error.fix).toContain('open-goal');
+    if (origin !== 'opencode') expect(refused.error.fix).toContain('pending');
+    expect(existsSync(runFile())).toBe(false);
+    expect(records()).toMatchObject([
+      { type: 'refused', harnessSessionId: HARNESS, code: 'E_CAPABILITY' },
+    ]);
+
+    await bind('CLAUDE_CODE_SESSION_ID', 'worker-1');
+    const launched = await startAs(LEAD, slug, 'worker-1');
+    expect(launched).toMatchObject({
+      success: true,
+      data: { harness: 'claude', originHarness: origin },
+    });
+    expect(records()[1]).toMatchObject({
+      type: 'started',
+      harnessSessionId: 'worker-1',
+      harness: 'claude',
+      originHarness: origin,
+      actor: { sessionId: LEAD },
+    });
+    expect(JSON.parse(readFileSync(runFile(), 'utf8'))).toMatchObject({
+      sessionID: 'worker-1',
+      harness: { name: 'claude' },
+    });
+
+    // Exercise the installed runtime's actual verifier round without starting a live agent.
+    writeFileSync(
+      join(root, 'claude'),
+      '#!/bin/sh\necho "$OCGOAL_VERIFIER_CHILD $*" > verifier\ncat >> verifier\nexit 1\n',
+      { mode: 0o755 },
+    );
+    const opts = {
+      cwd: root,
+      env: { ...process.env, CLEO_HOOK_PROVIDER: 'claude-code' },
+      timeout: 15000,
+    };
+    execFileSync(
+      process.execPath,
+      [cli, 'claim', '--session', 'worker-1', '--summary', 'Check the correction'],
+      opts,
+    );
+    execFileSync(process.execPath, [cli, 'tick'], {
+      ...opts,
+      input: JSON.stringify({ session_id: 'worker-1' }),
+    });
+    const prompt = readFileSync(join(root, 'verifier'), 'utf8');
+    expect(prompt).toContain('1 -p');
+    expect(prompt).toContain('Read,Grep,Glob');
+    expect(prompt).toContain('Does docs/perf.md explain');
+    expect(JSON.parse(readFileSync(runFile(), 'utf8')).verdict.passed).toBe(false);
+  });
+
+  it.each([
+    ['CLAUDE_CODE_SESSION_ID', 'claude'],
+    ['CODEX_THREAD_ID', 'codex'],
+  ])('starts directly from %s with a required verifier check', async (source, harness) => {
+    vi.stubEnv(source, HARNESS);
+    expect(await startAs(LEAD)).toMatchObject({ success: true, data: { harness } });
+    expect(JSON.parse(readFileSync(runFile(), 'utf8'))).toMatchObject({
+      sessionID: HARNESS,
+      harness: { name: harness },
+    });
+  });
+
+  it('never borrows the caller verifier for an unbound or ambiguous target', async () => {
+    vi.stubEnv('CODEX_THREAD_ID', HARNESS);
+    vi.stubEnv('CLEO_HOOK_PROVIDER', 'codex');
+    for (const source of ['CLAUDE_CODE_SESSION_ID', 'KIMI_CODE_SESSION_ID'])
+      await bind(source, 'shared');
+    for (const id of ['unbound', 'shared']) {
+      expect(await startAs(LEAD, slug, id)).toMatchObject({
+        success: false,
+        error: { code: 'E_CAPABILITY' },
+      });
+    }
+    expect(existsSync(runFile())).toBe(false);
+  });
 });
 
 describe('who may start a goal (D001)', () => {
@@ -216,6 +346,7 @@ describe('who may start a goal (D001)', () => {
     expect(await startAs(ROOT)).toMatchObject({
       success: true,
       data: {
+        harness: 'claude',
         actor: { role: 'lead' },
         onBehalfOf: owner,
         delegation: { kind: 'lead-record', epicId: 'T900' },
@@ -629,6 +760,7 @@ echo '{"ok":false,"code":"E_GOAL_LIVE","reason":"Already running"}'; exit 1`,
 
   it.each([
     ['started!', null],
+    [JSON.stringify({ ...receipt, harness: 'unknown' }), 'r1'],
     [JSON.stringify({ ...receipt, lock: 'wrong' }), 'r1'],
     [`${JSON.stringify(receipt)}'; echo '${JSON.stringify(receipt)}`, null],
   ])('does not claim success on %s, but records the attempt', async (line, runId) => {

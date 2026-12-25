@@ -49,7 +49,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
@@ -59,7 +59,7 @@ import { atomicWrite } from '@cleocode/core/store/atomic.js';
 import { getCleoScratchRoot, getCleoStateDir } from '@cleocode/paths';
 
 /** Harnesses `cleo hook stop` dispatches for. */
-export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex', 'kimi'] as const;
+export const STOP_DISPATCH_PROVIDERS = ['claude-code', 'codex', 'kimi', 'antigravity'] as const;
 
 /** One of {@link STOP_DISPATCH_PROVIDERS}. */
 export type StopDispatchProvider = (typeof STOP_DISPATCH_PROVIDERS)[number];
@@ -125,7 +125,7 @@ export interface TickRun {
 export interface StopDispatchDeps {
   /** Override the state and scratch locations for isolated tests. */
   readonly stateDir?: string;
-  /** Kimi uses a different protocol for a Stop block. */
+  /** Select the harness's continuation protocol. */
   readonly provider?: StopDispatchProvider;
   /** The CLEO Goal tick command (`cleo-goal`, then `ocg`), or null when it is not installed. */
   readonly goalTick: () => Promise<string | null>;
@@ -175,7 +175,11 @@ export function parseTick(run: TickRun, provider?: StopDispatchProvider): TickDe
   }
   if (!isRecord(answer)) return { kind: 'final' };
   // Never relay arbitrary hook controls from the tick.
-  if (answer.decision === 'block' && typeof answer.reason === 'string') {
+  if (
+    (answer.decision === 'block' ||
+      (provider === 'antigravity' && answer.decision === 'continue')) &&
+    typeof answer.reason === 'string'
+  ) {
     const continuation = goalContinuation(answer.reason);
     const reason = continuation?.reason ?? answer.reason.slice(0, MAX_REASON_CHARS);
     const progress = continuation?.progress;
@@ -203,7 +207,7 @@ function blockAnswer(reason: string, provider?: StopDispatchProvider): string {
   const answer =
     provider === 'kimi'
       ? { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: reason } }
-      : { decision: 'block', reason };
+      : { decision: provider === 'antigravity' ? 'continue' : 'block', reason };
   return `${JSON.stringify(answer)}\n`;
 }
 
@@ -467,10 +471,23 @@ async function goalBlock(
   }
 }
 
-function tickStatePath(input: string, stateDir?: string): string | undefined {
+function tickStatePath(input: string, stateDir?: string, antigravity = false): string | undefined {
   try {
     const payload = JSON.parse(input) as HookJsonValue;
-    const id = isRecord(payload) && payload.session_id;
+    if (!isRecord(payload)) return;
+    let id = payload.session_id;
+    if (antigravity) {
+      if (
+        payload.cwd !== undefined &&
+        (typeof payload.cwd !== 'string' || !isAbsolute(payload.cwd) || payload.cwd.includes('\0'))
+      )
+        return;
+      const ids = [id, payload.sessionId, payload.conversationId, payload.conversation_id].filter(
+        (value) => value !== undefined,
+      );
+      if (new Set(ids).size !== 1) return;
+      id = ids[0];
+    }
     if (typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) {
       return join(stateDir ?? join(getCleoStateDir(), 'stop-dispatch'), id);
     }
@@ -571,6 +588,11 @@ export async function stopDispatch(
   env: Readonly<Record<string, string | undefined>>,
   deps: StopDispatchDeps,
 ): Promise<{ readonly stdout: string; readonly tickAbandoned?: true }> {
+  const antigravity = deps.provider === 'antigravity';
+  const idle = antigravity ? '{"decision":""}\n' : '';
+  const conversation = antigravity ? tickStatePath(stdin, deps.stateDir, true) : undefined;
+  // Never let an unfamiliar Stop select the runtime's single unbound goal.
+  if (antigravity && !conversation) return { stdout: idle };
   try {
     deps.refreshCheckpoint?.(stdin);
   } catch {
@@ -596,12 +618,16 @@ export async function stopDispatch(
   let notice = '';
   if (run !== null) {
     const decision = parseTick(run, deps.provider);
-    const prefix = run.started && tickStatePath(stdin, deps.stateDir);
+    const prefix = run.started && (conversation ?? tickStatePath(stdin, deps.stateDir));
     const retry = prefix && (await recordTick(prefix, decision.kind === 'interrupted'));
     const progress = prefix
       ? await lastProgress(
           prefix,
-          JSON.stringify([deps.provider, stopDirectory(stdin, env), env.CLEO_GOAL_TICK_COMMAND]),
+          JSON.stringify([
+            deps.provider,
+            stopDirectory(stdin, env, deps.provider),
+            env.CLEO_GOAL_TICK_COMMAND,
+          ]),
           decision,
         )
       : '';
@@ -618,15 +644,19 @@ export async function stopDispatch(
       );
     }
     if (decision.kind === 'block') return { stdout: await goalBlock(decision, deps) };
-    if (decision.kind === 'hold') return { stdout: decision.answer };
+    if (decision.kind === 'hold') {
+      if (antigravity && decision.answer) deps.warn?.(decision.answer);
+      return { stdout: idle || decision.answer };
+    }
     if (decision.kind === 'final') notice = decision.answer ?? '';
+    if (antigravity && decision.kind === 'final' && notice) deps.warn?.(notice);
   }
   const asked = await withDeadline(deps.askEnforce(stdin), ASK_ENFORCE_DEADLINE_MS, '', () =>
     deps.warn?.(
       `[cleo hook] ask-enforce gave no answer within ${ASK_ENFORCE_DEADLINE_MS} ms; treated as no block\n`,
     ),
   ).catch(() => '');
-  return { stdout: asked || notice, ...abandoned };
+  return { stdout: asked || idle || notice, ...abandoned };
 }
 
 /** The tick for this Stop: the configured command, else in-process, else the resolved bin. */
@@ -752,12 +782,13 @@ export async function askEnforceOptedOut(
 export function refreshLeadCheckpointDetached(
   provider: StopDispatchProvider,
   env: Readonly<Record<string, string | undefined>>,
+  cwd?: string,
 ): void {
   const cli = process.argv[1];
   const child = spawn(
     cli ? process.execPath : 'cleo',
     [...(cli ? [cli] : []), 'hook', 'stop', '--provider', provider, '--refresh-lead-checkpoint'],
-    { detached: true, stdio: 'ignore', env: { ...process.env, ...env } },
+    { detached: true, stdio: 'ignore', cwd, env: { ...process.env, ...env } },
   );
   child.on('error', () => {});
   child.unref();
@@ -773,8 +804,12 @@ export function refreshLeadCheckpointDetached(
  */
 export function processStopDispatchDeps(
   provider: StopDispatchProvider,
-  env: Readonly<Record<string, string | undefined>>,
+  sourceEnv: Readonly<Record<string, string | undefined>>,
 ): StopDispatchDeps {
+  const env: Readonly<Record<string, string | undefined>> =
+    provider === 'antigravity'
+      ? { ...sourceEnv, CLAUDE_PROJECT_DIR: undefined, [GOAL_TICK_PROVIDER_ENV]: provider }
+      : sourceEnv;
   const warn = (line: string): void => {
     process.stderr.write(line);
   };
@@ -788,7 +823,11 @@ export function processStopDispatchDeps(
       ? {
           refreshCheckpoint: (input) => {
             if (env.CLEO_AGENT_ROLE === 'lead' || stopInsideCleoProject(input, env))
-              refreshLeadCheckpointDetached(provider, env);
+              refreshLeadCheckpointDetached(
+                provider,
+                env,
+                provider === 'antigravity' ? stopDirectory(input, env) : undefined,
+              );
           },
         }
       : {}),
@@ -797,7 +836,13 @@ export function processStopDispatchDeps(
       const entry = await import('./ask-enforce-entry.js');
       // Most turns ask nothing: decide that before loading the config and CAAMP (T15623).
       if (!(await entry.mayBlockTurn(input, env))) return '';
-      if (await askEnforceOptedOut(env, process.cwd())) return '';
+      if (
+        await askEnforceOptedOut(
+          env,
+          provider === 'antigravity' ? stopDirectory(input, env) : process.cwd(),
+        )
+      )
+        return '';
       const lookup = await entry.caampAskToolLookup();
       const answer = await entry.askEnforceHook(provider, input, env, lookup);
       return answer.exitCode === 2 ? blockAnswer(answer.stderr.trim(), provider) : answer.stdout;
@@ -905,13 +950,21 @@ export function runBounded(
 }
 
 /** The Stop's directory: `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the process's. */
-function stopDirectory(input: string, env: Readonly<Record<string, string | undefined>>): string {
+function stopDirectory(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+  provider = env[GOAL_TICK_PROVIDER_ENV],
+): string {
   let cwd: string | undefined;
   try {
     const payload = JSON.parse(input) as HookJsonValue;
     if (isRecord(payload) && typeof payload.cwd === 'string') cwd = payload.cwd;
   } catch {
     // No payload cwd: fall back below.
+  }
+  if (provider === 'antigravity') {
+    const dir = resolve(cwd || process.cwd());
+    return basename(dir) === '.agents' ? dirname(dir) : dir;
   }
   return resolve(env.CLAUDE_PROJECT_DIR || cwd || process.cwd());
 }
