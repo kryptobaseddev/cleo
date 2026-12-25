@@ -133,6 +133,8 @@ export interface MbxIdentityStatus {
   role?: string | null;
   /** Unread message count. */
   unread: number;
+  /** AgentMBX lead seat generation. Only a confirmed claim grants a release fence. */
+  seatEpoch?: number;
 }
 
 /** A provider session selector (`--cli <provider> --session <id>`). */
@@ -164,8 +166,12 @@ export interface AgentMbxClient {
     session?: MbxSession,
     opts?: MbxInboxOptions,
   ): Promise<MbxOutcome<MbxInboxMessage[]>>;
-  /** Claim a mailbox for a provider session. */
-  claim(name: string, session: Required<MbxSession>): Promise<MbxOutcome<MbxIdentityStatus>>;
+  /** Claim a mailbox. Supply an epoch only for a deliberate AgentMBX succession. */
+  claim(
+    name: string,
+    session: Required<MbxSession>,
+    expectedEpoch?: number,
+  ): Promise<MbxOutcome<MbxIdentityStatus>>;
   /** The identity a provider session holds. */
   status(session: MbxSession): Promise<MbxOutcome<MbxIdentityStatus>>;
   /** Live holder of a registered mailbox in this project, or null. */
@@ -178,6 +184,7 @@ export interface AgentMbxClient {
   release(
     session: Required<MbxSession>,
     expectedName?: string,
+    expectedEpoch?: number,
   ): Promise<MbxOutcome<MbxIdentityStatus>>;
   /**
    * Look up an earlier release by its receipt id (T15648). `proven` only when
@@ -370,12 +377,18 @@ function str(rec: Record<string, unknown> | null, key: string): string {
   return typeof v === 'string' ? v : '';
 }
 
+const MBX_EPOCH_VERSION = '0.5.110';
+function isSeatEpoch(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2 ** 31;
+}
+
 /** Identity status from `status`/`claim` JSON (`{identity:{name,state}, unread}` or flat). */
-function parseIdentity(stdout: string): MbxIdentityStatus {
-  const root = asRecord(parseJson(stdout));
+function parseIdentity(root: Record<string, unknown> | null): MbxIdentityStatus {
   const identity = asRecord(root?.['identity']) ?? root;
   const unread = root?.['unread'];
+  const epoch = root?.['seat_epoch'];
   return {
+    ...(isSeatEpoch(epoch) && { seatEpoch: epoch }),
     name: str(identity, 'name') || null,
     state: str(identity, 'state') || 'unknown',
     role: str(identity, 'role') || null,
@@ -418,6 +431,7 @@ function provesRelease(
   receipt: Record<string, unknown> | null,
   session: Required<MbxSession>,
   expectedName: string | undefined,
+  epoch?: number,
 ): boolean {
   const target = asRecord(receipt?.['target']);
   const result = asRecord(receipt?.['result']);
@@ -431,6 +445,8 @@ function provesRelease(
     (expectedName === undefined || target['agent'] === expectedName) &&
     result['agent'] === target['agent'] &&
     result['released'] === true &&
+    (epoch === undefined ||
+      (receipt['expected_epoch'] === epoch && result['seat_epoch'] === epoch)) &&
     !result['co_use']
   );
 }
@@ -481,11 +497,15 @@ export function createAgentMbxClient(
     };
   };
   const call = async (args: string[], rpcCall?: MbxRpcCall): Promise<MbxOutcome<string>> => {
+    const fenced = rpcCall?.args['expected_epoch'] !== undefined;
     if (rpcCall) {
       const rpc = await resolveRpc();
       if (rpc) {
         const capabilities = await rpc.capabilities();
-        if (capabilities?.verbs.includes(rpcCall.verb)) {
+        if (
+          capabilities?.verbs.includes(rpcCall.verb) &&
+          (!fenced || mbxVersionAtLeast(capabilities.agentmbx, MBX_EPOCH_VERSION))
+        ) {
           const keyedSend =
             rpcCall.verb === 'send' &&
             typeof rpcCall.args['idempotency_key'] === 'string' &&
@@ -513,11 +533,16 @@ export function createAgentMbxClient(
               rpcCall.verb === 'identity.claim' ||
               rpcCall.verb === 'identity.release';
             const { MbxRpcTransportError } = await import('./agentmbx-rpc.js');
-            if (error instanceof MbxRpcTransportError && error.requestSent && write && !keyedSend) {
+            if (
+              write &&
+              !keyedSend &&
+              (error instanceof MbxRpcTransportError ? error.requestSent : fenced)
+            ) {
               return rpcWarning(rpcCall, {
                 ok: false,
                 code: 'E_RPC_TRANSPORT', // @sync-invariant none:local-only an uncertain transport write returns without a CLI retry
-                message: error.message,
+                message:
+                  error instanceof Error ? error.message : 'AgentMBX request outcome unknown',
                 outcome: 'unknown',
               });
             }
@@ -526,10 +551,23 @@ export function createAgentMbxClient(
         }
       }
     }
+    if (fenced) {
+      // Older CLIs may ignore an unknown option. Never let that become an unfenced write.
+      const version = await runnerOf(runner)(['--version']);
+      if (version.exitCode !== 0 || !mbxVersionAtLeast(version.stdout, MBX_EPOCH_VERSION)) {
+        return {
+          ok: false,
+          warning: `AgentMBX ${MBX_EPOCH_VERSION}+ required for a fenced identity operation`,
+        };
+      }
+    }
     const r = await runnerOf(runner)(args);
     if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
     if (r.exitCode !== 0) {
-      const detail = (r.stderr.trim() || r.stdout.trim()).split('\n')[0] ?? '';
+      const stale = fenced && asRecord(parseJson(r.stdout))?.['error_code'] === 'LEAD_EPOCH_STALE';
+      const detail = stale
+        ? 'LEAD_EPOCH_STALE'
+        : ((r.stderr.trim() || r.stdout.trim()).split('\n')[0] ?? '');
       return {
         ok: false,
         warning: `agentmbx ${args[0]} failed (exit ${r.exitCode ?? 'killed'})${detail ? `: ${detail}` : ''}`,
@@ -539,6 +577,15 @@ export function createAgentMbxClient(
     }
     return { ok: true, value: r.stdout };
   };
+  // An epoch belongs to a claim, never a later status read. A session can hold only
+  // one name. Keep an unconfirmed or released binding closed until a new claim.
+  const seats = new Map<string, { name: string; epoch: number } | null>();
+  const seatKey = (s: Required<MbxSession>) => JSON.stringify([s.cli, s.session]);
+  const invalidSeat = {
+    ok: false,
+    warning:
+      'AgentMBX mailbox or epoch differs from the confirmed claim. Check the original claim before retrying.',
+  } as const;
   const receiptTokens = new Map<string, string>();
   const sessionArgs = (s?: MbxSession): string[] =>
     s ? ['--cli', s.cli, ...(s.session ? ['--session', s.session] : [])] : [];
@@ -676,44 +723,101 @@ export function createAgentMbxClient(
         }));
       return { ok: true, value };
     },
-    async claim(name, session) {
+    async claim(name, session, expectedEpoch) {
       // A positional: a name like `--all` would be parsed as a flag.
       if (!MBX_NAME.test(name))
         return { ok: false, warning: `invalid AgentMBX mailbox name: ${name}` };
+      const key = seatKey(session);
+      const prior = seats.get(key);
+      // Supplying expected_epoch on a claim can appoint a new lead. Do not infer consent.
+      if (
+        (expectedEpoch !== undefined && !isSeatEpoch(expectedEpoch)) ||
+        (prior && (prior.name !== name || prior.epoch !== expectedEpoch))
+      )
+        return invalidSeat;
+      // A failed or unconfirmed claim must not leave the release path unfenced.
+      if (!prior) seats.set(key, null);
       const r = await call(
         [
           'identity',
           'claim',
           name,
           ...sessionArgs(session),
+          ...(expectedEpoch === undefined ? [] : ['--expected-epoch', String(expectedEpoch)]),
           '--wait-ms',
           String(MBX_WAIT_MS),
           '--json',
         ],
         {
           verb: 'identity.claim',
-          args: { name, ...sessionRpcArgs(session), wait_ms: MBX_WAIT_MS },
+          args: {
+            name,
+            ...sessionRpcArgs(session),
+            ...(expectedEpoch !== undefined && { expected_epoch: expectedEpoch }),
+            wait_ms: MBX_WAIT_MS,
+          },
         },
       );
-      return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
+      if (!r.ok) return r;
+      const receipt = asRecord(parseJson(r.value));
+      const value = parseIdentity(receipt);
+      if (expectedEpoch !== undefined || receipt?.['seat_epoch'] != null) {
+        const target = asRecord(receipt?.['target']);
+        const result = asRecord(receipt?.['result']);
+        if (
+          receipt?.['action'] !== 'claim' ||
+          receipt['status'] !== 'completed' ||
+          target?.['cli'] !== session.cli ||
+          target['session_id'] !== session.session ||
+          result?.['agent'] !== name ||
+          result['seat_epoch'] !== value.seatEpoch ||
+          value.state !== 'bound' ||
+          value.name !== name ||
+          value.seatEpoch === undefined ||
+          (expectedEpoch !== undefined &&
+            (receipt?.['expected_epoch'] !== expectedEpoch ||
+              value.seatEpoch !== expectedEpoch + (receipt['succeeded_to'] === true ? 1 : 0)))
+        ) {
+          return invalidSeat;
+        }
+        seats.set(key, { name, epoch: value.seatEpoch });
+      } else if (value.name === name && value.state === 'bound') {
+        seats.delete(key); // legacy claim with no issued epoch
+      }
+      return { ok: true, value };
     },
-    async release(session, expectedName) {
+    async release(session, expectedName, expectedEpoch) {
+      const key = seatKey(session);
+      const prior = seats.get(key);
+      const epoch = expectedEpoch === undefined ? prior?.epoch : expectedEpoch;
+      const name = expectedName ?? prior?.name;
+      if (prior === null || (prior && (prior.name !== name || prior.epoch !== epoch)))
+        return invalidSeat;
+      if (epoch !== undefined) {
+        if (!isSeatEpoch(epoch) || !name || !MBX_NAME.test(name)) return invalidSeat;
+        seats.set(key, { name, epoch });
+      }
       const r = await call(
         [
           'identity',
           'release',
           ...sessionArgs(session),
+          ...(epoch === undefined ? [] : ['--expected-epoch', String(epoch)]),
           '--wait-ms',
           String(MBX_WAIT_MS),
           '--json',
         ],
         {
           verb: 'identity.release',
-          args: { ...sessionRpcArgs(session), wait_ms: MBX_WAIT_MS },
+          args: {
+            ...sessionRpcArgs(session),
+            ...(epoch !== undefined && { expected_epoch: epoch }),
+            wait_ms: MBX_WAIT_MS,
+          },
         },
       );
       if (!r.ok) return r;
-      if (!provesRelease(asRecord(parseJson(r.value)), session, expectedName)) {
+      if (!provesRelease(asRecord(parseJson(r.value)), session, name, epoch)) {
         return {
           ok: false,
           warning:
@@ -721,6 +825,7 @@ export function createAgentMbxClient(
           ...receiptIdOf(r.value),
         };
       }
+      if (epoch !== undefined) seats.set(key, null);
       return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
     },
     async releaseReceipt(receiptId, session, expectedName) {
@@ -734,7 +839,10 @@ export function createAgentMbxClient(
       if (receipt?.['id'] !== receiptId)
         return { ok: false, warning: `AgentMBX has no readable receipt ${receiptId}` };
       if (receipt['status'] === 'pending') return { ok: true, value: 'pending' };
-      if (provesRelease(receipt, session, expectedName)) return { ok: true, value: 'proven' };
+      const seat = seats.get(seatKey(session));
+      if (seat && seat.name !== expectedName) return invalidSeat;
+      if (provesRelease(receipt, session, expectedName, seat?.epoch))
+        return { ok: true, value: 'proven' };
       const target = asRecord(receipt['target']);
       const refused =
         receipt['status'] === 'failed' || asRecord(receipt['result'])?.['released'] === false;
@@ -753,7 +861,7 @@ export function createAgentMbxClient(
         ['status', ...sessionArgs(session), '--json', '--schema', 'mbx.status/v1'],
         { verb: 'status', args: sessionRpcArgs(session) },
       );
-      return r.ok ? { ok: true, value: parseIdentity(r.value) } : r;
+      return r.ok ? { ok: true, value: parseIdentity(asRecord(parseJson(r.value))) } : r;
     },
     async holder(name, projectRoot, purpose) {
       if (!MBX_NAME.test(name))
