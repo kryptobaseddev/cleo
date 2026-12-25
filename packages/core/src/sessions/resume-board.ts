@@ -2248,7 +2248,7 @@ async function leadResumeView(
   const [
     { fitLeadView, notesRead, compactNoteRead },
     { isoOf, noteIntent },
-    { newestLeadHandoff, leadPrMismatch, targetFix },
+    { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix },
   ] = await Promise.all([
     import('./resume-lead-view.js'),
     import('./resume-intent.js'),
@@ -2412,9 +2412,24 @@ async function leadResumeView(
       recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
+  const handoffRead = readNote(continuation, savedAt);
+  // Drift or a newer hold can refuse the checkpoint before the target check.
+  const namedPr =
+    !handoff.success && 'prNumber' in saved && leadActionNumber(saved.savedNextAction);
+  const contextOnly =
+    !handoff.success &&
+    (handoff.error.details === 'context-only' || (namedPr && namedPr !== saved.prNumber));
+  const context = contextOnly
+    ? saved.savedNextAction
+    : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   let view = fitLeadView({
     ...(notice && { notice }),
-    savedNextAction: saved.savedNextAction,
+    savedNextAction: handoff.success
+      ? handoff.data.savedNextAction
+      : contextOnly
+        ? undefined
+        : saved.savedNextAction,
+    ...(context && { historicalContext: { text: context, read: handoffRead } }),
     status: handoff.success
       ? missingSessions
         ? 'partial'
@@ -2434,7 +2449,7 @@ async function leadResumeView(
       ...standing.filter((hold) => hold.rule),
     ],
     blockers: saved.blockers,
-    handoffRead: readNote(continuation, savedAt),
+    handoffRead,
     checkpoint: {
       taskId: continuation,
       savedAt: splitNote(handoffNote, isoOf).at,

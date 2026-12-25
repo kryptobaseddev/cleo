@@ -519,6 +519,40 @@ type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
   drifted?: ResumeLeadCheckpoint;
 };
 
+// Pre-T15589 writers put context and instructions in one field. Split only at
+// sentence boundaries, never inside a command or a qualified PR reference.
+function checkpointAction(saved: ResumeLeadCheckpoint) {
+  const text = saved.savedNextAction;
+  const pr = 'kind' in saved ? undefined : saved.prNumber;
+  const conflict = checkpointConflict(text, pr);
+  if (!conflict) return { action: text };
+  if (pr === undefined) return { conflict };
+  const sentences = text.split(/(?<=[.!?])\s+|[\r\n]+/u);
+  const targets = sentences.filter((sentence) => actionNumber(sentence) !== undefined);
+  const [action] = targets;
+  if (!action || targets.length !== 1 || sentences.length === 1) return { conflict };
+  const problem = checkpointConflict(action, pr);
+  if (problem) return { conflict: problem };
+
+  // Only discount facts in separate prose. A command, condition, other PR,
+  // qualified repository or unexplained number still vetoes the whole read.
+  const context = text.replace(action, '').trim();
+  if (
+    !context ||
+    /#|\b(?:prs?\b|pr\d|pulls?\b|gh\b|merge\b|close\b|stop\b|hold\b|not\b|never\b|if\b|until\b|unless\b)/i.test(
+      context,
+    )
+  )
+    return { conflict };
+  const rest = context
+    .replace(/\bv\d+\b(?:\/[\w.-]+)*/gi, ' ')
+    .replace(
+      /\blane \d+\b|\b\d+ (?:(?:open|outstanding|pending) )?(?:items?|reviews?|heads?|checks?|comments?|approvals?|workers?|jobs?|tests?)\b/gi,
+      ' ',
+    );
+  return checkpointConflict(rest) ? { conflict } : { action, context };
+}
+
 /** Only expose a usable action when both its evidence and explicit target agree. */
 export async function readLeadHandoff(
   continuation: string,
@@ -536,15 +570,15 @@ export async function readLeadHandoff(
   );
   if (!checked.success) return checked;
   const saved = checked.data;
-  const conflict = checkpointConflict(
-    saved.savedNextAction,
-    'kind' in saved ? undefined : saved.prNumber,
-  );
+  const { action, context, conflict } = checkpointAction(saved);
   if (conflict)
     // @sync-invariant none:local-only Keep the historical note available for inspection.
     return engineError('E_VALIDATION', conflict, {
+      details: 'context-only',
       fix: targetFix('kind' in saved ? undefined : saved.prNumber),
     });
+  if (action && context)
+    return { ...checked, data: { ...saved, savedNextAction: action, historicalContext: context } };
   return checked;
 }
 
@@ -874,7 +908,8 @@ async function checkpointPreview(
   const saved = checked.success ? checked.data : checked.drifted;
   if (!saved) return historical;
   const handoffState = checked.success ? ('current' as const) : ('drifted' as const);
-  const { blockers, savedNextAction } = saved;
+  const { blockers } = saved;
+  const { action } = checkpointAction(saved);
   const target =
     'kind' in saved
       ? `task ${saved.sourceTaskIds[1]} (${saved.taskStatus})`
@@ -895,12 +930,9 @@ async function checkpointPreview(
     Buffer.byteLength(JSON.stringify({ text, reportedBlockers: blockers })) <= budget;
   if (!fits(preview.text)) return preview;
   const withHolds = { ...preview, reportedBlockers: blockers };
-  const text = preview.text + ' Saved action: ' + savedNextAction;
-  return fits(text) &&
-    !savedNextAction.endsWith('…') &&
-    !checkpointConflict(savedNextAction, 'kind' in saved ? undefined : saved.prNumber)
-    ? { ...withHolds, text }
-    : withHolds;
+  if (!action || action.endsWith('…')) return withHolds;
+  const text = preview.text + ' Saved action: ' + action;
+  return fits(text) ? { ...withHolds, text } : withHolds;
 }
 
 /** Recover a typed target or one local PR from a complete recommendation. */

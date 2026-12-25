@@ -762,6 +762,8 @@ export interface ResumeLeadHandoff {
   readonly blockers: readonly string[];
   /** Project instruction verbatim, separate from the board navigation command. */
   readonly savedNextAction: string;
+  /** Read-only prose separated from a legacy PR instruction after checking the original note. */
+  readonly historicalContext?: string;
 }
 
 /**
@@ -895,8 +897,10 @@ export interface ResumeLeadView {
    * read-only. Every command in the view is then a read.
    */
   notice?: string;
-  /** The saved instruction, verbatim. */
-  savedNextAction: string;
+  /** The saved instruction, absent when the text conflicts with the checkpoint target. */
+  savedNextAction?: string;
+  /** Context only. The pinned read returns the original, unsplit checkpoint. */
+  historicalContext?: { text: string; read: string };
   /**
    * `checked`: the saved evidence still matches. `partial`: read the omitted
    * holds or blockers before acting. `superseded`: it is held or
