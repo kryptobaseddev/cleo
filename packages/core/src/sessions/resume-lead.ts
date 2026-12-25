@@ -23,6 +23,14 @@ import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
+import {
+  isHandoffNote,
+  newestLeadHandoff,
+  noteValue,
+  parseLeadCheckpointNote,
+} from './handoff-note.js';
+
+export { isHandoffNote, newestLeadHandoff, parseLeadCheckpointNote };
 
 const receipt = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
@@ -78,23 +86,6 @@ const queueNote = z.object({
   ),
 });
 
-// Only whole JSON notes, optionally prefixed by the stamp from tasks.update.
-// Never extract fields from prose, a preview, a previous note or model output.
-function noteValue(note?: string): unknown {
-  if (!note) return null;
-  try {
-    return JSON.parse(note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, ''));
-  } catch {
-    return null;
-  }
-}
-
-/** Parse a complete typed lead checkpoint note without reading or changing project state. */
-export function parseLeadCheckpointNote(note: string) {
-  const parsed = continuationNote.safeParse(noteValue(note));
-  return parsed.success ? parsed.data : null;
-}
-
 /**
  * Mark a typed checkpoint note whose author could not be verified as the project lead
  * (T15649). The mark sits beside the handoff, so every reader still parses the note.
@@ -104,37 +95,6 @@ export function parseLeadCheckpointNote(note: string) {
  */
 export function markUnverified(note: string): string {
   return JSON.stringify({ ...JSON.parse(note), unverified: true });
-}
-
-/**
- * The newest valid typed handoff among one task's notes, with its 1-based position. It
- * must parse whole and name `taskId` as its own root, so a malformed or misplaced one is
- * an ordinary note. An explicit retirement (`leadHandoff: null`) ends the search: nothing
- * older is in force (T15639). Its evidence is not checked against the live sources here.
- */
-export function newestLeadHandoff(taskId: string, notes: readonly unknown[]) {
-  for (let index = notes.length - 1; index >= 0; index--) {
-    const note = notes[index];
-    if (typeof note !== 'string' || !note.includes('"leadHandoff"')) continue;
-    const value = noteValue(note);
-    if (isHandoffValue(value) && value.leadHandoff === null) return null;
-    const parsed = continuationNote.safeParse(value);
-    if (parsed.success && parsed.data.leadHandoff.sourceTaskIds[0] === taskId) {
-      const { leadHandoff: saved, rootNotes } = parsed.data;
-      return { saved, note, noteNumber: index + 1, rootNotes };
-    }
-  }
-  return null;
-}
-
-/** A whole JSON value with the wrapper's key, whether or not its contents are valid. */
-function isHandoffValue(value: unknown): value is { leadHandoff: unknown } {
-  return !!value && typeof value === 'object' && 'leadHandoff' in value;
-}
-
-/** Whether a note is written as a handoff or a retirement, valid or not (T15639). */
-export function isHandoffNote(note: string): boolean {
-  return isHandoffValue(noteValue(note));
 }
 
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.
