@@ -53,6 +53,7 @@ if (DIST_MISSING) {
 /** Env keys this test overrides; restored afterwards. */
 const ENV_KEYS = [
   'CLEO_SESSION_END_SNAPSHOT',
+  'CLEO_SESSION_END_SNAPSHOT_COOLDOWN_MS',
   'CLEO_HOME',
   'XDG_DATA_HOME',
   'CLEO_DIR',
@@ -108,6 +109,9 @@ describe.skipIf(DIST_MISSING)('session-end worker marker (T12508)', { timeout: 1
     mkdirSync(backupDir, { recursive: true });
     mkdirSync(join(workDir, 'home'), { recursive: true });
     process.env['CLEO_SESSION_END_SNAPSHOT'] = 'detached';
+    // T15784: this suite verifies T12508 back-to-back worker marker replacement;
+    // cooldown reuse is covered by its own suite.
+    process.env['CLEO_SESSION_END_SNAPSHOT_COOLDOWN_MS'] = '0';
     process.env['CLEO_HOME'] = join(workDir, 'home');
     process.env['XDG_DATA_HOME'] = join(workDir, 'home');
     // The vitest fork pins CLEO_DIR/CLEO_ROOT to its own sandbox; this test

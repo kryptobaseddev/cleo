@@ -155,6 +155,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       (await import('../commands/backup-inspect.js')).backupInspectSubCommand as CommandDef,
   },
   {
+    name: 'prune',
+    description:
+      'Prune old SQLite snapshots and covered legacy .bak files by count, age spacing, and byte budget (--dry-run previews with sizes; --apply removes with a receipt)',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/backup-prune.js')).backupPruneSubCommand as CommandDef,
+  },
+  {
     name: 'recover',
     description:
       'Recover a malformed CLEO database from snapshot — accepts any role from DB_INVENTORY (T10318)',

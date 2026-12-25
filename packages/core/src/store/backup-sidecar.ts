@@ -30,6 +30,11 @@ import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { getLogger } from '../logger.js';
+import {
+  type OpenBackupFilesProbe,
+  openProcessKeepReason,
+  probeOpenBackupFiles,
+} from './backup-open-files.js';
 import { snapshotRecoveryReason } from './recover-malformed-db.js';
 
 /**
@@ -81,6 +86,7 @@ export function rotateBackupDir(
   backupDir: string,
   maxSnapshots: number,
   backupType: string,
+  opts: { openFilesProbe?: OpenBackupFilesProbe } = {},
 ): BackupRotation {
   const deleted: string[] = [];
   const retained: Record<string, string> = {};
@@ -135,9 +141,30 @@ export function rotateBackupDir(
         if (files[i]?.names.some((n) => markers.names.has(n))) files.splice(i, 1);
     }
 
+    const candidatePaths =
+      files.length > maxSnapshots
+        ? files
+            .slice(0, files.length - maxSnapshots)
+            .flatMap((g) => g.names.map((n) => join(backupDir, n)))
+        : [];
+    const openProbe =
+      candidatePaths.length > 0
+        ? (opts.openFilesProbe ?? probeOpenBackupFiles)(candidatePaths)
+        : null;
+
     while (files.length > maxSnapshots) {
       const oldest = files.shift();
       if (!oldest) break;
+      const oldestPaths = oldest.names.map((n) => join(backupDir, n));
+      const openReason = openProbe ? openProcessKeepReason(openProbe, oldestPaths) : null;
+      if (openReason !== null) {
+        for (const name of oldest.names) retained[name] = openReason;
+        getLogger('backup-rotation').warn(
+          { backupDir, names: oldest.names, reason: openReason },
+          'Keeping open snapshot past the rotation cap',
+        );
+        continue;
+      }
       for (const name of oldest.names) {
         if (!name.startsWith('cleo.db.')) continue;
         const reason = snapshotRecoveryReason(
@@ -613,11 +640,29 @@ export function readBackupSidecar(snapshotPath: string, backupType: string): Bac
 /** The default `backup.maxBytes`: this many times the live store's size. */
 export const DEFAULT_BACKUP_MAX_BYTES_FACTOR = 5;
 
+/**
+ * Default absolute byte ceiling (10 GiB) applied when `backup.maxBytes` is not
+ * explicitly configured, so multi-GB stores cannot multiply into 20+ GB of
+ * retained copies by default (T15784). Explicit `backup.maxBytes` overrides it.
+ */
+export const DEFAULT_BACKUP_MAX_BYTES_CEILING = 10 * 1024 * 1024 * 1024;
+
+/** Default maximum number of retained snapshot sets across `.cleo/backups/sqlite` (T15784). */
+export const DEFAULT_BACKUP_MAX_COUNT = 10;
+
 /** Vacuum-snapshot prefixes managed by the cap (one snapshot run each). */
 const VACUUM_PREFIXES = new Set(['tasks', 'brain', 'conduit']);
 
 /** Backup types whose sets the cap manages. */
-const CAPPED_TYPES = new Set(['snapshot', 'migration']);
+const CAPPED_TYPES = new Set(['snapshot', 'migration', 'safety']);
+
+/** Normalize a canonical (`YYYYMMDD-HHmmss`) or legacy ISO (`YYYY-MM-DDTHH-MM-SS-mmmZ`) stamp to `YYYYMMDD-HHmmss`. */
+export function normalizeBackupStamp(raw: string): string | null {
+  if (/^\d{8}-\d{6}$/.test(raw)) return raw;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-\d{3})?Z?$/.exec(raw);
+  if (!iso) return null;
+  return `${iso[1]}${iso[2]}${iso[3]}-${iso[4]}${iso[5]}${iso[6]}`;
+}
 
 /**
  * The store role a file copies, or `null` for a sidecar. `tasks-*.db` and
@@ -757,16 +802,32 @@ function backupSets(names: readonly string[]): Map<string, BackupSet> {
       });
       continue;
     }
-    const typed = /^(.+)\.(snapshot|migration)-(\d{8}-\d{6})$/.exec(name);
-    if (typed && CAPPED_TYPES.has(typed[2] ?? '')) {
-      add(`${typed[2]}-${typed[3]}`, typed[3] ?? '', typed[2] ?? '', {
+    const typed =
+      /^(.+)\.(snapshot|migration|safety)-(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)$/.exec(
         name,
-        role: roleOf(typed[2] ?? '', typed[1] ?? ''),
-      });
+      );
+    if (typed && CAPPED_TYPES.has(typed[2] ?? '')) {
+      const rawStamp = typed[3] ?? '';
+      const stamp = normalizeBackupStamp(rawStamp);
+      if (stamp !== null) {
+        add(`${typed[2]}-${rawStamp}`, stamp, typed[2] ?? '', {
+          name,
+          role: roleOf(typed[2] ?? '', typed[1] ?? ''),
+        });
+      }
       continue;
     }
-    const meta = /^(snapshot|migration)-(\d{8}-\d{6})\.meta\.json$/.exec(name);
-    if (meta) add(`${meta[1]}-${meta[2]}`, meta[2] ?? '', meta[1] ?? '', { name, role: null });
+    const meta =
+      /^(snapshot|migration|safety)-(\d{8}-\d{6}|\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?Z?)\.meta\.json$/.exec(
+        name,
+      );
+    if (meta) {
+      const rawStamp = meta[2] ?? '';
+      const stamp = normalizeBackupStamp(rawStamp);
+      if (stamp !== null) {
+        add(`${meta[1]}-${rawStamp}`, stamp, meta[1] ?? '', { name, role: null });
+      }
+    }
   }
   return sets;
 }
@@ -802,7 +863,11 @@ function backupSets(names: readonly string[]): Map<string, BackupSet> {
 export function enforceBackupByteCap(
   backupDir: string,
   maxBytes: number,
-  opts: { dryRun?: boolean; probe?: (path: string) => 'ok' | 'empty' | 'bad' } = {},
+  opts: {
+    dryRun?: boolean;
+    probe?: (path: string) => 'ok' | 'empty' | 'bad';
+    openFilesProbe?: OpenBackupFilesProbe;
+  } = {},
 ): ByteCapResult {
   const dryRun = opts.dryRun === true;
   const probe = opts.probe ?? probeSnapshot;
@@ -866,9 +931,21 @@ export function enforceBackupByteCap(
   }
   const receipts = readReceiptReferences(backupDir, lookFor);
   const oldestFirst = [...sets.values()].sort((a, b) => (a.stamp < b.stamp ? -1 : 1));
+  const candidatePaths = oldestFirst.flatMap((set) =>
+    set.files.map((f) => join(backupDir, f.name)),
+  );
+  const openProbe = (opts.openFilesProbe ?? probeOpenBackupFiles)(candidatePaths);
   for (const set of oldestFirst) {
     if (total <= maxBytes) break;
     const keep = (reason: string) => kept.push({ set: set.key, bytes: set.bytes, reason });
+    const openReason = openProcessKeepReason(
+      openProbe,
+      set.files.map((f) => join(backupDir, f.name)),
+    );
+    if (openReason !== null) {
+      keep(openReason);
+      continue;
+    }
     if (set.kind === PRE_COLLAPSE_BACKUP_TYPE && markersUnreadable) {
       keep('twin-collapse markers unreadable: every migration set is kept');
       continue;
@@ -973,13 +1050,15 @@ export function enforceBackupByteCap(
 }
 
 /**
- * The byte cap for a backup directory (T14278): `backup.maxBytes` from the
- * project's `.cleo/config.json`, else {@link DEFAULT_BACKUP_MAX_BYTES_FACTOR}
- * times the live store's size; `null` when neither can be read.
+ * The byte cap for a backup directory (T14278, T15784): `backup.maxBytes` from
+ * the project's `.cleo/config.json`, else the lesser of
+ * {@link DEFAULT_BACKUP_MAX_BYTES_FACTOR} times the live store's size and
+ * {@link DEFAULT_BACKUP_MAX_BYTES_CEILING}; `null` when neither can be read.
  *
  * @param backupDir - `<root>/.cleo/backups/sqlite`.
  * @returns The cap in bytes, or `null`.
  * @task T14278
+ * @task T15784
  */
 export function resolveBackupMaxBytes(backupDir: string): number | null {
   const cleoDir = join(backupDir, '..', '..');
@@ -994,11 +1073,37 @@ export function resolveBackupMaxBytes(backupDir: string): number | null {
   }
   if (typeof configured === 'number' && configured > 0) return configured;
   try {
-    const maxBytes = DEFAULT_BACKUP_MAX_BYTES_FACTOR * statSync(join(cleoDir, 'cleo.db')).size;
-    return maxBytes > 0 ? maxBytes : null;
+    const scaled = DEFAULT_BACKUP_MAX_BYTES_FACTOR * statSync(join(cleoDir, 'cleo.db')).size;
+    if (scaled <= 0) return null;
+    return Math.min(scaled, DEFAULT_BACKUP_MAX_BYTES_CEILING);
   } catch {
     return null;
   }
+}
+
+/**
+ * The maximum snapshot count retained for a backup directory (T15784):
+ * `backup.maxCount` (or `backup.maxOperationalBackups`) from
+ * `.cleo/config.json`, else {@link DEFAULT_BACKUP_MAX_COUNT}.
+ *
+ * @param backupDir - `<root>/.cleo/backups/sqlite`.
+ * @returns Positive integer count cap.
+ * @task T15784
+ */
+export function resolveBackupMaxCount(backupDir: string): number {
+  const cleoDir = join(backupDir, '..', '..');
+  try {
+    const config = JSON.parse(readFileSync(join(cleoDir, 'config.json'), 'utf-8')) as {
+      backup?: { maxCount?: unknown; maxOperationalBackups?: unknown };
+    };
+    const configured = config.backup?.maxCount ?? config.backup?.maxOperationalBackups;
+    if (typeof configured === 'number' && Number.isInteger(configured) && configured > 0) {
+      return configured;
+    }
+  } catch {
+    // fallback to default
+  }
+  return DEFAULT_BACKUP_MAX_COUNT;
 }
 
 /**

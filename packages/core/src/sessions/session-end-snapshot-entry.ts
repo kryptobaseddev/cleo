@@ -48,6 +48,7 @@ const markerToken = process.argv[3] ?? '';
 const result = await snapshotAfterSessionEnd(projectRoot, {
   lockWaitRetries: SNAPSHOT_LOCK_WAIT_RETRIES,
   alwaysSnapshot: true,
+  respectCooldown: true,
   onLockAcquired: () => releaseSessionEndWorkerMarker(projectRoot, markerToken),
 });
 // Also on lock-timeout or failure: never leave the marker to block others.

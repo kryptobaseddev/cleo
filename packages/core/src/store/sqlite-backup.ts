@@ -67,7 +67,8 @@ import {
   ensureGlobalAgentRegistryDb,
   getGlobalAgentRegistryNativeDb,
 } from './agent-registry-store.js';
-import { applyBackupByteCap } from './backup-sidecar.js';
+import { openProcessKeepReason, probeOpenBackupFiles } from './backup-open-files.js';
+import { applyBackupByteCap, probeSnapshot } from './backup-sidecar.js';
 import { ensureConduitDb, getConduitNativeDb } from './conduit-sqlite.js';
 import { getGlobalSaltPath } from './global-salt.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
@@ -604,20 +605,39 @@ function rotateSnapshots(
       pinned: justWritten,
       nowStamp: formatTimestamp(new Date()),
     });
-    for (const name of names) {
-      if (keep.has(name)) continue;
+    // T15784 AC1: never delete the newest verified snapshot even if justWritten
+    // failed verification or was outside the slot policy.
+    const newestFirst = [...names].sort().reverse();
+    const newestVerified = newestFirst.find((n) => probeSnapshot(join(backupDir, n)) === 'ok');
+    if (newestVerified !== undefined) keep.add(newestVerified);
+
+    const candidates = names.filter((n) => !keep.has(n));
+    if (candidates.length === 0) return;
+
+    // T15784 AC1: never delete a snapshot held by an open process.
+    const openProbe = probeOpenBackupFiles(candidates.map((n) => join(backupDir, n)));
+    for (const name of candidates) {
+      const fullPath = join(backupDir, name);
+      const openReason = openProcessKeepReason(openProbe, [fullPath]);
+      if (openReason !== null) {
+        getLogger('backup-rotation').warn(
+          { snapshot: fullPath, reason: openReason },
+          'Keeping open snapshot past time-spread retention',
+        );
+        continue;
+      }
       if (source !== null && basename(source) === 'cleo.db') {
-        const reason = snapshotRecoveryReason(source, join(backupDir, name));
+        const reason = snapshotRecoveryReason(source, fullPath);
         if (reason) {
           getLogger('backup-rotation').warn(
-            { snapshot: join(backupDir, name), reason },
+            { snapshot: fullPath, reason },
             'Keeping recovery snapshot past time-spread retention',
           );
           continue;
         }
       }
       try {
-        unlinkSync(join(backupDir, name));
+        unlinkSync(fullPath);
       } catch {
         // non-fatal — try the rest
       }
@@ -1377,9 +1397,22 @@ export async function vacuumIntoGlobalBackup(
           mtime: statSync(join(backupDir, name)).mtimeMs,
         }))
         .sort((a, b) => a.mtime - b.mtime);
+      const excessCount = Math.max(0, existing.length - Math.max(0, maxSnaps - 1));
+      const openProbe =
+        excessCount > 0
+          ? probeOpenBackupFiles(existing.slice(0, excessCount).map((e) => e.path))
+          : null;
       while (existing.length > Math.max(0, maxSnaps - 1)) {
         const oldest = existing.shift();
         if (!oldest) break;
+        const openReason = openProbe ? openProcessKeepReason(openProbe, [oldest.path]) : null;
+        if (openReason !== null) {
+          getLogger('backup-rotation').warn(
+            { snapshot: oldest.path, reason: openReason },
+            'Keeping open global snapshot',
+          );
+          continue;
+        }
         const reason =
           source !== null && basename(source) === 'cleo.db'
             ? snapshotRecoveryReason(source, oldest.path)

@@ -141,6 +141,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/backup-inspect.js')).backupInspectSubCommand as CommandDef,
   },
   {
+    exportName: 'backupPruneSubCommand',
+    name: 'prune',
+    description:
+      'Prune old SQLite snapshots and covered legacy .bak files by count, age spacing, and byte budget (--dry-run previews with sizes; --apply removes with a receipt)',
+    load: async () =>
+      (await import('../commands/backup-prune.js')).backupPruneSubCommand as CommandDef,
+  },
+  {
     exportName: 'backupRecoverSubCommand',
     name: 'recover',
     description:
