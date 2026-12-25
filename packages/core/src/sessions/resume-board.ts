@@ -934,6 +934,7 @@ async function readLeadBoard(
       if (note?.includes(',"savedPrQueue":')) {
         const referenced = withSessionHolds(await project(true), holds);
         const previousHolds = 'recentSessionHolds' in board ? board.recentSessionHolds : undefined;
+        const previousCount = Array.isArray(previousHolds) ? previousHolds.length : 0;
         const nextHolds =
           'recentSessionHolds' in referenced ? referenced.recentSessionHolds : undefined;
         // A paged session hold deliberately clears the cursor. The complete
@@ -947,13 +948,14 @@ async function readLeadBoard(
             .slice(1)
             .every((row, i) => !row.note || referenced.roots[i + 1]?.note === row.note) &&
           (referenced.roots.some((row, i) => row.note && board.roots[i]?.withheld) ||
-            (typeof previousHolds === 'string' && Array.isArray(nextHolds)))
+            (Array.isArray(nextHolds) && nextHolds.length > previousCount))
         ) {
           board = referenced;
         } else if (
           !board.handoff.success &&
           !board.recheckCursor &&
-          typeof previousHolds === 'string' &&
+          (typeof previousHolds === 'string' ||
+            ('omittedSessionHolds' in board && board.omittedSessionHolds)) &&
           evidence.read &&
           board.roots[0]?.note === note
         ) {
@@ -968,7 +970,11 @@ async function readLeadBoard(
             },
             holds,
           );
-          if ('recentSessionHolds' in fixed && Array.isArray(fixed.recentSessionHolds))
+          if (
+            'recentSessionHolds' in fixed &&
+            Array.isArray(fixed.recentSessionHolds) &&
+            fixed.recentSessionHolds.length > previousCount
+          )
             board = fixed;
         }
       }

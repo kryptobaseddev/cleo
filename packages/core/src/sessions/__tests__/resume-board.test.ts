@@ -2898,6 +2898,54 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
+        it('keeps the newest STOP when a listing leaves only a partial session page (T15675)', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const nodes = Array.from({ length: 40 }, (_, i) => ({
+            number: 430 + i,
+            headRefOid: head,
+          }));
+          Object.assign(payload.data.repository.pullRequests, { totalCount: nodes.length, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            await link();
+            note('T9002', 'Review before acting');
+            const rootStop = 'STOP '.padEnd(4000, 'x');
+            note('T9003', rootStop);
+            const newest = 'STOP '.padEnd(1000, 'y');
+            const accessor = await getTaskAccessor(root);
+            for (let i = 0; i < 21; i++) {
+              await accessor.upsertSingleSession({
+                ...session('ses_hold_' + i, 'ended'),
+                endedAt: new Date(Date.UTC(2026, 11, 21, 12, 0, i)).toISOString(),
+                handoffJson: JSON.stringify({ note: i === 20 ? newest : 'STOP: check ' + i }),
+              });
+            }
+            await save();
+            for (const compact of [false, true]) {
+              gh.mockClear();
+              const board = await readResumeLead(root, false, true, compact);
+              expect(gh).toHaveBeenCalledTimes(1);
+              expect(board.roots[2]?.note).toBe(rootStop);
+              if (!('recentSessionHolds' in board) || !Array.isArray(board.recentSessionHolds))
+                throw Error('expected a partial session page');
+              const visible = board.recentSessionHolds;
+              expect(visible[0]?.note).toBe(newest);
+              expect(visible.length).toBeGreaterThan(1);
+              expect(visible.length).toBeLessThan(21);
+              expect(board).toMatchObject({
+                omittedSessionHolds: 21 - visible.length,
+                sessionHoldsIncomplete: 'cleo session board --lead --cursor holds.first',
+                recheckCursor: null,
+                leadTransfer: { authorized: false },
+              });
+              expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            }
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
         const checkHolds = async (
           source: 'declared' | 'listing',
           count: number,
