@@ -13,10 +13,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { and, eq, gt, inArray, or } from 'drizzle-orm';
 import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
+import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
@@ -251,8 +255,13 @@ export async function heartbeatProjectSession(
   }
   try {
     const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
-    // The role only decides whether to ask: the refresh verifies the project lead itself.
-    if (checkpoint?.sessionId === sessionId || process.env['CLEO_AGENT_ROLE'] === 'lead') {
+    // The role only decides whether to ask: check the live AgentMBX seat lightly
+    // first so non-lead sessions never load lead-checkpoint or resume-lead (T15739).
+    const holdsActiveSeat = checkpoint?.sessionId === sessionId && checkpoint.phase !== 'ended';
+    if (
+      holdsActiveSeat ||
+      (process.env['CLEO_AGENT_ROLE'] === 'lead' && holdsLiveLeadSeat(projectRoot))
+    ) {
       const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
       await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs });
     }
@@ -260,6 +269,58 @@ export async function heartbeatProjectSession(
     // The next mutation retries; transactional intent remains durable.
   }
   return { activityTouched, leasesRenewed };
+}
+
+/**
+ * Lightweight pre-check before importing `lead-checkpoint.js` when
+ * `CLEO_AGENT_ROLE=lead` is set without an active checkpoint seat (T15739).
+ *
+ * Mirrors `observeLeadSeat` in `resume-lead.ts` without pulling `zod`,
+ * `resume-lead`, or `lead-checkpoint` into plain mutations from non-lead
+ * terminals or epic leads.
+ */
+function holdsLiveLeadSeat(projectRoot: string): boolean {
+  if (process.env['CLEO_AGENTMBX_DISABLE'] === '1') return false;
+  const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
+    kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
+  );
+  if (own.length === 0) return false;
+  const project = readPortableProjectId(projectRoot);
+  if (project.status !== 'valid') return false;
+  const override = process.env['CLEO_AGENTMBX_BIN']?.trim();
+  const launcher = join(homedir(), '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
+  const bin =
+    override && override.length > 0 ? override : existsSync(launcher) ? launcher : 'agentmbx';
+  try {
+    const stdout = execFileSync(bin, ['lead', 'state', '--project', projectRoot, '--json'], {
+      ...boundedExecOptions({ timeout: 1500 }),
+      encoding: 'utf8',
+    });
+    const parsed = JSON.parse(stdout) as {
+      key?: unknown;
+      state?: unknown;
+      head?: { agent?: unknown } | null;
+      liveness?: {
+        authoritative?: unknown;
+        scope?: unknown;
+        session?: { session_id?: unknown } | null;
+      } | null;
+    };
+    if (
+      parsed.state !== 'live' ||
+      parsed.key !== project.projectId ||
+      parsed.liveness?.authoritative !== true ||
+      parsed.liveness?.scope !== 'native'
+    ) {
+      return false;
+    }
+    const agent = process.env['CLEO_AGENT_ID'];
+    if (agent && agent !== parsed.head?.agent) return false;
+    const seatSessionId = parsed.liveness?.session?.session_id;
+    return typeof seatSessionId === 'string' && own.every((id) => id === seatSessionId);
+  } catch {
+    return false;
+  }
 }
 
 /**

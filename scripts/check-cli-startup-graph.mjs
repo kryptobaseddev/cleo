@@ -385,14 +385,17 @@ export const PROBES = Object.freeze([
     maxRssMb: 240,
   },
   {
-    // T15739: a plain `cleo update --note` must load neither resume-lead /
-    // lead-checkpoint (isHandoffNote lives in leaf sessions/handoff-note.js)
-    // nor the CORE barrel via task-v1-projection. Measured: 940 modules,
-    // 190 MB RSS on macOS (vs 2,046 modules / 283 MB when regressed).
+    // T15739: a plain `cleo update --note` (even on a task with typed
+    // leadHandoff history, prose mentioning "leadHandoff", and
+    // CLEO_AGENT_ROLE=lead) must load neither resume-lead / lead-checkpoint
+    // (isHandoffNote and newestLeadHandoff live in leaf sessions/handoff-note.js)
+    // nor the CORE barrel via task-v1-projection.
     name: 'update-note',
-    args: ['update', 'T001', '--note', 'probe note'],
+    args: ['update', 'T600001', '--note', 'probe note mentioning "leadHandoff"'],
+    env: { CLEO_AGENT_ROLE: 'lead' },
     needsProject: true,
-    session: true,
+    seedLeadHandoff: true,
+    ownSession: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS, RESUME_LEAD, LEAD_CHECKPOINT],
     expectExit: 0,
     maxModules: 980,

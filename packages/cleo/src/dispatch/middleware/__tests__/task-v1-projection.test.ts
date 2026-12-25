@@ -1,13 +1,26 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createTaskV1Projection } from '../task-v1-projection.js';
 
-function request(operation: string): DispatchRequest {
+const { mockEmitLocal, mockMcpFactory } = vi.hoisted(() => ({
+  mockEmitLocal: vi.fn(async () => undefined),
+  mockMcpFactory: vi.fn(),
+}));
+
+vi.mock('@cleocode/runtime/gateway/mcp', () => {
+  mockMcpFactory();
+  return { emitLocalTaskV1Projection: mockEmitLocal };
+});
+
+function request(
+  operation: string,
+  params: Record<string, unknown> = { taskId: 'T100' },
+): DispatchRequest {
   return {
     gateway: 'mutate',
     domain: 'tasks',
     operation,
-    params: { taskId: 'T100' },
+    params,
     source: 'cli',
     requestId: `req-${operation}`,
   };
@@ -30,6 +43,10 @@ function response(request: DispatchRequest): DispatchResponse {
 }
 
 describe('task/v1 dispatch middleware', () => {
+  beforeEach(() => {
+    mockEmitLocal.mockClear();
+  });
+
   it('emits a mapped operation after its canonical result and preserves the response', async () => {
     const emit = vi.fn(async () => undefined);
     const middleware = createTaskV1Projection(emit);
@@ -49,13 +66,23 @@ describe('task/v1 dispatch middleware', () => {
     expect(emit).not.toHaveBeenCalled();
   });
 
-  it('skips loading the runtime emitter for plain tasks.update notes (T15739)', async () => {
-    const middleware = createTaskV1Projection();
-    const req: DispatchRequest = {
-      ...request('update'),
-      params: { taskId: 'T100', notes: 'plain progress note' },
-    };
-    const res = response(req);
-    expect(await middleware(req, async () => res)).toBe(res);
+  it('skips loading @cleocode/runtime/gateway/mcp for plain tasks.update notes (T15739)', async () => {
+    const prev = process.env['CLEO_AGENTMBX_DISABLE'];
+    delete process.env['CLEO_AGENTMBX_DISABLE'];
+    try {
+      const middleware = createTaskV1Projection();
+      const plain = request('update', { taskId: 'T100', notes: 'plain progress note' });
+      const res = response(plain);
+      expect(await middleware(plain, async () => res)).toBe(res);
+      expect(mockMcpFactory).not.toHaveBeenCalled();
+      expect(mockEmitLocal).not.toHaveBeenCalled();
+
+      const blocked = request('update', { taskId: 'T100', status: 'blocked' });
+      await middleware(blocked, async () => response(blocked));
+      expect(mockEmitLocal).toHaveBeenCalledOnce();
+    } finally {
+      if (prev === undefined) delete process.env['CLEO_AGENTMBX_DISABLE'];
+      else process.env['CLEO_AGENTMBX_DISABLE'] = prev;
+    }
   });
 });

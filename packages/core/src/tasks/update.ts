@@ -27,7 +27,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
-import { isHandoffNote } from '../sessions/handoff-note.js';
+import { isHandoffNote, newestLeadHandoff } from '../sessions/handoff-note.js';
 import type { PreparedLeadCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -462,7 +462,6 @@ export async function updateTask(
     options.retireHandoff ||
     (notes.length > 0 && history.some((note) => note.includes('"leadHandoff"')))
   ) {
-    const { newestLeadHandoff } = await import('../sessions/resume-lead.js');
     const saved = newestLeadHandoff(options.taskId, history);
     if (options.retireHandoff) {
       if (checkpoint || !saved) {

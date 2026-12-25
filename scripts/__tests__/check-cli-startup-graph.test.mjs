@@ -315,8 +315,10 @@ describe('judgeProbe', () => {
 
   it('guards plain update --note against resume-lead, lead-checkpoint, and CORE barrel (T15739)', () => {
     const probe = PROBES.find((entry) => entry.name === 'update-note');
-    expect(probe?.args.slice(0, 3)).toEqual(['update', 'T001', '--note']);
-    expect(probe?.session).toBe(true);
+    expect(probe?.args.slice(0, 3)).toEqual(['update', 'T600001', '--note']);
+    expect(probe?.seedLeadHandoff).toBe(true);
+    expect(probe?.ownSession).toBe(true);
+    expect(probe?.env?.CLEO_AGENT_ROLE).toBe('lead');
     for (const url of [
       'file:///repo/packages/core/dist/index.js',
       'file:///repo/packages/core/dist/sessions/resume-lead.js',
