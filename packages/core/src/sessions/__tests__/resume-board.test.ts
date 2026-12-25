@@ -3443,7 +3443,8 @@ describe('project anchors beyond recent sessions', () => {
             );
             continuation({ savedNextAction: padded });
             const crowded = await dense();
-            expect(crowded?.savedNextAction).toBe(padded);
+            expect(crowded?.ambiguousDirection?.text).toBe(padded);
+            expect(crowded).not.toHaveProperty('savedNextAction');
             expect(crowded?.holds).toEqual(baseline.holds);
             expect(crowded?.holds).toContainEqual(
               expect.objectContaining({
@@ -3651,9 +3652,10 @@ describe('project anchors beyond recent sessions', () => {
             expect(view).toMatchObject({
               status: 'unconfirmed',
               statusReason: expect.stringContaining(hint),
-              savedNextAction: action,
+              ambiguousDirection: { text: action, boundPr: 430, namedPrs: [429, 430, 431] },
               transferAuthorized: false,
             });
+            expect(view).not.toHaveProperty('savedNextAction');
             expect(view?.statusReason).not.toMatch(/merged|closed|#431/);
             expect(gh).toHaveBeenCalledTimes(2);
             expect(JSON.stringify(gh.mock.calls)).not.toContain('p429:pullRequest');

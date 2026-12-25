@@ -3511,7 +3511,16 @@ export const OPERATIONS: OperationDef[] = [
         name: 'checkpointPr',
         type: 'number',
         required: false,
-        description: 'Save notes as the exact next action on the continuation task for a linked PR',
+        description:
+          'Save one PR action. Separate subsequent PRs with "Queue after it:" and constraints with "Holds:".',
+      },
+      {
+        name: 'confirmDirection',
+        type: 'string',
+        required: false,
+        description:
+          'Confirm a pinned historical direction for review on checkpointPr, preserving the original constraints',
+        cli: { flag: 'confirm-direction' },
       },
       {
         name: 'checkpointTask',

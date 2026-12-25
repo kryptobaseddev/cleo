@@ -255,6 +255,8 @@ function build(
         text: cut(source.historicalContext.text, noteBytes),
       },
     }),
+    ...(source.ambiguousDirection && { ambiguousDirection: source.ambiguousDirection }),
+    ...(source.nextQueue && { nextQueue: source.nextQueue }),
     // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
     status: partial && source.status === 'checked' ? 'partial' : source.status,
     ...(partial && source.status !== 'checked' && { partial: true as const }),
@@ -385,7 +387,9 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     // The count alone uses the extra room: PR heads stay as they are without it.
     return done(kept, max + JOB_COUNT_BYTES, headsWithin(settled, max));
   };
-  for (const limit of [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
+  for (const limit of source.ambiguousDirection
+    ? [RESUME_LEAD_MAX_BYTES]
+    : [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
     for (const step of [...STEPS, BARE])
       if (fits({ ...whole, step, heads }, limit)) return withJobs({ ...whole, step, heads }, limit);
     if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
@@ -394,7 +398,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   const limit = RESUME_LEAD_MAX_BYTES;
   // Give up the recheck cursor and field projections before a queue read
   // can force a STOP onto another page. Keep every exact note selector.
-  const compactReads = !!source.prs.savedPrQueue;
+  const compactReads = !!source.prs.savedPrQueue || !!source.ambiguousDirection;
   const guarded = { ...whole, step: BARE, compactReads, directives: false };
   if (fits(guarded, limit)) return withJobs(guarded, limit);
 

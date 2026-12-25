@@ -821,7 +821,12 @@ export async function prepareLeadCheckpoint(
   projectRoot: string,
   input: Pick<
     TasksUpdateQueryParams,
-    'taskId' | 'notes' | 'checkpointPr' | 'checkpointTask' | 'checkpointBlockers'
+    | 'taskId'
+    | 'notes'
+    | 'checkpointPr'
+    | 'checkpointTask'
+    | 'checkpointBlockers'
+    | 'confirmDirection'
   >,
 ) {
   const pages = new Map<string, LeadPage | null>();
@@ -851,7 +856,39 @@ export async function prepareLeadCheckpoint(
         : `The declared continuation is ${continuation}. Only that task can receive the checkpoint.`,
     );
   }
-  const { linkedCheckpointNote } = await import('./resume-lead.js');
+  const { linkedCheckpointNote, ambiguousDirection, parseLeadCheckpointNote } = await import(
+    './resume-lead.js'
+  );
+  if (input.confirmDirection !== undefined) {
+    const note = sources.notes.get(continuation) ?? '';
+    const saved = parseLeadCheckpointNote(note)?.leadHandoff;
+    if (
+      !saved ||
+      saved.sourceTaskIds[0] !== continuation ||
+      hash('sha256', note, 'hex') !== input.confirmDirection ||
+      !ambiguousDirection(saved, note)
+    ) {
+      return refuse(
+        'The pinned direction changed or is no longer ambiguous.',
+        'Run cleo resume and review the current direction.',
+      );
+    }
+    // Replacing a checkpoint retires its root holds. Carry them forward, even on a rebind.
+    const { holds } = await rootHolds(
+      storedNotes(nativeDb(projectRoot), [...sources.notes.keys()]),
+    );
+    input = {
+      ...input,
+      checkpointBlockers: [
+        ...new Set([
+          ...saved.blockers,
+          ...holds.map((row) => row.text),
+          saved.savedNextAction,
+          ...(input.checkpointBlockers ?? []),
+        ]),
+      ],
+    };
+  }
   return linkedCheckpointNote(
     projectRoot,
     input.taskId,
@@ -962,7 +999,8 @@ export async function readResumeLead(
   }
   const pointer = { ...age, recovery: { read: recovery.read } };
   // An action under a STOP or HOLD, shown or not, is never followed, so the preview omits it.
-  const held = board.handoffState === 'held' || board.handoffState === 'partial';
+  const held =
+    board.ambiguousDirection || board.handoffState === 'held' || board.handoffState === 'partial';
   for (const entry of held ? [pointer] : [checkpointAge, pointer]) {
     const placed = { ...board, checkpointAge: entry };
     if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return finish(placed);
@@ -1387,13 +1425,23 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
-  const { observeLead, leadActionNumber, readLeadPrHeads } = await import('./resume-lead.js');
+  const {
+    observeLead,
+    readLeadPrHeads,
+    leadActionNumber,
+    parseLeadCheckpointNote,
+    ambiguousDirection,
+  } = await import('./resume-lead.js');
   const found: AnchorEvidence = {};
   const a = await readProjectAnchors(projectRoot, db, now, pages, found);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const lead = continuation ? pages.get(continuation) : undefined;
-  const target = prs ? leadActionNumber(lead?.checkpoint ?? lead?.note) : undefined;
+  const note = lead?.checkpoint ?? lead?.note ?? '';
+  const target = prs ? leadActionNumber(note) : undefined;
+  const saved = note && parseLeadCheckpointNote(note)?.leadHandoff;
+  const ambiguous =
+    saved && saved.sourceTaskIds[0] === continuation ? ambiguousDirection(saved, note) : undefined;
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found);
   const [observation, live] = await Promise.all([
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
@@ -1419,6 +1467,8 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
     ...checkpointEvidence(bindings, live),
     open: stateCounts(db, now).open,
     holds: found.holds,
+    ...(ambiguous &&
+      saved && { ambiguousDirection: ambiguous, historicalBlockers: saved.blockers }),
   };
 }
 
@@ -1519,6 +1569,11 @@ async function projectLeadSnapshot(
   const result = {
     // A HOLD or STOP outranks the saved action, whatever its evidence says.
     ...(holds && { holds: { ...holds } }),
+    ...(input.ambiguousDirection && {
+      status: 'unconfirmed' as const,
+      ambiguousDirection: input.ambiguousDirection,
+      historicalBlockers: input.historicalBlockers,
+    }),
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
@@ -1707,7 +1762,8 @@ async function projectLeadSnapshot(
       projectRoot,
       sources.manifest,
     );
-    if (!checked.success || 'kind' in checked.data) return incomplete();
+    if (!checked.success || 'kind' in checked.data)
+      return result.ambiguousDirection ? listIfFits(incomplete()) : incomplete();
     if (live && prCheck.state === 'live')
       prCheck.savedQueue = compareLeadQueue(sources.notes, live, continuation);
     const { savedPrQueue, savedNextAction, blockers } = checked.data;
@@ -1790,7 +1846,14 @@ async function projectLeadSnapshot(
     const page = pages.get(task.id);
     notes.set(task.id, page?.checkpoint ?? page?.note ?? '');
   }
-  const { unboundQueue, drifted, ...typed } = await readLeadHandoff(
+  const {
+    unboundQueue,
+    drifted,
+    status: _status,
+    historicalBlockers: _blockers,
+    ambiguousDirection: _ambiguous,
+    ...typed
+  } = await readLeadHandoff(
     continuation,
     notes,
     projectRoot,
@@ -1862,7 +1925,10 @@ async function projectLeadSnapshot(
     // Without a valid handoff the cursor only detects changes to a passive
     // board. There is no previously accepted action to invalidate.
     const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
-    const recheckCursor = partial || drift ? null : `lead.${hash('sha256', snapshot, 'base64url')}`;
+    const recheckCursor =
+      partial || drift || result.ambiguousDirection
+        ? null
+        : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
   // An optional discovery hint must never evict a note, PR head or cursor.
@@ -2114,10 +2180,12 @@ async function handoffHolds(
   const found = await savedHandoff(continuation, histories.get(continuation));
   if (!found) return;
   const { isoOf, holdQuote } = await import('./resume-intent.js');
+  const { ambiguousDirection } = await import('./resume-lead.js');
+  const ambiguous = ambiguousDirection(found.saved, found.note);
   const savedAt = splitNote(found.note, isoOf).at;
   const notes = new Map([...histories].map(([id, json]) => [id, parseNotes(json) ?? []]));
   const holds = (await rootHolds(notes)).holds.filter(({ taskId, noteNumber, at }) => {
-    if (taskId === continuation) return true;
+    if (taskId === continuation || ambiguous) return true;
     // Notes are append-only, so the count recorded at the save orders another root exactly.
     const seen = found.rootNotes?.[taskId];
     if (seen !== undefined && seen <= (notes.get(taskId)?.length ?? 0)) return noteNumber > seen;
@@ -2180,7 +2248,13 @@ async function rootHolds(notes: ReadonlyMap<string, readonly unknown[]>) {
       // Read the checkpoint's own fields, never its JSON as prose.
       const texts =
         found && noteNumber === checkpoint
-          ? [found.saved.savedNextAction, ...found.saved.blockers]
+          ? [
+              found.saved.savedNextAction,
+              ...found.saved.blockers,
+              ...('nextQueue' in found.saved
+                ? (found.saved.nextQueue?.map((row) => row.text) ?? [])
+                : []),
+            ]
           : [body];
       for (const hold of texts.filter(isSessionHold)) {
         if (noteNumber < checkpoint) replaced.push(noteNumber);
@@ -2271,7 +2345,7 @@ async function leadResumeView(
   const [
     { fitLeadView, notesRead, compactNoteRead },
     { isoOf, noteIntent },
-    { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix },
+    { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix, ambiguousDirection },
   ] = await Promise.all([
     import('./resume-lead-view.js'),
     import('./resume-intent.js'),
@@ -2435,6 +2509,7 @@ async function leadResumeView(
       recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
+  const ambiguous = ambiguousDirection(saved, handoffNote);
   const handoffRead = readNote(continuation, savedAt);
   // Drift or a newer hold can refuse the checkpoint before the target check.
   const namedPr =
@@ -2447,19 +2522,26 @@ async function leadResumeView(
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   let view = fitLeadView({
     ...(notice && { notice }),
-    savedNextAction: handoff.success
-      ? handoff.data.savedNextAction
-      : contextOnly
-        ? undefined
-        : saved.savedNextAction,
+    ...(ambiguous
+      ? { ambiguousDirection: notice ? { ...ambiguous, confirmCommand: undefined } : ambiguous }
+      : {
+          savedNextAction: handoff.success
+            ? handoff.data.savedNextAction
+            : contextOnly
+              ? undefined
+              : saved.savedNextAction,
+        }),
     ...(context && { historicalContext: { text: context, read: handoffRead } }),
-    status: handoff.success
-      ? missingSessions
-        ? 'partial'
-        : 'checked'
-      : superseded
-        ? 'superseded'
-        : 'unconfirmed',
+    ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
+    status: ambiguous
+      ? 'unconfirmed'
+      : handoff.success
+        ? missingSessions
+          ? 'partial'
+          : 'checked'
+        : superseded
+          ? 'superseded'
+          : 'unconfirmed',
     ...(reason && { statusReason: reason }),
     ...(handoff.success &&
       missingSessions && {
@@ -2517,7 +2599,7 @@ async function leadResumeView(
     workers: { recorded: workers, read: 'cleo session board --workers' },
     harnessJobs: jobs,
     omitted: [...unshown, ...fromSessions.omitted],
-    cursor: read.board.recheckCursor,
+    cursor: ambiguous ? null : read.board.recheckCursor,
     more: {
       // The flags the cursor was bound to.
       lead: `cleo session board --lead${prs ? ' --prs' : ''} --no-mbx`,
