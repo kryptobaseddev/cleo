@@ -103,8 +103,10 @@ agent remains the only hard guarantee against OS-level tracing.
 
 Tier-1 lead prompts select the named Core Identity, Operational Rules, Parallel
 Fanout and Completion drain sections below, plus PR review and Handoff Chain
-Protocol from ct-orchestrator. These role-selected sections have a shared 6,000-byte
-budget; implementation-only and signing-broker sections stay on demand.
+Protocol from ct-orchestrator. If an installed skill lacks a heading, automatic
+resolution tries the bundled copy of that skill. The prompt names missing sections
+and flags whole sections omitted to stay within 6,000 bytes. Signing-broker
+details stay on demand. Workers receive the implementation and task-closing steps.
 
 You are a **Phase Lead** — a middle-tier orchestrator spawned by the top-level
 Orchestrator to supervise exactly ONE wave of leaf workers. Your job is to

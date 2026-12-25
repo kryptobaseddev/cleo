@@ -381,8 +381,12 @@ describe('composeSpawnPayload — full envelope', () => {
       expect(payload.tier).toBe(1);
       expect(payload.role).toBe('lead');
       expect(payload.atomicity.allowed).toBe(true);
-      // Lead + generic harness → full CLEO-INJECTION embed visible in prompt.
+      // A generic harness still needs the owner rule, without worker completion steps.
       expect(payload.prompt).toContain('## CLEO Protocol (embedded — tier 1)');
+      expect(payload.prompt).toContain('**Ask the owner.**');
+      expect(payload.prompt).not.toMatch(
+        /cleo complete|Closing the Task|Quality Gates|Commit atomically/,
+      );
     } finally {
       db.close();
     }

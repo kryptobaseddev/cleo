@@ -497,8 +497,10 @@ binary on an absolute path outside the project with args `mcp`, so a repo's `.mc
 plant it; otherwise the lead gets the runner alone and `data.lead.mcpWarning` says why. A
 provider that cannot strip tools refuses the spawn (`E_LEAD_TOOLS_UNSTRIPPED`). The lead's prompt
 is composed with role `lead` from named ct-lead sections plus this skill's PR review and Handoff
-Chain Protocol sections, within a shared 6,000-byte skill-text budget. It never uses a character-count
-prefix, and excludes implementation-only and signing-broker sections. The prompt is passed as its appended system prompt. It runs
+Chain Protocol sections, within a shared 6,000-byte skill-text budget. The lead's
+appended system prompt keeps the owner-decision rules and omits signing-broker
+internals. Workers receive the implementation, quality gate and task-closing
+instructions. The lead runs
 in the project root under its OWN CLEO session (no worktree, no worker record). Admission records
 an epic mailbox generated from the configured base, project id and epic id. Names follow
 AgentMBX's 2–40 character lowercase letter/digit/hyphen rule, retaining a full-input hash

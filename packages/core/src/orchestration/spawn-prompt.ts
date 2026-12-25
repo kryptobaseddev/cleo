@@ -52,6 +52,7 @@ import { subjectSlug } from '../docs/doc-name-rule.js';
 import { normalizeSlug } from '../docs/slug-normalize.js';
 import { provisionIsolatedShell } from '../sdk/isolation.js';
 import { resolveSkillLocation, resolveSkillPath } from '../skills/skill-paths.js';
+import { bundledSkillFallbackEnabled, resolveBundledSkillDir } from '../skills/skill-root.js';
 import { publishInstructionLines } from '../spawn/publish-instruction.js';
 import { buildLeanChangeBlock } from './lean-change.js';
 import {
@@ -573,83 +574,91 @@ function loadCleoReference(): string | null {
   return null;
 }
 
-/**
- * Extract named Markdown sections without treating headings inside code fences
- * as section boundaries. Returns `null` when any requested heading is absent.
- */
-function selectSkillSections(content: string, headings: string[]): string | null {
-  const lines = content.split('\n');
-  const selected: string[] = [];
-
-  for (const heading of headings) {
-    const level = heading.match(/^#+/)?.[0].length ?? 0;
-    let start = -1;
-    let inFence = false;
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i]?.startsWith('```')) {
-        inFence = !inFence;
+/** Keep named sections in request order, nested under their skill's H3. */
+function selectSkillSections(content: string, headings: string[]) {
+  const found = new Map<string, string[]>();
+  let section: string[] | undefined;
+  let level = 0;
+  let fence = '';
+  for (let line of content.split(/\r?\n/)) {
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (marker) {
+      if (!fence) fence = marker[1];
+      else if (marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+    } else if (!fence) {
+      const depth = /^(#{1,6})\s/.exec(line)?.[1].length;
+      if (depth && (!section || depth <= level)) {
+        const heading = line.trimEnd();
+        section = undefined;
+        if (headings.includes(heading) && !found.has(heading)) {
+          level = depth;
+          section = [heading.replace(/^#+/, '####')];
+          found.set(heading, section);
+        }
         continue;
       }
-      if (!inFence && lines[i] === heading) {
-        start = i;
-        break;
-      }
+      // A no-hands lead cannot resolve paths relative to the skill directory.
+      line = line.replace(/(?:^> .*|(?:^| )See )`references\/[^`]+\.md`.*$/, '');
     }
-    if (start < 0 || level === 0) return null;
-
-    let end = start + 1;
-    inFence = false;
-    for (; end < lines.length; end++) {
-      const line = lines[end] ?? '';
-      if (line.startsWith('```')) {
-        inFence = !inFence;
-        continue;
-      }
-      if (!inFence && new RegExp(`^#{1,${level}} `).test(line)) break;
-    }
-    selected.push(lines.slice(start, end).join('\n').trim());
+    section?.push(line);
   }
+  return {
+    sections: headings
+      .map((heading) => found.get(heading)?.join('\n').trim() ?? '')
+      .filter(Boolean),
+    missing: headings.filter((heading) => !found.has(heading)),
+  };
+}
 
-  return selected.join('\n\n');
+function readSkillFile(dir: string | null): string | null {
+  if (!dir) return null;
+  try {
+    return readFileSync(join(dir, 'SKILL.md'), 'utf-8');
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Load an excerpt from a skill's SKILL.md file.
  *
- * A numeric limit retains the legacy tier-2 prefix behavior. A heading list
- * selects complete named sections for role-specific prompts. If the skill or a
- * requested section is not found, returns `null` and the caller omits the
- * excerpt. A bundled fallback is identified with a notice (T12646).
+ * Numeric limits retain the tier-2 prefix behavior. For leads, prefer one
+ * complete copy per skill and disclose any gaps when fallback is unavailable.
  */
 function loadSkillExcerpt(
   skillName: string,
   maxCharsOrSections: number | string[],
   projectRoot: string,
-): string | null {
+): string[] | null {
   const location = resolveSkillLocation(skillName, projectRoot);
-  if (!location) return null;
-  const skillFile = join(location.path, 'SKILL.md');
-  if (!existsSync(skillFile)) return null;
-  const notice =
-    location.origin === 'bundled'
-      ? `> [${skillName} is not installed in this environment — excerpt read from the \`@cleocode/skills\` package]\n\n`
-      : '';
-  try {
-    const content = readFileSync(skillFile, 'utf-8');
-    if (Array.isArray(maxCharsOrSections)) {
-      const sections = selectSkillSections(content, maxCharsOrSections);
-      return sections === null ? null : `${notice}${sections}`;
+  const content = readSkillFile(location?.path ?? null);
+  let bundled = location?.origin === 'bundled';
+  if (Array.isArray(maxCharsOrSections)) {
+    let selected = selectSkillSections(content ?? '', maxCharsOrSections);
+    if (location && !bundled && selected.missing.length && bundledSkillFallbackEnabled()) {
+      const fallback = readSkillFile(resolveBundledSkillDir(skillName));
+      if (fallback) {
+        const candidate = selectSkillSections(fallback, maxCharsOrSections);
+        if (candidate.missing.length < selected.missing.length) {
+          selected = candidate;
+          bundled = true;
+        }
+      }
     }
-    if (content.length <= maxCharsOrSections) return `${notice}${content}`;
-    // Truncate at a newline boundary for readability.
-    const sliced = content.slice(0, maxCharsOrSections);
-    const lastNewline = sliced.lastIndexOf('\n');
-    return lastNewline > 0
-      ? `${notice}${sliced.slice(0, lastNewline)}\n\n> [excerpt — full skill at ${skillFile}]`
-      : `${notice}${sliced}\n\n> [excerpt — full skill at ${skillFile}]`;
-  } catch {
-    return null;
+    const { sections, missing } = selected;
+    if (missing.length) sections.unshift(`> Missing ${skillName} sections: ${missing.join(', ')}.`);
+    if (bundled) sections.unshift(`> ${skillName} from \`@cleocode/skills\`.`);
+    return sections;
   }
+  if (!location || content === null) return null;
+  const notice = bundled
+    ? `> [${skillName} is not installed in this environment — excerpt read from the \`@cleocode/skills\` package]\n\n`
+    : '';
+  if (content.length <= maxCharsOrSections) return [`${notice}${content}`];
+  const sliced = content.slice(0, maxCharsOrSections);
+  const lastNewline = sliced.lastIndexOf('\n');
+  const prefix = lastNewline > 0 ? sliced.slice(0, lastNewline) : sliced;
+  return [`${notice}${prefix}\n\n> [excerpt — full skill at ${join(location.path, 'SKILL.md')}]`];
 }
 
 /**
@@ -1521,7 +1530,7 @@ function buildTier0ProtocolPointer(): string {
 }
 
 /** Build the tier 1 CLEO-INJECTION embed. */
-function buildTier1InjectionEmbed(): string {
+function buildTier1InjectionEmbed(lead = false): string {
   const content = loadCleoInjection();
   if (!content) {
     return [
@@ -1536,7 +1545,13 @@ function buildTier1InjectionEmbed(): string {
     '',
     '<details><summary>Click to expand core protocol</summary>',
     '',
-    content,
+    // Strip only the worker rituals, keeping the owner rule and on-demand references.
+    lead
+      ? content.replace(
+          /<!-- CLEO-INJECTION:section=(work-loop|triggers|pre-complete-gate) -->[\s\S]*?<!-- \/CLEO-INJECTION:section=\1 -->\s*/g,
+          '',
+        )
+      : content,
     '',
     '</details>',
   ].join('\n');
@@ -1618,25 +1633,29 @@ export function buildTierSkillExcerpts(tier: number, role: string, projectRoot: 
       projectRoot,
     );
 
-    const parts: string[] = ['## Skill Excerpts (tier 1 — lead)', ''];
-    if (ctLead) {
-      parts.push('### ct-lead (phase lead orchestration)');
-      parts.push('');
-      parts.push(ctLead);
-      parts.push('');
-    }
-    if (ctOrchestrator) {
-      parts.push('### ct-orchestrator (review and handoff)');
-      parts.push('');
-      parts.push(ctOrchestrator);
-      parts.push('');
-    }
-    if (parts.length === 2) {
-      parts.push(
-        '> Skills not installed in this environment. Run `cleo skill install ct-lead` and `cleo skill install ct-orchestrator` for offline tier-1 lead prompts.',
-      );
-    }
-    return parts.join('\n');
+    const parts = [
+      '## Skill Excerpts (tier 1 — lead)',
+      '### ct-lead (phase lead orchestration)',
+      ...(ctLead ?? []),
+      '### ct-orchestrator (review and handoff)',
+      ...(ctOrchestrator ?? []),
+    ];
+    const full = parts.join('\n\n');
+    const limit = 6000;
+    if (Buffer.byteLength(full) <= limit) return full;
+
+    // Reserve the skill labels and notices even if an early section fills the budget.
+    const notice = '> Whole sections omitted to fit the 6,000-byte skill limit.';
+    const fixed = parts.filter((part) => !part.startsWith('#### '));
+    let remaining = limit - Buffer.byteLength([...fixed, notice].join('\n\n'));
+    const kept = parts.filter((part) => {
+      if (!part.startsWith('#### ')) return true;
+      const bytes = Buffer.byteLength(part) + 2;
+      if (bytes > remaining) return false;
+      remaining -= bytes;
+      return true;
+    });
+    return [...kept, notice].join('\n\n');
   }
 
   if (tier === 2) {
@@ -1648,13 +1667,13 @@ export function buildTierSkillExcerpts(tier: number, role: string, projectRoot: 
     if (ctCleo) {
       parts.push('### ct-cleo (CLEO protocol guide)');
       parts.push('');
-      parts.push(ctCleo);
+      parts.push(...ctCleo);
       parts.push('');
     }
     if (ctOrch) {
       parts.push('### ct-orchestrator (multi-agent coordination)');
       parts.push('');
-      parts.push(ctOrch);
+      parts.push(...ctOrch);
       parts.push('');
     }
     if (block) {
@@ -1973,13 +1992,16 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
       authoredSections.push(docsBlock);
     }
   }
-  authoredSections.push(buildStageGuidance(protocol, outputDir));
-  authoredSections.push(buildEvidenceGateBlock(taskId));
-  authoredSections.push(
-    buildQualityGateBlock(taskId, readProjectCommands(input.projectRoot), input.workerPolicy),
-  );
-  const leanBlock = buildLeanChangeBlock(input.leanLevel ?? 'full');
-  if (leanBlock !== null) authoredSections.push(leanBlock);
+  const isLead = input.role === 'lead';
+  if (!isLead) {
+    authoredSections.push(buildStageGuidance(protocol, outputDir));
+    authoredSections.push(buildEvidenceGateBlock(taskId));
+    authoredSections.push(
+      buildQualityGateBlock(taskId, readProjectCommands(input.projectRoot), input.workerPolicy),
+    );
+    const leanBlock = buildLeanChangeBlock(input.leanLevel ?? 'full');
+    if (leanBlock !== null) authoredSections.push(leanBlock);
+  }
 
   // Tier-specific content — tier 0 pointer is authored; tier 1/2 embeds
   // are verbatim and therefore land in `embeddedSections`.
@@ -1995,10 +2017,10 @@ export function buildSpawnPrompt(input: BuildSpawnPromptInput): BuildSpawnPrompt
     if (shouldDedupInjection) {
       authoredSections.push(buildTier1InjectionPointer());
     } else {
-      embeddedSections.push(buildTier1InjectionEmbed());
+      embeddedSections.push(buildTier1InjectionEmbed(isLead));
     }
     // Tier-1 lead spawns get role-selected ct-lead + ct-orchestrator sections (T15670).
-    if (input.role === 'lead') {
+    if (isLead) {
       embeddedSections.push(buildTierSkillExcerpts(1, 'lead', input.projectRoot));
     }
   } else {

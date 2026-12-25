@@ -124,8 +124,14 @@ describe('lead prompt (T14363)', () => {
     expect(skillText).toContain('Parallel fanout');
     expect(skillText).toContain('Convergence over polling');
     expect(skillText).toContain('cleo review verdict');
-    expect(skillText).toContain('## Handoff Chain Protocol');
-    expect(skillText).not.toMatch(/signing broker|broker\.sock|cleo complete/);
+    expect(skillText).toContain('#### Handoff Chain Protocol');
+    expect(prompt).not.toMatch(
+      /signing broker|broker\.sock|cleo complete|Closing the Task|Quality Gates/i,
+    );
+    expect(prompt).not.toMatch(/Commit on your branch|Write code that satisfies|Commit atomically/);
+    expect(prompt).toContain('HITL: never ask the human');
+    expect(prompt).toContain('## Owner decisions (interactive lead)');
+    expect(prompt).toContain('Never ask in prose');
     expect(result.success ? (result.data as { role?: string }).role : null).toBe('lead');
   });
 });
