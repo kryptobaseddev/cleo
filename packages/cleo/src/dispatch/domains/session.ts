@@ -255,7 +255,7 @@ async function sessionBoardOp(
       if (
         params.jobs ||
         state !== undefined ||
-        (cursor !== undefined && cursor !== 'previous') ||
+        (cursor !== undefined && !['previous', 'tasks', 'workers'].includes(cursor)) ||
         gitCursor !== undefined ||
         limit !== undefined ||
         gitPage !== undefined ||
@@ -263,10 +263,17 @@ async function sessionBoardOp(
         mbx !== undefined ||
         params.compact !== undefined
       )
-        return invalid('Use crashCheckpoint with lead alone, or with cursor=previous');
-      const { readLeadCrashCheckpoint } = await import(
+        return invalid(
+          'Use crashCheckpoint with lead alone, or with cursor=previous, tasks or workers',
+        );
+      const { readLeadCheckpointItems, readLeadCrashCheckpoint } = await import(
         '@cleocode/core/sessions/lead-checkpoint.js'
       );
+      if (cursor === 'tasks' || cursor === 'workers')
+        return {
+          success: true as const,
+          data: await readLeadCheckpointItems(getProjectRoot(), cursor),
+        };
       const checkpoint = await readLeadCrashCheckpoint(
         getProjectRoot(),
         Date.now(),
@@ -753,6 +760,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'start',
+        // T15649: the conflict's fix names the resume or replace commands.
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     if (!result.data) {

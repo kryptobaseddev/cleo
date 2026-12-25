@@ -311,6 +311,17 @@ describe('T15699 owner wait lifecycle', () => {
     expect(await readOwnerWait(root, id)).toMatchObject({ state: 'interrupted' });
   });
 
+  it('rejects a named worker with a structured refusal before recording a wait', async () => {
+    const { classifyLeadSession } = await import('../lead-checkpoint.js');
+    const { getSession } = await import('../../store/session-store.js');
+    await seed({ agentIdentifier: 'worker' });
+    const worker = await getSession(id, root);
+    expect(worker?.agentIdentifier).toBe('worker');
+    expect(await classifyLeadSession(root, worker!)).toBe('rejected');
+    expect(await recordOwnerWait(root, env, start)).toBe(false);
+    expect(await readOwnerWait(root, id)).toMatchObject({ state: 'unknown' });
+  });
+
   it('distinguishes a missing observer from a stopped or resumed session', async () => {
     vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
     expect(await recordOwnerWait(root, env, start)).toBe(false);

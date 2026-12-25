@@ -20,6 +20,7 @@ import {
   getSession,
   getSessionOwnerAuth,
   isChildSession,
+  isImplicitSession,
   resolveBoundSession,
 } from '../store/session-store.js';
 
@@ -36,7 +37,7 @@ export type GoalStartDecision =
     }
   | {
       readonly allowed: false;
-      readonly reason: 'worker' | 'unbound' | 'adopted' | 'unknown';
+      readonly reason: 'worker' | 'unbound' | 'adopted' | 'implicit' | 'unknown';
       readonly sessionId: string | null;
       readonly taskId: string | null;
       readonly harnessSessionId: string | null;
@@ -150,10 +151,20 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
   // An agent that only adopted a human's tab has none of that session's standing.
   if (bound.adopted) return { allowed: false, reason: 'adopted', ...refused };
 
+  // T15649: any process in the harness may have made CLEO start it, so it proves no role.
+  if (isImplicitSession(session)) return { allowed: false, reason: 'implicit', ...refused };
+
   const authority = await recordedAuthority(projectRoot, session);
   if (authority) return { allowed: true, authority, harnessSessionId };
-  if (isChildSession(session)) return { allowed: false, reason: 'worker', ...refused };
-  if (role === 'lead' || role === 'orchestrator')
+  const { harnessDoubt, isLeadSession } = await import('../sessions/lead-checkpoint.js');
+  const child = isChildSession(session);
+  // A declared role is inherited by every child process, so it counts only in a harness no
+  // other live session shares.
+  if (
+    (role === 'lead' || role === 'orchestrator') &&
+    !child &&
+    !(await harnessDoubt(projectRoot, session))
+  )
     return {
       allowed: true,
       harnessSessionId,
@@ -163,7 +174,6 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
         delegation: { kind: 'agent-role', epicId: null },
       },
     };
-  const { isLeadSession } = await import('../sessions/lead-checkpoint.js');
   if (await isLeadSession(projectRoot, session))
     return {
       allowed: true,
@@ -174,5 +184,5 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
         delegation: { kind: 'project-lead', epicId: null },
       },
     };
-  return { allowed: false, reason: 'unknown', ...refused };
+  return { allowed: false, reason: child ? 'worker' : 'unknown', ...refused };
 }

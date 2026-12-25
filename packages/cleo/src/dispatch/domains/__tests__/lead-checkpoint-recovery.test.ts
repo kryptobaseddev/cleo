@@ -5,6 +5,7 @@ import { delimiter, join, resolve } from 'node:path';
 import type { ResumeBoard, Session, Task } from '@cleocode/contracts';
 import { allocateScratch, releaseScratch } from '@cleocode/core/paths.js';
 import { readLeadStartup } from '@cleocode/core/sessions/lead-startup';
+import { TERMINAL_KEY_SOURCES } from '@cleocode/core/sessions/terminal-identity.js';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { getBrainAccessor } from '@cleocode/core/store/memory-accessor';
@@ -644,8 +645,15 @@ esac
         prs: { state: 'live', open: 2 },
         incumbent: { state: 'live', agent: 'fixture-lead' },
       });
-      // With live PRs and the lead lookup, the native hook carries the same bytes too.
+      // spawnSync gives the CLI only the fixture identity. Give the in-process
+      // gateway the same clean harness, even when Vitest runs inside a worker.
+      for (const { kind, envVar } of TERMINAL_KEY_SOURCES)
+        if (kind === 'provider') vi.stubEnv(envVar, undefined);
       for (const [key, value] of Object.entries(lead)) vi.stubEnv(key, value);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      const worker = await callTool(gateway, 'cleo_session_board', { resume: true });
+      expect(JSON.parse(worker.content[0]!.text).data).toMatchObject({ notice });
+      vi.stubEnv('CLEO_AGENT_ROLE', undefined);
       const reply = await callTool(gateway, 'cleo_session_board', { resume: true });
       expect(JSON.stringify(JSON.parse(reply.content[0]!.text).data)).toBe(live);
       expect(JSON.stringify((await readLeadStartup(root))?.resume)).toBe(live);
