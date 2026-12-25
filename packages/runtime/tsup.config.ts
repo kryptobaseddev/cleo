@@ -7,6 +7,7 @@ export default defineConfig({
     "gateway/index": "src/gateway/index.ts",
     "gateway/dispatch": "src/gateway/dispatch.ts",
     "gateway/mcp/index": "src/gateway/mcp/index.ts",
+    "gateway/mcp/task-v1-emitter": "src/gateway/mcp/task-v1-emitter.ts",
     "gateway/rpc/index": "src/gateway/rpc/index.ts",
     "gateway/http/index": "src/gateway/http/index.ts",
   },

@@ -1050,7 +1050,7 @@ async function readLeadWithWait(
       : board.recheckCursor && wait.state !== 'unknown'
         ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
         : board.recheckCursor;
-  return { ...read, board: { ...board, recheckCursor }, saved, wait };
+  return { ...read, board: { ...board, recheckCursor }, saved, wait, observedWait: current };
 }
 
 const workerLookup = {
@@ -1250,6 +1250,7 @@ async function readLeadBoard(
   }
   return {
     board: withRuns(),
+    anchors: input.a,
     governed: governed?.summary,
     plain,
     pages: input.pages,
@@ -2812,6 +2813,105 @@ export async function computeLeadContinuity(
     workers,
     budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
   };
+}
+
+/**
+ * Read the machine snapshot or, when absent, the project's historical lead note.
+ *
+ * @remarks
+ * A note never represents a seat, previous holder or fresh external observation.
+ *
+ * @param projectRoot - Root of the restored or current project.
+ * @param previous - Read only the previous seat holder's snapshot.
+ * @returns A snapshot, a labelled note with its source read, or a diagnostic and recovery command.
+ * @example
+ * ```ts
+ * const checkpoint = await readLeadCheckpointRecovery(projectRoot, false);
+ * ```
+ */
+export async function readLeadCheckpointRecovery(projectRoot: string, previous = false) {
+  const checkpoints = await import('./lead-checkpoint.js');
+  const snapshot = await checkpoints.readLeadCrashCheckpoint(projectRoot, Date.now(), previous);
+  if (snapshot) return snapshot;
+
+  // The accessor also returns null for malformed JSON. Distinguish it from a missing row.
+  const key = previous ? checkpoints.LEAD_CHECKPOINT_PREVIOUS_KEY : checkpoints.LEAD_CHECKPOINT_KEY;
+  const present = nativeDb(projectRoot)
+    .prepare('SELECT 1 FROM tasks_schema_meta WHERE key = ?')
+    .get(key);
+  // Only a current read may report the live seat. Use the observation without a link back here.
+  const read = previous ? undefined : await readLeadWithWait(projectRoot, true, false, false);
+  const live = read && { checkpoint: null, ownerWait: read.observedWait };
+  const unavailable = (reason: string, fix = 'cleo session board --lead') => ({
+    source: 'unavailable' as const,
+    ...live,
+    reason,
+    fix,
+    transferAuthorized: false as const,
+  });
+  if (!read)
+    return unavailable(
+      present
+        ? 'The previous crash checkpoint is invalid or unsupported.'
+        : 'No previous lead crash checkpoint was recorded.',
+      'cleo session board --lead --crash-checkpoint',
+    );
+  const reason = present
+    ? 'The crash checkpoint is invalid or unsupported.'
+    : 'No crash checkpoint recorded. Version 2026.12.19 predates crash snapshots (T15649).';
+
+  const { continuation } = read.board;
+  if (!continuation)
+    return unavailable(reason + ' ' + (read.anchors.reason ?? 'No task continuation is declared.'));
+  const page = read.pages.get(continuation);
+  const note = page?.checkpoint ?? page?.note;
+  const view = await leadResumeView(projectRoot, read, false, read.board.incumbent);
+  if (!view || !page || !note)
+    return unavailable(
+      reason + ` No current lead checkpoint could be read from ${continuation}.`,
+      page
+        ? `cleo show ${continuation} --recent-notes 20 --field /data/task/notePage`
+        : 'cleo session board --lead',
+    );
+
+  const { notesRead } = await import('./resume-lead-view.js');
+  const { noteValue } = await import('./handoff-note.js');
+  const value = noteValue(note);
+  const { readLeadCheckpointHeads } = await import('./resume-lead.js');
+  const number = page.checkpointBeforeNote ?? page.beforeNote;
+  const fix = notesRead(continuation, [number]);
+  const openPrHeads = await readLeadCheckpointHeads(
+    projectRoot,
+    continuation,
+    note,
+    openLeadSources(read.anchors, read.pages),
+  );
+  const fallback = {
+    source: 'continuation-note' as const,
+    ...live,
+    reason: reason + ` Showing historical lead checkpoint from ${continuation} note ${number}.`,
+    taskId: continuation,
+    at: view.checkpoint.savedAt,
+    transferAuthorized: false as const,
+    status: view.status,
+    statusReason: view.statusReason,
+    ...(value && typeof value === 'object' && 'unverified' in value && value.unverified === true
+      ? { unverified: true as const }
+      : {}),
+    intent: {
+      ...(view.savedNextAction && { savedNextAction: view.savedNextAction }),
+      blockers: view.blockers,
+    },
+    ...(view.historicalContext && { historicalContext: view.historicalContext }),
+    holds: view.holds,
+    openPrHeads,
+    expansion: { note: fix, holds: 'cleo session board --lead' },
+    ...(view.clipped && { clipped: view.clipped }),
+    ...(view.omitted?.length && { omitted: view.omitted }),
+  };
+  if (Buffer.byteLength(JSON.stringify(fallback)) <= checkpoints.LEAD_CHECKPOINT_MAX_BYTES)
+    return fallback;
+  return unavailable(reason + ' The historical checkpoint exceeds the read budget.', fix);
 }
 
 /** Bind only the named queue and blockers. Repository-wide snapshots supply revisions, never membership. */

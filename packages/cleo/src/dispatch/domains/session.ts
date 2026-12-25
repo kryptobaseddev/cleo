@@ -163,6 +163,7 @@ async function sessionBoardOp(
   const {
     computeFittedResumeBoard,
     computeLeadContinuity,
+    readLeadCheckpointRecovery,
     readResumeEpicPage,
     readResumeJobs,
     ResumeCursorStaleError,
@@ -272,33 +273,18 @@ async function sessionBoardOp(
         return invalid(
           'Use crashCheckpoint with lead alone, or with cursor=previous, tasks or workers',
         );
-      const { readLeadCheckpointItems, readLeadCrashCheckpoint } = await import(
-        '@cleocode/core/sessions/lead-checkpoint.js'
-      );
-      if (cursor === 'tasks' || cursor === 'workers')
+      if (cursor === 'tasks' || cursor === 'workers') {
+        const { readLeadCheckpointItems } = await import(
+          '@cleocode/core/sessions/lead-checkpoint.js'
+        );
         return {
           success: true as const,
           data: await readLeadCheckpointItems(getProjectRoot(), cursor),
         };
-      const checkpoint = await readLeadCrashCheckpoint(
-        getProjectRoot(),
-        Date.now(),
-        cursor === 'previous',
-      );
+      }
       return {
         success: true as const,
-        // The current wait expansion must answer even before the first checkpoint.
-        // A missing historical checkpoint still has no data.
-        data:
-          checkpoint ??
-          (cursor === 'previous'
-            ? null
-            : {
-                checkpoint: null,
-                ownerWait: await (
-                  await import('@cleocode/core/sessions/owner-wait.js')
-                ).readCurrentOwnerWait(getProjectRoot()),
-              }),
+        data: await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
       };
     }
     if (

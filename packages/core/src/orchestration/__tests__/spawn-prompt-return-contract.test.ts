@@ -59,6 +59,19 @@ function contractBlocks(protocol: SpawnProtocolPhase): string {
 }
 
 describe('return + manifest contract token budget (T12521)', () => {
+  it.each([0, 1, 2] as const)('delivers the task claim rule at tier %i (T15810)', (tier) => {
+    const { prompt } = buildSpawnPrompt({
+      task: TASK,
+      protocol: 'implementation',
+      tier,
+      projectRoot: '/tmp/spawn-prompt-return-contract',
+    });
+    const block = prompt.split('## Return Format Contract')[1]?.split('## Manifest Protocol')[0];
+    expect(block).toContain('cleo claim <id> --take-over');
+    expect(block).toContain('ended or provably dead');
+    expect(block).toMatch(/--force-claim.*live.*owner/i);
+  });
+
   it.each(ALL_SPAWN_PROTOCOL_PHASES)('%s stays under the ceiling', (protocol) => {
     const tokens = estimateTokens(contractBlocks(protocol));
     expect(tokens).toBeLessThanOrEqual(BLOCKS_TOKEN_CEILING);

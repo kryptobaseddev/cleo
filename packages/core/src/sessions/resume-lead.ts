@@ -554,6 +554,44 @@ function checkpointAction(saved: ResumeLeadCheckpoint) {
   return checkpointConflict(rest) ? { conflict } : { action, context };
 }
 
+/**
+ * Read only saved revisions. Version 2026.12.19 pinned its separate queue by digest.
+ *
+ * @param projectRoot - Project holding the local PR receipts.
+ * @param continuation - Task declared as the continuation.
+ * @param note - Complete saved handoff note from that task.
+ * @param sources - Declared open roots and manifest in the same read.
+ * @returns The saved heads, limited to the target when a separate queue cannot be verified.
+ * @internal
+ */
+export async function readLeadCheckpointHeads(
+  projectRoot: string,
+  continuation: string,
+  note: string,
+  sources: Parameters<typeof leadCheckpointPreview>[3],
+) {
+  const parsed = parseLeadCheckpointNote(note);
+  if (!parsed || 'kind' in parsed.leadHandoff) return [];
+  const saved = parsed.leadHandoff;
+  if (saved.savedPrQueue) {
+    return saved.savedPrQueue.entries.map(([number, headRefOid]) => ({ number, headRefOid }));
+  }
+  if (parsed.queueDigest && sources && sources.notes.get(continuation) === note) {
+    const checked = await readCheckpointSource(
+      continuation,
+      sources.notes,
+      projectRoot,
+      sources.manifest,
+    );
+    if (checked.success && !checked.unboundQueue) {
+      const queue = queueNote.safeParse(noteValue(sources.notes.get(saved.sourceTaskIds[1])));
+      if (queue.success)
+        return queue.data.openPRs.map(({ number, head }) => ({ number, headRefOid: head }));
+    }
+  }
+  return [{ number: saved.prNumber, headRefOid: saved.revisionSha }];
+}
+
 /** Only expose a usable action when both its evidence and explicit target agree. */
 export async function readLeadHandoff(
   continuation: string,
