@@ -58,7 +58,34 @@ const harnessJobs = z.object({
   omitted: z.number().int().nonnegative(),
   cli: z.literal(JOB_LOOKUP),
 });
+// Accept counts only. A malformed local observation is a coverage gap, never
+// a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
+const count = z.number().int().nonnegative();
+const runs = z
+  .object({
+    active: count,
+    waiting: count,
+    historical: count,
+    unknown: count,
+    unregistered: count,
+    gaps: z
+      .array(
+        z.enum([
+          'admission-incomplete',
+          'runners-incomplete',
+          'project-unavailable',
+          'checkouts-unavailable',
+          'run-scope-unknown',
+          'registrations-unavailable',
+          'duplicate-runner',
+        ]),
+      )
+      .max(7)
+      .optional(),
+  })
+  .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
+  governed: runs.nullish().catch(null),
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),
@@ -193,6 +220,15 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
+  if (
+    data.governed === null ||
+    (data.governed &&
+      (!data.localOrca ||
+        data.governed.unknown ||
+        data.governed.unregistered ||
+        data.governed.gaps?.length))
+  )
+    incomplete.push('governed runs');
   const { harnessJobs: jobs, next } = data;
   if ((jobs && (!jobs.available || jobs.omitted)) || (next && next !== 'cleo session board'))
     incomplete.push('jobs');
@@ -301,8 +337,10 @@ export function createLeadStartup(read: ReadBoard) {
           return unavailable;
       }
       // A consumer may manipulate its copy while composing model context.
-      if (value.recheckCursor) retained = { root: projectRoot, value: structuredClone(value) };
-      return projectEvidence(value);
+      const result = projectEvidence(value);
+      if (value.recheckCursor && !result.incomplete.includes('governed runs'))
+        retained = { root: projectRoot, value: structuredClone(value) };
+      return result;
     } catch {
       // Diagnostics may include paths or process output. They are not model context.
       return unavailable;
