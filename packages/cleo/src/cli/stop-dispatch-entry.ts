@@ -10,11 +10,11 @@
  * provider's real session-end event does it instead, through
  * `cleo hook session-end` ({@link sessionEndHook}; Claude Code `SessionEnd`).
  *
- * 1. When a goal workspace exists (`.opencode/goals/` at or above the project),
+ * 1. When {@link hasGoalWorkspace} finds a goal store or override,
  *    run the tick (`CLEO_GOAL_TICK_COMMAND`, else the installed CLEO Goal's
  *    `@cleocode/goal/tick` in this process (T15563), else `<bin> tick` with the
  *    bin resolved as `cleo-goal`, then its alias `ocg`) with the harness's
- *    Stop JSON. With no workspace, or no bin, there is no
+ *    Stop JSON, in the directory that holds the store. With no workspace, or no bin, there is no
  *    tick: the no-goal path costs nothing, and an unrelated binary never sees
  *    Stop JSON. The tick MUST write only JSON to stdout.
  * 2. `{"decision":"block","reason":…}` on its stdout: a live goal continues the
@@ -816,14 +816,21 @@ export function processStopDispatchDeps(
       const remaining = deadline - Date.now();
       if (!runtime || remaining <= 0) return { status: null, stdout: '' };
       return runtime.runGoalTick(input, {
-        projectRoot: process.cwd(),
+        projectRoot: goalWorkspaceRoot(input, env) ?? process.cwd(),
         timeoutMs: remaining,
         provider,
         env: { ...process.env, ...env },
       });
     },
     hasGoalWorkspace: (input) => !outside(input) && hasGoalWorkspace(input, env),
-    runTick: (command, input, timeoutMs) => runTickKillable(command, input, timeoutMs, provider),
+    runTick: (command, input, timeoutMs) =>
+      runTickKillable(
+        command,
+        input,
+        timeoutMs,
+        provider,
+        goalWorkspaceRoot(input, env) ?? undefined,
+      ),
     warn,
   };
 }
@@ -910,10 +917,50 @@ function stopDirectory(input: string, env: Readonly<Record<string, string | unde
 }
 
 /**
- * Whether `.opencode/goals/` exists at or above the Stop's project (the harness
- * project directory `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the
- * process's), searching no higher than the repository: the first directory
- * holding `.git` or `.cleo`.
+ * The Stop directory and its parents, nearest first, below the home directory:
+ * `~/.cleo` is CLEO's global home, never a project.
+ */
+function* stopDirectories(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Generator<string> {
+  const home = homedir();
+  for (let dir = stopDirectory(input, env); dir !== home; ) {
+    yield dir;
+    const up = dirname(dir);
+    if (up === dir) return;
+    dir = up;
+  }
+}
+
+/**
+ * Look for the canonical or legacy goal store from the Stop directory up to
+ * and including the first `.git` or `.cleo` root, below the home directory.
+ * The tick validates overrides and runs in the directory returned here.
+ *
+ * @param input - The Stop JSON.
+ * @param env - Environment.
+ * @returns The directory that holds the store, or null when there is none.
+ */
+export function goalWorkspaceRoot(
+  input: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string | null {
+  for (const dir of stopDirectories(input, env)) {
+    if (existsSync(join(dir, '.opencode', 'goals'))) return dir;
+    const cleo = join(dir, '.cleo');
+    if (existsSync(cleo)) {
+      return existsSync(join(cleo, 'goals')) || existsSync(join(cleo, 'goal-store.json'))
+        ? dir
+        : null;
+    }
+    if (existsSync(join(dir, '.git'))) return null;
+  }
+  return null;
+}
+
+/**
+ * Whether {@link goalWorkspaceRoot} finds a goal store for this Stop.
  *
  * @param input - The Stop JSON.
  * @param env - Environment.
@@ -923,16 +970,7 @@ export function hasGoalWorkspace(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  let dir = stopDirectory(input, env);
-  for (;;) {
-    if (existsSync(join(dir, '.opencode', 'goals'))) return true;
-    // The repository root bounds the search (a monorepo keeps goals there): a stray
-    // `~/.opencode/goals` above it must not turn the tick on for every project below.
-    if (existsSync(join(dir, '.git')) || existsSync(join(dir, '.cleo'))) return false;
-    const up = dirname(dir);
-    if (up === dir) return false;
-    dir = up;
-  }
+  return goalWorkspaceRoot(input, env) !== null;
 }
 
 /**
@@ -949,12 +987,8 @@ export function stopInsideCleoProject(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {
-  const home = homedir();
-  for (let dir = stopDirectory(input, env); dir !== home; ) {
+  for (const dir of stopDirectories(input, env)) {
     if (existsSync(join(dir, '.cleo'))) return true;
-    const up = dirname(dir);
-    if (up === dir) return false;
-    dir = up;
   }
   return false;
 }
@@ -969,6 +1003,7 @@ export function stopInsideCleoProject(
  * @param timeoutMs - Deadline.
  * @param provider - The harness whose Stop this is, passed to the tick as
  *   {@link GOAL_TICK_PROVIDER_ENV}; the rest of the environment is inherited.
+ * @param cwd - Directory the tick runs in. @defaultValue this process's
  * @returns What the tick did.
  */
 export function runTickKillable(
@@ -976,6 +1011,7 @@ export function runTickKillable(
   input: string,
   timeoutMs: number,
   provider?: StopDispatchProvider,
+  cwd?: string,
 ): Promise<TickRun> {
   return new Promise<TickRun>((done, reject) => {
     let stdout = '';
@@ -983,6 +1019,7 @@ export function runTickKillable(
     const deadline = Date.now() + timeoutMs;
     const child = spawn(command, {
       shell: true,
+      cwd,
       detached: true,
       stdio: ['pipe', 'pipe', 'ignore'],
       env: {
