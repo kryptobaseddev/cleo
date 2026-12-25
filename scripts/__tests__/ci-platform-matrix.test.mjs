@@ -84,9 +84,10 @@ describe('Node versions (T14055, owner D11196; T14367)', () => {
     expect(root.engines.node).toBe(`>=${NODE_FLOOR}`);
   });
 
-  it('a pull request runs the floor only; every other event runs every version', () => {
-    expect(nodeVersions('pull_request')).toEqual([NODE_FLOOR]);
-    for (const event of ['push', 'schedule', 'merge_group', 'workflow_dispatch'])
+  it('runs floor-only unit shards on pull requests and main pushes (T15792)', () => {
+    for (const event of ['pull_request', 'push'])
+      expect(nodeVersions(event), event).toEqual([NODE_FLOOR]);
+    for (const event of ['schedule', 'merge_group', 'workflow_dispatch'])
       expect(nodeVersions(event), event).toEqual(NODE_VERSIONS);
   });
 
@@ -95,6 +96,7 @@ describe('Node versions (T14055, owner D11196; T14367)', () => {
     'push',
     'schedule',
     'merge_group',
+    'workflow_dispatch',
   ])('%s: every Linux shard runs on each of its Node versions, macOS on the floor only', (event) => {
     const m = platformMatrix(event, true).testMatrix;
     for (const node of NODE_VERSIONS) {
@@ -288,11 +290,18 @@ describe('the script on a real diff', () => {
     expect(out.stdout).toContain(`CI adds the '${MACOS_LABEL}' label`);
     // Already labelled: macOS runs, nothing is added.
     expect(run('pull_request', '["macos"]').add_macos_label).toBe('false');
-    // The same commit pushed to main stays on Linux and runs every Node version.
+  });
+
+  it('keeps both type checks on push and reserves the second unit sweep for nightly CI (T15792)', () => {
     const push = run('push');
+    const nightly = run('schedule');
     expect(JSON.parse(push.build_os)).toEqual(['ubuntu-latest']);
-    expect(JSON.parse(push.node_versions)).toEqual(NODE_VERSIONS);
-    expect(JSON.parse(push.test_matrix)).toHaveLength(LINUX_SHARDS * NODE_VERSIONS.length);
+    expect(JSON.parse(push.node_versions)).toEqual([NODE_FLOOR, '26']);
+    expect(JSON.parse(nightly.node_versions)).toEqual([NODE_FLOOR, '26']);
+    const shards = (node) =>
+      Array.from({ length: 8 }, (_, i) => ({ os: 'ubuntu-latest', shard: i + 1, total: 8, node }));
+    expect(JSON.parse(push.test_matrix)).toEqual(shards(NODE_FLOOR));
+    expect(JSON.parse(nightly.test_matrix)).toEqual([...shards(NODE_FLOOR), ...shards('26')]);
   });
 
   it('the macos label turns the macOS legs on for a pull request, whatever it changes', () => {
@@ -370,7 +379,9 @@ describe('ci.yml wiring (T13143)', () => {
     const upload = ci.jobs['unit-tests'].steps.find((s) => s.name?.startsWith('Upload flaky'));
     expect(upload.with.name).toContain('matrix.node');
     // Both matrices are required through the CI aggregate.
-    expect(ci.jobs.ci.needs).toEqual(expect.arrayContaining(['typecheck', 'unit-tests']));
+    expect(ci.jobs.ci.needs).toEqual(
+      expect.arrayContaining(['typecheck', 'unit-tests', 'biome', 'contracts-dep-lint']),
+    );
   });
 
   it('the unit tests shard by the matrix total, not a fixed count', () => {
