@@ -2401,7 +2401,13 @@ async function leadResumeView(
     checkpoint: {
       taskId: continuation,
       savedAt: splitNote(handoffNote, isoOf).at,
-      ownerWait: read.wait,
+      // The board already supplies the checkpoint command. Repeating it in
+      // bare resume can evict an entire STOP at the 8 KiB boundary. Preserve
+      // real observations, including the reason for an unverified start.
+      ownerWait:
+        read.wait.state === 'unknown' && !('reason' in read.wait)
+          ? { state: 'unknown' }
+          : read.wait,
       ...('kind' in saved
         ? { task: { id: target, status: saved.taskStatus } }
         : {

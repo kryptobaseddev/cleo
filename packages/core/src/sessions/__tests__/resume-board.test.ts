@@ -3200,6 +3200,7 @@ describe('project anchors beyond recent sessions', () => {
             const view = await computeLeadContinuity(root, { mbx: false, prs: true });
             const label = [source, count, sourceBytes, rootBytes, sessionBytes, 'resume'].join('/');
             expect(gh, label).toHaveBeenCalledTimes(1);
+            expect(view?.checkpoint.ownerWait, label).toEqual({ state: 'unknown' });
             expect(view?.savedNextAction, label).toBe(saved.savedNextAction);
             expect(view?.transferAuthorized, label).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(view)), label).toBeLessThanOrEqual(8192);
@@ -3376,6 +3377,7 @@ describe('project anchors beyond recent sessions', () => {
             }
             gh.mockResolvedValue(JSON.stringify(payload));
             const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view?.checkpoint.ownerWait).toEqual({ state: 'unknown' });
             expect(view?.holds.map((row) => row.text)).toEqual(
               expect.arrayContaining([directive, rootStop]),
             );
