@@ -234,7 +234,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
     dispatches: ['tasks.claim', 'tasks.claim.show'],
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },

@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.25.0
+version: 2.26.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.25.0
+  version: 2.26.0
   tier: core
   install: harness
   covers:
@@ -30,7 +30,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-12-24
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -385,11 +385,13 @@ stop and report that holder to your orchestrator.
 ```bash
 cleo claim T1234 --renew        # extend your lease, or revive your own expired one
 cleo claim show T1234          # read-only: holder, expiry, live or expired, heldByCaller (also: claim status)
-cleo start T1234 --take-over    # holder's lease EXPIRED (audited)
-cleo start T1234 --force-claim  # holder is LIVE: only with a clear reason (audited)
+cleo claim T1234 --take-over   # lead or orchestrator records why (audited)
+cleo claim T1234 --force-claim # live lease and live holder require an owner decision (audited)
 ```
 
-Never force a live claim to get unblocked: pick another task (`cleo next`) or
+Leads and orchestrators take over an expired lease or a live lease whose holder
+session is ended or provably dead without asking the owner. Workers should
+never force a live claim to get unblocked: pick another task (`cleo next`) or
 report the conflict to your orchestrator.
 
 After 60 minutes of silence by default (`CLEO_UNOWNED_AFTER_MINUTES`),
