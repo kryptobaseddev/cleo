@@ -36,11 +36,13 @@ case ${1-} in
       CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
         exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
     fi ;;
-  find|current|next|list|session)
+  find|current|next|list|session|briefing|docs)
     # Match warmEnabled in warm-client.js. Missing token goes through the JS
     # client's guarded autostart so the first read can prime later calls.
-    # The native client checks the complete lead arguments before connecting.
-    if { [ "$1" != session ] || { [ "${2-}" = board ] && [ "${3-}" = --lead ]; }; } &&
+    # The native client checks complete arguments before connecting.
+    if { [ "$1" != session ] || [ "${2-}" = status ] || { [ "${2-}" = board ] && [ "${3-}" = --lead ]; }; } &&
+      { [ "$1" != docs ] || [ "${2-}" = fetch ]; } &&
+      { [ "$1" != briefing ] || [ "${2-}" != inject ]; } &&
       [ "${CLEO_WARM-}" != 0 ] && {
       [ "${CLEO_WARM-}" = 1 ] || [ "${CLEO_WARM_AUTOSTART-}" = 1 ] ||
       { [ -z "${CI-}${VITEST-}${NODE_TEST_CONTEXT-}${JEST_WORKER_ID-}" ] && [ "${NODE_ENV-}" != test ]; }

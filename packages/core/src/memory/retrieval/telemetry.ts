@@ -34,6 +34,7 @@ export async function scheduleRetrievalTelemetry(
   tokensUsed: number,
 ): Promise<void> {
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
+  if (scope.passiveRead) return;
   const ids = [...entryIds];
   return worktreeScope.run(scope, async () => {
     const sessionId = await getCurrentSessionId(scope.worktreeRoot);

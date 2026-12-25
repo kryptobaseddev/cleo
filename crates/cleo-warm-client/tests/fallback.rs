@@ -226,6 +226,33 @@ fn falls_back_when_the_daemon_never_answers() {
 }
 
 #[test]
+fn accepted_context_reads_never_exec_node_on_timeout() {
+    for args in [
+        &["briefing"][..],
+        &["session", "status"],
+        &["docs", "fetch", "example"],
+    ] {
+        let f = Fixture::new();
+        let daemon = f.daemon(None);
+        let out = f.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty());
+        let request: serde_json::Value = serde_json::from_str(&daemon.join().unwrap()).unwrap();
+        assert_eq!(request["argv"], serde_json::json!(args));
+    }
+}
+
+#[test]
+fn only_a_pre_dispatch_refusal_allows_replay_of_context_reads() {
+    for (reason, code) in [("E_WARM_VERSION", 7), ("E_WARM_TIMEOUT", 1), ("bogus", 1)] {
+        let f = Fixture::new();
+        let daemon = f.daemon(Some(frame(4, reason.as_bytes())));
+        assert_eq!(f.run(&["briefing"]).status.code(), Some(code));
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
 fn never_sends_a_verb_the_daemon_does_not_serve() {
     let f = Fixture::new();
     let out = f.run(&["add", "x"]);

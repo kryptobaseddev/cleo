@@ -20,7 +20,7 @@ import { CleoError } from '@cleocode/core/errors';
 import { hooks, RESPONSE_HOOK_BUDGET_MS } from '@cleocode/core/hooks/registry';
 import type { HookDispatchOutcome } from '@cleocode/core/hooks/types';
 import { pushWarning } from '@cleocode/core/output';
-import { getProjectRoot } from '@cleocode/core/project-scope';
+import { getProjectRoot, worktreeScope } from '@cleocode/core/project-scope';
 import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import type { GatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { createDispatchSpinner } from '../../cli/animation-bridge.js';
@@ -45,7 +45,7 @@ import { createStoreWriteGuard } from '../middleware/store-write-guard.js';
 import { createTaskV1Projection } from '../middleware/task-v1-projection.js';
 import { createTelemetry } from '../middleware/telemetry.js';
 import { createWriteActor } from '../middleware/write-actor.js';
-import type { DispatchRequest, DispatchResponse, Gateway } from '../types.js';
+import type { DispatchRequest, DispatchResponse, Gateway, Middleware } from '../types.js';
 
 /** Track optional hook work without delaying the command's response. */
 function trackDeferredHook(work: Promise<void>): void {
@@ -483,6 +483,12 @@ export function createCliDispatcher(): Dispatcher {
   // T13126: one lazy proxy per domain. A command loads its own domain module
   // on first dispatch instead of all 29 (and every CORE subsystem they use).
   const handlers = createLazyDomainHandlers();
+  // Preflight already ruled out a due heartbeat, grade audit and diagnostics.
+  // Do not start one mid-read if a lease or setting changes after admission.
+  const unlessPassive =
+    (write: Middleware): Middleware =>
+    (req, next) =>
+      req.gateway === 'query' && worktreeScope.getStore()?.passiveRead ? next() : write(req, next);
   return new Dispatcher({
     handlers,
     middlewares: [
@@ -491,7 +497,7 @@ export function createCliDispatcher(): Dispatcher {
       createStoreWriteGuard(() => getProjectRoot()),
       createSessionResolver(lookupCliSession, warnUnboundMutation, startImplicitCliSession), // T4959: session identity first; T14996: start one implicitly; T12500: warn when still unbound
       createWriteActor(), // T13229: local write frames record the command as actor.op
-      createClaimHeartbeat(heartbeatCliSession), // T12502 · T12540 · T14546: a bound session's mutation refreshes lastActivity + renews its leases; its read renews a stale lease
+      unlessPassive(createClaimHeartbeat(heartbeatCliSession)), // T12502 · T12540 · T14546: a bound session's mutation refreshes lastActivity + renews its leases; its read renews a stale lease
       createSanitizer(() => getProjectRoot()),
       createFieldFilter(),
       // T9922 (Saga T9855 / E8.3): MVI record projection default for read ops.
@@ -509,9 +515,9 @@ export function createCliDispatcher(): Dispatcher {
       // bytes). Enforces per-op ceilings from BUDGET_POLICIES (e.g. focus ≤1500).
       createBudgetEnforcement(),
       createTaskV1Projection(), // T14981: local ledger results become durable signed task/v1 facts
-      createAudit(), // T4959: CLI now gets audit trail
+      unlessPassive(createAudit()), // T4959: CLI now gets audit trail
       createIdempotency(), // T10600: duplicate retry protection after audit wraps the response
-      createTelemetry(), // T624: opt-in self-improvement telemetry
+      unlessPassive(createTelemetry()), // T624: opt-in self-improvement telemetry
     ],
   });
 }

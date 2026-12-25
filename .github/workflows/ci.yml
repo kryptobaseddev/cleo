@@ -395,6 +395,7 @@ jobs:
               - 'packages/cleo/src/cli/help-renderer.ts'
               - 'packages/cleo/src/cli/__tests__/native-show-parity.test.ts'
               - 'scripts/bench/installed-warm*.mjs'
+              - 'scripts/__tests__/warm-read-parity.test.mjs'
               - 'scripts/render-warm-help.sh'
               - '.github/workflows/cleo-warm-prebuild.yml'
             supervisor_smoke:
@@ -2979,6 +2980,11 @@ jobs:
         run: |
           chmod +x "$CLEO_TEST_NATIVE_BIN"
           pnpm exec vitest run packages/cleo/src/cli/__tests__/native-show-parity.test.ts
+      - name: Compare warm context reads with the direct CLI (T15847)
+        env:
+          CLEO_TEST_NATIVE_BIN: ${{ github.workspace }}/packages/cleo/bin/native/warm-linux-x64/cleo-warm
+          CLEO_TEST_REQUIRE_NATIVE_PARITY: '1'
+        run: pnpm exec vitest run scripts/__tests__/warm-read-parity.test.mjs
       - run: node scripts/bench/installed-warm.mjs --pack "$RUNNER_TEMP/cohort" "$RUNNER_TEMP/before"
       - uses: actions/upload-artifact@v4
         with:

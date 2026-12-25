@@ -2666,6 +2666,7 @@ export async function resolveBoundSession(
 ): Promise<BoundSessionResolution | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
+    if (scope.passiveRead) options = { readOnly: true, skipRestart: true };
     // T12501: resolution is a READ. With no project store there is no session
     // row to bind to, so the caller is unbound — and opening the store here
     // would CREATE `<root>/.cleo` (mkdir) just to find it empty, or fail with
@@ -2716,6 +2717,26 @@ export async function resolveBoundSession(
     }
     return null;
   });
+}
+
+/**
+ * Can this caller read context without a grade audit, a renewal or a restart receipt?
+ * Check the caller before dispatch. Leave recovery, including an unbound provider
+ * that could reclaim a seat, to the ordinary CLI.
+ */
+export async function canReadSessionPassively(root: string): Promise<boolean> {
+  if (process.env['CLEO_SESSION_GRADE'] === 'true' || !existsSync(getDbPath(root))) return false;
+  const bound = await resolveBoundSession(root, undefined, { readOnly: true, skipRestart: true });
+  if (bound?.session.gradeMode) return false;
+  if (bound && (await sessionHoldsStaleClaim(bound.session.id, root))) return false;
+  if (bound?.via === 'env' || bound?.via === 'connection') return true;
+  const { agent, provider, harnessProcess, pane } = splitTerminalKeys(resolveTerminalKeys());
+  if (!bound) return !agent && !provider && pane?.kind !== 'harness';
+  if (bound.adopted) return false;
+  // A new process behind an existing provider may need a binding and crash audit.
+  if (harnessProcess)
+    return (await readBinding(await getDb(root), harnessProcess))?.sessionId === bound.session.id;
+  return true;
 }
 
 /**

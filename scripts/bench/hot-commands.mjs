@@ -90,6 +90,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { isWarmCommand } from '../../packages/cleo/bin/warm-commands.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..');
 
@@ -107,6 +108,7 @@ export const HOT_COMMANDS = [
   { name: 'current', args: ['current'] },
   { name: 'resume', args: ['resume'] },
   { name: 'briefing', args: ['briefing'] },
+  { name: 'session-status', args: ['session', 'status'] },
   { name: 'worktree-list', args: ['worktree', 'list'] },
   { name: 'done-plan', args: ['done', '{task}', '--plan'] },
   { name: 'docs-fetch', args: ['docs', 'fetch', '{doc}'] },
@@ -731,9 +733,6 @@ export function splitPhases(t, wallMs) {
   };
 }
 
-/** Commands the warm daemon prototype serves (WARM_COMMANDS in packages/cleo/src/cli/warm/protocol.ts). */
-const WARM_COMMANDS = ['show', 'find', 'next', 'current', 'list', '--version', '--help'];
-
 /** Failing warm commands whose envelope, stderr and exit code must match the direct path. */
 const WARM_ERROR_CASES = [
   ['show', 'T99999'],
@@ -892,7 +891,7 @@ function runWarm(o) {
         );
       spawnSync('sleep', ['0.1']);
     }
-    for (const cmd of o.commands.filter((c) => WARM_COMMANDS.includes(c.args[0]))) {
+    for (const cmd of o.commands.filter((c) => isWarmCommand(c.args))) {
       process.stderr.write('  warm ' + cmd.name + ': cleo ' + cmd.args.join(' ') + '\n');
       const d1 = capture([node, bin, ...cmd.args], opts);
       const d2 = capture([node, bin, ...cmd.args], opts);
