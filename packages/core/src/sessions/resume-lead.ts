@@ -807,7 +807,7 @@ type SavedAction = {
 
 type ActionPreview = Pick<
   NonNullable<NonNullable<ResumeProjectAnchors['continuation']>['latestNote']>,
-  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers' | 'holds'
+  'text' | 'actionPrStatus' | 'lead' | 'reportedBlockers' | 'holds' | 'checkpoint'
 >;
 
 /** Annotate only these fresh projections, never the stored rows. One request, no bodies. */
@@ -821,7 +821,7 @@ export async function checkSavedActions(
     row.actionPrStatus = 'unknown';
     if (id) targets.set(row, id);
   };
-  if (preview) add(preview, leadActionNumber(preview.text));
+  if (preview && !preview.checkpoint) add(preview, leadActionNumber(preview.text));
   for (const row of rows) {
     const actions = row.continuation?.nextActions;
     if (row.nextAction || actions?.length)
@@ -831,8 +831,7 @@ export async function checkSavedActions(
       );
   }
   const ids = [...new Set(targets.values())].slice(0, 32);
-  if (!ids.length) return;
-  const live = await readLeadPrHeads(root, ids, false);
+  const live = ids.length ? await readLeadPrHeads(root, ids, false) : null;
   for (const [row, id] of targets) row.actionPrStatus = live?.states[id] ?? 'unknown';
   if (
     preview?.lead &&
@@ -846,7 +845,13 @@ export async function checkSavedActions(
   }
 }
 
-const actionState = z.object({ number, state: z.enum(['OPEN', 'MERGED', 'CLOSED']) }).nullable();
+const actionState = z
+  .object({
+    number,
+    state: z.enum(['OPEN', 'MERGED', 'CLOSED']),
+    headRefOid: revision.optional(),
+  })
+  .nullable();
 const statuses = { OPEN: 'verified-open', MERGED: 'merged', CLOSED: 'closed' } as const;
 
 // Only an explicitly null, requested action alias may be absent. An issue has
@@ -864,21 +869,31 @@ function missingActionsOnly(out: string, ids: number[]): boolean {
   }
 }
 
-/** Read the requested action states alongside the optional complete open-head set. */
+/** Read actions, checkpoint PRs and optionally the main merge count in one uncached request. */
 export async function readLeadPrHeads(
   projectRoot: string,
-  ids: number[] = [],
+  actions: number[] = [],
   includeHeads = true,
+  checkpointIds: number[] = [],
+  since?: string,
 ) {
   try {
     const { resolveEvidenceExecutionRoot } = await import('../tasks/evidence.js');
     const { MERGE_TRAIN_PR_LIMIT, runMergeTrainGh } = await import('../tasks/merge-train.js');
-    if (ids.length > 32 || ids.some((id) => !Number.isSafeInteger(id) || id < 1 || id > 2147483647))
+    const ids = [...new Set([...actions, ...checkpointIds])];
+    if (
+      actions.length > 32 ||
+      ids.length > 256 ||
+      ids.some((id) => !Number.isSafeInteger(id) || id < 1 || id > 2147483647)
+    )
       return null;
-    const actions = ids.map((id) => `p${id}:pullRequest(number:${id}){number state}`).join(' ');
+    const fields =
+      !includeHeads && checkpointIds.length ? 'number state headRefOid' : 'number state';
+    const requests = ids.map((id) => `p${id}:pullRequest(number:${id}){${fields}}`).join(' ');
     const heads = includeHeads
       ? 'pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid}}'
       : '';
+    const search = since ? 'search(query:$merged,type:ISSUE,first:1){issueCount}' : '';
     const out = await runMergeTrainGh(
       [
         'api',
@@ -888,8 +903,14 @@ export async function readLeadPrHeads(
         '-F',
         'name={repo}',
         ...(includeHeads ? ['-F', `limit=${MERGE_TRAIN_PR_LIMIT}`] : []),
+        ...(since
+          ? [
+              '-F',
+              `merged=repo:{owner}/{repo} is:pr is:merged base:main merged:>${new Date(since).toISOString().slice(0, 19)}Z`,
+            ]
+          : []),
         '-f',
-        `query=query($owner:String!, $name:String!${includeHeads ? ', $limit:Int!' : ''}) { repository(owner:$owner, name:$name){id ${heads} ${actions}}}`,
+        `query=query($owner:String!, $name:String!${includeHeads ? ', $limit:Int!' : ''}${since ? ', $merged:String!' : ''}) { repository(owner:$owner, name:$name){id ${heads} ${requests}} ${search}}`,
       ],
       resolveEvidenceExecutionRoot(projectRoot),
       { timeoutMs: 5000, acceptPartialGraphql: (out) => missingActionsOnly(out, ids) },
@@ -909,13 +930,26 @@ export async function readLeadPrHeads(
     if (nodes.some((pr, i) => pr.number === nodes[i - 1]?.number)) return null;
     const states: Record<number, ActionPrStatus> = {};
     for (const number of ids) {
+      // The complete listing already proves a secondary open head. Absence never proves a merge.
+      if (!actions.includes(number) && repo[`p${number}`] === undefined) {
+        states[number] = nodes.some((node) => node.number === number) ? 'verified-open' : 'unknown';
+        continue;
+      }
       const pr = actionState.parse(repo[`p${number}`]);
       if (pr && pr.number !== number) return null;
       if (includeHeads && nodes.some((node) => node.number === number) !== (pr?.state === 'OPEN'))
         return null;
       states[number] = pr ? statuses[pr.state] : 'unknown';
+      if (!includeHeads && pr?.state === 'OPEN' && pr.headRefOid)
+        nodes.push({ number, headRefOid: pr.headRefOid });
     }
-    return { id, nodes, states };
+    const count = z.number().int().nonnegative().safeParse(response.data.search?.issueCount);
+    return {
+      id,
+      nodes,
+      states,
+      ...(since && { mergesToMainSince: count.success ? count.data : null }),
+    };
   } catch {
     // API diagnostics may contain private repository or account details.
     return null;

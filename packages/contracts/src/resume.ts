@@ -902,7 +902,7 @@ export interface ResumeLeadView {
   /** Set only when the action alone exceeds the budget: the command that prints it whole. */
   clipped?: string;
   /** Where the handoff is stored and what it points at. */
-  checkpoint: {
+  checkpoint: Partial<ResumeCheckpointFreshness> & {
     /** The continuation root holding the handoff. */
     taskId: string;
     /** When it was saved (ISO-8601). */
@@ -1160,6 +1160,8 @@ export interface ResumeProjectAnchors {
       newerRootTaskIds?: readonly string[];
       /** A truncated or ambiguous action stays unknown. */
       actionPrStatus?: ActionPrStatus;
+      /** Live comparison of the typed handoff when the action is PR-bound. */
+      checkpoint?: ResumeCheckpointFreshness;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
       /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
@@ -1226,16 +1228,24 @@ export interface ResumeLeadCheckpointRecovery {
   };
 }
 
+/** Live drift from the saved PR revisions. A skipped or incomplete check cannot prove freshness. */
+export interface ResumeCheckpointFreshness {
+  /** Confirmed changes take precedence over gaps in the remaining evidence. */
+  freshness: 'fresh' | 'aging' | 'stale' | 'unknown';
+  /** PR numbers grouped by the change since the checkpoint, without the recovery preview cap. */
+  prChanges?: { merged?: number[]; closed?: number[]; headMoved?: number[]; unknown?: number[] };
+  /** Merged PRs targeting main strictly after the checkpoint. Null when unavailable. */
+  mergesToMainSince?: number | null;
+}
+
 /** Last-checkpoint timing shown on resume surfaces; it never grants lead authority. */
-export interface ResumeLeadCheckpointAge {
+export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   /** ISO time of the last local checkpoint. */
   at: string;
   /** Whole minutes since the local checkpoint. */
   minutes: number;
   /** Human-readable checkpoint age. */
   text: string;
-  /** Freshness label; age alone never establishes holder liveness. */
-  freshness: 'fresh' | 'aging' | 'stale';
   /** ISO time of the last successful external-fact refresh. */
   externalAt: string | null;
   /** Whole minutes since the external-fact refresh. */
@@ -1250,7 +1260,7 @@ export interface ResumeLeadCheckpointAge {
 
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
- * default: whole-store counts and the work to pick up, no PR reads.
+ * default: whole-store counts, the work to pick up and checkpoint drift when available.
  */
 export interface ResumeSummary {
   /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */

@@ -55,6 +55,7 @@ import type {
   UnownedClaimsReport,
 } from '@cleocode/contracts';
 import type {
+  ResumeCheckpointFreshness,
   ResumeDirectives,
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
@@ -428,13 +429,19 @@ function waitingOnGroups(db: DatabaseSync, now: string, max: number): ResumeWait
   return groups;
 }
 
+interface AnchorEvidence {
+  holds?: ResumeLeadHolds;
+  handoff?: ResumeLeadHandoff;
+  savedAt?: string | null;
+}
+
 /** Resolve only the bounded references in the explicit project's portable declaration. */
 async function readProjectAnchors(
   projectRoot: string,
   db: DatabaseSync,
   now: string,
   leadPages?: Map<string, LeadPage | null>,
-  found?: { holds?: ResumeLeadHolds },
+  found?: AnchorEvidence,
 ): Promise<ResumeProjectAnchors> {
   const { projectManifestPath, readPortableProjectId } = await import('@cleocode/paths');
   const origin: ResumeProjectAnchors = {
@@ -531,6 +538,10 @@ async function readProjectAnchors(
             if (history && (taskId === continuationId || textOrNull(row, 'state')))
               histories.set(taskId, history);
             const saved = taskId === continuationId ? await savedHandoff(taskId, history) : null;
+            if (found && saved && 'prNumber' in saved.saved) {
+              found.handoff = saved.saved;
+              found.savedAt = splitNote(saved.note, isoOf).at;
+            }
             const note = latestTaskNote(history, saved?.noteNumber);
             // Later notes never displace a saved handoff, even blank or oversized ones.
             const checkpoint = note?.checkpoint;
@@ -865,8 +876,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ) {
-  const { board, live } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
-  const saved = await readLeadCheckpointAge(projectRoot, Date.parse(claimClockNow()));
+  const { board, live, age: saved } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
   // T15773: only explain references visible on this page. A diagnostic may
   // spend spare bytes, never displace a hold, job, crash receipt or cursor.
   // Reserve 144 bytes for the refresh cursor the dispatcher may still add.
@@ -1078,6 +1088,8 @@ async function readLeadBoard(
     plain,
     pages: input.pages,
     live: input.live,
+    age: input.age,
+    check: input.check,
     holds,
     jobs,
   };
@@ -1293,16 +1305,16 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
-  const { observeLead, readLeadPrHeads, leadActionNumber } = await import('./resume-lead.js');
-  const found: { holds?: ResumeLeadHolds } = {};
+  const { observeLead, leadActionNumber } = await import('./resume-lead.js');
+  const found: AnchorEvidence = {};
   const a = await readProjectAnchors(projectRoot, db, now, pages, found);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const lead = continuation ? pages.get(continuation) : undefined;
   const target = prs ? leadActionNumber(lead?.checkpoint ?? lead?.note) : undefined;
-  const [observation, live] = await Promise.all([
+  const [observation, evidence] = await Promise.all([
     mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
-    prs ? readLeadPrHeads(projectRoot, target ? [target] : []) : undefined,
+    readCheckpointEvidence(projectRoot, Date.parse(now), found, prs, target ? [target] : []),
   ]);
   return {
     projectRoot,
@@ -1312,7 +1324,7 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
     pages,
     target,
     observation,
-    live,
+    ...evidence,
     open: stateCounts(db, now).open,
     holds: found.holds,
   };
@@ -2358,6 +2370,7 @@ async function leadResumeView(
     checkpoint: {
       taskId: continuation,
       savedAt: splitNote(handoffNote, isoOf).at,
+      ...(!('kind' in saved) && read.check),
       ...('kind' in saved
         ? { task: { id: target, status: saved.taskStatus } }
         : {
@@ -2477,25 +2490,80 @@ export async function computeLeadContinuity(
   return leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
 }
 
-/** Whole-store counts and classified open counts, plus project-owned source references. */
-async function readLeadCheckpointAge(
+/** Compare saved open revisions before the recovery preview drops all but three rows. */
+async function readCheckpointEvidence(
   projectRoot: string,
   nowMs: number,
-): Promise<ResumeSummary['leadCheckpoint']> {
+  found: AnchorEvidence,
+  prs: boolean,
+  listing?: number[],
+) {
   const stored = await (await getTaskAccessor(projectRoot)).getMetaValue<unknown>(
     'lead_checkpoint',
   );
-  if (stored === null) return undefined;
-  const checkpoint = await (await import('./lead-checkpoint.js')).readLeadCrashCheckpoint(
-    projectRoot,
-    nowMs,
-  );
-  if (!checkpoint) return undefined;
-  return {
+  const checkpoint =
+    stored === null
+      ? null
+      : await (await import('./lead-checkpoint.js')).readLeadCrashCheckpoint(projectRoot, nowMs);
+  const heads = new Map<number, string | null>();
+  for (const pr of checkpoint?.prs ?? []) {
+    if (pr.state === 'OPEN' && !heads.has(pr.number)) heads.set(pr.number, pr.headSha);
+  }
+  for (const pr of checkpoint?.openPrHeads ?? []) heads.set(pr.number, pr.headRefOid);
+  // Refreshed receipts can already reflect a merge or force-push. Keep the original binding.
+  const note = checkpoint?.intent?.note;
+  const intent =
+    note && (await import('./handoff-note.js')).parseLeadCheckpointNote(note)?.leadHandoff;
+  for (const saved of [intent, found.handoff]) {
+    if (!saved || 'kind' in saved) continue;
+    for (const [number, head] of saved.savedPrQueue?.entries ?? []) heads.set(number, head);
+    heads.set(saved.prNumber, saved.revisionSha);
+  }
+  const since = listing ? undefined : (found.savedAt ?? checkpoint?.at);
+  const live =
+    prs && (listing || heads.size || since)
+      ? await (await import('./resume-lead.js')).readLeadPrHeads(
+          projectRoot,
+          listing,
+          !!listing,
+          [...heads.keys()],
+          since,
+        )
+      : undefined;
+  const current = new Map(live?.nodes.map(({ number, headRefOid }) => [number, headRefOid]));
+  const changes: NonNullable<ResumeCheckpointFreshness['prChanges']> = {};
+  for (const [number, head] of heads) {
+    const state = live?.states[number];
+    const reason =
+      state === 'merged' || state === 'closed'
+        ? state
+        : state !== 'verified-open' || !head || !current.has(number)
+          ? 'unknown'
+          : current.get(number) !== head
+            ? 'headMoved'
+            : undefined;
+    if (!reason) continue;
+    changes[reason] ??= [];
+    changes[reason].push(number);
+  }
+  const incomplete = checkpoint?.omitted.openPrHeads || checkpoint?.omitted.prs;
+  const check: ResumeCheckpointFreshness = {
+    freshness:
+      changes.merged || changes.closed || changes.headMoved
+        ? 'stale'
+        : changes.unknown || incomplete
+          ? 'unknown'
+          : 'fresh',
+    ...(Object.keys(changes).length && { prChanges: changes }),
+    ...(!listing && { mergesToMainSince: live?.mergesToMainSince ?? null }),
+  };
+  if (!checkpoint) return { live, check, age: undefined };
+  const age: ResumeLeadCheckpointAge = {
     at: checkpoint.at,
     minutes: checkpoint.ageMinutes,
     text: checkpoint.ageText,
-    freshness: checkpoint.freshness,
+    ...check,
+    freshness: check.freshness === 'fresh' ? checkpoint.freshness : check.freshness,
     externalAt: checkpoint.externalAt,
     externalMinutes: checkpoint.externalAgeMinutes,
     externalText: checkpoint.externalAgeText,
@@ -2525,12 +2593,14 @@ async function readLeadCheckpointAge(
       omitted: checkpoint.omitted,
     },
   };
+  return { live, age, check };
 }
 
 async function summarize(
   projectRoot: string,
   db: DatabaseSync,
   now: string,
+  prs = true,
   open = stateCounts(db, now).open,
   ready = open.ready ? topIds(db, now, 'ready', 10) : [],
   paused = pausedPreview(db, now, open.paused),
@@ -2555,10 +2625,25 @@ async function summarize(
   }
   const { readResumeDirectives } = await import('../store/lead-directives.js');
   const directives = await readResumeDirectives(projectRoot, holdBytes);
+  const found: AnchorEvidence = {};
+  const anchors = await readProjectAnchors(projectRoot, db, now, undefined, found);
+  const { age, check, live } = await readCheckpointEvidence(
+    projectRoot,
+    Date.parse(now),
+    found,
+    prs,
+  );
+  const preview = anchors.continuation?.latestNote;
+  if (preview && found.handoff) {
+    preview.checkpoint = check;
+    preview.actionPrStatus = live?.states[found.handoff.prNumber] ?? 'unknown';
+    if (check.freshness === 'stale' && preview.handoffState === 'current')
+      preview.handoffState = 'drifted';
+  }
   return {
-    leadCheckpoint: await readLeadCheckpointAge(projectRoot, Date.parse(now)),
+    leadCheckpoint: age,
     projectAnchors: {
-      ...(await readProjectAnchors(projectRoot, db, now)),
+      ...anchors,
       ...(directives && { directives }),
     },
     totals,
@@ -2587,16 +2672,20 @@ async function summarize(
  * names the command that prints the board. Output budgeting is separate.
  *
  * @param projectRoot - Project root.
+ * @param prs - Set false to skip live checkpoint checks.
  * @returns The summary.
  * @example
  * ```ts
  * const { open, respawn } = await computeResumeSummary(root);
  * ```
  */
-export async function computeResumeSummary(projectRoot: string): Promise<ResumeSummary> {
+export async function computeResumeSummary(
+  projectRoot: string,
+  prs = true,
+): Promise<ResumeSummary> {
   await getTaskAccessor(projectRoot); // opens the store
   const [summary, jobs] = await Promise.all([
-    summarize(projectRoot, nativeDb(projectRoot), claimClockNow()),
+    summarize(projectRoot, nativeDb(projectRoot), claimClockNow(), prs),
     readRegisteredJobs(projectRoot, []),
   ]);
   if (jobs.registeredJobs) summary.registeredJobs = jobs.registeredJobs;
@@ -3852,6 +3941,7 @@ async function readResumeBoardSnapshot(
         projectRoot,
         db,
         now,
+        options.prs,
         page.open,
         page.ready,
         page.paused,
