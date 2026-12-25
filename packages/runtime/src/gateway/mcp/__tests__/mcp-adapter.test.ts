@@ -176,6 +176,7 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
     expect(tool?.inputSchema.required ?? []).toEqual([]);
     expect(Object.keys(tool?.inputSchema.properties ?? {}).sort()).toEqual([
       'compact',
+      'crashCheckpoint',
       'cursor',
       'gitCursor',
       'gitPage',
@@ -189,6 +190,10 @@ describe('R3-T4 MCP tools/list — default-deny mcpExposed generation', () => {
       'workers',
     ]);
     expect(tool?.inputSchema.properties.lead).toMatchObject({ type: 'boolean' });
+    expect(tool?.inputSchema.properties.crashCheckpoint).toMatchObject({
+      type: 'boolean',
+      description: expect.stringMatching(/lead=true.*previous, tasks or workers.*No transfer/),
+    });
     expect(tool?.inputSchema.properties.workers).toMatchObject({
       type: 'boolean',
       description: expect.stringContaining('local Orca dispatches for this project'),
