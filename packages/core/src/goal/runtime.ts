@@ -56,6 +56,10 @@ export const GOAL_BINS = ['cleo-goal', 'ocg'] as const;
 /** Install command for setup instructions. Runtime errors diagnose the selected bin separately. */
 export const GOAL_INSTALL_COMMAND = `npm i -g ${GOAL_PACKAGE}@latest`;
 
+/** A socket address alone cannot authorize a process outside the registered lead tree. */
+export const GOAL_SIGNING_FIX =
+  'Start a broker with cleo orchestrate lead <epicId> and retry goal close in its registered process tree with the inherited CLEO_SIGNING_BROKER_SOCKET.';
+
 /** Harnesses `cleo goal install` accepts, in rollout order (owner decision). */
 export const GOAL_HARNESSES = ['opencode', 'claude', 'codex', 'hermes', 'kimi'] as const;
 

@@ -313,6 +313,46 @@ describe('judgeProbe', () => {
     }
   });
 
+  it.each([
+    'docs-fetch',
+    'docs-list',
+    'next',
+    'worktree-list',
+  ])('keeps unrelated registrations off %s (T15800)', (name) => {
+    const probe = PROBES.find((entry) => entry.name === name);
+    const urls = ['file:///repo/packages/core/dist/registrations.js'];
+    const reasons = judgeProbe(probe, {
+      modules: 1,
+      maxRssMb: 60,
+      urls,
+      exitCode: probe.expectExit,
+    });
+    expect(reasons.join(' ')).toContain('forbidden module');
+  });
+
+  it.each([
+    'docs-fetch',
+    'docs-list',
+  ])('keeps parsers and write handlers off %s (T15800)', (name) => {
+    const probe = PROBES.find((entry) => entry.name === name);
+    for (const url of [
+      'file:///repo/packages/contracts/dist/index.js',
+      'file:///repo/node_modules/yaml/dist/index.js',
+      'file:///repo/node_modules/js-yaml/index.js',
+      'file:///repo/node_modules/gray-matter/index.js',
+      'file:///repo/packages/core/dist/docs/docs-update.js',
+      'file:///repo/packages/core/dist/docs/projection.js',
+    ]) {
+      const reasons = judgeProbe(probe, {
+        modules: 1,
+        maxRssMb: 60,
+        urls: [url],
+        exitCode: probe.expectExit,
+      });
+      expect(reasons.join(' '), url).toContain('forbidden module');
+    }
+  });
+
   it('guards plain update --note against resume-lead, lead-checkpoint, and CORE barrel (T15739)', () => {
     const probe = PROBES.find((entry) => entry.name === 'update-note');
     expect(probe?.args.slice(0, 3)).toEqual(['update', 'T600001', '--note']);
