@@ -1095,10 +1095,13 @@ export interface LeadDirective {
 export interface ResumeDirectives {
   /**
    * Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others.
-   * When room is short every row loses its source, then its id, before any text is left out.
+   * Briefings reserve the author sessions that fit without timestamps. Extra
+   * whole holds take priority over ids. Optional fields return newest first.
    */
   current: (Pick<LeadDirective, 'text'> &
-    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
+    Partial<
+      Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId' | 'createdAt'>
+    >)[];
   /** Present when some current directives did not fit this read: how many, and what lists them. */
   omitted?: { holds: number; others: number; read: 'cleo session directive list' };
   /** Directives another one replaced. */

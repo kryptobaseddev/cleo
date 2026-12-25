@@ -236,6 +236,58 @@ afterEach(async () => {
 });
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
+  it('T15725 keeps eight STOP authors beside a typed checkpoint and an ordinary rule', async () => {
+    // Repeating this action in both the source note and the typed handoff
+    // consumes the space for the authors. The exact noteParts share it once.
+    const action = ACTION.padEnd(850, 'x');
+    await updateTask(
+      { taskId: 'T4009', notes: action, checkpointPr: 334, checkpointBlockers: BLOCKERS },
+      root,
+    );
+    const blockers = Array.from({ length: 8 }, (_, i) => ('STOP release ' + i).padEnd(400, 'x'));
+    const sessionId = 'ses_20261224202800_868802';
+    await captureSessionHolds(root, sessionId, { continuation: { blockers } });
+    await addLeadDirective(root, { text: 'Ordinary rule. '.padEnd(86, 'x') });
+    const board = await readResumeLead(root, false);
+    const rows = board.directives!.current.filter((row) => row.text.startsWith('STOP'));
+    expect(rows.map((row) => row.text)).toEqual(blockers);
+    expect(rows.every((row) => row.sessionId === sessionId)).toBe(true);
+    expect(board.handoff).toMatchObject({ success: true, data: { savedNextAction: action } });
+    expect(board.roots[0]?.noteParts?.jsonPointer).toBe('/handoff/data');
+    expect(board.recheckCursor).toMatch(/^lead\./);
+    expect(bytes(board)).toBeLessThanOrEqual(8192);
+  });
+
+  it('reads the directive ledger once per board and once per bare resume (T15725)', async () => {
+    const note = 'STOP until the lab signs off.';
+    const [id] = await captureSessionHolds(root, 'ses_lead', { note });
+    await seat('active-claude');
+    vi.stubEnv('CODEX_THREAD_ID', 'fresh-codex');
+    const spy = vi.spyOn(getNativeTasksDb(root)!, 'prepare');
+    const reads = () =>
+      spy.mock.calls.filter(([sql]) => /^select .*from .?tasks_lead_records/i.test(sql));
+    const board = await readResumeLead(root);
+    expect(board.incumbent.state).toBe('live');
+    expect(board.leadTransfer.authorized).toBe(false);
+    expect(board.directives?.current).toMatchObject([
+      { id, text: note, sessionId: 'ses_lead', createdAt: expect.any(String) },
+    ]);
+    expect(reads()).toHaveLength(1);
+    spy.mockClear();
+    const view = await computeLeadContinuity(root, { prs: false, mbx: true });
+    expect(view?.notice).toContain('do not take over');
+    expect(view?.transferAuthorized).toBe(false);
+    expect(view?.holds).toMatchObject([
+      {
+        directiveId: id,
+        text: note,
+        sessionId: 'ses_lead',
+        at: board.directives?.current[0]?.createdAt,
+      },
+    ]);
+    expect(reads()).toHaveLength(1);
+  });
+
   it('prints action, blockers, PR, directives and named tasks under 4 KB on a 3477-task store', async () => {
     const view = await read();
     expect(view).toMatchObject({

@@ -11,7 +11,7 @@
 
 import type { LeadDirective, ResumeDirectives } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { asc, eq } from 'drizzle-orm';
+import { asc, eq, sql } from 'drizzle-orm';
 import { uuidv7 } from '../cloud/uuidv7.js';
 import { CleoError } from '../errors.js';
 import { isSessionHold } from '../sessions/handoff.js';
@@ -48,13 +48,32 @@ function readAll(db: Reader): LeadDirective[] {
   const rows = db
     .select()
     .from(schema.leadRecords)
-    .orderBy(asc(schema.leadRecords.createdAt), asc(schema.leadRecords.id))
+    .orderBy(
+      asc(schema.leadRecords.createdAt),
+      // Session ends can share a millisecond. Retain the writer's order on
+      // replay and use the id for ties between devices or legacy records.
+      sql`CASE WHEN json_valid(${schema.leadRecords.bodyJson})
+            THEN coalesce(json_extract(${schema.leadRecords.bodyJson}, '$.writeOrder'),
+                          json_extract(${schema.leadRecords.bodyJson}, '$.captureOrder'), 0)
+            ELSE 0 END`,
+      asc(schema.leadRecords.id),
+    )
     .all();
+  return resolveLeadDirectives(rows);
+}
+
+/**
+ * Replay records in creation order. Keep every branch of a concurrent replacement
+ * and use the first successor's timestamp for the original's closure.
+ * @internal
+ */
+export function resolveLeadDirectives(rows: readonly Row[]): LeadDirective[] {
+  const successors = Map.groupBy(rows, (row) => row.supersedes);
   return rows
     .filter((row) => row.kind === 'directive')
     .map((row) => {
       const { text, source } = body(row);
-      const after = rows.filter((next) => next.supersedes === row.id);
+      const after = successors.get(row.id) ?? [];
       const replacedBy = after.filter((next) => next.kind === 'directive');
       const retired = after.some((next) => next.kind === 'retire');
       const closedAt = after[0]?.createdAt;
@@ -79,12 +98,12 @@ function readAll(db: Reader): LeadDirective[] {
 function boardRows(all: readonly LeadDirective[]): ResumeDirectives['current'] {
   return all
     .filter((d) => d.state === 'current')
-    .map(({ id, taskId, text, supersedes, source, sessionId }) => ({
+    .map(({ id, taskId, text, supersedes, source, sessionId, createdAt }) => ({
       id,
       taskId,
       text,
       ...(supersedes && { supersedes }),
-      ...(source && { source }),
+      ...(source && { source, createdAt }),
       sessionId,
     }));
 }
@@ -122,7 +141,8 @@ export async function readResumeDirectives(
 }
 
 /** How much of each directive a read shows, richest first. The text is always whole. */
-export type DirectiveDetail = 'full' | 'id' | 'text';
+export const DIRECTIVE_DETAILS = ['full', 'source', 'id', 'text'] as const;
+export type DirectiveDetail = (typeof DIRECTIVE_DETAILS)[number];
 
 /**
  * {@link readResumeDirectives} over directives already read, for a caller that tries more
@@ -135,28 +155,70 @@ export type DirectiveDetail = 'full' | 'id' | 'text';
  */
 export function fitDirectives(
   all: readonly LeadDirective[],
-  fit: { holdBytes: number; otherBytes?: number; detail?: DirectiveDetail },
+  fit: { holdBytes: number; otherBytes?: number; detail?: DirectiveDetail | 'board' },
 ): ResumeDirectives | undefined {
   if (!all.length) return undefined;
   const { holdBytes, otherBytes = DIRECTIVE_BUDGET_BYTES, detail = 'full' } = fit;
-  const rows = boardRows(all).map((row) =>
-    detail === 'full' ? row : { ...(detail === 'id' && { id: row.id }), text: row.text },
-  );
-  const newest = rows.toReversed();
-  const holds = newest.filter((row) => isSessionHold(row.text));
-  const others = newest.filter((row) => !holds.includes(row));
+  const rows: ResumeDirectives['current'] = boardRows(all).map((row) => {
+    if (detail === 'full' || detail === 'board') return row;
+    const { createdAt: _time, ...source } = row;
+    if (detail === 'source') return source;
+    return { ...(detail === 'id' && { id: row.id }), text: row.text };
+  });
+  const holds: typeof rows = [];
+  const others: typeof rows = [];
+  for (const row of rows.toReversed()) {
+    if (isSessionHold(row.text)) holds.push(row);
+    else others.push(row);
+  }
+  type Row = ResumeDirectives['current'][number];
+  const shown = new Map<Row, Row>();
+  const cost = (row: Row) => Buffer.byteLength(JSON.stringify(row)) + 1;
   let used = 2;
-  const fitting = (from: typeof rows, limit: number) =>
-    from.filter((row) => {
-      const cost = Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (used + cost > limit) return false;
-      used += cost;
-      return true;
-    });
-  const shown = new Set([...fitting(holds, holdBytes), ...fitting(others, otherBytes)]);
+  const put = (row: Row, value: Row, limit: number) => {
+    const previous = shown.get(row);
+    const total = used + cost(value) - (previous ? cost(previous) : 0);
+    if (total > limit) return;
+    shown.set(row, value);
+    used = total;
+  };
+  if (fit.detail && fit.detail !== 'board') {
+    // The board tries explicit detail levels against its complete envelope.
+    for (const row of holds) put(row, row, holdBytes);
+  } else {
+    // A briefing has its own byte cap. Reserve the authors the source-only
+    // projection could show before admitting extra whole STOPs. Identifiers
+    // are recoverable from the ledger and must not displace that text.
+    const sources = holds.map(({ createdAt: _time, ...source }) => source);
+    // The board already reserved room for whole texts in its measured envelope.
+    if (detail !== 'board') {
+      let reserved = 2;
+      for (const [i, row] of holds.entries()) {
+        const size = cost(sources[i]!);
+        if (reserved + size > holdBytes) continue;
+        reserved += size;
+        put(row, { text: row.text, ...(row.sessionId && { sessionId: row.sessionId }) }, holdBytes);
+      }
+    }
+    for (const row of holds) if (!shown.has(row)) put(row, { text: row.text }, holdBytes);
+    // Restore fields newest first. A timestamp or ordinary rule must not
+    // displace an author. Each pass is linear, including on an oversized list.
+    for (const row of holds) {
+      const visible = shown.get(row);
+      if (visible) put(row, { id: row.id, ...visible }, holdBytes);
+    }
+    for (const row of holds) {
+      const visible = shown.get(row);
+      if (visible && row.sessionId && !visible.sessionId)
+        put(row, { ...visible, sessionId: row.sessionId }, holdBytes);
+    }
+    for (const [i, row] of holds.entries()) if (shown.has(row)) put(row, sources[i]!, holdBytes);
+    for (const row of holds) if (shown.has(row)) put(row, row, holdBytes);
+  }
+  for (const row of others) put(row, row, otherBytes);
   const missing = (from: typeof rows) => from.filter((row) => !shown.has(row)).length;
   return {
-    current: rows.filter((row) => shown.has(row)),
+    current: rows.flatMap((row) => shown.get(row) ?? []),
     ...(shown.size < rows.length && {
       omitted: {
         holds: missing(holds),
@@ -213,7 +275,7 @@ function insert(
   tx: Pick<Db, 'insert'>,
   author: Author,
   row: { kind: 'directive' | 'retire'; taskId: string | null; supersedes?: string },
-  value: { text?: string; reason?: string; source?: 'session-end' },
+  value: { text?: string; reason?: string; source?: 'session-end'; writeOrder?: number },
   at = Date.now(),
 ): string {
   const id = uuidv7();
@@ -377,25 +439,39 @@ export function sessionHolds(
  * old handoffs shows a hold once and never brings back a retired one. A hold
  * written before directives existed matches nothing and stays visible.
  *
- * @param projectRoot - Project root.
+ * @param source - Ordered directives from the same board read, or a project root for a standalone read.
  * @returns A test for one written text of an ended session; `item` marks a blocker or next step.
  */
 export async function readRecordedHolds(
-  projectRoot: string,
+  source: string | readonly LeadDirective[],
 ): Promise<(session: { id: string; endedAt: string }, text: string, item: boolean) => boolean> {
   const { redactContent } = await import('../memory/redaction.js');
-  const all = await listLeadDirectives(projectRoot);
+  const all = typeof source === 'string' ? await listLeadDirectives(source) : source;
+  const byText = new Map<string, { sessions: Set<string>; through: string | null }>();
+  for (const { text, sessionId, closedAt } of all) {
+    let record = byText.get(text);
+    if (!record) {
+      record = { sessions: new Set(), through: closedAt ?? null };
+      byText.set(text, record);
+    } else if (record.through !== null && (!closedAt || closedAt > record.through)) {
+      record.through = closedAt ?? null;
+    }
+    if (sessionId) record.sessions.add(sessionId);
+  }
   return (session, text, item) => {
     const holds = item ? sessionHolds(null, [text]) : sessionHolds(text);
     return (
       holds.length > 0 &&
       holds.every((hold) => {
         const { content } = redactContent(hold);
-        return all.some(
-          (d) =>
-            d.text === content &&
-            // The same words written again after a retirement are a new hold.
-            (d.sessionId === session.id || !d.closedAt || d.closedAt >= session.endedAt),
+        const record = byText.get(content);
+        // A retry belongs to its original session. After the last retirement the same
+        // words from another session are a new hold. A current directive has no cutoff.
+        return (
+          record !== undefined &&
+          (record.sessions.has(session.id) ||
+            record.through === null ||
+            record.through >= session.endedAt)
         );
       })
     );
@@ -450,20 +526,22 @@ export async function captureSessionHolds(
       .where(eq(schema.sessions.id, sessionId))
       .get();
     const author = { sessionId, agent: session?.identifier ?? session?.agent ?? null };
+    // A retry must not resurrect a retired hold from this session. Index the
+    // transaction once and deduplicate new entries after redaction as well.
+    const history = readAll(tx);
+    const seen = new Set(
+      history.filter((d) => d.state === 'current' || d.sessionId === sessionId).map((d) => d.text),
+    );
+    // The ledger is append-only and this transaction is the sole writer.
+    // A skipped duplicate consumes no position. Do not invent future timestamps.
+    let writeOrder = history.length;
     const at = Date.now();
-    return holds.flatMap((hold, i) => {
+    return holds.flatMap((hold) => {
       const text = redactContent(hold).content;
-      // A retired capture stays retired when the same end is retried.
-      if (
-        readAll(tx).some(
-          (d) => d.text === text && (d.state === 'current' || d.sessionId === sessionId),
-        )
-      )
-        return [];
-      // One instant each keeps the written order: ids made in the same millisecond do not sort.
-      return [
-        insert(tx, author, { kind: 'directive', taskId }, { text, source: 'session-end' }, at + i),
-      ];
+      if (seen.has(text)) return [];
+      seen.add(text);
+      const value = { text, source: 'session-end' as const, writeOrder: writeOrder++ };
+      return [insert(tx, author, { kind: 'directive', taskId }, value, at)];
     });
   };
   if (open) return record(open);
