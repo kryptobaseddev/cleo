@@ -1038,7 +1038,13 @@ async function readLeadWithWait(
       : board.recheckCursor && wait.state !== 'unknown'
         ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
         : board.recheckCursor;
-  return { ...read, board: { ...board, recheckCursor }, saved, wait };
+  return {
+    ...read,
+    board: { ...board, recheckCursor },
+    selectionCursor: board.recheckCursor,
+    saved,
+    wait,
+  };
 }
 
 const workerLookup = {
@@ -2581,7 +2587,7 @@ async function leadResumeView(
     workers: { recorded: workers, read: 'cleo session board --workers' },
     harnessJobs: jobs,
     omitted: [...unshown, ...fromSessions.omitted],
-    cursor: read.board.recheckCursor,
+    cursor: read.selectionCursor,
     more: {
       // The flags the cursor was bound to.
       lead: `cleo session board --lead${prs ? ' --prs' : ''} --no-mbx`,
@@ -2641,7 +2647,8 @@ async function leadResumeView(
   // The no-wait view decides which holds, directives, and tasks are shown.
   // Recount the exact UTF-8 bytes including any cursor change. Do not spend
   // the job count exception (above 8 KiB) on optional metadata.
-  const { budget, ...view } = floor;
+  const { budget, ...settled } = floor;
+  const view = { ...settled, cursor: settled.cursor && read.board.recheckCursor };
   const plain = read.wait.state === 'unknown' && !('reason' in read.wait);
   const fallback = plain ? view : { ...view, cursor: null };
   const withWait = {
@@ -2651,24 +2658,19 @@ async function leadResumeView(
       ownerWait: plain ? { state: 'unknown' as const } : read.wait,
     },
   };
-  const lookup = plain
-    ? withWait
-    : {
-        ...fallback,
-        checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
-      };
+  const lookup = {
+    ...fallback,
+    checkpoint: { ...view.checkpoint, ownerWait: unknownWait },
+  };
+  const limit = Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes);
   const fitted = fitLeadAddition(
     fallback,
-    Math.max(Math.min(8192, budget.limitBytes) - 48, budget.bytes),
+    limit,
     withWait,
     { ...fallback, checkpoint: withWait.checkpoint },
-    lookup,
-    // Withhold the lookup hint before touching any source timestamp or note range.
-    { ...fallback, checkpoint: { ...view.checkpoint, ownerWait: { state: 'unknown' as const } } },
+    ...(plain ? [] : [lookup]),
   );
-  // A compact queue can already have spent the last few bytes on PR
-  // heads. Let the normal fitter page heads, with the exact count and
-  // lookup, only if the action and the original instructions stay intact.
+  // The optional absence marker can page PR heads, never a hold or its source.
   if (plain && fitted === fallback) {
     const alternate = fitLeadView({ ...source, checkpoint: withWait.checkpoint });
     if (
@@ -2676,19 +2678,23 @@ async function leadResumeView(
       alternate.status === view.status &&
       alternate.cursor === view.cursor &&
       alternate.savedNextAction === view.savedNextAction &&
-      view.holds.every(
-        (row, i) => alternate.holds[i]?.text === row.text && alternate.holds[i]?.at === row.at,
-      ) &&
-      view.blockers.every((row, i) => alternate.blockers[i] === row) &&
-      view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
+      JSON.stringify(alternate.holds) === JSON.stringify(view.holds) &&
+      JSON.stringify(alternate.blockers) === JSON.stringify(view.blockers) &&
+      JSON.stringify(alternate.directives) === JSON.stringify(view.directives)
     )
       return explain(alternate);
   }
-  const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return explain({
-    ...fitted,
-    budget: { bytes, limitBytes: budget.limitBytes },
-  });
+  // At saturation the specific read replaces the two generic navigation hints.
+  // It is shorter even without --prs, so it fits without touching any evidence.
+  const body =
+    !plain && fitted === fallback
+      ? fitLeadAddition({ ...fallback, more: { ownerWait: unknownWait.read } }, limit, {
+          ...lookup,
+          omitted: lookup.omitted?.map(compactNoteRead),
+        })
+      : fitted;
+  const bytes = Buffer.byteLength(JSON.stringify(body));
+  return explain({ ...body, budget: { bytes, limitBytes: budget.limitBytes } });
 }
 
 /**

@@ -3530,6 +3530,7 @@ describe('project anchors beyond recent sessions', () => {
                 gh.mockResolvedValue(JSON.stringify(payload));
               }
               const seat = { provider: 'claude-code', sessionId: 'ses_live', since: PAST };
+              let baseline: Awaited<ReturnType<typeof computeLeadContinuity>> = null;
               for (const wait of [
                 { state: 'unknown' },
                 { ...seat, state: 'pending', count: 1 },
@@ -3556,11 +3557,22 @@ describe('project anchors beyond recent sessions', () => {
                 const view = await computeLeadContinuity(root, { mbx: false, prs: true });
                 const minimum = resumeMin[older / 5]!;
                 check(view, minimum, previewAt.includes(older));
-                if (
-                  'sessionId' in wait &&
-                  (wait.state === 'unknown' || view?.checkpoint.ownerWait?.state !== 'pending')
-                )
-                  expect(view?.cursor).toBeNull();
+                if (!('sessionId' in wait)) baseline = view;
+                else {
+                  // T15787. An omitted question needs a read without losing the previous instructions.
+                  expect(view?.holds).toEqual(baseline?.holds);
+                  expect(view?.directives).toEqual(baseline?.directives);
+                  expect(view?.savedNextAction).toBe(baseline?.savedNextAction);
+                  expect(view?.blockers).toEqual(baseline?.blockers);
+                  if (wait.state === 'unknown' || view?.checkpoint.ownerWait?.state !== 'pending') {
+                    expect(view?.cursor).toBeNull();
+                    const hint = view?.checkpoint.ownerWait;
+                    const read = hint?.state === 'unknown' ? hint.read : view?.more.ownerWait;
+                    expect(read).toBe('cleo session board --lead --crash-checkpoint');
+                    const { leadViewIncomplete } = await import('../resume-lead-view.js');
+                    expect(leadViewIncomplete(view!)).toContain('owner wait');
+                  }
+                }
                 if (!rootBytes && !sessionBytes && older === 25 && !moved) {
                   expect(view?.holds).toHaveLength(25);
                   expect(view?.holds.every((hold) => !!hold.at)).toBe(true);
