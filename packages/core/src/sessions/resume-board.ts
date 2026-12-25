@@ -173,17 +173,15 @@ function nativeDb(projectRoot: string): DatabaseSync {
 }
 
 /**
- * SQL for the open board, one row per open task: `id`, `state`, `srank`,
+ * SQL for the open board, one row per open task: `id`, `state`, `waiting_on`,
  * `prio`, `pos`, `created`. `now` is validated as an ISO instant before it is
  * inlined.
  */
-function boardCte(now: string): string {
+function boardCte(now: string, materialize = false): string {
   derivedStatusSqlAt('t', now); // throws on a malformed instant
   const [before, after] = liveClaimSqlParts('t');
   const live = `${before}'${now}'${after}`;
-  const rank = RESUME_STATE_ORDER.map((s, i) => `WHEN '${s}' THEN ${i}`).join(' ');
-  return `board AS (
-    SELECT id, state, CASE state ${rank} END AS srank, prio, pos, created FROM (
+  return `board AS ${materialize ? 'MATERIALIZED ' : ''}(
       SELECT t.id AS id,
         CASE
           WHEN t.status = 'proposed' THEN 'proposed'
@@ -202,9 +200,9 @@ function boardCte(now: string): string {
         CASE t.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
           WHEN 'low' THEN 3 ELSE 4 END AS prio,
         COALESCE(t.position, 2147483647) AS pos,
-        COALESCE(t.created_at, '') AS created
+        COALESCE(t.created_at, '') AS created, t.waiting_on
       FROM tasks_tasks t
-      WHERE t.status NOT IN ('done', 'cancelled', 'archived')))`;
+      WHERE t.status NOT IN ('done', 'cancelled', 'archived'))`;
 }
 
 /** Placeholders for `n` bound values. */
@@ -345,62 +343,15 @@ function decodeCursor(cursor: string, options: ResumeBoardOptions): BoardKey {
 
 const stampedConnections = new WeakSet<DatabaseSync>();
 
-/**
- * Fold a fixed-size digest into the existing count pass for paged reads.
- * Counts and update times alone miss swaps. Hash only the ordering fields,
- * including the id, in a deterministic order independent of the query plan.
- * Summary-only calls pay no hashing cost.
- */
-function stateCounts(
-  db: DatabaseSync,
-  now: string,
-  scope?: { project: string; state?: ResumeStateClass },
-) {
-  if (scope && !stampedConnections.has(db)) {
-    db.aggregate<string>('cleo_resume_revision', {
-      directOnly: true,
-      start: '',
-      step: (digest, row) => hash('sha256', digest + String(row), 'base64url'),
-    });
-    stampedConnections.add(db);
-  }
+/** Fill absent state classes with zero, including on an empty board. */
+function stateCounts(rows: SqlRow[]): ResumeStateCounts {
   const open = zeroCounts();
-  const filter = scope?.state ? ' FILTER (WHERE state = ?)' : '';
-  const stamp = scope
-    ? `, cleo_resume_revision(json_array(id, prio, pos, created) ORDER BY id)${filter} AS stamp`
-    : '';
-  const rows = db
-    .prepare(
-      `WITH ${boardCte(now)} SELECT state, COUNT(*) AS n ${stamp} FROM board GROUP BY state ORDER BY state`,
-    )
-    .all(...(scope?.state ? [scope.state] : []));
   for (const row of rows) open[oneOf(row, 'state', RESUME_STATE_ORDER, 'ready')] = num(row, 'n');
-  const revision = scope
-    ? JSON.stringify([
-        scope.project,
-        scope.state,
-        scope.state ? rows.filter((row) => row.state === scope.state) : rows,
-      ])
-    : '';
-  return { open, revision };
+  return open;
 }
 
-/** Ids of one class in board order, at most `max`. */
-function topIds(db: DatabaseSync, now: string, state: ResumeStateClass, max: number): string[] {
-  return db
-    .prepare(
-      `WITH ${boardCte(now)} SELECT id FROM board WHERE state = ?
-         ORDER BY prio, pos, created, id LIMIT ?`,
-    )
-    .all(state, max)
-    .map((row) => text(row, 'id'));
-}
-
-/**
- * Open tasks grouped by their stored `waiting_on` (T14921): each value's count
- * and up to `max` ids in board order, read with window aggregates.
- */
-function waitingOnGroups(db: DatabaseSync, now: string, max: number): ResumeWaitingOnGroups {
+/** Open tasks grouped by stored waiting_on, with a bounded prefix of each group. */
+function waitingOnGroups(rows: SqlRow[]): ResumeWaitingOnGroups {
   const empty = (): { count: number; ids: string[] } => ({ count: 0, ids: [] });
   const groups: ResumeWaitingOnGroups = {
     owner: empty(),
@@ -409,21 +360,8 @@ function waitingOnGroups(db: DatabaseSync, now: string, max: number): ResumeWait
     lab: empty(),
     ci: empty(),
   };
-  const rows = db
-    .prepare(
-      `WITH ${boardCte(now)}
-       SELECT w, id, n FROM (
-         SELECT t.waiting_on AS w, b.id AS id,
-           ROW_NUMBER() OVER (PARTITION BY t.waiting_on
-             ORDER BY b.srank, b.prio, b.pos, b.created, b.id) AS rn,
-           COUNT(*) OVER (PARTITION BY t.waiting_on) AS n
-         FROM board b JOIN tasks_tasks t ON t.id = b.id
-         WHERE t.waiting_on IS NOT NULL)
-       WHERE rn <= ? ORDER BY w, rn`,
-    )
-    .all(max);
   for (const row of rows) {
-    const key = WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'w'));
+    const key = WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'waiting_on'));
     if (!key) continue;
     groups[key].count = num(row, 'n');
     groups[key].ids.push(text(row, 'id'));
@@ -1417,7 +1355,11 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
     observation,
     live,
     ...checkpointEvidence(bindings, live),
-    open: stateCounts(db, now).open,
+    open: stateCounts(
+      db
+        .prepare(`WITH ${boardCte(now)} SELECT state, COUNT(*) AS n FROM board GROUP BY state`)
+        .all(),
+    ),
     holds: found.holds,
   };
 }
@@ -2773,9 +2715,7 @@ async function summarize(
   projectRoot: string,
   db: DatabaseSync,
   now: string,
-  open = stateCounts(db, now).open,
-  ready = open.ready ? topIds(db, now, 'ready', 10) : [],
-  paused = pausedPreview(db, now, open.paused),
+  { open, ready, paused, waitingOn, waitingOnOwner } = readPage(db, now),
   incomplete?: 'deadline' | 'failed',
   holdBytes?: number,
 ) {
@@ -2814,8 +2754,8 @@ async function summarize(
         commands: checks.length ? checks : ['cleo unclaim --unowned --dry-run'],
       },
     }),
-    waitingOn: waitingOnGroups(db, now, 20),
-    waitingOnOwner: open['waiting-on-owner'] ? topIds(db, now, 'waiting-on-owner', 20) : [],
+    waitingOn,
+    waitingOnOwner,
     ready: ready.slice(0, 10),
     next: RESUME_COMMAND,
   };
@@ -2967,39 +2907,108 @@ function toPageRow(row: SqlRow): PageRow {
   };
 }
 
+interface BoardPageScope {
+  project: string;
+  state?: ResumeStateClass;
+  after?: BoardKey;
+  limit: number;
+}
+
 /**
- * One keyset page of the board: at most `limit` rows after `after`, in board
- * order, optionally one state class. Reads one row past the page to tell
- * whether more follow.
+ * Materialize only the open keys for this statement. SQLite can otherwise inline
+ * the state CASE at every reference, repeating the claim and dependency probes.
+ * Counts, previews and the optional cursor page all use the same snapshot.
  */
-function readPage(
-  db: DatabaseSync,
-  now: string,
-  opts: { state?: ResumeStateClass; after?: BoardKey; limit: number; evidence: boolean },
-): { rows: PageRow[]; more: boolean } {
+function readPage(db: DatabaseSync, now: string, scope?: BoardPageScope) {
+  if (scope && !stampedConnections.has(db)) {
+    db.aggregate<string>('cleo_resume_revision', {
+      directOnly: true,
+      start: '',
+      step: (digest, row) => hash('sha256', digest + String(row), 'base64url'),
+    });
+    stampedConnections.add(db);
+  }
+  // Count-only summaries skip hashing. Paged reads retain the original per-state digest.
+  const filter = scope?.state ? ' FILTER (WHERE state = ?)' : '';
+  const stamp = scope
+    ? `cleo_resume_revision(json_array(id, prio, pos, created) ORDER BY id)${filter}`
+    : 'NULL';
+  const rank = RESUME_STATE_ORDER.map((s, i) => `WHEN '${s}' THEN ${i}`).join(' ');
+  const order = 'srank, prio, pos, created, id';
+  const preview = (state: ResumeStateClass, limit: number) =>
+    `UNION ALL SELECT 'preview', NULL, NULL, * FROM (
+       SELECT * FROM ranked WHERE state = '${state}' ORDER BY prio, pos, created, id LIMIT ${limit})`;
+  const page = scope
+    ? `UNION ALL SELECT 'page', NULL, NULL, * FROM (
+         SELECT * FROM ranked WHERE (? IS NULL OR state = ?)
+           AND (${order}) > (?, ?, ?, ?, ?) ORDER BY ${order} LIMIT ?)`
+    : '';
   const [before, after] = liveClaimSqlParts('t');
-  const after5 = opts.after ?? [-1, -1, -1, '', ''];
-  const rows = db
+  const result = db
     .prepare(
-      `WITH ${boardCte(now)}
-       SELECT b.id, b.state, b.srank, b.prio, b.pos, b.created, t.title, t.type, t.priority,
+      `WITH ${boardCte(now, true)},
+       ranked AS (SELECT id, state, prio, pos, created, waiting_on, CASE state ${rank} END AS srank FROM board),
+       picks AS (
+         SELECT 'count' AS part, COUNT(*) AS n, ${stamp} AS stamp,
+           NULL AS id, state, NULL AS prio, NULL AS pos, NULL AS created, NULL AS waiting_on, NULL AS srank
+         FROM board GROUP BY state
+         ${preview('ready', scope ? 20 : 10)}
+         ${preview('paused', 20)}
+         ${preview('waiting-on-owner', 20)}
+         UNION ALL SELECT 'wait', n, NULL, id, state, prio, pos, created, waiting_on, srank FROM (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY waiting_on ORDER BY ${order}) AS rn,
+             COUNT(*) OVER (PARTITION BY waiting_on) AS n
+           FROM ranked WHERE waiting_on IS NOT NULL)
+         WHERE rn <= 20
+         ${page})
+       SELECT b.*, t.title, t.type, t.priority,
          ${derivedStatusSqlAt('t', now)} AS status, t.parent_id, t.blocked_by,
-         t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.waiting_on,
-         t.waiting_for, t.waiting_until,
+         t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.waiting_for, t.waiting_until,
          CASE WHEN ${before}'${now}'${after} THEN 1 ELSE 0 END AS live,
          CASE WHEN b.state = 'paused' AND EXISTS (SELECT 1 FROM tasks_sessions s
            WHERE s.id = t.claimed_by_session AND s.status = 'ended') THEN 1 ELSE 0 END AS ended,
-         ${opts.evidence ? 't.verification_json' : 'NULL'} AS verification_json,
-         ${opts.evidence ? 't.notes_json' : 'NULL'} AS notes_json
-       FROM board b JOIN tasks_tasks t ON t.id = b.id
-       WHERE (? IS NULL OR b.state = ?)
-         AND (b.srank, b.prio, b.pos, b.created, b.id) > (?, ?, ?, ?, ?)
-       ORDER BY b.srank, b.prio, b.pos, b.created, b.id
-       LIMIT ?`,
+         CASE WHEN b.part = 'page' THEN t.verification_json END AS verification_json,
+         CASE WHEN b.part = 'page' THEN t.notes_json END AS notes_json
+       FROM picks b LEFT JOIN tasks_tasks t ON t.id = b.id
+         AND (b.part = 'page' OR (b.part = 'preview' AND b.state = 'paused'))
+       ORDER BY CASE WHEN b.part = 'count' THEN b.state END, b.srank, b.prio, b.pos, b.created, b.id`,
     )
-    .all(opts.state ?? null, opts.state ?? null, ...after5, opts.limit + 1)
-    .map(toPageRow);
-  return { rows: rows.slice(0, opts.limit), more: rows.length > opts.limit };
+    .all(
+      ...(scope?.state ? [scope.state] : []),
+      ...(scope
+        ? [
+            scope.state ?? null,
+            scope.state ?? null,
+            ...(scope.after ?? [-1, -1, -1, '', '']),
+            scope.limit + 1,
+          ]
+        : []),
+    );
+  const counts = result.filter((row) => row.part === 'count');
+  const open = stateCounts(counts);
+  const revision = scope
+    ? JSON.stringify([
+        scope.project,
+        scope.state,
+        counts
+          .filter((row) => !scope.state || row.state === scope.state)
+          .map(({ state, n, stamp }) => ({ state, n, stamp })),
+      ])
+    : '';
+  const ids = (state: ResumeStateClass) =>
+    result.filter((r) => r.part === 'preview' && r.state === state).map((r) => text(r, 'id'));
+  const rows = result.filter((r) => r.part === 'page').map(toPageRow);
+  const limit = scope?.limit ?? 0;
+  return {
+    open,
+    revision,
+    rows: rows.slice(0, limit),
+    more: rows.length > limit,
+    paused: result.filter((r) => r.part === 'preview' && r.state === 'paused').map(toPageRow),
+    ready: ids('ready'),
+    waitingOnOwner: ids('waiting-on-owner'),
+    waitingOn: waitingOnGroups(result.filter((r) => r.part === 'wait')),
+  };
 }
 
 /** Unfinished dependencies of the page's tasks: ids and statuses only. */
@@ -3778,11 +3787,6 @@ function parseVerification(json: string | null): TaskVerification | null {
   }
 }
 
-/** One prefix serves both the briefing and the board. No per-claim session reads. */
-function pausedPreview(db: DatabaseSync, now: string, count: number): PageRow[] {
-  return count ? readPage(db, now, { state: 'paused', limit: 20, evidence: false }).rows : [];
-}
-
 /** A lease can lapse while a worker is still running. */
 function expired(lease: string | null, now: string): boolean {
   if (!lease) return false;
@@ -4020,23 +4024,12 @@ async function readResumeBoardSnapshot(
   let now = claimClockNow();
   const project = readDeclaredProjectIdentity(projectRoot)?.projectId ?? projectRoot;
   function loadPage() {
-    // Keep counts, cursor validation and keyset rows on one SQLite snapshot.
-    // Release before any await, including reconciliation and external reads.
-    db.exec('SAVEPOINT resume_page');
-    try {
-      const { open, revision } = stateCounts(db, now, { project, state: options.state });
-      if (after && encodeCursor(after, revision) !== options.cursor) {
-        // @sync-invariant none:input-shape no continuation across different task orders
-        throw new ResumeCursorStaleError(options);
-      }
-      const result = readPage(db, now, { state: options.state, after, limit, evidence: true });
-      // One prefix supplies both summary.ready and the longer spawn list.
-      const ready = open.ready ? topIds(db, now, 'ready', 20) : [];
-      const paused = pausedPreview(db, now, open.paused);
-      return { ...result, open, revision, ready, paused };
-    } finally {
-      db.exec('RELEASE resume_page');
+    const result = readPage(db, now, { project, state: options.state, after, limit });
+    if (after && encodeCursor(after, result.revision) !== options.cursor) {
+      // @sync-invariant none:input-shape no continuation across different task orders
+      throw new ResumeCursorStaleError(options);
     }
+    return result;
   }
   let page = loadPage();
   let ids = page.rows.map((row) => row.id);
@@ -4158,16 +4151,7 @@ async function readResumeBoardSnapshot(
   );
   const [local, owner, projectHandoff, orphans, registered, unowned, { epics: epicRollups }] =
     await Promise.all([
-      summarize(
-        projectRoot,
-        db,
-        now,
-        page.open,
-        page.ready,
-        page.paused,
-        incomplete,
-        BOARD_HOLD_BYTES,
-      ),
+      summarize(projectRoot, db, now, page, incomplete, BOARD_HOLD_BYTES),
       guarded<ResumeOwnerItem[]>(
         warnings,
         'owner questions',

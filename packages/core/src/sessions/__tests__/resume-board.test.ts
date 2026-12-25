@@ -62,6 +62,7 @@ import { resolveDualScopeDbPath } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
+import { setClaimClock } from '../../store/task-claim.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
@@ -8100,6 +8101,74 @@ printf '%s' '${json}'
 });
 
 describe('cleo resume cold start past the briefing cap (T14919)', () => {
+  it.each([
+    'briefing',
+    'resume',
+  ])('T15806: %s classifies each open task once for counts and selections', async (command) => {
+    const db = getNativeTasksDb(root)!;
+    const prepare = db.prepare.bind(db);
+    let evaluations = 0;
+    db.function('probe_status', (status) => {
+      evaluations++;
+      return status;
+    });
+    // Count visits to the first CASE arm, excluding independent epic rollups.
+    vi.spyOn(db, 'prepare').mockImplementation((sql) =>
+      prepare(
+        /^WITH board AS/.test(sql)
+          ? sql.replace("WHEN t.status = 'proposed'", "WHEN probe_status(t.status) = 'proposed'")
+          : sql,
+      ),
+    );
+    const summary =
+      command === 'briefing'
+        ? await computeResumeSummary(root)
+        : (await computeResumeBoard(root, { limit: 2, prs: false, mbx: false, gitPage: false }))
+            .summary;
+    expect(summary.open.ready).toBe(FILLER + 1);
+    expect(summary.ready).toHaveLength(10);
+    expect(summary.respawn).toEqual(['T9002']);
+    expect(summary.waitingOnOwner).toEqual(['T9003']);
+    expect(evaluations).toBe(FILLER + 7);
+  });
+
+  it('T15806: rereads owner waits and claim expiry across pages and invocations', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T20000', { waitingOn: 'owner' });
+    const options = {
+      limit: 1,
+      state: 'waiting-on-owner' as const,
+      prs: false,
+      mbx: false,
+      gitPage: false,
+    };
+    try {
+      setClaimClock(() => Date.parse(FUTURE) - 1);
+      const first = await computeResumeBoard(root, options);
+      expect(first.summary.open).toMatchObject({ active: 1, paused: 1, 'waiting-on-owner': 2 });
+      expect(first.summary.waitingOnOwner).toEqual(['T20000', 'T9003']);
+      expect(first.summary.waitingOn.owner).toEqual({ count: 1, ids: ['T20000'] });
+      expect(first.tasks.items.map((item) => item.id)).toEqual(['T20000']);
+      const cursor = first.tasks.coverage.nextCursor;
+      if (!cursor) throw new Error('missing owner cursor');
+      setClaimClock(() => Date.parse(FUTURE));
+      const second = await computeResumeBoard(root, { ...options, cursor });
+      expect(second.tasks.items.map((item) => item.id)).toEqual(['T9003']);
+      expect(second.tasks.coverage.nextCursor).toBeNull();
+      expect(second.summary.open).toMatchObject({ active: 0, paused: 2 });
+      expect(second.summary.respawn).toEqual(['T9002']);
+      await accessor.updateTaskFields('T20000', { waitingOn: 'ci' });
+      const summary = await computeResumeSummary(root);
+      expect(summary.waitingOnOwner).toEqual(['T9003']);
+      expect(summary.waitingOn.ci).toEqual({ count: 1, ids: ['T20000'] });
+      await expect(computeResumeBoard(root, { ...options, cursor })).rejects.toMatchObject({
+        code: 'E_CURSOR_STALE',
+      });
+    } finally {
+      setClaimClock(null);
+    }
+  });
+
   it('counts and classifies every open task, uncapped', async () => {
     const summary = await computeResumeSummary(root);
     const openTotal = Object.values(summary.open).reduce((sum, n) => sum + n, 0);
