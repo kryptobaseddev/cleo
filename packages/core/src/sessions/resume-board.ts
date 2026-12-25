@@ -1084,6 +1084,7 @@ async function fitLeadDirectives<
   // What each attempt leaves out, worst first.
   const gaps = (board: Board) => [
     board.directives?.omitted?.others ?? 0,
+    'omittedSessionHolds' in board ? (board.omittedSessionHolds ?? 0) : 0,
     Number('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string'),
     Number(!board.recheckCursor),
     board.roots.filter((row) => row.withheld).length,
@@ -1128,12 +1129,18 @@ function withSessionHolds(
     const withHolds = {
       ...board,
       recentSessionHolds: holds,
-      ...(incomplete && { sessionHoldsIncomplete: page.next ?? recovery }),
+      ...(incomplete && {
+        sessionHoldsIncomplete: page.next ?? recovery,
+        ...(board.handoffState === 'current' && {
+          handoffState: 'partial' as const,
+          leadTransfer: { ...board.leadTransfer, next: 'Read sessionHoldsIncomplete first.' },
+        }),
+      }),
       ...(unscannedSessions && { unscannedSessions }),
       recheckCursor:
-        // The cursor covers the visible page and its boundary. Never imply
-        // that the reader has inspected the separately paged historical holds.
-        !unreadable && board.recheckCursor
+        // A change beyond a partial page could leave the visible boundary
+        // intact. Never reuse that page as proof of complete coverage.
+        !incomplete && board.recheckCursor
           ? 'lead.' +
             hash('sha256', JSON.stringify([board.recheckCursor, holds, nextCursor]), 'base64url')
           : null,
@@ -1166,18 +1173,46 @@ function withSessionHolds(
       const counted = { ...sources, prCheck: { ...board.prCheck, headsOmitted: true as const } };
       if (fits(counted)) return counted;
     }
+
+    // An oversized older page must not hide a newer instruction. Count only
+    // known rows here. unscannedSessions covers the separate history tail.
+    const partial = {
+      ...compactSources,
+      ...('openPrHeads' in compactSources &&
+        board.prCheck.state === 'live' && {
+          openPrHeads: undefined,
+          prCheck: { ...board.prCheck, headsOmitted: true as const },
+        }),
+      ...(board.handoffState === 'current' && {
+        handoffState: 'partial' as const,
+        leadTransfer: { ...board.leadTransfer, next: 'Read sessionHoldsIncomplete first.' },
+      }),
+      recheckCursor: null,
+      sessionHoldsIncomplete: recovery,
+      recentSessionHolds: [] as typeof holds,
+      omittedSessionHolds: holds.length,
+    };
+    for (const row of holds) {
+      partial.recentSessionHolds.push(row);
+      partial.omittedSessionHolds--;
+      if (!fits(partial)) {
+        partial.recentSessionHolds.pop();
+        partial.omittedSessionHolds++;
+      }
+    }
+    if (partial.recentSessionHolds.length) return partial;
   }
   // Never clip a blocker or displace a root to fit optional session history.
   const paged = {
     ...board,
     // The action is not current while a session's hold is out of sight.
-    ...(page?.holds.length &&
-      board.handoffState === 'current' && {
-        handoffState: 'partial' as const,
-        leadTransfer: { ...board.leadTransfer, next: 'Run recentSessionHolds first.' },
-      }),
+    ...(board.handoffState === 'current' && {
+      handoffState: 'partial' as const,
+      leadTransfer: { ...board.leadTransfer, next: 'Run recentSessionHolds first.' },
+    }),
     guidance: undefined,
     recentSessionHolds: recovery,
+    ...(page && { omittedSessionHolds: page.holds.length }),
     ...(page?.unscannedSessions && { unscannedSessions: page.unscannedSessions }),
     recheckCursor: null,
   };
@@ -2034,16 +2069,31 @@ async function rootHolds(notes: ReadonlyMap<string, readonly unknown[]>) {
 }
 
 /** What the session hold page adds to the lead view, and what it could not show. */
-function sessionHolds(page: SessionHoldPage | null) {
+function sessionHolds(page: SessionHoldPage | null, visibleOnBoard: boolean) {
   const read = 'cleo session board --lead --cursor holds.first';
   if (!page) return { holds: [], omitted: [{ section: 'sessions' as const, count: null, read }] };
-  const holds: LeadHoldSource[] = page.holds.flatMap(({ sessionId, endedAt, note }) =>
-    note ? [{ sessionId, at: endedAt, text: note }] : [],
+  let blockers = 0;
+  const holds: LeadHoldSource[] = page.holds.flatMap(
+    ({ sessionId, endedAt, note, blockers: items }) => {
+      const texts = new Set(note ? [note] : []);
+      for (const item of items ?? []) {
+        if (isSessionHold(item)) texts.add(item);
+        else blockers++;
+      }
+      return [...texts].map((text) => ({ sessionId, at: endedAt, text }));
+    },
   );
-  const blockers = page.holds.reduce((n, row) => n + (row.blockers?.length ?? 0), 0);
   const unreadable = page.holds.filter((row) => row.unreadable).length;
   const omitted: ResumeLeadOmission[] = [
-    ...(blockers ? [{ section: 'sessionBlockers' as const, count: blockers, read }] : []),
+    ...(blockers
+      ? [
+          {
+            section: 'sessionBlockers' as const,
+            count: blockers,
+            read: visibleOnBoard ? 'cleo session board --lead' : read,
+          },
+        ]
+      : []),
     ...(unreadable ? [{ section: 'sessions' as const, count: unreadable, read }] : []),
     ...(page.next
       ? [{ section: 'sessions' as const, count: page.unscannedSessions ?? null, read: page.next }]
@@ -2130,7 +2180,13 @@ async function leadResumeView(
         text,
       }),
     );
-  const fromSessions = sessionHolds(read.holds);
+  const fromSessions = sessionHolds(
+    read.holds,
+    'recentSessionHolds' in read.board &&
+      Array.isArray(read.board.recentSessionHolds) &&
+      !('omittedSessionHolds' in read.board),
+  );
+  const missingSessions = fromSessions.omitted.some((row) => row.section === 'sessions');
   const directives = roots.flatMap((id) => {
     const page = pages.get(id);
     if (!page || (id === continuation && !superseded)) return [];
@@ -2254,8 +2310,18 @@ async function leadResumeView(
   return fitLeadView({
     ...(notice && { notice }),
     savedNextAction: saved.savedNextAction,
-    status: handoff.success ? 'checked' : superseded ? 'superseded' : 'unconfirmed',
+    status: handoff.success
+      ? missingSessions
+        ? 'partial'
+        : 'checked'
+      : superseded
+        ? 'superseded'
+        : 'unconfirmed',
     ...(reason && { statusReason: reason }),
+    ...(handoff.success &&
+      missingSessions && {
+        statusReason: 'Session holds are incomplete. Run omitted[].read before acting.',
+      }),
     holds: [
       ...standing.filter((hold) => !hold.rule),
       ...taskHolds,
