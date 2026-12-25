@@ -1384,10 +1384,15 @@ export const sessionCommand = defineCommand({
           description:
             'The view `cleo resume` prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with --no-prs and --no-mbx.',
         },
+        cursor: {
+          type: 'string' as const,
+          description:
+            'Continue tasks with tasks.coverage.nextCursor, epic rollups with epics.coverage.nextCursor or jobs with coverage.nextCursor. With --workers pass recheckCursor or the cursor from finishedOmitted or reviewRetries. Review acknowledges an exact retry for this snapshot only. Exit remains unknown. Use --git-cursor for Git rows.',
+        },
         workers: {
           type: 'boolean' as const,
           description:
-            'Check active local Orca dispatches for this project. Use alone or with the worker recheck cursor. Inspect coverage before relying on an empty list.',
+            'Read active local Orca dispatches for this project separately from jobs. Check coverage. Only ten reported releases are shown. Older pages block recheck if any omitted release is within 24h or undated. Missing reports stay visible. Absent same-runtime retired attempts with no release are excluded.',
         },
         prs: {
           type: 'boolean' as const,
