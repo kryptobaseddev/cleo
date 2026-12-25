@@ -10,7 +10,7 @@
  * provider's real session-end event does it instead, through
  * `cleo hook session-end` ({@link sessionEndHook}; Claude Code `SessionEnd`).
  *
- * 1. When a goal workspace exists (`.opencode/goals/` at or above the project),
+ * 1. When {@link hasGoalWorkspace} finds a goal store or override,
  *    run the tick (`CLEO_GOAL_TICK_COMMAND`, else the installed CLEO Goal's
  *    `@cleocode/goal/tick` in this process (T15563), else `<bin> tick` with the
  *    bin resolved as `cleo-goal`, then its alias `ocg`) with the harness's
@@ -910,10 +910,8 @@ function stopDirectory(input: string, env: Readonly<Record<string, string | unde
 }
 
 /**
- * Whether `.opencode/goals/` exists at or above the Stop's project (the harness
- * project directory `CLAUDE_PROJECT_DIR`, else the payload's `cwd`, else the
- * process's), searching no higher than the repository: the first directory
- * holding `.git` or `.cleo`.
+ * Look for the canonical or legacy goal store from the Stop directory up to
+ * and including the first `.git` or `.cleo` root. The tick validates overrides.
  *
  * @param input - The Stop JSON.
  * @param env - Environment.
@@ -926,9 +924,11 @@ export function hasGoalWorkspace(
   let dir = stopDirectory(input, env);
   for (;;) {
     if (existsSync(join(dir, '.opencode', 'goals'))) return true;
-    // The repository root bounds the search (a monorepo keeps goals there): a stray
-    // `~/.opencode/goals` above it must not turn the tick on for every project below.
-    if (existsSync(join(dir, '.git')) || existsSync(join(dir, '.cleo'))) return false;
+    const cleo = join(dir, '.cleo');
+    if (existsSync(cleo)) {
+      return existsSync(join(cleo, 'goals')) || existsSync(join(cleo, 'goal-store.json'));
+    }
+    if (existsSync(join(dir, '.git'))) return false;
     const up = dirname(dir);
     if (up === dir) return false;
     dir = up;

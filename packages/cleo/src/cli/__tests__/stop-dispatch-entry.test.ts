@@ -1086,11 +1086,12 @@ describe('stopDispatch (T13796)', () => {
     expect(r.stdout).not.toContain('pwned');
   });
 
-  it('the actual Kimi Stop entry identifies its provider to the tick', async () => {
+  it.each(['.cleo', '.opencode'])('Kimi Stop ticks %s/goals with its provider', async (dir) => {
     const { runHookCli } = await import('../hook-entry.js');
-    mkdirSync(join(stateDir, '.opencode', 'goals'), { recursive: true });
+    mkdirSync(join(stateDir, dir, 'goals'), { recursive: true });
     const io = {
       env: {
+        CLEO_AGENT_ROLE: 'worker',
         CLEO_ASK_ENFORCE: 'off',
         CLEO_GOAL_TICK_COMMAND: `printf '{"decision":"block","reason":"%s"}' "$CLEO_HOOK_PROVIDER"`,
       },
@@ -1294,6 +1295,29 @@ describe('stopDispatch (T13796)', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('finds the canonical store or override from a package without crossing the project root', async () => {
+    mkdirSync(join(stateDir, '.cleo', 'goals'), { recursive: true });
+    const repo = join(stateDir, 'repo');
+    const cwd = join(repo, 'packages', 'app');
+    mkdirSync(cwd, { recursive: true });
+    const input = JSON.stringify({ cwd });
+    mkdirSync(join(repo, '.git'));
+    expect(hasGoalWorkspace(input, {})).toBe(false);
+    mkdirSync(join(repo, '.cleo'));
+    const env = { CLEO_AGENT_ROLE: 'worker', CLEO_ASK_ENFORCE: 'off' };
+    const codex = processStopDispatchDeps('codex', env);
+    vi.mocked(spawn).mockClear();
+    expect(codex.hasGoalWorkspace(input)).toBe(false);
+    expect(await stopDispatch(input, env, codex)).toEqual({ stdout: '' });
+    expect(spawn).not.toHaveBeenCalled();
+
+    writeFileSync(join(repo, '.cleo', 'goal-store.json'), JSON.stringify({ goalsDir: 'custom' }));
+    expect(codex.hasGoalWorkspace(input)).toBe(true);
+    rmSync(join(repo, '.cleo', 'goal-store.json'));
+    mkdirSync(join(repo, '.cleo', 'goals'));
+    expect(codex.hasGoalWorkspace(input)).toBe(true);
   });
 
   it('ticks the resolved CLEO Goal bin (cleo-goal, then ocg); no bin means no tick', async () => {
