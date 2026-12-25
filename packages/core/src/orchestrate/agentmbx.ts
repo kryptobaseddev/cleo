@@ -167,7 +167,11 @@ export interface MbxReleaseProof {
 /** Validate both fresh responses and proofs restored from interrupted ends. */
 export function isMbxReleaseProof(value: unknown): value is MbxReleaseProof {
   const proof = asRecord(value);
-  return isSeatEpoch(proof?.['seatEpoch']) && /^[a-f0-9]{64}$/.test(str(proof, 'generation'));
+  return (
+    isSeatEpoch(proof?.['seatEpoch']) &&
+    /^[a-f0-9]{64}$/.test(str(proof, 'generation')) &&
+    (proof?.['callerRequestId'] === undefined || proof['callerRequestId'] === true)
+  );
 }
 
 /** The adapter surface. */

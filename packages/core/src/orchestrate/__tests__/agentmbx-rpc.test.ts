@@ -695,7 +695,7 @@ describe('AgentMbxClient RPC transport', () => {
     };
     const { rpc, runner, call } = adapterFixture({ ok: true, data: receipt });
     rpc.capabilities = async () => ({
-      agentmbx: '0.5.110',
+      agentmbx: '0.5.111',
       rpc: [1],
       rpcRevision: 1,
       verbs: [...allVerbs],

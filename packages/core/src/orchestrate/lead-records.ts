@@ -504,10 +504,12 @@ export async function releaseLeadMailbox(
     );
     if (!found.ok) return keep(found.warning);
     if (found.value === 'pending') return keep('Mailbox release is pending.');
-    if (found.value === 'proven')
-      return holder.value
-        ? keep('A mailbox is held after the confirmed release.')
-        : { mailboxReleased: true };
+    if (found.value === 'proven') {
+      if (holder.value) return keep('A mailbox is held after the confirmed release.');
+      if (!saveAttempt(projectRoot, record, prior, { ...prior, confirmed: true }))
+        return keep('Lead record changed during mailbox cleanup.');
+      return { mailboxReleased: true };
+    }
     if (!holder.value) return keep('The mailbox is free without a confirmed release receipt.');
     if (found.value === 'missing' && prior.proof.callerRequestId) retryId = prior.receiptId;
   }
