@@ -744,13 +744,15 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
       });
     const board = await readResumeLead(root, false);
     expect(board.directives?.current.map((d) => d.text)).toEqual(forms);
-    // One routine end, ses_forms and the two legacy holds lie past the 50 scanned.
-    expect(board).toMatchObject({
-      unscannedSessions: 4,
-      sessionHoldsIncomplete: expect.stringMatching(/^cleo session board --lead --cursor holds\./),
-    });
-    const command = 'sessionHoldsIncomplete' in board ? board.sessionHoldsIncomplete : undefined;
-    const older = await readSessionHoldPage(root, command?.split(' ').at(-1));
+    const legacy = ['ses_legacy_b', 'ses_legacy_a'].map((sessionId) => ({
+      sessionId,
+      note: `HOLD: ${sessionId}`,
+    }));
+    expect(board).toMatchObject({ recentSessionHolds: legacy });
+    expect(board).not.toHaveProperty('unscannedSessions');
+    const first = await readSessionHoldPage(root);
+    expect(first?.unscannedSessions).toBe(4);
+    const older = await readSessionHoldPage(root, first?.nextCursor ?? '');
     expect(older?.holds.map((row) => row.sessionId)).toEqual([
       'ses_forms',
       'ses_legacy_b',
@@ -761,7 +763,7 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
       projectRoot: root,
       projectId: PROJECT,
     });
-    expect(hook.board).toMatchObject({ unscannedSessions: 4 });
+    expect(hook.board).toMatchObject({ recentSessionHolds: legacy });
   });
 
   it('adds nothing on a retry, even after the directive was retired', async () => {

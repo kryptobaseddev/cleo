@@ -746,9 +746,38 @@ export interface ResumeLeadHandoff {
   readonly receiptId: string;
   /** Full Git object ID recorded by both sources. */
   readonly revisionSha: string;
+  /**
+   * Ordered PR evidence at save time, never approval to act. Declared rows
+   * retain the author's order. A live listing is sorted by number and supplies
+   * no dispositions. One linked head alone already has its own fields above.
+   */
+  readonly savedPrQueue?: {
+    readonly source: 'declared' | 'listing';
+    readonly entries: readonly (readonly [
+      number: number,
+      head: string,
+      disposition: string | null,
+    ])[];
+  };
   readonly blockers: readonly string[];
   /** Project instruction verbatim, separate from the board navigation command. */
   readonly savedNextAction: string;
+}
+
+/**
+ * Exact pinned source for a verified checkpoint when repeating its saved queue
+ * would displace a root or session hold. In a successful handoff the rest of the
+ * note is in handoff.data. A withheld source permits historical evidence only.
+ */
+export interface ResumeLeadQueueRead {
+  /** Number of entries in the pinned queue, including the checkpoint target. */
+  count: number;
+  /** One-note page of the continuation root at its observed beforeNote. */
+  cli: string;
+  /** Complete listing in ascending PR number order, with no dispositions. */
+  listing?: Record<number, string>;
+  /** Unconfirmed text retained for review when another source was withheld. */
+  historical?: Pick<ResumeLeadHandoff, 'savedNextAction' | 'blockers'>;
 }
 
 /** Evidence for an open project task. No PR, lease or transfer is implied. */
@@ -790,6 +819,24 @@ export interface ResumeLeadHold {
   text: string;
 }
 
+/** One registered job in the lead resume (T15643). Every text is one bounded line; a cut one ends in `…`. */
+export interface ResumeLeadJob {
+  kind?: string;
+  owner?: string;
+  target?: string;
+  status: 'live' | 'gone' | 'unknown';
+  /** A live job stops at `status`. */
+  id?: string;
+  host?: string;
+  remoteId?: string;
+  needsRearm?: boolean;
+  /** Redacted. Never run it when `rearmBytes` is set. */
+  rearmCommand?: string;
+  /** UTF-8 bytes of the whole command, set when `rearmCommand` shows only its start. */
+  rearmBytes?: number;
+  holdReason?: string;
+}
+
 /** Something the lead resume left out, with the command that lists it (T15646). */
 export interface ResumeLeadOmission {
   section:
@@ -802,12 +849,15 @@ export interface ResumeLeadOmission {
     | 'retiredHolds'
     | 'tasks'
     | 'prHeads'
+    | 'savedPrQueue'
     | 'adoptedClaims'
     | 'releasedClaims'
     /** Blockers ended sessions recorded, which are not STOP or HOLD notes. */
     | 'sessionBlockers'
     /** Ended sessions not checked for a STOP or HOLD. */
-    | 'sessions';
+    | 'sessions'
+    /** Registered jobs. */
+    | 'jobs';
   /** How many; null when the source could not be read. */
   count: number | null;
   read: string;
@@ -832,11 +882,13 @@ export interface ResumeLeadView {
   /** The saved instruction, verbatim. */
   savedNextAction: string;
   /**
-   * `checked`: the saved evidence still matches. `superseded`: it is held or
-   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched.
-   * `partial`: it matches, but a STOP or HOLD did not fit and `omitted` names its read. See `statusReason`.
+   * `checked`: the saved evidence still matches. `partial`: read the omitted
+   * holds or blockers before acting. `superseded`: it is held or
+   * could not be matched, and newer notes follow the handoff on its own root. `unconfirmed`: it could not be matched. See `statusReason`.
    */
   status: 'checked' | 'partial' | 'superseded' | 'unconfirmed';
+  /** An unconfirmed or superseded action also has omitted holds or blockers. See `omitted`. */
+  partial?: true;
   /** Why the action is not `checked`, and how to check it. */
   statusReason?: string;
   /**
@@ -886,6 +938,8 @@ export interface ResumeLeadView {
     open?: number;
     /** The live queue against the saved one. */
     savedQueue?: 'unknown' | 'differs' | 'matches';
+    /** Ordered historical evidence from the saved action, never permission to act. */
+    savedPrQueue?: ResumeLeadHandoff['savedPrQueue'];
     heads?: { number: number; headRefOid: string }[];
   };
   /** The recorded lead. An observation, never the reader's authority. */
@@ -902,6 +956,14 @@ export interface ResumeLeadView {
     released: string[];
     failed: number;
   };
+  /**
+   * Jobs registered against a task or PR (T15643): gone, then unknown, then live. Rows go
+   * after holds, blockers, directives, tasks and a PR head list that fits whole. When that
+   * list does not fit, jobs go first and the heads they displace are counted in `omitted`,
+   * as are jobs without room.
+   * A `notice` withholds every re-arm command. Nothing here runs a command.
+   */
+  harnessJobs?: { items: ResumeLeadJob[]; cli: string };
   /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
   workers: { recorded: number | null; read: string };
   /** Everything that did not fit or was not checked. Absent when the view is whole. */
@@ -910,7 +972,10 @@ export interface ResumeLeadView {
   cursor: string | null;
   /** The longer reads: every root note, and the full board. */
   more: { lead: string; board: string };
-  /** Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to. */
+  /**
+   * Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to:
+   * 4096, 8192, or 8288 when only the count of jobs left out passes 8192.
+   */
   budget: { bytes: number; limitBytes: number };
 }
 
@@ -1123,11 +1188,76 @@ export interface ResumeProjectAnchors {
   source?: ResumeProjectAnchorResolution;
 }
 
+/** Compact durable recovery facts shown without expanding the normal board to its full checkpoint. */
+export interface ResumeLeadCheckpointRecovery {
+  /** Exact read for every saved field and per-section expansion commands. */
+  read: 'cleo session board --lead --crash-checkpoint';
+  /**
+   * Current saved intent, absent when only the automatic seed has run. When the
+   * lead board already shows it, `shownAt` points there instead of repeating it.
+   */
+  intent:
+    | { savedNextAction: string; blockers: string[] }
+    | { shownAt: '/handoff/data' | '/roots' }
+    | null;
+  /** First three saved entries in each section. */
+  tasks: string[];
+  prs: number[];
+  workers: string[];
+  jobs: string[];
+  mail: { id: string; from: string; subject: string }[];
+  openPrHeads: { number: number; headRefOid: string }[];
+  /** Number of saved entries before this preview's three-item cap. */
+  available: {
+    tasks: number;
+    prs: number;
+    workers: number;
+    jobs: number;
+    mail: number;
+    openPrHeads: number;
+  };
+  /** Entries omitted when the durable snapshot was fitted to its byte budget. */
+  omitted: {
+    tasks: number;
+    /** How many of the omitted `tasks` the lead itself claimed. */
+    ownTasks?: number;
+    prs: number;
+    workers: number;
+    jobs: number;
+    mail: number;
+    openPrHeads: number;
+  };
+}
+
+/** Last-checkpoint timing shown on resume surfaces; it never grants lead authority. */
+export interface ResumeLeadCheckpointAge {
+  /** ISO time of the last local checkpoint. */
+  at: string;
+  /** Whole minutes since the local checkpoint. */
+  minutes: number;
+  /** Human-readable checkpoint age. */
+  text: string;
+  /** Freshness label; age alone never establishes holder liveness. */
+  freshness: 'fresh' | 'aging' | 'stale';
+  /** ISO time of the last successful external-fact refresh. */
+  externalAt: string | null;
+  /** Whole minutes since the external-fact refresh. */
+  externalMinutes: number | null;
+  /** Human-readable external-fact age. */
+  externalText: string | null;
+  /** Seat transfer that made the current holder, when one happened. */
+  transfer?: { from: string; to: string; reason: 'session-ended' | 'process-dead'; at: string };
+  /** Bounded saved intent and recovery-item preview; only its read when the board has no room. */
+  recovery: ResumeLeadCheckpointRecovery | Pick<ResumeLeadCheckpointRecovery, 'read'>;
+}
+
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
  * default: whole-store counts and the work to pick up, no PR reads.
  */
 export interface ResumeSummary {
+  /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */
+  leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */
   registeredJobs?: SessionRegisteredJobs;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
@@ -1224,6 +1354,25 @@ export interface CompactResumeBudgetFit extends Omit<ResumeBudgetFit, 'board'> {
   };
 }
 
+/** Targeted registrations, gone first then newest first within each group. Commands are inert operator guidance. */
+export interface ResumeHarnessJobs {
+  /** An unreadable registry cannot establish that there is no work to recover. */
+  available: boolean;
+  /** Complete rows only. A held job never includes a re-arm command. */
+  items: Array<
+    Pick<SessionBackgroundJobStatus, 'id' | 'kind' | 'owner' | 'target' | 'remoteId' | 'host'> & {
+      status: 'live' | 'gone' | 'unknown';
+      needsRearm: boolean;
+      rearmCommand?: string;
+      holdReason?: string;
+    }
+  >;
+  /** Number of rows outside the view's byte budget. */
+  omitted: number;
+  /** Fetch all registrations, including omitted rows. */
+  cli: string;
+}
+
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
   /** When it was computed. */
@@ -1250,6 +1399,8 @@ export interface ResumeBoard {
   };
   /** Whole-board counts. */
   summary: ResumeSummary;
+  /** Jobs explicitly registered against a PR or task. */
+  harnessJobs?: ResumeHarnessJobs;
   /** First page only. A missing probe never implies an empty inbox or a vacant lead seat. */
   mail?: {
     /** Project member work, with separate private counts when available. */

@@ -47,6 +47,13 @@ const continuationNote = z.object({
         revisionSha: revision,
         receiptId: receipt,
         ...actionFields,
+        savedPrQueue: z
+          .object({
+            source: z.enum(['declared', 'listing']),
+            entries: z.array(z.tuple([number, revision, nonblank.nullable()])).min(1),
+          })
+          .strict()
+          .optional(),
       })
       .strict(),
     z
@@ -61,7 +68,14 @@ const continuationNote = z.object({
   ]),
 });
 const queueNote = z.object({
-  openPRs: z.array(z.object({ number, head: revision, receiptId: receipt.optional() })),
+  openPRs: z.array(
+    z.object({
+      number,
+      head: revision,
+      receiptId: receipt.optional(),
+      disposition: nonblank.optional().catch(undefined),
+    }),
+  ),
 });
 
 // Only whole JSON notes, optionally prefixed by the stamp from tasks.update.
@@ -73,6 +87,23 @@ function noteValue(note?: string): unknown {
   } catch {
     return null;
   }
+}
+
+/** Parse a complete typed lead checkpoint note without reading or changing project state. */
+export function parseLeadCheckpointNote(note: string) {
+  const parsed = continuationNote.safeParse(noteValue(note));
+  return parsed.success ? parsed.data : null;
+}
+
+/**
+ * Mark a typed checkpoint note whose author could not be verified as the project lead
+ * (T15649). The mark sits beside the handoff, so every reader still parses the note.
+ *
+ * @param note - A note from {@link linkedCheckpointNote}.
+ * @returns The same note with `unverified: true`.
+ */
+export function markUnverified(note: string): string {
+  return JSON.stringify({ ...JSON.parse(note), unverified: true });
 }
 
 /**
@@ -177,16 +208,15 @@ async function linkedSource(
   notes: ReadonlyMap<string, string>,
   pr: number,
   manifest: string,
-  refuse?: (reason: string) => never,
+  refuse?: (reason: string, fix?: string) => never,
   receipts?: readonly TaskPrLink[],
   mergedReceiptId?: string,
 ) {
   const ids = [...notes.keys()].filter((id) => id !== continuation);
   if (!ids.length) return refuse?.('No separate open root is declared.');
   const { latestPrLinks } = await import('../tasks/pr-link.js');
-  const links = (receipts ?? (await latestPrLinks(projectRoot, ids))).filter(
-    (row) => row.prNumber === pr,
-  );
+  const rows = receipts ?? (await latestPrLinks(projectRoot, ids));
+  const links = rows.filter((row) => row.prNumber === pr);
   const [latest] = links;
   if (!latest) {
     // Only a rejected write needs this diagnostic. Never authorize from a child
@@ -195,10 +225,15 @@ async function linkedSource(
     const other = (await latestPrLinks(projectRoot, undefined, 100)).find(
       (row) => row.prNumber === pr,
     );
+    const open = rows.flatMap((row) =>
+      row.state === 'OPEN' ? `#${row.prNumber} on ${row.taskId}` : [],
+    );
     return refuse(
-      other
+      (other
         ? `The link on ${other.taskId} is outside the eligible roots. A child task or continuation cannot supply the queue receipt.`
-        : 'No receipt for this PR on an eligible root.',
+        : 'No receipt for this PR on an eligible root.') +
+        ` Open linked PRs: ${open.join(', ') || 'none'}.`,
+      `Run cleo review link ${pr} --task ${ids.length === 1 ? ids[0] : `<${ids.join('|')}>`}, or pass --checkpoint-pr with an open linked PR.`,
     );
   }
   if (links.length !== 1)
@@ -229,18 +264,20 @@ async function linkedSource(
   )
     return refuse?.(`The receipt on ${link.taskId} has an invalid head, identifier or CI state.`);
 
-  let declaredQueue = false;
+  let declaredQueue: z.infer<typeof queueNote>['openPRs'] | undefined;
   // A declared queue, including an empty one, has veto power. A stale or
   // ambiguous snapshot cannot be replaced with the first matching PR.
   for (const id of ids) {
     const value = noteValue(notes.get(id));
     if (!value || typeof value !== 'object' || !('openPRs' in value)) continue;
-    declaredQueue = true;
     if (id !== link.taskId)
       return refuse?.(`The queue is on ${id} but the link is on ${link.taskId}.`);
     const queue = queueNote.safeParse(value);
     if (!queue.success) return refuse?.(`The saved queue on ${id} is malformed.`);
-    const rows = queue.data.openPRs.filter((row) => row.number === pr);
+    declaredQueue = queue.data.openPRs;
+    if (new Set(declaredQueue.map((row) => row.number)).size !== declaredQueue.length)
+      return refuse?.(`The saved queue on ${id} has duplicate PR numbers and is ambiguous.`);
+    const rows = declaredQueue.filter((row) => row.number === pr);
     const [row] = rows;
     if (
       !row ||
@@ -264,6 +301,8 @@ async function linkedSource(
         link.id,
         revisionSha,
         link.ciState,
+        // Preserve existing checkpoint digests byte-for-byte when absent.
+        ...(action.savedPrQueue ? [JSON.stringify(action.savedPrQueue)] : []),
       ]),
     ciState: link.ciState,
     declaredQueue,
@@ -360,7 +399,7 @@ export async function linkedCheckpointNote(
     'checkpointPr' | 'checkpointTask' | 'notes' | 'checkpointBlockers'
   >,
   rootNotes: Readonly<Record<string, number>>,
-  refuse?: (reason: string) => never,
+  refuse?: (reason: string, fix?: string) => never,
 ) {
   const parsed = z
     .object({
@@ -390,7 +429,8 @@ export async function linkedCheckpointNote(
     const source = await taskSource(projectRoot, continuation, notes, checkpointTask, manifest);
     if (!source) return;
     const action = { ...source.identity, blockers, savedNextAction };
-    return encodeCheckpoint(action, source.digest(action), rootNotes);
+    const roots = [...notes.keys()].filter((id) => id !== continuation);
+    return boundedCheckpoint(encodeCheckpoint(action, source.digest(action), rootNotes), roots);
   }
   if (!checkpointPr) return;
   const source = await linkedSource(
@@ -404,7 +444,26 @@ export async function linkedCheckpointNote(
   if (!source) return;
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
   const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
-  const queueDigest = source.digest(leadHandoff);
+  // The order of the tuples is significant. Only a declared row can supply
+  // a disposition. Do not copy arbitrary PR text or infer priority from prose.
+  const encode = (queue: ResumeLeadHandoff['savedPrQueue'], live?: LiveHeads) => {
+    const action = queue ? { ...leadHandoff, savedPrQueue: queue } : leadHandoff;
+    const digest = source.digest(action);
+    return encodeCheckpoint(action, digest, rootNotes, live && headsDigest(digest, live));
+  };
+  if (source.declaredQueue) {
+    const rows = source.declaredQueue;
+    // A single bare head is already recorded by prNumber and revisionSha.
+    if (rows.length > 1 || rows[0]?.disposition) {
+      const packed = encode({
+        source: 'declared',
+        entries: rows.map(({ number, head, disposition }) => [number, head, disposition ?? null]),
+      });
+      // Declared dispositions are part of the instruction. Never downgrade
+      // them silently to a heads-only checksum.
+      return boundedCheckpoint(packed, [source.identity.sourceTaskIds[1]]);
+    }
+  }
   // Old OPEN links can outlive a merge. Never reconstruct a queue from them.
   // An explicit queue keeps its existing veto and costs no additional read.
   if (!source.declaredQueue) {
@@ -416,22 +475,67 @@ export async function linkedCheckpointNote(
         )
       )
         return refuse?.('The linked revision is no longer open. Refresh the PR link.');
-      const complete = encodeCheckpoint(
-        leadHandoff,
-        queueDigest,
-        rootNotes,
-        headsDigest(queueDigest, live),
-      );
-      if (complete) return complete;
+      if (live.nodes.length > 1) {
+        const packed = encode(
+          {
+            source: 'listing',
+            entries: live.nodes.map(({ number, headRefOid }) => [number, headRefOid, null]),
+          },
+          live,
+        );
+        if (checkpointBytes(packed) <= MAX_CHECKPOINT_NOTE_BYTES) return packed;
+      }
+      const complete = encode(undefined, live);
+      if (checkpointBytes(complete) <= MAX_CHECKPOINT_NOTE_BYTES) return complete;
     }
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
-  return (
-    encodeCheckpoint(leadHandoff, queueDigest, rootNotes) ??
-    refuse?.(
-      `The checkpoint for ${source.identity.sourceTaskIds[1]} exceeds the 8192-byte limit. Shorten the note or blockers.`,
-    )
+  return boundedCheckpoint(encode(undefined), [source.identity.sourceTaskIds[1]]);
+}
+
+// The lead board shares one copy of the action between the note and the handoff,
+// so the note is charged once. The rest of its 8 KB stays free for the other
+// roots, the holds and the cursor.
+const MAX_CHECKPOINT_NOTE_BYTES = 5120;
+
+/** The JSON bytes the stored note takes, with the UTC stamp tasks.update puts before it. */
+function checkpointBytes(note: string) {
+  return Buffer.byteLength(JSON.stringify(note)) + 'YYYY-MM-DD HH:MM:SS UTC: '.length;
+}
+
+/** Refuse an oversized checkpoint by its size, never as a failed binding (T15702). */
+function boundedCheckpoint(note: string, roots: readonly string[]) {
+  const bytes = checkpointBytes(note);
+  if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return note;
+  // This is our own encoded wrapper. Measure the escaped contributions,
+  // including multibyte characters, only on the rejection path.
+  const { savedNextAction, blockers, savedPrQueue } = JSON.parse(note)
+    .leadHandoff as ResumeLeadHandoff;
+  const weight = (value: unknown) => Buffer.byteLength(JSON.stringify(JSON.stringify(value)));
+  const notes = weight(savedNextAction);
+  const holds = weight(blockers);
+  const queue = savedPrQueue ? weight(savedPrQueue) : 0;
+  const field = queue > Math.max(notes, holds) ? 'openPRs' : holds > notes ? 'blockers' : 'notes';
+  // @sync-invariant none:input-shape Refuse before appending a checkpoint.
+  throw new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `The checkpoint is ${bytes} bytes and the limit is ${MAX_CHECKPOINT_NOTE_BYTES}. Nothing was saved.`,
+    {
+      codeName: 'E_CHECKPOINT_TOO_LARGE',
+      // Holds stay in the typed note, where every board read shows them.
+      fix:
+        field === 'openPRs'
+          ? `Check openPRs[].disposition and the declared queue size on ${roots[0]}. Keep every hold. Shortening --note alone cannot reduce the saved queue.`
+          : field === 'blockers'
+            ? 'Keep every hold in --blocker. Shorten repeated explanations, preserving the condition for lifting each hold.'
+            : `Run cleo update ${roots.length === 1 ? roots[0] : `<${roots.join('|')}>`} --note "<full context>" first. Then save a short checkpoint: --note names the next action, that task ID and the UTC time of its note, with one --blocker for every hold.`,
+      details: {
+        field,
+        bytes,
+        limitBytes: MAX_CHECKPOINT_NOTE_BYTES,
+      },
+    },
   );
 }
 
@@ -441,9 +545,7 @@ function encodeCheckpoint(
   rootNotes: Readonly<Record<string, number>>,
   headsDigest?: string,
 ) {
-  const note = JSON.stringify({ leadHandoff, queueDigest, headsDigest, rootNotes });
-  // Bound writes independently of the reader's optional lossless projection.
-  return Buffer.byteLength(JSON.stringify([note, leadHandoff])) <= 8192 ? note : undefined;
+  return JSON.stringify({ leadHandoff, queueDigest, headsDigest, rootNotes });
 }
 
 /** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */
@@ -553,6 +655,7 @@ async function readCheckpointSource(
     ? other.data.openPRs.filter((pr) => pr.number === saved.prNumber)
     : [];
   if (
+    saved.savedPrQueue ||
     lead !== continuation ||
     queue === lead ||
     matches.length !== 1 ||

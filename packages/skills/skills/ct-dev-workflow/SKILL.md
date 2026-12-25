@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.26.0
+version: 3.27.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.26.0
+  version: 3.27.0
   tier: core
   install: harness
   covers:
@@ -708,7 +708,8 @@ session (T13913): ending there deleted the terminal binding every turn. Claude C
 hook (`cleo hook session-end`, always installed) runs `cleo session end --quiet` detached, waited for
 at most 20 s. When that end is refused or not confirmed it exits 2 and warns `E_SESSION_NOT_ENDED` with the failed step
 and its fix, which Claude Code shows the user (T15648). Codex has no session-end event, so its sessions end explicitly. The goal runtime goes first, only when
-`.opencode/goals/` exists. The tick reads Stop JSON on stdin and writes JSON on stdout.
+`.cleo/goals/`, `.opencode/goals/` or `.cleo/goal-store.json` exists at or above the Stop directory, inside the project and
+below the home directory (`~/.cleo` is never a project). The tick runs in the directory that holds the store. It reads Stop JSON on stdin and writes JSON on stdout.
 `CLEO_GOAL_TICK_COMMAND` overrides `cleo-goal tick` (alias `ocg tick`). The dispatcher sets
 `CLEO_HOOK_PROVIDER` and `CLEO_GOAL_TICK_DEADLINE_MS` (epoch ms) on the child. At the deadline
 (`CLEO_GOAL_TICK_TIMEOUT_MS`, default 30 s, maximum 60 s), it sends the group SIGTERM and

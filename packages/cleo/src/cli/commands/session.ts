@@ -512,6 +512,7 @@ const boardCommand = defineCommand({
         ...(args.jobs === true && { jobs: true }),
         ...(args.workers === true && { workers: true }),
         ...(args.lead === true && { lead: true }),
+        ...(args['crash-checkpoint'] === true && { crashCheckpoint: true }),
         ...(args.resume === true && { resume: true }),
         ...(args.compact === true &&
           (args.jobs === true ||
@@ -655,19 +656,30 @@ const jobAddCommand = defineCommand({
   meta: {
     name: 'add',
     description:
-      'Register a background job (loop, watcher, worker) this session started, so cleo session resume lists it once its process is gone',
+      'Register a job. Supply a target to show its status and re-arm command on cleo resume.',
   },
   args: {
     command: { type: 'string', description: 'The command that runs the job', required: true },
     purpose: { type: 'string', description: 'Why the job runs', required: true },
     restart: {
       type: 'string',
-      description: 'How to restart it after it died (a command or an instruction)',
+      description: 'Re-arm command or instructions for manual review. Never executed by resume.',
       required: true,
     },
+    kind: { type: 'string', description: 'background, watcher, worker (e.g. Orca) or remote' },
+    owner: {
+      type: 'string',
+      description: 'Responsible agent (defaults to the registering session)',
+    },
+    target: { type: 'string', description: 'Task (T123) or PR (#123) for a tracked job' },
+    'remote-id': {
+      type: 'string',
+      description: 'External worker or run id. Required for remote jobs.',
+    },
+    host: { type: 'string', description: 'Execution host. Other hosts have unknown liveness.' },
     pid: {
       type: 'string',
-      description: 'Process id of the job; without it the job is reported gone only after a reboot',
+      description: 'Local process id. Remote jobs are never probed locally.',
     },
   },
   async run({ args }) {
@@ -687,6 +699,11 @@ const jobAddCommand = defineCommand({
       command: String(args.command),
       purpose: String(args.purpose),
       restartHint: String(args.restart),
+      kind: args.kind,
+      owner: args.owner,
+      target: args.target,
+      remoteId: args['remote-id'],
+      host: args.host,
       ...(args.pid !== undefined ? { pid: Number(args.pid) } : {}),
       sessionId,
     });
@@ -1380,6 +1397,11 @@ export const sessionCommand = defineCommand({
           type: 'boolean' as const,
           description:
             'Use --lead first to check the incumbent, notes, holds and queue. No transfer. Add --compact to share checkpoint text, --prs for live PR heads, --no-mbx offline. Retain the result and repeat the same flags with --cursor <refreshCursor> for a replacement on change, or --cursor <recheckCursor> to reject changes.',
+        },
+        'crash-checkpoint': {
+          type: 'boolean' as const,
+          description:
+            'With --lead alone, read the full bounded durable crash checkpoint, its recovery items and exact expansion commands. Add --cursor previous for the last checkpoint of the lead it replaced, --cursor tasks for every claimed task, or --cursor workers for every worker record.',
         },
       },
     }),

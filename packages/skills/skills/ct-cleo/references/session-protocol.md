@@ -33,21 +33,29 @@ ct complete T005               # Complete task
 ct start T006                  # Start next task
 ```
 
-### BACKGROUND JOBS (loops, watchers, workers)
+### Background jobs
 
-A deploy loop, cron watcher or Orca worker you start outside CLEO dies at a
-reboot and leaves no record. Register each one with the session, so
-`cleo session resume` lists it once its process is gone (`goneBackgroundJobs`,
-each with its restart hint):
+Register external work against a task or PR to show it in `cleo resume`.
+Use the real local PID when available. Keep secrets out of commands.
 
 ```bash
-cleo session job add --command "./deploy-loop.sh" --purpose "staging deploys" --restart "nohup ./deploy-loop.sh &" --pid 4242
-cleo session job list --gone       # what to restart now
+cleo session job add --kind watcher --owner lead --target '#42' --command './watch 42' --purpose 'Watch PR checks' --restart './watch 42' --pid 4242
+cleo session job add --kind remote --host lab --remote-id run-7 --owner lead --target T321 --command './submit' --purpose 'Run checks' --restart './submit'
+cleo session job list --gone       # includes jobs on hold
 cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-registered
 ```
 
-Without `--pid` a job is reported gone only after a reboot. The registry is
-`.cleo/background-jobs.json`, machine-local and never committed.
+Use `--kind worker` with an Orca dispatch ID in `--remote-id`, or
+`--kind background` for a loop. The owner defaults to the registering
+session. The machine-local registry lives in `.cleo/background-jobs.json`.
+
+Check `harnessJobs.items` for the target, owner, status and re-arm command.
+A local exit, reused PID or reboot marks the job gone. A missing start
+identity, remote job or different host gives unknown status. Check those
+jobs with their owner. Resume never executes the command. It withholds
+commands for held jobs. The typed handoff view lists gone, unknown,
+then live jobs in the room its notes and tasks leave. `rearmBytes` marks a cut
+command. For it, or for omitted jobs, run `cleo session job list`.
 
 ### Standing directives
 
@@ -69,9 +77,16 @@ STOP or HOLD is out of sight, `handoffState` (or `status` in `cleo resume`) is n
 `checked` but `partial`, and there is no cursor. A `STOP` or `HOLD`
 line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
 
-A hold from a session that ended before directives existed is found by a scan of the newest
-50 ended sessions. When more exist, the lead board gives their count (`unscannedSessions`)
-and the command that reads on (`sessionHoldsIncomplete`).
+To find holds that predate the directive ledger, the lead board walks a partial index of
+ended sessions, newest first. Each batch starts after the previous end time and session ID.
+It checks handoffs and debriefs, skips harmless matches and already recorded instructions,
+and stops after 51 unresolved matches or the end of the index. It can show up to 50.
+Follow `sessionHoldsIncomplete` before acting. `unscannedSessions` counts older sessions
+with handoff data beyond the page boundary. Some may contain no hold.
+
+Memory use for the walk stays bounded to a batch plus the results. Source reads can grow
+linearly with the number of candidates. The T15726 review measured 43 ms for 5,000 false
+positives on its local fixture. A missing or incompatible index prevents cursor reuse.
 
 ### STOP (nothing required)
 
