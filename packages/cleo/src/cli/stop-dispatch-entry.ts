@@ -411,16 +411,18 @@ async function goalBlock(
       !saved &&
       instructions.includes('Do not start new substantive work') &&
       fits(render([], true));
+    // Without a saved copy the reply is the only record. Only Codex clips long replies.
+    if (provider !== 'codex') return blockAnswer(render(holds, saved || wrapUp), provider);
     const base = render([], wrapUp);
     let room = MAX_REASON_CHARS - base.length;
-    let remaining = provider === 'codex' ? CODEX_REASON_TOKENS - tokens(base) : Infinity;
+    let remaining = CODEX_REASON_TOKENS - tokens(base);
     // An oversized line must not crowd out later, shorter instructions.
     const priority = holds
       .map((line, index) => ({ line, index }))
       .sort((a, b) => a.line.length - b.line.length);
     const kept = priority.filter(({ line }) => {
       if (line.length + 1 > room) return false;
-      const cost = provider === 'codex' ? tokens(line + '\n') : 0;
+      const cost = tokens(line + '\n');
       if (cost > remaining) return false;
       room -= line.length + 1;
       remaining -= cost;

@@ -392,8 +392,15 @@ describe('long goal continuations (T15711)', () => {
     readFullGoal(reason, original);
   });
 
-  it('keeps the wrap-up ahead of other text when the recovery write fails', async () => {
-    const run = realTick({ passed: 131, turns: 23, note: 'STOP. '.padEnd(3600, 'x') });
+  it.each([
+    { kind: 'STOP', size: 3600 },
+    { kind: 'HOLD', size: 6000 },
+  ])('keeps the wrap-up and protects a $size-character $kind when the recovery write fails', async ({
+    kind,
+    size,
+  }) => {
+    const note = (kind + '. ').padEnd(size, 'x');
+    const run = realTick({ passed: 131, turns: 23, note });
     const wrap = JSON.parse(run.stdout).reason.split('\n')[1];
     expect(wrap).toContain('Do not start new substantive work');
     const file = join(stateDir, 'blocked');
@@ -406,6 +413,14 @@ describe('long goal continuations (T15711)', () => {
         provider === 'kimi' ? reply.hookSpecificOutput.permissionDecisionReason : reply.reason;
       expect(reason).toContain('could not be saved');
       expect(reason.split('\n')).toContain(wrap);
+      if (provider === 'codex') {
+        expect(reason).toContain('Omitted STOP/HOLD lines: 1.');
+        expect(reason).not.toContain('x'.repeat(100));
+        expect(reason.length).toBeLessThanOrEqual(MAX_REASON_CHARS);
+      } else {
+        expect(reason.split('\n')).toContain(`Last progress (turn 22): ${note}`);
+        expect(reason).not.toContain('Omitted STOP/HOLD lines');
+      }
       expect(reason).toContain('  STOP. Fix the build.');
       expect(reason).toContain('STOP. No release.');
       expect(reason).not.toContain('Full goal text:');
