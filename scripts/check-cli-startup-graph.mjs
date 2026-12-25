@@ -153,6 +153,9 @@ const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
  *   (T15077): reading one validates each gate, which must not load zod.
  * @property {boolean} [seedLeadHandoff] - Run in a project of its own whose continuation
  *   root holds a typed lead handoff (T15646).
+ * @property {boolean} [seedBackgroundJobs] - Run in a project of its own whose
+ *   `.cleo/background-jobs.json` holds a pre-reboot job so `briefing` exercises
+ *   the dynamic `background-jobs.js` path (T15779).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -341,6 +344,18 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     maxModules: 780,
+    maxRssMb: 260,
+  },
+  {
+    // T15779: briefing with `.cleo/background-jobs.json` present loads the
+    // background-jobs module dynamically and reports died-with-host jobs.
+    name: 'briefing-with-jobs',
+    args: ['briefing', '--field', '/data/diedJobs/0/state'],
+    needsProject: true,
+    seedBackgroundJobs: true,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 790,
     maxRssMb: 260,
   },
   {
@@ -997,6 +1012,42 @@ function seedGateTasks(sandbox, project, count) {
 }
 
 /**
+ * Seed a pre-reboot background job in `.cleo/background-jobs.json` so Gate 39
+ * measures `cleo briefing` with the background-jobs module loaded (T15779).
+ *
+ * @param {string} project - Sandbox project directory (already initialised).
+ */
+function seedBackgroundJobs(project) {
+  writeFileSync(
+    join(project, '.cleo', 'background-jobs.json'),
+    `${JSON.stringify(
+      {
+        jobs: [
+          {
+            id: 'job_b1c402fc',
+            kind: 'watcher',
+            owner: 'probe-lead',
+            target: '#42',
+            command: './scripts/watch-pr.sh 42',
+            purpose: 'waiting on PR #42 merge checks',
+            restartHint: './scripts/watch-pr.sh 42',
+            pid: 99999,
+            pidStart: 'probe-start',
+            sessionId: 'ses_probe_prior',
+            registeredAt: '2020-01-01T00:00:00.000Z',
+            bootAt: '2020-01-01T00:00:00.000Z',
+            bootId: 'probe-prior-boot-uuid',
+            heartbeatAt: '2020-01-01T00:00:00.000Z',
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+}
+
+/**
  * Give a sandbox project a continuation root with a typed lead handoff (T15646),
  * then settle its store.
  *
@@ -1325,6 +1376,9 @@ export function main({
       } else if (probe.seedLeadHandoff) {
         probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
         seedLeadHandoff(sandbox, probeProject);
+      } else if (probe.seedBackgroundJobs) {
+        probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
+        seedBackgroundJobs(probeProject);
       } else if (probe.seedGateTasks) {
         // T15077: the gate probes share one seeded project.
         if (gateProject === '') {

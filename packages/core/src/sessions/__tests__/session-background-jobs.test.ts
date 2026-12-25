@@ -436,20 +436,58 @@ describe('background job registry (T14923)', () => {
     ]);
   });
 
-  it('T15779 AC2: stale heartbeat reads died-with-host with last known purpose, never running', async () => {
+  it('T15779 AC2: non-heartbeating live job stays running past TTL and never triggers rearm', async () => {
     const startMs = Date.parse('2026-12-25T15:50:00.000Z');
     const base: BackgroundJobProbe = {
       ...probe(new Set([5555]), BOOT),
       bootId: () => 'boot-same',
       nowMs: () => startMs,
+      uptimeMs: () => 10_000,
     };
     const job = await registerBackgroundJob(
+      root,
+      {
+        kind: 'watcher',
+        target: '#42',
+        command: './watch 42',
+        purpose: 'Watch PR checks',
+        restartHint: './watch 42',
+        pid: 5555,
+        sessionId: 'ses_lead',
+      },
+      base,
+    );
+
+    // 10 minutes later (past default 5 min TTL): never heartbeated, no TTL, PID still live.
+    const laterProbe: BackgroundJobProbe = {
+      ...base,
+      nowMs: () => startMs + DEFAULT_JOB_HEARTBEAT_STALE_MS * 2,
+      uptimeMs: () => 10_000 + DEFAULT_JOB_HEARTBEAT_STALE_MS * 2,
+    };
+    expect(await listBackgroundJobs(root, laterProbe)).toMatchObject([
+      { id: job.id, state: 'running', goneReason: null },
+    ]);
+    expect(await listGoneBackgroundJobs(root, laterProbe)).toEqual([]);
+    expect(await listDiedBackgroundJobs(root, laterProbe)).toEqual([]);
+  });
+
+  it('T15779 AC2: verified-alive pid outranks stale heartbeat; dead or unverifiable opt-in job reads died-with-host', async () => {
+    const startMs = Date.parse('2026-12-25T15:50:00.000Z');
+    const alive = new Set([5555]);
+    const base: BackgroundJobProbe = {
+      ...probe(alive, BOOT),
+      bootId: () => 'boot-same',
+      nowMs: () => startMs,
+      uptimeMs: () => 10_000,
+    };
+    const withPid = await registerBackgroundJob(
       root,
       {
         command: './deploy-loop.sh',
         purpose: 'deploy loop for staging',
         restartHint: 'nohup ./deploy-loop.sh &',
         pid: 5555,
+        heartbeatTtlMs: DEFAULT_JOB_HEARTBEAT_STALE_MS,
         sessionId: 'ses_old',
       },
       base,
@@ -460,32 +498,52 @@ describe('background job registry (T14923)', () => {
         command: './helper.sh',
         purpose: 'waiting on deploy smoke',
         restartHint: './helper.sh',
+        heartbeatTtlMs: DEFAULT_JOB_HEARTBEAT_STALE_MS,
         sessionId: 'ses_old',
       },
       base,
     );
+    const explicitBeat = await registerBackgroundJob(
+      root,
+      {
+        command: './watcher.sh',
+        purpose: 'initial',
+        restartHint: './watcher.sh',
+        sessionId: 'ses_old',
+      },
+      base,
+    );
+    await heartbeatBackgroundJob(
+      root,
+      explicitBeat.id,
+      { purpose: 'waiting on PR #100' },
+      { ...base, nowMs: () => startMs + 1000, uptimeMs: () => 11_000 },
+    );
 
-    // Still within default staleness window -> running (with pid) / unknown (no pid).
+    // Still within staleness window -> running (live pid) / unknown (no pid).
     const freshProbe: BackgroundJobProbe = {
       ...base,
       nowMs: () => startMs + DEFAULT_JOB_HEARTBEAT_STALE_MS - 1000,
+      uptimeMs: () => 10_000 + DEFAULT_JOB_HEARTBEAT_STALE_MS - 1000,
     };
     expect((await listBackgroundJobs(root, freshProbe)).map((j) => [j.id, j.state])).toEqual([
-      [job.id, 'running'],
+      [withPid.id, 'running'],
       [noPid.id, 'unknown'],
+      [explicitBeat.id, 'unknown'],
     ]);
 
-    // Past staleness window without heartbeat -> both read died-with-host, never running.
+    // Past staleness window: verified-alive PID stays running; unverifiable opt-in jobs read died-with-host.
     const staleProbe: BackgroundJobProbe = {
       ...base,
-      nowMs: () => startMs + DEFAULT_JOB_HEARTBEAT_STALE_MS + 1000,
+      nowMs: () => startMs + DEFAULT_JOB_HEARTBEAT_STALE_MS + 5000,
+      uptimeMs: () => 10_000 + DEFAULT_JOB_HEARTBEAT_STALE_MS + 5000,
     };
     expect(await listBackgroundJobs(root, staleProbe)).toMatchObject([
       {
-        id: job.id,
+        id: withPid.id,
         purpose: 'deploy loop for staging',
-        state: 'died-with-host',
-        goneReason: 'stale-heartbeat',
+        state: 'running',
+        goneReason: null,
       },
       {
         id: noPid.id,
@@ -493,10 +551,74 @@ describe('background job registry (T14923)', () => {
         state: 'died-with-host',
         goneReason: 'stale-heartbeat',
       },
+      {
+        id: explicitBeat.id,
+        purpose: 'waiting on PR #100',
+        state: 'died-with-host',
+        goneReason: 'stale-heartbeat',
+      },
+    ]);
+
+    // Once the PID is dead, the stale opt-in job reads died-with-host (never running).
+    alive.delete(5555);
+    expect(await listBackgroundJobs(root, staleProbe)).toMatchObject([
+      {
+        id: withPid.id,
+        purpose: 'deploy loop for staging',
+        state: 'died-with-host',
+        goneReason: 'stale-heartbeat',
+      },
+      { id: noPid.id, state: 'died-with-host', goneReason: 'stale-heartbeat' },
+      { id: explicitBeat.id, state: 'died-with-host', goneReason: 'stale-heartbeat' },
     ]);
 
     // Held jobs stay excluded from died-job restart recovery.
     await holdBackgroundJob(root, noPid.id, 'Paused during migration');
-    expect((await listDiedBackgroundJobs(root, staleProbe)).map((j) => j.id)).toEqual([job.id]);
+    expect((await listDiedBackgroundJobs(root, staleProbe)).map((j) => j.id)).toEqual([
+      withPid.id,
+      explicitBeat.id,
+    ]);
+  });
+
+  it('T15779 AC2: forward wall-clock jump does not falsely mark heartbeat-stamped job died-with-host', async () => {
+    const startMs = Date.parse('2026-12-25T15:50:00.000Z');
+    const base: BackgroundJobProbe = {
+      ...probe(new Set(), BOOT),
+      bootId: () => 'boot-same',
+      nowMs: () => startMs,
+      uptimeMs: () => 10_000,
+    };
+    const job = await registerBackgroundJob(
+      root,
+      {
+        command: './helper.sh',
+        purpose: 'waiting on CI',
+        restartHint: './helper.sh',
+        heartbeatTtlMs: 60_000,
+        sessionId: 'ses_lead',
+      },
+      base,
+    );
+
+    // Wall clock jumps +15 minutes forward, while monotonic uptime only moves +10s.
+    const clockJumpProbe: BackgroundJobProbe = {
+      ...base,
+      nowMs: () => startMs + 15 * 60_000,
+      uptimeMs: () => 20_000,
+    };
+    expect(await listBackgroundJobs(root, clockJumpProbe)).toMatchObject([
+      { id: job.id, state: 'unknown', goneReason: null },
+    ]);
+    expect(await listDiedBackgroundJobs(root, clockJumpProbe)).toEqual([]);
+
+    // Once monotonic uptime actually elapses past the 60s TTL, it reads died-with-host.
+    const trulyStaleProbe: BackgroundJobProbe = {
+      ...base,
+      nowMs: () => startMs + 15 * 60_000,
+      uptimeMs: () => 75_000,
+    };
+    expect(await listBackgroundJobs(root, trulyStaleProbe)).toMatchObject([
+      { id: job.id, state: 'died-with-host', goneReason: 'stale-heartbeat' },
+    ]);
   });
 });

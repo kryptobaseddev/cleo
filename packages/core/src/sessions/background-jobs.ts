@@ -54,8 +54,10 @@ const SAME_BOOT_TOLERANCE_MS = 120_000;
 
 /**
  * Default heartbeat staleness threshold (5 minutes, matching
- * `ORPHAN_HARNESS_GRACE_MS`, T15779). A local job whose last recorded heartbeat
- * is older than this window reads `died-with-host`, never `running`.
+ * `ORPHAN_HARNESS_GRACE_MS`, T15779). Applies only to jobs that opted into
+ * heartbeat tracking (registered with `heartbeatTtlMs` or heartbeated at least
+ * once) whose PID is dead or unverifiable on the same boot; a verified-alive
+ * local PID with a matching `pidStart` always outranks a stale heartbeat.
  */
 export const DEFAULT_JOB_HEARTBEAT_STALE_MS = 5 * 60_000;
 
@@ -144,8 +146,10 @@ export interface BackgroundJobProbe {
   bootAtMs(): number;
   /** Kernel host boot session UUID, or null when unavailable (T15779). */
   bootId?(): string | null;
-  /** Current wall-clock time, epoch ms, for heartbeat staleness checks (T15779). */
+  /** Current wall-clock time, epoch ms (T15779). */
   nowMs?(): number;
+  /** Monotonic host uptime, ms, immune to wall-clock jumps (T15779). */
+  uptimeMs?(): number;
 }
 
 /** On-disk shape of the registry. */
@@ -205,6 +209,9 @@ export const hostBackgroundJobProbe: BackgroundJobProbe = {
   },
   nowMs() {
     return Date.now();
+  },
+  uptimeMs() {
+    return Math.round(uptime() * 1000);
   },
 };
 
@@ -294,6 +301,13 @@ async function readRegistry(path: string): Promise<BackgroundJobsFile> {
           (typeof job.bootId !== 'string' || !job.bootId.trim())) ||
         (job.heartbeatAt !== undefined &&
           (typeof job.heartbeatAt !== 'string' || !Number.isFinite(Date.parse(job.heartbeatAt)))) ||
+        (job.heartbeatUptimeMs !== undefined &&
+          job.heartbeatUptimeMs !== null &&
+          (typeof job.heartbeatUptimeMs !== 'number' ||
+            !Number.isFinite(job.heartbeatUptimeMs) ||
+            job.heartbeatUptimeMs < 0)) ||
+        (job.heartbeatCount !== undefined &&
+          (!Number.isInteger(job.heartbeatCount) || job.heartbeatCount < 0)) ||
         (job.heartbeatTtlMs !== undefined && !validHeartbeatTtlMs(job.heartbeatTtlMs)) ||
         (job.kind !== undefined && !isJobKind(job.kind)) ||
         (job.target !== undefined && !JOB_TARGET.test(job.target)) ||
@@ -399,6 +413,7 @@ export async function registerBackgroundJob(
     bootAt: new Date(probe.bootAtMs()).toISOString(),
     bootId: local ? (probe.bootId?.() ?? null) : null,
     heartbeatAt: nowIso,
+    heartbeatUptimeMs: local ? (probe.uptimeMs?.() ?? null) : null,
     ...(input.heartbeatTtlMs !== undefined ? { heartbeatTtlMs: input.heartbeatTtlMs } : {}),
     ...(input.server !== undefined ? { server: input.server } : {}),
   };
@@ -471,6 +486,8 @@ export async function heartbeatBackgroundJob(
         ...(nextBootId !== undefined ? { bootId: nextBootId } : {}),
         bootAt: nextBootAt,
         heartbeatAt: nowIso,
+        heartbeatUptimeMs: local ? (probe.uptimeMs?.() ?? job.heartbeatUptimeMs ?? null) : null,
+        heartbeatCount: (job.heartbeatCount ?? 0) + 1,
       };
     },
     probe,
@@ -485,12 +502,50 @@ export async function heartbeatBackgroundJob(
 }
 
 /**
+ * Whether a job has opted into heartbeat staleness checking and its heartbeat
+ * has elapsed past its TTL on the current boot (T15779).
+ *
+ * Opt-in when the job was registered with `heartbeatTtlMs`, has recorded at
+ * least one explicit heartbeat (`heartbeatCount > 0`), or carries a stored
+ * `heartbeatAt` distinct from `registeredAt`. Prefers monotonic host uptime
+ * (`heartbeatUptimeMs` vs `probe.uptimeMs()`) so forward wall-clock jumps
+ * never cause false positives, falling back to wall clock only when monotonic
+ * uptime is unavailable.
+ */
+function isHeartbeatStale(job: SessionBackgroundJob, probe: BackgroundJobProbe): boolean {
+  const optedIn =
+    job.heartbeatTtlMs !== undefined ||
+    (typeof job.heartbeatCount === 'number' && job.heartbeatCount > 0) ||
+    (typeof job.heartbeatAt === 'string' && job.heartbeatAt !== job.registeredAt);
+  if (!optedIn) return false;
+  const staleAfterMs = job.heartbeatTtlMs ?? DEFAULT_JOB_HEARTBEAT_STALE_MS;
+  const currentUptimeMs = probe.uptimeMs?.();
+  if (
+    typeof job.heartbeatUptimeMs === 'number' &&
+    Number.isFinite(job.heartbeatUptimeMs) &&
+    typeof currentUptimeMs === 'number' &&
+    Number.isFinite(currentUptimeMs) &&
+    currentUptimeMs >= job.heartbeatUptimeMs
+  ) {
+    return currentUptimeMs - job.heartbeatUptimeMs > staleAfterMs;
+  }
+  if (typeof job.heartbeatAt !== 'string') return false;
+  const heartbeatMs = Date.parse(job.heartbeatAt);
+  if (!Number.isFinite(heartbeatMs)) return false;
+  const nowMs = probe.nowMs?.() ?? Date.now();
+  return nowMs - heartbeatMs > staleAfterMs;
+}
+
+/**
  * Probe one job's state.
  *
  * @remarks Remote liveness stays unknown even after a local reboot. A local
- * job whose host boot id (or boot time) changed or whose heartbeat is stale
- * reads `'died-with-host'` with its last known purpose, never `'running'`
- * (T15779).
+ * job whose host boot id (or boot time) changed reads `'died-with-host'`
+ * (`'reboot'`). On the same boot, a verified-alive local PID with a matching
+ * `pidStart` outranks a stale heartbeat and stays `'running'`; when the PID is
+ * dead, reused, or unverifiable, an opt-in stale heartbeat reads
+ * `'died-with-host'` (`'stale-heartbeat'`) with its last known purpose, never
+ * `'running'` (T15779).
  * @param job - A registered job.
  * @param probe - Host probe.
  * @returns The job with its state, and whether its script lives in a non-durable path (T14996).
@@ -529,24 +584,39 @@ export function probeBackgroundJob(
   }
   // T15059: a supervised server its supervisor stopped is gone, even while the supervisor exits.
   if (job.server?.stoppedAt) return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
-  // T15779: a stale heartbeat proves the job died with the host even if its PID was reused or absent.
-  if (typeof job.heartbeatAt === 'string') {
-    const heartbeatMs = Date.parse(job.heartbeatAt);
-    const nowMs = probe.nowMs?.() ?? Date.now();
-    const staleAfterMs = job.heartbeatTtlMs ?? DEFAULT_JOB_HEARTBEAT_STALE_MS;
-    if (Number.isFinite(heartbeatMs) && nowMs - heartbeatMs > staleAfterMs) {
-      return { ...job, state: 'died-with-host', goneReason: 'stale-heartbeat', nonDurable };
+
+  // Same boot: verify local PID liveness and start identity FIRST so a live
+  // matching process always outranks a stale heartbeat and never triggers a
+  // duplicate restart (T15779).
+  let pidOutcome: 'exited' | 'pid-reused' | 'unverified' = 'unverified';
+  if (job.pid !== null) {
+    const alive = probe.isAlive(job.pid);
+    if (alive === false) {
+      pidOutcome = 'exited';
+    } else if (alive === true && job.pidStart) {
+      const start = probe.startedAt?.(job.pid);
+      if (start) {
+        if (start === job.pidStart) {
+          return { ...job, state: 'running', goneReason: null, nonDurable };
+        }
+        pidOutcome = 'pid-reused';
+      }
     }
   }
-  if (job.pid === null) return unverified;
-  const alive = probe.isAlive(job.pid);
-  if (alive === false) return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
-  if (!alive || !job.pidStart) return unverified;
-  const start = probe.startedAt?.(job.pid);
-  if (!start) return unverified;
-  return start === job.pidStart
-    ? { ...job, state: 'running', goneReason: null, nonDurable }
-    : { ...job, state: 'gone', goneReason: 'pid-reused', nonDurable };
+
+  // T15779: when the boot is unchanged and the PID is dead, reused, or
+  // unverifiable, an opt-in stale heartbeat classifies the job died-with-host.
+  if (isHeartbeatStale(job, probe)) {
+    return { ...job, state: 'died-with-host', goneReason: 'stale-heartbeat', nonDurable };
+  }
+
+  if (pidOutcome === 'exited') {
+    return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
+  }
+  if (pidOutcome === 'pid-reused') {
+    return { ...job, state: 'gone', goneReason: 'pid-reused', nonDurable };
+  }
+  return unverified;
 }
 
 /**

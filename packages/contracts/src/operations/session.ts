@@ -846,8 +846,21 @@ export interface SessionBackgroundJob {
    */
   heartbeatAt?: string;
   /**
+   * Monotonic host uptime in milliseconds when the last heartbeat (or registration)
+   * was recorded (T15779). Used to detect heartbeat staleness without false positives
+   * from forward wall-clock jumps. `null` for remote jobs or platforms without uptime.
+   */
+  heartbeatUptimeMs?: number | null;
+  /**
+   * Number of explicit heartbeats recorded via `heartbeatBackgroundJob` after
+   * registration (T15779). Heartbeat staleness is opt-in: active when `heartbeatTtlMs`
+   * is set or at least one explicit heartbeat has been recorded.
+   */
+  heartbeatCount?: number;
+  /**
    * Optional per-job heartbeat staleness window in milliseconds (T15779).
-   * When absent, the registry default (`DEFAULT_JOB_HEARTBEAT_STALE_MS`) applies.
+   * Passing this opts the job into heartbeat staleness checks (default 5 min once
+   * opted in via `heartbeatTtlMs` or an explicit heartbeat).
    */
   heartbeatTtlMs?: number;
   /** Set for a server started under supervision by `cleo run --class server` (T15059). */
@@ -913,8 +926,9 @@ export interface SessionSupervisedServer {
 export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   /**
    * Probed job state.
-   * - `running`: matching local process identity on the same boot with a fresh heartbeat.
-   * - `died-with-host`: host rebooted (`bootId` / `bootAt` changed) or heartbeat went stale (T15779).
+   * - `running`: matching local process identity (`pid` + `pidStart`) on the same boot.
+   * - `died-with-host`: host rebooted (`bootId` / `bootAt` changed), or an opt-in
+   *   heartbeat went stale while the PID is dead or unverifiable on the same boot (T15779).
    * - `gone`: local process exited, was stopped by its supervisor, or its PID was reused on the same boot.
    * - `unknown`: remote job or local job whose liveness cannot be verified.
    */

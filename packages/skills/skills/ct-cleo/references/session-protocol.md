@@ -52,16 +52,26 @@ session. Each local registration records its owner session, purpose, pid,
 host boot id (`bootId`) and heartbeat (`heartbeatAt`). The machine-local
 registry lives in `.cleo/background-jobs.json`.
 
+Heartbeat staleness is opt-in: a job registered with `--heartbeat-ttl <ms>`
+or updated with `cleo session job heartbeat <id>` enters staleness tracking
+(default 5-minute TTL; heartbeat every 1–2 minutes, or at less than half of
+`--heartbeat-ttl`, using monotonic host uptime so forward wall-clock jumps
+never false-alarm). Watchers that never pass `--heartbeat-ttl` or call
+`heartbeat` rely on `bootId` and PID verification and never age out after
+5 minutes. On the same boot, a verified-alive local PID with a matching
+`pidStart` always outranks a stale heartbeat and stays `running`.
+
 Check `harnessJobs.items` for the target, owner, status and re-arm command.
-A host reboot (changed `bootId` or boot time) or a stale heartbeat marks a
-local job `died-with-host` with its last known purpose — never `running` —
-and the first `cleo briefing` after an unclean stop lists unheld
-`died-with-host` jobs in `diedJobs` with their `restartCommand`. A local
-exit or reused PID on the same boot marks the job `gone`. A missing start
-identity, remote job or different host gives `unknown` status. Check those
-jobs with their owner. Resume and briefing never execute restart commands
-and withhold them for held jobs. The typed handoff view lists died-with-host,
-gone, unknown, then live jobs in the room its notes and tasks leave.
+A host reboot (changed `bootId` or boot time) or an opt-in stale heartbeat
+when the PID is dead or unverifiable marks a local job `died-with-host`
+with its last known purpose — never `running` — and the first `cleo briefing`
+after an unclean stop lists unheld `died-with-host` jobs in `diedJobs` with
+their `restartCommand`. A local exit or reused PID on the same boot (with no
+stale opt-in heartbeat) marks the job `gone`. A missing start identity,
+remote job or different host gives `unknown` status. Check those jobs with
+their owner. Resume and briefing never execute restart commands and withhold
+them for held jobs. The typed handoff view lists died-with-host, gone,
+unknown, then live jobs in the room its notes and tasks leave.
 `rearmBytes` marks a cut command. For it, or for omitted jobs, run
 `cleo session job list`.
 

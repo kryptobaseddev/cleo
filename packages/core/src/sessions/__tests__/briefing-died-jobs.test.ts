@@ -128,9 +128,12 @@ describe('computeBriefing died background jobs (T15779 AC3)', () => {
       { ...preRebootProbe, nowMs: () => Date.parse('2020-01-01T00:12:00.000Z') },
     );
 
-    // Same boot, stale heartbeat (older than 5 min default).
+    // Same boot, opt-in stale heartbeat with unverifiable PID (older than 5 min default).
     const staleProbe = {
-      ...hostBackgroundJobProbe,
+      isAlive: hostBackgroundJobProbe.isAlive,
+      startedAt: hostBackgroundJobProbe.startedAt,
+      bootAtMs: hostBackgroundJobProbe.bootAtMs,
+      bootId: hostBackgroundJobProbe.bootId,
       nowMs: () => Date.now() - 15 * 60_000,
     };
     const stale = await registerBackgroundJob(
@@ -139,8 +142,21 @@ describe('computeBriefing died background jobs (T15779 AC3)', () => {
         command: './scripts/deploy-loop.sh',
         purpose: 'deploy loop for staging',
         restartHint: 'nohup ./scripts/deploy-loop.sh &',
-        pid: process.pid,
+        heartbeatTtlMs: 60_000,
         sessionId: 'ses_crashed_lead',
+      },
+      staleProbe,
+    );
+
+    // Non-heartbeating live job registered 15 minutes ago: must stay running and never appear in diedJobs.
+    await registerBackgroundJob(
+      root,
+      {
+        command: 'node long-running-watcher.mjs',
+        purpose: 'live non-heartbeating watcher',
+        restartHint: 'node long-running-watcher.mjs',
+        pid: process.pid,
+        sessionId: 'ses_current',
       },
       staleProbe,
     );
@@ -191,7 +207,7 @@ describe('computeBriefing died background jobs (T15779 AC3)', () => {
         id: stale.id,
         sessionId: 'ses_crashed_lead',
         purpose: 'deploy loop for staging',
-        pid: process.pid,
+        pid: null,
         state: 'died-with-host',
         goneReason: 'stale-heartbeat',
         restartCommand: 'nohup ./scripts/deploy-loop.sh &',
