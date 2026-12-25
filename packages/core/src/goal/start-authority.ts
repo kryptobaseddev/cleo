@@ -16,7 +16,13 @@ import { isOwnerSessionMark } from '../security/owner-override-auth.js';
 import { isSpawnedWorkerSession, spawnHandleTaskId } from '../sessions/retire-worker-session.js';
 import { resolveTerminalKeys } from '../sessions/terminal-identity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { getSession, getSessionOwnerAuth, resolveBoundSession } from '../store/session-store.js';
+import {
+  getSession,
+  getSessionOwnerAuth,
+  isChildSession,
+  isImplicitSession,
+  resolveBoundSession,
+} from '../store/session-store.js';
 
 /** The recorded standing of a session that may start a goal. */
 export type GoalStartAuthority = Pick<GoalStartProvenance, 'actor' | 'onBehalfOf' | 'delegation'>;
@@ -31,7 +37,7 @@ export type GoalStartDecision =
     }
   | {
       readonly allowed: false;
-      readonly reason: 'worker' | 'unbound' | 'adopted' | 'unknown';
+      readonly reason: 'worker' | 'unbound' | 'adopted' | 'implicit' | 'unknown';
       readonly sessionId: string | null;
       readonly taskId: string | null;
       readonly harnessSessionId: string | null;
@@ -145,11 +151,20 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
   // An agent that only adopted a human's tab has none of that session's standing.
   if (bound.adopted) return { allowed: false, reason: 'adopted', ...refused };
 
+  // T15649: any process in the harness may have made CLEO start it, so it proves no role.
+  if (isImplicitSession(session)) return { allowed: false, reason: 'implicit', ...refused };
+
   const authority = await recordedAuthority(projectRoot, session);
   if (authority) return { allowed: true, authority, harnessSessionId };
-  if (isSpawnedWorkerSession(session) || session.parentSessionId)
-    return { allowed: false, reason: 'worker', ...refused };
-  if (role === 'lead' || role === 'orchestrator')
+  const { harnessDoubt, isLeadSession } = await import('../sessions/lead-checkpoint.js');
+  const child = isChildSession(session);
+  // A declared role is inherited by every child process, so it counts only in a harness no
+  // other live session shares.
+  if (
+    (role === 'lead' || role === 'orchestrator') &&
+    !child &&
+    !(await harnessDoubt(projectRoot, session))
+  )
     return {
       allowed: true,
       harnessSessionId,
@@ -159,5 +174,15 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
         delegation: { kind: 'agent-role', epicId: null },
       },
     };
-  return { allowed: false, reason: 'unknown', ...refused };
+  if (await isLeadSession(projectRoot, session))
+    return {
+      allowed: true,
+      harnessSessionId,
+      authority: {
+        actor: { sessionId: session.id, role: 'lead' },
+        onBehalfOf: OWNER,
+        delegation: { kind: 'project-lead', epicId: null },
+      },
+    };
+  return { allowed: false, reason: child ? 'worker' : 'unknown', ...refused };
 }

@@ -27,6 +27,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
+import type { PreparedLeadCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -441,6 +442,7 @@ export async function updateTask(
 
   await requireActiveSession('tasks.update', cwd);
 
+  let durableCheckpoint: PreparedLeadCheckpoint | null = null;
   // Only an explicit flag replaces or retires a saved lead handoff (T15639).
   let handoff: UpdateTaskResult['handoff'];
   const history = task.notes ?? [];
@@ -504,6 +506,12 @@ export async function updateTask(
       );
     }
     notes[0] = action;
+    const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+    const prepared = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
+    if (prepared === 'unverified') {
+      const { markUnverified } = await import('../sessions/resume-lead.js');
+      notes[0] = markUnverified(action);
+    } else durableCheckpoint = prepared;
     options = {
       ...options,
       expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
@@ -1011,6 +1019,11 @@ export async function updateTask(
           );
 
     await tx.upsertSingleTask(written);
+
+    if (durableCheckpoint) {
+      const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+      await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint);
+    }
 
     // T13474: every gate profile change is audited in the same write.
     if (gateProfileOf(current) !== gateProfileOf(written)) {

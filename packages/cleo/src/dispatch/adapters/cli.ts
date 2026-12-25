@@ -344,10 +344,11 @@ export async function lookupCliSession(
 /**
  * Session heartbeat for the CLI (T12502 · T12540 · T14546). After a bound
  * session's mutation succeeds: refresh its `lastActivity` (at most once a
- * minute) and renew every claim lease it holds in the current project — one
- * best-effort beat, never a second write per command. Before a bound session's
- * read: renew only a lease whose time is half gone, so a worker that waited on
- * CI or a review round reads its claim as live.
+ * minute), renew every claim lease it holds in the current project, and refresh
+ * a lead's crash checkpoint — one best-effort beat, never a second write per
+ * command for ordinary workers. Before a bound session's read: renew only a
+ * lease whose time is half gone, so a worker that waited on CI or a review
+ * round reads its claim as live.
  *
  * @param req - The mutation that just succeeded, or the read about to run.
  * @param sessionId - The bound session that made it.

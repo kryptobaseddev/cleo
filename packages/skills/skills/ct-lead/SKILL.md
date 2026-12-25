@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.17.0
+  version: 1.18.0
   tier: core
   install: harness
   covers:
@@ -44,6 +44,22 @@ follow its `fix`. Pass `rearm` and any `unchecked` mailbox on to your successor.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
+Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
+reports its age and `checkpointAge.recovery` previews saved intent, work and mail.
+Use `cleo session board --lead --crash-checkpoint` for every saved item and exact
+expansion commands. Age is not death proof, and the snapshot never authorizes takeover.
+Only the verified project lead (the `board --lead` incumbent) writes the checkpoint. An epic
+lead never does, whatever `CLEO_AGENT_ROLE` says. It passes to the next lead once the holder's
+session ended or its process is proven dead: `transfer` records from, to, reason and time,
+and `--crash-checkpoint --cursor previous` reads the old holder's last checkpoint. A live
+or unproven holder keeps the seat. A checkpoint note is always saved on its task; one from
+an unverified author carries `unverified: true` and warns `W_LEAD_SEAT_UNVERIFIED`. A session
+started inside another live session's harness is its child, so an Agent-tool worker is never the lead.
+A session CLEO started implicitly never takes the seat or starts a goal: start your own with
+`cleo session start --agent <lead>`. Each refusal names the commands that work. The checkpoint keeps
+room for your own claims, PRs and workers first; `omitted` counts the rest and `expansion`
+names a read for it that changes nothing (`--cursor tasks`, `--cursor workers`).
+`dirty: true` means a later change is not saved yet; the next turn end saves it.
 
 Orca lead admission records the verified owner terminal and guarded shell PID
 before releasing the first turn. The shell must be Orca's reported process or

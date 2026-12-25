@@ -911,6 +911,9 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
         env: { PATH: '/usr/bin:/bin' },
       });
     expect(settings.hooks.SessionStart[0].hooks[0].command).toContain('CLEO_AGENT_ROLE=lead');
+    expect(settings.hooks.Stop[0].hooks[0].command).toMatch(
+      /^CLEO_AGENT_ROLE=lead '.*\/cleo' hook stop --provider claude-code --refresh-lead-checkpoint .*&$/,
+    );
     run('SessionStart');
     expect(existsSync(mcpFile)).toBe(false);
     expect(existsSync(spawnDir)).toBe(true);
