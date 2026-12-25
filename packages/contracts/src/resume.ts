@@ -1185,6 +1185,8 @@ export interface ResumeLeadCheckpointRecovery {
   /** Entries omitted when the durable snapshot was fitted to its byte budget. */
   omitted: {
     tasks: number;
+    /** How many of the omitted `tasks` the lead itself claimed. */
+    ownTasks?: number;
     prs: number;
     workers: number;
     jobs: number;

@@ -21,6 +21,7 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
 const crashRead = vi.hoisted(() => vi.fn());
+const itemsRead = vi.hoisted(() => vi.fn());
 const leadResume = vi.hoisted(() => vi.fn());
 const activeWorkers = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/adapters/orca-execution', () => ({
@@ -43,6 +44,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
 
 vi.mock('@cleocode/core/sessions/lead-checkpoint.js', () => ({
   readLeadCrashCheckpoint: crashRead,
+  readLeadCheckpointItems: itemsRead,
 }));
 
 import { SessionHandler } from '../session.js';
@@ -311,6 +313,14 @@ describe('session.board is a read-only project query (T15277)', () => {
       );
       await handler.query('board', { ...params, cursor: 'previous' });
       expect(crashRead).toHaveBeenLastCalledWith('/local-project', expect.any(Number), true);
+      for (const section of ['tasks', 'workers']) {
+        itemsRead.mockResolvedValueOnce({ section, total: 0, items: [] });
+        expect(await handler.query('board', { ...params, cursor: section })).toMatchObject({
+          success: true,
+          data: { section },
+        });
+        expect(itemsRead).toHaveBeenLastCalledWith('/local-project', section);
+      }
       expect((await handler.query('board', { ...params, cursor: 'other' })).success).toBe(false);
       expect(leadRead).not.toHaveBeenCalled();
       expect((await handler.query('board', { crashCheckpoint: true })).success).toBe(false);

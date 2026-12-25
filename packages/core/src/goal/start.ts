@@ -45,6 +45,16 @@ function refuseUndelegated(
       },
     );
   }
+  if (refused.reason === 'implicit')
+    // @sync-invariant none:local-only no runtime or synced state is touched
+    return engineError(
+      'E_GOAL_NOT_DELEGATED',
+      `CLEO started session ${refused.sessionId} by itself for a command run outside any session, so it may not start a goal.`,
+      {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: `Run 'cleo session end', then 'cleo session start --agent <your agent name>', then 'cleo goal start ${slug}'`,
+      },
+    );
   // @sync-invariant none:local-only no runtime or synced state is touched
   return engineError(
     'E_GOAL_NOT_DELEGATED',
