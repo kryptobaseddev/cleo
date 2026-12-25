@@ -342,21 +342,29 @@ export async function reqReplace(
     const existing = (task.acceptance ?? []) as AcceptanceItem[];
     const rows = await tx.getAcRows(taskId);
     const named = existing.findIndex((item) => typeof item === 'object' && item.req === reqId);
-    const index = assign
-      ? [...rows]
-          .sort((a, b) => a.ordinal - b.ordinal)
-          .findIndex((r) => String(r.ordinal) === ordinal)
-      : named;
-    if (assign) {
-      const target = existing[index];
-      if (
-        typeof target !== 'object' ||
-        target.req?.trim() ||
-        named >= 0 ||
-        existing.some(
+    const ordered = [...rows].sort((a, b) => a.ordinal - b.ordinal);
+    const legacy = ordinal
+      ? existing.findIndex(
           (item) => typeof item === 'object' && item.req?.toUpperCase() === `AC${ordinal}`,
         )
-      ) {
+      : -1;
+    const position = ordered[legacy]?.ordinal;
+    if (legacy >= 0 && String(position) !== ordinal && !(gate.req === selector && named >= 0)) {
+      const item = existing[legacy];
+      const name = typeof item === 'object' ? item.req : selector;
+      // @sync-invariant none:input-shape an ordinal cannot silently retarget a different legacy gate
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `Ambiguous ${selector} on ${taskId}: legacy REQ-ID "${name}" at AC${position} or criterion ${ordinal} (AC${ordinal})`,
+        {
+          fix: `For the legacy gate use selector ${name} and repeat "req":"${name}". For AC${ordinal} use its own REQ-ID. If unnamed, resolve the legacy name collision first, then use AC${ordinal} with a new unique "req".`,
+        },
+      );
+    }
+    const index = assign ? ordered.findIndex((r) => String(r.ordinal) === ordinal) : named;
+    if (assign) {
+      const target = existing[index];
+      if (typeof target !== 'object' || target.req?.trim() || named >= 0 || legacy >= 0) {
         // @sync-invariant none:input-shape only an unambiguous unnamed gate can acquire a REQ-ID
         throw new CleoError(
           ExitCode.VALIDATION_ERROR,

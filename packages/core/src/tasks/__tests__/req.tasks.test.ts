@@ -293,15 +293,25 @@ describe('typed requirement persistence', () => {
       const { req: _req, ...old } = gate();
       const base = await accessor.loadSingleTask('T121');
       if (!base) throw new Error('Missing fixture task');
-      const acceptance = [...original, old, gate('AC3')];
+      const acceptance = [...original, gate('AC4'), old];
       await accessor.transaction(async (tx) => {
         await tx.upsertSingleTask({ ...base, id: 'T122', acceptance });
         await tx.insertAcRows(buildFreshAcRows('T122', acceptance));
       });
       const before = await accessor.getAcRows('T122');
-      await expect(reqReplace(root, 'T122', 'ac3', gate('NEW-1'), { accessor })).rejects.toThrow();
+      const { req: _name, ...unspecified } = relative();
+      for (const candidate of [unspecified, gate('NEXT-4')]) {
+        for (const alias of ['AC4', 'ac4']) {
+          await expect(reqReplace(root, 'T122', alias, candidate, { accessor })).rejects.toThrow(
+            /legacy REQ-ID "AC4" at AC3 or criterion 4/,
+          );
+        }
+      }
       expect(await accessor.getAcRows('T122')).toEqual(before);
-      expect((await reqReplace(root, 'T122', 'AC3', relative('AC3'), { accessor })).index).toBe(3);
+      expect((await accessor.loadSingleTask('T122'))?.acceptance).toEqual(acceptance);
+      const out = await reqReplace(root, 'T122', 'AC4', relative('AC4'), { accessor });
+      expect(out.index).toBe(2);
+      expect(out.task.acceptance[3]).toEqual(old);
     });
 
     it('keeps AC selectors reachable when naming an earlier gate (T15785)', async () => {
