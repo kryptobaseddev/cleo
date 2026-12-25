@@ -1185,6 +1185,16 @@ export async function completeTask(
           completionCoverageAccessor(task, tx, (id) => acc.loadSingleTask(id), currentCriteria),
           closureWaiversOf(task).find((w) => w.gate === 'ac-mapping-needed'),
         );
+        if (enforcement.verificationEnabled && current.type !== 'epic') {
+          const { localReviewBlocker } = await import('./review-verdict.js');
+          const review = await localReviewBlocker(acc, current, currentCriteria);
+          if (review) {
+            // @sync-invariant task.done.evidence independent verdicts must still cover the evidence under the write lock
+            throw new CleoError(ExitCode.LIFECYCLE_GATE_FAILED, review.message, {
+              fix: review.next.why,
+            });
+          }
+        }
 
         // Auto-advance pipelineStage: IVTR execution stages → release (T719)
         // When a task is completed, advance from implementation/validation/testing to release.

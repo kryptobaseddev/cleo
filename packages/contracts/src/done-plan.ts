@@ -88,6 +88,8 @@ export type DonePlanBlockerCode =
   | 'run-from-worktree'
   | 'checkout-required'
   | 'evidence-refused'
+  /** Local evidence needs a current, independent met verdict on every criterion. */
+  | 'review-required'
   | 'completion-refused';
 
 /** A reason `cleo done` would stop, with exactly one next step. */

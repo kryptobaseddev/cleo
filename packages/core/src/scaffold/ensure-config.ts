@@ -245,7 +245,7 @@ export function createDefaultConfig(): Record<string, unknown> {
       multiSession: false,
     },
     lifecycle: {
-      mode: 'advisory',
+      mode: 'strict',
     },
     release: {
       guards: {

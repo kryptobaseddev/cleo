@@ -15,7 +15,11 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import {
+  bindTestSession,
+  createTestDb,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
@@ -25,6 +29,7 @@ import { deriveTaskEvidence } from '../done-plan.js';
 import { recordTaskDone } from '../done-record.js';
 import { taskEvidenceKindReport } from '../evidence.js';
 import { dataReceiptRoute, isDataReceiptPath } from '../gate-notes.js';
+import { buildReviewPacket, LOCAL_REVIEW, recordReviewVerdict } from '../review-verdict.js';
 
 const RECEIPT = '.capture/run-12077/manifest.private.json';
 
@@ -281,7 +286,9 @@ describe('T14557 AC4: an ops task closes with a decision, a canonical document a
       satisfies: 'all',
       deps,
     });
-    expect(plan.ready, JSON.stringify([plan.blockers, plan.changeSet.warnings])).toBe(true);
+    expect(plan.ready).toBe(false);
+    expect(plan.blockers.map((b) => b.code)).toEqual(['review-required']);
+    expect(plan.next?.command).toContain(`cleo done ${id} --satisfies`);
     expect(plan.gates.map((g) => g.gate)).toEqual(['implemented']);
     const implemented = plan.gates[0]?.evidence ?? '';
     expect(implemented).toContain(`decision:${decision.id}`);
@@ -290,6 +297,50 @@ describe('T14557 AC4: an ops task closes with a decision, a canonical document a
 
     const done = await recordTaskDone(id, { projectRoot: root, cwd: root, satisfies: 'all', deps });
     expect(done.success, JSON.stringify(done)).toBe(true);
+    const recorded = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(recorded.next?.command).toContain(`cleo review packet local --task ${id}`);
+    const reviewer = await bindTestSession(env, 'ses_peer');
+    const author = await bindTestSession(env, 'ses_author');
+    await env.accessor.claimTask(id, { sessionId: author, agentId: 'author', mode: 'acquire' });
+    const packet = await buildReviewPacket(root, LOCAL_REVIEW, id);
+    expect(packet.diff).toContain(decision.id);
+    const verdict = (ac: string, sessionId = reviewer, outcome: 'met' | 'unmet' = 'met') =>
+      recordReviewVerdict(
+        root,
+        {
+          taskId: id,
+          prNumber: LOCAL_REVIEW,
+          ac,
+          verdict: outcome,
+          reason: 'Verified the decision and receipt.',
+          packetSha256: packet.packetSha256,
+        },
+        {
+          env: {
+            CLEO_SESSION_ID: sessionId,
+            CLEO_AGENT_ID: sessionId === author ? 'author' : 'peer',
+          },
+        },
+      );
+    await expect(verdict('AC1', author)).rejects.toMatchObject({
+      message: expect.stringContaining('author'),
+      fix: expect.stringContaining('cleo review verdict'),
+    });
+    await verdict('AC1');
+    await verdict('AC2');
+    expect(await completeTaskStrict(root, id)).toMatchObject({
+      success: false,
+      error: {
+        message: expect.stringContaining('AC3'),
+        fix: expect.stringContaining('cleo review verdict'),
+      },
+    });
+    await verdict('AC3', reviewer, 'unmet');
+    expect(await completeTaskStrict(root, id)).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('unmet') },
+    });
+    await verdict('AC3');
     // cleo complete: re-validates every hard atom and owes no code gate.
     const completed = await completeTaskStrict(root, id);
     expect(completed.success, JSON.stringify(completed)).toBe(true);
