@@ -1177,7 +1177,9 @@ async function readLeadBoard(
     const linked = { ...terse, mcp: undefined };
     if (fits(linked)) return linked;
     const gap = { ...linked, reviewChildTasks: 'incomplete' as const, recheckCursor: null };
-    return fits(gap) ? gap : { ...current, recheckCursor: null };
+    if (fits(gap)) return gap;
+    // Keep the refusal and the incumbent record. The shorter reason pays for the gap.
+    return { ...gap, leadTransfer: { ...gap.leadTransfer, reason: 'No takeover.' } };
   }
   return {
     board: withChildReports(),
@@ -2602,6 +2604,16 @@ export async function computeLeadContinuity(
   if (bytes + 48 > 8192 && read.reviewChildTasks) {
     expanded = { ...expanded, reviewChildTasks: 'incomplete', cursor: null };
     bytes = Buffer.byteLength(JSON.stringify(expanded));
+    if (bytes + 48 > 8192) {
+      // The unbound recheck link costs more than the gap. Keep the full board read.
+      const gap = {
+        ...base,
+        reviewChildTasks: 'incomplete' as const,
+        cursor: null,
+        more: { board: base.more.board },
+      };
+      return { ...gap, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(gap)) } };
+    }
   }
   if (bytes + 48 > 8192)
     return {

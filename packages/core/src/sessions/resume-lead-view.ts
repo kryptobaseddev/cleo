@@ -44,6 +44,7 @@ export interface LeadViewSource
     | 'partial'
     | 'budget'
   > {
+  more: { lead: string; board: string };
   /** The command that prints the handoff note whole. */
   handoffRead: string;
   /** Most important first: the last ones are the first left out. */

@@ -4764,6 +4764,40 @@ describe('project anchors beyond recent sessions', () => {
       expect((await read()).recheckCursor).not.toBe(changed.recheckCursor);
     });
 
+    it.each([1, 9])('T15798 keeps a gap beside a 7200-byte STOP with %i reports', async (count) => {
+      const accessor = await getTaskAccessor(root);
+      const stop = 'STOP until reviewed '.padEnd(7200, 'x');
+      note('T9003', stamp + stop);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const { leadViewIncomplete } = await import('../resume-lead-view.js');
+      const resume = () => computeLeadContinuity(root, { mbx: false, prs: false });
+      expect((await resume())?.reviewChildTasks).toBeUndefined();
+      for (let i = 0; i < count; i++) {
+        await accessor.upsertSingleTask(
+          task('T95' + i, {
+            type: 'subtask',
+            parentId: 'T9003',
+            updatedAt: '2026-12-23T00:00:00Z',
+            notes: ['private update'],
+          }),
+        );
+      }
+      const board = await read();
+      const view = (await resume())!;
+      expect(view.holds.map((h) => h.text)).toContain(stop);
+      expect(view.savedNextAction).toBe(saved.savedNextAction);
+      expect(view.transferAuthorized).toBe(false);
+      expect(view.cursor).toBeNull();
+      expect(leadViewIncomplete(view)).toContain('child task updates');
+      const { budget, ...body } = view;
+      expect(Buffer.byteLength(JSON.stringify(body))).toBe(budget.bytes);
+      for (const page of [board, view]) {
+        expect(page).toHaveProperty('reviewChildTasks');
+        expect(JSON.stringify(page)).not.toContain('private update');
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+      }
+    });
+
     it('T15798 flags extra child work without losing holds or offering a reusable cursor', async () => {
       const accessor = await getTaskAccessor(root);
       for (let i = 0; i < 10; i++) {
