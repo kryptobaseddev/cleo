@@ -1546,7 +1546,11 @@ describe('project anchors beyond recent sessions', () => {
           );
       };
       const bytes = (board: object) => Buffer.byteLength(JSON.stringify(board));
+      // Optional observations are added after the evidence is fitted.
+      // Measure the same root/hold floor even when a new job consumes
+      // the last bytes available for the unknown-wait lookup.
       const evidence = ({
+        ownerWait: _wait,
         harnessJobs: _jobs,
         recheckCursor: _cursor,
         guidance: _guidance,
@@ -1554,7 +1558,7 @@ describe('project anchors beyond recent sessions', () => {
         mcp: _mcp,
         localOrca: _hint,
         ...board
-      }: Awaited<ReturnType<typeof read>> & { localOrca?: object }) => ({
+      }: Awaited<ReturnType<typeof read>> & { localOrca?: object; ownerWait?: object }) => ({
         ...board,
         roots: board.roots.map((row) => ({ ...row, title: undefined })),
       });
@@ -1628,6 +1632,8 @@ describe('project anchors beyond recent sessions', () => {
           8192 -
             bytes({
               ...rest,
+              // Fill the source selection, excluding optional post-fit metadata.
+              ownerWait: undefined,
               roots,
               recentSessionHolds: [row],
               localOrca: undefined,
@@ -2156,6 +2162,7 @@ describe('project anchors beyond recent sessions', () => {
       const roots = before.roots.map((r) => ({ ...r, title: undefined }));
       const withHint = {
         ...before,
+        ownerWait: undefined, // Wait metadata is fitted after the last whole hold.
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
@@ -2182,6 +2189,7 @@ describe('project anchors beyond recent sessions', () => {
       const roots = before.roots.map((r) => ({ ...r, title: undefined }));
       const minimal = {
         ...before,
+        ownerWait: undefined, // Wait metadata is fitted after the last whole hold.
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
@@ -2204,6 +2212,7 @@ describe('project anchors beyond recent sessions', () => {
       });
       expect(tight.withheldRead).toBeUndefined();
       expect(Buffer.byteLength(JSON.stringify(tight))).toBe(8192);
+      expect(tight).not.toHaveProperty('ownerWait');
       expect((await read()).recheckCursor).toBe(tight.recheckCursor);
       row.note = row.note.slice(0, -1) + 'y';
       await save();
@@ -5249,6 +5258,7 @@ describe('project anchors beyond recent sessions', () => {
       // The worker lookup is optional and gives way before any diagnostic.
       const bare = {
         ...board,
+        ownerWait: undefined, // Force overflow even after dropping the extra lookup.
         localOrca: undefined,
         roots: board.roots.map((item) => ({ ...item, title: undefined })),
       };

@@ -916,7 +916,6 @@ export async function readResumeLead(
       guidance: undefined,
       next: board.next === 'cleo session board' ? undefined : board.next,
       mcp: undefined,
-      leadTransfer: { ...board.leadTransfer, reason: 'No lead transfer.' },
     },
   );
 }
@@ -2400,7 +2399,7 @@ async function leadResumeView(
       recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
-  const floor = fitLeadView({
+  const source: Parameters<typeof fitLeadView>[0] = {
     ...(notice && { notice }),
     savedNextAction: saved.savedNextAction,
     status: handoff.success
@@ -2473,7 +2472,8 @@ async function leadResumeView(
       // `cleo resume` recovers sessions and claims, so a read-only view never names it.
       board: notice ? 'cleo session board' : 'cleo resume --board',
     },
-  });
+  };
+  const floor = fitLeadView(source);
   // The no-wait view decides which holds, directives, and tasks are shown.
   // Recount the exact UTF-8 bytes including any cursor change. Do not spend
   // the job count exception (above 8 KiB) on optional metadata.
@@ -2508,6 +2508,22 @@ async function leadResumeView(
       holds: view.holds.map(({ at: _, ...hold }) => hold),
     },
   );
+  // A compact queue can already have spent the last few bytes on PR
+  // heads. Let the normal fitter page heads, with the exact count and
+  // lookup, only if the action and the original instructions stay intact.
+  if (plain && fitted === fallback) {
+    const alternate = fitLeadView({ ...source, checkpoint: withWait.checkpoint });
+    if (
+      alternate.budget.limitBytes <= budget.limitBytes &&
+      alternate.status === view.status &&
+      alternate.cursor === view.cursor &&
+      alternate.savedNextAction === view.savedNextAction &&
+      view.holds.every((row, i) => alternate.holds[i]?.text === row.text) &&
+      view.blockers.every((row, i) => alternate.blockers[i] === row) &&
+      view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
+    )
+      return alternate;
+  }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
   return {
     ...fitted,
