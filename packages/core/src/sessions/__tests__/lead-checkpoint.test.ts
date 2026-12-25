@@ -18,7 +18,7 @@ import { leadRecordsDir } from '../../orchestrate/lead-records-dir.js';
 import { recordWorker } from '../../orchestrate/worker-records.js';
 import { drainWarnings } from '../../output.js';
 import { writeProjectResumeAnchors } from '../../project-info.js';
-import { sessionStart } from '../../session/engine-ops.js';
+import { sessionStart, sessionStatus } from '../../session/engine-ops.js';
 import {
   bindTestSession,
   createTestDb,
@@ -339,7 +339,8 @@ describe('lead crash checkpoint (T15649)', () => {
     gh.mockClear();
     const resume = await computeLeadContinuity(env.tempDir, { mbx: false });
     expect(gh).toHaveBeenCalledTimes(1);
-    expect(resume?.checkpoint).toMatchObject(expected);
+    expect(gh.mock.calls[0]![0].join(' ')).toContain('statusCheckRollup');
+    expect(resume?.checkpoint).toMatchObject({ ...expected, mergesToMainSince: 2 });
     expect(resume?.status).toBe('unconfirmed');
     expect(query).toContain(
       'repo:{owner}/{repo} is:pr is:merged base:trunk merged:>' +
@@ -374,6 +375,53 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(lookup).not.toMatch(/p432:|p433:|pullRequests|headRefOid|search/);
     expect(board.summary.leadCheckpoint).toMatchObject(expected);
     expect((await readLeadCrashCheckpoint(env.tempDir))?.intent).toEqual(stored?.intent);
+  });
+
+  it('T15778 keeps the matching queue but cannot prove freshness after a CI timeout', async () => {
+    const nodes = [430, 431].map((number) => ({ number, headRefOid: HEAD }));
+    const openPRs = nodes.map(({ number }) => ({ number, head: HEAD }));
+    await updateTask(
+      { taskId: 'T2', notes: JSON.stringify({ openPRs }) },
+      env.tempDir,
+      env.accessor,
+    );
+    await saveAction();
+    const controller = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(controller.signal);
+    const gh = vi
+      .spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh')
+      .mockImplementationOnce(async () => {
+        controller.abort();
+        throw new Error('timed out');
+      })
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+              p430: { number: 430, state: 'OPEN' },
+              p431: { number: 431, state: 'OPEN' },
+            },
+            search: { issueCount: 0 },
+          },
+        }),
+      );
+    const resume = await computeLeadContinuity(env.tempDir, { mbx: false });
+    expect(gh).toHaveBeenCalledTimes(2);
+    for (const [args] of gh.mock.calls) {
+      const query = args.join(' ');
+      expect(query).toContain('p431:pullRequest(number:431)');
+      expect(query).toContain('search(query:$merged');
+      expect(query).toContain('merged=repo:{owner}/{repo}');
+    }
+    expect(gh.mock.calls[1]![0].join(' ')).not.toContain('statusCheckRollup');
+    expect(resume?.prs).toMatchObject({
+      heads: nodes,
+      savedQueue: 'matches',
+      ci: { unknown: [430, 431] },
+    });
+    expect(resume?.checkpoint).toMatchObject({ freshness: 'unknown', mergesToMainSince: 0 });
   });
 
   it('T15778 reads queue heads and missing checkpoint states with one gh call on a cold board', async () => {
@@ -1243,6 +1291,23 @@ echo '${JSON.stringify({ data: { repository } })}'
     if (!lead || !worker) throw new Error('sessions were not seeded');
     expect(await isLeadSession(env.tempDir, { ...worker, startedAt: later })).toBe(false);
     expect(await isLeadSession(env.tempDir, lead)).toBe(true);
+  });
+
+  it('T15777: a fresh provider holding the live project seat recovers an unnamed checkpointed lead', async () => {
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
+    await saveAction();
+    expect(await readLeadCrashCheckpoint(env.tempDir)).toMatchObject({
+      sessionId: LEAD,
+      agent: null,
+    });
+    await bindProcess(LEAD, 'harness:claude:999999999@gone');
+    actAs('', 'restarted');
+    seat('restarted');
+    expect(await sessionStatus(env.tempDir)).toMatchObject({
+      success: true,
+      data: { bindingSource: 'seat', session: { id: LEAD } },
+    });
+    expect(await resolveBoundSessionId(env.tempDir)).toBe(LEAD);
   });
 
   it('keeps the seat from the next lead while the holder may live, and saves its note', async () => {

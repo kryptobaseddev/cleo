@@ -75,7 +75,12 @@ function launchMatches(record: WorkerRecord, { launch }: OrcaAttempt) {
   );
 }
 
-async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?: string) {
+async function projectWorkers(
+  root: string,
+  page: OrcaActiveWorkerPage,
+  cursor?: string,
+  governed?: string | null,
+) {
   const releaseCursor = cursor?.startsWith('releases.') ? cursor : undefined;
   const { result, _meta } = page;
   const projectId = readDeclaredProjectIdentity(root)?.projectId;
@@ -307,7 +312,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
       unverifiable.add(dispatchId);
       // An explicit review can acknowledge lost history, never infer an exit or
       // act on a matching task ID. Require the original retry reservation and
-      // the exact successor on this complete live roster.
+      // a live successor or its exact release and report after it left the roster.
       const next = retries.get(dispatchId);
       const retry = next?.execution;
       if (
@@ -324,7 +329,14 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
         next &&
         next.recordId !== recordId &&
         retry?.dispatchId &&
-        live.has(retry.dispatchId) &&
+        (live.has(retry.dispatchId) ||
+          (!counts.has(retry.dispatchId) &&
+            current.get(retry.dispatchId) === next &&
+            next.resourceRelease?.dispatchId === retry.dispatchId &&
+            retry.resourceState === 'stopped' &&
+            retry.lastReceipt === next.resourceRelease.receipt &&
+            hash('sha256', retry.lastReceipt, 'hex') === next.resourceRelease.receiptDigest &&
+            lastReport(next.report, retry, retry.context.runtimeId, gaps))) &&
         retry.startBinding?.retryOf === dispatchId &&
         retry.startBinding.runId === execution.runId &&
         retry.runId === execution.runId &&
@@ -341,7 +353,14 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
       ) {
         superseded.push({ taskId, recordId, dispatchId, retry: retry.dispatchId, exit: 'unknown' });
         // Bind even the private assignment details without returning them.
-        retryEvidence.push([record.retiredAt, execution, retry]);
+        retryEvidence.push([
+          record.retiredAt,
+          execution,
+          retry,
+          next.resourceRelease?.receiptDigest,
+          next.resourceRelease?.releasedAt,
+          next.report?.manifestId,
+        ]);
         continue;
       }
       gaps.add('prior-runtime-unreleased');
@@ -475,12 +494,14 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
     })),
   };
   // A new workspace can reuse an old path. Bind it without disclosing its ID.
+  if (governed === null) gaps.add('governed-runs-unverified');
   const snapshot = JSON.stringify([
     root,
     projectId,
     _meta.runtimeId,
     scoped,
     reconciliation,
+    ...(governed ? [governed] : []),
     ...retryEvidence,
   ]);
   const recheck = 'workers.' + hash('sha256', snapshot, 'base64url');
@@ -526,8 +547,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
  * matching report appear only while listed active and do not contribute
  * to the release count. Prior-runtime attempts lacking both a report and
  * a release remain unverifiable even after retirement. A same-runtime retired
- * attempt with neither is excluded when absent from the roster. Review an
- * exact live retry with reviewRetries to acknowledge history for this snapshot
+ * attempt with neither is excluded when absent from the roster. Review a
+ * verified live or released and reported retry with reviewRetries for this snapshot
  * only. Retain its recheck cursor. No worker record or exit evidence changes.
  * Heartbeat times and unrelated workspaces do not replay it.
  * @internal
@@ -538,15 +559,26 @@ export async function readResumeWorkers(
   read: (root: string) => Promise<OrcaActiveWorkerPage | OrcaActiveWorkerFailure>,
   cursor?: string,
 ) {
+  // Release pages show history only. Current runs are a separate source,
+  // available even if Orca is down. Never count a lease as a dispatch.
+  const local = cursor?.startsWith('releases.')
+    ? undefined
+    : import('./resume-governed.js').then(({ readGovernedRuns }) => readGovernedRuns(projectRoot));
   let page: OrcaActiveWorkerPage | OrcaActiveWorkerFailure;
   try {
     page = await read(projectRoot);
   } catch {
     page = 'orca-unavailable';
   }
+  const governed = await local;
   const roster =
     typeof page !== 'string'
-      ? await projectWorkers(projectRoot, page, cursor)
+      ? await projectWorkers(
+          projectRoot,
+          page,
+          cursor,
+          governed && (governed.reusable ? governed.digest : null),
+        )
       : {
           coverage: 'unavailable',
           gaps: [page],
@@ -561,7 +593,11 @@ export async function readResumeWorkers(
       'section' in roster ||
       (cursor.startsWith('ack-retries.') && 'retriesAcknowledged' in roster))
   )
-    return engineSuccess({ ...evidence, ...roster });
+    return engineSuccess({
+      ...evidence,
+      ...roster,
+      ...(governed && { governed: { summary: governed.summary, runs: governed.runs } }),
+    });
   if (!roster || cursor !== roster.recheckCursor) {
     // @sync-invariant none:local-only A changed or unavailable observation cannot confirm an earlier roster.
     return engineError('E_CURSOR_STALE', 'Worker evidence changed or could not be rechecked.', {

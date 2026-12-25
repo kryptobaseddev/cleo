@@ -13,6 +13,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   ActionPrStatus,
   ResumeLeadCheckpoint,
+  ResumeLeadChecks,
   ResumeLeadHandoff,
   ResumeLeadHolds,
   ResumeProjectAnchors,
@@ -312,10 +313,14 @@ export async function remainingLeadHeads(
   );
 }
 
-function targetFix(pr?: number) {
-  return pr === undefined
-    ? 'Use task IDs or write other numbers in words. Keep PR references out of a task checkpoint.'
-    : `Name only PR #${pr}. Write other numbers in words, for example "every thirty seconds" or "three comments". Keep numeric details in a separate note before the checkpoint.`;
+/** Checkpoint repair guidance. The short form drops examples after holds have been selected. @internal */
+export function targetFix(pr?: number, short = false) {
+  if (pr === undefined)
+    return 'Use task IDs or write other numbers in words. Keep PR references out of a task checkpoint.';
+  const target = `Name only PR #${pr}.`;
+  return short
+    ? target
+    : `${target} Write other numbers in words, for example "every thirty seconds" or "three comments". Keep numeric details in a separate note before the checkpoint.`;
 }
 
 // Prose and command flags cannot reliably distinguish a second PR from an
@@ -637,6 +642,106 @@ async function readCheckpointSource(
 
 // A successful empty connection and an incomplete response must never be
 // confused. Query the count and the heads together, without bodies or cache.
+const checkRun = z.object({
+  name: nonblank,
+  databaseId: number,
+  status: nonblank,
+  conclusion: nonblank.nullable(),
+  checkSuite: z
+    .object({
+      workflowRun: z
+        .object({ runNumber: number, workflow: z.object({ databaseId: number }) })
+        .nullable(),
+    })
+    .nullable(),
+});
+const checkContexts = z
+  .object({
+    totalCount: z.number().int().nonnegative(),
+    nodes: z.array(
+      z.union([
+        checkRun,
+        z.object({
+          context: nonblank,
+          state: z.enum(['SUCCESS', 'FAILURE', 'ERROR', 'EXPECTED', 'PENDING']),
+        }),
+      ]),
+    ),
+  })
+  .refine((c) => c.nodes.length === c.totalCount);
+
+// A PR rollup includes merge policy and superseded attempts. Reduce only complete,
+// head-matched connections. The same job name in another workflow is independent.
+function latestChecks(
+  contexts: z.infer<typeof checkContexts>,
+  pr: number,
+  ci: ResumeLeadChecks,
+  required: string[] | null,
+) {
+  const successful = new Set<string>();
+  const latest = new Map<string, z.infer<typeof checkRun>>();
+  const runs = new Map<number, number>();
+  const states: string[] = [];
+  for (const entry of contexts.nodes) {
+    const run = 'checkSuite' in entry && entry.checkSuite?.workflowRun;
+    if (run)
+      runs.set(
+        run.workflow.databaseId,
+        Math.max(runs.get(run.workflow.databaseId) ?? 0, run.runNumber),
+      );
+  }
+  for (const entry of contexts.nodes) {
+    if ('context' in entry) {
+      if (entry.context === 'cleo/merge-close') {
+        ci.mergeClose ??= {};
+        ci.mergeClose[pr] = entry.state;
+      } else {
+        states.push(entry.state);
+        if (entry.state === 'SUCCESS') successful.add(entry.context);
+      }
+      continue;
+    }
+    const run = entry.checkSuite?.workflowRun;
+    if (run && runs.get(run.workflow.databaseId) !== run.runNumber) continue;
+    const key = JSON.stringify([run?.workflow.databaseId, entry.name]);
+    if ((latest.get(key)?.databaseId ?? 0) < entry.databaseId) latest.set(key, entry);
+  }
+  for (const job of latest.values()) {
+    const state = job.status === 'COMPLETED' ? (job.conclusion ?? 'UNKNOWN') : 'PENDING';
+    states.push(state);
+    if (state === 'SUCCESS') successful.add(job.name);
+  }
+  if (
+    states.some((s) =>
+      [
+        'FAILURE',
+        'ERROR',
+        'CANCELLED',
+        'TIMED_OUT',
+        'ACTION_REQUIRED',
+        'STARTUP_FAILURE',
+        'STALE',
+      ].includes(s),
+    )
+  )
+    ci.failed.push(pr);
+  else if (states.some((s) => s === 'PENDING' || s === 'EXPECTED')) ci.pending.push(pr);
+  else if (
+    successful.size > 0 &&
+    required?.every((name) => successful.has(name)) &&
+    states.every((s) => ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(s))
+  )
+    ci.passed++;
+  else ci.unknown.push(pr);
+}
+
+const lastCommit = z.object({
+  nodes: z.tuple([
+    z.object({
+      commit: z.object({ oid: revision, statusCheckRollup: z.object({ contexts: checkContexts }) }),
+    }),
+  ]),
+});
 const liveRepository = z.object({
   errors: z
     .array(
@@ -654,7 +759,14 @@ const liveRepository = z.object({
         .object({
           totalCount: z.number().int().nonnegative(),
           pageInfo: z.object({ hasNextPage: z.boolean() }),
-          nodes: z.array(z.object({ number, headRefOid: revision })),
+          nodes: z.array(
+            z.object({
+              number,
+              headRefOid: revision,
+              // A missing or malformed rollup cannot substantiate a passing check.
+              commits: lastCommit.nullish().catch(null),
+            }),
+          ),
         })
         .optional(),
     }),
@@ -925,7 +1037,7 @@ const queueNodes = z.array(
 export async function readLeadPrHeads(
   projectRoot: string,
   actions: number[] = [],
-  includeHeads: boolean | { queue: MergeTrainGhOptions } = true,
+  includeHeads: boolean | 'withChecks' | { queue: MergeTrainGhOptions } = true,
   checkpointIds: number[] = [],
   since?: string | null,
 ) {
@@ -940,41 +1052,59 @@ export async function readLeadPrHeads(
     )
       return null;
     // Only a briefing needs head aliases. A null timestamp still checks revisions without a merge count.
-    const fields = since !== undefined ? 'number state headRefOid' : 'number state';
+    const fields =
+      !includeHeads && since !== undefined ? 'number state headRefOid' : 'number state';
     const requests = ids.map((id) => `p${id}:pullRequest(number:${id}){${fields}}`).join(' ');
     const queue = typeof includeHeads === 'object' ? includeHeads.queue : undefined;
-    const detail = queue
+    const queueFields = queue
       ? ' headRefName isCrossRepository isDraft body baseRefName labels(first:100){nodes{name}} files(first:100){pageInfo{hasNextPage} nodes{path changeType}}'
-      : '';
-    const heads = includeHeads
-      ? `pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid${detail}}}`
       : '';
     const cwd = resolveEvidenceExecutionRoot(projectRoot);
     const base = since
       ? ((await import('../git/base-ref.js')).resolveDefaultBranchRef(cwd)?.branch ?? 'main')
       : undefined;
     const search = since ? 'search(query:$merged,type:ISSUE,first:1){issueCount}' : '';
-    const out = await runMergeTrainGh(
-      [
-        'api',
-        'graphql',
-        '-F',
-        'owner={owner}',
-        '-F',
-        'name={repo}',
-        ...(includeHeads ? ['-F', `limit=${MERGE_TRAIN_PR_LIMIT}`] : []),
-        ...(since
-          ? [
-              '-F',
-              `merged=repo:{owner}/{repo} is:pr is:merged base:${base} merged:>${new Date(since).toISOString().slice(0, 19)}Z`,
-            ]
-          : []),
-        '-f',
-        `query=query($owner:String!, $name:String!${includeHeads ? ', $limit:Int!' : ''}${since ? ', $merged:String!' : ''}) { repository(owner:$owner, name:$name){id ${heads} ${requests}} ${search}}`,
-      ],
-      cwd,
-      { timeoutMs: 5000, ...queue, acceptPartialGraphql: (out) => missingActionsOnly(out, ids) },
-    );
+    const checks =
+      includeHeads === 'withChecks'
+        ? ' commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){totalCount nodes{... on CheckRun{databaseId name status conclusion checkSuite{workflowRun{runNumber workflow{databaseId}}}} ... on StatusContext{context state}}}}}}}'
+        : '';
+    const query = (checkFields: string, timeoutMs: number, signal?: AbortSignal) => {
+      const heads = includeHeads
+        ? `pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid${queueFields}${checkFields}}}`
+        : '';
+      return runMergeTrainGh(
+        [
+          'api',
+          'graphql',
+          '-F',
+          'owner={owner}',
+          '-F',
+          'name={repo}',
+          ...(includeHeads ? ['-F', `limit=${MERGE_TRAIN_PR_LIMIT}`] : []),
+          ...(since
+            ? [
+                '-F',
+                `merged=repo:{owner}/{repo} is:pr is:merged base:${base} merged:>${new Date(since).toISOString().slice(0, 19)}Z`,
+              ]
+            : []),
+          '-f',
+          `query=query($owner:String!, $name:String!${includeHeads ? ', $limit:Int!' : ''}${since ? ', $merged:String!' : ''}) { repository(owner:$owner, name:$name){id ${heads} ${requests}} ${search}}`,
+        ],
+        cwd,
+        {
+          timeoutMs,
+          signal,
+          ...queue,
+          acceptPartialGraphql: (out) => missingActionsOnly(out, ids),
+        },
+      );
+    };
+    // Reserve the last part of the five-second budget for a smaller heads-only read.
+    const signal = checks ? AbortSignal.timeout(3500) : undefined;
+    const out = await query(checks, 5000, signal).catch((error) => {
+      if (!signal?.aborted) throw error;
+      return query('', 1500);
+    });
     const response = JSON.parse(out);
     if (response.errors !== undefined && !missingActionsOnly(out, ids)) return null;
     const repo = response.data.repository;
@@ -1014,11 +1144,29 @@ export async function readLeadPrHeads(
       if (!includeHeads && pr?.state === 'OPEN' && pr.headRefOid)
         nodes.push({ number, headRefOid: pr.headRefOid });
     }
+    const checksTimedOut = signal?.aborted;
+    let ci: ResumeLeadChecks | undefined;
+    if (checks && nodes.length) {
+      const { defaultMergeCloseDeps } = await import('../tasks/merge-close.js');
+      const required = await defaultMergeCloseDeps
+        .requiredChecks(projectRoot, 'pull_request')
+        .catch(() => null);
+      ci = { passed: 0, failed: [], pending: [], unknown: [] };
+      for (const { number, headRefOid, commits } of nodes) {
+        const commit = commits?.nodes[0].commit;
+        if (commit?.oid === headRefOid)
+          latestChecks(commit.statusCheckRollup.contexts, number, ci, required);
+        else ci.unknown.push(number);
+      }
+    }
     const count = z.number().int().nonnegative().safeParse(response.data.search?.issueCount);
     return {
       id,
-      nodes,
+      // Only revisions belong in the saved queue digest. The live cursor also covers CI.
+      nodes: nodes.map(({ number, headRefOid }) => ({ number, headRefOid })),
       states,
+      ...(ci && { ci }),
+      ...(checksTimedOut && { checksTimedOut }),
       ...(queue && { open: queueNodes.parse(repo.pullRequests.nodes) }),
       ...(since && { mergesToMainSince: count.success ? count.data : null }),
     };
