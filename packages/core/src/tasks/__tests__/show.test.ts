@@ -78,6 +78,48 @@ describe('showTask', () => {
       });
     });
 
+    it('follows only the records after a pin, including an append during recovery (T15765)', async () => {
+      const history = ['unrelated', 'STOP release pending review'];
+      const updates = Array.from({ length: 41 }, (_, i) => `update ${i}`);
+      await seedTasks(accessor, [{ id: taskId, notes: [...history, ...updates] }]);
+      const pinned = await taskShowOperation(env.tempDir, {
+        taskId,
+        recentNotes: 1,
+        beforeNote: 2,
+      });
+      if (!pinned.success) throw new Error(pinned.error.message);
+      const pin = pinned.data.task.notePage;
+      expect(pin).toEqual({
+        items: [history[1]],
+        total: 43,
+        nextBeforeNote: 1,
+        newer: { count: 41, params: { taskId, recentNotes: 20, beforeNote: 22 } },
+      });
+      const projected = applyProjectionPlan(pinned.data, 'tasks.show', 'mvi');
+      expect(projected).toHaveProperty('task.notePage', pin);
+      expect(projected).not.toHaveProperty('task.notes');
+      expect(JSON.stringify(projected)).not.toContain(updates[0]);
+
+      const final = 'Combine the two changes before review';
+      await seedTasks(accessor, [{ id: taskId, notes: [...history, ...updates, final] }]);
+      const seen: string[] = [];
+      let next = pin?.newer;
+      for (const count of [41, 22, 2]) {
+        expect(next?.count).toBe(count);
+        if (!next) throw new Error('missing forward read');
+        const page = await taskShowOperation(env.tempDir, next.params);
+        if (!page.success) throw new Error(page.error.message);
+        const batch = page.data.task.notePage;
+        if (!batch) throw new Error('missing page');
+        expect(batch.nextBeforeNote).toBe(history.length + seen.length);
+        expect(batch.items.length).toBe(Math.min(count, 20));
+        seen.push(...batch.items);
+        next = batch.newer;
+      }
+      expect(seen).toEqual([...updates, final]);
+      expect(next).toBeUndefined();
+    });
+
     it('discloses empty and single-note histories without inventing a continuation', async () => {
       for (const items of [[], ['single']]) {
         await seedTasks(accessor, [{ id: taskId, notes: items }]);
