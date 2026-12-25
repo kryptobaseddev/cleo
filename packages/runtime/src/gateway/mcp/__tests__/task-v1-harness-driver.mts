@@ -1,5 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createMbxRpcClient } from '@cleocode/core/orchestrate/agentmbx-rpc';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -49,11 +51,8 @@ const adapter =
 await adapter.initialize(projectRoot);
 const cli = hostId === 'claude-code' ? 'claude' : hostId;
 const agentmbxRoot = dirname(dirname(realpathSync(process.env.CLEO_AGENTMBX_BIN ?? 'agentmbx')));
-const sdkRoot = join(agentmbxRoot, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client');
-const { Client } = await import(pathToFileURL(join(sdkRoot, 'index.js')).href);
-const { StdioClientTransport } = await import(pathToFileURL(join(sdkRoot, 'stdio.js')).href);
 const { mcpConfiguredCmd, runSetup } = await import(
-  pathToFileURL(join(agentmbxRoot, 'src', 'setup.ts')).href
+  pathToFileURL(join(agentmbxRoot, 'dist', 'setup.js')).href
 );
 const harnessHome = process.env.HOME;
 if (!harnessHome) throw new Error(`${hostId} needs HOME for its native MCP configuration`);

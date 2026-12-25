@@ -45,6 +45,7 @@
     "node-cron": "^4.2.1"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.30.1",
     "agentmbx": "^0.5.108",
     "tsup": "^8.0.0",
     "vitest": "^4.1.4"
