@@ -1965,6 +1965,9 @@ async function projectLeadSnapshot(
   };
   if (holds) {
     showLater();
+    // Keep the held state and every hold, but don't hide a failed receipt check behind them.
+    if (result.ambiguousDirection && !typed.success && typed.error.details !== 'context-only')
+      return fit(typed) ?? incomplete();
     return fit(result.handoff) ?? incomplete();
   }
   if (live && typed.success) {
