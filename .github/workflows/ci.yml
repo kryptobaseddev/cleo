@@ -135,9 +135,8 @@ jobs:
       darwin: ${{ steps.platform.outputs.darwin }}
       build_os: ${{ steps.platform.outputs.build_os }}
       test_matrix: ${{ steps.platform.outputs.test_matrix }}
-      # T14055 (owner D11196): Type Check and the Linux unit shards run on the
-      # engines floor and on Node 26 (NODE_VERSIONS in the same script); a
-      # pull request runs the floor only (T14367, nodeVersions()).
+      # Type Check keeps Node 26 on main pushes even though test_matrix
+      # runs only the floor there. Pull requests use the floor for both.
       node_versions: ${{ steps.platform.outputs.node_versions }}
       # T14385: `true` on a draft pull request. Every heavy job (builds, tests,
       # built-CLI gates, native and smoke gates) skips on it; jobs that need

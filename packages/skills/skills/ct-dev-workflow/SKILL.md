@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.27.0
+version: 3.28.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.27.0
+  version: 3.28.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-22
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -333,7 +333,10 @@ git status --porcelain
 
 ### G2: Testing (Smart Scope)
 
-**NOT always full test suite.** CI runs full tests on push.
+On main pushes, CLEO runs the full Linux unit suite on the Node floor and
+type-checks both the floor and Node 26. Nightly CI and release preparation
+run the Node 26 shards. Reusing a verified main run skips only the floor
+shards in release preflight (T15792).
 
 | Change Type | Test Scope | Command |
 |-------------|------------|---------|
