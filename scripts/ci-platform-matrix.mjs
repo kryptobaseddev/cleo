@@ -7,7 +7,7 @@
  * they stay off ordinary pull requests (T12177, 2026-09-29). This script is
  * the one place that decides when they run:
  *
- * - `merge_group`: macOS always. The nightly macOS run lives in macos-main.yml
+ * - `merge_group`: macOS always. Scheduled macOS runs live in macos-main.yml
  *   (T14104), which also files a `macos-regression` issue when it fails, so
  *   ci.yml's `schedule` run is Linux only and nothing runs macOS twice.
  * - `pull_request`: a reduced macOS set ({@link MACOS_PR_SHARDS} shards) only
@@ -16,7 +16,7 @@
  *   `changes` job, from `add_macos_label`) and runs the macOS legs at once;
  *   a person can add it to any other PR. The label is read when the
  *   `changes` job runs, so a hand-added label takes effect on the next push
- *   or re-run. macos-main.yml's main-push and nightly runs cover the rest: a
+ *   or re-run. Every six hours, macos-main.yml checks main for a
  *   platform-agnostic change that happens to break on macOS (realpath `/var`
  *   vs `/private/var`, spaces in "Application Support", the
  *   case-insensitive filesystem, BSD userland flags). A change is
@@ -29,8 +29,8 @@
  *     `'win32'` comparison (see {@link touchesMacos}).
  * - Anything else (`push`, `schedule`, `workflow_dispatch`): Linux only.
  *
- * The free plan runs at most 5 macOS jobs at once, shared by every pull
- * request and every main push, so the full {@link MACOS_SHARDS}-shard set is
+ * The free plan runs at most 5 macOS jobs at once, shared by pull requests
+ * and scheduled runs, so the full {@link MACOS_SHARDS}-shard set is
  * kept for the merge-group runs (and macos-main.yml); a labelled
  * pull request runs {@link MACOS_PR_SHARDS} shards, which start after its
  * macOS `build` and share the pool with `Build & Verify` only: one wave
@@ -120,8 +120,8 @@ export function nodeVersions(event, job = 'unit-tests') {
  * {@link MACOS_LABEL} label (T14367, owner D11238): a pull request runs them
  * when it carries the label or its change is darwin-specific, and a
  * darwin-specific pull request without the label gets it, so the PR shows
- * why macOS ran and keeps running it. Merge groups always run macOS; any
- * other event runs it in macos-main.yml, not here.
+ * why macOS ran and keeps running it. Merge groups always run macOS.
+ * macos-main.yml handles scheduled and manual validation of main.
  *
  * @param {string} event - `github.event_name`.
  * @param {boolean} darwin - Whether the change is darwin-specific ({@link detectDarwin}).
@@ -154,7 +154,7 @@ const DARWIN_PATH = /(^|[/._-])(darwin|macos)([/._-]|$)/i;
 
 /**
  * Paths never treated as darwin-specific: prose, and macos-main.yml, which a
- * pull request's CI does not run (its own main-push run validates it).
+ * pull request's CI does not run. The workflow checks main on its own schedule.
  */
 const NOT_DARWIN_PATH = /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$)/;
 

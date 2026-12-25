@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.28.0
+version: 3.29.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.28.0
+  version: 3.29.0
   tier: core
   install: harness
   covers:
@@ -479,6 +479,10 @@ Commits never bump versions or tag. Each user-facing change carries a
 cleo release cut v2026.MM.N --dry-run   # green sha, notes, packages, task report
 cleo release cut v2026.MM.N             # tags; release.yml builds and publishes
 ```
+
+The full macOS unit suite checks main every six hours and on demand in
+`macos-main.yml`. Release preparation dispatches the native prebuild on the
+release branch independently of that schedule.
 
 ---
 
