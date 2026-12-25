@@ -655,6 +655,97 @@ describe('T15395 historical PR revisions', () => {
   });
 });
 
+it('T15643: resume reports each tracked job and never executes a re-arm command', async () => {
+  const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+  const marker = join(root, 'unexpected-restart');
+  const job = {
+    owner: 'lead',
+    sessionId: 'previous',
+    target: 'T42',
+    purpose: 'watch CI',
+    command: 'private-argv',
+    restartHint: `touch "${marker}"`,
+  };
+  const watch = await registerBackgroundJob(root, {
+    ...job,
+    kind: 'watcher',
+    target: '#42',
+    pid: process.pid,
+  });
+  await registerBackgroundJob(root, { ...job, kind: 'worker', remoteId: 'orca-12' });
+  await registerBackgroundJob(root, { ...job, kind: 'remote', host: 'lab', remoteId: 'run-7' });
+  const stopped = await registerBackgroundJob(root, job, {
+    bootAtMs: () => 0,
+    isAlive: () => false,
+  });
+  const options = { prs: false, mbx: false };
+  const fit = await computeFittedResumeBoard(root, options);
+  expect(fit.withinBudget).toBe(true);
+  expect(fit.board.harnessJobs).toMatchObject({
+    available: true,
+    omitted: 0,
+    items: [
+      { id: stopped.id, kind: 'background', status: 'gone', needsRearm: true },
+      { kind: 'remote', status: 'unknown', needsRearm: false, remoteId: 'run-7', host: 'lab' },
+      { kind: 'worker', status: 'unknown', needsRearm: false, remoteId: 'orca-12' },
+      { id: watch.id, kind: 'watcher', status: 'live', needsRearm: false, target: '#42' },
+    ],
+  });
+  for (const item of fit.board.harnessJobs?.items ?? [])
+    expect(item).toMatchObject({ owner: 'lead', rearmCommand: job.restartHint });
+  expect(JSON.stringify(fit.board.summary?.registeredJobs)).not.toMatch(
+    /private-argv|unexpected-restart/,
+  );
+  await holdBackgroundJob(root, stopped.id, 'wait for release');
+  const lead = await readResumeLead(root, false);
+  expect(lead.harnessJobs?.items[0]).toMatchObject({
+    id: stopped.id,
+    needsRearm: false,
+    holdReason: 'wait for release',
+  });
+  expect(lead.harnessJobs?.items[0]).not.toHaveProperty('rearmCommand');
+  expect(Buffer.byteLength(JSON.stringify(lead.harnessJobs))).toBeLessThanOrEqual(900);
+  expect((lead.harnessJobs?.items.length ?? 0) + (lead.harnessJobs?.omitted ?? 0)).toBe(4);
+  expect(existsSync(marker)).toBe(false);
+});
+
+it('T15643: oversized commands are omitted whole with a lookup for every hidden job', async () => {
+  const { registerBackgroundJob } = await import('../background-jobs.js');
+  await registerBackgroundJob(root, {
+    sessionId: 's',
+    target: 'T123',
+    command: 'watch',
+    purpose: 'merge',
+    restartHint: '🧪'.repeat(250),
+  });
+  expect((await readResumeLead(root, false)).harnessJobs).toMatchObject({
+    items: [],
+    omitted: 1,
+    cli: 'cleo session job list',
+  });
+});
+
+it('T15643: an oversized job and six live jobs cannot hide an older gone job', async () => {
+  const { registerBackgroundJob } = await import('../background-jobs.js');
+  const job = {
+    sessionId: 'lead',
+    target: 'T123',
+    command: 'watch',
+    purpose: 'CI',
+    restartHint: 'watch',
+  };
+  const gone = await registerBackgroundJob(root, job, { bootAtMs: () => 0, isAlive: () => false });
+  for (let i = 0; i < 6; i++) await registerBackgroundJob(root, { ...job, pid: process.pid });
+  const large = await registerBackgroundJob(root, { ...job, restartHint: 'x'.repeat(700) });
+  const { harnessJobs } = await readResumeLead(root, false);
+  expect(harnessJobs?.items[0]).toMatchObject({ id: gone.id, status: 'gone', needsRearm: true });
+  expect(harnessJobs?.items[1]?.status).toBe('live');
+  expect(harnessJobs?.items.map((job) => job.id)).not.toContain(large.id);
+  expect(harnessJobs?.cli).toBe('cleo session job list');
+  expect((harnessJobs?.items.length ?? 0) + (harnessJobs?.omitted ?? 0)).toBe(8);
+  expect(Buffer.byteLength(JSON.stringify(harnessJobs))).toBeLessThanOrEqual(900);
+});
+
 it('T15362: shows the held watcher first, even with a live deploy loop and older jobs', async () => {
   const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
   const options = { prs: false, mbx: false, limit: 1 };
@@ -1177,6 +1268,28 @@ describe('project anchors beyond recent sessions', () => {
     expect(resolveDualScopeDbPath('global')).toBe(join(sandbox, 'cleo.db'));
   });
 
+  it('T15643: a 6500-byte continuation keeps priority over registered jobs', async () => {
+    const { registerBackgroundJob } = await import('../background-jobs.js');
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9001'] }));
+    const note = 'x'.repeat(6500);
+    const accessor = await getTaskAccessor(root);
+    await accessor.upsertSingleTask(task('T9001', { notes: [note] }));
+    expect((await readResumeLead(root, false)).roots[0]?.note).toBe(note);
+    for (let i = 0; i < 5; i++)
+      await registerBackgroundJob(root, {
+        sessionId: 'lead',
+        target: 'T9001',
+        command: 'watch',
+        purpose: 'CI',
+        restartHint: 'watch',
+      });
+    const result = await readResumeLead(root, false);
+    expect(result.roots[0]?.note).toBe(note);
+    expect(result.harnessJobs?.cli).toBe('cleo session job list');
+    expect(result.harnessJobs?.omitted).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+  });
+
   it('T15426 reads the continuation and secondary roots together and never replays older notes', async () => {
     writeProjectResumeAnchors(
       root,
@@ -1244,6 +1357,131 @@ describe('project anchors beyond recent sessions', () => {
       writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9002', 'T9003'] }));
       continuation();
       queue({ number: 401, head }, pr);
+    });
+
+    describe('T15643 jobs never displace lead evidence', () => {
+      const addJobs = async () => {
+        const { registerBackgroundJob } = await import('../background-jobs.js');
+        for (let i = 0; i < 5; i++)
+          await registerBackgroundJob(
+            root,
+            {
+              sessionId: 'lead',
+              target: 'T9001',
+              command: 'watch',
+              purpose: 'CI',
+              restartHint: 'watch 42 --until-merged',
+            },
+            { bootAtMs: () => 0, isAlive: () => false },
+          );
+      };
+      const bytes = (board: object) => Buffer.byteLength(JSON.stringify(board));
+      const evidence = ({
+        harnessJobs: _jobs,
+        recheckCursor: _cursor,
+        guidance: _guidance,
+        next: _next,
+        mcp: _mcp,
+        localOrca: _hint,
+        ...board
+      }: Awaited<ReturnType<typeof read>> & { localOrca?: object }) => ({
+        ...board,
+        roots: board.roots.map((row) => ({ ...row, title: undefined })),
+      });
+      const counted = (board: Awaited<ReturnType<typeof read>>) => {
+        expect(bytes(board)).toBeLessThanOrEqual(8192);
+        expect(board.harnessJobs?.cli).toBe('cleo session job list');
+        expect((board.harnessJobs?.items.length ?? 0) + (board.harnessJobs?.omitted ?? 0)).toBe(5);
+      };
+
+      it('keeps a valid handoff beside a 5500-byte secondary root and five gone jobs', async () => {
+        note('T9003', 'x'.repeat(5500));
+        const before = await read();
+        expect(before.handoff).toEqual({ success: true, data: saved });
+        await addJobs();
+        const board = await read();
+        expect(evidence(board)).toEqual(evidence(before));
+        expect(board.recheckCursor).toBeTruthy();
+        expect(board.recheckCursor).not.toBe(before.recheckCursor);
+        expect((await read()).recheckCursor).toBe(board.recheckCursor);
+        counted(board);
+      });
+
+      it('keeps the handoff and its later notes beside the largest secondary root that fits', async () => {
+        note(
+          'T9001',
+          stamp + JSON.stringify({ leadHandoff: saved }),
+          'Hold the release.',
+          'Wait for QA.',
+        );
+        let size = 5300;
+        let before: Awaited<ReturnType<typeof read>>;
+        do {
+          size -= 100;
+          note('T9003', 'x'.repeat(size));
+          before = await read();
+        } while (size > 3000 && !before.roots[0]?.history?.interveningNotes);
+        // Later plain notes leave the saved handoff valid, so it is not repeated as history.
+        expect(before.handoff).toEqual({ success: true, data: saved });
+        expect(before.roots[0]?.history?.interveningNotes).toEqual(['Hold the release.']);
+        await addJobs();
+        const board = await read();
+        expect(evidence(board)).toEqual(evidence(before));
+        counted(board);
+      });
+
+      it('prints the count and lookup at every size up to a full board', async () => {
+        const plain = new Map<number, Awaited<ReturnType<typeof read>>>();
+        const sizes = Array.from({ length: 45 }, (_, i) => 5400 + i * 30);
+        for (const size of sizes) {
+          note('T9003', 'x'.repeat(size));
+          plain.set(size, await read());
+        }
+        // The sweep must cross a board with less room than the shortest job view.
+        expect([...plain.values()].some((board) => bytes(board) > 8192 - 86)).toBe(true);
+        await addJobs();
+        for (const [size, before] of plain) {
+          note('T9003', 'x'.repeat(size));
+          const board = await read();
+          expect(evidence(board)).toEqual(evidence(before));
+          counted(board);
+        }
+      });
+
+      it('prints the count and lookup when a session hold already used every byte', async () => {
+        const accessor = await getTaskAccessor(root);
+        // Without titles or guidance to drop, only the board pointers can yield.
+        getNativeTasksDb(root)!.exec("UPDATE tasks_tasks SET title = 'x'");
+        const row = { sessionId: 'ses_tight', endedAt: PAST, note: 'STOP: Δ' };
+        const { roots, ...rest } = await read();
+        row.note += 'x'.repeat(
+          8192 -
+            bytes({
+              ...rest,
+              roots,
+              recentSessionHolds: [row],
+              localOrca: undefined,
+              guidance: undefined,
+            }),
+        );
+        await accessor.upsertSingleSession({
+          ...session(row.sessionId, 'ended'),
+          handoffJson: JSON.stringify({ note: row.note }),
+        });
+        const before = await read();
+        expect(bytes(before)).toBe(8192);
+        await addJobs();
+        const board = await read();
+        expect(board).toMatchObject({
+          recentSessionHolds: [row],
+          handoff: before.handoff,
+          next: '5 jobs: cleo session job list',
+        });
+        expect(board.roots.map((r) => r.note)).toEqual(before.roots.map((r) => r.note));
+        expect(board.recheckCursor).toBeTruthy();
+        expect(board.recheckCursor).not.toBe(before.recheckCursor);
+        expect(bytes(board)).toBeLessThanOrEqual(8192);
+      });
     });
 
     it('T15637 keeps written session holds separate from a checkpoint across a later worker and a cold host read', async () => {

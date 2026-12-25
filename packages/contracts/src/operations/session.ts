@@ -790,6 +790,18 @@ export interface SessionResumeParams {
 export interface SessionBackgroundJob {
   /** Registry id (`job_<8 hex>`). */
   id: string;
+  /** Kind of work, absent on legacy records. */
+  kind?: 'background' | 'watcher' | 'worker' | 'remote';
+  /** Responsible agent or session. */
+  owner?: string;
+  /** Task or PR the lead wants to track on resume. */
+  target?: string;
+  /** External identifier, such as an Orca dispatch or remote run id. */
+  remoteId?: string;
+  /** Display label for the execution host. */
+  host?: string;
+  /** Hashed local machine identity. Null marks external work, absent on legacy registrations. */
+  machineId?: string | null;
   /** The command that runs the job. */
   command: string;
   /** Why the job runs. */
@@ -807,6 +819,8 @@ export interface SessionBackgroundJob {
   };
   /** Process id of the running job, when the registering agent knew it. */
   pid: number | null;
+  /** Stable process start identity, if observable when the PID was recorded. */
+  pidStart?: string | null;
   /** Session that registered the job. */
   sessionId: string;
   /** ISO time of registration. */
@@ -874,10 +888,10 @@ export interface SessionSupervisedServer {
 
 /** A registered background job with its probed state (T14923). */
 export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
-  /** `gone`: rebooted since registration or its process exited; `unknown`: no pid to probe. */
+  /** Only a matching local process identity establishes `running`. */
   state: 'running' | 'gone' | 'unknown';
-  /** Why the job is gone: `reboot` or `exited`; `null` otherwise. */
-  goneReason: 'reboot' | 'exited' | null;
+  /** Evidence that the original process is gone. */
+  goneReason: 'reboot' | 'exited' | 'pid-reused' | null;
   /**
    * `true` when the job's command or restart hint names a session scratchpad
    * or temp directory, which a reboot or temp cleanup deletes: move the script
