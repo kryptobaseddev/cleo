@@ -1406,6 +1406,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'T14981 bounded task/v1 handoff reservation',
     note: 'one live target reservation per task; only the named persona may acquire before the bounded expiry',
   },
+  tasks_lead_records: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T15642 standing directives (design lead-continuity-crash-proof-design §3.2)',
+    note: 'append-only lead intent; rows merge as a union, so a directive written on one device is never lost to another',
+  },
   tasks_rpc_grant_usage: {
     class: 'portable-project',
     status: 'resolved',

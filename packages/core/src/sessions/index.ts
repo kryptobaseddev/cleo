@@ -34,6 +34,7 @@ import {
   getSession,
   requireOwnedSessionForEnd,
   resolveBoundSession,
+  resolveHarnessParent,
   sessionLastSeenMs,
   sessionsHeldByBindings,
   unbindSessionTerminals,
@@ -198,10 +199,14 @@ export async function startSession(
   // Fork-tree PARENT session edge (T11639 · T11629): the supervisor stamps
   // CLEO_PARENT_SESSION_ID on every worker it spawns (PR #996). Capture it at
   // start so the session row records the orchestrator→worker spawn edge.
-  const parentSessionId = resolveParentSessionIdFromEnv();
+  // Without one, a session inside another's harness records that owner (T15649).
+  const id = generateSessionId();
+  const parentSessionId =
+    resolveParentSessionIdFromEnv() ??
+    (await resolveHarnessParent(id, projectRoot)).parentSessionId;
 
   const session: Session = {
-    id: generateSessionId(),
+    id,
     name: params.name ?? `session-${Date.now()}`,
     status: 'active',
     scope,
@@ -213,7 +218,7 @@ export async function startSession(
     notes: [],
     tasksCompleted: [],
     tasksCreated: [],
-    parentSessionId: parentSessionId ?? null,
+    parentSessionId,
   };
 
   // If grade mode enabled, mark session and set env vars for audit middleware

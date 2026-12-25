@@ -388,8 +388,8 @@ export function buildWorkloadCatalog(targets, resumeCursor) {
     {
       id: 'bare:resume-default',
       mode: 'bare',
-      command: 'cleo resume --no-prs --no-mbx',
-      args: ['resume', '--no-prs', '--no-mbx'],
+      command: 'cleo resume --board --no-prs --no-mbx',
+      args: ['resume', '--board', '--no-prs', '--no-mbx'],
       verify: (out) => {
         const d = parseEnvelope(out, 'resume-default');
         assert.ok(d.tasks && Array.isArray(d.tasks.items), 'resume-default must return tasks');
@@ -651,7 +651,9 @@ function resolveMcpModules(cliDir) {
  * Mirrors `withDaemon` in `scripts/bench/installed-warm.mjs`.
  */
 async function withWarmDaemon(cliDir, cwd, env, expectedVersion, heapCapMb, extraNodeArgs, fn) {
-  const statePath = join(env.CLEO_HOME, 'run/warm.json');
+  const { getWarmSocketKey, getWarmSocketPath } = await import('@cleocode/paths');
+  const socketPath = getWarmSocketPath(env.CLEO_HOME, { xdgRuntimeDir: env.XDG_RUNTIME_DIR });
+  const statePath = join(env.CLEO_HOME, 'run', `warm-${getWarmSocketKey(socketPath)}.json`);
   const daemon = spawn(
     process.execPath,
     [
@@ -707,7 +709,7 @@ async function withWarmDaemon(cliDir, cwd, env, expectedVersion, heapCapMb, extr
  * Spawn an interactive stdio MCP server (`startMcpServer(createCliGatewayHandler())`)
  * and run `fn(call)` against it.
  */
-async function withMcpServer(cliDir, cwd, env, heapCapMb, extraNodeArgs, fn) {
+export async function withMcpServer(cliDir, cwd, env, heapCapMb, extraNodeArgs, fn) {
   const { mcpPath, handlerPath } = resolveMcpModules(cliDir);
   const driver = `
     import { startMcpServer } from ${JSON.stringify(pathToFileURL(mcpPath).href)};

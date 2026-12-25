@@ -172,7 +172,17 @@ function fakeMbx(grant: boolean): {
             },
           }
         : refused,
-    holder: async () => ({ ok: true, value: null }),
+    holder: async (name, root) => {
+      const { readLeadRecord } = await import('../lead-records.js');
+      const lead = readLeadRecord(root, 'T100');
+      return {
+        ok: true,
+        value:
+          lead?.mailbox === name
+            ? { cli: lead.providerCli, session: lead.providerSessionId }
+            : null,
+      };
+    },
     claim: async (name, session) => {
       claims.push({ name, session });
       provider.state.events.push('claim');
@@ -183,6 +193,7 @@ function fakeMbx(grant: boolean): {
       provider.state.events.push('release');
       return { ok: true, value: { name: null, state: 'unbound', unread: 0 } };
     },
+    releaseReceipt: async () => ({ ok: true, value: 'proven' }),
   };
   return { client, claims, releases, bindings };
 }
@@ -454,7 +465,10 @@ describe('orchestrateLead (T14363)', () => {
       mbxClient: mbx.client,
       mode: 'detached',
     });
-    expect(result).toMatchObject({ success: true, data: { lead: { mode: 'detached' } } });
+    expect(result, result.success ? undefined : result.error.message).toMatchObject({
+      success: true,
+      data: { lead: { mode: 'detached' } },
+    });
     const prompt = provider.state.seen[0]?.prompt ?? '';
     expect(provider.state.seen[0]?.options?.['leadMode']).toBe('detached');
     expect(prompt).toContain("owner's mailbox `owner`");
@@ -625,6 +639,68 @@ describe('orchestrateLead (T14363)', () => {
     mailbox: MAILBOX,
     tempDir: null,
     startedAt: new Date().toISOString(),
+  });
+
+  it('keeps an unconfirmed interactive release for the reaper until the holder is gone', async () => {
+    withMailbox();
+    provider.state.status = 'completed';
+    const { orchestrateLead } = await import('../lead.js');
+    const { readLeadRecord, reapDeadLeads } = await import('../lead-records.js');
+    const { client } = fakeMbx(true);
+    client.release = vi.fn(async () => ({ ok: false as const, warning: 'release unconfirmed' }));
+    const result = await orchestrateLead('T100', { projectRoot: env.tempDir, mbxClient: client });
+    expect(result).toMatchObject({ success: false, error: { code: 'E_LEAD_RECORD_KEPT' } });
+    const current = readLeadRecord(env.tempDir, 'T100');
+    expect(current).not.toBeNull();
+    const { getSession } = await import('../../store/session-store.js');
+    expect(await getSession(current!.cleoSessionId, env.tempDir)).toMatchObject({
+      status: 'ended',
+    });
+    const reap = () =>
+      reapDeadLeads(env.tempDir, {
+        mbxClient: client,
+        probe: () => ({ alive: false, startedAt: null }),
+      });
+    client.holder = async () => ({ ok: false, warning: 'offline' });
+    expect(await reap()).toMatchObject([
+      {
+        mailboxReleased: false,
+        recordRemoved: false,
+        keptReason: 'offline',
+      },
+    ]);
+    client.holder = async () => ({ ok: true, value: { cli: 'codex', session: 'replacement' } });
+    expect(await reap()).toMatchObject([
+      { recordRemoved: false, mailboxWarning: expect.stringContaining('Another provider') },
+    ]);
+    client.holder = async () => ({ ok: true, value: null });
+    expect(await reap()).toMatchObject([
+      {
+        mailboxReleased: false,
+        recordRemoved: true,
+      },
+    ]);
+    expect(client.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('never removes a replacement record written during a slow mailbox lookup', async () => {
+    const { readLeadRecord, writeLeadRecord, reapDeadLeads } = await import('../lead-records.js');
+    const old = deadRecord();
+    writeLeadRecord(env.tempDir, old);
+    const replacement = { ...old, providerSessionId: 'replacement' };
+    const { client, releases } = fakeMbx(true);
+    client.holder = async () => {
+      writeLeadRecord(env.tempDir, replacement);
+      return { ok: true, value: null };
+    };
+    expect(
+      await reapDeadLeads(env.tempDir, {
+        mbxClient: client,
+        probe: () => ({ alive: false, startedAt: null }),
+      }),
+    ).toMatchObject([{ recordRemoved: false, keptReason: expect.stringContaining('changed') }]);
+    expect(readLeadRecord(env.tempDir, 'T100')?.providerSessionId).toBe('replacement');
+    expect(releases).toEqual([]);
   });
 
   it('a live pid whose start time cannot be read counts as alive: the record is kept (T14513)', async () => {

@@ -1227,6 +1227,21 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'session',
+    operation: 'directive.list',
+    description:
+      'List standing lead directives with their state: current, superseded or retired. Read only.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'taskId', type: 'string', required: false, description: 'Only this root task' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
     operation: 'board',
     description:
       'Resume or continue any project. First call with only lead=true. Check the current lead, saved next steps, holds and review order. For a separate task list, omit lead. Read only. No IDs required.',
@@ -1260,7 +1275,21 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.',
+          'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.',
+      },
+      {
+        name: 'crashCheckpoint',
+        type: 'boolean',
+        required: false,
+        description:
+          'Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.',
+      },
+      {
+        name: 'resume',
+        type: 'boolean',
+        required: false,
+        description:
+          'What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.',
       },
       {
         name: 'workers',
@@ -1622,6 +1651,13 @@ export const OPERATIONS: OperationDef[] = [
         cli: { flag: '--include-partial' },
       },
       {
+        name: 'allowIncomplete',
+        type: 'boolean',
+        required: false,
+        description:
+          'Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall',
+      },
+      {
         name: 'compact',
         type: 'boolean',
         required: false,
@@ -1727,6 +1763,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Store to read: project (default) or global, the synced main brain',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3463,7 +3500,12 @@ export const OPERATIONS: OperationDef[] = [
         enum: ['low', 'medium', 'high', 'critical'] as const,
         cli: { flag: 'priority', short: '-p' },
       },
-      { name: 'notes', type: 'string', required: false, description: 'Append a note entry' },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Append a note or an ordered JSON array of notes. Checkpoints take one note.',
+      },
       {
         name: 'checkpointPr',
         type: 'number',
@@ -3482,6 +3524,13 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Holds to retain with checkpointPr or checkpointTask',
         cli: { flag: 'blocker' },
+      },
+      {
+        name: 'retireHandoff',
+        type: 'boolean',
+        required: false,
+        description: 'Retire the saved lead handoff. A plain note always keeps it',
+        cli: { flag: 'retire-handoff' },
       },
       {
         name: 'labels',
@@ -4827,6 +4876,58 @@ export const OPERATIONS: OperationDef[] = [
     ] satisfies ParamDef[],
     mcpExposed: true,
   },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.add',
+    description:
+      'Record a standing directive that every later lead read shows in full until it is replaced or retired.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['text'],
+    params: [
+      { name: 'text', type: 'string', required: true, description: 'The whole instruction' },
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Root task it stands on (default: the declared continuation root)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.replace',
+    description: 'Replace a current standing directive. The old one stays listed as superseded.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'text'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      { name: 'text', type: 'string', required: true, description: 'The whole new instruction' },
+      { name: 'reason', type: 'string', required: false, description: 'Why it changed' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.retire',
+    description: 'Withdraw a current standing directive. It stays listed as retired.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      { name: 'reason', type: 'string', required: true, description: 'Why it no longer applies' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
   // T9975 — per-agent session isolation: adopt rebinds env to a specific session.
   {
     gateway: 'mutate',
@@ -5645,6 +5746,55 @@ export const OPERATIONS: OperationDef[] = [
       },
     ],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
+  },
+  // T15658 — replace or retire a lesson
+  {
+    gateway: 'mutate',
+    domain: 'memory',
+    operation: 'lesson.replace',
+    description:
+      'memory.lesson.replace (mutate) — store a new lesson and retire the current one it replaces',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'text', 'title'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current lesson to replace' },
+      { name: 'text', type: 'string', required: true, description: 'Why the new rule applies' },
+      { name: 'title', type: 'string', required: true, description: 'The new one-line rule' },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store holding the lesson: project or global (found by id when omitted)',
+      },
+    ],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'memory',
+    operation: 'lesson.retire',
+    description:
+      'memory.lesson.retire (mutate) — retire a lesson that no longer applies; the row is kept as history',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current lesson to retire' },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why it no longer applies; kept in the audit log',
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store holding the lesson: project or global (found by id when omitted)',
+      },
+    ],
   },
   // T1006 — long-poll stream of recent brain writes (SSE-style polling stub)
   {

@@ -13,18 +13,21 @@
 //! 4. Falls back transparently to `node <dir>/cleo.js <args>` before emitting
 //!    any stdout bytes on any unsupported verb/flag, mismatch, or error.
 //!
-//! The socket lives at `<cleoHome>/run/warm.sock`. `<cleoHome>` is
-//! `CLEO_HOME`, else the platform data directory `@cleocode/paths` resolves
-//! (macOS `~/Library/Application Support/cleo`, Linux
-//! `${XDG_DATA_HOME:-~/.local/share}/cleo`). A mismatch only means no socket is
-//! found, which falls back.
+//! The socket lives under a hash-shortened runtime directory derived identically
+//! to `getWarmSocketPath` in `@cleocode/paths` (always under 64 bytes on every
+//! platform, avoiding macOS's 104-byte `sun_path` limit). Token, lock, state,
+//! and log files remain in `<cleoHome>/run/`. `<cleoHome>` is `CLEO_HOME`, else
+//! the platform data directory `@cleocode/paths` resolves (macOS
+//! `~/Library/Application Support/cleo`, Linux `${XDG_DATA_HOME:-~/.local/share}/cleo`).
 
 use cleo_store::ordered_json::is_json_pointer;
 use cleo_store::project::resolve_project_paths;
 use cleo_store::show::{ShowRequest, execute_show};
 use cleo_store::{ProjectStore, utc_rfc3339_millis};
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Must equal WARM_PROTOCOL_VERSION in protocol.ts.
@@ -41,6 +44,9 @@ const WARM_COMMANDS: [&str; 7] = [
 ];
 /// Longest Unix socket path every supported platform binds.
 const MAX_SOCKET_PATH: usize = 103;
+/// Strict upper bound (bytes) on every hash-shortened warm socket path (T15741).
+#[cfg(unix)]
+const WARM_SOCKET_MAX_BYTES: usize = 64;
 
 fn main() -> ExitCode {
     // With the pid, identifies this process even after its pid is recycled.
@@ -371,6 +377,189 @@ fn is_warm_lead_read(args: &[String]) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid(2) has no preconditions and is always safe to call.
+    unsafe { getuid() }
+}
+
+/// Derive the hash-shortened warm socket path, matching `getWarmSocketPath` in
+/// `@cleocode/paths` byte-for-byte (strictly under 64 bytes on every platform, T15741).
+#[cfg(unix)]
+fn warm_socket_path(cleo_home: &Path, xdg_runtime_dir: Option<&str>, uid: Option<u32>) -> PathBuf {
+    let raw = cleo_home.to_string_lossy();
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches(['/', '\\'])
+    } else {
+        raw.as_ref()
+    };
+    let normalized = if trimmed.is_empty() {
+        raw.as_ref()
+    } else {
+        trimmed
+    };
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hash12 = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash12, "{byte:02x}");
+    }
+    if let Some(raw_xdg) = xdg_runtime_dir
+        && raw_xdg.starts_with('/')
+    {
+        let xdg = if raw_xdg.len() > 1 {
+            raw_xdg.trim_end_matches('/')
+        } else {
+            raw_xdg
+        };
+        let candidate = format!("{xdg}/cleo-w-{hash12}/warm.sock");
+        if candidate.len() < WARM_SOCKET_MAX_BYTES {
+            return PathBuf::from(candidate);
+        }
+    }
+    if let Some(uid) = uid {
+        let candidate = format!("/tmp/cleo-w-{uid}-{hash12}/warm.sock");
+        if candidate.len() < WARM_SOCKET_MAX_BYTES {
+            return PathBuf::from(candidate);
+        }
+    }
+    PathBuf::from(format!("/tmp/cleo-w-{hash12}/warm.sock"))
+}
+
+/// Derive a 12-character lowercase hex key identifying a warm socket path,
+/// matching `getWarmSocketKey` in `@cleocode/paths` byte-for-byte (T15741).
+#[cfg(unix)]
+fn warm_socket_key(socket_path: &Path) -> String {
+    let digest = Sha256::digest(socket_path.to_string_lossy().as_bytes());
+    let mut hash12 = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash12, "{byte:02x}");
+    }
+    hash12
+}
+
+/// Result of inspecting a Unix warm socket and its runtime directory before
+/// connecting or sending credentials (T15741).
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum SocketCheck {
+    /// Directory is a non-symlink `0700` dir owned by `uid`, and socket is a non-symlink Unix socket.
+    Ready,
+    /// Base runtime directory is accessible and writable, but the socket dir or socket does not exist yet.
+    NotRunning,
+    /// Path, base directory, runtime directory, or socket entry cannot be safely used.
+    Unusable(String),
+}
+
+#[cfg(unix)]
+fn dir_is_writable_searchable(dir: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    const W_OK: i32 = 2;
+    const X_OK: i32 = 1;
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
+    }
+    let c_path = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| "path contains interior NUL byte".to_owned())?;
+    // SAFETY: c_path is a valid NUL-terminated path string; access(2) reads it only.
+    let rc = unsafe { access(c_path.as_ptr(), W_OK | X_OK) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+/// Validate that a Unix socket path and its runtime directory can be safely
+/// used before connecting or sending credentials (T15741).
+#[cfg(unix)]
+fn inspect_socket_path(socket_path: &Path, uid: u32) -> SocketCheck {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let byte_len = socket_path.as_os_str().as_encoded_bytes().len();
+    if byte_len > MAX_SOCKET_PATH {
+        return SocketCheck::Unusable(format!(
+            "path length {byte_len} exceeds {MAX_SOCKET_PATH}-byte Unix socket limit"
+        ));
+    }
+    let Some(parent) = socket_path.parent() else {
+        return SocketCheck::Unusable("socket path has no parent directory".to_owned());
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return SocketCheck::Unusable(
+                    "socket runtime directory is not a regular directory".to_owned(),
+                );
+            }
+            if meta.uid() != uid {
+                return SocketCheck::Unusable(
+                    "socket runtime directory is owned by another user".to_owned(),
+                );
+            }
+            let perms = meta.mode() & 0o777;
+            if perms != 0o700 {
+                return SocketCheck::Unusable(format!(
+                    "socket runtime directory permissions 0{perms:o} must be 0700"
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(base) = parent.parent() {
+                match std::fs::metadata(base) {
+                    Ok(meta) if meta.is_dir() => {
+                        if let Err(access_err) = dir_is_writable_searchable(base) {
+                            return SocketCheck::Unusable(format!(
+                                "socket base directory is unavailable ({access_err}): {}",
+                                base.display()
+                            ));
+                        }
+                    }
+                    Ok(_) => {
+                        return SocketCheck::Unusable(format!(
+                            "socket base directory is not a directory: {}",
+                            base.display()
+                        ));
+                    }
+                    Err(base_err) => {
+                        return SocketCheck::Unusable(format!(
+                            "socket base directory is unavailable ({base_err}): {}",
+                            base.display()
+                        ));
+                    }
+                }
+            }
+            return SocketCheck::NotRunning;
+        }
+        Err(err) => {
+            return SocketCheck::Unusable(format!("cannot inspect socket directory: {err}"));
+        }
+    }
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return SocketCheck::Unusable("warm socket path is not a Unix socket".to_owned());
+            }
+            SocketCheck::Ready
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SocketCheck::NotRunning,
+        Err(err) => SocketCheck::Unusable(format!("cannot inspect warm socket: {err}")),
+    }
+}
+
+/// Report an unusable warm socket once on stderr before falling back (T15741).
+#[cfg(unix)]
+fn report_socket_unavailable(socket_path: &Path, reason: &str) {
+    eprintln!(
+        "[cleo] warm socket unavailable ({reason}): {}; falling back to direct CLI",
+        socket_path.display()
+    );
+}
+
 /// Run the command through the daemon; None means "use the direct path".
 #[cfg(unix)]
 fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
@@ -387,12 +576,25 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
         return None;
     }
     let can_prime = verb != "--version" && verb != "--help";
-    let run_dir = cleo_home()?.join("run");
-    let socket_path = run_dir.join("warm.sock");
-    if socket_path.as_os_str().len() > MAX_SOCKET_PATH {
-        return None;
+    let home = cleo_home()?;
+    let run_dir = home.join("run");
+    let uid = current_uid();
+    let xdg_runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    let socket_path = warm_socket_path(&home, xdg_runtime_dir.as_deref(), Some(uid));
+    let socket_key = warm_socket_key(&socket_path);
+    match inspect_socket_path(&socket_path, uid) {
+        SocketCheck::Unusable(reason) => {
+            report_socket_unavailable(&socket_path, &reason);
+            *prime = false;
+            return None;
+        }
+        SocketCheck::NotRunning => {
+            *prime = can_prime;
+            return None;
+        }
+        SocketCheck::Ready => {}
     }
-    let token_path = run_dir.join("warm.token");
+    let token_path = run_dir.join(format!("warm-{socket_key}.token"));
     if !token_path.is_file() {
         *prime = can_prime && !token_path.exists();
         return None;
@@ -431,19 +633,28 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
             .clamp(1, 30000),
     );
 
+    enum WarmEvent {
+        Frame((u8, Vec<u8>)),
+        NotRunning,
+        Unusable(String),
+    }
+
     // A full Unix socket backlog can block even connect(). Only the main thread
     // writes output, so a timeout can safely exec the direct CLI.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let connect_path = socket_path.clone();
     std::thread::Builder::new()
         .spawn(move || {
-            let mut stream = match UnixStream::connect(socket_path) {
+            let mut stream = match UnixStream::connect(&connect_path) {
                 Ok(stream) => stream,
                 Err(e) => {
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                     ) {
-                        let _ = tx.send(None);
+                        let _ = tx.send(WarmEvent::NotRunning);
+                    } else {
+                        let _ = tx.send(WarmEvent::Unusable(e.to_string()));
                     }
                     return;
                 }
@@ -453,7 +664,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
             }
             while let Some(frame) = read_frame(&mut stream) {
                 let done = frame.0 >= 3;
-                if tx.send(Some(frame)).is_err() || done {
+                if tx.send(WarmEvent::Frame(frame)).is_err() || done {
                     break;
                 }
             }
@@ -469,9 +680,14 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
             timeout
         };
         let (kind, payload) = match rx.recv_timeout(wait) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => {
+            Ok(WarmEvent::Frame(frame)) => frame,
+            Ok(WarmEvent::NotRunning) => {
                 *prime = can_prime;
+                return None;
+            }
+            Ok(WarmEvent::Unusable(reason)) => {
+                report_socket_unavailable(&socket_path, &reason);
+                *prime = false;
                 return None;
             }
             Err(_) => return lost(started, &mut err),
@@ -759,7 +975,11 @@ fn is_tty(fd: i32) -> bool {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{NativeShowArgs, parse_native_show_args, read_frame, utc_rfc3339_millis};
+    use super::{
+        NativeShowArgs, SocketCheck, WARM_SOCKET_MAX_BYTES, inspect_socket_path,
+        parse_native_show_args, read_frame, utc_rfc3339_millis, warm_socket_key, warm_socket_path,
+    };
+    use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -848,5 +1068,67 @@ mod tests {
             utc_rfc3339_millis(UNIX_EPOCH + Duration::new(1_797_759_962, 952_000_000)),
             "2026-12-20T09:46:02.952Z"
         );
+    }
+
+    #[test]
+    fn warm_socket_path_stays_under_64_bytes_and_matches_paths_package() {
+        let long_macos_home = Path::new(
+            "/Users/some-very-long-username/Library/Application Support/cleo/nested/worktree/sandbox/home",
+        );
+        let mac = warm_socket_path(long_macos_home, None, Some(501));
+        assert!(
+            mac.as_os_str().len() < WARM_SOCKET_MAX_BYTES,
+            "expected < {WARM_SOCKET_MAX_BYTES} bytes, got {}",
+            mac.display()
+        );
+        assert!(mac.to_string_lossy().starts_with("/tmp/cleo-w-501-"));
+        assert!(mac.to_string_lossy().ends_with("/warm.sock"));
+
+        // Trailing slash normalizes to the same hash.
+        let with_slash = warm_socket_path(
+            Path::new(
+                "/Users/some-very-long-username/Library/Application Support/cleo/nested/worktree/sandbox/home/",
+            ),
+            None,
+            Some(501),
+        );
+        assert_eq!(mac, with_slash);
+
+        // Short XDG_RUNTIME_DIR is used when result stays under 64 bytes.
+        let xdg_short = warm_socket_path(long_macos_home, Some("/run/user/1000"), Some(1000));
+        assert!(xdg_short.as_os_str().len() < WARM_SOCKET_MAX_BYTES);
+        assert!(
+            xdg_short
+                .to_string_lossy()
+                .starts_with("/run/user/1000/cleo-w-")
+        );
+
+        // Overlong XDG_RUNTIME_DIR falls back to /tmp so length stays under 64 bytes.
+        let xdg_long = warm_socket_path(
+            long_macos_home,
+            Some("/var/folders/very-long-prefix/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/T"),
+            Some(501),
+        );
+        assert_eq!(xdg_long, mac);
+
+        // inspect_socket_path rejects overlong Unix socket paths with a clear reason.
+        let too_long = Path::new("/tmp/").join("a".repeat(110)).join("warm.sock");
+        match inspect_socket_path(&too_long, 501) {
+            SocketCheck::Unusable(err) => assert!(err.contains("103-byte"), "{err}"),
+            other => panic!("expected Unusable, got {other:?}"),
+        }
+
+        // inspect_socket_path treats a missing XDG_RUNTIME_DIR base as Unusable, never silent.
+        let bad_base = Path::new("/nonexistent-xdg-base-t15741/cleo-w-0123456789ab/warm.sock");
+        match inspect_socket_path(bad_base, 501) {
+            SocketCheck::Unusable(err) => assert!(err.contains("base directory"), "{err}"),
+            other => panic!("expected Unusable for missing base dir, got {other:?}"),
+        }
+
+        // warm_socket_key produces a deterministic 12-char hex digest.
+        let key1 = warm_socket_key(&mac);
+        let key2 = warm_socket_key(&xdg_short);
+        assert_eq!(key1.len(), 12);
+        assert_ne!(key1, key2);
     }
 }

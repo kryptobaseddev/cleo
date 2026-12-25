@@ -17,7 +17,7 @@
  *   tasks_session_handoff_entries · tasks_task_work_history ·
  *   tasks_task_acceptance_criteria_history · tasks_external_task_links ·
  *   tasks_task_operation_results · tasks_rpc_grant_usage ·
- *   tasks_task_claim_reservations · tasks_task_v1_outbox.
+ *   tasks_task_claim_reservations · tasks_task_v1_outbox · tasks_lead_records.
  * (The `tasks_task_labels` junction was authored in batch 2.)
  *
  * ## E10 §3 — booleans
@@ -559,6 +559,71 @@ export const taskV1Outbox = sqliteTable(
 );
 
 /**
+ * `tasks_lead_records` — append-only lead intent (T15642). A row is never updated:
+ * a replacement or a retirement is a new row naming the one it `supersedes`.
+ */
+export const leadRecords = sqliteTable(
+  'tasks_lead_records',
+  {
+    /** UUIDv7, unique across devices. */
+    id: text('id').primaryKey(),
+    /** `directive` or `retire`. Readers ignore kinds they do not know. */
+    kind: text('kind').notNull(),
+    /** Root task the record belongs to; null for a project-wide record. */
+    taskId: text('task_id').references(() => tasksTasks.id, { onDelete: 'set null' }),
+    /** Kind-specific JSON (TEXT per JSON audit). */
+    bodyJson: text('body_json').notNull(),
+    /** Id of the record this one replaces or retires. */
+    supersedes: text('supersedes'),
+    /** Session that wrote it. Soft: a session that never syncs must not hold the row back. */
+    sessionId: text('session_id'),
+    /** Agent that wrote it, when known. */
+    agent: text('agent'),
+    /** Lead seat epoch at write time; null until the seat is fenced (T15649). */
+    officeEpoch: integer('office_epoch'),
+    /** ISO-8601 write instant. */
+    createdAt: text('created_at').notNull(),
+    /** Natural row identity over id. */
+    uid: text('uid'),
+  },
+  (table) => [
+    index('idx_tasks_lead_records_task_id').on(table.taskId),
+    uniqueIndex('uq_tasks_lead_records_uid').on(table.uid),
+  ],
+);
+
+/**
+ * Superset of the sources the lead hold reader must inspect (T15726).
+ * Keep malformed JSON, escaped spellings and the Unicode case fold of S.
+ * An immediate ASCII alphanumeric suffix excludes both markers even in
+ * Markdown. JSON strings end with a quote, so a bare final STOP still matches.
+ * Ignore only unrelated coverage and decisions, never match on just the
+ * first instance of a key (JSON.parse keeps the last). Empty blocker lists
+ * are common. Membership is independent of retirement and phrasing rules.
+ * New marker words require a matching partial-index migration. INDEXED BY
+ * refuses an absent or incompatible predicate instead of scanning the store.
+ */
+export const SESSION_HOLD_CANDIDATE = String.raw`(CASE
+    WHEN handoff_json IS NULL THEN 0
+    WHEN NOT json_valid(handoff_json) OR instr(handoff_json, char(0)) THEN 1
+    WHEN json_type(handoff_json) <> 'object' THEN 1
+    ELSE json_remove(handoff_json, '$.knowledgeCoverage') GLOB '*[sSſ][tT][oO][pP][^a-zA-Z0-9]*'
+      OR json_remove(handoff_json, '$.knowledgeCoverage') GLOB '*[hH][oO][lL][dD][^a-zA-Z0-9]*'
+      OR instr(json_remove(handoff_json, '$.knowledgeCoverage'), '\u')
+      OR instr(replace(json_remove(handoff_json, '$.knowledgeCoverage'), '"blockers":[]', ''), '"blockers"')
+  END OR
+  CASE
+    WHEN debrief_json IS NULL THEN 0
+    WHEN NOT json_valid(debrief_json) OR instr(debrief_json, char(0)) THEN 1
+    WHEN json_type(debrief_json) <> 'object' THEN 1
+    WHEN json_type(debrief_json, '$.handoff') <> 'object' THEN 1
+    ELSE json_remove(debrief_json, '$.handoff.knowledgeCoverage', '$.decisions') GLOB '*[sSſ][tT][oO][pP][^a-zA-Z0-9]*'
+      OR json_remove(debrief_json, '$.handoff.knowledgeCoverage', '$.decisions') GLOB '*[hH][oO][lL][dD][^a-zA-Z0-9]*'
+      OR instr(json_remove(debrief_json, '$.handoff.knowledgeCoverage', '$.decisions'), '\u')
+      OR instr(replace(json_remove(debrief_json, '$.handoff.knowledgeCoverage', '$.decisions'), '"blockers":[]', ''), '"blockers"')
+  END)`;
+
+/**
  * `tasks_sessions` — work sessions.
  *
  * @task T11360 (target shape)
@@ -675,6 +740,9 @@ export const tasksSessions = sqliteTable(
     index('idx_tasks_sessions_started_at').on(table.startedAt),
     index('idx_tasks_sessions_status_started_at').on(table.status, table.startedAt),
     index('idx_tasks_sessions_status_ended_at').on(table.status, table.endedAt, table.id),
+    index('idx_tasks_sessions_hold_candidates')
+      .on(table.status, table.endedAt, table.id)
+      .where(sql.raw(SESSION_HOLD_CANDIDATE)),
     index('idx_tasks_sessions_orphan_window')
       .on(
         table.status,

@@ -313,6 +313,23 @@ describe('judgeProbe', () => {
     }
   });
 
+  it('guards plain update --note against resume-lead, lead-checkpoint, and CORE barrel (T15739)', () => {
+    const probe = PROBES.find((entry) => entry.name === 'update-note');
+    expect(probe?.args.slice(0, 3)).toEqual(['update', 'T600001', '--note']);
+    expect(probe?.seedLeadHandoff).toBe(true);
+    expect(probe?.ownSession).toBe(true);
+    expect(probe?.env?.CLEO_AGENT_ROLE).toBe('lead');
+    for (const url of [
+      'file:///repo/packages/core/dist/index.js',
+      'file:///repo/packages/core/dist/sessions/resume-lead.js',
+      'file:///repo/packages/core/dist/sessions/lead-checkpoint.js',
+    ]) {
+      const reasons = judgeProbe(probe, { modules: 1, maxRssMb: 60, urls: [url], exitCode: 0 });
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).toContain('forbidden');
+    }
+  });
+
   it('keeps the large-store session start probe seeded and its ceiling below the regressed peak (T14453)', () => {
     const probe = PROBES.find((entry) => entry.name === 'session-start-large-store');
     expect(probe?.args.slice(0, 2)).toEqual(['session', 'start']);

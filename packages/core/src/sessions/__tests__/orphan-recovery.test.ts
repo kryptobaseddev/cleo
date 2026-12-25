@@ -230,6 +230,7 @@ describe('crash-safe sessions (T14996)', () => {
     expect(row?.status).toBe('ended');
     // The derived continuation is persisted with the close, never optional.
     expect(JSON.parse(row?.handoffJson ?? '{}').continuation).toEqual(orphan?.continuation);
+    expect(JSON.parse(row?.handoffJson ?? '{}').generatedContinuation).toBe(true);
     // Its claims are released exactly as a clean end releases them, and its bindings are gone.
     expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
     expect(
@@ -969,7 +970,14 @@ describe('crash-safe sessions (T14996)', () => {
           orphans: undefined,
           projectHandoff: undefined,
           continuity: board.continuity.map((c) =>
-            c.id === HOLDER ? { ...c, continuation: undefined, actionPrStatus: undefined } : c,
+            c.id === HOLDER
+              ? {
+                  ...c,
+                  continuation: undefined,
+                  generatedContinuation: undefined,
+                  actionPrStatus: undefined,
+                }
+              : c,
           ),
           summary: {
             ...board.summary,
@@ -992,6 +1000,8 @@ describe('crash-safe sessions (T14996)', () => {
     expect(crashed.orphans.map((o) => [o.sessionId, o.claims])).toEqual([
       [HOLDER, ['T001', 'T002']],
     ]);
+    expect(clean.continuity.find((c) => c.id === HOLDER)?.generatedContinuation).toBeUndefined();
+    expect(crashed.continuity.find((c) => c.id === HOLDER)?.generatedContinuation).toBe(true);
     const derived = crashed.continuity.find((c) => c.id === HOLDER)?.continuation;
     expect(clean.continuity.find((c) => c.id === HOLDER)?.continuation ?? null).toBeNull();
     expect(derived?.nextActions[0]).toContain('continue T001');

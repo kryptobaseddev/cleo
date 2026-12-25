@@ -1990,6 +1990,39 @@ export type QuerySessionJobListResponses = {
 
 export type QuerySessionJobListResponse = QuerySessionJobListResponses[keyof QuerySessionJobListResponses];
 
+export type QuerySessionDirectiveListData = {
+    body?: {
+        /**
+         * Only this root task
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.list';
+};
+
+export type QuerySessionDirectiveListResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionDirectiveListResponse = QuerySessionDirectiveListResponses[keyof QuerySessionDirectiveListResponses];
+
 export type QuerySessionBoardData = {
     body?: {
         /**
@@ -2005,9 +2038,17 @@ export type QuerySessionBoardData = {
          */
         cursor?: string;
         /**
-         * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result. Recheck using the same flags and cursor=recheckCursor.
+         * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.
          */
         lead?: boolean;
+        /**
+         * Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.
+         */
+        crashCheckpoint?: boolean;
+        /**
+         * What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.
+         */
+        resume?: boolean;
         /**
          * Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.
          */
@@ -2584,6 +2625,10 @@ export type QueryMemoryFindData = {
          * Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.
          */
         includePartial?: boolean;
+        /**
+         * Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall
+         */
+        allowIncomplete?: boolean;
         /**
          * Return each hit as id, type, title, date and its fetch command only
          */
@@ -5673,10 +5718,11 @@ export type MutateTasksUpdateData = {
         status?: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled';
         priority?: 'low' | 'medium' | 'high' | 'critical';
         phase?: string;
-        notes?: string;
+        notes?: string | Array<string>;
         checkpointPr?: number;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;
+        retireHandoff?: boolean;
         labels?: Array<string>;
         addLabels?: Array<string>;
         removeLabels?: Array<string>;
@@ -5756,6 +5802,10 @@ export type MutateTasksUpdateResponses = {
              * Post-mutation task status (add/update/complete).
              */
             status?: string;
+            /**
+             * What happened to the saved lead handoff: saved, kept, replaced or retired. Absent when the task has none.
+             */
+            handoff?: string;
             [key: string]: unknown;
         };
         /**
@@ -7544,6 +7594,121 @@ export type MutateSessionJobReleaseResponses = {
 
 export type MutateSessionJobReleaseResponse = MutateSessionJobReleaseResponses[keyof MutateSessionJobReleaseResponses];
 
+export type MutateSessionDirectiveAddData = {
+    body: {
+        /**
+         * The whole instruction
+         */
+        text: string;
+        /**
+         * Root task it stands on (default: the declared continuation root)
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.add';
+};
+
+export type MutateSessionDirectiveAddResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveAddResponse = MutateSessionDirectiveAddResponses[keyof MutateSessionDirectiveAddResponses];
+
+export type MutateSessionDirectiveReplaceData = {
+    body: {
+        /**
+         * Current directive id
+         */
+        id: string;
+        /**
+         * The whole new instruction
+         */
+        text: string;
+        /**
+         * Why it changed
+         */
+        reason?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.replace';
+};
+
+export type MutateSessionDirectiveReplaceResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveReplaceResponse = MutateSessionDirectiveReplaceResponses[keyof MutateSessionDirectiveReplaceResponses];
+
+export type MutateSessionDirectiveRetireData = {
+    body: {
+        /**
+         * Current directive id
+         */
+        id: string;
+        /**
+         * Why it no longer applies
+         */
+        reason: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.retire';
+};
+
+export type MutateSessionDirectiveRetireResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveRetireResponse = MutateSessionDirectiveRetireResponses[keyof MutateSessionDirectiveRetireResponses];
+
 export type MutateSessionAdoptData = {
     body?: {
         /**
@@ -8747,6 +8912,92 @@ export type QueryMemoryLessonsResponses = {
 };
 
 export type QueryMemoryLessonsResponse = QueryMemoryLessonsResponses[keyof QueryMemoryLessonsResponses];
+
+export type MutateMemoryLessonReplaceData = {
+    body: {
+        /**
+         * Current lesson to replace
+         */
+        id: string;
+        /**
+         * Why the new rule applies
+         */
+        text: string;
+        /**
+         * The new one-line rule
+         */
+        title: string;
+        /**
+         * Store holding the lesson: project or global (found by id when omitted)
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/lesson.replace';
+};
+
+export type MutateMemoryLessonReplaceResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryLessonReplaceResponse = MutateMemoryLessonReplaceResponses[keyof MutateMemoryLessonReplaceResponses];
+
+export type MutateMemoryLessonRetireData = {
+    body: {
+        /**
+         * Current lesson to retire
+         */
+        id: string;
+        /**
+         * Why it no longer applies; kept in the audit log
+         */
+        reason: string;
+        /**
+         * Store holding the lesson: project or global (found by id when omitted)
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/lesson.retire';
+};
+
+export type MutateMemoryLessonRetireResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryLessonRetireResponse = MutateMemoryLessonRetireResponses[keyof MutateMemoryLessonRetireResponses];
 
 export type QueryMemoryWatchData = {
     body?: {

@@ -556,8 +556,8 @@ importers:
         version: 4.3.6
     devDependencies:
       '@cleocode/goal':
-        specifier: ^0.14.3
-        version: 0.14.3
+        specifier: ^0.14.5
+        version: 0.14.5
       '@cleocode/utils':
         specifier: workspace:*
         version: link:../utils
@@ -1434,8 +1434,8 @@ packages:
   '@clack/prompts@1.2.0':
     resolution: {integrity: sha512-4jmztR9fMqPMjz6H/UZXj0zEmE43ha1euENwkckKKel4XpSfokExPo5AiVStdHSAlHekz4d0CA/r45Ok1E4D3w==}
 
-  '@cleocode/goal@0.14.3':
-    resolution: {integrity: sha512-65pOIMTzY7wxiXMFP3J4dEnckivMHm5yVyZBB+aBdsfK/ClIg4SSQvIZmGeBy0Re/hDdYtGvxp3lgQ1DdGvnFg==}
+  '@cleocode/goal@0.14.5':
+    resolution: {integrity: sha512-IbccWhoByHXeAOiclzcit9XfQDGi7Ql1opaPy+StfMFCEfyI3SLHeyXAChnK01REj+EWsFxk1NgAhWN9WS6rGQ==}
     engines: {node: '>=22.14.0', opencode: '>=2.0.22'}
     hasBin: true
     peerDependencies:
@@ -7135,7 +7135,7 @@ snapshots:
       fast-wrap-ansi: 0.1.6
       sisteransi: 1.0.5
 
-  '@cleocode/goal@0.14.3': {}
+  '@cleocode/goal@0.14.5': {}
 
   '@cleocode/lafs-protocol@1.8.0':
     dependencies:

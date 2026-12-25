@@ -228,6 +228,7 @@ export type {
 // physically present (created by `runMigrations` / `drizzle-tasks`) for the
 // exodus source-vs-target equivalence check until E6-L7/L8 removes them.
 export {
+  leadRecords,
   tasksAcceptanceProjectionDirty as acceptanceProjectionDirty,
   tasksAcceptanceProjectionState as acceptanceProjectionState,
   tasksExternalTaskLinks as externalTaskLinks,

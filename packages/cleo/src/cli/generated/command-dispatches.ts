@@ -1476,7 +1476,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'resume',
     description:
-      'Whole project board: every open task by state with evidence, branch/PR head and blockers; ',
+      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
     dispatches: [],
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },
@@ -1573,6 +1573,10 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'session.board',
       'session.context.drift',
       'session.decision.log',
+      'session.directive.add',
+      'session.directive.list',
+      'session.directive.replace',
+      'session.directive.retire',
       'session.end',
       'session.find',
       'session.gc',

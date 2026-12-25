@@ -14,11 +14,17 @@
 
 import { existsSync } from 'node:fs';
 import type {
+  DataAccessor,
   ResumeSummary,
   Session,
   SessionContinuation,
   SessionCountFilter,
+  SessionEndMailbox,
+  SessionEndParams,
+  SessionEndRearmJob,
+  SessionEndResult,
   SessionEndStaleResult,
+  SessionEndStep,
   SessionGcParams,
   SessionGcResult,
   SessionStartWarnings,
@@ -41,7 +47,11 @@ import {
   staleFocusWarning,
   writeFocusState,
 } from '../sessions/focus-state-store.js';
-import { historicalAction, parseHistoricalDebrief } from '../sessions/handoff.js';
+import {
+  historicalAction,
+  parseHistoricalDebrief,
+  readSessionHandoff,
+} from '../sessions/handoff.js';
 import {
   archiveSessions,
   cleanupSessions,
@@ -70,21 +80,29 @@ import {
   suspendSession,
   switchSession,
 } from '../sessions/index.js';
+import type { SessionMailboxClaim } from '../sessions/session-end-release.js';
 import { generateSessionId } from '../sessions/session-id.js';
 import { appendSessionJournalEntry } from '../sessions/session-journal.js';
-import type { TerminalKeyKind } from '../sessions/terminal-identity.js';
+import { resolveTerminalKeys, type TerminalKeyKind } from '../sessions/terminal-identity.js';
+import { trackBackgroundOp } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
   bindCallingTerminalKinds,
+  commitSessionEnd,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
+  leadSessionFix,
+  readSessionEnd,
+  refuseAmbiguousHarness,
   resolveBoundSession,
+  resolveHarnessParent,
   resolveSessionForRead,
   SESSION_UNBOUND_ALTERNATIVES,
   SESSION_UNBOUND_FIX,
   type SessionBindingSource,
+  type SessionEndCommitted,
   type SessionStartConflicts,
   sessionAdoptedEndMessage,
   sessionUnboundMessage,
@@ -165,9 +183,11 @@ function toEngineError<T>(
   const code =
     e.code === ExitCode.SESSION_UNBOUND
       ? 'E_SESSION_UNBOUND'
-      : e.code === ExitCode.TASK_CLAIMED
-        ? 'E_TASK_CLAIMED'
-        : fallbackCode;
+      : e.code === ExitCode.SESSION_AMBIGUOUS
+        ? 'E_SESSION_AMBIGUOUS'
+        : e.code === ExitCode.TASK_CLAIMED
+          ? 'E_TASK_CLAIMED'
+          : fallbackCode;
   const message = e.message ?? fallbackMessage;
   return engineError<T>(code, message, {
     ...(e.code === ExitCode.TASK_CLAIMED && { exitCode: ExitCode.TASK_CLAIMED }),
@@ -559,7 +579,21 @@ function sessionStartConflictError(
     );
   }
   const conflictId = blocking[0]?.id ?? 'unknown';
-  const handleSuffix = agentHandle ? ` for agent '${agentHandle}'` : '';
+  // The name itself is taken, so `--agent <handle>` is what just failed: name what works.
+  if (agentHandle) {
+    // @sync-invariant none:local-only Sessions are machine-local; a name conflict stops a start here only.
+    return engineError(
+      'E_SESSION_CONFLICT',
+      `Agent '${agentHandle}' already has an active session (${conflictId}).`,
+      {
+        fix:
+          `If it is yours, run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
+          `run 'cleo session end --session ${conflictId}', then 'cleo session start --agent ${agentHandle}'. ` +
+          'If another agent runs under that name, start with a different --agent name.',
+        details: { activeSessionId: conflictId, ...counts },
+      },
+    );
+  }
   // T12500 review: never advise ending the blocker — from a second agent that
   // is a scripted way to end SOMEONE ELSE's session. Lead with starting your
   // own (`--agent`) or adopting it if it really is yours.
@@ -576,7 +610,7 @@ function sessionStartConflictError(
       : '';
   return engineError(
     'E_SESSION_CONFLICT',
-    `An active session already exists${handleSuffix} (${conflictId}).${own}${bulk}`,
+    `An active session already exists (${conflictId}).${own}${bulk}`,
     {
       fix:
         `Run 'cleo session start --agent <handle> …' to start your own session, or ` +
@@ -689,6 +723,28 @@ export async function sessionStart(
 
     const now = new Date().toISOString();
     const sessionId = generateSessionId();
+    // T15649: an Agent-tool worker inherits its lead's harness session id. A session that
+    // already owns that harness session is this one's parent, so this one is never the lead.
+    // A failed lookup records the session as its own parent: unknown, so never the lead.
+    const { parentSessionId: harnessParent, owner } = await resolveHarnessParent(
+      sessionId,
+      projectRoot,
+    );
+    if (owner === 'unknown' || owner?.adopted) {
+      const why =
+        owner === 'unknown'
+          ? 'CLEO could not read which session owns this harness'
+          : `this harness also runs session ${owner.session.id}`;
+      const fix = leadSessionFix({
+        other: owner === 'unknown' ? null : owner.session,
+        restart: true,
+      });
+      pushWarning({
+        // @sync-invariant none:local-only The session starts; only its claim to the machine-local seat is in doubt.
+        code: 'W_LEAD_SEAT_UNVERIFIED',
+        message: `Session ${sessionId} started, but it cannot take the lead seat: ${why}. ${fix}`,
+      });
+    }
 
     // T4959: Chain linking — find most recent ended session for same scope
     const previousSessionId = await findNewestEndedSession(
@@ -739,6 +795,7 @@ export async function sessionStart(
       resumeCount: 0,
       ...(params.grade ? { gradeMode: true } : {}),
       ...(params.agentHandle ? { agentHandle: params.agentHandle } : {}),
+      ...(harnessParent ? { parentSessionId: harnessParent } : {}),
       scopeKind,
       scopeId,
       stats: {
@@ -899,11 +956,18 @@ export async function sessionStart(
   }
 }
 
+/** Options of {@link sessionEnd}: `session.end` params except the note and bulk mode. */
+type SessionEndOptions = Pick<
+  SessionEndParams,
+  'nextAction' | 'continuation' | 'sessionSummary' | 'sessionId'
+>;
+
 /**
  * End the caller's session, scoped env-first (T11346 · Epic T11284).
  *
- * Clears the per-session focus state, updates session status, optionally builds
- * a summarization prompt, and appends a session_end journal entry.
+ * Resolves the session, then saves the handoff and debrief, releases the
+ * mailbox, seat and claims, and reads the result back
+ * ({@link endResolvedSession}, T15648).
  *
  * T11346 — the target session is resolved env-first (the CALLER's session via
  * `resolveCurrentSession`), NOT `getActiveSession()` (most-recent active row).
@@ -917,8 +981,8 @@ export async function sessionStart(
  *
  * @param projectRoot - Absolute path to the project root
  * @param notes - Optional notes to record
- * @param params - Optional session summary input + explicit target session id
- * @returns EngineResult with sessionId, ended flag, and optional memoryPrompt
+ * @param params - Next action, continuation, session summary and explicit target session id
+ * @returns The verified end, or an error naming the failed step
  *
  * @task T1573
  * @task T11346
@@ -926,8 +990,9 @@ export async function sessionStart(
 export async function sessionEnd(
   projectRoot: string,
   notes?: string,
-  params?: { sessionSummary?: SessionSummaryInput; sessionId?: string },
-): Promise<EngineResult<{ sessionId: string; ended: boolean; memoryPrompt?: string }>> {
+  params?: SessionEndOptions,
+): Promise<EngineResult<SessionEndResult>> {
+  let target: Session;
   try {
     const accessor = await getTaskAccessor(projectRoot);
 
@@ -961,6 +1026,9 @@ export async function sessionEnd(
       }
       activeSession = bound?.session ?? null;
       if (!activeSession && (await hasActiveSession(projectRoot))) {
+        // T15661: nested harnesses CLEO cannot tell apart get the refusal that says so.
+        const ambiguous = resolveTerminalKeys().find((k) => k.kind === 'ambiguous');
+        if (ambiguous) await refuseAmbiguousHarness(ambiguous, projectRoot);
         return engineError('E_SESSION_UNBOUND', sessionUnboundMessage('end the session'), {
           fix: SESSION_UNBOUND_FIX,
           alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
@@ -981,141 +1049,391 @@ export async function sessionEnd(
       return engineError(
         'E_SESSION_NOT_FOUND',
         `Session '${sessionId}' is ${activeSession.status}, not active — nothing to end.`,
-        { details: { sessionId, status: activeSession.status } },
+        {
+          fix: `cleo session show ${sessionId}`,
+          details: { sessionId, status: activeSession.status },
+        },
       );
     }
-    const now = new Date().toISOString();
-
-    // T11345 — clear the PER-SESSION focus_state key for the resolved session,
-    // not the global key. Ending agent A's session leaves agent B's focus_state
-    // untouched.
-    const focusEnd = await readFocusState(accessor, sessionId);
-    if (focusEnd) {
-      focusEnd.currentTask = null;
-      if (notes) {
-        if (!focusEnd.sessionNotes) focusEnd.sessionNotes = [];
-        focusEnd.sessionNotes.push({ timestamp: now, note: notes });
-      }
-      await writeFocusState(accessor, sessionId, focusEnd);
-    }
-
-    // Bump file_meta generation
-    const fileMetaEnd = await accessor.getMetaValue<Record<string, unknown>>('file_meta');
-    if (fileMetaEnd) {
-      fileMetaEnd.generation = ((fileMetaEnd.generation as number) || 0) + 1;
-      await accessor.setMetaValue('file_meta', fileMetaEnd);
-    }
-
-    // T9505 — Reset CLEO_OWNER_OVERRIDE counter for this session.
-    // The counter is keyed by sessionId and written to
-    // `.cleo/audit/session-override-count.<sessionId>.json`.  Without this
-    // cleanup the count accumulates indefinitely across sessions, leading to
-    // "823 of 10 overrides used" production symptoms.
-    try {
-      const { clearSessionOverrideCount } = await import('../security/override-cap.js');
-      clearSessionOverrideCount(projectRoot, sessionId);
-    } catch {
-      // Best-effort — must never block session end.
-    }
-
-    // Update session record — status is the source of truth
-    if (sessionId !== 'default') {
-      activeSession.status = 'ended';
-      activeSession.endedAt = now;
-      await accessor.upsertSingleSession(activeSession);
-    }
-
-    // T12499: an ended session is no terminal's identity any more.
-    try {
-      await unbindSessionTerminals(sessionId, projectRoot);
-    } catch {
-      // Best-effort — resolution ignores bindings to non-active sessions anyway.
-    }
-
-    // T13425: free the worktree locks this session holds, so a successor's
-    // `--resume` is not refused while the harness pid that spawned it lives on.
-    if (sessionId !== 'default') {
-      const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
-      releaseSessionWorktreeLocks(projectRoot, sessionId);
-    }
-
-    // T140: Build summarization prompt and ingest structured summary if provided
-    let memoryPrompt: string | undefined;
-    try {
-      const { loadConfig } = await import('../config.js');
-      const config = await loadConfig(projectRoot);
-      if (config.brain?.summarization?.enabled) {
-        const sessions = await accessor.loadSessions({ id: sessionId });
-        const endedSession = sessions.find((s: Session) => s.id === sessionId);
-        if (endedSession?.debriefJson) {
-          try {
-            const debrief = parseHistoricalDebrief(endedSession.debriefJson as string);
-            const { buildSummarizationPrompt } = await import('../memory/session-memory.js');
-            const prompt = buildSummarizationPrompt(sessionId, debrief);
-            if (prompt) memoryPrompt = prompt;
-          } catch {
-            // Best-effort
-          }
-        }
-      }
-
-      if (params?.sessionSummary) {
-        const { ingestStructuredSummary } = await import('../memory/session-memory.js');
-        await ingestStructuredSummary(projectRoot, sessionId, params.sessionSummary);
-      }
-    } catch {
-      // Summarization must never block session end
-    }
-
-    // T1263: Append session_end journal entry (best-effort). T14120: no brain
-    // noise scan here. Its whole-graph orphan-edge query held `cleo session end`
-    // for ~120 s on a 1.4 GB store to fill a journal field nothing reads;
-    // brain health is `cleo memory doctor`'s job.
-    try {
-      const agentIdentifier =
-        process.env['CLEO_AGENT_ID'] ?? process.env['CLAUDE_CODE_AGENT_ID'] ?? undefined;
-      const duration = Math.floor(
-        (Date.now() - new Date(activeSession.startedAt).getTime()) / 1000,
-      );
-
-      await appendSessionJournalEntry(projectRoot, {
-        schemaVersion: SESSION_JOURNAL_SCHEMA_VERSION,
-        timestamp: new Date().toISOString(),
-        sessionId,
-        eventType: 'session_end',
-        agentIdentifier,
-        providerId: activeSession.providerId ?? undefined,
-        duration,
-        tasksCompleted: activeSession.tasksCompleted ?? [],
-      });
-    } catch {
-      // Journal write is best-effort — never block session end
-    }
-
-    // T12508: request the session-end SQLite snapshot LAST — after the session
-    // row is persisted as ended and the journal entry is written. A detached
-    // worker takes it, so `cleo session end` (and the SessionEnd hook running
-    // it) returns without waiting for a VACUUM. Never throws.
-    try {
-      const { requestSessionEndSnapshot } = await import('../sessions/session-end-snapshot.js');
-      await requestSessionEndSnapshot(projectRoot);
-    } catch {
-      // Snapshot requests are best-effort — never block session end
-    }
-
-    return engineSuccess({
-      sessionId,
-      ended: true,
-      ...(memoryPrompt && { memoryPrompt }),
-    });
+    target = activeSession;
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
+    // T15661: a typed refusal (E_SESSION_AMBIGUOUS) keeps its code, fix and details too.
+    if (err instanceof CleoError) {
+      // @sync-invariant none:local-only passes a refusal through; no session was written
+      return cleoErrorToEngineResult(err, 'E_NOT_INITIALIZED', 'Task database not initialized');
+    }
     return (
       exodusRefusalToEngineResult(err) ??
-      engineError('E_NOT_INITIALIZED', 'Task database not initialized')
+      // @sync-invariant none:local-only reports a failed read; no session was written
+      engineError('E_NOT_INITIALIZED', 'Task database not initialized', { fix: 'cleo doctor' })
     );
   }
+  return endResolvedSession(projectRoot, target, notes, params);
+}
+
+/** What {@link endResolvedSession} saves before it releases anything. */
+interface SavedSessionEnd {
+  /** The instructions as given, so a rerun with none keeps them. */
+  inputs: SessionEndInputs;
+  /** Absent when the end was interrupted before the debrief was computed. */
+  debrief?: DebriefData;
+  /** Mailboxes whose release was started, for a rerun to prove free. */
+  mailboxes?: readonly SessionMailboxClaim[];
+  /** Epoch of the project office seat when the end began; a later claim is not this session's. */
+  seatEpoch?: number;
+}
+
+/** The instructions one end carries to the next session. */
+type SessionEndInputs = Pick<SessionEndParams, 'note' | 'nextAction' | 'continuation'>;
+
+/** Whether an end was given any instructions (the CLI passes empty lists for none). */
+function hasEndInputs(inputs: SessionEndInputs): boolean {
+  return Boolean(
+    inputs.note?.trim() ||
+      inputs.nextAction?.trim() ||
+      Object.values(inputs.continuation ?? {}).some(
+        (values) => Array.isArray(values) && values.some((v) => typeof v === 'string' && v.trim()),
+      ),
+  );
+}
+
+/** The cause of a failed step, without the statement and values a store error echoes. */
+function endFailureCause(err: unknown): string {
+  const cause = err instanceof Error && err.cause instanceof Error ? err.cause : err;
+  return (cause instanceof Error ? cause.message : String(cause)).split('\n')[0].slice(0, 300);
+}
+
+/**
+ * End one resolved, active session (T15648): save the instructions, prepare
+ * the debrief, save it, verify the save, release the mailbox and the seat,
+ * commit everything at once, verify the commit. The instructions are committed
+ * first because only the caller has them; the debrief can be computed again.
+ * The releases live outside `cleo.db`, so they come before the commit, with the
+ * content already saved: until the commit the session is honestly active, and
+ * rerunning `cleo session end` skips what is already proven done.
+ *
+ * @returns `ended: true` only after the committed state was read back; any
+ *   failed step is an error whose details name it.
+ */
+async function endResolvedSession(
+  projectRoot: string,
+  session: Session,
+  notes: string | undefined,
+  params: SessionEndOptions | undefined,
+): Promise<EngineResult<SessionEndResult>> {
+  const sessionId = session.id;
+  const savedKey = `session_end:${sessionId}`;
+  const warnings: string[] = [];
+  const endedAt = new Date().toISOString();
+  let step: SessionEndStep = 'save';
+  let saved = false;
+  let mailbox: SessionEndMailbox | undefined;
+  let seatReleased: number | null = null;
+  let debrief: DebriefData;
+  let committed: SessionEndCommitted;
+  let rearm: SessionEndRearmJob[] = [];
+  let accessor: DataAccessor;
+  try {
+    accessor = await getTaskAccessor(projectRoot);
+    let inputs: SessionEndInputs = {
+      note: notes,
+      nextAction: params?.nextAction,
+      continuation: params?.continuation,
+    };
+    // An end given no instructions keeps the ones this session already saved:
+    // in an end that was interrupted, or before it was resumed.
+    let kept: HandoffData | null = null;
+    const interrupted = await accessor.getMetaValue<SavedSessionEnd>(savedKey);
+    if (!hasEndInputs(inputs)) {
+      kept = interrupted ? null : readSessionHandoff(session);
+      inputs = interrupted?.inputs ?? {
+        note: kept?.note ?? undefined,
+        nextAction: kept?.nextAction ?? undefined,
+        continuation: kept?.continuation ?? undefined,
+      };
+      if (hasEndInputs(inputs)) {
+        warnings.push('No new instructions were given; kept the ones this session saved before.');
+      } else {
+        // A kill before the first save leaves no trace, so say what is missing.
+        warnings.push(
+          `This session ended without a note. If an earlier end was killed before it saved one, that note is lost: run 'cleo session resume ${sessionId}', then end again with --note.`,
+        );
+      }
+    }
+    const save = async (next: SavedSessionEnd): Promise<void> => {
+      await accessor.setMetaValue(savedKey, next);
+    };
+    const mailboxes = interrupted?.mailboxes;
+    let seatEpoch = interrupted?.seatEpoch ?? null;
+    /** What a rerun needs to prove or fence the releases. */
+    const releases = () => ({
+      ...(mailboxes && { mailboxes }),
+      ...(seatEpoch !== null && { seatEpoch }),
+    });
+    await save({ inputs, ...releases() });
+    saved = true;
+    step = 'prepare';
+    debrief = await computeDebrief(projectRoot, {
+      sessionId,
+      ...inputs,
+      agentIdentifier: session.agentIdentifier ?? null,
+      startedAt: session.startedAt,
+      endedAt,
+    });
+    // Stored actions are already clipped, so the disclosure has to travel with them.
+    if (kept?.nextActionTruncation) {
+      debrief.handoff.nextActionTruncation = kept.nextActionTruncation;
+    }
+    try {
+      const { listBackgroundJobs } = await import('../sessions/background-jobs.js');
+      rearm = (await listBackgroundJobs(projectRoot))
+        .filter((job) => job.sessionId === sessionId && job.restartHold === undefined)
+        .map(({ id, purpose, command, restartHint, state }) => ({
+          id,
+          purpose,
+          command,
+          restartHint,
+          state,
+        }));
+    } catch (err) {
+      warnings.push(`Jobs to re-arm could not be listed: ${endFailureCause(err)}`);
+    }
+
+    const { readSessionSeat, releaseSessionMailbox, releaseSessionSeat } = await import(
+      '../sessions/session-end-release.js'
+    );
+    const seatAgent = session.agentHandle ?? session.agentIdentifier;
+    step = 'seat.release';
+    seatEpoch ??= await readSessionSeat(projectRoot, seatAgent);
+
+    step = 'save';
+    const content = { inputs, debrief };
+    const complete: SavedSessionEnd = { ...content, ...releases() };
+    await save(complete);
+    step = 'save.verify';
+    if (readSessionEnd(sessionId, savedKey, projectRoot).savedJson !== JSON.stringify(complete)) {
+      // @sync-invariant none:local-only the saved copy is a machine-local meta row
+      throw new CleoError(ExitCode.GENERAL_ERROR, 'the saved handoff did not read back the same', {
+        fix: `cleo session end --session ${sessionId}`,
+      });
+    }
+
+    step = 'mail.release';
+    mailbox = await releaseSessionMailbox(projectRoot, session, {
+      pending: mailboxes,
+      save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
+    });
+    if (mailbox.state === 'unresolved') {
+      const lookup = mailbox.receiptId
+        ? 'it looks the receipt up again by itself'
+        : 'it checks again by itself, but AgentMBX looks a release up only by its receipt id and returned none, so it may stay unresolved';
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX; the session stays open
+      throw new CleoError(
+        ExitCode.GENERAL_ERROR,
+        `release of ${mailbox.name} is unresolved: ${mailbox.reason}`,
+        {
+          fix: `Rerun 'cleo session end --session ${sessionId}' later: ${lookup}. Do not claim or release the mailbox by hand; a new holder is never touched.`,
+        },
+      );
+    }
+    step = 'seat.release';
+    seatReleased = await releaseSessionSeat(projectRoot, seatAgent, seatEpoch);
+
+    step = 'commit';
+    committed = await accessor.transaction(() =>
+      commitSessionEnd(
+        sessionId,
+        {
+          endedAt,
+          savedKey,
+          serialize: (claimedTaskIds) => {
+            if (claimedTaskIds.length > 0) debrief.handoff.claimedTaskIdsAtEnd = claimedTaskIds;
+            return {
+              handoffJson: JSON.stringify(debrief.handoff),
+              debriefJson: JSON.stringify(debrief),
+            };
+          },
+        },
+        projectRoot,
+      ),
+    );
+    step = 'commit.verify';
+    const onDisk = readSessionEnd(sessionId, savedKey, projectRoot);
+    if (
+      onDisk.status !== 'ended' ||
+      onDisk.handoffJson !== committed.handoffJson ||
+      onDisk.debriefJson !== committed.debriefJson ||
+      onDisk.claims !== 0
+    ) {
+      // @sync-invariant none:local-only a read-back mismatch reports state and writes nothing
+      throw new CleoError(ExitCode.GENERAL_ERROR, 'the committed end did not read back the same', {
+        fix: `cleo session show ${sessionId} --include debrief`,
+      });
+    }
+  } catch (err) {
+    const refusal = exodusRefusalToEngineResult<SessionEndResult>(err);
+    const typed = refusal && !refusal.success ? refusal.error : null;
+    const fix =
+      typed?.fix ??
+      (err instanceof CleoError && err.fix
+        ? err.fix
+        : step === 'commit.verify'
+          ? `cleo session show ${sessionId} --include debrief`
+          : `cleo session end --session ${sessionId}`);
+    // @sync-invariant none:local-only reports which step of the end failed; the commit is all or nothing
+    return engineError(
+      typed?.code ?? 'E_INTERNAL',
+      `Session end failed at ${step}: ${typed?.message ?? endFailureCause(err)}`,
+      {
+        fix,
+        details: {
+          sessionId,
+          failedStep: step,
+          // A failed read after the commit proves neither outcome.
+          ended: step === 'commit.verify' ? 'unknown' : false,
+          // The instructions are committed, so a rerun keeps them.
+          saved,
+          ...(mailbox && { mailbox }),
+          ...(seatReleased !== null && { seatReleased }),
+        },
+      },
+    );
+  }
+
+  if (committed.captureFailure)
+    warnings.push(
+      `A STOP or HOLD in this note is not a standing directive yet: ${endFailureCause(new Error(committed.captureFailure))}. The handoff has it; record it with 'cleo session directive add'.`,
+    );
+
+  const memoryPrompt = await afterSessionEnd(projectRoot, session, debrief, {
+    accessor,
+    notes,
+    sessionSummary: params?.sessionSummary,
+    warnings,
+  });
+  return engineSuccess({
+    sessionId,
+    ended: true,
+    handoffVerified: true,
+    claimsReleased: committed.claimedTaskIds,
+    mailbox,
+    ...(seatReleased !== null && { seatReleased }),
+    rearm,
+    ...(debrief.handoff.nextActionTruncation && {
+      nextActionTruncation: debrief.handoff.nextActionTruncation,
+    }),
+    ...(memoryPrompt && { memoryPrompt }),
+    ...(warnings.length > 0 && { warnings }),
+  });
+}
+
+/**
+ * Follow-up work of a committed session end. The session is already ended and
+ * verified, so nothing here can fail the command: a failure becomes a warning.
+ *
+ * @returns The summarization prompt, when the project asks for one.
+ */
+async function afterSessionEnd(
+  projectRoot: string,
+  session: Session,
+  debrief: DebriefData,
+  ctx: {
+    accessor: DataAccessor;
+    notes?: string;
+    sessionSummary?: SessionSummaryInput;
+    warnings: string[];
+  },
+): Promise<string | undefined> {
+  const { accessor, notes, sessionSummary, warnings } = ctx;
+  const sessionId = session.id;
+  const attempt = async (what: string, run: () => unknown): Promise<void> => {
+    try {
+      await run();
+    } catch (err) {
+      warnings.push(`${what}: ${endFailureCause(err)}`);
+    }
+  };
+
+  // T11345 — clear the PER-SESSION focus_state key, never the global one, so
+  // ending agent A's session leaves agent B's focus untouched.
+  await attempt('focus not cleared', async () => {
+    const focus = await readFocusState(accessor, sessionId);
+    if (!focus) return;
+    focus.currentTask = null;
+    if (notes) {
+      if (!focus.sessionNotes) focus.sessionNotes = [];
+      focus.sessionNotes.push({ timestamp: new Date().toISOString(), note: notes });
+    }
+    await writeFocusState(accessor, sessionId, focus);
+  });
+  await attempt('store generation not raised', async () => {
+    const fileMeta = await accessor.getMetaValue<Record<string, unknown>>('file_meta');
+    if (!fileMeta) return;
+    fileMeta.generation = ((fileMeta.generation as number) || 0) + 1;
+    await accessor.setMetaValue('file_meta', fileMeta);
+  });
+  // T9505 — without this the per-session CLEO_OWNER_OVERRIDE counter grows forever.
+  await attempt('override counter not reset', async () => {
+    const { clearSessionOverrideCount } = await import('../security/override-cap.js');
+    clearSessionOverrideCount(projectRoot, sessionId);
+  });
+  // T12499: an ended session is no terminal's identity any more.
+  await attempt('terminal not unbound', () => unbindSessionTerminals(sessionId, projectRoot));
+  // T13425: free the worktree locks this session holds, so a successor's
+  // `--resume` is not refused while the harness pid that spawned it lives on.
+  await attempt('worktree locks not released', async () => {
+    const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
+    releaseSessionWorktreeLocks(projectRoot, sessionId);
+  });
+  // T11639: refresh the global manifest mirror, tracked so teardown settles it (T13630).
+  trackBackgroundOp(() =>
+    import('../sessions/session-manifest-mirror.js').then(({ reconcileSessionManifestOnStart }) =>
+      reconcileSessionManifestOnStart(projectRoot, sessionId),
+    ),
+  );
+
+  // T140: build the summarization prompt and ingest a structured summary.
+  let memoryPrompt: string | undefined;
+  await attempt('session summary not recorded', async () => {
+    const { loadConfig } = await import('../config.js');
+    if ((await loadConfig(projectRoot)).brain?.summarization?.enabled) {
+      const { buildSummarizationPrompt } = await import('../memory/session-memory.js');
+      memoryPrompt = buildSummarizationPrompt(sessionId, debrief) || undefined;
+    }
+    if (sessionSummary) {
+      const { ingestStructuredSummary } = await import('../memory/session-memory.js');
+      await ingestStructuredSummary(projectRoot, sessionId, sessionSummary);
+    }
+  });
+  // T13834: from its defining module — the CORE barrel cost every end ~1 s.
+  await attempt('session memory not recorded', async () => {
+    const { persistSessionMemory } = await import('../memory/session-memory.js');
+    await persistSessionMemory(projectRoot, sessionId, debrief);
+  });
+  // T1263. T14120: no brain noise scan here; it held the end for ~120 s on a
+  // 1.4 GB store to fill a journal field nothing reads.
+  await attempt('journal entry not written', () =>
+    appendSessionJournalEntry(projectRoot, {
+      schemaVersion: SESSION_JOURNAL_SCHEMA_VERSION,
+      timestamp: new Date().toISOString(),
+      sessionId,
+      eventType: 'session_end',
+      agentIdentifier:
+        process.env['CLEO_AGENT_ID'] ?? process.env['CLAUDE_CODE_AGENT_ID'] ?? undefined,
+      providerId: session.providerId ?? undefined,
+      duration: Math.floor((Date.now() - new Date(session.startedAt).getTime()) / 1000),
+      tasksCompleted: session.tasksCompleted ?? [],
+    }),
+  );
+  // T12508: request the snapshot LAST, so it holds the ended row and the
+  // journal entry. A detached worker takes it; the end does not wait for it.
+  await attempt('snapshot not requested', async () => {
+    const { requestSessionEndSnapshot } = await import('../sessions/session-end-snapshot.js');
+    await requestSessionEndSnapshot(projectRoot);
+  });
+  return memoryPrompt;
 }
 
 /**
@@ -1816,9 +2134,8 @@ export async function sessionBriefing(
 // ---------------------------------------------------------------------------
 
 /**
- * Compute and persist rich debrief data for a session.
- *
- * Persists as both handoffJson (backward compat) and debriefJson (rich data).
+ * Compute rich debrief data for a session. Writes nothing: {@link sessionEnd}
+ * is the one path that stores a debrief (T15648).
  *
  * @param projectRoot - Absolute path to the project root
  * @param sessionId - Session ID to compute debrief for
@@ -1847,15 +2164,6 @@ export async function sessionComputeDebrief(
       startedAt: session?.startedAt,
       endedAt: session?.endedAt ?? new Date().toISOString(),
     });
-
-    // Persist both handoffJson and debriefJson
-    await persistHandoff(projectRoot, sessionId, debrief.handoff);
-
-    // Persist debriefJson via session update
-    if (session) {
-      session.debriefJson = JSON.stringify(debrief);
-      await accessor.upsertSingleSession(session);
-    }
 
     return engineSuccess(debrief);
   } catch (err: unknown) {

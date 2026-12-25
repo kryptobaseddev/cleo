@@ -484,8 +484,8 @@ async function runHarnessScenario(hostId: HarnessId): Promise<TaskV1HarnessConfo
       process.execPath,
       [
         '-e',
-        `import { MbxNode } from ${JSON.stringify(pathToFileURL(join(agentmbxRoot, 'src/node.ts')).href)};
-         import { startMcpRelay } from ${JSON.stringify(pathToFileURL(join(agentmbxRoot, 'src/mcp-relay.ts')).href)};
+        `import { MbxNode } from ${JSON.stringify(pathToFileURL(join(agentmbxRoot, 'dist/node.js')).href)};
+         import { startMcpRelay } from ${JSON.stringify(pathToFileURL(join(agentmbxRoot, 'dist/mcp-relay.js')).href)};
          const node = new MbxNode(process.env.MBX_HOME, { host: ${JSON.stringify(HOST)} });
          startMcpRelay(node);
          console.log('ready');

@@ -1652,13 +1652,16 @@ export interface TasksUpdateQueryParams {
   priority?: string;
   /** Project-defined task phase, persisted independently of pipelineStage. */
   phase?: string;
-  notes?: string;
+  /** One note or an ordered batch to append atomically. Checkpoints take one note. */
+  notes?: string | string[];
   /** Bind the exact note as the next action to a PR linked to a project root. */
   checkpointPr?: number;
   /** Bind the action to a separate, open task in this project when no PR is in flight. */
   checkpointTask?: string;
   /** Explicit holds for this checkpoint, independent of task status. */
   checkpointBlockers?: string[];
+  /** Retire the saved lead handoff. A plain note always keeps it. */
+  retireHandoff?: boolean;
   labels?: string[];
   addLabels?: string[];
   removeLabels?: string[];
@@ -2836,10 +2839,16 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
     phase: { type: 'string' },
-    notes: { type: 'string' },
+    notes: {
+      type: ['string', 'array'],
+      pattern: '\\S',
+      minItems: 1,
+      items: { type: 'string', pattern: '\\S' },
+    },
     checkpointPr: { type: 'integer', minimum: 1 },
     checkpointTask: { type: 'string', minLength: 1 },
     checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
+    retireHandoff: { type: 'boolean' },
     labels: { type: 'array', items: { type: 'string' } },
     addLabels: { type: 'array', items: { type: 'string' } },
     removeLabels: { type: 'array', items: { type: 'string' } },

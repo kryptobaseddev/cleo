@@ -641,11 +641,12 @@ export const SESSION_END_HOOK_TIMEOUT_SEC = 30;
 /**
  * CLEO's SessionEnd hook object (T13913), Claude Code only: the harness
  * session really ended, so the CLEO session ends. A turn's Stop no longer
- * does. Prints nothing and always exits 0, so a machine without `cleo` (or
- * with an older one) never breaks the exit.
+ * does. A machine without `cleo` (or with an older one) exits 0 silently. Only
+ * an end CLEO could not confirm exits 2 with its stderr kept, which Claude Code
+ * shows to the user (T15648): that session is still active and holds its claims.
  */
 export function sessionEndHookObject(): Record<string, unknown> {
-  const script = `command -v cleo >/dev/null 2>&1 || exit 0; ${SESSION_END_HOOK_ID} --provider claude-code >/dev/null 2>&1; exit 0`;
+  const script = `command -v cleo >/dev/null 2>&1 || exit 0; ${SESSION_END_HOOK_ID} --provider claude-code >/dev/null; [ $? -eq 2 ] && exit 2; exit 0`;
   return {
     type: 'command',
     command: `${script} ${CLEO_HOOK_MARKER}`,

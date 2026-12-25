@@ -13,6 +13,9 @@ import type {
 import { stubObservationClause } from './brain-stub-prune.js';
 import { DISPATCH_TRACE_TEXT_PREFIX } from './dispatch-trace-format.js';
 
+/** Exclude automatic session grades before limiting learning previews. */
+export const EXCLUDE_SESSION_GRADES = "source NOT GLOB 'grade:*'";
+
 /**
  * SQL eligibility shared by current-memory retrieval strategies.
  * Historical retrieval explicitly opts out; no source records are modified.
@@ -73,7 +76,12 @@ export function autoRowExclusionClause(
     // DocAttachmentObservationPayload JSON as the narrative. Requiring it keeps
     // a human note titled "Doc attached: …" in recall; GLOB is case-sensitive,
     // and COALESCE keeps a NULL narrative from making the NOT(…) NULL.
-    return ` AND NOT (${alias}.title GLOB 'Doc attached:*' AND COALESCE(${alias}.narrative, '') LIKE '%"kind":"doc-attachment"%') AND ${alias}.id NOT IN (SELECT id FROM main.brain_observations WHERE ${stubObservationClause()})`;
+    // Each fused hit is checked by id. Building a list of all stub ids for
+    // each check scans the observation store once per result (T15737).
+    // Keep the predicate in its own scope to avoid ambiguous FTS columns.
+    return ` AND NOT (${alias}.title GLOB 'Doc attached:*' AND COALESCE(${alias}.narrative, '') LIKE '%"kind":"doc-attachment"%')
+      AND NOT EXISTS (SELECT 1 FROM main.brain_observations AS stub
+        WHERE stub.id = ${alias}.id AND (${stubObservationClause()}))`;
   }
   return '';
 }

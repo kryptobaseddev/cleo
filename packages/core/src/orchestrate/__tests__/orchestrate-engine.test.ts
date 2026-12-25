@@ -7,6 +7,7 @@
  * @task T4854
  */
 
+import { execFileSync } from 'node:child_process';
 import {
   orchestrateAnalyze,
   orchestrateContext,
@@ -18,8 +19,12 @@ import {
   orchestrateStatus,
   orchestrateValidate,
   orchestrateWaves,
+  sessionComputeDebrief,
   sessionContextInject,
+  sessionDebriefShow,
   sessionEnd,
+  sessionHandoff,
+  sessionResume,
   sessionShow,
   sessionStart,
   sessionStatus,
@@ -29,6 +34,7 @@ import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { engineError } from '../../engine-result.js';
 
 let TEST_ROOT: string;
 let CLEO_DIR: string;
@@ -445,18 +451,21 @@ describe('Orchestrate Engine', () => {
       });
       expect(startResult.success).toBe(true);
 
+      const end = vi.fn(sessionEnd);
       const result = await orchestrateHandoff(
         {
           taskId: 'T102',
           protocolType: 'implementation',
           note: 'handoff complete',
+          nextAction: 'Check the review',
           noWorktree: true,
         },
-        { sessionStatus, sessionEnd, sessionContextInject },
+        { sessionStatus, sessionEnd: end, sessionContextInject },
         TEST_ROOT,
       );
 
       expect(result.success).toBe(true);
+      expect(end).toHaveBeenCalledTimes(1);
       const data = result.data as any;
       expect(data.predecessorSessionId).toBeDefined();
       expect(data.endedSessionId).toBe(data.predecessorSessionId);
@@ -474,6 +483,188 @@ describe('Orchestrate Engine', () => {
       const predecessor = await sessionShow(TEST_ROOT, data.predecessorSessionId as string);
       expect(predecessor.success).toBe(true);
       expect(predecessor.data?.status).not.toBe('active');
+      expect(await sessionHandoff(TEST_ROOT)).toMatchObject({
+        success: true,
+        data: {
+          sessionId: data.predecessorSessionId,
+          handoff: { note: 'handoff complete', nextAction: 'Check the review' },
+        },
+      });
+    });
+
+    it('T15640 preserves the instructions and released claims after the writer exits', async () => {
+      const started = await sessionStart(TEST_ROOT, { scope: 'epic:T100', name: 'writer' });
+      if (!started.success) throw new Error(started.error.message);
+      const sessionId = started.data.id;
+      const { getTaskAccessor } = await import('../../store/data-accessor.js');
+      await (await getTaskAccessor(TEST_ROOT)).claimTask('T103', {
+        sessionId,
+        agentId: null,
+        mode: 'acquire',
+      });
+      const inputs = { note: 'Stop until review Δ\nKeep both lines.', nextAction: 'Read T103' };
+      const home = join(TEST_ROOT, 'home');
+      mkdirSync(home, { recursive: true });
+      const dist = new URL('../../../dist/', import.meta.url);
+      const run = (script: string) =>
+        execFileSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `import assert from 'node:assert/strict';
+             import { sessionEnd, sessionStatus, sessionContextInject, sessionHandoff } from '${dist}session/engine-ops.js';
+             import { awaitBackgroundOps } from '${dist}store/background-ops.js';
+             import { closeAllDatabases } from '${dist}store/sqlite.js';
+             const root = process.cwd();
+             const inputs = JSON.parse(process.argv[1]);
+             ${script}
+             await awaitBackgroundOps();
+             await closeAllDatabases();`,
+            JSON.stringify(inputs),
+          ],
+          {
+            cwd: TEST_ROOT,
+            env: {
+              PATH: process.env.PATH,
+              HOME: home,
+              CLEO_HOME: join(home, 'cleo'),
+              CLEO_ROOT: TEST_ROOT,
+              CLEO_DIR,
+              CLEO_SESSION_ID: sessionId,
+              CLEO_SESSION_END_SNAPSHOT: 'inline',
+              CLEO_AGENTMBX_DISABLE: '1',
+              CLEO_DISABLE_AUTO_SYNC: '1',
+            },
+            timeout: 30000,
+          },
+        );
+      run(`import { orchestrateHandoff } from '${dist}orchestrate/handoff-ops.js';
+           const result = await orchestrateHandoff(
+             { taskId: 'T102', protocolType: 'implementation', noWorktree: true, ...inputs },
+             { sessionStatus, sessionEnd, sessionContextInject }, root);
+           assert.equal(result.success, true, result.error?.message);`);
+      run(`const result = await sessionHandoff(root);
+           assert.equal(result.data.sessionId, process.env.CLEO_SESSION_ID);
+           assert.equal(result.data.handoff.note, inputs.note);
+           assert.equal(result.data.handoff.nextAction, inputs.nextAction);
+           assert.deepEqual(result.data.handoff.claimedTaskIdsAtEnd, ['T103']);`);
+    }, 65000);
+
+    it('T15640 refuses a replacement before ending a resumed session or releasing its claim', async () => {
+      const started = await sessionStart(TEST_ROOT, { scope: 'epic:T100', name: 'resumed' });
+      if (!started.success) throw new Error(started.error.message);
+      const { id } = started.data;
+      const original = {
+        note: 'Keep this',
+        continuation: { nextActions: ['Review T103'], blockers: ['Wait for approval'] },
+      };
+      const ended = await sessionEnd(TEST_ROOT, original.note, { sessionId: id, ...original });
+      if (!ended.success) throw new Error(ended.error.message);
+      if (!('handoffVerified' in ended.data && ended.data.handoffVerified)) {
+        expect((await sessionComputeDebrief(TEST_ROOT, id, original)).success).toBe(true);
+      }
+      const resumed = await sessionResume(TEST_ROOT, id);
+      if (!resumed.success) throw new Error(resumed.error.message);
+      const { getTaskAccessor } = await import('../../store/data-accessor.js');
+      const store = await getTaskAccessor(TEST_ROOT);
+      const claim = await store.claimTask('T103', {
+        sessionId: id,
+        agentId: null,
+        mode: 'acquire',
+      });
+      expect(claim?.sessionId).toBe(id);
+      const end = vi.fn(sessionEnd);
+      const spawn = vi.spyOn(await import('../spawn-ops.js'), 'orchestrateSpawn');
+      try {
+        const result = await orchestrateHandoff(
+          { taskId: 'T102', protocolType: 'implementation', note: 'Replacement', noWorktree: true },
+          { sessionStatus, sessionEnd: end, sessionContextInject },
+          TEST_ROOT,
+        );
+        expect(result).toMatchObject({
+          success: false,
+          error: { code: 'E_ALREADY_EXISTS', details: { sessionId: id, ended: false } },
+        });
+        expect(end).not.toHaveBeenCalled();
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        spawn.mockRestore();
+      }
+      expect((await store.loadSingleTask('T103'))?.claim).toEqual(claim);
+      expect(await sessionStatus(TEST_ROOT)).toMatchObject({
+        success: true,
+        data: { session: { id, status: 'active', debriefJson: resumed.data.debriefJson } },
+      });
+      expect(await sessionDebriefShow(TEST_ROOT, id)).toMatchObject({
+        success: true,
+        data: { handoff: original },
+      });
+    });
+
+    it('T15640 keeps an uncertain commit receipt and names the step to resume at (T15648)', async () => {
+      const started = await sessionStart(TEST_ROOT, { scope: 'epic:T100', name: 'uncertain' });
+      if (!started.success) throw new Error(started.error.message);
+      const receipt = engineError<never>('E_INTERNAL', 'Readback interrupted', {
+        details: { sessionId: started.data.id, ended: 'unknown', failedStep: 'commit.verify' },
+        fix: `cleo session show ${started.data.id} --include debrief`,
+      });
+      const end = vi.fn(sessionEnd).mockResolvedValueOnce(receipt);
+      const result = await orchestrateHandoff(
+        { taskId: 'T102', protocolType: 'implementation', note: 'Wait', noWorktree: true },
+        { sessionStatus, sessionEnd: end, sessionContextInject },
+        TEST_ROOT,
+      );
+      expect(end).toHaveBeenCalledTimes(1);
+      if (receipt.success) throw new Error('the receipt must be a failure');
+      expect(result).toMatchObject({
+        success: false,
+        error: {
+          code: receipt.error.code,
+          message: receipt.error.message,
+          details: {
+            sessionId: started.data.id,
+            ended: 'unknown',
+            failedStep: 'commit.verify',
+            idempotency: { safeRetryFrom: 'session.show' },
+            steps: { spawn: { status: 'skipped' } },
+          },
+          fix: expect.stringMatching(
+            new RegExp(`cleo session show ${started.data.id} .*cleo orchestrate spawn T102`),
+          ),
+        },
+      });
+    });
+
+    it('T15640 reports a failed handoff read after end without spawning or repeating end', async () => {
+      const started = await sessionStart(TEST_ROOT, { scope: 'epic:T100', name: 'partial' });
+      if (!started.success) throw new Error(started.error.message);
+      const handoffs = await import('../../sessions/handoff.js');
+      const read = vi.spyOn(handoffs, 'getHandoff').mockRejectedValueOnce(new Error('offline'));
+      const end = vi.fn(sessionEnd);
+      try {
+        const result = await orchestrateHandoff(
+          { taskId: 'T102', protocolType: 'implementation', nextAction: 'Check', noWorktree: true },
+          { sessionStatus, sessionEnd: end, sessionContextInject },
+          TEST_ROOT,
+        );
+        expect(result).toMatchObject({
+          success: false,
+          error: {
+            code: 'E_HANDOFF_UNVERIFIED',
+            details: {
+              ended: true,
+              endedSessionId: started.data.id,
+              handoffVerified: false,
+              idempotency: { safeRetryFrom: 'orchestrate.spawn' },
+              steps: { sessionEnd: { status: 'completed' }, spawn: { status: 'skipped' } },
+            },
+          },
+        });
+        expect(end).toHaveBeenCalledTimes(1);
+      } finally {
+        read.mockRestore();
+      }
     });
 
     it('should fail with no active session and surface step metadata', async () => {

@@ -111,12 +111,14 @@ const OUTPUT_CONTRACTS = /\/core\/dist\/dispatch\/contracts\/output-contracts\.j
 const DRIZZLE_ESM_DRIVER = /\/drizzle-orm\/node-sqlite\/driver\.js$/;
 /** Any file of drizzle's CommonJS build: the store falls back to it only when require(esm) fails. */
 const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
-/**
- * A second YAML parser beside core's `yaml`: js-yaml, or gray-matter (which
+/** A second YAML parser beside core's `yaml`: js-yaml, or gray-matter (which
  * bundles js-yaml 3). `docs fetch` loaded all three through the CAAMP skill
  * library until T15077.
  */
 const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
+/** Lead handoff / crash-checkpoint modules plain `update --note` must never load (T15739). */
+const RESUME_LEAD = /\/core\/dist\/sessions\/resume-lead\.js$/;
+const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
 
 /**
  * @typedef {object} Probe
@@ -149,6 +151,8 @@ const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
  * @property {number} [seedGateTasks] - Run in a project of its own seeded with that
  *   many open tasks whose acceptance holds a structured gate of every kind
  *   (T15077): reading one validates each gate, which must not load zod.
+ * @property {boolean} [seedLeadHandoff] - Run in a project of its own whose continuation
+ *   root holds a typed lead handoff (T15646).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -340,6 +344,20 @@ export const PROBES = Object.freeze([
     maxRssMb: 260,
   },
   {
+    // T15646: a bare `cleo resume` prints the typed lead handoff to the session a stub
+    // AgentMBX names as the lead. The field read exits non-zero if it falls back to the
+    // board. 514 modules, 148 MB on ubuntu-latest.
+    name: 'resume-lead',
+    args: ['resume', '--no-prs', '--field', '/data/savedNextAction'],
+    env: { CLEO_AGENTMBX_BIN: './agentmbx', CLAUDE_CODE_SESSION_ID: 'probe-lead' },
+    needsProject: true,
+    seedLeadHandoff: true,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 560,
+    maxRssMb: 200,
+  },
+  {
     name: 'next',
     args: ['next'],
     needsProject: true,
@@ -364,6 +382,23 @@ export const PROBES = Object.freeze([
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
     maxModules: 860,
+    maxRssMb: 240,
+  },
+  {
+    // T15739: a plain `cleo update --note` (even on a task with typed
+    // leadHandoff history, prose mentioning "leadHandoff", and
+    // CLEO_AGENT_ROLE=lead) must load neither resume-lead / lead-checkpoint
+    // (isHandoffNote and newestLeadHandoff live in leaf sessions/handoff-note.js)
+    // nor the CORE barrel via task-v1-projection.
+    name: 'update-note',
+    args: ['update', 'T600001', '--note', 'probe note mentioning "leadHandoff"'],
+    env: { CLEO_AGENT_ROLE: 'lead' },
+    needsProject: true,
+    seedLeadHandoff: true,
+    ownSession: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS, RESUME_LEAD, LEAD_CHECKPOINT],
+    expectExit: 0,
+    maxModules: 980,
     maxRssMb: 240,
   },
   {
@@ -962,6 +997,73 @@ function seedGateTasks(sandbox, project, count) {
 }
 
 /**
+ * Give a sandbox project a continuation root with a typed lead handoff (T15646),
+ * then settle its store.
+ *
+ * @param {string} sandbox
+ * @param {string} project - Sandbox project directory (already initialised).
+ */
+function seedLeadHandoff(sandbox, project) {
+  const manifestPath = join(project, '.cleo', 'project.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const [root, source] = ['T600001', 'T600002'];
+  manifest.resumeAnchors = {
+    schemaVersion: 1,
+    projectId: manifest.id,
+    rootTaskIds: [root, source],
+    continuation: { kind: 'task', id: root },
+    source: { kind: 'task', id: source },
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const lead = {
+    key: manifest.id,
+    epoch: 1,
+    state: 'live',
+    evidence: null,
+    head: {
+      agent: 'probe-lead',
+      host: 'probe',
+      kind: 'owner',
+      authority: 'owner',
+      exp: '2099-01-01T00:00:00.000Z',
+    },
+    liveness: {
+      scope: 'native',
+      state: 'active',
+      authoritative: true,
+      heartbeat_age_s: 1,
+      stale_after_s: 600,
+      session: { cli: 'claude', session_id: 'probe-lead' },
+    },
+  };
+  writeFileSync(join(project, 'agentmbx'), `#!/bin/sh\necho '${JSON.stringify(lead)}'\n`, {
+    mode: 0o700,
+  });
+  const head = 'ab'.repeat(20);
+  const leadHandoff = {
+    sourceTaskIds: [root, source],
+    prNumber: 1,
+    revisionSha: head,
+    receiptId: 'receipt-1',
+    blockers: ['Hold the release'],
+    savedNextAction: 'Merge the open PR',
+  };
+  const db = new DatabaseSync(join(project, '.cleo', 'cleo.db')); // db-open-allowed: throwaway sandbox store seeded by gate 39
+  try {
+    const insert = db.prepare(
+      `INSERT INTO tasks_tasks (id, title, status, priority, notes_json, created_at)
+       VALUES (?, ?, 'pending', 'medium', ?, '2026-01-01T00:00:00.000Z')`,
+    );
+    insert.run(root, 'continuation', JSON.stringify([JSON.stringify({ leadHandoff })]));
+    const openPRs = [{ number: 1, head, receiptId: 'receipt-1' }];
+    insert.run(source, 'queue', JSON.stringify([JSON.stringify({ openPRs })]));
+  } finally {
+    db.close();
+  }
+  settleSeededStore(sandbox, project);
+}
+
+/**
  * Start a session in the sandbox project, for the probes that need one.
  *
  * @param {string} sandbox
@@ -1220,6 +1322,9 @@ export function main({
       if (probe.seedEndedSessions) {
         probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
         seedEndedSessions(sandbox, probeProject, probe.seedEndedSessions);
+      } else if (probe.seedLeadHandoff) {
+        probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
+        seedLeadHandoff(sandbox, probeProject);
       } else if (probe.seedGateTasks) {
         // T15077: the gate probes share one seeded project.
         if (gateProject === '') {

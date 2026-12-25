@@ -1,5 +1,7 @@
 /**
- * `cleo resume` (T14919): the whole project board in one call. A fresh agent
+ * `cleo resume` leads with the typed lead handoff when the project has one
+ * (T15646). Otherwise, or with `--board`, it prints the whole project board in
+ * one call (T14919). A fresh agent
  * that knows only the project path gets every open task grouped by state
  * class (active, paused, waiting-on-owner, blocked, ready, proposed) with its
  * last evidence, branch or PR head, blocking dependency and waiting-on flag;
@@ -41,10 +43,15 @@ export const resumeCommand = defineCommand({
   meta: {
     name: 'resume',
     description:
-      'Whole project board: every open task by state with evidence, branch/PR head and blockers; ' +
-      'merge queue, owner questions, jobs and agents to respawn, with spawn commands',
+      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. " +
+      'Otherwise, or with --board, the whole project board: every open task by state, merge queue, owner questions, jobs and agents to respawn',
   },
   args: {
+    board: {
+      type: 'boolean',
+      description:
+        'Print the whole project board even when a typed lead handoff exists. Implied by --state, --limit, --cursor, --git-cursor, --no-git-page, --compact and --jobs.',
+    },
     compact: {
       type: 'boolean',
       description:
@@ -163,6 +170,26 @@ export const resumeCommand = defineCommand({
       }
       cliOutput(page.data, { command: 'resume', operation: RESUME_BOARD_OPERATION });
       return;
+    }
+    // A bare `cleo resume` leads with the typed handoff (T15646), read-only while another live
+    // session holds the lead seat. Any board option asks for the board.
+    const wantsBoard =
+      args.board === true ||
+      args.compact === true ||
+      args['git-page'] === true ||
+      skipGitPage ||
+      [state, limit, cursor, gitCursor].some((option) => option !== undefined);
+    if (!wantsBoard) {
+      const { computeLeadContinuity } = await import('@cleocode/core/sessions/resume-board.js');
+      const view = await computeLeadContinuity(getProjectRoot(), {
+        prs: !negatedFlag(args, 'prs'),
+        mbx: !negatedFlag(args, 'mbx'),
+        reconcile: true,
+      });
+      if (view) {
+        cliOutput(view, { command: 'resume', operation: RESUME_BOARD_OPERATION });
+        return;
+      }
     }
     // This root command calls core directly, bypassing dispatch middleware, so it fits
     // its own ceiling. Never import dispatch/lib here: sharing those modules with the

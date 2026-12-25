@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.23.0
+version: 2.25.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.23.0
+  version: 2.25.0
   tier: core
   install: harness
   covers:
@@ -30,7 +30,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-12-21
+  lastReviewed: 2026-12-24
   stability: stable
 ---
 
@@ -140,7 +140,9 @@ A database or service started for a test run must not outlive it. A `docker run`
 Start a dev server, watcher or browser only with `cleo run --class server -- <command>`: never directly, in the background (`&`), or with `nohup`. On 2026-12-18 an unsupervised next-server grew to about 62 GB, drove swap to 97% and stalled every worker on the machine.
 
 - The server runs supervised in the background, under a guard that stops it if its supervisor dies, with a heap cap derived from RAM (a stricter `--max-old-space-size` you set is kept), an idle window (default 30 min without output, `--idle-min`), a maximum lifetime (default 240 min, `--ttl-min`) and a ceiling on the physical memory footprint of its whole process tree, compressed and swapped pages included (default a quarter of RAM, `--ceiling-mb`). Over its ceiling it gets SIGTERM, then SIGKILL after a grace period. After SIGKILL the supervisor waits for the whole process group to disappear within its cleanup deadline. Descendants can outlast the guard.
-- The envelope names its job id and log file; `cleo session job list` shows it. It stops when your task completes, you report worker_done, your claim lapses, your session ends or your harness exits. A stop for any other reason is noted on your task and listed by `cleo resume`.
+- The envelope names its job id and log file; `cleo session job list` shows it. It stops when your task completes, you report worker_done, your claim lapses, your session ends or your harness exits. A stop for any other reason is noted on your task and listed by `cleo resume --board`.
+
+- A failed owner probe alone does not stop a server. The registry checks the process start time so a reused PID cannot establish liveness on its own. If a job shows `unknown`, verify the original process before starting another copy.
 
 ### Post-Execution
 
@@ -391,7 +393,7 @@ Never force a live claim to get unblocked: pick another task (`cleo next`) or
 report the conflict to your orchestrator.
 
 After 60 minutes of silence by default (`CLEO_UNOWNED_AFTER_MINUTES`),
-`cleo briefing` warns `W_UNOWNED_CLAIMS` and `cleo resume` lists the claim
+`cleo briefing` warns `W_UNOWNED_CLAIMS` and `cleo resume --board` lists the claim
 under `unowned` (T14926). A worker can still be running after its lease expires.
 
 Start with `cleo unclaim --unowned --dry-run`. It shares the `recoveryClaims`
@@ -408,13 +410,13 @@ checking every affected holder. Restart only tasks the release actually returned
 
 After a crash, CLEO can recover recorded work (T14996). A session whose
 harness process is proven gone is closed by the next unbound mutation or
-`cleo resume`: CLEO first writes the handoff a clean end would, with a
+`cleo resume --board`: CLEO first writes the handoff a clean end would, with a
 continuation derived from the audit log, its claims, branch commits and linked
 PRs, and only then releases its claims (if that write fails, the session keeps
 every claim, nothing of it is released, and `recovery.failed` says so). A
 session nothing proves gone (a Claude Code or Codex session id records no
 process, or no binding at all) is never closed, however long it was silent:
-`cleo resume` reports it under `recovery.kept` as `liveness-unknown`.
+`cleo resume --board` reports it under `recovery.kept` as `liveness-unknown`.
 `claude --resume` or `codex resume` (same provider id, same harness kind and
 worktree) keeps its session after a crash, with an audited
 `session_crash_resumed` receipt and a once-only notice (`resumed session X
@@ -426,7 +428,7 @@ bound session starts one when the terminal identity is unambiguous (never for
 an unqualified caller of a harness live agents share, and never taking a
 worktree a live session owns); in the same harness and worktree it continues
 the crashed session once and adopts its claims, reported as
-`W_SESSION_CONTINUED`. From anywhere else, `cleo resume` lists the dead
+`W_SESSION_CONTINUED`. From anywhere else, `cleo resume --board` lists the dead
 session under `orphans` (each orphan is offered once), and one audited call
 takes its claims:
 
@@ -444,7 +446,7 @@ Task executor sessions support long-running work with a **72-hour timeout**. Ses
 
 Ending the session is optional (D11268): a crash or a skipped end loses
 nothing, and no handoff doc is written. Keep intent in normal work instead,
-which `cleo resume` shows per task:
+which `cleo resume --board` shows per task:
 
 ```bash
 cleo update {{TASK_ID}} --note "<what next, why>"   # also: commits, PR body, verdicts, cleo ask
@@ -470,7 +472,7 @@ cleo session gc --max-age 1
 | Practice | Rationale |
 |----------|-----------|
 | Note intent on the task, not in an end note | `cleo resume` reads task notes, commits and PR bodies |
-| Record external waits on the task | `--waiting-on`/`--waiting-for`/`--waiting-until` show in `cleo resume` |
+| Record external waits on the task | `--waiting-on`/`--waiting-for`/`--waiting-until` show in `cleo resume --board` |
 | Check session status on startup | Resume existing session if applicable |
 | Report session issues | Blocked sessions need orchestrator attention |
 

@@ -12,6 +12,8 @@
  *   cleo memory decision-find   — search architectural decisions (primary lookup)
  *   cleo memory decision-get    — one decision by id, with the call that recorded it
  *   cleo memory decision-store  — store an architectural decision
+ *   cleo memory lesson-replace — replace a lesson with a corrected one
+ *   cleo memory lesson-retire  — retire a lesson that no longer applies
  *   cleo memory link        — connect a decision/observation to a task
  *   cleo memory trace       — BFS graph traversal
  *   cleo memory related     — 1-hop graph neighbours
@@ -221,7 +223,11 @@ const findCommand = defineCommand({
     'include-partial': {
       type: 'boolean',
       description:
-        'Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.',
+        'Include marked partial matches and lesson suggestions (default except with pattern or learning filters).',
+    },
+    'exact-only': {
+      type: 'boolean',
+      description: 'Exclude partial matches and lesson suggestions.',
     },
     compact: {
       type: 'boolean',
@@ -262,17 +268,23 @@ const findCommand = defineCommand({
       return;
     }
 
-    if (
-      args['include-partial'] &&
-      (args['pattern-type'] !== undefined ||
-        args['min-confidence'] !== undefined ||
-        args.actionable)
-    ) {
+    const filtered =
+      args['pattern-type'] !== undefined || args['min-confidence'] !== undefined || args.actionable;
+    if (args['include-partial'] && (args['exact-only'] || filtered)) {
+      // @sync-invariant none:input-shape incompatible search flags
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
-        '--include-partial cannot be combined with --pattern-type, --min-confidence or --actionable. Omit --include-partial to keep those filters.',
+        '--include-partial cannot be combined with --exact-only, --pattern-type, --min-confidence or --actionable.',
+        { fix: 'Omit --include-partial to keep those filters.' },
       );
     }
+    const includePartial =
+      !filtered && !args['exact-only'] && !negatedFlag(args, 'include-partial');
+    // T15659: only a requested partial search refuses when a store cannot be read.
+    const partial = {
+      includePartial,
+      ...(includePartial && !args['include-partial'] && { allowIncomplete: true }),
+    };
 
     if (memType === 'lesson') {
       // T14321: lessons are observations in either brain, matched on rule and why.
@@ -284,7 +296,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           lessons: true,
-          ...(args['include-partial'] === true && { includePartial: true }),
+          ...partial,
           compact: args.compact === true,
         },
         { command: 'memory', operation: 'memory.find' },
@@ -294,7 +306,7 @@ const findCommand = defineCommand({
       !args.history &&
       !args.docs &&
       !args.compact &&
-      !args['include-partial']
+      !includePartial
     ) {
       await dispatchFromCli(
         'query',
@@ -312,7 +324,7 @@ const findCommand = defineCommand({
       !args.history &&
       !args.docs &&
       !args.compact &&
-      !args['include-partial']
+      !includePartial
     ) {
       await dispatchFromCli(
         'query',
@@ -336,7 +348,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           includeHistory: args.history,
-          ...(args['include-partial'] === true && { includePartial: true }),
+          ...partial,
           // T14197: docs are a default source of an untyped, agent-free search.
           ...findTables(
             memType,
@@ -702,11 +714,12 @@ const decisionStoreCommand = defineCommand({
     },
     supersedes: {
       type: 'string',
-      description: 'Decision ID that this decision supersedes (e.g. D001)',
+      description:
+        'Decision ID that this decision replaces, in the same store (e.g. D001). An accepted decision stays current until this one is stored with --confirmation-state accepted',
     },
     'superseded-by': {
       type: 'string',
-      description: 'Decision ID that has superseded this decision (e.g. D002)',
+      description: 'Current decision ID that already replaces this one (e.g. D002)',
     },
     'confirmation-state': {
       type: 'string',
@@ -2692,6 +2705,57 @@ const lessonsCommand = makeMemorySubcommand({
   }),
 });
 
+const lessonScopeArg = {
+  type: 'string',
+  description: 'Store holding the lesson: project or global (found by id when omitted)',
+} as const;
+
+/** cleo memory lesson-replace — store a corrected lesson and retire the old one (T15658). */
+const lessonReplaceCommand = makeMemorySubcommand({
+  name: 'lesson-replace',
+  description:
+    'Replace a lesson with a corrected one: --title is the new one-line rule, the text is why. The old lesson is kept as history and no longer served.',
+  args: {
+    id: { type: 'positional', description: 'Current lesson ID (O-...)', required: true },
+    text: { type: 'positional', description: 'Why the new rule applies', required: true },
+    title: { type: 'string', description: 'The new one-line rule', required: true },
+    scope: lessonScopeArg,
+  },
+  gateway: 'mutate',
+  operation: 'lesson.replace',
+  output: { command: 'memory-lesson-replace', operation: 'memory.lesson.replace' },
+  paramBuilder: (args) => ({
+    id: args['id'],
+    text: args['text'],
+    title: args['title'],
+    ...(args['scope'] !== undefined && { scope: args['scope'] }),
+  }),
+});
+
+/** cleo memory lesson-retire — stop serving a lesson that no longer applies (T15658). */
+const lessonRetireCommand = makeMemorySubcommand({
+  name: 'lesson-retire',
+  description:
+    'Retire a lesson that no longer applies and has no replacement. It is kept as history and no longer served.',
+  args: {
+    id: { type: 'positional', description: 'Current lesson ID (O-...)', required: true },
+    reason: {
+      type: 'string',
+      description: 'Why it no longer applies; kept in the audit log',
+      required: true,
+    },
+    scope: lessonScopeArg,
+  },
+  gateway: 'mutate',
+  operation: 'lesson.retire',
+  output: { command: 'memory-lesson-retire', operation: 'memory.lesson.retire' },
+  paramBuilder: (args) => ({
+    id: args['id'],
+    reason: args['reason'],
+    ...(args['scope'] !== undefined && { scope: args['scope'] }),
+  }),
+});
+
 /**
  * cleo memory diary — group command hosting read / write subcommands (T1006).
  */
@@ -2926,6 +2990,8 @@ export const memoryCommand = defineCommand({
     'dedup-scan': dedupScanCommand,
     'prune-stubs': pruneStubsCommand,
     lessons: lessonsCommand,
+    'lesson-replace': lessonReplaceCommand,
+    'lesson-retire': lessonRetireCommand,
     'quarantine-auto-rows': quarantineAutoRowsCommand,
     'supersede-rollback': supersedeRollbackCommand,
     'contradiction-rollback': contradictionRollbackCommand,

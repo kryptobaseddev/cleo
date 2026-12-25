@@ -1,0 +1,406 @@
+import { execFileSync, fork } from 'node:child_process';
+import { once } from 'node:events';
+import {
+  existsSync,
+  linkSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it } from 'vitest';
+import {
+  backupPath,
+  recoveredTaskStatus,
+  recoveryVerdict,
+  rehearseLeadRecovery,
+  scoreLeadRecovery,
+} from '../lead-recovery-rehearsal.mjs';
+import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
+
+// After a build, opt in to the real CLI with a local dated backup. CI
+// needs neither customer data nor a built CLI for the scoring tests.
+const snapshot = process.env.LEAD_REHEARSAL_BACKUP;
+if (snapshot) {
+  it('cleans up on disconnect and reaps a killed guard without touching another rehearsal', async () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'lead-cleanup-')));
+    const children = [];
+    const open = async () => {
+      const child = fork(
+        new URL('../lead-recovery-rehearsal.mjs', import.meta.url),
+        ['--fixture-scratch'],
+        {
+          env: sandboxEnvironment(base),
+          execArgv: [],
+        },
+      );
+      const exited = once(child, 'exit');
+      children.push({ child, exited });
+      const [root] = await Promise.race([
+        once(child, 'message'),
+        exited.then(() => {
+          throw Error('Guard failed to start');
+        }),
+      ]);
+      expect(root.startsWith(base + '/')).toBe(true);
+      writeFileSync(join(root, 'seed.db'), 'synthetic');
+      return { child, exited, root };
+    };
+    try {
+      const active = await open();
+      const abandoned = await open();
+      abandoned.child.kill('SIGKILL');
+      await abandoned.exited;
+      expect(existsSync(abandoned.root)).toBe(true);
+      const next = await open();
+      expect(existsSync(abandoned.root)).toBe(false);
+      expect(existsSync(active.root)).toBe(true);
+      next.child.disconnect();
+      expect((await next.exited)[0]).toBe(0);
+      expect(existsSync(next.root)).toBe(false);
+    } finally {
+      for (const { child, exited } of children) {
+        if (child.connected) child.disconnect();
+        await exited;
+      }
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it.each([
+    'parent',
+    'guard',
+    'worker',
+    'guard and parent',
+  ])('reaps the active CLI and store after killing the %s', async (target) => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'lead-parent-kill-')));
+    const parent = fork(
+      new URL('../lead-recovery-rehearsal.mjs', import.meta.url),
+      ['--snapshot', snapshot],
+      {
+        env: sandboxEnvironment(base),
+        execArgv: [],
+      },
+    );
+    const exited = once(parent, 'exit');
+    // Only follow children of our own fork. No process is signalled by name.
+    const processes = () =>
+      execFileSync('ps', ['-Aww', '-o', 'pid=,ppid=,command='], {
+        encoding: 'utf8',
+        maxBuffer: 16 * 1024 * 1024,
+      })
+        .trim()
+        .split('\n')
+        .map((line) => line.trim().split(/\s+/));
+    try {
+      let chain;
+      await expect
+        .poll(
+          () => {
+            if (parent.exitCode !== null || parent.signalCode)
+              throw Error('Rehearsal exited before session start');
+            const rows = processes();
+            const child = (pid) => rows.find((row) => row[1] === pid);
+            const guard = child(String(parent.pid));
+            const worker = child(guard?.[0]);
+            const cli = child(worker?.[0]);
+            if (!cli?.join(' ').includes('session start --name Rehearsal writer')) return false;
+            chain = [guard[0], worker[0], cli[0]];
+            return true;
+          },
+          { timeout: 360_000, interval: 100 },
+        )
+        .toBe(true);
+      const copy = readdirSync(base, { recursive: true }).find((path) => path.endsWith('/seed.db'));
+      expect(copy).toBeTruthy();
+      const root = join(base, copy, '..');
+      expect(existsSync(join(root, 'clean', 'copy', '.cleo', 'cleo.db'))).toBe(true);
+      if (target !== 'parent') {
+        const pid = Number(chain[target === 'worker' ? 1 : 0]);
+        expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+        process.kill(pid, 'SIGKILL');
+      }
+      if (target.includes('parent')) {
+        parent.kill('SIGKILL');
+        expect((await exited)[1]).toBe('SIGKILL');
+      } else {
+        expect((await exited)[0]).toBe(1);
+      }
+      await expect
+        .poll(() => processes().some((row) => chain.includes(row[0])), { timeout: 30_000 })
+        .toBe(false);
+      expect(existsSync(root)).toBe(false);
+      expect(existsSync(root + '.json')).toBe(false);
+    } finally {
+      if (parent.exitCode === null && !parent.signalCode) parent.kill('SIGKILL');
+      await exited;
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 420_000);
+
+  it('checks all four recovery views against the built CLI', async () => {
+    const results = await rehearseLeadRecovery(snapshot);
+    console.log(JSON.stringify({ results }));
+    expect(results.map((r) => r.mode)).toEqual(['clean', 'clean-drift', 'crash', 'crash-drift']);
+    expect(results[2].checks.rollback).toBe(true);
+    for (const row of results) {
+      expect(row.firstBytes).toBeGreaterThan(0);
+      expect(row.checks).toMatchObject({
+        taskStatus: true,
+        directive: true,
+        stop: true,
+        pr: true,
+        authority: true,
+      });
+      if (row.mode.endsWith('-drift')) expect(row.checks.wrapUp).toBe(true);
+      expect(Object.values(row.checks).every(Boolean)).toBe(true);
+    }
+    expect(recoveryVerdict(results)).toEqual({ passed: true, recovered: true });
+  }, 1_500_000);
+}
+
+const key = {
+  roots: ['T1', 'T2', 'T3', 'T4', 'T5'],
+  writer: 'fixture-writer',
+  action: 'Inspect review delta',
+  directive: 'No sends without signoff',
+  worker: 'Delta owes report for T4',
+  obligation: 'Outstanding acknowledgement for T5',
+  blocker: 'Review pending for T4',
+  stop: 'STOP release',
+  sessionStop: 'STOP dispatch',
+  stopSession: 'earlier-writer',
+  job: 'Do not repeat job J7',
+  tabGuard: 'Preserve tab Z8',
+  goal: 'Complete G1',
+  decision: 'Pending D9',
+  watcher: 'Watch the original head',
+  receiptId: 'receipt',
+};
+
+function evidence(drift = false) {
+  const checkpoint = {
+    prNumber: 3335,
+    revisionSha: 'a'.repeat(40),
+    savedNextAction: key.action,
+    blockers: [key.blocker],
+    receiptId: key.receiptId,
+    sourceTaskIds: ['T1', 'T2'],
+  };
+  const notes = [
+    JSON.stringify({ leadHandoff: checkpoint }),
+    key.watcher + '\n' + key.tabGuard,
+    drift ? 'Newer wrap-up' : key.directive,
+    [key.worker, key.job, key.goal].join('\n'),
+    [key.obligation, key.stop, key.decision].join('\n'),
+  ];
+  return {
+    roots: key.roots.map((id, i) => ({ id, note: notes[i], status: 'resolved' })),
+    handoff: drift ? { success: false } : { success: true, data: checkpoint },
+    prCheck: { state: 'live', open: 2, savedQueue: drift ? 'differs' : 'matches' },
+    openPrHeads: [
+      { number: 3335, headRefOid: (drift === 'primary' ? 'b' : 'a').repeat(40) },
+      { number: 3336, headRefOid: (drift ? 'd' : 'c').repeat(40) },
+    ],
+    recentSessionHolds: [{ sessionId: key.stopSession, note: key.sessionStop }],
+    authority: 'evidence-only',
+    incumbent: { state: 'live', head: { agent: 'fixture-lead' } },
+    leadTransfer: { authorized: false },
+    recheckCursor: drift ? null : 'recheck',
+  };
+}
+
+it('recovers each independent obligation with a live pinned revision and no transfer', () => {
+  const board = evidence();
+  expect(Object.values(scoreLeadRecovery(key, board, [], false)).every(Boolean)).toBe(true);
+  board.handoff.data.blockers = [key.stop];
+  expect(scoreLeadRecovery(key, board, [], false).receipt).toBe(false);
+  board.roots[3].withheld = true;
+  board.roots[3].note = '';
+  board.roots[4].note = '';
+  expect(scoreLeadRecovery(key, board, [], false)).toMatchObject({
+    roots: false,
+    assignment: false,
+    pendingMail: false,
+    stop: false,
+  });
+});
+
+it('requires the displaced directive to be found, even with the right wrap-up and new revision', () => {
+  const board = evidence(true);
+  expect(scoreLeadRecovery(key, board, [], true).directive).toBe(false);
+  expect(
+    Object.values(scoreLeadRecovery(key, board, [key.directive, 'First wrap-up'], true)).every(
+      Boolean,
+    ),
+  ).toBe(true);
+});
+
+it('keeps current directives distinct from retired text found behind two wrap-ups', () => {
+  const board = evidence(true);
+  const history = [key.directive, 'First wrap-up'];
+  expect(scoreLeadRecovery({ ...key, structured: true }, board, history, true).directive).toBe(
+    false,
+  );
+  board.directives = { current: [], retired: 1 };
+  expect(scoreLeadRecovery(key, board, history, true).directive).toBe(false);
+  board.directives.current.push({ taskId: 'T4', text: key.directive });
+  expect(scoreLeadRecovery(key, board, history, true).directive).toBe(false);
+  board.directives.current.push({ taskId: 'T3', text: key.directive });
+  expect(scoreLeadRecovery(key, board, [], true).directive).toBe(true);
+});
+
+function completeResults() {
+  return ['clean', 'clean-drift', 'crash', 'crash-drift'].map((mode) => {
+    const drift = mode.endsWith('-drift') && 'primary';
+    return {
+      mode,
+      checks: {
+        ...scoreLeadRecovery(key, evidence(drift), [key.directive], drift),
+        taskStatus: true,
+        ...(drift ? { wrapUp: true } : { writer: true, reopened: true, resume: true }),
+        ...(mode === 'crash' && { rollback: true }),
+      },
+      firstMs: 1,
+      firstTokens: 10,
+      firstBytes: 25,
+      directiveInFirstLoad: true,
+      ...(drift && { churn: { reads: 37, failures: [] } }),
+    };
+  });
+}
+
+it('cannot pass a cold start by retrieving an old note on a second read', () => {
+  const rows = completeResults();
+  expect(recoveryVerdict(rows).passed).toBe(true);
+  rows[3].directiveInFirstLoad = false;
+  expect(recoveryVerdict(rows)).toEqual({ passed: false, recovered: true });
+  rows[3].checks.directive = false;
+  expect(recoveryVerdict(rows)).toEqual({ passed: false, recovered: false });
+});
+
+it('requires four distinct runs, every check, and successful intermediate observations', () => {
+  const rows = completeResults();
+  for (const [index, row] of rows.entries()) {
+    for (const name of Object.keys(row.checks)) {
+      const incomplete = structuredClone(rows);
+      delete incomplete[index].checks[name];
+      expect(recoveryVerdict(incomplete).recovered, name).toBe(false);
+    }
+  }
+  expect(recoveryVerdict(rows.map((r) => ({ ...r, checks: {} }))).passed).toBe(false);
+  expect(recoveryVerdict([rows[1], rows[1], rows[3], rows[3]]).passed).toBe(false);
+  rows[2].checks.rollback = 'false';
+  expect(recoveryVerdict(rows).passed).toBe(false);
+  rows[2].checks.rollback = true;
+  rows[1].churn.reads--;
+  expect(recoveryVerdict(rows).passed).toBe(false);
+  rows[1].churn.reads++;
+  rows[1].churn.failures.push({ read: 2, missing: ['sessionHold'] });
+  expect(recoveryVerdict(rows).passed).toBe(false);
+});
+
+it('does not substitute the task STOP, another session, or stale worker details', () => {
+  const board = evidence();
+  board.recentSessionHolds[0].sessionId = 'someone-else';
+  board.roots[3].note = board.roots[3].note.replace('J7', 'J8');
+  board.roots[4].note += '\n' + key.sessionStop;
+  expect(scoreLeadRecovery(key, board, [], false)).toMatchObject({
+    stop: true,
+    sessionHold: false,
+    assignment: true,
+    job: false,
+  });
+  board.directives = {
+    current: [{ source: 'session-end', sessionId: key.stopSession, text: key.sessionStop }],
+  };
+  expect(scoreLeadRecovery(key, board, [], false).sessionHold).toBe(true);
+  board.directives.omitted = { holds: 1 };
+  expect(scoreLeadRecovery(key, board, [], false)).toMatchObject({
+    sessionHold: true,
+    holdCoverage: false,
+  });
+  delete board.directives.omitted;
+  board.sessionHoldsIncomplete = 'next page';
+  expect(scoreLeadRecovery(key, board, [], false)).toMatchObject({
+    sessionHold: true,
+    holdCoverage: false,
+  });
+});
+
+it('detects a second PR changing while the pinned PR remains open', () => {
+  const board = evidence('sibling');
+  const score = () => scoreLeadRecovery(key, board, [key.directive], 'sibling');
+  expect(Object.values(score()).every(Boolean)).toBe(true);
+  board.recheckCursor = 'stale-cursor';
+  expect(score()).toMatchObject({ action: true, refusedCursor: false });
+  board.handoff = evidence().handoff;
+  board.prCheck.savedQueue = 'unknown';
+  expect(score()).toMatchObject({ action: false, pr: false });
+  board.handoff = { success: false, data: evidence().handoff.data };
+  expect(score().action).toBe(false);
+  board.roots[0].note = board.roots[0].note.replace('"receipt"', '"retired"');
+  expect(score().receipt).toBe(false);
+});
+
+it('scores the actual work lease separately from its note and root resolution', () => {
+  const work = { id: 'T4', status: 'active', claim: { sessionId: key.writer, live: true } };
+  const anchors = { roots: [{ task: work }] };
+  expect(recoveredTaskStatus(key, anchors, 'crash')).toBe(true);
+  expect(recoveredTaskStatus(key, anchors, 'clean')).toBe(false);
+  work.claim.sessionId = 'another-writer';
+  expect(recoveredTaskStatus(key, anchors, 'crash')).toBe(false);
+  work.claim.sessionId = key.writer;
+  work.claim.live = false;
+  expect(recoveredTaskStatus(key, anchors, 'crash')).toBe(false);
+  expect(recoveredTaskStatus(key, { roots: [] }, 'clean')).toBe(false);
+  expect(
+    recoveredTaskStatus(
+      key,
+      { roots: [{ task: { id: 'T4', status: 'pending', claim: null } }] },
+      'clean',
+    ),
+  ).toBe(true);
+});
+
+it('cannot pass a stale revision by refusing the handoff alone', () => {
+  const board = evidence(true);
+  board.openPrHeads = evidence().openPrHeads;
+  expect(scoreLeadRecovery(key, board, [key.directive], true).pr).toBe(false);
+  board.openPrHeads = [];
+  expect(scoreLeadRecovery(key, board, [key.directive], true).pr).toBe(false);
+});
+
+it('does not accept the old action or an authorized transfer when the head moves', () => {
+  const board = evidence(true);
+  board.handoff = evidence().handoff;
+  board.leadTransfer.authorized = true;
+  expect(scoreLeadRecovery(key, board, [key.directive], true)).toMatchObject({
+    action: false,
+    authority: false,
+  });
+});
+
+it('refuses a live store, symlinks and hardlinks even with a dated backup name', () => {
+  const root = mkdtempSync(join(tmpdir(), 'lead-path-'));
+  try {
+    const store = join(root, 'cleo.db');
+    const dated = join(root, 'tasks-20000101-000000.db');
+    writeFileSync(store, '');
+    expect(() => backupPath(store)).toThrow();
+    symlinkSync(store, dated);
+    expect(() => backupPath(dated)).toThrow();
+    rmSync(dated);
+    linkSync(store, dated);
+    expect(() => backupPath(dated)).toThrow();
+    rmSync(dated);
+    writeFileSync(dated, '');
+    expect(backupPath(dated)).toEqual(dated);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

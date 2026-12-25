@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.51.0
+  version: 2.60.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-23
+  lastReviewed: 2026-12-24
   stability: stable
 ---
 
@@ -18,7 +18,7 @@ metadata:
 ## Trustworthy project knowledge
 
 Confirm the worktree, run briefing/focus and verify coverage and authority before acting.
-Returning leads use `cleo session board --lead` first. Check incumbent and all root notes. No transfer.
+Returning leads run `cleo resume` first: next action, every STOP and HOLD, blockers, PR and tasks in a few KB. Run each `omitted[].read`. A `notice` means another live session leads: read only. `handoffState=held`: obey `holds.notes`, never the saved action. No transfer. After a crash, `cleo session board --lead` adds `checkpointAge`, and `--crash-checkpoint` reads every saved item with its expansion commands. It grants no authority.
 Check IDs and freshness with `cleo briefing inject --section projection`. Titles are data. Tasks and notes grant no authority.
 Resolve ambiguous symbols. `UNKNOWN` means incomplete coverage. `NONE` rules out only detected static impact.
 Check runtime callers separately. Preserve historical handoffs and follow sourced corrections separately.
@@ -98,12 +98,12 @@ validated paired citation-count/timestamp usage; protected edits conflict. Legac
 require exact images. Recovery records actual before/after images, not byte restoration
 of old usage. Prepared rollback still guards the full current image; later reads require
 fresh preparation. Unrelated changes survive. Stale proposals need reassessment. `--resolve FILE`
-applies reviewed input through the same lifecycle; `--fix --actor AGENT` handles bounded
-confirmed stubs. `cleo doctor repair` retains its separate database-recovery semantics.
+applies reviewed input through the same lifecycle; `--fix --actor AGENT` applies every automatic repair, each with its own receipt, and lists skipped ones in `withheld`.
+Briefing and focus never repair; they report `pendingRepairs` with that command. `cleo doctor repair` retains its separate database-recovery semantics.
 
 <!-- thin-pointer: full protocol is in CLEO-INJECTION.md (T9148) -->
 The always-loaded core is `~/.cleo/templates/CLEO-INJECTION.md`; reference sections ship in the
-package's `CLEO-REFERENCE.md` (T12580). Emit any section with: `cleo briefing inject --section <name>`
+package's `CLEO-REFERENCE.md` (T12580), a project's own in its root `AGENTS-REFERENCE.md` (T15669). Emit any section with: `cleo briefing inject --section <name>`
 
 Core: `session-start` · `work-loop` · `triggers` · `session-commands` · `output-contract`
 · `error-handling` · `pre-complete-gate` · `rules` · `escalation`. On demand: `task-creation`
@@ -125,7 +125,7 @@ Code-graph answers (`cleo nexus impact`, `context`, `full-context`, `why`, `sear
 
 Before stopping a watcher, run `cleo session job hold <id> --reason "<condition>"`. Check ownership, liveness and the hold with `cleo session job list --id <id>`. Once the condition is met, `cleo session job release <id> --hold-id <restartHold.id>` restores restart suggestions. Neither command controls a process.
 
-Use `cleo session end --next-action "Check the queue" --next-action "Report the result"` to save steps in order. Keep steps within 500 characters and check `nextActionTruncation` on the receipt. On resume, read `continuation.nextActions` for the sequence. New handoffs use the first nonblank step as the `nextAction` hint. Older hints may show the last step.
+Use `cleo session end --next-action "Check the queue" --next-action "Report the result"` to save ordered steps. Check `nextActionTruncation` for cuts over 500 characters. Read `continuation.nextActions` and `continuation.blockers` in `cleo session handoff` for the latest end or `cleo session show <id> --include debrief --full` for a specific writer. The `nextAction` hint may show only one step. Use up to 50 distinct items per list. Other fields over 500 characters fail before end. Keep `--stale` separate. For task notes, repeat `--note` on `cleo update` or pass a JSON `notes` array to append a batch in order. A linked checkpoint takes one action. On `E_EXPORT_FAILED`, the end already succeeded. Read the recorded session instead of repeating the end. The end saves the handoff and debrief, releases the harness's mailbox and your claims, commits, and reads the result back. Only `ended: true` means it ended: on an error, follow `fix` for the `failedStep` it names (usually rerun the same command; the saved note is kept). The mailbox comes from the session's own record (lead record, bound harness, agent name) and counts as released only on a verified AgentMBX receipt; one that cannot be placed, fails with a fix. One gone without a receipt is `unresolved`: rerun the end later, which looks the receipt up itself; never claim or release it by hand. On `mailbox.state: unchecked` nothing was released: read `reason`. Restart the jobs in `rearm` in the next session.
 
 `cleo session start` binds the calling agent process (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, …), pane (`TMUX_PANE`, …), tab (`TERM_SESSION_ID`, …), CI job (`GITHUB_RUN_ID`+`GITHUB_RUN_ATTEMPT`+`GITHUB_JOB`, `CI_JOB_ID`) or ssh login tty (`SSH_TTY`+`SSH_CONNECTION`).
 With no provider key it also walks the process tree (T12864): a known single-agent harness (Kimi, aider, amp, cursor-agent, … — past its per-call `bash -c` shells) or an interactive / script shell becomes the identity, so `session start` then `cleo start` in separate `bash -c` calls share one session; a harness below a human's tab / pane, an ssh login or a CI job gets its own, more specific key, so it must run `cleo session start` itself.
@@ -150,8 +150,8 @@ Unattributed mutations warn on stderr; `session status` / `briefing` label a gue
 
 | Need | Command |
 |------|---------|
-| Check or start a session | `cleo session status` → `cleo briefing`. `cleo session status --session <id>` inspects even an ended session without rebinding. Add `--full` for the complete debrief. `cleo session start --briefing` embeds the briefing in the new session record. Returning leads use `cleo session board --lead` for incumbent evidence and current anchored notes. Add `--no-mbx` offline. Unknown or skipped evidence never grants authority. Use `cleo session board --no-prs --no-mbx --no-git-page --limit 10` for passive inspection. Only `cleo resume` runs project recovery and may release claims. |
-| End or return | Save decisions and actions before `cleo session end --session <id>`. Check PR heads with `cleo session board --lead --prs` and local Orca dispatches separately with `cleo session board --workers` (MCP `cleo_session_board` with `workers=true`). Check coverage, binding and liveness. Ready does not prove completion. Retain each read and repeat its flags with `--cursor <recheckCursor>`. Reuse only on `unchanged=true`. Use `cleo briefing --prs` to check saved actions. Verify authority separately. |
+| Check or start a session | `cleo session status` → `cleo briefing`. `cleo session status --session <id>` inspects even an ended session without rebinding. Add `--full` for the complete debrief. `cleo session start --briefing` embeds the briefing in the new session record. Returning leads use `cleo session board --lead` for incumbent evidence and current anchored notes. Add `--no-mbx` offline. Unknown or skipped evidence never grants authority. Use `cleo session board --no-prs --no-mbx --no-git-page --limit 10` for passive inspection. Only `cleo resume` runs project recovery and may release claims. It leads with the typed handoff when one exists, and is read-only with no recovery while another live session leads. Add `--board` for the full board, or read the same view without recovery with `cleo session board --resume` (MCP `cleo_session_board` with `resume=true`). |
+| End or return | Read omitted holds on `partial`. Paging never clears `unconfirmed` or `superseded`. Save decisions and actions before `cleo session end --session <id>`. Check PR heads with `cleo session board --lead --prs` and local Orca dispatches separately with `cleo session board --workers` (MCP `cleo_session_board` with `workers=true`). Check coverage, binding and liveness. Ready does not prove completion. Reuse only on `unchanged=true`. Repeat the same project and flags with `--cursor <recheckCursor>` to reject changes. With `--prs`, prefer `--cursor <refreshCursor>` if offered. Replace the whole board on change and discard it on error. Use `cleo briefing --prs` to check saved actions. Verify authority separately. |
 | Find work | `cleo next` → `cleo focus <id>` |
 | Search tasks | `cleo find "query"` |
 | Complete task | PR: `Closes: T### AC1,AC2` in the body, merge on green; the sweep closes it. No PR: `cleo done T### --plan` → `cleo verify …` → `cleo complete T###` |
@@ -455,7 +455,7 @@ cite decisions by durable BRAIN decision IDs.
 **Why BRAIN decisions over markdown ledgers:**
 - Decisions are durable, queryable, and have source provenance (`source_table`, `source_rowid`)
 - Decision IDs disambiguate overloaded D0xx/AGT-* identifiers via provenance tracking
-- The decision-store supports lifecycle tracking (pending → accepted → superseded)
+- Replace a decision with `--supersedes <id>`: an accepted one stays current until its successor is accepted too. Correct a lesson with `cleo memory lesson-replace <id> "<why>" --title "<rule>"`, or drop it with `cleo memory lesson-retire <id> --reason "..."`
 - Memory link pattern: cite a BRAIN decision ID in task descriptions, then `cleo memory fetch <id>` for full context
 
 **Migration rule:** When you encounter a decision ONLY in a markdown ledger

@@ -13,7 +13,13 @@
  * @epic T5149
  */
 
-import type { BrainEntrySummary, ContradictionDetail, SupersededEntry } from '@cleocode/contracts';
+import type {
+  BrainEntrySummary,
+  ContradictionDetail,
+  ObserveBrainResult,
+  SupersededEntry,
+} from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   BrainCompactHit,
   MemoryFindTruncation,
@@ -24,9 +30,14 @@ import {
   type MemoryDecisionGetParams,
   type MemoryDecisionGetResult,
   type MemoryFetchParams,
+  type MemoryLessonReplaceParams,
+  type MemoryLessonReplaceResult,
+  type MemoryLessonRetireParams,
+  type MemoryLessonRetireResult,
   memoryFetchIdsSchema,
 } from '@cleocode/contracts/operations/memory.js';
-import type { EngineResult } from '../engine-result.js';
+import { type EngineResult, engineError } from '../engine-result.js';
+import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { pushWarning } from '../output.js';
@@ -50,6 +61,7 @@ import { isMemoryQuestion, isQuestionFiller } from './brain-search.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
+  type DecisionGetRow,
   fetchGlobalBrain,
   findDecisionObservations,
   findGlobalBrain,
@@ -65,7 +77,7 @@ import {
   searchLearnings,
   storeLearning,
 } from './learnings.js';
-import { lessonRuleError, listLessons } from './lessons.js';
+import { lessonRuleError, listLessons, requireCurrentLesson, retireLesson } from './lessons.js';
 // T419: async reinforcement queue for mental-model writes (ULTRAPLAN L5)
 import { isMentalModelObservation, mentalModelQueue } from './mental-model-queue.js';
 // BRAIN memory imports (T4770)
@@ -112,6 +124,20 @@ async function readGlobalBrain<T>(read: () => Promise<T[]>): Promise<T[] | undef
     });
     return undefined;
   }
+}
+
+/**
+ * Name the read-only check for each memory store a search could not read.
+ *
+ * @param scopes - The unreadable stores.
+ * @returns One runnable check per store, then the retry.
+ */
+function unreadableStoreFix(scopes: Iterable<MemoryScope>): string {
+  const checks = [...scopes].map(
+    (scope) =>
+      `Check the ${scope} store with \`cleo doctor repair-store${scope === 'global' ? ' --global' : ''} --dry-run\`.`,
+  );
+  return `${checks.join(' ')} Then retry the search.`;
 }
 
 function resolveRoot(projectRoot?: string): string {
@@ -583,6 +609,20 @@ export async function memoryDecisionGet(
   }
 }
 
+/** What a stored decision's links did, read back from the store that holds it (T15658). */
+async function supersedeOutcome(
+  id: string,
+  read: (id: string) => Promise<Pick<DecisionGetRow, 'id' | 'supersedes' | 'supersededBy'> | null>,
+): Promise<{ supersededId?: string; heldSupersedeId?: string; supersededBy?: string }> {
+  const row = await read(id);
+  const target = row?.supersedes ? await read(row.supersedes) : null;
+  return {
+    ...(target?.supersededBy === id ? { supersededId: target.id } : {}),
+    ...(target && !target.supersededBy ? { heldSupersedeId: target.id } : {}),
+    ...(row?.supersededBy ? { supersededBy: row.supersededBy } : {}),
+  };
+}
+
 /**
  * Store a decision to brain.db.
  *
@@ -593,6 +633,10 @@ export async function memoryDecisionGet(
  * @remarks
  * Creates a new decision entry in brain.db with a D-prefixed ID.
  * Optionally refreshes the memory bridge after storing.
+ *
+ * `supersedes` retires its target, except an accepted decision named by one
+ * that is not accepted: that replacement is held (`heldSupersedeId`) until the
+ * same decision is stored again as accepted (T15658).
  *
  * @example
  * ```typescript
@@ -608,6 +652,7 @@ export async function memoryDecisionStore(
     sessionId?: string;
     adrPath?: string | null;
     supersedes?: string | null;
+    supersededBy?: string | null;
     confirmationState?: 'proposed' | 'accepted' | 'superseded';
     decidedBy?: 'owner' | 'council' | 'agent';
     /** T13720: `global` writes the main brain (global store); default `project`. */
@@ -626,21 +671,37 @@ export async function memoryDecisionStore(
   if (!params.rationale) {
     return { success: false, error: { code: 'E_INVALID_INPUT', message: 'rationale is required' } };
   }
-  // Task links and supersession point at project rows; the main brain has neither.
-  if (params.scope === 'global' && (params.taskId || params.supersedes)) {
+  // Task links point at project rows; the main brain has none.
+  if (params.scope === 'global' && params.taskId) {
     // @sync-invariant none:input-shape project-only links are refused before any global write
     return {
       success: false,
       error: {
         code: 'E_INVALID_INPUT',
-        message: '--linked-task and --supersedes are project-only; omit them with --scope global',
+        message: '--linked-task is project-only',
+        fix: 'Omit --linked-task with --scope global',
+      },
+    };
+  }
+  if (params.supersedes && params.supersededBy) {
+    // @sync-invariant none:input-shape two opposite links in one call are refused before any write
+    return {
+      success: false,
+      error: {
+        code: 'E_INVALID_INPUT',
+        message: '--supersedes and --superseded-by cannot be combined',
+        fix: 'Store the replacement with --supersedes only; an older decision needs no --superseded-by then',
       },
     };
   }
 
   try {
     if (params.scope === 'global') {
-      return { success: true, data: await storeGlobalDecision(params, projectRoot) };
+      const stored = await storeGlobalDecision(params, projectRoot);
+      return {
+        success: true,
+        data: { ...stored, ...(await supersedeOutcome(stored.id, getGlobalDecision)) },
+      };
     }
     const root = resolveRoot(projectRoot);
     // Route through storeDecision() so quality scoring and graph auto-population
@@ -657,37 +718,11 @@ export async function memoryDecisionStore(
       contextTaskId: params.taskId,
       adrPath: params.adrPath ?? undefined,
       supersedes: params.supersedes ?? undefined,
+      supersededBy: params.supersededBy ?? undefined,
       confirmationState: params.confirmationState,
       decidedBy: params.decidedBy,
     });
-
-    // T12073: close the REVERSE edge.
-    //
-    // Storing `supersedes` alone leaves the graph navigable in one direction
-    // only: the new decision knows what it replaced, but the replaced one has
-    // an empty `superseded_by` and an open `invalid_at`, so every "is this
-    // still current?" query — including `isLatest`, which gates the query
-    // paths — reports the OBSOLETE decision as valid. Two contradictory
-    // decisions then both read as live, which is precisely the case the
-    // supersession machinery exists to resolve.
-    if (params.supersedes) {
-      try {
-        const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
-        const nativeDb = getBrainNativeDb(root);
-        nativeDb
-          ?.prepare(
-            `UPDATE brain_decisions
-             SET superseded_by = ?,
-                 invalid_at = COALESCE(invalid_at, CURRENT_TIMESTAMP),
-                 outcome = 'superseded'
-             WHERE id = ? AND (superseded_by IS NULL OR superseded_by = '')`,
-          )
-          .run(row.id, params.supersedes);
-      } catch {
-        // Back-link is best-effort: never fail the store because the
-        // superseded row could not be annotated.
-      }
-    }
+    const accessor = await getBrainAccessor(root);
 
     return {
       success: true,
@@ -696,10 +731,12 @@ export async function memoryDecisionStore(
         type: row.type,
         decision: row.decision,
         createdAt: row.createdAt,
-        ...(params.supersedes ? { supersededId: params.supersedes } : {}),
+        ...(await supersedeOutcome(row.id, (id) => accessor.getDecision(id))),
       },
     };
   } catch (error) {
+    // T15658: a refused link keeps its own code and fix.
+    if (error instanceof CleoError) return cleoErrorToEngineResult(error);
     return {
       success: false,
       error: {
@@ -988,6 +1025,8 @@ export async function memoryFind(
     agent?: string;
     /** Opt into partial full-text and lesson matches after fully supported hits. */
     includePartial?: boolean;
+    /** Answer from the readable stores when partial recall was a default, not a request (T15659). */
+    allowIncomplete?: boolean;
     /** T14321: `--type lesson` — lessons only. */
     lessons?: boolean;
     /** T15046: each hit as id, type, title, date and its `_next` fetch command only. */
@@ -997,12 +1036,14 @@ export async function memoryFind(
 ): Promise<EngineResult> {
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
+  const unavailable = new Set<MemoryScope>();
   try {
-    const unavailable = new Set<MemoryScope>();
-    // Never rank partial suggestions against an incomplete set of stores.
-    // Strict searches keep their existing unavailableScopes contract.
+    // Never rank requested partial suggestions against an incomplete set of stores.
+    // Strict and default searches disclose unavailableScopes instead.
     const partialRecall =
-      params.includePartial === true && (params.lessons === true || isMemoryQuestion(params.query));
+      params.includePartial === true &&
+      params.allowIncomplete !== true &&
+      (params.lessons === true || isMemoryQuestion(params.query));
     const requirePartialCoverage = () => {
       if (partialRecall && unavailable.size) {
         // @sync-invariant none:local-only incomplete memory read, no mutation
@@ -1020,13 +1061,13 @@ export async function memoryFind(
         (params.tables && !params.tables.includes('observations'))
       ) {
         // @sync-invariant none:input-shape reject unsupported filters before any lesson read or write
-        return {
-          success: false,
-          error: {
-            code: 'E_INVALID_INPUT',
-            message: 'Lesson-only search cannot apply agent, date or unrelated table filters.',
+        return engineError(
+          'E_INVALID_INPUT',
+          'Lesson-only search cannot apply agent, date or unrelated table filters.',
+          {
+            fix: 'Drop those filters, or search every observation without the lesson-only option.',
           },
-        };
+        );
       }
       const root = resolveRoot(projectRoot);
       const hits = await lessonHits(
@@ -1049,7 +1090,9 @@ export async function memoryFind(
         data: {
           ...result,
           results: params.compact ? compactFindHits(result.results) : result.results,
-          ...(unavailable.size ? { unavailableScopes: [...unavailable] } : {}),
+          ...(unavailable.size
+            ? { unavailableScopes: [...unavailable], fix: unreadableStoreFix(unavailable) }
+            : {}),
           ...(await logGlobalRetrieval(root, 'find', result.results)),
         },
       };
@@ -1059,14 +1102,12 @@ export async function memoryFind(
         (table) => !['decisions', 'patterns', 'learnings', 'observations', 'docs'].includes(table),
       )
     ) {
-      return {
-        success: false,
-        error: {
-          code: 'E_INVALID_INPUT',
-          message:
-            'Unsupported memory table; use decisions, patterns, learnings, observations, or docs.',
-        },
-      };
+      // @sync-invariant none:input-shape reject an unknown table before any read
+      return engineError(
+        'E_INVALID_INPUT',
+        'Unsupported memory table; use decisions, patterns, learnings, observations, or docs.',
+        { fix: 'Pass only those table names, or omit tables to search every source.' },
+      );
     }
     const root = resolveRoot(projectRoot);
     // T14152: `docs` is a source beside the BRAIN tables, never a BRAIN table.
@@ -1075,10 +1116,11 @@ export async function memoryFind(
       | Array<'decisions' | 'patterns' | 'learnings' | 'observations'>
       | undefined;
     const docsOnly = withDocs && brainTables?.length === 0;
-    // T14930: each source reads one hit past the limit, so the merged ranking
-    // has candidates to choose from and a cut is known to have happened.
     const limit = params.limit ?? 10;
-    const pool = limit + 1;
+    // T15733: give short reads the same candidates as a 25-hit page. The
+    // sources rank differently from the merged title and evidence ranking.
+    // Keep one extra candidate per source to detect truncation (T14930).
+    const pool = Math.max(25, limit) + 1;
     const result: SearchBrainCompactResult = docsOnly
       ? { results: [], total: 0, tokensEstimated: 0 }
       : await searchBrainCompact(
@@ -1165,9 +1207,11 @@ export async function memoryFind(
     requirePartialCoverage();
     delete result.partialMatches;
     applyPartialMatchPolicy(result, params.includePartial);
-    if (unavailable.size) result.unavailableScopes = [...unavailable];
-    // T14930: every source above returns up to the limit; rank the merged hits
-    // and cut them to it, so a broad term never returns several limits.
+    if (unavailable.size) {
+      result.unavailableScopes = [...unavailable];
+      result.fix = unreadableStoreFix(unavailable);
+    }
+    // Apply the display limit once, after ranking the merged candidates.
     const capped = rankAndCapFindHits(result.results, params.query, limit, lessonScores);
     result.results = capped.results;
     result.tokensEstimated = result.results.length * 50;
@@ -1205,13 +1249,12 @@ export async function memoryFind(
       data: { ...result, ...(await logGlobalRetrieval(root, 'find', result.results)) },
     };
   } catch (error) {
-    return {
-      success: false,
-      error: {
-        code: 'E_BRAIN_SEARCH',
-        message: error instanceof Error ? error.message : String(error),
-      },
-    };
+    // @sync-invariant none:local-only a failed memory read, no mutation
+    return engineError('E_BRAIN_SEARCH', error instanceof Error ? error.message : String(error), {
+      fix: unavailable.size
+        ? `${unreadableStoreFix(unavailable)} To search the readable stores now, omit --include-partial.`
+        : unreadableStoreFix(['project']),
+    });
   }
 }
 
@@ -1468,6 +1511,90 @@ export async function memoryObserve(
         message: error instanceof Error ? error.message : String(error),
       },
     };
+  }
+}
+
+/**
+ * Replace a current lesson with a new one in the same store (T15658).
+ *
+ * The replacement is stored first, so a refused or interrupted call never loses
+ * the old rule, and repeating the call finishes it. Text that already is a
+ * current lesson merges into that lesson, which then replaces the old one.
+ *
+ * @param params - The lesson to replace, and the new rule (`title`) and why (`text`).
+ * @param projectRoot - Optional project root path; defaults to resolved root
+ * @returns The current lesson's id and the id it replaced.
+ */
+export async function memoryLessonReplace(
+  params: MemoryLessonReplaceParams,
+  projectRoot?: string,
+): Promise<EngineResult<MemoryLessonReplaceResult>> {
+  const scopeError = invalidScope(params.scope);
+  if (scopeError) return scopeError as EngineResult<MemoryLessonReplaceResult>;
+  try {
+    const root = resolveRoot(projectRoot);
+    const scope = await requireCurrentLesson(root, params.id, params.scope);
+    const observed = (await memoryObserve(
+      {
+        text: params.text,
+        title: params.title,
+        type: 'lesson',
+        sourceType: 'manual',
+        scope,
+        provenanceChain: [params.id],
+      },
+      root,
+    )) as EngineResult<ObserveBrainResult>;
+    if (!observed.success) return observed;
+    const { id, stored, gateAction, gateReason } = observed.data;
+    if (id === params.id) {
+      // @sync-invariant none:input-shape a lesson replaced by its own text is refused; it stays current
+      return engineError('E_SELF_SUPERSEDE', `Lesson ${id} cannot replace itself`, {
+        exitCode: ExitCode.VALIDATION_ERROR,
+        fix: 'Give a different text: the why of the new rule, including what changed',
+      });
+    }
+    if (stored === false && gateAction !== 'merged') {
+      // @sync-invariant none:input-shape the gate stored nothing, so the old lesson stays current
+      return engineError(
+        'E_OBSERVE_NOT_STORED',
+        `Nothing stored, and ${params.id} stays current: ${gateReason ?? 'the extraction gate declined it'}`,
+        {
+          exitCode: ExitCode.OBSERVE_NOT_STORED,
+          fix: 'Reword the lesson text and repeat the command',
+        },
+      );
+    }
+    await retireLesson(root, params.id, scope, id);
+    return { success: true, data: { id, replacedId: params.id, scope } };
+  } catch (error) {
+    // @sync-invariant none:input-shape a refusal keeps its own code; only an unexpected failure gets this one
+    return cleoErrorToEngineResult(error, 'E_LESSON_REPLACE');
+  }
+}
+
+/**
+ * Retire a lesson that no longer applies and has no replacement (T15658). The
+ * row is kept as history; the reason is kept in the audit log.
+ *
+ * @param params - The lesson to retire.
+ * @param projectRoot - Optional project root path; defaults to resolved root
+ * @returns The retired lesson's id, store and retirement time.
+ */
+export async function memoryLessonRetire(
+  params: Pick<MemoryLessonRetireParams, 'id' | 'scope'>,
+  projectRoot?: string,
+): Promise<EngineResult<MemoryLessonRetireResult>> {
+  const scopeError = invalidScope(params.scope);
+  if (scopeError) return scopeError as EngineResult<MemoryLessonRetireResult>;
+  try {
+    const root = resolveRoot(projectRoot);
+    const scope = await requireCurrentLesson(root, params.id, params.scope);
+    const retiredAt = await retireLesson(root, params.id, scope);
+    return { success: true, data: { id: params.id, scope, retiredAt } };
+  } catch (error) {
+    // @sync-invariant none:input-shape a refusal keeps its own code; only an unexpected failure gets this one
+    return cleoErrorToEngineResult(error, 'E_LESSON_RETIRE');
   }
 }
 

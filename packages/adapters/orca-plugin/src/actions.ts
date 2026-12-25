@@ -69,7 +69,7 @@ export function registerActions(
       const options = { cwd: workspace.path, signal, bin };
       let command: string;
       if (action === 'board') {
-        command = `${bin} resume --human`;
+        command = `${bin} resume --board --human`;
       } else {
         if (!argv) return { message: 'Choose a valid task.' };
         const shown = await read(argv, options);
