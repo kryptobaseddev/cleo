@@ -57,6 +57,52 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  const counts = { active: 2, waiting: 1, historical: 0, unknown: 0, unregistered: 0 };
+  const lookup = {
+    cli: 'cleo session board --workers',
+    mcp: 'cleo_session_board',
+    params: { workers: true },
+  };
+
+  it('T15763 retains local counts on a verified cursor and discards them on replacement', async () => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(
+        ok({ ...full, localOrca: lookup, governed: { ...counts, command: 'private' } }),
+      )
+      .mockResolvedValueOnce(ok({ ...status, unchanged: true }))
+      .mockResolvedValueOnce(stale)
+      .mockResolvedValueOnce(ok(full));
+    const start = createLeadStartup(read);
+    for (let i = 0; i < 2; i++) {
+      const result = await start(project);
+      expect(result.board).toHaveProperty('governed', counts);
+      expect(result.incomplete).not.toContain('governed runs');
+      expect(JSON.stringify(result)).not.toContain('private');
+    }
+    expect((await start(project)).board).not.toHaveProperty('governed');
+  });
+
+  it('T15763 preserves STOPs and reports malformed or incomplete local readings', async () => {
+    for (const governed of [
+      { ...counts, active: -1 },
+      { ...counts, gaps: ['private'] },
+      { ...counts, unregistered: 4 },
+      { ...counts, unknown: 1 },
+      { ...counts, gaps: ['duplicate-runner'] },
+      { ...counts, unregistered: 1 },
+    ]) {
+      const read = vi.fn().mockResolvedValue(ok({ ...full, localOrca: lookup, governed }));
+      const start = createLeadStartup(read);
+      const result = await start(project);
+      expect(result.incomplete).toContain('governed runs');
+      expect(result.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+      expect(JSON.stringify(result)).not.toContain('private');
+      expect(result.transferAuthorized).toBe(false);
+      await start(project);
+      expect(read).toHaveBeenLastCalledWith(project.projectRoot, query);
+    }
+  });
   it('T15635 keeps the worker lookup on a cursor hit and removes it on replacement', async () => {
     const localOrca = {
       cli: 'cleo session board --workers',

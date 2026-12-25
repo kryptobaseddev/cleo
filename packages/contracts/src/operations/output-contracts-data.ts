@@ -141,6 +141,23 @@ const tasksShowOutputContract: OperationOutputContract = {
               items: { type: 'array', items: { type: 'string' } },
               total: { type: 'integer' },
               nextBeforeNote: { type: ['integer', 'null'] },
+              newer: {
+                type: 'object',
+                description: 'Later notes and the next tasks.show read in storage order.',
+                required: ['count', 'params'],
+                properties: {
+                  count: { type: 'integer', minimum: 1 },
+                  params: {
+                    type: 'object',
+                    required: ['taskId', 'recentNotes', 'beforeNote'],
+                    properties: {
+                      taskId: { type: 'string' },
+                      recentNotes: { type: 'integer', minimum: 1, maximum: 20 },
+                      beforeNote: { type: 'integer', minimum: 1 },
+                    },
+                  },
+                },
+              },
             },
           },
           labels: { type: 'array' },

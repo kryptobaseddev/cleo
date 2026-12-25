@@ -53,6 +53,8 @@ export interface SessionStatusParams {
  * @task T963 — contract↔impl drift reconciliation (T910 audit)
  */
 export interface SessionStatusResult {
+  /** Evidence identifying the caller, omitted for an explicit selection or an unbound read. */
+  bindingSource?: 'connection' | 'env' | 'terminal' | 'agent' | 'seat' | 'mailbox';
   /** True when the selected session is active. */
   hasActiveSession: boolean;
   /** On explicit reads, the caller's own session ID, or null when unbound. */

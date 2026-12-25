@@ -641,6 +641,7 @@ const allVerbs = [
   'identity.list',
   'identity.claim',
   'identity.release',
+  'identity.result',
   'agents',
   'search.tasks',
 ] as const;
@@ -681,6 +682,48 @@ const releaseReceipt = {
 };
 
 describe('AgentMbxClient RPC transport', () => {
+  it('reconciles an unanswered guarded release over RPC and rejects a different id', async () => {
+    const id = '3bd70bed-407f-4f31-a039-d8bb6323f0fe';
+    const proof = { generation: 'a'.repeat(64), seatEpoch: 0, callerRequestId: true as const };
+    const receipt = {
+      ...releaseReceipt,
+      id,
+      expected_generation: proof.generation,
+      expected_epoch: 0,
+      target: { ...releaseReceipt.target, generation: proof.generation },
+      result: { ...releaseReceipt.result, seat_epoch: 0 },
+    };
+    const { rpc, runner, call } = adapterFixture({ ok: true, data: receipt });
+    rpc.capabilities = async () => ({
+      agentmbx: '0.5.111',
+      rpc: [1],
+      rpcRevision: 1,
+      verbs: [...allVerbs],
+    });
+    const client = createAgentMbxClient(runner, rpc);
+    const who = { cli: 'claude', session: 's1' };
+    call.mockResolvedValueOnce({ ok: true, data: { ...receipt, id: 'different-id' } });
+    expect(await client.release(who, 'worker', 0, proof.generation, id)).toMatchObject({
+      ok: false,
+      receiptId: id,
+    });
+    expect(call).toHaveBeenLastCalledWith({
+      verb: 'identity.release',
+      args: expect.objectContaining({
+        request_id: id,
+        expected_generation: proof.generation,
+        expected_epoch: 0,
+      }),
+    });
+    expect(
+      await createAgentMbxClient(runner, rpc).releaseReceipt(id, who, 'worker', proof),
+    ).toEqual({ ok: true, value: 'proven' });
+    expect(call).toHaveBeenLastCalledWith({ verb: 'identity.result', args: { request_id: id } });
+    call.mockResolvedValueOnce({ ok: true, data: { id: 'different-id', status: 'missing' } });
+    expect((await client.releaseReceipt(id, who, 'worker', proof)).ok).toBe(false);
+    expect(runner).not.toHaveBeenCalled();
+  });
+
   const pendingId = 'abcd1234-1111-2222-3333-444444444444';
   const pendingHint = `agentmbx identity result ${pendingId} --json`;
   const details = { receipt_id: pendingId };
@@ -710,11 +753,11 @@ describe('AgentMbxClient RPC transport', () => {
       const { runner } = adapterFixture({ ok: true, data: {} });
       const client = createAgentMbxClient(runner, server.client);
       const session = { cli: 'claude', session: 's1' };
-      const release = await client.release(session, 'worker');
+      const release = await client.release(session, 'worker', 0);
       expect(release.ok).toBe(false);
       if (release.ok) throw new Error('Unproven mailbox release');
       expect(release.receiptId).toBe(identified ? pendingId : undefined);
-      expect(await client.claim('worker', session)).not.toHaveProperty('receiptId');
+      expect(await client.claim('worker', session, 0)).not.toHaveProperty('receiptId');
       expect(server.requests.map((r) => r['verb'])).toEqual([
         'version',
         'identity.release',
@@ -726,7 +769,12 @@ describe('AgentMbxClient RPC transport', () => {
           missing: false,
           exitCode: 0,
           stderr: '',
-          stdout: JSON.stringify({ ...releaseReceipt, id: pendingId }),
+          stdout: JSON.stringify({
+            ...releaseReceipt,
+            id: pendingId,
+            expected_epoch: 0,
+            result: { ...releaseReceipt.result, seat_epoch: 0 },
+          }),
         });
         expect(await client.releaseReceipt(release.receiptId, session, 'worker')).toEqual({
           ok: true,
@@ -758,7 +806,15 @@ describe('AgentMbxClient RPC transport', () => {
     [{ identity: { state: 'unbound' } }, false],
     [{}, false],
   ] as const)('verifies mailbox release from RPC and CLI against the exact session %j', async (data, ok) => {
-    const { runner, rpc } = adapterFixture({ ok: true, data });
+    const { runner, rpc, call } = adapterFixture({ ok: true, data });
+    const claim = { identity: { name: 'worker', state: 'bound' } };
+    call.mockResolvedValueOnce({ ok: true, data: claim });
+    runner.mockResolvedValueOnce({
+      missing: false,
+      exitCode: 0,
+      stderr: '',
+      stdout: JSON.stringify(claim),
+    });
     runner.mockResolvedValue({
       missing: false,
       exitCode: 0,
@@ -767,11 +823,12 @@ describe('AgentMbxClient RPC transport', () => {
     });
     for (const transport of [rpc, null]) {
       const client = createAgentMbxClient(runner, transport);
+      expect((await client.claim('worker', { cli: 'claude', session: 's1' })).ok).toBe(true);
       const result = await client.release({ cli: 'claude', session: 's1' }, 'worker');
       expect(result.ok).toBe(ok);
       if (!result.ok) expect(result.warning).toContain('mailbox release');
     }
-    expect(runner).toHaveBeenCalledTimes(1);
+    expect(runner).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -793,6 +850,12 @@ describe('AgentMbxClient RPC transport', () => {
       holder: { cli: 'claude', session_id: 'old' },
     };
     const { runner, rpc, call } = adapterFixture({ ok: true, data: { identities: [previous] } });
+    vi.mocked(rpc.capabilities).mockResolvedValue({
+      agentmbx: '0.5.111',
+      rpc: [1],
+      rpcRevision: 1,
+      verbs: [...allVerbs],
+    });
     const client = createAgentMbxClient(runner, rpc);
     expect(await client.holder('lead', '.', 'release')).toEqual({ ok: true, value: null });
     call.mockResolvedValueOnce({ ok: true, data: { identities: [] } }).mockResolvedValueOnce({

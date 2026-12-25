@@ -246,10 +246,9 @@ function lessonRetiredError(id: string, successor?: unknown): CleoError {
 }
 
 /**
- * Retire a current lesson, keeping its row as history (T15658). A project
- * lesson with a successor points at it and hands over its citations; the main
- * brain's table has no successor column, so there the link is the successor's
- * `provenance_chain`.
+ * Retire a current lesson, keeping its row as history (T15658). In either
+ * store a replacement points the old row at its immediate successor and
+ * transfers citations. Derivation alone never establishes a replacement.
  *
  * @param projectRoot - Project whose brain holds a project lesson.
  * @param id - Lesson id.
@@ -267,11 +266,15 @@ export async function retireLesson(
   const store = await import('../store/memory-accessor.js');
   const at = new Date().toISOString().replace('T', ' ').slice(0, 19);
   let retired: number;
-  if (scope === 'global') {
+  if (successorId) {
+    const replace = (db: DatabaseSync) =>
+      store.supersedeObservationsNative(db, [{ id, survivorId: successorId }], at).length;
+    retired =
+      scope === 'global'
+        ? await store.inGlobalCaptureFrame(replace)
+        : replace(await projectBrain(projectRoot));
+  } else if (scope === 'global') {
     retired = (await store.setGlobalInvalidAtWhere('observations', [id], at, null)).length;
-  } else if (successorId) {
-    const db = await projectBrain(projectRoot);
-    retired = store.supersedeObservationsNative(db, [{ id, survivorId: successorId }], at).length;
   } else {
     const accessor = await store.getBrainAccessor(projectRoot);
     retired = (await accessor.setInvalidAtWhere('observations', [id], at, null)).length;

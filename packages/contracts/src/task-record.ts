@@ -86,6 +86,11 @@ export interface TaskRecord extends RecordProjectionDisclosure {
     items: string[];
     total: number;
     nextBeforeNote: number | null;
+    /** Records after this page and the next contiguous tasks.show read, oldest first. */
+    newer?: {
+      count: number;
+      params: { taskId: string; recentNotes: number; beforeNote: number };
+    };
   };
   labels?: string[];
   size?: string | null;

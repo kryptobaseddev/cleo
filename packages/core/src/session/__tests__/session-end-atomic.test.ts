@@ -53,6 +53,15 @@ vi.mock('../../agents/office.js', async (original) => {
     },
   };
 });
+// Isolate the synthetic provider from the test runner's real harness ancestry.
+vi.mock('../../sessions/terminal-identity.js', async (original) => {
+  const real = await original<typeof import('../../sessions/terminal-identity.js')>();
+  return {
+    ...real,
+    resolveTerminalKeys: (options: Parameters<typeof real.resolveTerminalKeys>[0]) =>
+      real.resolveTerminalKeys({ ...options, ppid: 0 }),
+  };
+});
 vi.mock('../../orchestrate/agentmbx.js', async (original) => {
   const real = await original<typeof import('../../orchestrate/agentmbx.js')>();
   // The real adapter over a fake `agentmbx`: every receipt goes through CLEO's own check.
@@ -67,6 +76,7 @@ import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { allocateScratch, releaseScratch } from '../../paths.js';
 import { registerBackgroundJob } from '../../sessions/background-jobs.js';
 import { getHandoff, readSessionHoldPage } from '../../sessions/handoff.js';
+import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
@@ -81,13 +91,16 @@ const NOTE = 'HOLD for inventory Δ';
 const MAILBOX = 'probe-lead';
 let root: string;
 
-/** A genuine release receipt (AgentMBX 0.5.107). */
+const PROOF = { generation: 'a'.repeat(64), seat_epoch: 0 };
+/** A release receipt bound to the issuing lease. */
 const RECEIPT = {
   id: '5f0c2f0e-7f0a-4c55-9d0a-0e6f0f6f1a01',
   action: 'release',
   status: 'completed',
-  target: { cli: 'claude', session_id: HARNESS, agent: MAILBOX },
-  result: { agent: MAILBOX, released: true, detached: true },
+  expected_epoch: PROOF.seat_epoch,
+  expected_generation: PROOF.generation,
+  target: { cli: 'claude', session_id: HARNESS, agent: MAILBOX, generation: PROOF.generation },
+  result: { agent: MAILBOX, released: true, detached: true, seat_epoch: PROOF.seat_epoch },
 };
 const PENDING_RELEASE = { ...RECEIPT, status: 'pending', result: undefined };
 
@@ -113,6 +126,8 @@ function agentmbx({
     idle,
     released: [] as string[],
     /** What `identity result` finds for a release; null when it has no such receipt. */
+    callerIds: false,
+    proof: PROOF as typeof PROOF | null,
     receipt: answer,
     runner: null as MbxRunner | null,
   };
@@ -124,6 +139,7 @@ function agentmbx({
   });
   box.runner = async (args) => {
     const arg = (flag: string) => args[args.indexOf(flag) + 1];
+    if (args[0] === '--version') return { ...ok(''), stdout: '0.5.111' };
     const mine = arg('--cli') === cli && arg('--session') === session;
     if (args[0] === 'status') {
       const bound = mine && box.held && !box.unbound;
@@ -133,7 +149,14 @@ function agentmbx({
       const state = box.held
         ? { state: 'held', holder: box.holder }
         : { state: 'available', claimable: true };
-      return ok({ identities: [{ name, registered: true, retired: false, ...state }] });
+      return ok({
+        project: arg('--project'),
+        ...(args.includes('--release-for') && {
+          release_proof: box.proof,
+          release_request_id: box.callerIds,
+        }),
+        identities: [{ name, registered: true, retired: false, ...state }],
+      });
     }
     if (args[1] === 'result') {
       expect(args[2]).toBe(RECEIPT.id);
@@ -141,6 +164,8 @@ function agentmbx({
     }
     expect(args.slice(0, 2)).toEqual(['identity', 'release']);
     box.released.push(`${arg('--cli')}:${arg('--session')}`);
+    expect(arg('--expected-generation')).toBe(PROOF.generation);
+    expect(arg('--expected-epoch')).toBe('0');
     if (mine && frees) box.held = false;
     return ok(answer);
   };
@@ -188,6 +213,10 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
   vi.stubEnv('CLEO_SESSION_ID', SID);
   vi.stubEnv('CLEO_AGENT_ID', undefined);
+  // A host running Vitest inside an agent must not supply a second provider to the fixture.
+  for (const source of TERMINAL_KEY_SOURCES) {
+    if (source.kind === 'provider') vi.stubEnv(source.envVar, undefined);
+  }
   vi.stubEnv('CLAUDE_CODE_SESSION_ID', HARNESS);
   const store = await getTaskAccessor(root);
   await store.upsertSingleSession({
@@ -443,6 +472,58 @@ describe('session end mailbox (T15648)', () => {
   /** Advice that would end a session with its mailbox unproven. */
   const BYPASS = /agentmbx identity release|CLEO_AGENTMBX_DISABLE|yourself/;
 
+  it('protects a replacement on the very first session end for an old lead', async () => {
+    const box = agentmbx();
+    const { writeLeadRecord } = await import('../../orchestrate/lead-records.js');
+    writeLeadRecord(root, {
+      epicId: 'T100',
+      processes: [],
+      mode: 'detached',
+      cleoSessionId: SID,
+      providerSessionId: HARNESS,
+      providerCli: 'claude',
+      mailbox: MAILBOX,
+      mailboxProof: { generation: 'b'.repeat(64), seatEpoch: 0 },
+      tempDir: null,
+      startedAt: new Date().toISOString(),
+    });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(box.released).toEqual([]);
+    expect(await status()).toBe('active');
+  });
+
+  it('does not release a live legacy lease when the issuing proof is missing', async () => {
+    const box = agentmbx();
+    box.proof = null;
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(box.released).toEqual([]);
+    expect(await status()).toBe('active');
+  });
+
+  it.each([
+    { ...PROOF, generation: 'b'.repeat(64) },
+    { ...PROOF, seat_epoch: 1 },
+  ])('does not retry a refused release against a replacement claim %o', async (next) => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    box.receipt = { ...RECEIPT, status: 'failed', result: undefined };
+    box.proof = next;
+    expect(await sessionEnd(root)).toMatchObject(refused);
+    expect(box.released).toHaveLength(1);
+    expect(box.held).toBe(true);
+  });
+
+  it('does not settle a pending release from a different lease receipt even after unbinding', async () => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    box.held = false;
+    box.receipt = { ...RECEIPT, target: { ...RECEIPT.target, generation: 'b'.repeat(64) } };
+    expect(await sessionEnd(root)).toMatchObject(refused);
+    box.receipt = RECEIPT;
+    expect(await sessionEnd(root)).toMatchObject({ success: true });
+    expect(box.released).toHaveLength(1);
+  });
+
   // Each bad receipt comes with exit 0, and the mailbox even reads unbound afterwards.
   it.each<[kind: string, answer: unknown]>([
     ['empty', ''],
@@ -460,6 +541,8 @@ describe('session end mailbox (T15648)', () => {
         result: { ...RECEIPT.result, agent: 'other-lead' },
       },
     ],
+    ['wrong generation', { ...RECEIPT, expected_generation: 'b'.repeat(64) }],
+    ['wrong epoch', { ...RECEIPT, expected_epoch: 1 }],
     ['another session', { ...RECEIPT, target: { ...RECEIPT.target, session_id: 'harness-2' } }],
     ['another provider', { ...RECEIPT, target: { ...RECEIPT.target, cli: 'codex' } }],
     ['no result', { action: 'release', status: 'completed', target: RECEIPT.target }],
@@ -538,6 +621,54 @@ describe('session end mailbox (T15648)', () => {
     expect(freshProcess()).toMatchObject({ handoff: { note: NOTE } });
   });
 
+  it.each([
+    'completed',
+    'missing',
+  ] as const)('saves the id before dispatch and reconciles a lost response (%s)', async (outcome) => {
+    const box = agentmbx();
+    box.callerIds = true;
+    const runner = box.runner!;
+    const ids: string[] = [];
+    fault.mbx = async (args) => {
+      if (args[1] === 'release') {
+        const id = args[args.indexOf('--request-id') + 1]!;
+        ids.push(id);
+        const saved = readSessionEnd(SID, `session_end:${SID}`, root);
+        expect(saved.readerPid).not.toBe(process.pid);
+        expect(JSON.parse(saved.savedJson!)).toMatchObject({
+          mailboxes: [{ receiptId: id, proof: { generation: PROOF.generation, seatEpoch: 0 } }],
+        });
+        if (ids.length === 1) {
+          box.held = outcome === 'missing';
+          return { missing: false, exitCode: null, stdout: '', stderr: 'connection lost' };
+        }
+        box.held = false;
+        return {
+          missing: false,
+          exitCode: 0,
+          stdout: JSON.stringify({ ...RECEIPT, id }),
+          stderr: '',
+        };
+      }
+      if (args[1] === 'result') {
+        expect(args[2]).toBe(ids[0]);
+        return outcome === 'missing'
+          ? { missing: false, exitCode: 3, stdout: '', stderr: 'no identity request with that id' }
+          : {
+              missing: false,
+              exitCode: 0,
+              stdout: JSON.stringify({ ...RECEIPT, id: ids[0] }),
+              stderr: '',
+            };
+      }
+      return runner(args);
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(await sessionEnd(root)).toMatchObject(released);
+    expect(ids).toEqual(outcome === 'missing' ? [ids[0], ids[0]] : [ids[0]]);
+  });
+
   it('never submits a pending release twice, and accepts it once it completes', async () => {
     const pending = { ...RECEIPT, status: 'pending', result: undefined };
     const box = agentmbx({ answer: pending, frees: false });
@@ -581,7 +712,7 @@ describe('session end mailbox (T15648)', () => {
     let releases = 0;
     fault.rpc = {
       capabilities: async () => ({
-        agentmbx: '0.5.108',
+        agentmbx: '0.5.111',
         rpc: [1],
         rpcRevision: 1,
         verbs: ['identity.release'],
@@ -854,7 +985,7 @@ describe('session end mailbox (T15648)', () => {
     const box = agentmbx({
       cli: 'kimi',
       session: 'kimi-9',
-      answer: { ...RECEIPT, target: { cli: 'kimi', session_id: 'kimi-9', agent: MAILBOX } },
+      answer: { ...RECEIPT, target: { ...RECEIPT.target, cli: 'kimi', session_id: 'kimi-9' } },
     });
     expect(await sessionEnd(root, NOTE)).toMatchObject(released);
     expect(box.released).toEqual(['kimi:kimi-9']);
@@ -870,7 +1001,7 @@ describe('session end mailbox (T15648)', () => {
     exec('DELETE FROM session_terminal_bindings');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
     bind(`env:${envVar}=conv-1`, SID, 'provider');
-    const target = { cli, session_id: 'conv-1', agent: MAILBOX };
+    const target = { ...RECEIPT.target, cli, session_id: 'conv-1' };
     const box = agentmbx({ cli, session: 'conv-1', answer: { ...RECEIPT, target } });
     expect(await sessionEnd(root, NOTE)).toMatchObject(released);
     expect(box.released).toEqual([`${cli}:conv-1`]);
@@ -931,6 +1062,7 @@ describe('session end mailbox (T15648)', () => {
       providerSessionId: HARNESS,
       providerCli: 'claude',
       mailbox: MAILBOX,
+      mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
       tempDir: null,
       startedAt: '2026-12-24T00:00:00.000Z',
     });
