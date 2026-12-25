@@ -237,13 +237,13 @@ async function sessionBoardOp(
       prs ||
       mbx
     )
-      return invalid('Use workers alone, with its recheck cursor or with its release page cursor');
+      return invalid('Use workers alone or with its recheck, retry review or release page cursor');
     if (
       cursor !== undefined &&
-      !/^(?:workers|releases\.[1-9]\d{0,14})\.[A-Za-z0-9_-]{43}$/.test(cursor)
+      !/^(?:workers|ack-retries|releases\.[1-9]\d{0,14})\.[A-Za-z0-9_-]{43}$/.test(cursor)
     )
       return invalid(
-        'Pass a worker recheck cursor or the release page cursor from finishedOmitted',
+        'Pass a worker recheck cursor or a cursor from reviewRetries or finishedOmitted',
       );
     const [{ readResumeWorkers }, { OrcaExecutionBackend }] = await Promise.all([
       import('@cleocode/core/sessions/resume-workers.js'),

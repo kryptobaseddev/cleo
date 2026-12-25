@@ -5322,7 +5322,12 @@ describe('project anchors beyond recent sessions', () => {
     if (!read) throw new Error('missing root note selector');
     const result = await taskShowOperation(root, read.params);
     if (!result.success) throw new Error(result.error.message);
-    expect(result.data.task.notePage).toEqual({ items: [notes[1]], total: 4, nextBeforeNote: 1 });
+    expect(result.data.task.notePage).toEqual({
+      items: [notes[1]],
+      total: 4,
+      nextBeforeNote: 1,
+      newer: { count: 2, params: { taskId: 'T9002', recentNotes: 2, beforeNote: 4 } },
+    });
     const refreshed = (await computeResumeSummary(root)).projectAnchors;
     expect(refreshed.rootNotes?.items[0]).toMatchObject({ total: 4, params: { beforeNote: 4 } });
   });
@@ -5369,6 +5374,16 @@ describe('project anchors beyond recent sessions', () => {
       items: [checkpoint],
       total: 73,
       nextBeforeNote: 70,
+      newer: { count: 2, params: { taskId, recentNotes: 2, beforeNote: 73 } },
+    });
+    const newer = result.data.task.notePage?.newer;
+    if (!newer) throw new Error('missing forward read');
+    const following = await taskShowOperation(root, newer.params);
+    if (!following.success) throw new Error(following.error.message);
+    expect(following.data.task.notePage).toEqual({
+      items: ['   ', 'Superseding update'],
+      total: 73,
+      nextBeforeNote: 71,
     });
     const refreshed = (await computeResumeSummary(root)).projectAnchors.continuation;
     expect(refreshed?.latestNote?.text).toBe('Superseding update');

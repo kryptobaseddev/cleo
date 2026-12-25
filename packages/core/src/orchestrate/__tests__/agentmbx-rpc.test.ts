@@ -681,6 +681,69 @@ const releaseReceipt = {
 };
 
 describe('AgentMbxClient RPC transport', () => {
+  const pendingId = 'abcd1234-1111-2222-3333-444444444444';
+  const pendingHint = `agentmbx identity result ${pendingId} --json`;
+  const details = { receipt_id: pendingId };
+  it.each([
+    ['structured only', { details }, true],
+    ['legacy only', { fix: pendingHint }, true],
+    ['both agree', { details, fix: pendingHint }, true],
+    ['hint replaced with prose', { details, fix: 'Read the receipt before continuing' }, true],
+    ['disagree', { details: { receipt_id: 'another-id' }, fix: pendingHint }, false],
+    ['invalid id', { details: { receipt_id: '--all' }, fix: pendingHint }, false],
+    ['invalid type', { details: { receipt_id: [pendingId] }, fix: pendingHint }, false],
+    ['malformed details', { details: null, fix: pendingHint }, false],
+    ['settled', { details, outcome: 'committed' }, false],
+    ['unrelated error', { details, code: 'E_BUSY' }, false],
+  ] as const)('limits release lookups to one unambiguous pending RPC receipt (%s)', async (_, error, identified) => {
+    const server = await fixture((req) => ({
+      v: 1,
+      id: req['id'],
+      ...(req['verb'] === 'version'
+        ? { ok: true, data: { agentmbx: '0.5.110', rpc: [1], verbs: [...allVerbs] } }
+        : {
+            ok: false,
+            error: { code: 'IDENTITY_PENDING', outcome: 'unknown', message: 'wait', ...error },
+          }),
+    }));
+    try {
+      const { runner } = adapterFixture({ ok: true, data: {} });
+      const client = createAgentMbxClient(runner, server.client);
+      const session = { cli: 'claude', session: 's1' };
+      const release = await client.release(session, 'worker', 0);
+      expect(release.ok).toBe(false);
+      if (release.ok) throw new Error('Unproven mailbox release');
+      expect(release.receiptId).toBe(identified ? pendingId : undefined);
+      expect(await client.claim('worker', session, 0)).not.toHaveProperty('receiptId');
+      expect(server.requests.map((r) => r['verb'])).toEqual([
+        'version',
+        'identity.release',
+        'identity.claim',
+      ]);
+      expect(runner).not.toHaveBeenCalled();
+      if (release.receiptId) {
+        runner.mockResolvedValueOnce({
+          missing: false,
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ...releaseReceipt,
+            id: pendingId,
+            expected_epoch: 0,
+            result: { ...releaseReceipt.result, seat_epoch: 0 },
+          }),
+        });
+        expect(await client.releaseReceipt(release.receiptId, session, 'worker')).toEqual({
+          ok: true,
+          value: 'proven',
+        });
+        expect(runner).toHaveBeenCalledExactlyOnceWith(['identity', 'result', pendingId, '--json']);
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
   it.each([
     [releaseReceipt, true],
     [{ ...releaseReceipt, result: { ...releaseReceipt.result, released: false } }, false],
