@@ -32,7 +32,7 @@
 
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import type { AgentSuiteOwnership } from '@cleocode/contracts';
+import type { AgentSuiteOwnership, TaskStatus } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   type OrcaAttempt,
@@ -98,8 +98,12 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   sessionId: string | null;
   /** ISO time the worker was spawned. */
   startedAt: string;
+  /** ISO time of the worker's last recorded heartbeat. */
+  lastHeartbeat?: string;
   /** ISO time of observed exit or atomic retirement of a resource-free Orca predecessor. */
   stoppedAt: string | null;
+  /** Recorded exit status when a local worker closed via `markWorkerExited` or sweep. */
+  exitStatus?: WorkerExitStatus;
   /** External execution custody; a nullable PID never settles this attempt. */
   execution?: OrcaAttempt;
   /** Canonical report settlement, independent of acceptance and resource release. */
@@ -109,7 +113,13 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
 /** Input for {@link recordWorker}: a {@link WorkerRecord} before it is stored. */
 export type NewWorkerRecord = Omit<
   WorkerRecord,
-  'recordId' | 'startedAt' | 'stoppedAt' | 'report' | keyof OrcaWorkerSettlement
+  | 'recordId'
+  | 'startedAt'
+  | 'lastHeartbeat'
+  | 'stoppedAt'
+  | 'report'
+  | 'exitStatus'
+  | keyof OrcaWorkerSettlement
 >;
 
 /** Metadata keys stored in `agent_instances.metadata_json` for a worker. */
@@ -122,6 +132,7 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   pgid: number | null;
   worktree: string;
   leadMailbox?: string | null;
+  exitStatus?: WorkerExitStatus;
   execution?: OrcaAttempt;
   report?: OrcaWorkerReport;
 }
@@ -204,7 +215,9 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     leadMailbox: meta.leadMailbox ?? null,
     sessionId: row.sessionId,
     startedAt: row.startedAt,
+    lastHeartbeat: row.lastHeartbeat,
     stoppedAt: row.stoppedAt,
+    ...(meta.exitStatus !== undefined ? { exitStatus: meta.exitStatus } : {}),
     ...(meta.execution ? { execution: meta.execution } : {}),
     ...(meta.report ? { report: meta.report } : {}),
     ...orcaWorkerSettlementSchema.parse(meta),
@@ -522,14 +535,17 @@ export async function updateWorkerExecution(
     // @sync-invariant none:local-only stale external custody updates cannot overwrite a newer observation
     throw new Error('Worker execution changed; reload the exact record before recovery.');
   }
-  // A start never sent to Orca is recorded and retired in this one write, so no
+  // A start never sent to Orca is recorded and retired in this same write, so no
   // interruption can leave it holding custody.
   const retire = isUnlaunchedRefusal(next) && row.stoppedAt === null;
-  const stoppedAt = retire ? new Date().toISOString() : row.stoppedAt;
+  const now = new Date().toISOString();
+  const stoppedAt = retire ? now : row.stoppedAt;
+  const lastHeartbeat = next.observedAt || now;
   const result = db
     .update(tasksAgentInstances)
     .set({
       metadataJson: JSON.stringify({ ...meta, execution: next }),
+      lastHeartbeat,
       ...(retire ? { stoppedAt, status: 'stopped' } : {}),
     })
     .where(
@@ -546,7 +562,7 @@ export async function updateWorkerExecution(
     // @sync-invariant none:local-only only one caller may reserve an external execution mutation
     throw new Error('Worker execution reservation lost; no new operation is authorized.');
   }
-  return toWorkerRecord({ ...row, stoppedAt }, { ...meta, execution: next });
+  return toWorkerRecord({ ...row, stoppedAt, lastHeartbeat }, { ...meta, execution: next });
 }
 
 /**
@@ -966,20 +982,42 @@ export async function listWorkerRecords(
 }
 
 /**
- * Close a worker record exactly once: set `stopped` and `stopped_at` only
- * while `stopped_at` is unset, so of several concurrent callers one wins.
- *
- * @returns The stop time this call recorded, or null when already closed.
+ * Take the writer lock before checking for an open record. Only the winner
+ * reads task status and stores the exit alongside the stop in one update.
  */
-async function claimWorkerStop(recordId: string, cwd: string): Promise<string | null> {
+async function claimWorkerStop(
+  recordId: string,
+  explicitStatus: WorkerExitStatus | undefined,
+  cwd: string,
+): Promise<WorkerRecord | null> {
   const db = await getDb(cwd);
-  const now = new Date().toISOString();
-  const result = await db
-    .update(tasksAgentInstances)
-    .set({ status: 'stopped', stoppedAt: now })
-    .where(and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt)))
-    .run();
-  return Number(result.changes) > 0 ? now : null;
+  return db.transaction(
+    (tx) => {
+      const open = and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt));
+      const row = tx.select().from(tasksAgentInstances).where(open).get();
+      const meta = row && parseWorkerMetadata(row);
+      if (!row || !meta || meta.execution) return null;
+
+      const exitStatus =
+        explicitStatus ??
+        exitStatusForTask(
+          tx
+            .select({ status: tasksTasks.status })
+            .from(tasksTasks)
+            .where(eq(tasksTasks.id, row.taskId ?? ''))
+            .get()?.status,
+        );
+      const metadata = { ...meta, exitStatus };
+      const stoppedAt = new Date().toISOString();
+      const result = tx
+        .update(tasksAgentInstances)
+        .set({ status: 'stopped', stoppedAt, metadataJson: JSON.stringify(metadata) })
+        .where(and(open, eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}')))
+        .run();
+      return Number(result.changes) === 1 ? toWorkerRecord({ ...row, stoppedAt }, metadata) : null;
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /**
@@ -1005,7 +1043,8 @@ async function updateWorkerSpawn(
   await db
     .update(tasksAgentInstances)
     .set({ metadataJson: JSON.stringify(metadata) })
-    .where(eq(tasksAgentInstances.id, record.recordId))
+    // A fast exit hook may have already recorded the final metadata.
+    .where(and(eq(tasksAgentInstances.id, record.recordId), isNull(tasksAgentInstances.stoppedAt)))
     .run();
   return { ...record, ...spawned };
 }
@@ -1078,6 +1117,12 @@ export const WORKER_EXIT_STATUSES: readonly WorkerExitStatus[] = [
   'failed',
 ];
 
+function exitStatusForTask(status: TaskStatus | undefined): WorkerExitStatus {
+  if (status === 'done') return 'complete';
+  if (status === 'blocked' || status === 'cancelled') return 'blocked';
+  return 'partial';
+}
+
 /**
  * The stop status a worker's task implies. A process exit is not task
  * completion: an auth error, max turns or a crash also ends the session, so
@@ -1094,15 +1139,7 @@ export async function deriveWorkerExitStatus(
 ): Promise<WorkerExitStatus> {
   try {
     const task = await (await getTaskAccessor(cwd)).loadSingleTask(taskId);
-    switch (task?.status) {
-      case 'done':
-        return 'complete';
-      case 'blocked':
-      case 'cancelled':
-        return 'blocked';
-      default:
-        return 'partial';
-    }
+    return exitStatusForTask(task?.status);
   } catch {
     return 'partial';
   }
@@ -1128,14 +1165,14 @@ async function closeWorker(
   cwd: string,
   workerGone: boolean,
 ): Promise<WorkerRecord | null> {
-  const stoppedAt = await claimWorkerStop(record.recordId, cwd);
-  if (stoppedAt === null) return null;
-  await dispatchWorkerStop(record, stoppedAt, explicitStatus, cwd);
-  if (workerGone && !record.execution) {
+  const closed = await claimWorkerStop(record.recordId, explicitStatus, cwd);
+  if (!closed?.stoppedAt) return null;
+  await dispatchWorkerStop(closed, closed.stoppedAt, closed.exitStatus, cwd);
+  if (workerGone) {
     const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
-    await retireSpawnedWorkerSession(cwd, record.sessionId);
+    await retireSpawnedWorkerSession(cwd, closed.sessionId);
   }
-  return { ...record, stoppedAt };
+  return closed;
 }
 
 /** Send the existing lifecycle hook after the relevant durable exit CAS wins. */

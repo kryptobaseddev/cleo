@@ -483,6 +483,7 @@ export async function releaseLeadMailbox(
   const keep = (mailboxWarning: string) => ({ mailboxReleased: false, mailboxWarning });
   const session = { cli: record.providerCli, session: record.providerSessionId };
   const prior = record.mailboxAttempt;
+  let retryId: string | undefined;
   if (prior === null) return keep('The saved mailbox release proof is unreadable.');
   if (
     holder.value &&
@@ -503,11 +504,14 @@ export async function releaseLeadMailbox(
     );
     if (!found.ok) return keep(found.warning);
     if (found.value === 'pending') return keep('Mailbox release is pending.');
-    if (found.value === 'proven')
-      return holder.value
-        ? keep('A mailbox is held after the confirmed release.')
-        : { mailboxReleased: true };
+    if (found.value === 'proven') {
+      if (holder.value) return keep('A mailbox is held after the confirmed release.');
+      if (!saveAttempt(projectRoot, record, prior, { ...prior, confirmed: true }))
+        return keep('Lead record changed during mailbox cleanup.');
+      return { mailboxReleased: true };
+    }
     if (!holder.value) return keep('The mailbox is free without a confirmed release receipt.');
+    if (found.value === 'missing' && prior.proof.callerRequestId) retryId = prior.receiptId;
   }
   if (!holder.value) return { mailboxReleased: false };
   const proof = holder.value.releaseProof;
@@ -518,12 +522,24 @@ export async function releaseLeadMailbox(
   )
     return keep('The original mailbox generation and seat epoch could not be confirmed.');
   const changed = 'Lead record changed during mailbox cleanup.';
-  const attempt = { proof };
+  const requestId = retryId ?? (proof.callerRequestId ? randomUUID() : undefined);
+  const attempt = { proof, ...(requestId && { receiptId: requestId }) };
   if (!saveAttempt(projectRoot, record, prior, attempt)) return keep(changed);
-  const release = await client.release(session, record.mailbox, proof.seatEpoch, proof.generation);
+  const release = await client.release(
+    session,
+    record.mailbox,
+    proof.seatEpoch,
+    proof.generation,
+    requestId,
+  );
   const result: MailboxAttempt = release.ok
     ? { proof, confirmed: true }
-    : { proof, ...(release.receiptId && { receiptId: release.receiptId }) };
+    : {
+        proof,
+        ...(requestId
+          ? { receiptId: requestId }
+          : release.receiptId && { receiptId: release.receiptId }),
+      };
   if (!saveAttempt(projectRoot, record, attempt, result)) return keep(changed);
   return release.ok ? { mailboxReleased: true } : keep(release.warning);
 }

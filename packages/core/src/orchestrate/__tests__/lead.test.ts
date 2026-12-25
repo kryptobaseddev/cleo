@@ -740,6 +740,30 @@ describe('orchestrateLead (T14363)', () => {
     expect(releases).toHaveLength(0);
   });
 
+  it('persists a recovered receipt so a later cleanup does not need the broker history', async () => {
+    const { writeLeadRecord, readLeadRecord, releaseLeadMailbox } = await import(
+      '../lead-records.js'
+    );
+    const record = deadRecord();
+    writeLeadRecord(env.tempDir, {
+      ...record,
+      mailboxAttempt: { proof: record.mailboxProof, receiptId: 'saved-91' },
+    });
+    const { client, releases } = fakeMbx(true);
+    client.holder = async () => ({ ok: true, value: null });
+    const lookup = vi.fn(async () => ({ ok: true as const, value: 'proven' as const }));
+    client.releaseReceipt = lookup;
+    for (let i = 0; i < 2; i++) {
+      const current = readLeadRecord(env.tempDir, 'T100');
+      if (!current) throw Error('missing lead');
+      expect(await releaseLeadMailbox(current, env.tempDir, client)).toEqual({
+        mailboxReleased: true,
+      });
+    }
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(releases).toHaveLength(0);
+  });
+
   it('keeps a pending release across reaping without touching a new generation of the same provider session', async () => {
     const { writeLeadRecord, readLeadRecord, reapDeadLeads } = await import('../lead-records.js');
     const record = deadRecord();

@@ -124,6 +124,37 @@ export type WorktreeAnomalyKind =
   | 'non-canonical-location'
   | 'rogue-worktrees-directory';
 
+/** Local recovery evidence for one checkout. Null probe results mean unavailable. */
+export interface WorktreeRecoveryEntry {
+  path: string;
+  branch: string | null;
+  taskId: string | null;
+  head: string | null;
+  dirtyTracked: string[] | null;
+  untracked: string[] | null;
+  /** Commit ids unreachable from all locally known remote-tracking refs. */
+  localOnlyCommits: string[] | null;
+  mergeInProgress: boolean | null;
+  rebaseInProgress: boolean | null;
+  upstream: string | null;
+  /** No remote upstream configured, or the configured ref is gone. */
+  missingUpstream: boolean | null;
+  unassessed: string[];
+}
+
+/** Counts of checkouts, with overlapping categories and a pointer to the full inventory. */
+export interface WorktreeRecoverySummary {
+  total: number;
+  dirty: number;
+  untracked: number;
+  unpushed: number;
+  merging: number;
+  rebasing: number;
+  missingUpstream: number;
+  incomplete: number;
+  command: 'cleo doctor worktrees';
+}
+
 /**
  * One anomaly surfaced by the comprehensive worktree audit.
  */
