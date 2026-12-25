@@ -111,11 +111,20 @@ const OUTPUT_CONTRACTS = /\/core\/dist\/dispatch\/contracts\/output-contracts\.j
 const DRIZZLE_ESM_DRIVER = /\/drizzle-orm\/node-sqlite\/driver\.js$/;
 /** Any file of drizzle's CommonJS build: the store falls back to it only when require(esm) fails. */
 const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
-/** A second YAML parser beside core's `yaml`: js-yaml, or gray-matter (which
- * bundles js-yaml 3). `docs fetch` loaded all three through the CAAMP skill
- * library until T15077.
- */
-const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
+/** Read-only commands that need no hook, skill or release registrations (T15800). */
+const CORE_REGISTRATIONS = /\/core\/dist\/registrations\.js$/;
+/** Document reads need neither changeset frontmatter nor CAAMP's skill parsers. */
+const YAML_PARSERS = /\/(yaml|js-yaml|gray-matter)\//;
+const DOC_WRITERS = /\/core\/dist\/docs\/(docs-update|projection)\.js$/;
+const DOC_READ_FORBIDDEN = [
+  CORE_BARREL,
+  CONTRACTS_BARREL,
+  MODEL_SDKS,
+  DRIZZLE_CJS,
+  CORE_REGISTRATIONS,
+  YAML_PARSERS,
+  DOC_WRITERS,
+];
 /** Lead handoff / crash-checkpoint modules plain `update --note` must never load (T15739). */
 const RESUME_LEAD = /\/core\/dist\/sessions\/resume-lead\.js$/;
 const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
@@ -361,8 +370,8 @@ export const PROBES = Object.freeze([
     name: 'next',
     args: ['next'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 710,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, CORE_REGISTRATIONS],
+    maxModules: 535,
     maxRssMb: 215,
   },
   {
@@ -536,9 +545,9 @@ export const PROBES = Object.freeze([
     name: 'docs-list',
     args: ['docs', 'list'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    forbid: DOC_READ_FORBIDDEN,
     expectExit: 0,
-    maxModules: 890,
+    maxModules: 525,
     maxRssMb: 260,
   },
   {
@@ -549,20 +558,19 @@ export const PROBES = Object.freeze([
     name: 'worktree-list',
     args: ['worktree', 'list', '--json'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, CORE_REGISTRATIONS],
     expectExit: 0,
-    maxModules: 695,
+    maxModules: 440,
     maxRssMb: 260,
   },
   {
-    // T15077: a doc read loads one YAML library. The throwaway project has no
-    // docs, so the handler runs and answers ExitCode.NOT_FOUND.
+    // The empty project exercises the read model's missing-slug suggestions.
     name: 'docs-fetch',
     args: ['docs', 'fetch', 'no-such-doc'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, SECOND_YAML],
+    forbid: DOC_READ_FORBIDDEN,
     expectExit: 4,
-    maxModules: 700,
+    maxModules: 525,
     maxRssMb: 245,
   },
   {
