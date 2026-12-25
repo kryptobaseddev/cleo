@@ -21,7 +21,9 @@ const PR_HANDOFF_KEYS = new Set([
   'receiptId',
   'blockers',
   'savedNextAction',
+  'savedPrQueue',
 ]);
+const SAVED_PR_QUEUE_KEYS = new Set(['source', 'entries']);
 const TASK_HANDOFF_KEYS = new Set([
   'kind',
   'sourceTaskIds',
@@ -30,6 +32,14 @@ const TASK_HANDOFF_KEYS = new Set([
   'blockers',
   'savedNextAction',
 ]);
+
+/** Saved PR queue snapshot optionally attached to a PR-backed lead handoff. */
+export interface ParsedSavedPrQueue {
+  /** Whether the queue came from the declared queue root or a live listing. */
+  source: 'declared' | 'listing';
+  /** Non-empty list of `[prNumber, revisionSha, dispositionOrNull]` tuples. */
+  entries: [number, string, string | null][];
+}
 
 /** Typed PR-backed lead handoff payload embedded in a continuation note. */
 export interface ParsedPrLeadHandoff {
@@ -45,6 +55,8 @@ export interface ParsedPrLeadHandoff {
   blockers: string[];
   /** Next action saved by the lead. */
   savedNextAction: string;
+  /** Optional saved PR queue snapshot when recorded alongside the handoff. */
+  savedPrQueue?: ParsedSavedPrQueue;
 }
 
 /** Typed task-backed lead handoff payload embedded in a continuation note. */
@@ -133,6 +145,37 @@ function hasExactKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>
   return true;
 }
 
+function hasOnlyAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) return false;
+  }
+  return true;
+}
+
+function parseSavedPrQueue(value: unknown): ParsedSavedPrQueue | null {
+  if (!isPlainObject(value) || !hasExactKeys(value, SAVED_PR_QUEUE_KEYS)) return null;
+  const { source, entries } = value;
+  if (source !== 'declared' && source !== 'listing') return null;
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const parsed: [number, string, string | null][] = [];
+  for (const entry of entries) {
+    if (!Array.isArray(entry) || entry.length !== 3) return null;
+    const [pr, rev, disp] = entry;
+    if (
+      typeof pr !== 'number' ||
+      !Number.isSafeInteger(pr) ||
+      pr <= 0 ||
+      typeof rev !== 'string' ||
+      !REVISION_RE.test(rev) ||
+      !(disp === null || isNonblankString(disp))
+    ) {
+      return null;
+    }
+    parsed.push([pr, rev, disp]);
+  }
+  return { source, entries: parsed };
+}
+
 function parseHandoffPayload(value: unknown): ParsedPrLeadHandoff | ParsedTaskLeadHandoff | null {
   if (!isPlainObject(value)) return null;
   const sourceTaskIds = parseSourceIds(value.sourceTaskIds);
@@ -140,8 +183,13 @@ function parseHandoffPayload(value: unknown): ParsedPrLeadHandoff | ParsedTaskLe
   const savedNextAction = isNonblankString(value.savedNextAction) ? value.savedNextAction : null;
   if (!sourceTaskIds || !blockers || !savedNextAction) return null;
 
-  if (hasExactKeys(value, PR_HANDOFF_KEYS)) {
-    const { prNumber, revisionSha, receiptId } = value;
+  if (
+    hasOnlyAllowedKeys(value, PR_HANDOFF_KEYS) &&
+    'prNumber' in value &&
+    'revisionSha' in value &&
+    'receiptId' in value
+  ) {
+    const { prNumber, revisionSha, receiptId, savedPrQueue: rawQueue } = value;
     if (
       typeof prNumber === 'number' &&
       Number.isSafeInteger(prNumber) &&
@@ -151,7 +199,21 @@ function parseHandoffPayload(value: unknown): ParsedPrLeadHandoff | ParsedTaskLe
       typeof receiptId === 'string' &&
       RECEIPT_RE.test(receiptId)
     ) {
-      return { sourceTaskIds, prNumber, revisionSha, receiptId, blockers, savedNextAction };
+      let savedPrQueue: ParsedSavedPrQueue | undefined;
+      if (rawQueue !== undefined) {
+        const parsedQueue = parseSavedPrQueue(rawQueue);
+        if (!parsedQueue) return null;
+        savedPrQueue = parsedQueue;
+      }
+      return {
+        sourceTaskIds,
+        prNumber,
+        revisionSha,
+        receiptId,
+        blockers,
+        savedNextAction,
+        ...(savedPrQueue !== undefined ? { savedPrQueue } : {}),
+      };
     }
     return null;
   }

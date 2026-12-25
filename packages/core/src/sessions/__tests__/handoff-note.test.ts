@@ -61,6 +61,10 @@ describe('handoff-note leaf helpers (T15739)', () => {
         receiptId: 'rcpt-1',
         blockers: ['CI pending'],
         savedNextAction: 'Merge PR #42',
+        savedPrQueue: {
+          source: 'declared',
+          entries: [[42, HEAD_SHA, 'awaiting-review']],
+        },
       },
     });
     expect(parseLeadCheckpointNote(prNote)).toEqual({
@@ -73,6 +77,10 @@ describe('handoff-note leaf helpers (T15739)', () => {
         receiptId: 'rcpt-1',
         blockers: ['CI pending'],
         savedNextAction: 'Merge PR #42',
+        savedPrQueue: {
+          source: 'declared',
+          entries: [[42, HEAD_SHA, 'awaiting-review']],
+        },
       },
     });
 
