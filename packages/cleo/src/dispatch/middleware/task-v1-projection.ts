@@ -34,7 +34,9 @@ export function createTaskV1Projection(emit?: TaskV1ProjectionEmit): Middleware 
     try {
       if (emit) await emit(request, response, getProjectRoot());
       else {
-        const { emitLocalTaskV1Projection } = await import('@cleocode/runtime/gateway/mcp');
+        const { emitLocalTaskV1Projection } = await import(
+          '@cleocode/runtime/gateway/mcp/task-v1-emitter'
+        );
         await emitLocalTaskV1Projection(request, response, getProjectRoot());
       }
     } catch (error) {

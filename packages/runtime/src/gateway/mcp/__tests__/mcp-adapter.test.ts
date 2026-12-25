@@ -25,7 +25,7 @@ import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gate
 import { describe, expect, it, vi } from 'vitest';
 import type { GatewayHandler } from '../../index.js';
 
-vi.mock('@cleocode/core', () => ({
+vi.mock('@cleocode/core/logger', () => ({
   getLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 

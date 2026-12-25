@@ -340,14 +340,16 @@ describe('judgeProbe', () => {
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
   });
 
-  it('guards complete gate-fail against CORE/contracts barrels and model SDKs (T15740)', () => {
+  it('guards complete gate-fail against CORE/contracts/MCP barrels and model SDKs (T15740)', () => {
     const probe = PROBES.find((entry) => entry.name === 'complete-gate-fail');
     expect(probe?.args).toEqual(['complete', 'T001']);
     expect(probe?.session).toBe(true);
     expect(probe?.expectExit).toBe(45);
+    expect(probe?.env).toEqual({ PATH: '' });
     for (const url of [
       'file:///repo/packages/core/dist/index.js',
       'file:///repo/packages/contracts/dist/index.js',
+      'file:///repo/packages/runtime/dist/gateway/mcp/index.js',
       'file:///repo/node_modules/@anthropic-ai/sdk/index.mjs',
     ]) {
       const reasons = judgeProbe(probe, { modules: 1, maxRssMb: 60, urls: [url], exitCode: 45 });
