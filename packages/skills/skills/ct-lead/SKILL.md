@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.19.0
+  version: 1.20.0
   tier: core
   install: harness
   covers:
@@ -38,6 +38,8 @@ use the project handoff history. Check each task's current owner, status
 and dependencies before resuming it. A saved assignment grants no authority.
 If Cleo cannot confirm the exit, it retains the lead record for the reaper.
 Wait for a confirmed end before replacing that lead.
+
+For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision.
 
 When you end your own session, `cleo session end` must return `ended: true`.
 An error names the `failedStep` and leaves you the active lead with your claims;
