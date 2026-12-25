@@ -660,14 +660,61 @@ const liveRepository = z.object({
   }),
 });
 
+// A hint cannot change the selected target or add a remote lookup. Use the
+// same conservative local syntax for both legacy actions and PR probes.
+function actionReferences(text?: string | null) {
+  if (!text || typeof text !== 'string' || text.endsWith('…') || /[^\s(]#\d|\/pull\/\d/i.test(text))
+    return;
+  return new Set(
+    Array.from(text.matchAll(/(?:^|[\s(])(?:#|PR\s+#?)([1-9]\d{0,9})\b/gi), (m) => Number(m[1])),
+  );
+}
+
+/**
+ * Compare a refused checkpoint with an already complete live listing (T15773).
+ * A missing number in historical text may have been an issue. Never label it
+ * closed or merged, treat it as an instruction, or send it to GitHub.
+ * @internal
+ */
+export function leadPrMismatch(saved: ResumeLeadCheckpoint, heads: LiveHeads['nodes']): string {
+  if ('kind' in saved) return '';
+  const current = new Map(heads.map(({ number, headRefOid }) => [number, headRefOid]));
+  const entries = saved.savedPrQueue?.entries;
+  const revisions = new Map(entries?.map(([number, head]) => [number, head] as const));
+  if (
+    entries &&
+    (revisions.size !== entries.length || revisions.get(saved.prNumber) !== saved.revisionSha)
+  )
+    return '';
+  const ids = entries ? revisions.keys() : actionReferences(saved.savedNextAction);
+  if (!ids) return '';
+  const absent: number[] = [];
+  const changed: number[] = [];
+  for (const id of ids) {
+    if (id > 2147483647) return '';
+    if (!current.has(id)) absent.push(id);
+    else if (entries && current.get(id) !== revisions.get(id)) changed.push(id);
+  }
+  const describe = (label: string, numbers: number[]) =>
+    numbers.length
+      ? label +
+        numbers
+          .slice(0, 3)
+          .map((id) => '#' + id)
+          .join(', ') +
+        (numbers.length > 3 ? ` (+${numbers.length - 3})` : '') +
+        '.'
+      : '';
+  return [describe('No open PR matches ', absent), describe('Head differs for ', changed)]
+    .filter(Boolean)
+    .join(' ');
+}
+
 // Only repository-local, unambiguous references. Never interpolate saved prose
 // in GraphQL. A state describes a PR, not the validity of the instruction.
 function actionNumber(text?: string | null): number | undefined {
-  if (!text || typeof text !== 'string' || text.endsWith('…') || /[^\s(]#\d|\/pull\/\d/i.test(text))
-    return;
-  const refs = new Set(
-    Array.from(text.matchAll(/(?:^|[\s(])(?:#|PR\s+#?)([1-9]\d{0,9})\b/gi), (m) => Number(m[1])),
-  );
+  const refs = actionReferences(text);
+  if (!refs) return;
   const [id] = refs;
   return refs.size === 1 && id && id <= 2147483647 ? id : undefined;
 }
