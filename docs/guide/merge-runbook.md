@@ -63,18 +63,20 @@ is a personal-account repository, where GraphQL `repository.mergeQueue` is
 ## Which checks run on each event
 
 For code changes, `ci.yml` uses `scripts/ci-platform-matrix.mjs` to select
-Node versions for `Type Check` and `Unit Tests`. The CI floor is Node
-24.16.0. Each Linux version runs eight shards. To locate the Node 26 unit
-tests, check whether `release-prepare.yml` declares the `test-nodes` output
-on the revision under review (T15792).
+Node versions separately for `Type Check` and `Unit Tests`. The CI floor is
+Node 24.16.0. Each Linux version runs eight shards.
 
 | Event | Type Check | Linux unit tests | macOS unit tests in the same workflow |
 |---|---|---|---|
 | Ready `pull_request` to `main` | Floor | Floor, affected projects with a full-suite fallback | Four floor shards for the `macos` label or a Darwin-specific change |
-| `push` to `main` | Floor and 26 | Full suite on the floor, plus Node 26 when `test-nodes` is absent | None |
+| `push` to `main` | Floor and 26 | Floor, full suite | None |
 | `merge_group` (if enabled) | Floor and 26 | Floor and 26, full suite | Eight floor shards |
 | Nightly `schedule` (07:17 UTC) or full `workflow_dispatch` | Floor and 26 | Floor and 26, full suite | None |
-| Release preflight in `release-prepare.yml` | Node 24 | Node 24 unless reused, plus Node 26 when `test-nodes` is declared | None |
+| Release preflight in `release-prepare.yml` | Node 24 | Node 26 always, plus Node 24 unless reused | None |
+
+For older runs, look for the `test-nodes` output in `release-prepare.yml`
+(T15792). On revisions without it, main pushes also ran Node 26 unit tests
+and release preflight ran only the Node 24 shards unless it reused them.
 
 Draft PRs skip the heavy CI jobs until marked ready. Path filters can skip
 code checks, and a version-only bump can skip unit tests. Nightly CI forces
@@ -89,11 +91,9 @@ runs `cleo doctor release-readiness`. The required `CI` check includes
 `Changeset Lint` independently. A push to `main` or a release dispatch does
 not trigger Release Readiness.
 
-**macOS on main.** `macos-main.yml` builds and runs eight floor shards every
-six hours at 01:41, 07:41, 13:41 and 19:41 UTC (T15791). A push does not
-start this workflow. Earlier revisions with `push.paths` ran on matching
-pushes to `main` and nightly at 07:41 UTC.
-To check between runs, use `gh workflow run macos-main.yml --ref main`.
+**macOS on main.** `macos-main.yml` builds and runs eight unit shards every
+six hours at 01:41, 07:41, 13:41 and 19:41 UTC. A push does not start this
+workflow. To check between runs, use `gh workflow run macos-main.yml --ref main`.
 A failure on `main` opens or updates the `macos-regression` issue. Neither PR
 merges nor release preparation wait for this scheduled check.
 
@@ -251,9 +251,9 @@ Two mechanisms keep the release off the slow path when nothing new would be
 learned. Both are recorded where an operator can see them.
 
 - **Preflight test skips.** `skip-tests=true` reuses only the Linux Node 24
-  shards. Release preflight still runs lint, typecheck and build. On
-  revisions with `test-nodes`, it also runs all eight Node 26 shards.
-  A green `Type Check (Node 26)` alone cannot prove that unit tests passed.
+  shards. Release preflight still runs all eight Node 26 shards, lint,
+  typecheck and build. A green `Type Check (Node 26)` on a main push
+  provides no unit test results for Node 26.
 
   `cleo release open` looks for a successful `ci.yml` push to `main` where
   every Linux `Unit Tests` shard ran and passed. A green docs-only run with
@@ -265,8 +265,8 @@ learned. Both are recorded where an operator can see them.
 
   Check `preflight` in the `cleo release open` result for the requested skip.
   The **Preflight test decision** in the run summary and **Preflight evidence**
-  in the bump-PR body show which tests ran and link the reused main run,
-  if any. Revisions with `test-nodes` also list the Node versions tested.
+  in the bump-PR body list the Node versions tested and link the reused main run,
+  if any.
 - **Native binary reuse.** cant-napi (8 triples + WASI) and worktree-napi
   (4 triples) are stamped with a native SOURCE hash
   (`node scripts/native-source-hash.mjs cant|worktree`) instead of the commit

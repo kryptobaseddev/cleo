@@ -50,10 +50,8 @@
  * Always exits 0; a detection error on a pull request counts as
  * darwin-specific, so macOS runs: the safe direction.
  *
- * Node (T14055, owner decision D11196; T14367): Type Check and the Linux unit
- * shards run on the engines floor ({@link NODE_FLOOR}) and on Node 26 on every
- * event except `pull_request`, which runs the floor only (see
- * {@link nodeVersions}); macOS runs the floor only.
+ * Node (T14055, owner decision D11196): {@link nodeVersions} selects Linux
+ * unit and Type Check versions separately. macOS runs the floor only.
  * `scripts/lint-node-engine-ssot.mjs` holds every version here to the root
  * `engines.node` floor.
  *
@@ -104,17 +102,17 @@ export const NODE_VERSIONS = [NODE_FLOOR, '26'];
 export const MACOS_LABEL = 'macos';
 
 /**
- * The Node versions Type Check and the Linux unit shards run on for an event
- * (T14367): a pull request runs the floor only, since its Node 26 shards
- * duplicated the floor's at about 95 runner-minutes per run; main pushes, the
- * nightly schedule, merge groups and dispatches run every {@link NODE_VERSIONS}
- * entry, so a Node-26-only break still fails main's own CI.
+ * Pull requests use only the floor (T14367). Main pushes keep both type
+ * checks but leave the extra Linux unit shards to nightly CI and release
+ * preparation (T15792). Merge groups and dispatches retain both versions.
  *
  * @param {string} event - `github.event_name`.
+ * @param {'unit-tests' | 'typecheck'} job - Which matrix to populate.
  * @returns {string[]}
  */
-export function nodeVersions(event) {
-  return event === 'pull_request' ? [NODE_FLOOR] : [...NODE_VERSIONS];
+export function nodeVersions(event, job = 'unit-tests') {
+  if (event === 'pull_request' || (event === 'push' && job === 'unit-tests')) return [NODE_FLOOR];
+  return [...NODE_VERSIONS];
 }
 
 /**
@@ -312,7 +310,7 @@ function main() {
     `darwin=${detection.darwin}`,
     `build_os=${JSON.stringify(buildOs)}`,
     `test_matrix=${JSON.stringify(testMatrix)}`,
-    `node_versions=${JSON.stringify(nodeVersions(event))}`,
+    `node_versions=${JSON.stringify(nodeVersions(event, 'typecheck'))}`,
     `add_macos_label=${decision.addLabel}`,
   ];
   console.log(`${detection.reason}\n${lines.join('\n')}`);

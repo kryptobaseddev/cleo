@@ -333,7 +333,10 @@ git status --porcelain
 
 ### G2: Testing (Smart Scope)
 
-**NOT always full test suite.** CI runs full tests on push.
+On main pushes, CLEO runs the full Linux unit suite on the Node floor and
+type-checks both the floor and Node 26. Nightly CI and release preparation
+run the Node 26 shards. Reusing a verified main run skips only the floor
+shards in release preflight (T15792).
 
 | Change Type | Test Scope | Command |
 |-------------|------------|---------|

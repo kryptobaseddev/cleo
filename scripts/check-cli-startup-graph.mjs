@@ -97,6 +97,7 @@ export const FORBIDDEN_STATIC_EXTERNALS = Object.freeze([
 /** Loaded-module URL patterns that mean "a barrel or a heavy subsystem loaded". */
 const CORE_BARREL = /\/core\/dist\/(index|internal)\.js$/;
 const CONTRACTS_BARREL = /\/contracts\/dist\/index\.js$/;
+const RUNTIME_MCP_BARREL = /\/runtime\/dist\/gateway\/mcp\/index\.js$/;
 const STORE_STACK = /\/drizzle-orm\/|^node:sqlite$/;
 const MODEL_SDKS = /\/(@anthropic-ai|openai|@ai-sdk|@aws-sdk|@google|js-tiktoken)\//;
 /** CORE's human-renderer entry point: JSON output (`--version`, agents) never needs it. */
@@ -504,6 +505,25 @@ export const PROBES = Object.freeze([
     expectExit: 0,
     maxModules: 1000,
     maxRssMb: 295,
+  },
+  {
+    // T15740: `cleo complete` on a task with unmet verification gates exits 45
+    // (E_CLEO_GATE_DEPENDENCY) and projects a task/v1 refusal through
+    // `@cleocode/runtime/gateway/mcp/task-v1-emitter`. When
+    // `runtime/gateway/mcp/server.ts` imported `getLogger` from `@cleocode/core`
+    // and `task-v1-projection.ts` imported the whole `@cleocode/runtime/gateway/mcp`
+    // barrel, this path loaded 2,054 modules and ~271-282 MiB RSS (with the CORE
+    // barrel, contracts barrel, and model SDKs). Pin `PATH` empty so a dev machine's
+    // npm-global `agentmbx` cannot inject +107 modules into the measurement.
+    name: 'complete-gate-fail',
+    args: ['complete', 'T001'],
+    needsProject: true,
+    session: true,
+    env: { PATH: '' },
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, RUNTIME_MCP_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 45,
+    maxModules: 900,
+    maxRssMb: 240,
   },
   {
     name: 'deps-show',
