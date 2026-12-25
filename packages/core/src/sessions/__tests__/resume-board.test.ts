@@ -1424,6 +1424,45 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
+      const local = await import('../resume-governed.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const summary = { active: 2, waiting: 1, unknown: 0, unregistered: 0, historical: 0 };
+      const observed = { summary, runs: [], digest: 'first', reusable: true };
+      const spy = vi.spyOn(local, 'readGovernedRuns').mockResolvedValue(observed);
+      try {
+        note('T9003', 'Review before acting');
+        const first = await read();
+        expect(first).toMatchObject({
+          governed: summary,
+          localOrca: {
+            cli: 'cleo session board --workers',
+            mcp: 'cleo_session_board',
+            params: { workers: true },
+          },
+        });
+        expect(first.recheckCursor).toBeTruthy();
+        expect((await read()).recheckCursor).toBe(first.recheckCursor);
+        const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(view?.workers).toMatchObject({
+          governed: summary,
+          read: 'cleo session board --workers',
+        });
+        expect(view?.cursor).toBe(first.recheckCursor);
+        spy.mockResolvedValue({ ...observed, digest: 'second' });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        spy.mockResolvedValue({ ...observed, reusable: false });
+        expect((await read()).recheckCursor).toBeNull();
+        const stop = 'STOP '.padEnd(5500, 'x');
+        note('T9003', stop);
+        const full = await read();
+        expect(full.roots[2]?.note).toBe(stop);
+        expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('T15699 follows a new native seat across providers, before a checkpoint and with the previous writer still active', async () => {
       execFileSync('git', ['init', '-q', root]);
       const { refreshLeadCrashCheckpoint, readLeadCrashCheckpoint } = await import(

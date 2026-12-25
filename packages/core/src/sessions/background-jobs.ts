@@ -463,6 +463,7 @@ type JobRecovery = Pick<ResumeBoard, 'harnessJobs' | 'stoppedJobs'> &
  * @param projectRoot - Project with the local registry.
  * @param warnings - Receives a warning if the registry is unreadable.
  * @param harnessBudget - Bytes for the optional list of targeted jobs, omitted for briefing.
+ * @param snapshot - Optional shared registry observation for a lead recovery read.
  * @returns Counts, eligible stopped jobs and the requested resume view.
  * @example
  * ```ts
@@ -473,10 +474,11 @@ export async function registeredJobRecovery(
   projectRoot: string,
   warnings: string[],
   harnessBudget?: number,
+  snapshot?: ReturnType<typeof listBackgroundJobs>,
 ): Promise<JobRecovery> {
   let jobs: SessionBackgroundJobStatus[];
   try {
-    jobs = await listBackgroundJobs(projectRoot);
+    jobs = await (snapshot ?? listBackgroundJobs(projectRoot));
   } catch {
     warnings.push(
       'registered jobs: .cleo/background-jobs.json is unreadable. Inspect the registry before restarting any jobs.',

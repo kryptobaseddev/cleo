@@ -991,6 +991,12 @@ async function readLeadWithWait(
   return { ...read, board: { ...board, recheckCursor }, saved, wait };
 }
 
+const workerLookup = {
+  cli: 'cleo session board --workers',
+  mcp: 'cleo_session_board',
+  params: { workers: true },
+} as const;
+
 /** The passive lead view with the uncut sources behind it, for a caller that fits them itself. */
 async function readLeadBoard(
   projectRoot: string,
@@ -1004,13 +1010,19 @@ async function readLeadBoard(
     '../store/lead-directives.js'
   );
   // One registry read, so the jobs a caller shows are the ones the cursor covers.
-  const [input, all, holds, { harnessJobs: jobs }] = await Promise.all([
+  const [{ listBackgroundJobs, registeredJobRecovery }, { readGovernedRuns }] = await Promise.all([
+    import('./background-jobs.js'),
+    import('./resume-governed.js'),
+  ]);
+  const registry = listBackgroundJobs(projectRoot);
+  const [input, all, holds, { harnessJobs: jobs }, governed] = await Promise.all([
     leadInputs(projectRoot, mbx, prs),
     listLeadDirectives(projectRoot),
     readRecordedHolds(projectRoot)
       .then((recorded) => readSessionHoldPage(projectRoot, undefined, recorded))
       .catch(() => null),
-    readRegisteredJobs(projectRoot, [], Number.MAX_SAFE_INTEGER),
+    registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
+    readGovernedRuns(projectRoot, registry),
   ]);
   const render = async (directives?: ResumeDirectives, lean = false) => {
     // Fit the complete set of holds before spending any bytes on an optional
@@ -1148,8 +1160,34 @@ async function readLeadBoard(
       mcp: undefined,
     };
   }
+  // Never trade a STOP, note, PR head or job for a count. Rechecks
+  // cover the actual attempts even when only the count is shown.
+  const settled = await withRegisteredJobs();
+  function withRuns() {
+    if (!governed) return settled;
+    const recheckCursor =
+      governed.reusable && settled.recheckCursor
+        ? 'lead.' +
+          hash('sha256', JSON.stringify([settled.recheckCursor, governed.digest]), 'base64url')
+        : null;
+    const limit = leadByteLimit(
+      settled.incumbent.state === 'live' ? settled.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    const expanded = {
+      ...settled,
+      governed: governed.summary,
+      localOrca: workerLookup,
+      recheckCursor,
+    };
+    if (Buffer.byteLength(JSON.stringify(expanded)) <= limit) return expanded;
+    const terse = { ...expanded, guidance: undefined };
+    if (Buffer.byteLength(JSON.stringify(terse)) <= limit) return terse;
+    // Omitted evidence cannot authorize an unchanged response.
+    return { ...settled, recheckCursor: null };
+  }
   return {
-    board: await withRegisteredJobs(),
+    board: withRuns(),
+    governed: governed?.summary,
     plain,
     pages: input.pages,
     live: input.live,
@@ -1861,11 +1899,7 @@ async function projectLeadSnapshot(
   const hint = <T extends object>(board: T) => {
     const expanded = {
       ...board,
-      localOrca: {
-        cli: 'cleo session board --workers',
-        mcp: 'cleo_session_board',
-        params: { workers: true },
-      },
+      localOrca: workerLookup,
     };
     return fits(expanded) ? expanded : board;
   };
@@ -2634,7 +2668,24 @@ export async function computeLeadContinuity(
     if (typeof result !== 'symbol') recovery = result;
   }
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
-  return leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
+  const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
+  if (!view || !read.governed) return view;
+  // The short view always carries the worker lookup. Only add counts
+  // after fitting the original evidence and measure the final JSON.
+  const { budget, ...base } = view;
+  const workers = { ...view.workers, governed: read.governed };
+  const bytes = Buffer.byteLength(JSON.stringify({ ...base, workers }));
+  if (bytes + 48 > 8192)
+    return {
+      ...view,
+      cursor: null,
+      budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
+    };
+  return {
+    ...base,
+    workers,
+    budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
+  };
 }
 
 /** Whole-store counts and classified open counts, plus project-owned source references. */

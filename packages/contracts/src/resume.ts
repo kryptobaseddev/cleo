@@ -967,7 +967,19 @@ export interface ResumeLeadView {
    */
   harnessJobs?: { items: ResumeLeadJob[]; cli: string };
   /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
-  workers: { recorded: number | null; read: string };
+  workers: {
+    recorded: number | null;
+    read: string;
+    /** Local runners may also be registered jobs. Do not add the two counts. */
+    governed?: {
+      active: number;
+      waiting: number;
+      historical: number;
+      unknown: number;
+      unregistered: number;
+      gaps?: string[];
+    };
+  };
   /** Everything that did not fit or was not checked. Absent when the view is whole. */
   omitted?: ResumeLeadOmission[];
   /** Cursor for `more.lead`: that read answers `unchanged` while this evidence stands. Null when it cannot be bound. */
