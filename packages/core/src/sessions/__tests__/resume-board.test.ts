@@ -3181,6 +3181,7 @@ describe('project anchors beyond recent sessions', () => {
             nodes: items.map(({ number, head }) => ({ number, headRefOid: head })),
           });
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          const fit = vi.spyOn(await import('../resume-lead-view.js'), 'fitLeadView');
           try {
             if (!baseline) await link();
             note('T9001', 'Historical lead note. Zero open PRs.');
@@ -3248,7 +3249,17 @@ describe('project anchors beyond recent sessions', () => {
             const view = await computeLeadContinuity(root, { mbx: false, prs: true });
             const label = [source, count, sourceBytes, rootBytes, sessionBytes, 'resume'].join('/');
             expect(gh, label).toHaveBeenCalledTimes(1);
-            expect(view?.checkpoint.ownerWait, label).toEqual({ state: 'unknown' });
+            if (view && view.checkpoint.ownerWait === undefined) {
+              // No wait observed. Keep the original cursor and holds if even plain unknown cannot fit.
+              const marker = Buffer.byteLength(',"ownerWait":{"state":"unknown"}');
+              expect(view.budget.bytes + marker + 48, label).toBeGreaterThan(
+                view.budget.limitBytes,
+              );
+              expect(fit.mock.results[0], label).toMatchObject({
+                type: 'return',
+                value: { cursor: view.cursor, holds: view.holds },
+              });
+            } else expect(view?.checkpoint.ownerWait, label).toEqual({ state: 'unknown' });
             expect(view?.savedNextAction, label).toBe(saved.savedNextAction);
             expect(view?.transferAuthorized, label).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(view)), label).toBeLessThanOrEqual(8192);
@@ -3278,6 +3289,7 @@ describe('project anchors beyond recent sessions', () => {
               });
             }
           } finally {
+            fit.mockRestore();
             gh.mockRestore();
           }
         };
@@ -3544,6 +3556,11 @@ describe('project anchors beyond recent sessions', () => {
                 const view = await computeLeadContinuity(root, { mbx: false, prs: true });
                 const minimum = resumeMin[older / 5]!;
                 check(view, minimum, previewAt.includes(older));
+                if (
+                  'sessionId' in wait &&
+                  (wait.state === 'unknown' || view?.checkpoint.ownerWait?.state !== 'pending')
+                )
+                  expect(view?.cursor).toBeNull();
                 if (!rootBytes && !sessionBytes && older === 25 && !moved) {
                   expect(view?.holds).toHaveLength(25);
                   expect(view?.holds.every((hold) => !!hold.at)).toBe(true);
