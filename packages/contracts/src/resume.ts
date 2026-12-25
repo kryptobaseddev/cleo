@@ -1234,7 +1234,7 @@ export interface ResumeCheckpointFreshness {
   freshness: 'fresh' | 'aging' | 'stale' | 'unknown';
   /** PR numbers grouped by the change since the checkpoint, without the recovery preview cap. */
   prChanges?: { merged?: number[]; closed?: number[]; headMoved?: number[]; unknown?: number[] };
-  /** Merged PRs targeting main strictly after the checkpoint. Null when unavailable. */
+  /** Merged PRs targeting the default branch strictly after the checkpoint. Null when unavailable. */
   mergesToMainSince?: number | null;
 }
 

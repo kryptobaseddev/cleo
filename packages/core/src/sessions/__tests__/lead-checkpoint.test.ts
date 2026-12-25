@@ -278,7 +278,7 @@ describe('lead crash checkpoint (T15649)', () => {
     await env.cleanup();
   });
 
-  it('T15778 names every changed PR and counts all merges to main since the checkpoint', async () => {
+  it('T15778 names every changed PR and counts default-branch merges since the checkpoint', async () => {
     const moved = 'b'.repeat(40);
     const openPRs = [430, 431, 432, 433].map((number) => ({ number, head: HEAD }));
     await updateTask(
@@ -320,7 +320,14 @@ describe('lead crash checkpoint (T15649)', () => {
       freshness: 'stale',
       prChanges: { merged: [430], closed: [431], headMoved: [433] },
     };
-    const briefing = await computeBriefing(env.tempDir);
+    vi.spyOn(await import('../../git/base-ref.js'), 'resolveDefaultBranchRef').mockReturnValue({
+      mode: 'origin',
+      ref: 'origin/trunk',
+      fullRef: 'refs/remotes/origin/trunk',
+      branch: 'trunk',
+      reason: 'origin/HEAD',
+    });
+    const briefing = await computeBriefing(env.tempDir, { prs: true });
     expect(briefing.resume?.leadCheckpoint).toMatchObject({ ...expected, mergesToMainSince: 2 });
     expect(briefing.resume?.projectAnchors.continuation?.latestNote).toMatchObject({
       actionPrStatus: 'merged',
@@ -328,25 +335,191 @@ describe('lead crash checkpoint (T15649)', () => {
       checkpoint: expected,
     });
     expect(gh).toHaveBeenCalledTimes(1);
+    const query = gh.mock.calls[0]![0].join(' ');
+    gh.mockClear();
     const resume = await computeLeadContinuity(env.tempDir, { mbx: false });
+    expect(gh).toHaveBeenCalledTimes(1);
     expect(resume?.checkpoint).toMatchObject(expected);
     expect(resume?.status).toBe('unconfirmed');
-    const query = gh.mock.calls[0]![0].join(' ');
     expect(query).toContain(
-      'repo:{owner}/{repo} is:pr is:merged base:main merged:>' +
+      'repo:{owner}/{repo} is:pr is:merged base:trunk merged:>' +
         resume?.checkpoint.savedAt?.slice(0, 19) +
         'Z',
     );
     expect(query.match(/pullRequest\(number:/g)).toHaveLength(4);
     expect(query).toContain('headRefOid');
     expect((await readResumeLead(env.tempDir, false, true)).checkpointAge).toMatchObject(expected);
+    gh.mockClear();
     const board = await computeResumeBoard(env.tempDir, {
       mbx: false,
       prs: true,
-      readMergeQueue: async () => ({ available: true, prs: [] }),
+      readMergeQueue: async () => ({
+        available: false,
+        listing: 'live',
+        prs: nodes.map(({ number, headRefOid }) => ({
+          number,
+          headSha: headRefOid,
+          tasks: [],
+          closes: [],
+          review: null,
+          action: 'retry',
+          reason: 'checks unavailable',
+        })),
+      }),
     });
+    expect(gh).toHaveBeenCalledTimes(1);
+    const lookup = gh.mock.calls[0]![0].join(' ');
+    expect(lookup).toContain('p430:pullRequest');
+    expect(lookup).toContain('p431:pullRequest');
+    expect(lookup).not.toMatch(/p432:|p433:|pullRequests|headRefOid|search/);
     expect(board.summary.leadCheckpoint).toMatchObject(expected);
     expect((await readLeadCrashCheckpoint(env.tempDir))?.intent).toEqual(stored?.intent);
+  });
+
+  it('T15778 reads queue heads and missing checkpoint states with one gh call on a cold board', async () => {
+    await updateTask(
+      {
+        taskId: 'T1',
+        notes: 'Wait for PR #430',
+        checkpointPr: 430,
+        checkpointBlockers: ['Wait for PR #431'],
+      },
+      env.tempDir,
+      env.accessor,
+    );
+    const paths = await import('@cleocode/paths');
+    vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({
+      ...paths.getCleoPlatformPaths(),
+      cache: env.tempDir,
+    });
+    const calls = join(env.tempDir, 'gh-calls');
+    const node = {
+      number: 430,
+      headRefOid: HEAD,
+      headRefName: 'topic',
+      baseRefName: 'main',
+      isCrossRepository: false,
+      isDraft: false,
+      body: 'Refs: T2 AC1',
+      labels: { nodes: [] },
+      files: { pageInfo: { hasNextPage: false }, nodes: [] },
+    };
+    const repository = {
+      id: 'repo',
+      pullRequests: { totalCount: 1, pageInfo: { hasNextPage: false }, nodes: [node] },
+      p430: { number: 430, state: 'OPEN' },
+      p431: { number: 431, state: 'MERGED' },
+    };
+    writeFileSync(
+      join(env.tempDir, 'gh'),
+      `#!/bin/sh
+echo "$*" >> "${calls}"
+[ "$1 $2" = "api graphql" ] || exit 1
+echo '${JSON.stringify({ data: { repository } })}'
+`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('PATH', env.tempDir + ':' + process.env.PATH);
+    // Independent CI and migration checks run in a child after the listing.
+    const child = await import('node:child_process');
+    vi.doMock('node:child_process', () => ({
+      ...child,
+      fork: () => {
+        throw new Error('checks offline');
+      },
+    }));
+    try {
+      const board = await computeResumeBoard(env.tempDir, { mbx: false, prs: true });
+      expect(board.mergeQueue.prs).toMatchObject([
+        { number: 430, headSha: HEAD, headRef: 'topic', tasks: ['T2'] },
+      ]);
+      expect(board.summary.leadCheckpoint).toMatchObject({
+        freshness: 'stale',
+        prChanges: { merged: [431] },
+      });
+      const reads = readFileSync(calls, 'utf8').trim().split('\n');
+      expect(reads).toHaveLength(1);
+      expect(reads[0]).toContain('pullRequests(');
+      expect(reads[0]).toContain('p431:pullRequest(number:431){number state}');
+    } finally {
+      vi.doUnmock('node:child_process');
+    }
+  });
+
+  it('T15778 ignores unrelated open heads and links, and checks PR blockers on task handoffs', async () => {
+    await updateTask(
+      { taskId: 'T2', notes: JSON.stringify({ openPRs: [] }) },
+      env.tempDir,
+      env.accessor,
+    );
+    await updateTask(
+      {
+        taskId: 'T1',
+        notes: 'Pick up T2',
+        checkpointTask: 'T2',
+        checkpointBlockers: ['Wait for #431 and PR #432'],
+      },
+      env.tempDir,
+      env.accessor,
+    );
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, {
+      external: true,
+      force: true,
+      reader: {
+        readPrHeads: async () =>
+          [430, 431, 432, 999].map((number) => ({ number, headRefOid: HEAD })),
+        readMail: async () => [],
+      },
+    });
+    const nodes = [431, 432].map((number) => ({ number, headRefOid: HEAD }));
+    const gh = vi
+      .spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh')
+      .mockImplementation(async () =>
+        JSON.stringify({
+          data: {
+            repository: {
+              id: 'repo',
+              pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+              p430: { number: 430, state: 'MERGED' },
+              p999: { number: 999, state: 'CLOSED' },
+            },
+          },
+        }),
+      );
+    const read = () => computeLeadContinuity(env.tempDir, { mbx: false });
+    expect((await read())?.checkpoint).toMatchObject({ task: { id: 'T2' }, freshness: 'fresh' });
+    const query = gh.mock.calls[0]![0].join(' ');
+    expect(query).toContain('p431:');
+    expect(query).toContain('p432:');
+    expect(query).not.toMatch(/p430:|p999:/);
+    nodes[0]!.headRefOid = 'b'.repeat(40);
+    expect((await read())?.checkpoint).toMatchObject({
+      freshness: 'stale',
+      prChanges: { headMoved: [431] },
+    });
+    gh.mockClear();
+    const board = await computeResumeBoard(env.tempDir, {
+      mbx: false,
+      prs: true,
+      readMergeQueue: async () => ({
+        available: true,
+        listing: 'live',
+        prs: nodes.map(({ number, headRefOid }) => ({
+          number,
+          headSha: headRefOid,
+          tasks: [],
+          closes: [],
+          review: null,
+          action: 'retry',
+          reason: 'fixture',
+        })),
+      }),
+    });
+    expect(board.summary.leadCheckpoint).toMatchObject({
+      freshness: 'stale',
+      prChanges: { headMoved: [431] },
+    });
+    expect(gh).not.toHaveBeenCalled();
   });
 
   it('T15778 never calls an offline or skipped PR check fresh and distinguishes zero merges', async () => {
@@ -361,8 +534,10 @@ describe('lead crash checkpoint (T15649)', () => {
     expect(
       (await computeLeadContinuity(env.tempDir, { mbx: false, prs: false }))?.checkpoint,
     ).toMatchObject({ freshness: 'unknown' });
+    expect((await computeBriefing(env.tempDir)).resume?.leadCheckpoint?.freshness).toBe('unknown');
+    expect((await computeResumeSummary(env.tempDir)).leadCheckpoint?.freshness).toBe('unknown');
     expect(gh).not.toHaveBeenCalled();
-    expect((await computeResumeSummary(env.tempDir)).leadCheckpoint).toMatchObject({
+    expect((await computeResumeSummary(env.tempDir, true)).leadCheckpoint).toMatchObject({
       freshness: 'unknown',
       mergesToMainSince: null,
     });
@@ -374,7 +549,7 @@ describe('lead crash checkpoint (T15649)', () => {
         data: { repository: { id: 'repo', p430: { number: 430, state: 'OPEN' } } },
       }),
     );
-    expect((await computeResumeSummary(env.tempDir)).leadCheckpoint).toMatchObject({
+    expect((await computeResumeSummary(env.tempDir, true)).leadCheckpoint).toMatchObject({
       freshness: 'unknown',
       prChanges: { unknown: [430] },
       mergesToMainSince: null,
@@ -387,7 +562,7 @@ describe('lead crash checkpoint (T15649)', () => {
         },
       }),
     );
-    expect((await computeResumeSummary(env.tempDir)).leadCheckpoint).toMatchObject({
+    expect((await computeResumeSummary(env.tempDir, true)).leadCheckpoint).toMatchObject({
       freshness: 'fresh',
       mergesToMainSince: 0,
     });

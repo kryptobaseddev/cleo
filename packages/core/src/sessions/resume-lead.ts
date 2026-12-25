@@ -23,6 +23,7 @@ import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
+import type { MergeTrainGhOptions, TrainPr } from '../tasks/merge-train.js';
 import {
   isHandoffNote,
   newestLeadHandoff,
@@ -652,7 +653,7 @@ const liveRepository = z.object({
       pullRequests: z
         .object({
           totalCount: z.number().int().nonnegative(),
-          pageInfo: z.object({ hasNextPage: z.literal(false) }),
+          pageInfo: z.object({ hasNextPage: z.boolean() }),
           nodes: z.array(z.object({ number, headRefOid: revision })),
         })
         .optional(),
@@ -660,9 +661,8 @@ const liveRepository = z.object({
   }),
 });
 
-// A hint cannot change the selected target or add a remote lookup. Use the
-// same conservative local syntax for both legacy actions and PR probes.
-function actionReferences(text?: string | null) {
+/** Local PR references only. Never look up a qualified or clipped reference here. */
+export function actionReferences(text?: string | null) {
   if (!text || typeof text !== 'string' || text.endsWith('…') || /[^\s(]#\d|\/pull\/\d/i.test(text))
     return;
   return new Set(
@@ -816,12 +816,23 @@ export async function checkSavedActions(
   preview: ActionPreview | undefined,
   rows: SavedAction[],
 ) {
+  const { ids, apply } = savedActionChecks(preview, rows);
+  const live = ids.length ? await readLeadPrHeads(root, ids, false) : null;
+  apply(live?.states);
+}
+
+/** Stage action checks so the board can request their states with the queue. */
+export function savedActionChecks(
+  preview: ActionPreview | undefined,
+  rows: SavedAction[],
+  hasCheckpoint = !!preview?.checkpoint,
+) {
   const targets = new Map<SavedAction, number>();
   const add = (row: SavedAction, id?: number) => {
     row.actionPrStatus = 'unknown';
     if (id) targets.set(row, id);
   };
-  if (preview && !preview.checkpoint) add(preview, leadActionNumber(preview.text));
+  if (preview && !hasCheckpoint) add(preview, leadActionNumber(preview.text));
   for (const row of rows) {
     const actions = row.continuation?.nextActions;
     if (row.nextAction || actions?.length)
@@ -831,18 +842,20 @@ export async function checkSavedActions(
       );
   }
   const ids = [...new Set(targets.values())].slice(0, 32);
-  const live = ids.length ? await readLeadPrHeads(root, ids, false) : null;
-  for (const [row, id] of targets) row.actionPrStatus = live?.states[id] ?? 'unknown';
-  if (
-    preview?.lead &&
-    (preview.actionPrStatus === 'merged' || preview.actionPrStatus === 'closed')
-  ) {
-    delete preview.lead;
-    delete preview.reportedBlockers;
-    preview.text = preview.holds
-      ? heldText(preview.holds, unavailableCheckpoint)
-      : unavailableCheckpoint;
+  function apply(states?: Record<number, ActionPrStatus>) {
+    for (const [row, id] of targets) row.actionPrStatus = states?.[id] ?? 'unknown';
+    if (
+      preview?.lead &&
+      (preview.actionPrStatus === 'merged' || preview.actionPrStatus === 'closed')
+    ) {
+      delete preview.lead;
+      delete preview.reportedBlockers;
+      preview.text = preview.holds
+        ? heldText(preview.holds, unavailableCheckpoint)
+        : unavailableCheckpoint;
+    }
   }
+  return { ids, apply };
 }
 
 const actionState = z
@@ -869,13 +882,52 @@ function missingActionsOnly(out: string, ids: number[]): boolean {
   }
 }
 
-/** Read actions, checkpoint PRs and optionally the main merge count in one uncached request. */
+// The full board needs the same fields as the merge train, including paths from this head.
+const queueNodes = z.array(
+  z
+    .object({
+      number,
+      headRefOid: revision,
+      headRefName: nonblank,
+      isCrossRepository: z.boolean(),
+      isDraft: z.boolean(),
+      body: z.string(),
+      baseRefName: nonblank,
+      labels: z.object({ nodes: z.array(z.object({ name: nonblank })) }),
+      files: z
+        .object({
+          pageInfo: z.object({ hasNextPage: z.boolean() }),
+          nodes: z.array(z.object({ path: nonblank, changeType: nonblank })),
+        })
+        .nullable(),
+    })
+    .transform(
+      (pr): TrainPr => ({
+        number: pr.number,
+        headSha: pr.headRefOid,
+        ...(!pr.isCrossRepository && { headRef: pr.headRefName }),
+        isDraft: pr.isDraft,
+        body: pr.body,
+        baseRef: pr.baseRefName,
+        labels: pr.labels.nodes.map(({ name }) => name),
+        ...(pr.files &&
+          !pr.files.pageInfo.hasNextPage && {
+            files: pr.files.nodes.map(({ path, changeType }) => ({
+              path,
+              change: changeType.toLowerCase(),
+            })),
+          }),
+      }),
+    ),
+);
+
+/** Read checkpoint states with the requested open listing or default-branch merge count. */
 export async function readLeadPrHeads(
   projectRoot: string,
   actions: number[] = [],
-  includeHeads = true,
+  includeHeads: boolean | { queue: MergeTrainGhOptions } = true,
   checkpointIds: number[] = [],
-  since?: string,
+  since?: string | null,
 ) {
   try {
     const { resolveEvidenceExecutionRoot } = await import('../tasks/evidence.js');
@@ -887,12 +939,20 @@ export async function readLeadPrHeads(
       ids.some((id) => !Number.isSafeInteger(id) || id < 1 || id > 2147483647)
     )
       return null;
-    const fields =
-      !includeHeads && checkpointIds.length ? 'number state headRefOid' : 'number state';
+    // Only a briefing needs head aliases. A null timestamp still checks revisions without a merge count.
+    const fields = since !== undefined ? 'number state headRefOid' : 'number state';
     const requests = ids.map((id) => `p${id}:pullRequest(number:${id}){${fields}}`).join(' ');
-    const heads = includeHeads
-      ? 'pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid}}'
+    const queue = typeof includeHeads === 'object' ? includeHeads.queue : undefined;
+    const detail = queue
+      ? ' headRefName isCrossRepository isDraft body baseRefName labels(first:100){nodes{name}} files(first:100){pageInfo{hasNextPage} nodes{path changeType}}'
       : '';
+    const heads = includeHeads
+      ? `pullRequests(first:$limit,states:OPEN){totalCount pageInfo{hasNextPage} nodes{number headRefOid${detail}}}`
+      : '';
+    const cwd = resolveEvidenceExecutionRoot(projectRoot);
+    const base = since
+      ? ((await import('../git/base-ref.js')).resolveDefaultBranchRef(cwd)?.branch ?? 'main')
+      : undefined;
     const search = since ? 'search(query:$merged,type:ISSUE,first:1){issueCount}' : '';
     const out = await runMergeTrainGh(
       [
@@ -906,14 +966,14 @@ export async function readLeadPrHeads(
         ...(since
           ? [
               '-F',
-              `merged=repo:{owner}/{repo} is:pr is:merged base:main merged:>${new Date(since).toISOString().slice(0, 19)}Z`,
+              `merged=repo:{owner}/{repo} is:pr is:merged base:${base} merged:>${new Date(since).toISOString().slice(0, 19)}Z`,
             ]
           : []),
         '-f',
         `query=query($owner:String!, $name:String!${includeHeads ? ', $limit:Int!' : ''}${since ? ', $merged:String!' : ''}) { repository(owner:$owner, name:$name){id ${heads} ${requests}} ${search}}`,
       ],
-      resolveEvidenceExecutionRoot(projectRoot),
-      { timeoutMs: 5000, acceptPartialGraphql: (out) => missingActionsOnly(out, ids) },
+      cwd,
+      { timeoutMs: 5000, ...queue, acceptPartialGraphql: (out) => missingActionsOnly(out, ids) },
     );
     const response = JSON.parse(out);
     if (response.errors !== undefined && !missingActionsOnly(out, ids)) return null;
@@ -921,11 +981,18 @@ export async function readLeadPrHeads(
     const { id, pullRequests } = liveRepository.parse(response).data.repository;
     if (includeHeads && !pullRequests) return null;
     const nodes = pullRequests?.nodes ?? [];
-    if (
-      pullRequests &&
-      (nodes.length !== pullRequests.totalCount || nodes.length > MERGE_TRAIN_PR_LIMIT)
-    )
-      return null;
+    const truncated = pullRequests?.pageInfo.hasNextPage;
+    if (pullRequests) {
+      const expected = queue
+        ? Math.min(pullRequests.totalCount, MERGE_TRAIN_PR_LIMIT)
+        : pullRequests.totalCount;
+      if (
+        nodes.length !== expected ||
+        nodes.length > MERGE_TRAIN_PR_LIMIT ||
+        truncated !== nodes.length < pullRequests.totalCount
+      )
+        return null;
+    }
     nodes.sort((a, b) => a.number - b.number);
     if (nodes.some((pr, i) => pr.number === nodes[i - 1]?.number)) return null;
     const states: Record<number, ActionPrStatus> = {};
@@ -937,7 +1004,11 @@ export async function readLeadPrHeads(
       }
       const pr = actionState.parse(repo[`p${number}`]);
       if (pr && pr.number !== number) return null;
-      if (includeHeads && nodes.some((node) => node.number === number) !== (pr?.state === 'OPEN'))
+      if (
+        includeHeads &&
+        !(truncated && pr?.state === 'OPEN') &&
+        nodes.some((node) => node.number === number) !== (pr?.state === 'OPEN')
+      )
         return null;
       states[number] = pr ? statuses[pr.state] : 'unknown';
       if (!includeHeads && pr?.state === 'OPEN' && pr.headRefOid)
@@ -948,6 +1019,7 @@ export async function readLeadPrHeads(
       id,
       nodes,
       states,
+      ...(queue && { open: queueNodes.parse(repo.pullRequests.nodes) }),
       ...(since && { mergesToMainSince: count.success ? count.data : null }),
     };
   } catch {
