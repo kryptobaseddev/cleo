@@ -149,6 +149,11 @@ export function notesRead(taskId: string, numbers: readonly number[]): string {
     : `cleo show ${taskId} --recent-notes ${span} --before-note ${last} --field /data/task/notePage`;
 }
 
+/** Keep the exact note range when the optional field selector crowds out evidence. */
+export function compactNoteRead(item: ResumeLeadOmission): ResumeLeadOmission {
+  return { ...item, read: item.read.replace(/ --field \/data\/task\/notePage$/, '') };
+}
+
 /** One entry per root (or for all sessions), so every hold left out stays reachable. */
 function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
   const read = 'cleo session directive list';
@@ -244,7 +249,13 @@ function build(
   );
   return {
     ...(source.notice && { notice: source.notice }),
-    savedNextAction: kept.action,
+    ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.historicalContext && {
+      historicalContext: {
+        ...source.historicalContext,
+        text: cut(source.historicalContext.text, noteBytes),
+      },
+    }),
     // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
     status: partial && source.status === 'checked' ? 'partial' : source.status,
     ...(partial && source.status !== 'checked' && { partial: true as const }),
@@ -260,7 +271,8 @@ function build(
       return kept.brief === 'id' ? { directiveId, text } : { text };
     }),
     blockers,
-    ...(kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
+    ...(source.savedNextAction &&
+      kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
     checkpoint: source.checkpoint,
     directives: kept.directives
       ? source.directives.map((d) => ({ taskId: d.taskId, ...noteOf(d, noteBytes) }))
@@ -288,12 +300,7 @@ function build(
     ...(harnessJobs &&
       kept.jobs?.length && { harnessJobs: { items: [...kept.jobs], cli: harnessJobs.cli } }),
     ...(omitted.length > 0 && {
-      omitted: kept.compactReads
-        ? omitted.map((item) => ({
-            ...item,
-            read: item.read.replace(/ --field \/data\/task\/notePage$/, ''),
-          }))
-        : omitted,
+      omitted: kept.compactReads ? omitted.map(compactNoteRead) : omitted,
     }),
     cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
     more: source.more,
@@ -358,7 +365,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     heads: 0,
     holds: source.holds,
     blockers: source.blockers,
-    action: source.savedNextAction,
+    action: source.savedNextAction ?? '',
     reason: source.statusReason,
     directives: true,
   };
@@ -426,7 +433,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   };
   let kept = bare;
   for (const bytes of [Number.POSITIVE_INFINITY, 4096, 2048, 1024]) {
-    const action = cut(source.savedNextAction, bytes);
+    const action = cut(whole.action, bytes);
     kept = { ...bare, action };
     if (fits(kept, limit)) break;
     kept = { ...kept, directives: false };

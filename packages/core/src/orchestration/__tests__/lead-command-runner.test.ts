@@ -17,7 +17,7 @@ import {
   type MbxOutcome,
   type MbxSession,
 } from '../../orchestrate/agentmbx.js';
-import { writeLeadRecord } from '../../orchestrate/lead-records.js';
+import { readLeadRecord, writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
 import {
   checkLeadCommand,
@@ -60,8 +60,17 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
     });
     let status: MbxOutcome<MbxIdentityStatus> = { ok: false, warning: 'unregistered' };
     const sessions: string[] = [];
+    let generation = 'a'.repeat(64);
     const mbxClient = {
       ...createAgentMbxClient(),
+      holder: async () => ({
+        ok: true as const,
+        value: {
+          cli: 'claude',
+          session: 'provider-lead-session',
+          releaseProof: { generation, seatEpoch: 0 },
+        },
+      }),
       status: async (session: MbxSession) => {
         sessions.push(`${session.cli}:${session.session}`);
         return status;
@@ -101,6 +110,12 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
       exitCode: 0,
     });
     expect(new Set(sessions)).toEqual(new Set(['claude:provider-lead-session']));
+    expect(readLeadRecord(dir, 'T100')?.mailboxProof).toEqual({ generation, seatEpoch: 0 });
+    generation = 'b'.repeat(64);
+    expect(await runLeadCommand(['cleo', 'orchestrate', 'fanout', 'T100'], options)).toMatchObject({
+      allowed: false,
+    });
+    expect(readLeadRecord(dir, 'T100')?.mailboxProof?.generation).toBe('a'.repeat(64));
     status = { ok: false, warning: 'released' };
     expect(await runLeadCommand(['cleo', 'orchestrate', 'fanout', 'T100'], options)).toMatchObject({
       allowed: false,

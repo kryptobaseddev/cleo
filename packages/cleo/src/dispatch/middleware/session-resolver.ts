@@ -16,7 +16,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '@cleocode/core/errors';
 import { resolveSessionIdFromEnv } from '@cleocode/core/sessions/session-id';
+import { createDispatchMeta } from '@cleocode/runtime/gateway/dispatch';
 import { getBoundSession } from '../context/session-context.js';
 import type { DispatchNext, DispatchRequest, DispatchResponse, Middleware } from '../types.js';
 
@@ -36,6 +39,28 @@ function resolveExecutionSessionId(): string {
   return (
     process.env.CLEO_EXECUTION_SESSION_ID ?? process.env.CLEO_SESSION_EXECUTION_ID ?? randomUUID()
   );
+}
+
+function ambiguousSession(req: DispatchRequest, error: CleoError): DispatchResponse {
+  // @sync-invariant none:input-shape the caller has no unambiguous session, so dispatch never starts
+  return {
+    success: false,
+    meta: createDispatchMeta(
+      req.gateway,
+      req.domain,
+      req.operation,
+      Date.now(),
+      req.source,
+      req.requestId,
+    ),
+    error: {
+      code: error.toLAFSError().code,
+      exitCode: error.code,
+      message: error.message,
+      details: error.details,
+      fix: error.fix,
+    },
+  };
 }
 
 /**
@@ -85,7 +110,9 @@ export function createSessionResolver(
           req.originSessionId ??= resolveOriginSessionId(req.sessionId, req.executionSessionId);
           return next();
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof CleoError && error.code === ExitCode.SESSION_AMBIGUOUS)
+          return ambiguousSession(req, error);
         // Silent failure — many CLI commands don't need a session
       }
     }
@@ -126,7 +153,9 @@ export function createSessionResolver(
       let started: string | null = null;
       try {
         started = startImplicit ? await startImplicit(req) : null;
-      } catch {
+      } catch (error) {
+        if (error instanceof CleoError && error.code === ExitCode.SESSION_AMBIGUOUS)
+          return ambiguousSession(req, error);
         // An implicit start that fails leaves the call unbound, as before.
       }
       if (started) {

@@ -10,6 +10,7 @@
  * @task T975 — typed-dispatch migration (Wave D · T962)
  */
 
+import type { WorktreeRecoverySummary } from '../doctor.js';
 import type { LeadDirective } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
@@ -53,6 +54,8 @@ export interface SessionStatusParams {
  * @task T963 — contract↔impl drift reconciliation (T910 audit)
  */
 export interface SessionStatusResult {
+  /** Evidence identifying the caller, omitted for an explicit selection or an unbound read. */
+  bindingSource?: 'connection' | 'env' | 'terminal' | 'agent' | 'seat' | 'mailbox';
   /** True when the selected session is active. */
   hasActiveSession: boolean;
   /** On explicit reads, the caller's own session ID, or null when unbound. */
@@ -501,6 +504,8 @@ export interface SessionBriefingCurrentTask {
  * @task T1616 — docs context pillar
  */
 export interface SessionBriefingShowResult {
+  /** Checkout counts on the first briefing after an interrupted session. */
+  worktreeRecovery?: WorktreeRecoverySummary;
   /** Last ended session info, or null when no previous session exists. */
   lastSession: SessionBriefingLastSession | null;
   /** Currently active task, or null when no task is focused. */

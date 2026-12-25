@@ -10,8 +10,8 @@
  *   {@link LEAD_RUNNER_TOOL} (T14374), wired by the provider adapter;
  * - it runs interactive (the caller's terminal, `AskUserQuestion`) or
  *   `--detached` (owner decisions as an AgentMBX `hitl.request`);
- * - admission records an epic-specific mailbox; the lead registers or claims
- *   it through its own MCP tools after its provider endpoint exists;
+ * - admission records an epic-specific mailbox. The lead checks its current
+ *   identity through its own MCP tools after its provider endpoint exists.
  * - the workers it dispatches go through `orchestrateSpawnExecute`, which
  *   applies fail-closed isolation (T14358), durable worker records (T14359)
  *   and the report contract in their prompt (T14361).
@@ -57,6 +57,7 @@ import {
   readLeadRecord,
   reapDeadLeads,
   releaseLeadMailbox,
+  rememberLeadMailbox,
   removeLeadRecord,
   writeLeadRecord,
 } from './lead-records.js';
@@ -96,6 +97,9 @@ export interface OrchestrateLeadOptions {
 /**
  * The lead's mode-specific instructions: how it asks the owner.
  *
+ * @remarks
+ * Both modes receive the same mailbox identity check before these instructions.
+ *
  * - interactive: with `AskUserQuestion`, in the owner's terminal;
  * - detached: one AgentMBX request to the owner's mailbox whose body is a
  *   `hitl.request` `{question, options[{label, description}], recommended}`,
@@ -103,6 +107,11 @@ export interface OrchestrateLeadOptions {
  *
  * @param mode - The lead's mode.
  * @returns The prompt section appended to the lead's prompt.
+ * @example
+ * ```ts
+ * const instructions = leadModePrompt('detached');
+ * ```
+ *
  * @task T14363
  */
 export function leadModePrompt(mode: LeadMode): string {
@@ -182,10 +191,11 @@ function leadMcpOf(data: object): LeadMcpReport | null {
 /**
  * Spawn the no-hands lead for an epic.
  *
+ * @remarks
  * Refuses unless `orchestrate.leadWorker.v1` is on (`E_LEAD_WORKER_DISABLED`)
  * and the id names an epic (`E_VALIDATION`), and while a live lead already
- * runs the epic (`E_LEAD_RUNNING`). The lead's first action registers or claims
- * its epic mailbox through MCP. Dispatch refuses until AgentMBX confirms the
+ * runs the epic (`E_LEAD_RUNNING`). The lead checks `mbx_whoami` before claiming
+ * or registering its epic mailbox. Dispatch refuses until AgentMBX confirms the
  * exact provider session holds it with role lead. Exit and reaping release that
  * session's mailbox; pending bootstrap is reported under `data.lead.mailbox`. The MCP servers
  * the lead loaded (runner plus mbx only, T14423) are under `data.lead.mcp`.
@@ -309,14 +319,16 @@ export async function orchestrateLead(
   const mailboxPrompt = [
     '## First action: hold your epic mailbox',
     '',
-    `Your mailbox for ${epicId} is \`${mailboxName}\`. Before dispatch, use mbx_identity {"action":"list"}; claim this exact name if present with {"action":"claim","name":"${mailboxName}"}, otherwise register it with {"action":"register","name":"${mailboxName}","role":"lead","description":"CLEO lead for ${epicId}"}. Registration also holds the identity in this provider session. Confirm with mbx_whoami; set role lead with mbx_whoami if an existing identity has another role. Never take over a live holder or substitute another name.`,
-    `The runner verifies agentmbx status --cli ${LEAD_PROVIDER_CLI} --session ${sessionId} --json --schema mbx.status/v1 before every spawn, spawn-execute, fanout or handoff. An existing identity can also be claimed with agentmbx identity claim ${mailboxName} --cli ${LEAD_PROVIDER_CLI} --session ${sessionId} --json once your endpoint exists.`,
+    `Your mailbox for ${epicId} is \`${mailboxName}\`. Call mbx_whoami first, even if a startup hint says you are unbound. If it reports this name, keep it. If the check fails or returns another name, stop and report it.`,
+    `Only if mbx_whoami returns agent: null with no pending identity, use mbx_identity {"action":"list"}. Claim this exact name if present with {"action":"claim","name":"${mailboxName}"}, otherwise register it with {"action":"register","name":"${mailboxName}","role":"lead","description":"CLEO lead for ${epicId}"}. Registration also holds the identity in this provider session. Never take over a live holder or substitute another name.`,
+    'Confirm the name and role with mbx_whoami before dispatch. Set role lead with mbx_whoami if this identity has another role.',
+    `The runner verifies agentmbx status --cli ${LEAD_PROVIDER_CLI} --session ${sessionId} --json --schema mbx.status/v1 before every spawn, spawn-execute, fanout or handoff. An unbound session with an endpoint can also claim an existing identity with agentmbx identity claim ${mailboxName} --cli ${LEAD_PROVIDER_CLI} --session ${sessionId} --json.`,
     "This is an epic coordinator mailbox, separate from AgentMBX's owner-designated project lead. Registration with role lead does not designate or replace the project lead. Different epics use different mailboxes; only one lead runs each epic.",
   ].join('\n');
   const state: { claim: MbxOutcome<MbxIdentityStatus>; record: LeadRecord | null } = {
     claim: {
       ok: false,
-      warning: `Mailbox bootstrap pending: the lead must register or claim ${mailboxName} through mbx_identity before dispatch.`,
+      warning: `Mailbox bootstrap pending: check mbx_whoami first. Only if it returns agent: null with no pending identity, claim or register ${mailboxName} through mbx_identity before dispatch.`,
     },
     record: null,
   };
@@ -459,7 +471,10 @@ export async function orchestrateLead(
     await closeLeadBroker();
     const held = state.record;
     if (held === null) return undefined;
-    const { mailboxWarning } = await releaseLeadMailbox(held, root, client);
+    const saved = readLeadRecord(root, epicId);
+    if (!saved || saved.cleoSessionId !== held.cleoSessionId || saved.startedAt !== held.startedAt)
+      return 'Lead record changed during mailbox cleanup.';
+    const { mailboxWarning } = await releaseLeadMailbox(saved, root, client);
     if (shouldEnd) {
       const ended = await endLeadSession(held.cleoSessionId, 'lead exited', root).catch(() => null);
       // A later reaper still needs the record when the store was unavailable.
@@ -523,7 +538,10 @@ export async function orchestrateLead(
       status.ok &&
       status.value.name === mailboxName &&
       status.value.state === 'bound' &&
-      status.value.role === 'lead'
+      status.value.role === 'lead' &&
+      state.record &&
+      data.status !== 'completed' &&
+      (await rememberLeadMailbox(state.record, root, client))
     )
       state.claim = status;
   }
