@@ -253,6 +253,51 @@ describe('typed requirement persistence', () => {
       expect(JSON.parse(audit[0]!.before_json).gate).toEqual(old);
     });
 
+    it('names an unnamed test gate in place and rejects ambiguous or occupied targets (T15785)', async () => {
+      const { req: _req, ...old } = gate();
+      await reqAdd(root, 'T121', old, accessor);
+      await reqAdd(root, 'T121', gate('OTHER-1'), accessor);
+      const before = await accessor.getAcRows('T121');
+      for (const [alias, name] of [
+        ['AC1', 'NEW-1'],
+        ['AC3', 'OTHER-1'],
+        ['AC4', 'NEW-1'],
+        ['AC5', 'NEW-1'],
+      ] as const) {
+        await expect(reqReplace(root, 'T121', alias, gate(name), { accessor })).rejects.toThrow(
+          /Cannot assign/,
+        );
+      }
+      const next = {
+        ...old,
+        req: 'HOOK-01',
+        command: 'node',
+        args: ['--test', '--test-reporter=tap', 'test/hook-connection.test.ts'],
+        env: { AGENTMBX_DEV: '1' },
+      };
+      const out = await reqReplace(root, 'T121', 'AC3', next, { accessor });
+      expect(out).toMatchObject({ index: 2, req: 'HOOK-01', changed: true, superseded: old });
+      const after = await accessor.getAcRows('T121');
+      expect(before[2]?.uid).toBeTruthy();
+      expect(after.map((r) => [r.ordinal, r.uid])).toEqual(before.map((r) => [r.ordinal, r.uid]));
+      expect(after[2]?.sourceKey).toBe('evidence:HOOK-01');
+      expect(after.filter((r) => r.ordinal !== 3)).toEqual(before.filter((r) => r.ordinal !== 3));
+      expect(out.task.acceptance).toEqual([...original, next, gate('OTHER-1')]);
+      expect((await reqReplace(root, 'T121', 'HOOK-01', next, { accessor })).changed).toBe(false);
+      expect(
+        (await reqReplace(root, 'T121', 'HOOK-01', relative('HOOK-01'), { accessor })).changed,
+      ).toBe(true);
+    });
+
+    it('refuses a selector that already names another gate', async () => {
+      const { req: _req, ...old } = gate();
+      await reqAdd(root, 'T121', old, accessor);
+      await reqAdd(root, 'T121', gate('AC3'), accessor);
+      await expect(reqReplace(root, 'T121', 'AC3', gate('NEW-1'), { accessor })).rejects.toThrow(
+        /Cannot assign/,
+      );
+    });
+
     it('is a no-op for an identical gate', async () => {
       await reqAdd(root, 'T121', gate(), accessor);
       const before = persisted(root, 'SELECT acceptance_json,updated_at FROM tasks_tasks');

@@ -297,8 +297,8 @@ export interface ReqReplaceResult {
  *
  * @param projectRoot - Absolute path to the project root.
  * @param taskId - Target task ID.
- * @param req - REQ-ID of the gate to replace.
- * @param gate - The new gate. Its `req` must be absent or equal `req`.
+ * @param req - Existing REQ-ID, or the AC ordinal when naming an unnamed gate.
+ * @param gate - New gate. Give an unnamed gate a unique `req`, otherwise keep the existing ID.
  * @param options - `reason` for a locked stage; `accessor` for tests.
  * @returns The committed acceptance array and the superseded gate.
  * @throws CleoError E_NOT_FOUND for an unknown task or REQ-ID, E_VALIDATION for
@@ -319,8 +319,11 @@ export async function reqReplace(
   gate: AcceptanceGate,
   options: { reason?: string; accessor?: DataAccessor } = {},
 ): Promise<ReqReplaceResult> {
-  const reqId = req.trim();
-  if (gate.req !== undefined && gate.req !== reqId) {
+  const selector = req.trim();
+  const ordinal = /^AC([1-9]\d*)$/.exec(selector)?.[1];
+  const assign = ordinal !== undefined && gate.req !== undefined && gate.req !== selector;
+  const reqId = assign ? (gate.req?.trim() ?? '') : selector;
+  if (!reqId || (gate.req !== undefined && gate.req !== reqId)) {
     // @sync-invariant none:input-shape a gate naming another REQ-ID is refused before any read; nothing is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
@@ -335,9 +338,31 @@ export async function reqReplace(
   return acc.transaction(async (tx) => {
     const task = await loadTask(acc, taskId);
     const existing = (task.acceptance ?? []) as AcceptanceItem[];
-    const index = existing.findIndex(
-      (item): item is AcceptanceGate => typeof item === 'object' && item.req === reqId,
-    );
+    const rows = await tx.getAcRows(taskId);
+    const named = existing.findIndex((item) => typeof item === 'object' && item.req === reqId);
+    const index = assign
+      ? [...rows]
+          .sort((a, b) => a.ordinal - b.ordinal)
+          .findIndex((r) => String(r.ordinal) === ordinal)
+      : named;
+    if (assign) {
+      const target = existing[index];
+      if (
+        typeof target !== 'object' ||
+        target.req?.trim() ||
+        named >= 0 ||
+        existing.some((item) => typeof item === 'object' && item.req === selector)
+      ) {
+        // @sync-invariant none:input-shape only an unambiguous unnamed gate can acquire a REQ-ID
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          `Cannot assign REQ-ID "${reqId}" to ${selector} on ${taskId}`,
+          {
+            fix: `Check cleo show ${taskId} --full and choose an unnamed gate and an unused REQ-ID`,
+          },
+        );
+      }
+    }
     if (index < 0) {
       const known = existing.flatMap((item) =>
         typeof item === 'object' && item.req ? [item.req] : [],
@@ -369,8 +394,11 @@ export async function reqReplace(
     });
     const now = new Date().toISOString();
     await tx.updateTaskFields(taskId, { acceptanceJson: JSON.stringify(updated), updatedAt: now });
-    const rows = await tx.getAcRows(taskId);
-    await applyAcPlan(tx, taskId, replaceAcRowPlan(taskId, rows, index, validated));
+    await applyAcPlan(
+      tx,
+      taskId,
+      replaceAcRowPlan(taskId, rows, index, validated, assign ? superseded : undefined),
+    );
     const lastResult = task.verification?.gateResults?.find((r) => r.index === index);
     await tx.appendLog({
       timestamp: now,

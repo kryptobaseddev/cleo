@@ -77,12 +77,13 @@ const replaceCommand = defineCommand({
     },
     'req-id': {
       type: 'positional',
-      description: 'REQ-ID of the gate to replace',
+      description: 'Existing REQ-ID or AC number of an unnamed gate, for example AC4',
       required: true,
     },
     gate: {
       type: 'string',
-      description: 'Replacement AcceptanceGate JSON; "req" must be absent or equal the REQ-ID',
+      description:
+        'Replacement gate JSON. Supply a unique "req" when naming an unnamed gate by AC number. Otherwise omit "req" or keep its existing value.',
       required: true,
     },
     reason: {
