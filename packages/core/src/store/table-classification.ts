@@ -1406,6 +1406,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'T14981 bounded task/v1 handoff reservation',
     note: 'one live target reservation per task; only the named persona may acquire before the bounded expiry',
   },
+  tasks_pending_note_holds: {
+    class: 'derived',
+    status: 'resolved',
+    source: 'T15688 task hold recovery',
+    note: 'Rebuilt from tasks with nonempty notes. The writer or the next lead read clears each id after extracting holds.',
+  },
   tasks_lead_records: {
     class: 'portable-project',
     status: 'resolved',

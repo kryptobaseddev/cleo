@@ -37,7 +37,7 @@ import {
   safeDeleteTask,
   safeUpdateTask,
 } from './data-safety-central.js';
-import { parseLabels, updateTaskLabels } from './db-helpers.js';
+import { captureWrittenNotes, parseLabels, updateTaskLabels } from './db-helpers.js';
 import { rethrowDependencyCycle } from './dependency-cycles.js';
 import { getDb, getNativeDb } from './sqlite.js';
 import {
@@ -90,6 +90,7 @@ async function insertTaskRow(task: Task, cwd?: string): Promise<Task> {
     // Retain INSERT's collision rejection rather than converting creation to
     // an upsert that could overwrite a concurrently-created identity.
     db.insert(schema.tasks).values(row).run();
+    await captureWrittenNotes(db, row.id, row.notesJson);
     for (const depId of task.depends ?? []) {
       const edge = { taskId: task.id, dependsOn: depId };
       try {

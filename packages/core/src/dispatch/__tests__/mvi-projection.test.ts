@@ -443,6 +443,63 @@ it('keeps the lead handoff ahead of historical coverage in both cold starts (T15
   expect(stored.knowledgeCoverage.reasons[0]).toHaveLength(3_600_000);
 });
 
+it('keeps ownership when a new hold pushes the briefing over budget (T15688)', () => {
+  const claim = {
+    sessionId: 'seq-123456789',
+    agentId: 'writer',
+    live: true,
+    leaseExpiresAt: '2027-01-01T00:00:00Z',
+  };
+  const roots = Array.from({ length: 4 }, (_, i) => ({
+    reference: { kind: 'task', id: 'T' + (i + 1) },
+    status: 'resolved',
+    task: {
+      id: 'T' + (i + 1),
+      status: i === 3 ? 'active' : 'pending',
+      stateClass: 'open',
+      claim: i === 3 ? claim : null,
+      title: 'Confirm the release after the next update',
+      liveness: 'unknown',
+      lastEvidence: null,
+      linkedPrs: [],
+    },
+  }));
+  const directives = {
+    current: [{ taskId: 'T1', id: 'standing', text: 'Keep project safety checks.' }],
+  };
+  const briefing = {
+    resume: {
+      projectAnchors: { roots, directives },
+      totals: { all: 4 },
+      open: { ready: 3 },
+      next: 'cleo session board',
+    },
+    lastSession: { endedAt: '2026-12-22', handoff: { note: 'Continue the release.' } },
+  };
+  const cut = (capBytes: number) =>
+    capEnvelopeData(briefing, { fullView: 'cleo briefing --full', capBytes });
+  expect(cut(1600).capped).toBe(false);
+  directives.current.push({ taskId: 'T3', id: 'hold', text: 'STOP: ' + 'Q'.repeat(385) });
+  const trimmed = cut(1600);
+  expect(trimmed.capped).toBe(true);
+  expect(trimmed.bytes).toBeLessThanOrEqual(1600);
+  const owner = { task: { id: 'T4', status: 'active', claim, liveness: 'unknown' } };
+  expect(trimmed.data).toMatchObject({
+    resume: {
+      projectAnchors: {
+        directives,
+        roots: [{ task: { id: 'T1', status: 'pending', claim: null } }, {}, {}, owner],
+      },
+    },
+  });
+  const tight = cut(1350);
+  expect(tight.bytes).toBeLessThanOrEqual(1350);
+  expect(tight.data).toMatchObject({
+    resume: { projectAnchors: { directives, roots: [{}, {}, {}, owner] } },
+  });
+  expect(roots[3]?.task.title).toBe('Confirm the release after the next update');
+});
+
 const FULL_TASK = {
   id: 'T9922',
   title: 'MVI projection default',

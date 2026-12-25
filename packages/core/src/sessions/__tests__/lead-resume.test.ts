@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
@@ -322,6 +322,85 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(stopped?.directives.map((d) => d.taskId)).toEqual(['T4010']);
   });
 
+  it('agrees with the board after explicit retirement, including on the latest note', async () => {
+    const text = 'STOP. Await a second review.';
+    append('T4010', '2026-12-24 08:00:00', text);
+    const board = await readResumeLead(root, false);
+    const id = board.directives?.current.find((d) => d.text === text)?.id;
+    assert(id, 'Expected the STOP directive id on the lead board');
+    expect((await read())?.holds.filter((d) => d.text === text)).toHaveLength(1);
+    await retireLeadDirective(root, { id, reason: 'Reviewed' });
+    expect((await read())?.holds).toEqual([]);
+    expect(JSON.stringify((await read())?.directives)).not.toContain(text);
+    expect((await readResumeLead(root, false)).directives?.current).toEqual([]);
+  });
+
+  it('does not quote a withdrawn checkpoint or worker instruction on any lead surface', async () => {
+    const stop = 'STOP: await QA review.';
+    const wait = 'HOLD: worker is waiting.';
+    await updateTask(
+      {
+        taskId: 'T4009',
+        notes: ACTION,
+        checkpointPr: 334,
+        checkpointBlockers: [stop, ...BLOCKERS],
+      },
+      root,
+    );
+    append('T5002', '2026-12-25 08:00:00', wait);
+    const holds = (await readResumeLead(root, false)).directives?.current;
+    for (const text of [stop, wait]) {
+      const id = holds?.find((item) => item.text === text)?.id;
+      assert(id, `Expected a directive id for ${text}`);
+      await retireLeadDirective(root, { id, reason: 'Confirmed' });
+    }
+    for (const later of [false, true]) {
+      if (later) append('T4009', '2026-12-25 09:00:00', 'Watcher active.');
+      const view = await read();
+      expect(view).toMatchObject({
+        status: 'unconfirmed',
+        savedNextAction: ACTION,
+        blockers: BLOCKERS,
+      });
+      expect(view?.inFlight.find((t) => t.id === 'T5002')?.note?.text).toContain('withdrawn');
+      for (const result of [view, await readResumeLead(root, false)]) {
+        expect(JSON.stringify(result)).not.toContain(stop);
+        expect(JSON.stringify(result)).not.toContain(wait);
+      }
+    }
+  });
+
+  it('pins partially shown notes and follows a retired occurrence after reordering', async () => {
+    const text = 'STOP: wait for QA.';
+    const full = 'Verify T5002 first.\n\n' + text + '\n\nOwner requires two reviewers.';
+    note('T4010', full);
+    const view = await read();
+    expect(view?.holds.map((hold) => hold.text)).toContain(text);
+    expect(view?.omitted).toContainEqual(
+      expect.objectContaining({
+        section: 'earlierNotes',
+        count: 1,
+        read: 'cleo show T4010 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+      }),
+    );
+    const id = (await readResumeLead(root, false)).directives?.current.find(
+      (item) => item.text === text,
+    )?.id;
+    assert(id, 'Expected the STOP directive id on the lead board');
+    await retireLeadDirective(root, { id, reason: 'Reviewed' });
+    note('T4010', 'Earlier', full);
+    const moved = await read();
+    expect(JSON.stringify(moved)).not.toContain(text);
+    expect(JSON.stringify(await readResumeLead(root, false))).not.toContain(text);
+    expect(moved?.omitted).toContainEqual(
+      expect.objectContaining({
+        section: 'retiredHolds',
+        count: 1,
+        read: 'cleo show T4010 --recent-notes 1 --before-note 2 --field /data/task/notePage',
+      }),
+    );
+  });
+
   it('T15639 keeps the action checked after a plain note, holds for a STOP blocker and ends at a retirement', async () => {
     await updateTask({ taskId: 'T4009', notes: 'FYI the changelog is ready.' }, root);
     expect(await read(false)).toMatchObject({ savedNextAction: ACTION, status: 'checked' });
@@ -562,6 +641,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     // A valid checkpoint retires the hold on its own root, and the view counts it.
     await updateTask({ taskId: 'T4009', notes: ACTION, checkpointPr: 334 }, root);
     const retired = await read();
+    expect(
+      (await readResumeLead(root, false)).directives?.current.map((hold) => hold.taskId),
+    ).toEqual(['T4010']);
     expect(retired?.holds.map((hold) => hold.taskId)).toEqual(['T4010']);
     expect(retired?.omitted).toContainEqual({
       section: 'retiredHolds',

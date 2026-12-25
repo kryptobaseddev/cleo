@@ -229,6 +229,7 @@ export type {
 // exodus source-vs-target equivalence check until E6-L7/L8 removes them.
 export {
   leadRecords,
+  pendingNoteHolds,
   tasksAcceptanceProjectionDirty as acceptanceProjectionDirty,
   tasksAcceptanceProjectionState as acceptanceProjectionState,
   tasksExternalTaskLinks as externalTaskLinks,

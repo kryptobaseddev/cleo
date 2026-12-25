@@ -180,6 +180,19 @@ async function importedIdentity(
   return { uid: null, birthFp: null };
 }
 
+/** Load the session detector only for task histories that can contain an instruction. */
+export async function captureWrittenNotes(
+  db: DrizzleDb,
+  id: string,
+  notes?: string | null,
+  previous?: string | null,
+  birth?: string,
+): Promise<void> {
+  if (!notes || notes === '[]') return;
+  const { captureTaskHolds } = await import('./lead-directives.js');
+  captureTaskHolds(db, id, previous, birth);
+}
+
 /** The shared write behind {@link upsertTask} and {@link insertNewTask}. */
 async function writeTaskRow(
   db: DrizzleDb,
@@ -246,6 +259,7 @@ async function writeTaskRow(
       );
     }
     await db.insert(schema.tasks).values(values).run();
+    await captureWrittenNotes(db, row.id, row.notesJson);
     await updateTaskLabels(db, row.id, parseLabels(row.labelsJson));
     return;
   }
@@ -284,6 +298,9 @@ async function writeTaskRow(
     throw taskWriteError(err, row.id);
   }
 
+  if (stored?.notesJson !== row.notesJson || stored?.createdAt !== row.createdAt) {
+    await captureWrittenNotes(db, row.id, row.notesJson, stored?.notesJson, stored?.createdAt);
+  }
   // T11356: keep the task_labels junction in sync with the labels_json column.
   // The junction is the index-backed membership SSoT for label filters; reads
   // join it instead of running `labels_json LIKE '%label%'` (which matched

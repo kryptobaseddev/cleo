@@ -46,6 +46,12 @@ const board = observation.extend({
     .looseObject({
       current: z.array(z.looseObject({ id: z.string().optional(), text: z.string() })),
       omitted: z.looseObject({ read: z.string() }).optional(),
+      taskHolds: z
+        .looseObject({
+          unreadable: z.number().int().nonnegative(),
+          omitted: z.number().int().nonnegative(),
+        })
+        .optional(),
     })
     .optional(),
   sessionHoldsIncomplete: z.string().optional(),
@@ -154,6 +160,8 @@ function projectEvidence(value: Board) {
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
   if (!recheckCursor) incomplete.push('cursor');
+  const coverage = data.directives?.taskHolds;
+  if (coverage?.unreadable || coverage?.omitted) incomplete.push('task holds');
   const { head, liveness, state } = data.incumbent;
   if (
     state !== 'live' ||

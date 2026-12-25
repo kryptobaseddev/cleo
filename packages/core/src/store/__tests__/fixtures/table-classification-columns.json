@@ -1876,6 +1876,9 @@
       "transitioned_by",
       "uid"
     ],
+    "tasks_pending_note_holds": [
+      "task_id"
+    ],
     "tasks_playbook_approvals": [
       "approval_id",
       "approved_at",

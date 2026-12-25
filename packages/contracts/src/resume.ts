@@ -1016,8 +1016,12 @@ export interface LeadDirective {
   closedAt?: string;
   /** Why it was replaced or retired, when recorded. */
   reason?: string;
-  /** Set when CLEO captured it from a STOP or HOLD written only at session end. */
-  source?: 'session-end';
+  /** Set when CLEO captured a STOP or HOLD automatically. */
+  source?: 'session-end' | 'task-note';
+  /** One-based position in the task's history when captured. */
+  beforeNote?: number;
+  /** Captured by replaying a history instead of during the original write. */
+  recovered?: boolean;
   /** Session that wrote it. */
   sessionId: string | null;
   /** Agent that wrote it. */
@@ -1026,16 +1030,34 @@ export interface LeadDirective {
   createdAt: string;
 }
 
+/** Lead visibility into durable task-note holds and recovery gaps. */
+export interface TaskHoldCoverage {
+  /** Captured task-note holds, including explicit retirements. */
+  captured: number;
+  /** Captures recovered on read, counted across restarts. */
+  recovered: number;
+  /** Histories that still need repair before coverage can be established. */
+  unreadable: number;
+  /** Current task holds available in the full listing instead of this view. */
+  omitted: number;
+}
+
 /** The standing directives a lead reads first, each whole; what did not fit is counted (T15642). */
 export interface ResumeDirectives {
   /**
-   * Current directives, oldest first, each whole. STOPs and HOLDs are kept before the others.
+   * Standing directives oldest first, then task holds newest first, with recovered notes last.
+   * Standing STOPs and HOLDs take first priority.
    * When room is short every row loses its source, then its id, before any text is left out.
    */
   current: (Pick<LeadDirective, 'text'> &
-    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>>)[];
+    Partial<Pick<LeadDirective, 'id' | 'taskId' | 'supersedes' | 'source' | 'sessionId'>> & {
+      /** Identical current holds sharing this text-only preview. List their IDs before retiring. */
+      copies?: number;
+    })[];
   /** Present when some current directives did not fit this read: how many, and what lists them. */
   omitted?: { holds: number; others: number; read: 'cleo session directive list' };
+  /** Coverage of automatic task-note extraction when holds or unreadable notes exist. */
+  taskHolds?: TaskHoldCoverage;
   /** Directives another one replaced. */
   superseded: number;
   /** Directives withdrawn. */

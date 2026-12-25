@@ -75,6 +75,15 @@ function noteValue(note?: string): unknown {
   }
 }
 
+/** Read the authored parts of a checkpoint without inferring an action or closing a prior hold. */
+export function checkpointInstructions(note: string): string[] | undefined {
+  if (!note.includes('"leadHandoff"')) return;
+  const parsed = continuationNote.safeParse(noteValue(note));
+  if (!parsed.success) return;
+  const { savedNextAction, blockers } = parsed.data.leadHandoff;
+  return [savedNextAction, ...blockers];
+}
+
 /**
  * The newest valid typed handoff among one task's notes, with its 1-based position. It
  * must parse whole and name `taskId` as its own root, so a malformed or misplaced one is

@@ -78,7 +78,7 @@ import {
   readResumeLead,
 } from '../resume-board.js';
 import { resizeResumeGitPage } from '../resume-git.js';
-import { resolveTerminalKeys } from '../terminal-identity.js';
+import * as terminalIdentity from '../terminal-identity.js';
 
 /** Persist a real pinned document and its native identity/head in the fixture project. */
 async function anchorDocument(projectRoot = root, content = '# Project index\nCurrent roots.\n') {
@@ -981,7 +981,7 @@ describe('T15551 project lesson on cold resume', () => {
     await bindTerminalToSession(
       'ses_live',
       root,
-      resolveTerminalKeys({ env: pane, cwd: null, ppid: 0 }),
+      terminalIdentity.resolveTerminalKeys({ env: pane, cwd: null, ppid: 0 }),
     );
     const tasks = await getTaskAccessor(root);
     await tasks.setMetaValue('focus_state:ses_live', { currentTask: 'T9005' });
@@ -990,6 +990,18 @@ describe('T15551 project lesson on cold resume', () => {
     vi.stubEnv('TMUX_PANE', pane.TMUX_PANE);
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-board');
     vi.stubEnv('CODEX_THREAD_ID', undefined);
+    // T15661 discards an inherited Claude ID below a different harness.
+    // Model the Claude parent here even when the runner is inside Codex.
+    const caller = terminalIdentity.resolveTerminalKeys({
+      env: { ...pane, CLAUDE_CODE_SESSION_ID: 'claude-board' },
+      cwd: null,
+      ppid: 40,
+      lookupProcess: (pid) =>
+        pid === 40 ? { pid, ppid: 1, startedAt: AT, command: 'claude' } : null,
+      lookupArgs: () => 'claude',
+    });
+    expect(caller[0]?.source).toBe('CLAUDE_CODE_SESSION_ID');
+    vi.spyOn(terminalIdentity, 'resolveTerminalKeys').mockReturnValue(caller);
 
     const db = getNativeTasksDb(root)!;
     const snapshot = () => ({
@@ -2664,17 +2676,20 @@ describe('project anchors beyond recent sessions', () => {
           expect(conflict.recheckCursor).not.toBe(first.recheckCursor);
         }
         // Leave room for the notes and hold IDs, but not a conflict cursor.
-        note('T9003', 'HOLD');
+        // Bare HOLD creates a durable directive whose optional source fields change the budget.
+        const prefix = 'Keep release on hold.';
+        note('T9003', prefix);
         feed([row]);
         const conflict = await live();
         const withoutCursor = {
           ...conflict,
+          localOrca: undefined,
           roots: conflict.roots.map((item) => ({ ...item, title: undefined })),
           openPrHeads: undefined,
           prCheck: { ...conflict.prCheck, headsOmitted: true },
           recheckCursor: null,
         };
-        const hold = 'HOLD' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(withoutCursor)));
+        const hold = prefix + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(withoutCursor)));
         note('T9003', hold);
         feed([row]);
         const tight = await live();
