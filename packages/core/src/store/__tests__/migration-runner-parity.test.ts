@@ -171,6 +171,31 @@ describe('journal parity with migrateSync', () => {
     nextOpenIsClean(b);
   });
 
+  it('recognizes the T13061 replacement column on an existing project (T15770)', () => {
+    const db = open(join(dir, 'prior-brain.db'));
+    const migration = '20261225130000_t15770-lesson-successor';
+    const before = readMigrationFiles({ migrationsFolder: PROJECT }).findIndex(
+      (entry) => entry.name === migration,
+    );
+    expect(before).toBeGreaterThan(0);
+    newPath(db, partialFolder(PROJECT, before, 'prior-project'));
+    // An older project could acquire this column on its first BRAIN access.
+    db.exec(
+      readFileSync(
+        join(
+          MIGRATIONS,
+          'drizzle-brain',
+          '20261206120000_t13061-observation-superseded-by',
+          'migration.sql',
+        ),
+        'utf8',
+      ),
+    );
+    newPath(db);
+    expect(journal(db).filter((entry) => entry.name === migration)).toHaveLength(1);
+    nextOpenIsClean(db);
+  });
+
   it('store several releases behind (partial lineage, then the full one)', () => {
     const total = readMigrationFiles({ migrationsFolder: PROJECT }).length;
     const old = partialFolder(PROJECT, total - 4, 'partial');
