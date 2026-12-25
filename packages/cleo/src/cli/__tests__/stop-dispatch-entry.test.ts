@@ -12,6 +12,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -1392,6 +1393,27 @@ describe('stopDispatch (T13796)', () => {
           ).toEqual({ stdout: '' });
         }
         expect(runTick).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+
+    // On case-insensitive filesystems (macOS APFS / Windows), a different-case
+    // cwd under HOME (e.g. HOME=.../real-home vs cwd=.../REAL-HOME/plain) must
+    // still canonicalize via realpathSync.native and stop at home, matching Rust.
+    const upperHome = join(stateDir, 'REAL-HOME');
+    if (existsSync(upperHome)) {
+      vi.stubEnv('HOME', realHome);
+      vi.stubEnv('USERPROFILE', realHome);
+      try {
+        const env = {
+          CLEO_AGENT_ROLE: 'worker',
+          CLEO_ASK_ENFORCE: 'off',
+          CLEO_GOAL_TICK_COMMAND: 'exit 0',
+        };
+        const upperPlain = join(upperHome, 'plain');
+        expect(hasGoalWorkspace(JSON.stringify({ cwd: upperPlain }), env)).toBe(false);
+        expect(stopInsideCleoProject(JSON.stringify({ cwd: upperPlain }), env)).toBe(false);
       } finally {
         vi.unstubAllEnvs();
       }

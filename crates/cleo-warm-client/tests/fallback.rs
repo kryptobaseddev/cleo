@@ -1319,3 +1319,100 @@ fn launcher_routes_hook_stop_natively_and_falls_through_on_goal_workspace() {
         String::from_utf8_lossy(&out_goal.stdout).contains(&format!("NODE_STDIN={goal_payload}\n"))
     );
 }
+
+#[test]
+fn native_stop_falls_back_on_unpaired_surrogates_and_unparseable_stdin_or_transcript() {
+    let f = StopFixture::new();
+    let plain = f.real_home.join("plain-surrogate");
+    let goal_proj = f.real_home.join("goal-surrogate");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(goal_proj.join(".cleo/goals")).unwrap();
+
+    // Repro A1: unpaired UTF-16 high surrogate (\ud83d) in Stop stdin JSON.
+    // serde_json rejects it while Node's JSON.parse accepts it; native MUST fall
+    // through to Node with the exact raw bytes so ask-enforce can block.
+    let repro_a1 = format!(
+        r#"{{"cwd":"{}","last_assistant_message":"Done \ud83d now. Should I merge it?"}}"#,
+        plain.display()
+    );
+    let out_a1 = f.run_stop(&["hook", "stop"], &plain, &repro_a1, &[]);
+    assert_eq!(
+        out_a1.status.code(),
+        Some(7),
+        "unpaired surrogate in stdin must fall through to Node"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_a1.stdout).contains(&format!("NODE_STDIN={repro_a1}\n")),
+        "stdout={}",
+        String::from_utf8_lossy(&out_a1.stdout)
+    );
+
+    // Repro A2: valid outer stdin JSON pointing to a transcript whose last
+    // assistant line contains an unpaired surrogate (\ud83d).
+    let transcript = plain.join("surrogate-transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","message":{"content":"ship it"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done \ud83d now. Should I merge it?"}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let repro_a2 = serde_json::json!({
+        "session_id": "s-surr-t",
+        "cwd": plain,
+        "transcript_path": transcript
+    })
+    .to_string();
+    let out_a2 = f.run_stop(&["hook", "stop"], &plain, &repro_a2, &[]);
+    assert_eq!(
+        out_a2.status.code(),
+        Some(7),
+        "unpaired surrogate in transcript line must fall through to Node"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_a2.stdout).contains(&format!("NODE_STDIN={repro_a2}\n")),
+        "stdout={}",
+        String::from_utf8_lossy(&out_a2.stdout)
+    );
+
+    // Repro B: --provider kimi, plain process cwd, payload cwd = dir with
+    // .cleo/goals, unpaired low surrogate (\udc00) in last_assistant_message,
+    // no CLAUDE_PROJECT_DIR -> MUST fall through to Node so the goal tick runs.
+    let repro_b = format!(
+        r#"{{"cwd":"{}","last_assistant_message":"Finished \udc00 cleanly."}}"#,
+        goal_proj.display()
+    );
+    let out_b = f.run_stop(
+        &["hook", "stop", "--provider", "kimi"],
+        &plain,
+        &repro_b,
+        &[],
+    );
+    assert_eq!(
+        out_b.status.code(),
+        Some(7),
+        "unpaired surrogate with goal cwd must fall through to Node"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_b.stdout).contains(&format!("NODE_STDIN={repro_b}\n")),
+        "stdout={}",
+        String::from_utf8_lossy(&out_b.stdout)
+    );
+
+    // Non-object JSON stdin (e.g. array/primitive) also falls through to Node
+    // rather than failing closed into "no payload".
+    let non_obj = "[1,2,3]";
+    let out_non_obj = f.run_stop(&["hook", "stop"], &plain, non_obj, &[]);
+    assert_eq!(out_non_obj.status.code(), Some(7));
+    assert!(
+        String::from_utf8_lossy(&out_non_obj.stdout).contains(&format!("NODE_STDIN={non_obj}\n"))
+    );
+
+    // Truly empty stdin stays native (no payload in either Rust or Node).
+    let out_empty = f.run_stop(&["hook", "stop"], &plain, "", &[]);
+    assert_eq!(out_empty.status.code(), Some(0));
+    assert!(out_empty.stdout.is_empty());
+}

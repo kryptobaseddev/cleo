@@ -132,10 +132,23 @@ pub fn try_native_stop(args: &[String], bin_dir: Option<&Path>) -> StopOutcome {
     };
 
     let stdin_bytes = read_bounded_stdin();
-    let stdin_text = if stdin_bytes.len() > MAX_STDIN_BYTES {
-        String::new()
+    let payload = if stdin_bytes.len() > MAX_STDIN_BYTES {
+        None
     } else {
-        String::from_utf8_lossy(&stdin_bytes).into_owned()
+        let Ok(stdin_text) = std::str::from_utf8(&stdin_bytes) else {
+            return StopOutcome::Fallback(stdin_bytes);
+        };
+        if stdin_text.trim().is_empty() {
+            None
+        } else {
+            // Never fail closed into "no payload": Node's JSON.parse accepts
+            // inputs serde_json rejects (e.g. unpaired UTF-16 surrogate escapes
+            // like \ud83d / \udc00). Hand the raw stdin bytes to Node unchanged.
+            let Some(map) = parse_json_object(stdin_text) else {
+                return StopOutcome::Fallback(stdin_bytes);
+            };
+            Some(map)
+        }
     };
 
     let Ok(cwd) = std::env::current_dir() else {
@@ -145,7 +158,6 @@ pub fn try_native_stop(args: &[String], bin_dir: Option<&Path>) -> StopOutcome {
         return StopOutcome::Fallback(stdin_bytes);
     };
 
-    let payload = parse_json_object(&stdin_text);
     let stop_dir = resolve_stop_directory(
         payload.as_ref(),
         std::env::var_os("CLAUDE_PROJECT_DIR").as_deref(),
@@ -357,58 +369,88 @@ fn turn_may_need_ask_enforce(
     {
         return false;
     }
-    let Some(text) = extract_last_assistant_text(map) else {
-        return false;
-    };
-    text_may_trigger_ask_enforce(&text)
+    match extract_last_assistant_text(map) {
+        TranscriptScan::Found(text) => text_may_trigger_ask_enforce(&text),
+        TranscriptScan::None => false,
+        TranscriptScan::Uncertain => true,
+    }
+}
+
+/// Outcome of scanning a Stop payload / transcript tail for the final assistant message.
+#[derive(Debug, PartialEq, Eq)]
+enum TranscriptScan {
+    Found(String),
+    None,
+    /// A non-empty transcript line failed to parse under `serde_json` (e.g. an
+    /// unpaired UTF-16 surrogate escape accepted by Node's `JSON.parse`) or the
+    /// tail could not be decoded cleanly as UTF-8. Fall through to Node.
+    Uncertain,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TranscriptReadError {
+    NotFound,
+    Uncertain,
 }
 
 /// Mirror `parseStopTurn`'s `lastAssistantText` precedence:
 /// `last_assistant_message` ?? `prompt_response` ?? transcript tail scan.
-fn extract_last_assistant_text(map: &serde_json::Map<String, Value>) -> Option<String> {
+fn extract_last_assistant_text(map: &serde_json::Map<String, Value>) -> TranscriptScan {
     if let Some(s) = map.get("last_assistant_message").and_then(Value::as_str) {
-        return Some(s.to_owned());
+        return TranscriptScan::Found(s.to_owned());
     }
     if let Some(s) = map.get("prompt_response").and_then(Value::as_str) {
-        return Some(s.to_owned());
+        return TranscriptScan::Found(s.to_owned());
     }
-    let transcript = map
+    let Some(transcript) = map
         .get("transcript_path")
         .and_then(Value::as_str)
-        .or_else(|| map.get("transcriptPath").and_then(Value::as_str))?;
+        .or_else(|| map.get("transcriptPath").and_then(Value::as_str))
+    else {
+        return TranscriptScan::None;
+    };
     if transcript.is_empty() {
-        return None;
+        return TranscriptScan::None;
     }
-    let tail = read_transcript_tail(Path::new(transcript));
-    scan_transcript_last_assistant_text(&tail)
+    match read_transcript_tail(Path::new(transcript)) {
+        Ok(tail) => scan_transcript_last_assistant_text(&tail),
+        Err(TranscriptReadError::NotFound) => TranscriptScan::None,
+        Err(TranscriptReadError::Uncertain) => TranscriptScan::Uncertain,
+    }
 }
 
 /// Read at most `TRANSCRIPT_TAIL_BYTES` from the end of `path`, dropping any
 /// partial first line when truncated, matching `readTranscriptTail`.
-fn read_transcript_tail(path: &Path) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
+fn read_transcript_tail(path: &Path) -> Result<String, TranscriptReadError> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(TranscriptReadError::NotFound);
+        }
+        Err(_) => return Err(TranscriptReadError::Uncertain),
     };
-    let Ok(meta) = file.metadata() else {
-        return String::new();
-    };
+    let meta = file
+        .metadata()
+        .map_err(|_| TranscriptReadError::Uncertain)?;
     let size = meta.len();
     let length = size.min(TRANSCRIPT_TAIL_BYTES);
     let offset = size - length;
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return String::new();
-    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| TranscriptReadError::Uncertain)?;
     let mut buf = Vec::with_capacity(length as usize);
-    if file.take(length).read_to_end(&mut buf).is_err() {
-        return String::new();
-    }
-    let text = String::from_utf8_lossy(&buf);
-    if size > length
-        && let Some(pos) = text.find('\n')
+    file.take(length)
+        .read_to_end(&mut buf)
+        .map_err(|_| TranscriptReadError::Uncertain)?;
+    let slice = if size > length
+        && let Some(pos) = buf.iter().position(|&b| b == b'\n')
     {
-        return text[pos + 1..].to_owned();
-    }
-    text.into_owned()
+        &buf[pos + 1..]
+    } else {
+        &buf[..]
+    };
+    std::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|_| TranscriptReadError::Uncertain)
 }
 
 fn content_text(content: Option<&Value>) -> String {
@@ -432,21 +474,25 @@ fn content_text(content: Option<&Value>) -> String {
 
 /// Scan transcript JSONL backwards to the last user prompt for the final
 /// non-blank assistant message, matching `scanTranscriptTail` + `transcriptEntry`.
-fn scan_transcript_last_assistant_text(tail: &str) -> Option<String> {
+/// Returns `TranscriptScan::Uncertain` whenever a non-empty line fails to parse
+/// so Node's `JSON.parse` (which accepts unpaired UTF-16 surrogates) handles it.
+fn scan_transcript_last_assistant_text(tail: &str) -> TranscriptScan {
     for line in tail.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(Value::Object(raw)) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let raw = match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => continue,
+            Err(_) => return TranscriptScan::Uncertain,
         };
         if let Some(Value::Object(message)) = raw.get("message") {
             match raw.get("type").and_then(Value::as_str) {
                 Some("assistant") => {
                     let text = content_text(message.get("content"));
                     if !text.trim().is_empty() {
-                        return Some(text);
+                        return TranscriptScan::Found(text);
                     }
                     continue;
                 }
@@ -491,14 +537,14 @@ fn scan_transcript_last_assistant_text(tail: &str) -> Option<String> {
                         })
                         .unwrap_or_default();
                     if !text.trim().is_empty() {
-                        return Some(text);
+                        return TranscriptScan::Found(text);
                     }
                 }
                 _ => {}
             }
         }
     }
-    None
+    TranscriptScan::None
 }
 
 /// Conservative pre-filter matching every possible block signal in `classifyOwnerAsk`.
@@ -826,8 +872,8 @@ fn spawn_detached_lead_checkpoint_refresh(bin_dir: &Path, provider: StopProvider
 #[cfg(test)]
 mod tests {
     use super::{
-        StopProvider, inspect_stop_workspace, normalize_dir_for_compare, parse_native_stop_args,
-        scan_transcript_last_assistant_text, text_may_trigger_ask_enforce,
+        StopProvider, TranscriptScan, inspect_stop_workspace, normalize_dir_for_compare,
+        parse_native_stop_args, scan_transcript_last_assistant_text, text_may_trigger_ask_enforce,
     };
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -938,8 +984,8 @@ mod tests {
             "\n",
         );
         assert_eq!(
-            scan_transcript_last_assistant_text(claude).as_deref(),
-            Some("Done cleanly.")
+            scan_transcript_last_assistant_text(claude),
+            TranscriptScan::Found("Done cleanly.".to_owned())
         );
 
         let codex = concat!(
@@ -949,8 +995,21 @@ mod tests {
             "\n",
         );
         assert_eq!(
-            scan_transcript_last_assistant_text(codex).as_deref(),
-            Some("Should I continue?")
+            scan_transcript_last_assistant_text(codex),
+            TranscriptScan::Found("Should I continue?".to_owned())
+        );
+
+        // Unpaired UTF-16 surrogate escapes accepted by Node's JSON.parse must
+        // yield TranscriptScan::Uncertain so the Stop falls through to Node.
+        let surrogate = concat!(
+            r#"{"type":"user","message":{"content":"go"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done \ud83d now. Should I merge it?"}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            scan_transcript_last_assistant_text(surrogate),
+            TranscriptScan::Uncertain
         );
     }
 

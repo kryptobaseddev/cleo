@@ -918,16 +918,18 @@ function stopDirectory(input: string, env: Readonly<Record<string, string | unde
 }
 
 /**
- * Normalize a directory path for equality comparisons across symlinks and
- * trailing separators: canonicalize the deepest existing ancestor via
- * `realpathSync`, then re-attach any non-existent trailing segments.
+ * Normalize a directory path for equality comparisons across symlinks,
+ * trailing separators, and case-insensitive filesystems (macOS APFS / Windows):
+ * canonicalize the deepest existing ancestor via `realpathSync.native` (which
+ * returns the on-disk canonical case, matching Rust `std::fs::canonicalize`),
+ * then re-attach any non-existent trailing segments.
  */
 function normalizeDirectoryForCompare(dir: string): string {
   let current = resolve(dir);
   const missing: string[] = [];
   for (;;) {
     try {
-      const real = realpathSync(current);
+      const real = realpathSync.native(current);
       return missing.length === 0 ? real : join(real, ...missing.reverse());
     } catch {
       const parent = dirname(current);
