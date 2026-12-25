@@ -236,6 +236,19 @@ afterEach(async () => {
 });
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
+  it('T15725 keeps eight STOP authors beside a typed checkpoint and an ordinary rule', async () => {
+    const blockers = Array.from({ length: 8 }, (_, i) => ('STOP release ' + i).padEnd(400, 'x'));
+    const sessionId = 'ses_20261224202800_868802';
+    await captureSessionHolds(root, sessionId, { continuation: { blockers } });
+    await addLeadDirective(root, { text: 'Ordinary rule. '.padEnd(86, 'x') });
+    const board = await readResumeLead(root, false);
+    const rows = board.directives!.current.filter((row) => row.text.startsWith('STOP'));
+    expect(rows.map((row) => row.text)).toEqual(blockers);
+    expect(rows.every((row) => row.sessionId === sessionId)).toBe(true);
+    expect(board.handoff.success).toBe(true);
+    expect(bytes(board)).toBeLessThanOrEqual(8192);
+  });
+
   it('reads the directive ledger once per board and once per bare resume (T15725)', async () => {
     const note = 'STOP until the lab signs off.';
     const [id] = await captureSessionHolds(root, 'ses_lead', { note });

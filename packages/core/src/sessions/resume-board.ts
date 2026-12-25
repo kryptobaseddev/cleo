@@ -951,6 +951,20 @@ async function fitLeadDirectives(
       else high = middle;
     }
   }
+  // Measure whole attributed holds before spending space on optional fields.
+  // Let the projector share an exact note via noteParts or page a plain note.
+  // Never trade a STOP, a session hold or a usable handoff for metadata.
+  if (!base.directives?.omitted?.holds && base.directives?.current.length) {
+    for (const detail of ['full', 'source'] as const) {
+      const candidate = await project({ detail, holdBytes: 8192, otherBytes: 0 }, lean);
+      if (room(candidate) < 0 || candidate.directives?.omitted?.holds) continue;
+      if (base.handoff.success && !candidate.handoff.success) continue;
+      if (gaps(candidate)[1]! > gaps(base)[1]!) continue;
+      if ((candidate.holds?.notes.length ?? 0) < (base.holds?.notes.length ?? 0)) continue;
+      base = candidate;
+      break;
+    }
+  }
   // fitDirectives counts one separator per row, including the last one.
   const rows = base.directives?.current ?? [];
   const budget = bytes(rows) + Number(rows.length > 0) + room(base);

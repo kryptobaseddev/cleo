@@ -342,6 +342,20 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
   });
 
+  it('T15725 pages a 5 KB plain note before dropping fourteen STOP authors', async () => {
+    const note = 'Ordinary update. '.padEnd(5000, 'x');
+    await updateTask({ taskId: 'T1', notes: note }, root);
+    const blockers = Array.from({ length: 14 }, (_, i) => ('STOP release ' + i).padEnd(86, 'x'));
+    const sessionId = 'ses_20261224202800_868802';
+    await captureSessionHolds(root, sessionId, { continuation: { blockers } });
+    const board = await readResumeLead(root, false);
+    const rows = board.directives!.current;
+    expect(rows.map((row) => row.text)).toEqual(blockers);
+    expect(rows.every((row) => row.sessionId === sessionId && row.createdAt)).toBe(true);
+    expect(board.roots[0]).toMatchObject({ id: 'T1', withheld: true, beforeNote: 1 });
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+  });
+
   it('T15716 sheds only the oldest board timestamps when space is tight', async () => {
     const blockers = Array.from({ length: 28 }, (_, i) => ('STOP release ' + i).padEnd(86, 'x'));
     await captureSessionHolds(root, 'ses_20261224202800_868802', { continuation: { blockers } });
