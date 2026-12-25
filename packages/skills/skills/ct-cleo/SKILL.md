@@ -113,6 +113,8 @@ Core: `session-start` · `work-loop` · `triggers` · `session-commands` · `out
 
 Task find defaults to lexical query terms. Fuzzy character-subsequence matching requires `--fuzzy`; inspect per-row `match.kind` and `match.fields` before inferring related work. `--in` restricts the source field. Matching mode and fuzzy field explanations survive scalar/human output on stderr. Semantic retrieval remains separately identified.
 
+When resuming from a pinned task note, check `notePage.newer` for later updates. Follow `newer.params` with `cleo_tasks_show` or `cleo show <taskId> --recent-notes <recentNotes> --before-note <beforeNote> --field /data/task/notePage` until absent. Check authority before applying a correction. Use `nextBeforeNote` for older history.
+
 Compact SDK list/find records also carry `_withheld`: omission names and original UTF-8 sizes are recorded before fields are discarded, then retained through later CLI projections. Use full records to inspect those values; absence is not emptiness.
 
 List/find expose `data.population` with matched and returned counts, truncation, pagination, and archive eligibility. Count output equals emitted rows; use `--limit 0` to enumerate all matches, and `--include-archive` to include archives under the same filters. `cleo find` leaves out done and cancelled tasks (counted in `data.hiddenTerminal`) unless `--all` (every status and match), `--status`, `--exact` or an id lookup. Scalar/ID/table/summary modes preserve population facts on stderr. Do not treat a page as complete.
