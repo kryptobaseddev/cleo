@@ -66,7 +66,7 @@ function launchMatches(record: WorkerRecord, { launch }: OrcaAttempt) {
   );
 }
 
-async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
+async function projectWorkers(root: string, page: OrcaActiveWorkerPage, releaseCursor?: string) {
   const { result, _meta } = page;
   const projectId = readDeclaredProjectIdentity(root)?.projectId;
   const gaps = new Set<string>();
@@ -108,6 +108,15 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     if (!isCurrentOrcaWorker(record)) {
       if (dispatchId) retired.set(dispatchId, record);
       if (dispatchId && record.resourceRelease) retiredReleases.push([dispatchId, record]);
+      // An earlier runtime cannot prove exit. A retired attempt with its own
+      // matching report is historical, but keep the unresolved ones visible.
+      if (
+        dispatchId &&
+        !record.resourceRelease &&
+        a.context.runtimeId !== _meta.runtimeId &&
+        !lastReport(record.report, a, a.context.runtimeId, gaps)
+      )
+        assignments.push([dispatchId, record]);
       continue;
     }
     if (!dispatchId) {
@@ -279,6 +288,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
     const runtimeId = resourceRelease ? execution?.context.runtimeId : _meta.runtimeId;
     if (!execution || !runtimeId || execution.context.runtimeId !== runtimeId) {
       unverifiable.add(dispatchId);
+      gaps.add('prior-runtime-unreleased');
       continue;
     }
     const assignment = { dispatchId, runId: execution.runId, taskId, recordId };
@@ -335,12 +345,47 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
       command: 'cleo orchestrate worker read ' + record.recordId,
     });
   }
-  // Reported releases accumulate for the life of the store, so only the newest are listed.
-  released.sort((a, b) => b.releasedAt.localeCompare(a.releasedAt));
-  // Release receipts stand on their own, so an incomplete Orca inventory does not hide them.
-  const exited = [...unreported, ...released.slice(0, RELEASED_LIMIT).map(({ entry }) => entry)];
-  const omitted = Math.max(0, released.length - RELEASED_LIMIT);
+  // Only the reported history is paged. Bind the offset to every visible
+  // release so insertions and corrections cannot silently skip a record.
+  const ordered = released.sort(
+    (a, b) =>
+      b.releasedAt.localeCompare(a.releasedAt) || a.entry.recordId.localeCompare(b.entry.recordId),
+  );
+  const history =
+    ordered.length > RELEASED_LIMIT
+      ? hash('sha256', JSON.stringify([root, projectId, _meta.runtimeId, ordered]), 'base64url')
+      : null;
   if (lost.length) gaps.add('missing-dispatch-id');
+  if (history) gaps.add('releases-omitted');
+  const pageToken = (start: number) =>
+    'releases.' + start + '.' + hash('sha256', history + ':' + start, 'base64url');
+  const offset = releaseCursor ? Number(releaseCursor.split('.')[1]) : 0;
+  if (
+    releaseCursor &&
+    (offset < RELEASED_LIMIT ||
+      offset >= ordered.length ||
+      offset % RELEASED_LIMIT !== 0 ||
+      releaseCursor !== pageToken(offset))
+  )
+    return null;
+  const end = offset + RELEASED_LIMIT;
+  const recent = ordered.slice(offset, end).map(({ entry }) => entry);
+  const finishedOmitted = ordered.length > end && {
+    count: ordered.length - end,
+    command: 'cleo session board --workers --cursor ' + pageToken(end),
+  };
+  if (releaseCursor) {
+    return {
+      section: 'released',
+      coverage: 'partial',
+      gaps: [...gaps],
+      recheckCursor: null,
+      finished: recent,
+      ...(finishedOmitted && { finishedOmitted }),
+    };
+  }
+  // Release receipts stand on their own, so an incomplete Orca inventory does not hide them.
+  const exited = [...unreported, ...recent];
   const reconciliation = {
     new: recordGap
       ? null
@@ -349,12 +394,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
         ),
     missing: absenceProven ? missing : null,
     finished: absenceProven ? [...finished, ...exited] : exited.length ? exited : null,
-    ...(omitted && {
-      finishedOmitted: {
-        count: omitted,
-        command: 'cleo orchestrate status --field /data/workers',
-      },
-    }),
+    ...(finishedOmitted && { finishedOmitted }),
     retired: workers.flatMap(({ binding, dispatchId }) =>
       binding === 'retired' || (releasedActive.has(dispatchId) && retired.has(dispatchId))
         ? [dispatchId]
@@ -388,17 +428,19 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage) {
  * Complete coverage describes the local inventory, not every binding. Only
  * a complete scan can show absent current-runtime assignments as missing
  * or reported without release. Unreleased assignments from earlier runtimes
- * are unverifiable by dispatch ID. Starts without a receipt or a definitive
- * refusal appear in unverifiableRecords and block reuse.
+ * are unverifiable by dispatch ID and prevent reuse. Starts without a receipt
+ * or a definitive refusal appear in unverifiableRecords and block reuse.
  *
  * A repeated local dispatch appears once, as ambiguous, without task or stage.
  * A current release on an exact active row appears there. Otherwise reconciliation
- * keeps the ten newest reported current releases and counts the rest. It
- * lists unreported releases including retired attempts and their exact retry
+ * shows the ten newest reported current releases. Further read-only pages
+ * are partial evidence, never a roster recheck. The board lists unreported
+ * releases including retired attempts and their exact retry
  * even if Orca still lists the predecessor, repeats a row or changes runtime.
  * Duplicate saved identities prevent attribution. Retired attempts with a
- * report or without a release appear only while listed active. They do not
- * contribute to the release count.
+ * matching report appear only while listed active and do not contribute
+ * to the release count. Prior-runtime attempts lacking both a report and
+ * a release remain unverifiable even after retirement.
  * Heartbeat times and unrelated workspaces do not replay it.
  * @internal
  * @task T15592
@@ -416,7 +458,11 @@ export async function readResumeWorkers(
   }
   const roster =
     typeof page !== 'string'
-      ? await projectWorkers(projectRoot, page)
+      ? await projectWorkers(
+          projectRoot,
+          page,
+          cursor?.startsWith('releases.') ? cursor : undefined,
+        )
       : {
           coverage: 'unavailable',
           gaps: [page],
@@ -425,8 +471,9 @@ export async function readResumeWorkers(
           recheckCursor: null,
         };
   const evidence = { authority: 'evidence-only', source: 'orca', scope: 'local-active' };
-  if (cursor === undefined) return engineSuccess({ ...evidence, ...roster });
-  if (cursor !== roster.recheckCursor) {
+  if (roster && (cursor === undefined || 'section' in roster))
+    return engineSuccess({ ...evidence, ...roster });
+  if (!roster || cursor !== roster.recheckCursor) {
     // @sync-invariant none:local-only A changed or unavailable observation cannot confirm an earlier roster.
     return engineError('E_CURSOR_STALE', 'Worker evidence changed or could not be rechecked.', {
       exitCode: 6,
