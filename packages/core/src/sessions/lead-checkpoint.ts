@@ -605,18 +605,27 @@ async function whyNotLead(
     projectRoot,
     readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
   );
-  if (!held)
+  if (!held) {
+    const unavailable =
+      !!capture &&
+      !waitSeat &&
+      process.env.CLEO_AGENT_ROLE !== 'worker' &&
+      process.env.CLEO_AGENT_ROLE !== 'subagent';
+    // A missing lease permits only an unverified wait, keyed by the caller's
+    // native session. Still reject a child or a conflicting harness owner.
+    if (unavailable && isImplicitSession(session)) {
+      const doubt = await checkHarness(projectRoot, session, undefined, true);
+      if (doubt) return doubt;
+    }
     return {
-      ...(!waitSeat &&
-        !isImplicitSession(session) &&
-        process.env.CLEO_AGENT_ROLE !== 'worker' &&
-        process.env.CLEO_AGENT_ROLE !== 'subagent' && { unavailable: true as const }),
+      ...(unavailable && { unavailable: true as const }),
       why:
         incumbent.state === 'unknown'
           ? `AgentMBX verified no lead (${incumbent.reason})`
           : 'AgentMBX does not name it as the live lead',
       fix: "The seat follows AgentMBX's live lead. Run 'cleo session board --lead' to see who that is, then save again from that lead's own session.",
     };
+  }
   // The harness id is proven, but every Agent-tool worker inherits it.
   const name = session.agentHandle || session.agentIdentifier;
   const lead = 'head' in incumbent ? incumbent.head?.agent : undefined;

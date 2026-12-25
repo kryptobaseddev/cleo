@@ -311,7 +311,10 @@ describe('T15699 owner wait lifecycle', () => {
     expect(await readOwnerWait(root, id)).toMatchObject({ state: 'interrupted' });
   });
 
-  it('T15699: a verified implicit re-ask supersedes the prior answer without taking the seat', async () => {
+  it.each([
+    true,
+    false,
+  ])('T15699: an implicit re-ask supersedes the prior answer without taking the seat (mailbox up = %s)', async (online) => {
     const { getSession, IMPLICIT_SESSION_NOTE, setSessionSpawnedBy } = await import(
       '../../store/session-store.js'
     );
@@ -323,6 +326,13 @@ describe('T15699 owner wait lifecycle', () => {
     const caller = { CLEO_SESSION_ID: next };
     const ask = { ...start, callId: 'toolu_again' };
     const implicit = { id: next, notes: [IMPLICIT_SESSION_NOTE] };
+    const seat = vi.mocked((await import('../../orchestrate/agentmbx.js')).runnerOf);
+    const live = seat();
+    expect(await readCurrentOwnerWait(root)).toMatchObject({ state: 'returned', sessionId: id });
+    if (!online)
+      seat.mockImplementation(() => {
+        throw new Error('AgentMBX timeout');
+      });
 
     const child = 'ses_20261224123911_0f3615';
     await seed({ ...implicit, id: child });
@@ -333,14 +343,18 @@ describe('T15699 owner wait lifecycle', () => {
     expect((await getSession(next, root))?.notes).toContain(IMPLICIT_SESSION_NOTE);
     vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
     expect(await recordOwnerWait(root, caller, ask)).toBe(false);
+    vi.stubEnv('CLEO_AGENT_ROLE', 'subagent');
+    expect(await recordOwnerWait(root, caller, ask)).toBe(false);
     vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
-    expect(await readCurrentOwnerWait(root)).toMatchObject({ state: 'returned', sessionId: id });
     expect(await recordOwnerWait(root, caller, ask)).toBe(true);
+    if (!online) expect(await readCurrentOwnerWait(root)).toEqual({ state: 'unknown' });
     await closeAllDatabases();
+    seat.mockReturnValue(live);
     expect(await readCurrentOwnerWait(root)).toMatchObject({
-      state: 'pending',
       sessionId: next,
-      count: 1,
+      ...(online
+        ? { state: 'pending', count: 1 }
+        : { state: 'unknown', reason: 'unverified-start' }),
     });
     expect(await isLeadSession(root, (await getSession(next, root))!)).toBe(false);
   });
