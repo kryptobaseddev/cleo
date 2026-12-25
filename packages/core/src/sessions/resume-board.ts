@@ -1484,7 +1484,12 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
 }
 
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
-async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean, previousObservation?: WaitSeat | null) {
+async function leadInputs(
+  projectRoot: string,
+  mbx: boolean,
+  prs: boolean,
+  previousObservation?: WaitSeat | null,
+) {
   const db = nativeDb(projectRoot);
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
@@ -1501,16 +1506,15 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean, previ
     : { incumbent: { state: 'skipped' as const }, waitSeat: null };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
-  const live =
-    prs
-      ? await readLeadPrHeads(
-          projectRoot,
-          target ? [target] : [],
-          'withChecks',
-          [...bindings.heads.keys()],
-          bindings.heads.size ? (found.savedAt ?? bindings.checkpoint?.at) : undefined,
-        )
-      : undefined;
+  const live = prs
+    ? await readLeadPrHeads(
+        projectRoot,
+        target ? [target] : [],
+        'withChecks',
+        [...bindings.heads.keys()],
+        bindings.heads.size ? (found.savedAt ?? bindings.checkpoint?.at) : undefined,
+      )
+    : undefined;
   return {
     projectRoot,
     projectId,
@@ -2376,7 +2380,7 @@ async function leadResumeView(
   const [
     { fitLeadView, notesRead, compactNoteRead },
     { isoOf, noteIntent },
-    { newestLeadHandoff, leadPrMismatch, targetFix },
+    { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix },
   ] = await Promise.all([
     import('./resume-lead-view.js'),
     import('./resume-intent.js'),
@@ -2519,13 +2523,15 @@ async function leadResumeView(
   });
 
   const withheld = board.roots.flatMap((row) => (row.withheld ? [row.id] : []));
+  const tooLong = !superseded && withheld.length > 0;
   const reason = handoff.success
     ? undefined
     : [
         prCheck.state === 'unavailable' &&
           'GitHub could not be read, so open PR heads are unchecked.',
-        !superseded && withheld.length && `Notes too long to check: ${withheld.join(', ')}.`,
-        handoff.error.message,
+        tooLong && `Notes too long to check: ${withheld.join(', ')}.`,
+        // The specific cause already says why the read is incomplete.
+        !(tooLong && handoff.error.message === 'Incomplete evidence.') && handoff.error.message,
         notice && handoff.error.message === 'PR queue not verified.'
           ? 'Ask the incumbent to reconcile the open PRs and save the checkpoint again.'
           : handoff.error.fix,
@@ -2540,9 +2546,24 @@ async function leadResumeView(
       recovery.kept.length ||
       recovery.released.length ||
       recovery.failed.length);
+  const handoffRead = readNote(continuation, savedAt);
+  // Drift or a newer hold can refuse the checkpoint before the target check.
+  const namedPr =
+    !handoff.success && 'prNumber' in saved && leadActionNumber(saved.savedNextAction);
+  const contextOnly =
+    !handoff.success &&
+    (handoff.error.details === 'context-only' || (namedPr && namedPr !== saved.prNumber));
+  const context = contextOnly
+    ? saved.savedNextAction
+    : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const source: Parameters<typeof fitLeadView>[0] = {
     ...(notice && { notice }),
-    savedNextAction: saved.savedNextAction,
+    savedNextAction: handoff.success
+      ? handoff.data.savedNextAction
+      : contextOnly
+        ? undefined
+        : saved.savedNextAction,
+    ...(context && { historicalContext: { text: context, read: handoffRead } }),
     status: handoff.success
       ? missingSessions
         ? 'partial'
@@ -2562,7 +2583,7 @@ async function leadResumeView(
       ...standing.filter((hold) => hold.rule),
     ],
     blockers: saved.blockers,
-    handoffRead: readNote(continuation, savedAt),
+    handoffRead,
     checkpoint: {
       taskId: continuation,
       savedAt: splitNote(handoffNote, isoOf).at,
@@ -2794,14 +2815,24 @@ export async function computeLeadContinuity(
 }
 
 /** Bind only the named queue and blockers. Repository-wide snapshots supply revisions, never membership. */
-async function readCheckpointBindings(projectRoot: string, nowMs: number, found: AnchorEvidence, waitSeat: WaitSeat | null = null) {
+async function readCheckpointBindings(
+  projectRoot: string,
+  nowMs: number,
+  found: AnchorEvidence,
+  waitSeat: WaitSeat | null = null,
+) {
   const stored = await (await getTaskAccessor(projectRoot)).getMetaValue<unknown>(
     'lead_checkpoint',
   );
   const checkpoint =
     stored === null
       ? null
-      : await (await import('./lead-checkpoint.js')).readLeadCrashCheckpoint(projectRoot, nowMs, false, waitSeat);
+      : await (await import('./lead-checkpoint.js')).readLeadCrashCheckpoint(
+          projectRoot,
+          nowMs,
+          false,
+          waitSeat,
+        );
   const note = checkpoint?.intent?.note;
   const saved =
     found.handoff ??
