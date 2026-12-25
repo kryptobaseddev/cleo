@@ -187,6 +187,8 @@ interface Kept {
   directives: boolean;
   /** Under pressure a fresh read is cheaper than displacing a hold for a cursor. */
   compactReads?: boolean;
+  /** Shorten only paged reads, preserving the selected holds and cursor. */
+  compactOmissions?: boolean;
 }
 
 function build(
@@ -299,7 +301,7 @@ function build(
     ...(harnessJobs &&
       kept.jobs?.length && { harnessJobs: { items: [...kept.jobs], cli: harnessJobs.cli } }),
     ...(omitted.length > 0 && {
-      omitted: kept.compactReads ? omitted.map(compactNoteRead) : omitted,
+      omitted: kept.compactReads || kept.compactOmissions ? omitted.map(compactNoteRead) : omitted,
     }),
     cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
     more: source.more,
@@ -309,8 +311,9 @@ function build(
 /**
  * Shape and fit the view. The action, then every hold, then every blocker stay
  * whole while they fit {@link RESUME_LEAD_MAX_BYTES}; many directives first lose their
- * provenance, never their text. PR heads come next.
- * Directives, task notes and list rows give way first. Registered jobs come last, in the room
+ * provenance, never their text. On crowded pages, try all blockers together. Root previews
+ * and optional field selectors give way to PR heads before any selected hold loses its source.
+ * Task notes and list rows give way first. Registered jobs come last, in the room
  * the rest left under {@link RESUME_LEAD_MAX_BYTES}. They never cut a hold, blocker, directive or
  * task, but go before PR heads when the head list does not fit whole. Only the count of jobs left
  * out may pass that ceiling, by at most {@link JOB_COUNT_BYTES}.
@@ -457,7 +460,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   // Root previews and optional field selectors give way before a parked decision.
   const all = { ...kept, blockers: source.blockers };
   const priority = { ...all, directives: false };
-  const options = [all, priority, { ...priority, compactReads: true }];
+  const options = [all, priority, { ...priority, compactOmissions: true }];
   const complete =
     options.find((page) => fits({ ...page, heads }, limit)) ??
     options.find((page) => fits(page, limit));
@@ -465,8 +468,9 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   else {
     for (const blocker of source.blockers) {
       if (size(blocker) > limit) continue;
-      const next = { ...kept, blockers: [...kept.blockers, blocker] };
-      if (fits(next, limit)) kept = next;
+      const blockers = [...kept.blockers, blocker];
+      const page = options.find((option) => fits({ ...option, blockers }, limit));
+      if (page) kept = { ...page, blockers };
     }
   }
   addHolds(true);

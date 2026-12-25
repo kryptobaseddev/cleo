@@ -1295,9 +1295,10 @@ describe('fitLeadView', () => {
   });
 
   it.each([
-    false,
-    true,
-  ])('T15817 keeps all nine blockers ahead of root previews on a crowded page (queue %s)', (declared) => {
+    [false, 1610],
+    [true, 1610],
+    [false, 1695],
+  ] as const)('T15817 keeps all nine blockers ahead of root previews (queue %s, hold bytes %i)', (declared, holdBytes) => {
     const heads = Array.from({ length: 4 }, (_, i) => ({
       number: 334 + i,
       headRefOid: String(i + 1).repeat(40),
@@ -1317,7 +1318,7 @@ describe('fitLeadView', () => {
       taskId: 'T4010',
       at: AT,
       noteNumber: 5 - i,
-      text: `STOP ${i}. `.padEnd(i === 4 ? 9000 : 1610, 'x'),
+      text: `STOP ${i}. `.padEnd(i === 4 ? 9000 : holdBytes, 'x'),
     }));
     const input = source({
       status: 'unconfirmed',
@@ -1347,6 +1348,9 @@ describe('fitLeadView', () => {
       prs: { heads },
     });
     expect(view.holds.map((h) => h.text)).toEqual(holds.slice(0, 3).map((h) => h.text));
+    if (!declared) {
+      for (const hold of view.holds) expect(hold).toMatchObject({ taskId: 'T4010', at: AT });
+    }
     expect(view.omitted).toContainEqual({
       section: 'directives',
       count: input.directives.length,
@@ -1357,6 +1361,17 @@ describe('fitLeadView', () => {
     );
     expect(view.omitted?.some((row) => row.section === 'blockers')).toBe(false);
     expect(bytes(view)).toBeLessThanOrEqual(8192);
+
+    // An oversized last entry must not bring the previews back at the expense of the others.
+    const partial = fitLeadView({ ...input, blockers: [...blockers, 'x'.repeat(9000)] });
+    expect(partial.blockers).toEqual(blockers);
+    expect(partial.omitted).toContainEqual({
+      section: 'blockers',
+      count: 1,
+      read: input.handoffRead,
+    });
+    expect(partial.holds).toEqual(view.holds);
+    expect(bytes(partial)).toBeLessThanOrEqual(8192);
   });
 
   it('review 6: keeps whole holds ahead of blockers and counts the holds that cannot fit', () => {
