@@ -489,11 +489,6 @@ function tickStatePath(
       )
         return;
       if (
-        fullyIdle === false ||
-        (terminationReason !== undefined && terminationReason.toLowerCase() !== 'normal')
-      )
-        return null;
-      if (
         payload.cwd !== undefined &&
         (typeof payload.cwd !== 'string' || !isAbsolute(payload.cwd) || payload.cwd.includes('\0'))
       )
@@ -505,6 +500,12 @@ function tickStatePath(
       id = ids[0];
     }
     if (typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id)) {
+      if (
+        antigravity &&
+        (payload.terminationReason !== 'NO_TOOL_CALL' || payload.fullyIdle !== true)
+      ) {
+        return null;
+      }
       return join(stateDir ?? join(getCleoStateDir(), 'stop-dispatch'), id);
     }
   } catch {
@@ -608,14 +609,14 @@ export async function stopDispatch(
   const idle = antigravity ? '{"decision":""}\n' : '';
   const conversation = antigravity ? tickStatePath(stdin, deps.stateDir, true) : undefined;
   // Never let an unfamiliar Stop select the runtime's single unbound goal.
-  if (antigravity && !conversation) {
-    if (conversation === undefined) {
-      deps.warn?.(
-        '[cleo hook] Unrecognised Antigravity Stop payload. Skipping goal tick and ask-enforce.\n',
-      );
-    }
+  if (antigravity && conversation === undefined) {
+    deps.warn?.(
+      '[cleo hook] Unrecognised Antigravity Stop payload. Skipping goal tick and ask-enforce.\n',
+    );
     return { stdout: idle };
   }
+  // Valid terminal or busy Stops still refresh the checkpoint and run ask-enforce.
+  const canContinue = conversation !== null;
   try {
     deps.refreshCheckpoint?.(stdin);
   } catch {
@@ -627,7 +628,11 @@ export async function stopDispatch(
       ? Math.min(requested, MAX_TICK_TIMEOUT_MS)
       : DEFAULT_TICK_TIMEOUT_MS;
   let run: TickRun | null = null;
-  if (env.CLEO_GOAL_TICK?.trim().toLowerCase() !== 'off' && deps.hasGoalWorkspace(stdin)) {
+  if (
+    canContinue &&
+    env.CLEO_GOAL_TICK?.trim().toLowerCase() !== 'off' &&
+    deps.hasGoalWorkspace(stdin)
+  ) {
     try {
       run = await runGoal(stdin, env.CLEO_GOAL_TICK_COMMAND?.trim(), timeout, deps);
     } catch (error) {
@@ -679,7 +684,7 @@ export async function stopDispatch(
       `[cleo hook] ask-enforce gave no answer within ${ASK_ENFORCE_DEADLINE_MS} ms; treated as no block\n`,
     ),
   ).catch(() => '');
-  return { stdout: asked || idle || notice, ...abandoned };
+  return { stdout: canContinue ? asked || idle || notice : idle, ...abandoned };
 }
 
 /** The tick for this Stop: the configured command, else in-process, else the resolved bin. */
