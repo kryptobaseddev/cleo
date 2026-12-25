@@ -56,26 +56,41 @@ import { runHeartbeatWrite } from './with-retry.js';
 // === CRUD OPERATIONS ===
 
 /**
- * Read at most one page of possible hold sources in a single snapshot.
- * Seek on the partial index before reading any bodies. Using the regular
- * session columns keeps this path identical to explicit history inspection.
+ * Page the partial index in a single snapshot. A candidate can be ordinary
+ * prose or a retired instruction. Only unresolved sources consume a slot.
+ * Keep one batch of sessions in memory and stop at the first overflow match.
  */
-export async function readSessionHoldCandidates(
+export async function readSessionHoldCandidates<T>(
   projectRoot: string,
   limit: number,
-): Promise<Session[]> {
+  inspect: (session: Session) => T[],
+): Promise<T[]> {
   const db = await getDb(projectRoot);
   const t = schema.sessions;
-  const ids = sql`(SELECT id FROM main.tasks_sessions INDEXED BY idx_tasks_sessions_hold_candidates
-    WHERE status = 'ended' AND ended_at IS NOT NULL AND ${sql.raw(SESSION_HOLD_CANDIDATE)}
-    ORDER BY ended_at DESC, id DESC LIMIT ${limit})`;
-  const rows = await db
-    .select()
-    .from(t)
-    .where(inArray(t.id, ids))
-    .orderBy(desc(t.endedAt), desc(t.id))
-    .all();
-  return rows.map(rowToSession);
+  return db.transaction((tx) => {
+    const matches: T[] = [];
+    let before: { endedAt: string; id: string } | undefined;
+    while (matches.length < limit) {
+      const seek = before ? sql`AND (ended_at, id) < (${before.endedAt}, ${before.id})` : sql``;
+      const ids = sql`(SELECT id FROM main.tasks_sessions INDEXED BY idx_tasks_sessions_hold_candidates
+        WHERE status = 'ended' AND ended_at IS NOT NULL AND ${sql.raw(SESSION_HOLD_CANDIDATE)}
+        ${seek} ORDER BY ended_at DESC, id DESC LIMIT ${limit})`;
+      const rows = tx
+        .select()
+        .from(t)
+        .where(inArray(t.id, ids))
+        .orderBy(desc(t.endedAt), desc(t.id))
+        .all();
+      for (const row of rows) {
+        matches.push(...inspect(rowToSession(row)));
+        if (matches.length === limit) return matches;
+      }
+      const last = rows.at(-1);
+      if (!last || rows.length < limit) break;
+      before = { endedAt: last.endedAt!, id: last.id };
+    }
+    return matches;
+  });
 }
 
 /** Create a new session. */

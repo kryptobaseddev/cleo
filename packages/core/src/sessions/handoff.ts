@@ -557,8 +557,12 @@ function written(row: HandoffEvidence) {
 
 // All hold readers use this one rule. Only consider a directive at a line
 // or sentence boundary. Preserve the original text, including its markup.
-const directive =
-  /^((?:[\t\p{Zs}*#>_+•☐"'“‘([-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\[[\t\p{Zs}]\]|\d+[.)]|\d\ufe0f?\u20e3)*)(STOP|HOLD)_{0,2}(?![\p{L}\p{N}_])/iu;
+/** The index parity test exercises every recognizer marker on both JSON paths. */
+export const SESSION_HOLD_MARKERS = ['STOP', 'HOLD'] as const;
+const directive = new RegExp(
+  String.raw`^((?:[\t\p{Zs}*#>_+•☐"'“‘([-]|\u200d|\ufe0f|\p{Extended_Pictographic}|\p{Emoji_Modifier}|\[[\t\p{Zs}]\]|\d+[.)]|\d\ufe0f?\u20e3)*)(${SESSION_HOLD_MARKERS.join('|')})_{0,2}(?![\p{L}\p{N}_])`,
+  'iu',
+);
 const stopNoun = /^[\t\p{Zs}-]+(?:gaps?|loss(?:es)?)\b/iu;
 const holdNoun = /^[\t\p{Zs}-]+music\b/iu;
 // A period inside a version, path or decimal does not end an instruction.
@@ -816,20 +820,7 @@ export async function readSessionHoldPage(
     if (!prior?.endedAt || prior.status !== 'ended' || prior.id !== id) return null;
     before = { endedAt: prior.endedAt, id };
   }
-  // Only the passive board skips proven non-candidates. The history command
-  // remains a complete, independent walk and accepts the same keyset cursor.
-  const limit = PROJECT_HANDOFF_SESSION_WINDOW + 1;
-  const page =
-    recorded && !before
-      ? await readSessionHoldCandidates(projectRoot, limit)
-      : await accessor.loadSessions({
-          status: 'ended',
-          withHandoff: true,
-          newestEnded: { limit, ...(before && { before }) },
-        });
-  const sessions = page.slice(0, PROJECT_HANDOFF_SESSION_WINDOW);
-  const more = page.length > sessions.length;
-  const holds = sessions.flatMap((session) => {
+  const inspect = (session: Session) => {
     // Inspect both raw sources. The normal summary clips long legacy blockers.
     const parsed = session.handoffJson
       ? readSessionHandoff({ ...session, debriefJson: undefined })
@@ -885,8 +876,29 @@ export async function readSessionHoldPage(
         ...(blockers.size > 0 && { blockers: [...blockers] }),
       },
     ];
-  });
-  const last = more ? sessions.at(-1) : undefined;
+  };
+  const size = PROJECT_HANDOFF_SESSION_WINDOW;
+  // Keep explicit history pages independent of retirement. On the passive
+  // board apply the limit after classification so harmless hits cannot hide
+  // a real instruction or make the board permanently partial.
+  let holds: ReturnType<typeof inspect>;
+  let last: { id: string; endedAt: string } | undefined;
+  if (recorded && !before) {
+    const matches = await readSessionHoldCandidates(projectRoot, size + 1, inspect);
+    holds = matches.slice(0, size);
+    const boundary = holds.at(-1);
+    if (matches.length > size && boundary)
+      last = { id: boundary.sessionId, endedAt: boundary.endedAt };
+  } else {
+    const page = await accessor.loadSessions({
+      status: 'ended',
+      withHandoff: true,
+      newestEnded: { limit: size + 1, ...(before && { before }) },
+    });
+    holds = page.slice(0, size).flatMap(inspect);
+    const boundary = page[size - 1];
+    if (page.length > size && boundary) last = { id: boundary.id, endedAt: boundary.endedAt! };
+  }
   const nextCursor = last ? 'holds.' + Buffer.from(last.id).toString('base64url') : null;
   return {
     holds,

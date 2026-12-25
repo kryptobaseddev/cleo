@@ -570,7 +570,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     });
   });
 
-  it('T15726 skips 40 empty handoffs and counts the sessions beyond the candidate page', async () => {
+  it('T15726 recovers an old STOP behind more than a page of harmless candidates', async () => {
     const accessor = await getTaskAccessor(root);
     for (let i = 0; i < 60; i++)
       await accessor.upsertSingleSession({
@@ -586,15 +586,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         }),
       } as Session);
     const view = await read();
-    expect(view).toMatchObject({ savedNextAction: ACTION, status: 'partial', holds: [] });
-    expect(view?.cursor).toBeFalsy();
-    expect(view?.omitted).toEqual([
-      {
-        section: 'sessions',
-        count: 10,
-        read: expect.stringMatching(/^cleo session board --lead --cursor holds\./),
-      },
-    ]);
+    expect(view).toMatchObject({
+      savedNextAction: ACTION,
+      status: 'checked',
+      holds: [{ sessionId: 'ses_old_0', text: 'STOP: never silently skip this' }],
+    });
+    expect(view?.cursor).toBeTruthy();
+    expect(view?.omitted?.some((item) => item.section === 'sessions')).not.toBe(true);
   });
 
   it('T15726 surfaces a hold in an older blocker and routes the remaining evidence to one board read', async () => {

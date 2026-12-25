@@ -922,6 +922,7 @@ async function fitLeadDirectives(
   // What each attempt leaves out, worst first.
   const gaps = (board: Board) => [
     board.directives?.omitted?.others ?? 0,
+    'omittedSessionHolds' in board ? (board.omittedSessionHolds ?? 0) : 0,
     Number('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string'),
     Number(!board.recheckCursor),
     board.roots.filter((row) => row.withheld).length,
@@ -1010,6 +1011,34 @@ function withSessionHolds(
       const counted = { ...sources, prCheck: { ...board.prCheck, headsOmitted: true as const } };
       if (fits(counted)) return counted;
     }
+
+    // An oversized older page must not hide a newer instruction. Count only
+    // known rows here. unscannedSessions covers the separate history tail.
+    const partial = {
+      ...compactSources,
+      ...('openPrHeads' in compactSources &&
+        board.prCheck.state === 'live' && {
+          openPrHeads: undefined,
+          prCheck: { ...board.prCheck, headsOmitted: true as const },
+        }),
+      ...(board.handoffState === 'current' && {
+        handoffState: 'partial' as const,
+        leadTransfer: { ...board.leadTransfer, next: 'Read sessionHoldsIncomplete first.' },
+      }),
+      recheckCursor: null,
+      sessionHoldsIncomplete: recovery,
+      recentSessionHolds: [] as typeof holds,
+      omittedSessionHolds: holds.length,
+    };
+    for (const row of holds) {
+      partial.recentSessionHolds.push(row);
+      partial.omittedSessionHolds--;
+      if (!fits(partial)) {
+        partial.recentSessionHolds.pop();
+        partial.omittedSessionHolds++;
+      }
+    }
+    if (partial.recentSessionHolds.length) return partial;
   }
   // Never clip a blocker or displace a root to fit optional session history.
   return {
@@ -1021,6 +1050,7 @@ function withSessionHolds(
     }),
     guidance: undefined,
     recentSessionHolds: recovery,
+    ...(page && { omittedSessionHolds: page.holds.length }),
     ...(page?.unscannedSessions && { unscannedSessions: page.unscannedSessions }),
     recheckCursor: null,
   };
@@ -1840,7 +1870,9 @@ async function leadResumeView(
     );
   const fromSessions = sessionHolds(
     read.holds,
-    'recentSessionHolds' in read.board && Array.isArray(read.board.recentSessionHolds),
+    'recentSessionHolds' in read.board &&
+      Array.isArray(read.board.recentSessionHolds) &&
+      !('omittedSessionHolds' in read.board),
   );
   const missingSessions = fromSessions.omitted.some((row) => row.section === 'sessions');
   const directives = roots.flatMap((id) => {

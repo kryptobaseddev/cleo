@@ -482,6 +482,11 @@ describe('T15395 historical PR revisions', () => {
     const { importPortableBundle } = await import('../../store/portable-bundle-import.js');
     const { closeAllDatabases } = await import('../../store/sqlite.js');
     const original = await observe(live);
+    const source = {
+      ...session('ses_restore_hold', 'ended'),
+      handoffJson: JSON.stringify({ note: 'STOP: before restore' }),
+    };
+    await (await getTaskAccessor(root)).upsertSingleSession(source);
     expect(original.mergeQueue.order?.others).toEqual([
       { pr: 41, after: [] },
       { pr: 42, after: [41] },
@@ -508,6 +513,13 @@ describe('T15395 historical PR revisions', () => {
         configHome: join(temp, 'clean-config'),
       });
       expect(imported.lossless).toBe(true);
+      await closeAllDatabases();
+      const restored = await readResumeLead(target, false);
+      expect(restored).toMatchObject({
+        recentSessionHolds: [{ sessionId: source.id, endedAt: PAST, note: 'STOP: before restore' }],
+        leadTransfer: { authorized: false },
+      });
+      expect(restored).not.toHaveProperty('sessionHoldsIncomplete');
       const fit = await computeFittedResumeBoard(target, offline);
       expect(fit.withinBudget).toBe(true);
       expect(fit.board.mergeQueue).toMatchObject({
@@ -1385,12 +1397,81 @@ describe('project anchors beyond recent sessions', () => {
       });
     });
 
-    it('T15726 bounds candidate overflow and refuses a missing or incompatible partial index', async () => {
+    it('T15726 retains the newest whole instructions when earlier blockers overflow', async () => {
+      const accessor = await getTaskAccessor(root);
+      const blocker = 'Await independent signoff ' + 'Δ'.repeat(240);
+      for (let i = 0; i < 25; i++)
+        await accessor.upsertSingleSession({
+          ...session('ses_old_' + i, 'ended'),
+          handoffJson: JSON.stringify({ continuation: { blockers: [blocker] } }),
+        });
+      await accessor.upsertSingleSession({
+        ...session('ses_recent', 'ended'),
+        endedAt: '2026-12-21T12:00:00.000Z',
+        handoffJson: JSON.stringify({ note: 'STOP: preserve the lead' }),
+      });
+      const board = await read();
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      expect(board).toMatchObject({
+        handoffState: 'partial',
+        sessionHoldsIncomplete: 'cleo session board --lead --cursor holds.first',
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+      });
+      if (!('recentSessionHolds' in board) || !Array.isArray(board.recentSessionHolds))
+        throw Error('lost the visible history');
+      const [newest, ...others] = board.recentSessionHolds;
+      expect(newest).toMatchObject({ sessionId: 'ses_recent', note: 'STOP: preserve the lead' });
+      expect(others.length).toBeGreaterThan(0);
+      expect(others.length).toBeLessThan(25);
+      expect(others.every((row) => row.blockers?.[0] === blocker)).toBe(true);
+      expect(board).toMatchObject({ omittedSessionHolds: 25 - others.length });
+      expect((await readSessionHoldPage(root))?.holds).toHaveLength(26);
+    });
+
+    it('T15726 covers every recognized marker on both indexed JSON paths', async () => {
+      const { SESSION_HOLD_MARKERS, isSessionHold } = await import('../handoff.js');
+      const accessor = await getTaskAccessor(root);
+      for (const marker of SESSION_HOLD_MARKERS) {
+        const note = marker + ': pause';
+        expect(isSessionHold(note)).toBe(true);
+        await accessor.upsertSingleSession({
+          ...session('ses_note_' + marker, 'ended'),
+          handoffJson: JSON.stringify({ note }),
+        });
+        await accessor.upsertSingleSession({
+          ...session('ses_debrief_' + marker, 'ended'),
+          handoffJson: null,
+          debriefJson: JSON.stringify({ handoff: { note } }),
+        });
+      }
+      const history = await readSessionHoldPage(root);
+      expect(history?.holds).toHaveLength(SESSION_HOLD_MARKERS.length * 2);
+      expect(await read()).toMatchObject({ recentSessionHolds: history?.holds });
+    });
+
+    it('T15726 keeps a cursor through multiple pages of harmless candidate phrases', async () => {
+      const accessor = await getTaskAccessor(root);
+      const prior = await read();
+      for (let i = 0; i < 105; i++)
+        await accessor.upsertSingleSession({
+          ...session('ses_phrase_' + i, 'ended'),
+          handoffJson: JSON.stringify({ note: 'We stop here.' }),
+        });
+      const board = await read();
+      expect(board.recheckCursor).toBeTruthy();
+      expect(board.recheckCursor).toBe(prior.recheckCursor);
+      expect(board.handoffState).toBe('current');
+      expect(board).not.toHaveProperty('sessionHoldsIncomplete');
+      expect(board).not.toHaveProperty('recentSessionHolds');
+    });
+
+    it('T15726 bounds unresolved overflow and refuses a missing or incompatible partial index', async () => {
       const accessor = await getTaskAccessor(root);
       for (let i = 0; i < 51; i++)
         await accessor.upsertSingleSession({
           ...session('ses_over_' + i, 'ended'),
-          handoffJson: JSON.stringify({ note: i === 0 ? 'STOP: oldest' : 'Stop the server.' }),
+          handoffJson: JSON.stringify({ note: i === 0 ? 'STOP: oldest' : 'HOLD: ' + i }),
         });
       const board = await read();
       expect(board).toMatchObject({
