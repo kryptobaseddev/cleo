@@ -130,6 +130,214 @@ describe('createAgentMbxClient.send', () => {
   });
 });
 
+describe('AgentMBX lead epochs (T15774)', () => {
+  const session = { cli: 'claude', session: 's1' };
+  const name = 'fixture-lead';
+  const identity = { name, state: 'bound' };
+  const claimed = (seat_epoch: number, cli = session.cli) => ({
+    identity,
+    seat_epoch,
+    name,
+    action: 'claim',
+    status: 'completed',
+    target: { cli, session_id: session.session },
+    result: { agent: name, seat_epoch },
+  });
+  const receipt = (seat_epoch: number) => ({
+    action: 'release',
+    status: 'completed',
+    target: { cli: session.cli, session_id: session.session, agent: name },
+    expected_epoch: seat_epoch,
+    seat_epoch,
+    result: { agent: name, released: true, seat_epoch },
+  });
+  const output = (data: unknown) => ({
+    missing: false,
+    exitCode: 0,
+    stderr: '',
+    stdout: JSON.stringify(data),
+  });
+  const version = output('0.5.110');
+
+  it('keeps zero from a plain CLI claim even after a fresh status and a refused release', async () => {
+    const calls: string[][] = [];
+    const client = createAgentMbxClient(async (args) => {
+      calls.push(args);
+      if (args[0] === '--version') return version;
+      if (args[0] === 'status') return output({ identity, seat_epoch: 1 });
+      if (args[1] === 'claim') return output(claimed(0));
+      return { ...output({}), exitCode: 1, stderr: 'LEAD_EPOCH_STALE' };
+    });
+    expect(await client.claim(name, session)).toMatchObject({ ok: true, value: { seatEpoch: 0 } });
+    expect(calls[0]).not.toContain('--expected-epoch');
+    expect(await client.status(session)).toMatchObject({ ok: true, value: { seatEpoch: 1 } });
+    expect((await client.release(session, 'different')).ok).toBe(false);
+    expect((await client.release(session, name, 1)).ok).toBe(false);
+    expect((await client.claim(name, session, 1)).ok).toBe(false);
+    expect(await client.release(session, name)).toMatchObject({
+      ok: false,
+      warning: expect.stringContaining('STALE'),
+    });
+    expect((await client.release(session)).ok).toBe(false);
+    const writes = calls.filter((args) => args[0] === 'identity');
+    expect(writes).toHaveLength(3);
+    for (const args of writes.slice(1))
+      expect(
+        args.slice(args.indexOf('--expected-epoch'), args.indexOf('--expected-epoch') + 2),
+      ).toEqual(['--expected-epoch', '0']);
+  });
+
+  it('pins a confirmed RPC succession to the issued next epoch and requires proof for that epoch', async () => {
+    const run = vi.fn(absent);
+    const call = vi
+      .fn<import('../agentmbx-rpc.js').MbxRpcClient['call']>()
+      .mockResolvedValueOnce({
+        ok: true,
+        data: { ...claimed(1), expected_epoch: 0, succeeded_to: true },
+      })
+      .mockResolvedValueOnce({ ok: true, data: receipt(0) })
+      .mockResolvedValueOnce({ ok: true, data: receipt(1) });
+    const client = createAgentMbxClient(run, {
+      capabilities: async () => ({
+        agentmbx: '0.5.110',
+        verbs: ['identity.claim', 'identity.release'],
+        rpc: [1],
+        rpcRevision: 1,
+      }),
+      call,
+    });
+    expect(await client.claim(name, session, 0)).toMatchObject({
+      ok: true,
+      value: { seatEpoch: 1 },
+    });
+    expect((await client.release(session, name)).ok).toBe(false);
+    expect((await client.release(session, name)).ok).toBe(true);
+    expect(call.mock.calls.map(([r]) => [r.verb, r.args['expected_epoch']])).toEqual([
+      ['identity.claim', 0],
+      ['identity.release', 1],
+      ['identity.release', 1],
+    ]);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('blocks a fresh unfenced release and never treats an unrelated epoch as proof', async () => {
+    const id = '3bd70bed-407f-4f31-a039-d8bb6323f0fe';
+    const run = vi.fn(async () => output({ ...receipt(7), id }));
+    const client = createAgentMbxClient(run);
+    expect((await client.release(session, name)).ok).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+    expect((await client.releaseReceipt(id, session, name)).ok).toBe(false);
+  });
+
+  it('accepts an explicit epoch in a fresh client and isolates provider sessions', async () => {
+    const calls: string[][] = [];
+    const client = createAgentMbxClient(async (args) => {
+      calls.push(args);
+      if (args[0] === '--version') return version;
+      if (args[1] === 'claim') return output(claimed(2, 'kimi'));
+      return output(receipt(0));
+    });
+    await client.claim(name, { ...session, cli: 'kimi' });
+    expect((await client.release(session, name, 0)).ok).toBe(true);
+    expect(calls.at(-1)).toEqual(expect.arrayContaining(['--expected-epoch', '0']));
+  });
+
+  it('refuses a legacy transport and invalid generations before writing', async () => {
+    const cli = fakeCli();
+    const call = vi.fn();
+    const client = createAgentMbxClient(cli.runner, {
+      capabilities: async () => ({
+        agentmbx: '0.5.109',
+        verbs: ['identity.release'],
+        rpc: [1],
+        rpcRevision: 1,
+      }),
+      call,
+    });
+    for (const epoch of [0, -1, 1.5, NaN, 2 ** 31 + 1])
+      expect((await client.release(session, name, epoch)).ok).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    expect(cli.calls.every((args) => args[0] === '--version')).toBe(true);
+  });
+
+  it('does not release after a refused claim or a receipt from another session', async () => {
+    for (const answer of [
+      { ...output({ error_code: 'LEAD_EPOCH_STALE' }), exitCode: 1 },
+      output({ ...claimed(0), expected_epoch: 0, target: { cli: session.cli, session_id: 's2' } }),
+      output({ ...claimed(0), expected_epoch: 0, seat_epoch: 0.5 }),
+      output({ ...claimed(1), expected_epoch: 0, succeeded_to: false }),
+    ]) {
+      const calls: string[][] = [];
+      const client = createAgentMbxClient(async (args) => {
+        calls.push(args);
+        if (args[0] === '--version') return version;
+        if (args[1] === 'claim') return answer;
+        return output(receipt(0));
+      });
+      expect((await client.claim(name, session, 0)).ok).toBe(false);
+      expect((await client.release(session, name)).ok).toBe(false);
+      expect(calls.some((args) => args[1] === 'release')).toBe(false);
+    }
+  });
+
+  it('leaves a legacy claim and release unchanged when no generation was issued', async () => {
+    const calls: string[][] = [];
+    const client = createAgentMbxClient(async (args) => {
+      calls.push(args);
+      return output(
+        args[1] === 'claim'
+          ? { identity }
+          : {
+              ...receipt(0),
+              expected_epoch: undefined,
+              seat_epoch: undefined,
+              result: { agent: name, released: true },
+            },
+      );
+    });
+    expect((await client.claim(name, session)).ok).toBe(true);
+    expect((await client.release(session, name)).ok).toBe(true);
+    expect((await client.release(session, name)).ok).toBe(false);
+    expect(calls.map((args) => args[1])).toEqual(['claim', 'release']);
+    expect(calls.flat()).not.toContain('--expected-epoch');
+  });
+
+  it('requires broker generation support before either transport can release or look up a claim', async () => {
+    const run = vi.fn(async () => version);
+    const call = vi.fn();
+    const client = createAgentMbxClient(run, {
+      capabilities: async () => ({
+        agentmbx: '0.5.110',
+        verbs: ['identity.release', 'identity.list'],
+        rpc: [1],
+        rpcRevision: 1,
+      }),
+      call,
+    });
+    expect((await client.release(session, name, 0, 'a'.repeat(64))).ok).toBe(false);
+    expect((await client.holder(name, '.', 'release')).ok).toBe(false);
+    expect(call).not.toHaveBeenCalled();
+    expect(run.mock.calls).toEqual([[['--version']], [['--version']]]);
+  });
+
+  it('does not resend a fenced request after an uncertain RPC write', async () => {
+    const run = vi.fn(absent);
+    const client = createAgentMbxClient(run, {
+      capabilities: async () => ({
+        agentmbx: '0.5.110',
+        verbs: ['identity.release'],
+        rpc: [1],
+        rpcRevision: 1,
+      }),
+      call: async () => {
+        throw new Error('disconnected');
+      },
+    });
+    expect((await client.release(session, name, 0)).ok).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+  });
+});
+
 describe('runAgentMbx', () => {
   afterEach(() => vi.unstubAllEnvs());
   it.skipIf(!process.env['CLEO_MBX_LIVE_NAME'])(
