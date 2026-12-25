@@ -307,7 +307,7 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
       unverifiable.add(dispatchId);
       // An explicit review can acknowledge lost history, never infer an exit or
       // act on a matching task ID. Require the original retry reservation and
-      // the exact successor on this complete live roster.
+      // a live successor or its exact release and report after it left the roster.
       const next = retries.get(dispatchId);
       const retry = next?.execution;
       if (
@@ -324,7 +324,14 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
         next &&
         next.recordId !== recordId &&
         retry?.dispatchId &&
-        live.has(retry.dispatchId) &&
+        (live.has(retry.dispatchId) ||
+          (!counts.has(retry.dispatchId) &&
+            current.get(retry.dispatchId) === next &&
+            next.resourceRelease?.dispatchId === retry.dispatchId &&
+            retry.resourceState === 'stopped' &&
+            retry.lastReceipt === next.resourceRelease.receipt &&
+            hash('sha256', retry.lastReceipt, 'hex') === next.resourceRelease.receiptDigest &&
+            lastReport(next.report, retry, retry.context.runtimeId, gaps))) &&
         retry.startBinding?.retryOf === dispatchId &&
         retry.startBinding.runId === execution.runId &&
         retry.runId === execution.runId &&
@@ -341,7 +348,14 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
       ) {
         superseded.push({ taskId, recordId, dispatchId, retry: retry.dispatchId, exit: 'unknown' });
         // Bind even the private assignment details without returning them.
-        retryEvidence.push([record.retiredAt, execution, retry]);
+        retryEvidence.push([
+          record.retiredAt,
+          execution,
+          retry,
+          next.resourceRelease?.receiptDigest,
+          next.resourceRelease?.releasedAt,
+          next.report?.manifestId,
+        ]);
         continue;
       }
       gaps.add('prior-runtime-unreleased');
@@ -526,8 +540,8 @@ async function projectWorkers(root: string, page: OrcaActiveWorkerPage, cursor?:
  * matching report appear only while listed active and do not contribute
  * to the release count. Prior-runtime attempts lacking both a report and
  * a release remain unverifiable even after retirement. A same-runtime retired
- * attempt with neither is excluded when absent from the roster. Review an
- * exact live retry with reviewRetries to acknowledge history for this snapshot
+ * attempt with neither is excluded when absent from the roster. Review a
+ * verified live or released and reported retry with reviewRetries for this snapshot
  * only. Retain its recheck cursor. No worker record or exit evidence changes.
  * Heartbeat times and unrelated workspaces do not replay it.
  * @internal
