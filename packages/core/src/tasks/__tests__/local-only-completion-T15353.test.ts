@@ -285,6 +285,11 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
       success: false,
       error: { fix: expect.stringContaining('cleo review verdict local') },
     });
+    // Naming a PR in a checkout without a remote cannot exempt a local completion.
+    expect(await completeTaskStrict(root, taskId, { prNumber: 42 })).toMatchObject({
+      success: false,
+      error: { fix: expect.stringContaining('cleo review verdict local') },
+    });
     const verdict = await review(taskId);
     expect(verdict.authors.sessionIds).toContain('ses_committer');
     const newerReport = writeVitestReport(reportDir, 'another-pass.json', [
@@ -294,6 +299,7 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
       taskId,
       gate: 'testsPassed',
       evidence: `test-run:${newerReport};satisfies:${taskId}#AC1`,
+      sessionId: 'ses_author',
       agent: 'worker',
     });
     expect(refreshed.success).toBe(true);

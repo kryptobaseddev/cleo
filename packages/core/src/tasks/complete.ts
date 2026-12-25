@@ -14,6 +14,7 @@ import type {
   KnowledgeCoverage,
   LocalAncestryMode,
   Task,
+  TaskChangeSet,
   TaskRecord,
   TaskRef,
   TaskVerification,
@@ -679,6 +680,7 @@ export async function completeTask(
   let testsPassedStandIn: { mergeCommit: string; importers: string[] } | undefined;
   // T15353: local-ancestry mode when completing in a remote-less git repo.
   let localAncestry: LocalAncestryMode | undefined;
+  let derived: TaskChangeSet | undefined;
   if (enforcement.verificationEnabled && task.type !== 'epic') {
     if (!task.verification) {
       throw new CleoError(
@@ -726,7 +728,7 @@ export async function completeTask(
         : undefined;
     // T14820: the waiver's PR carries the closure when none is named.
     const closingPr = options.prNumber ?? (prWaiver ? waivedPrOf(task) : undefined);
-    const derived =
+    derived =
       closingPr === undefined
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
@@ -1187,7 +1189,14 @@ export async function completeTask(
         );
         if (enforcement.verificationEnabled && current.type !== 'epic') {
           const { localReviewBlocker } = await import('./review-verdict.js');
-          const review = await localReviewBlocker(acc, current, currentCriteria);
+          const review = await localReviewBlocker(
+            completionRoot,
+            acc,
+            current,
+            currentCriteria,
+            derived,
+            options.prNumber,
+          );
           if (review) {
             // @sync-invariant task.done.evidence independent verdicts must still cover the evidence under the write lock
             throw new CleoError(ExitCode.LIFECYCLE_GATE_FAILED, review.message, {

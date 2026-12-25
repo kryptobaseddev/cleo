@@ -19,7 +19,7 @@
  * @adr ADR-054 (draft)
  */
 
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile } from 'node:fs/promises';
 import { dirname, resolve as resolvePath } from 'node:path';
 
 import type { GateEvidence } from '@cleocode/contracts';
@@ -27,6 +27,28 @@ import type { SessionIdentityLookup } from '@cleocode/contracts/signing-identity
 import { type AuditSignature, verifyAuditLine } from '../identity/cleo-identity.js';
 import type { SigningBrokerClient } from '../identity/signing-broker.js';
 import { assertLiveProjectRoot } from '../paths.js';
+import { resolveAgentIdFromEnv } from '../sessions/session-id.js';
+
+/** Attribute evidence writes to the bound session, even when no --agent was supplied. */
+export async function evidenceWriter(
+  projectRoot: string,
+  sessionId?: string | null,
+  agent?: string,
+) {
+  const { getSession, resolveBoundSession } = await import('../store/session-store.js');
+  const session = sessionId
+    ? await getSession(sessionId, projectRoot)
+    : (await resolveBoundSession(projectRoot))?.session;
+  return {
+    sessionId: session?.id ?? sessionId ?? null,
+    actor:
+      session?.agentHandle ||
+      session?.agentIdentifier ||
+      resolveAgentIdFromEnv() ||
+      agent ||
+      'unknown',
+  };
+}
 
 /**
  * One record appended to `.cleo/audit/gates.jsonl`.
@@ -206,6 +228,28 @@ export async function appendForceBypassLine(
 export interface SignedGateAuditRecord extends GateAuditRecord {
   /** Optional signature envelope attached to signed entries. */
   _sig?: AuditSignature;
+}
+
+/** Read past verify/done writers, including gates recorded before transactional attribution. */
+export async function* gateWritesFor(projectRoot: string, taskId: string) {
+  const file = await open(getGateAuditPath(projectRoot), 'r').catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    },
+  );
+  if (!file) return;
+  try {
+    for await (const line of file.readLines()) {
+      if (!line.includes(taskId)) continue;
+      const record: SignedGateAuditRecord = JSON.parse(line);
+      if (record?.taskId === taskId && (record.action === 'set' || record.action === 'all')) {
+        yield record;
+      }
+    }
+  } finally {
+    await file.close();
+  }
 }
 
 /**

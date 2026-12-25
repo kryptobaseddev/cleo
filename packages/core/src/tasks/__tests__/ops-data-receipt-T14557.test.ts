@@ -28,6 +28,7 @@ import { completeTaskStrict } from '../complete.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import { recordTaskDone } from '../done-record.js';
 import { taskEvidenceKindReport } from '../evidence.js';
+import { appendGateAuditLine } from '../gate-audit.js';
 import { dataReceiptRoute, isDataReceiptPath } from '../gate-notes.js';
 import { buildReviewPacket, LOCAL_REVIEW, recordReviewVerdict } from '../review-verdict.js';
 
@@ -295,16 +296,48 @@ describe('T14557 AC4: an ops task closes with a decision, a canonical document a
     expect(implemented).toContain(`.cleo/blobs/blobs/${doc}`);
     expect(implemented).toContain(`.cleo/blobs/blobs/${receipt}`);
 
-    const done = await recordTaskDone(id, { projectRoot: root, cwd: root, satisfies: 'all', deps });
+    const writer = await bindTestSession(env, 'ses_worker');
+    const done = await recordTaskDone(id, {
+      projectRoot: root,
+      cwd: root,
+      satisfies: 'all',
+      deps,
+      agent: 'worker',
+    });
     expect(done.success, JSON.stringify(done)).toBe(true);
+    const verifier = await bindTestSession(env, 'ses_verifier');
+    const verified = await validateGateVerify(root, {
+      taskId: id,
+      gate: 'implemented',
+      evidence: implemented,
+      sessionId: verifier,
+      agent: 'verifier',
+    });
+    expect(verified.success, JSON.stringify(verified)).toBe(true);
     const recorded = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
     expect(recorded.next?.command).toContain(`cleo review packet local --task ${id}`);
+    // Older done writes exist only in the gate audit file.
+    await appendGateAuditLine(root, {
+      timestamp: new Date().toISOString(),
+      taskId: id,
+      gate: 'implemented',
+      action: 'set',
+      agent: 'earlier',
+      sessionId: 'ses_earlier',
+      passed: true,
+      override: false,
+    });
     const reviewer = await bindTestSession(env, 'ses_peer');
     const author = await bindTestSession(env, 'ses_author');
     await env.accessor.claimTask(id, { sessionId: author, agentId: 'author', mode: 'acquire' });
     const packet = await buildReviewPacket(root, LOCAL_REVIEW, id);
     expect(packet.diff).toContain(decision.id);
-    const verdict = (ac: string, sessionId = reviewer, outcome: 'met' | 'unmet' = 'met') =>
+    const verdict = (
+      ac: string,
+      sessionId = reviewer,
+      outcome: 'met' | 'unmet' = 'met',
+      agent = 'peer',
+    ) =>
       recordReviewVerdict(
         root,
         {
@@ -318,15 +351,23 @@ describe('T14557 AC4: an ops task closes with a decision, a canonical document a
         {
           env: {
             CLEO_SESSION_ID: sessionId,
-            CLEO_AGENT_ID: sessionId === author ? 'author' : 'peer',
+            CLEO_AGENT_ID: agent,
           },
         },
       );
-    await expect(verdict('AC1', author)).rejects.toMatchObject({
-      message: expect.stringContaining('author'),
-      fix: expect.stringContaining('cleo review verdict'),
-    });
-    await verdict('AC1');
+    // Neither evidence writer claimed this task or left a commit trailer.
+    for (const session of [author, writer, verifier]) {
+      await expect(verdict('AC1', session)).rejects.toMatchObject({
+        message: expect.stringContaining('author'),
+        fix: expect.stringContaining('cleo review verdict'),
+      });
+    }
+    for (const agent of ['worker', 'verifier']) {
+      await expect(verdict('AC1', reviewer, 'met', agent)).rejects.toThrow(/author/);
+    }
+    const accepted = await verdict('AC1');
+    expect(accepted.authors.agentIds).toContain('earlier');
+    expect(accepted.authors.sessionIds).toContain('ses_earlier');
     await verdict('AC2');
     expect(await completeTaskStrict(root, id)).toMatchObject({
       success: false,
@@ -341,6 +382,19 @@ describe('T14557 AC4: an ops task closes with a decision, a canonical document a
       error: { message: expect.stringContaining('unmet') },
     });
     await verdict('AC3');
+    // A late dispatch audit row must disqualify a previously accepted reviewer.
+    await env.accessor.appendLog({
+      taskId: id,
+      action: 'gate.set',
+      sessionId: reviewer,
+      actor: 'peer',
+    });
+    expect(await completeTaskStrict(root, id)).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('author') },
+    });
+    const independent = await bindTestSession(env, 'ses_independent');
+    for (const ac of ['AC1', 'AC2', 'AC3']) await verdict(ac, independent, 'met', 'independent');
     // cleo complete: re-validates every hard atom and owes no code gate.
     const completed = await completeTaskStrict(root, id);
     expect(completed.success, JSON.stringify(completed)).toBe(true);

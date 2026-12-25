@@ -30,6 +30,7 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { CleoError } from '../errors.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { type ParsedAtom, parseEvidence, validateAtom } from './evidence.js';
+import { evidenceWriter } from './gate-audit.js';
 import { isDocumentEvidencePath } from './gate-notes.js';
 import { criterionCodePaths } from './verification-policy.js';
 
@@ -183,6 +184,7 @@ export async function recordCriterionReceipt(
   }
 
   const evidenceAtomId = `receipt:${recordLabel(records)}->${taskId}#${criterion}`;
+  const writer = await evidenceWriter(projectRoot, undefined, params.agent);
   await accessor.transaction(async (tx) => {
     await tx.insertAcBindings([
       { id: randomUUID(), evidenceAtomId, acId: row.id, bindingType: 'satisfies' },
@@ -190,7 +192,7 @@ export async function recordCriterionReceipt(
     await tx.appendLog({
       action: CRITERION_RECEIPT_ACTION,
       taskId,
-      actor: params.agent ?? 'unknown',
+      ...writer,
       details: { criterion, acId: row.id, evidenceAtomId, atoms: validated },
     });
   });

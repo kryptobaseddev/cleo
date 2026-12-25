@@ -49,10 +49,13 @@ import type {
   ReviewVerdict,
   Task,
   TaskAuditLogRow,
+  TaskChangeSet,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { DispatchResponse } from '@cleocode/contracts/gateway';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import { worktreeScope } from '../project-scope.js';
 import { canonicalJson } from '../store/sync/sealer-values.js';
 import { DISPATCH_TAKEOVER_WINDOW_MS, TASK_CLAIM_DISPATCH_ACTION } from '../store/task-claim.js';
 import { waivedPrOf } from './closure-waiver.js';
@@ -725,21 +728,77 @@ function claimHistory(accessor: DataAccessor, taskId: string) {
   });
 }
 
+/** Evidence authors stay authors even after another session replaces their evidence. */
+async function localEvidenceWriters(
+  projectRoot: string,
+  accessor: DataAccessor,
+  taskId: string,
+): Promise<ReviewAuthors> {
+  const { gateWritesFor } = await import('./gate-audit.js');
+  const { CRITERION_RECEIPT_ACTION } = await import('./criterion-receipt.js');
+  const sessions = new Set<string>();
+  const agents = new Set<string>();
+  const add = (sessionId?: string | null, agent?: string) => {
+    if (typeof sessionId === 'string' && sessionId) sessions.add(sessionId);
+    if (typeof agent === 'string' && agent && !['unknown', 'agent', 'system'].includes(agent))
+      agents.add(agent);
+  };
+  const rows = await accessor.queryAuditLog({
+    taskIds: [taskId],
+    actions: ['gate.verify', 'gate.verify.typed', 'gate.set', CRITERION_RECEIPT_ACTION],
+    limit: Number.MAX_SAFE_INTEGER,
+  });
+  for (const row of rows) {
+    if (row.action === 'gate.set') {
+      const result: Partial<DispatchResponse> = JSON.parse(row.afterJson ?? '{}');
+      const params: Partial<import('../validation/engine-ops.js').GateVerifyParams> = JSON.parse(
+        row.detailsJson ?? '{}',
+      );
+      if (result?.success === false || params?.reset || params?.value === false) continue;
+      add(row.sessionId, params?.agent);
+    }
+    add(row.sessionId, row.actor);
+  }
+  for await (const entry of gateWritesFor(projectRoot, taskId)) {
+    add(entry.sessionId, entry.agent);
+    if (entry._sig) add(entry._sig.sessionId, entry._sig.agentId);
+  }
+  return { sessionIds: [...sessions], agentIds: [...agents] };
+}
+
 /** Check local verdicts against the same evidence and criterion rows the completion would write. */
 export async function localReviewBlocker(
+  projectRoot: string,
   accessor: DataAccessor,
   task: Task,
   rows: readonly AcRow[],
+  changeSet?: TaskChangeSet,
+  prNumber?: number,
 ): Promise<DonePlanBlocker | undefined> {
+  // A pre-merge commit receipt stays intact. The reviewed sweep or a resolved PR supplies its carrier.
+  const carrier = prNumber ?? changeSet?.prNumber;
   if (
     !rows.length ||
+    (carrier !== undefined &&
+      carrier > 0 &&
+      (worktreeScope.getStore()?.typedGateCommit ||
+        (changeSet?.source === 'pr' && changeSet.mergeCommitSha))) ||
     task.verification?.evidence?.implemented?.atoms.some((a) => a.kind === 'pr') ||
     waivedPrOf(task) !== undefined
   )
     return;
   const verdicts = await verdictRows(accessor, task.id, LOCAL_REVIEW, REVIEW_VERDICT_ACTION);
   // A reviewer who subsequently takes over the work is now an author too.
-  const authors = reviewAuthors(task, await claimHistory(accessor, task.id), []);
+  const authors = verdicts.length
+    ? reviewAuthors(
+        task,
+        await claimHistory(accessor, task.id),
+        [],
+        undefined,
+        null,
+        await localEvidenceWriters(projectRoot, accessor, task.id),
+      )
+    : undefined;
   const { headSha } = await localReviewHead(accessor, task, rows);
   const texts = new Map(rows.map((row) => [`AC${row.ordinal}`, row.text]));
   const { gaps } = judgeReviewVerdicts(verdicts, [...texts.keys()], headSha, texts, authors);
@@ -855,6 +914,7 @@ export async function buildReviewPacket(
  * @param commitMessages - The full messages of the PR's commits ({@link ReviewDeps.prCommitMessages}).
  * @param fallback - Presume the assignee, else the filer, when nothing else names an author (T14850).
  * @param clearedHeads - Hand-off heads whose PR commits all descend from them ({@link clearedDispatchHeads}); null leaves every dispatcher an author.
+ * @param writers - Sessions and agents that wrote evidence on a local task.
  */
 export function reviewAuthors(
   task: Pick<Task, 'claim'> & Partial<Pick<Task, 'assignee' | 'provenance'>>,
@@ -862,9 +922,10 @@ export function reviewAuthors(
   commitMessages: readonly string[],
   fallback: ReviewAuthorFallback | undefined = undefined,
   clearedHeads: ReadonlySet<string> | null = null,
+  writers?: ReviewAuthors,
 ): ReviewAuthors {
-  const sessions = new Set<string>();
-  const agents = new Set<string>();
+  const sessions = new Set(writers?.sessionIds);
+  const agents = new Set(writers?.agentIds);
   const add = (holder: { sessionId?: unknown; agentId?: unknown } | null | undefined): void => {
     if (typeof holder?.sessionId === 'string' && holder.sessionId !== '') {
       sessions.add(holder.sessionId);
@@ -1229,7 +1290,14 @@ export async function recordReviewVerdict(
   const clearedHeads = local
     ? null
     : await clearedDispatchHeads(projectRoot, input.prNumber, claimRows, deps);
-  const authors = reviewAuthors(task, claimRows, commitMessages, { createdRows }, clearedHeads);
+  const authors = reviewAuthors(
+    task,
+    claimRows,
+    commitMessages,
+    { createdRows },
+    clearedHeads,
+    local ? await localEvidenceWriters(projectRoot, accessor, task.id) : undefined,
+  );
   if (authors.sessionIds.length === 0 && authors.agentIds.length === 0) {
     // @sync-invariant none:input-shape a task with no recorded author is refused before the verdict row is written
     throw new CleoError(

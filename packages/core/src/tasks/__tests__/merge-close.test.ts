@@ -45,6 +45,7 @@ import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-help
 import { createOperationExecutionContext } from '../../store/background-ops.js';
 import { withLockSync } from '../../store/lock.js';
 import { resetDbState } from '../../store/sqlite.js';
+import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
 import { createTaskCommandContext } from '../command-context.js';
 import { deriveTaskEvidence } from '../done-plan.js';
@@ -99,6 +100,14 @@ vi.mock('node:child_process', async (importOriginal) => {
 let env: TestDbEnv;
 const HOUR = 60 * 60_000;
 let root: string;
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.x', ...args], {
+    cwd,
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+}
 
 beforeEach(async () => {
   env = await createTestDb();
@@ -338,12 +347,6 @@ describe('merge-tree typed-gate cache (T14596)', () => {
     'missing-input-merge',
     'missing-input-changed',
   ])('after main advances, judges the %s pass against the merge inputs', async (source) => {
-    const git = (cwd: string, ...args: string[]): string =>
-      execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@e.x', ...args], {
-        cwd,
-        encoding: 'utf-8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
     git(root, 'init', '-q', '-b', 'main');
     writeFileSync(join(root, '.gitignore'), '.cleo/\n.cleo-home/\ngate-checkout/\n');
     writeFileSync(join(root, 'check.mjs'), 'process.exit(0);\n');
@@ -843,6 +846,68 @@ describe('receipt without a task store (T14101)', () => {
 });
 
 describe('sweep closes the tasks a merged PR names (T14101)', () => {
+  it('T15832: a reviewed PR closes with its pre-merge commit evidence intact', async () => {
+    writeFileSync(
+      join(env.cleoDir, 'config.json'),
+      JSON.stringify({
+        enforcement: { session: { requiredForMutate: false }, acceptance: { mode: 'off' } },
+        lifecycle: { mode: 'strict' },
+        verification: { enabled: true, requiredGates: ['implemented'] },
+      }),
+    );
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'commit', '--allow-empty', '-qm', 'base');
+    const id = await seedTask(['Document the change in README.md']);
+    git(root, 'switch', '-qc', `task/${id}`);
+    writeFileSync(join(root, 'README.md'), 'Documented change\n');
+    git(root, 'add', 'README.md');
+    git(root, 'commit', '-qm', `${id} document change`);
+    const head = git(root, 'rev-parse', 'HEAD');
+    const verified = await validateGateVerify(root, {
+      taskId: id,
+      gate: 'implemented',
+      evidence: `commit:${head};files:README.md;satisfies:${id}#AC1`,
+    });
+    expect(verified.success, JSON.stringify(verified)).toBe(true);
+    git(root, 'switch', '-q', 'main');
+    git(root, 'merge', '--no-ff', '-qm', 'merge docs', `task/${id}`);
+    const merge = git(root, 'rev-parse', 'HEAD');
+    const { deps } = fakeDeps([
+      { ...pr(42, `Closes: ${id} AC1`), headRefOid: head, mergeCommitSha: merge },
+    ]);
+    // Supply the merged PR lookup in this offline checkout. Run the real record and complete steps.
+    const changes = await import('../change-set.js');
+    const derive = changes.deriveTaskChangeSet;
+    const lookup = vi.spyOn(changes, 'deriveTaskChangeSet').mockImplementation(async (input) => ({
+      ...(await derive(input)),
+      source: 'pr',
+      prNumber: 42,
+      mergeCommitSha: merge,
+      mergeState: 'merged',
+    }));
+    try {
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root });
+      expect(plan.ready, JSON.stringify(plan.blockers)).toBe(true);
+      const swept = await sweepMergedClosures(
+        root,
+        { force: true, prNumbers: [42] },
+        {
+          ...deps,
+          record: defaultMergeCloseDeps.record,
+          complete: defaultMergeCloseDeps.complete,
+        },
+      );
+      expect(swept.closed, JSON.stringify(swept.prs)).toEqual([id]);
+      const closed = await env.accessor.loadSingleTask(id);
+      expect(closed?.status).toBe('done');
+      expect(closed?.verification?.evidence?.implemented?.atoms).toContainEqual(
+        expect.objectContaining({ kind: 'commit', sha: head }),
+      );
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it('green CI and every criterion mapped: records, completes and audits', async () => {
     const id = await seedTask(['first criterion', 'second criterion']);
     const { deps, calls } = fakeDeps([pr(10, `Closes: ${id} AC1,AC2`)]);
