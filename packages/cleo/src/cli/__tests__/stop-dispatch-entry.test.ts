@@ -1359,6 +1359,69 @@ describe('stopDispatch (T13796)', () => {
   });
 
   it.each([
+    'claude-code',
+    'kimi',
+  ] as const)('%s: symlinked or trailing-slash HOME still stops at home before ~/.cleo/goals (T15742)', async (provider) => {
+    const realHome = join(stateDir, 'real-home');
+    const homeLink = join(stateDir, 'home-link');
+    const plain = join(realHome, 'plain');
+    mkdirSync(join(realHome, '.cleo', 'goals'), { recursive: true });
+    mkdirSync(join(realHome, '.opencode', 'goals'), { recursive: true });
+    mkdirSync(plain, { recursive: true });
+    symlinkSync(realHome, homeLink);
+
+    for (const configuredHome of [homeLink, `${realHome}/`, `${homeLink}/`]) {
+      vi.stubEnv('HOME', configuredHome);
+      vi.stubEnv('USERPROFILE', configuredHome);
+      try {
+        const env = {
+          CLEO_AGENT_ROLE: 'worker',
+          CLEO_ASK_ENFORCE: 'off',
+          CLEO_GOAL_TICK_COMMAND: 'exit 0',
+        };
+        const real = processStopDispatchDeps(provider, env);
+        const runTick = vi.fn(real.runTick);
+        for (const dir of [plain, join(homeLink, 'plain'), realHome, homeLink]) {
+          expect(hasGoalWorkspace(JSON.stringify({ cwd: dir }), env)).toBe(false);
+          expect(
+            await stopDispatch(JSON.stringify({ session_id: 's', cwd: dir }), env, {
+              ...real,
+              stateDir,
+              runTick,
+            }),
+          ).toEqual({ stdout: '' });
+        }
+        expect(runTick).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+
+    // Outside a CLEO project, a plain folder's own .opencode/goals still ticks for Claude and Kimi.
+    mkdirSync(join(plain, '.opencode', 'goals'), { recursive: true });
+    vi.stubEnv('HOME', `${homeLink}/`);
+    vi.stubEnv('USERPROFILE', `${homeLink}/`);
+    try {
+      const env = {
+        CLEO_AGENT_ROLE: 'worker',
+        CLEO_ASK_ENFORCE: 'off',
+        CLEO_GOAL_TICK_COMMAND: 'exit 0',
+      };
+      const real = processStopDispatchDeps(provider, env);
+      const runTick = vi.fn(real.runTick);
+      expect(hasGoalWorkspace(JSON.stringify({ cwd: plain }), env)).toBe(true);
+      await stopDispatch(JSON.stringify({ session_id: 's', cwd: plain }), env, {
+        ...real,
+        stateDir,
+        runTick,
+      });
+      expect(runTick).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
     'in-process',
     'spawned',
   ] as const)("a Stop from a monorepo package advances the root goal's turn (%s tick)", async (mode) => {

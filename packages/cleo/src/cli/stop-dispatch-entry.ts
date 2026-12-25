@@ -46,10 +46,11 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
@@ -917,15 +918,41 @@ function stopDirectory(input: string, env: Readonly<Record<string, string | unde
 }
 
 /**
+ * Normalize a directory path for equality comparisons across symlinks and
+ * trailing separators: canonicalize the deepest existing ancestor via
+ * `realpathSync`, then re-attach any non-existent trailing segments.
+ */
+function normalizeDirectoryForCompare(dir: string): string {
+  let current = resolve(dir);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return missing.length === 0 ? real : join(real, ...missing.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return missing.length === 0 ? current : join(current, ...missing.reverse());
+      }
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
  * The Stop directory and its parents, nearest first, below the home directory:
- * `~/.cleo` is CLEO's global home, never a project.
+ * `~/.cleo` is CLEO's global home, never a project. Compares realpath-normalized
+ * directories so a symlinked or trailing-slash `HOME` still stops at home (T15742).
  */
 function* stopDirectories(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): Generator<string> {
-  const home = homedir();
-  for (let dir = stopDirectory(input, env); dir !== home; ) {
+  const rawHome =
+    process.platform === 'win32' ? env.USERPROFILE || homedir() : env.HOME || homedir();
+  const home = normalizeDirectoryForCompare(rawHome);
+  for (let dir = stopDirectory(input, env); normalizeDirectoryForCompare(dir) !== home; ) {
     yield dir;
     const up = dirname(dir);
     if (up === dir) return;
