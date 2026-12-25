@@ -1062,6 +1062,7 @@ describe('session end mailbox (T15648)', () => {
       providerSessionId: HARNESS,
       providerCli: 'claude',
       mailbox: MAILBOX,
+      mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
       tempDir: null,
       startedAt: '2026-12-24T00:00:00.000Z',
     });
