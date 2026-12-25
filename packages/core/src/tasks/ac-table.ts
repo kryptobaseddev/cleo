@@ -725,14 +725,15 @@ export function planAcUpdate(
 /**
  * Plan replacing the typed gate at acceptance `index` in place (T12988,
  * `cleo req replace`): every other row is kept exactly; the target row keeps
- * its id, ordinal and uid (a REQ-ID row's id derives from the REQ-ID, so its
- * evidence bindings survive and go stale on the new text) and only its text
- * changes. The superseded text is kept as one history row, reason `replace`.
+ * its ordinal and uid. Assigning the first REQ-ID changes the derived row id.
+ * Evidence bindings follow the uid and go stale on the new text.
+ * The superseded text is kept as one history row, reason `replace`.
  *
  * @param taskId - Task whose row is replaced.
  * @param existing - Current AC rows.
  * @param index - Zero-based acceptance index of the gate.
- * @param gate - The replacement gate (same REQ-ID).
+ * @param gate - The replacement gate.
+ * @param unnamed - Original gate when assigning its first REQ-ID.
  * @returns A full-set plan for {@link applyAcPlan}.
  * @throws CleoError when the rows do not project the acceptance array, or the
  *   replacement would change the row's identity.
@@ -743,11 +744,23 @@ export function replaceAcRowPlan(
   existing: readonly AcRow[],
   index: number,
   gate: AcceptanceGate,
+  unnamed?: AcceptanceGate,
 ): AcUpdatePlan {
   const sorted = [...existing].sort((a, b) => a.ordinal - b.ordinal);
   const target = sorted[index];
   const next = target ? buildInsertRow(taskId, gate, target.ordinal) : undefined;
-  if (!target || !next || next.id !== target.id) {
+  const prior = unnamed && target && buildInsertRow(taskId, unnamed, target.ordinal);
+  const canName =
+    prior &&
+    !unnamed?.req?.trim() &&
+    gate.req?.trim() &&
+    target?.uid &&
+    target.kind === 'evidence_bound' &&
+    target.text === prior.text &&
+    target.id === prior.id &&
+    target.sourceKey === prior.sourceKey &&
+    !sorted.some((row) => row.id === next?.id || row.sourceKey === next?.sourceKey);
+  if (!target || !next || (unnamed ? !canName : next.id !== target.id)) {
     // @sync-invariant none:input-shape a gate whose stored row does not match is refused before any write; nothing is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,

@@ -383,7 +383,7 @@ export interface TaskWriteGuard {
  *   caller's session, or held by `handoffFrom` (an orchestrator handing the
  *   task to the agent it spawns). An expired lease still blocks: taking it is
  *   explicit.
- * - `take-over`: `acquire`, or the stored lease has expired. Audited.
+ * - `take-over`: `acquire`, or the lease expired or its holder ended or was orphaned. Audited.
  * - `force`: unconditional, even over a live lease. Audited.
  * - `renew`: only the holder session may extend its lease.
  * - `release`: only the holder session may clear its lease.
@@ -459,13 +459,16 @@ export interface TaskClaimedDetails {
   field: 'claimedBySession';
   /** The claimed task. */
   taskId: string;
-  /** The lease currently stored on the task. */
-  holder: TaskClaim;
+  /** The lease and its holder's session metadata, null when unavailable. */
+  holder: TaskClaim & {
+    sessionName: string | null;
+    sessionStatus: SessionStatus | null;
+  };
   /** `true` when the holder's lease has lapsed (take it with `--take-over`). */
   expired: boolean;
   /** The refused caller. */
   requester: { sessionId: string | null; agentId: string | null };
-  /** The flag that would override: `--take-over` (expired) or `--force-claim` (live). */
+  /** Expired leases and ended or orphaned holders allow an audited takeover. */
   override: '--take-over' | '--force-claim';
 }
 

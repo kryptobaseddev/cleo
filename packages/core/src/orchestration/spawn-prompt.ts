@@ -1417,6 +1417,7 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
     '```',
     '',
     'blocker: none when complete; required when partial/blocked. No proof: line → `cleo done --report` refuses it.',
+    'Leads/orchestrators log why and run audited `cleo claim <id> --take-over` for expired leases or holders ended or provably dead. Only `--force-claim` on live lease + live holder needs owner approval.',
     buildHitlLine(type, askProviderId),
   ].join('\n');
 }
@@ -1438,19 +1439,13 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
 function buildManifestProtocolBlock(taskId: string, protocol: SpawnProtocolPhase | string): string {
   const { type, manifestType } = resolveSpawnReturnContract(protocol);
   return [
-    '## Manifest Protocol (MANDATORY · ADR-027)',
-    '',
-    'Append ONCE to SQLite `pipeline_manifest`; never write `.cleo/agent-outputs/*.jsonl`. `--status`: completed|partial|blocked.',
-    '',
+    '## Manifest Protocol',
+    'Append once, no JSONL. --status completed|partial|blocked.',
     '```bash',
-    `ENTRY_ID=$(cleo manifest append --task ${taskId} --type ${manifestType} \\`,
-    '  --content "<work, commits, gates>" --status completed \\',
-    '  --field /data/entryId) || exit 1',
-    '[ -n "$ENTRY_ID" ] || exit 1',
-    'cleo manifest show "$ENTRY_ID" >/dev/null || exit 1',
+    `ENTRY_ID=$(cleo manifest append --task ${taskId} --type ${manifestType} --content "<work,sha,gates>" --status completed --field /data/entryId) &&`,
+    '[ -n "$ENTRY_ID" ] && cleo manifest show "$ENTRY_ID" >/dev/null || exit 1',
     '```',
-    '',
-    `Empty \`ENTRY_ID\`/non-zero exit → \`${type} blocked. manifest:none\` + \`blocker: manifest append failed\`. Never claim an entry not read back. Do not append again to verify.`,
+    `Fail: \`${type} blocked. manifest:none\` + \`blocker: manifest append failed\`. No retry.`,
     "Rich `--entry '<json>'` needs id, file, title, date, status, agent_type, topics, actionable (missing → `E_VALIDATION_FAILED`); link via `linked_tasks[]`, not `task_id`. First --task/linked_tasks entry = manifest task id. Capture via `--field /data/entryId`; same guard + readback.",
   ].join('\n');
 }
