@@ -33,6 +33,23 @@ ct complete T005               # Complete task
 ct start T006                  # Start next task
 ```
 
+### Worker recovery
+
+Read `cleo session board --workers` or call `cleo_session_board` with `workers=true`.
+Check coverage before acting. An empty roster during an outage proves nothing.
+Use `reconciliation.finishedOmitted` for the next ten reported releases. Each
+page provides a CLI command and MCP parameters. Omitted releases block a
+recheck for 24 hours, longer if undated. A release without a matching report
+stays visible. The board excludes absent retired attempts from the same
+runtime when they have no release.
+
+If `reviewRetries` appears, compare each entry in `reconciliation.superseded`
+with its verified live retry. Use the supplied command only after reviewing
+every entry. This acknowledges missing history for that snapshot. The
+earlier exit stays unknown. Retain the response and use its `recheckCursor`
+with the same flags. On stale evidence, read again without a cursor. No
+board read authorizes release, relaunch or transfer.
+
 ### Background jobs
 
 Register external work against a task or PR to show it in `cleo resume`.

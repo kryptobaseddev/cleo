@@ -1268,7 +1268,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: false,
         description:
-          'Continue tasks with tasks.coverage.nextCursor, read only epic rollups with epics.coverage.nextCursor or continue jobs with coverage.nextCursor',
+          'Continue tasks with tasks.coverage.nextCursor, epic rollups with epics.coverage.nextCursor or jobs with coverage.nextCursor. With workers=true pass recheckCursor or the cursor from finishedOmitted or reviewRetries. Review acknowledges an exact retry for this snapshot only. Exit remains unknown.',
       },
       {
         name: 'lead',
@@ -1296,7 +1296,7 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description:
-          'Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.',
+          'Read active local Orca dispatches for this project separately from jobs. Check coverage. Only ten reported releases are shown. Older pages block recheck if any omitted release is within 24h or undated. Missing reports stay visible. Absent same-runtime retired attempts with no release are excluded.',
       },
       {
         name: 'jobs',
