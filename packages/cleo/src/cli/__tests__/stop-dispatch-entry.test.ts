@@ -10,6 +10,8 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import {
+  chmodSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -21,7 +23,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { lockOf } from '@cleocode/core/goal/contract/parse.js';
@@ -1319,6 +1321,113 @@ describe('stopDispatch (T13796)', () => {
     mkdirSync(join(repo, '.cleo', 'goals'));
     expect(codex.hasGoalWorkspace(input)).toBe(true);
   });
+
+  it.each([
+    'claude-code',
+    'kimi',
+  ] as const)('%s: the global ~/.cleo is not a project, so a Stop below home runs no tick', async (provider) => {
+    const home = join(stateDir, 'home');
+    const cwd = join(home, 'plain');
+    mkdirSync(join(home, '.cleo', 'goals'), { recursive: true });
+    mkdirSync(join(home, '.opencode', 'goals'), { recursive: true });
+    mkdirSync(cwd);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    try {
+      const env = {
+        CLEO_AGENT_ROLE: 'worker',
+        CLEO_ASK_ENFORCE: 'off',
+        CLEO_GOAL_TICK_COMMAND: 'exit 0',
+      };
+      const real = processStopDispatchDeps(provider, env);
+      const runTick = vi.fn(real.runTick);
+      for (const dir of [cwd, home]) {
+        const input = JSON.stringify({ session_id: 's', cwd: dir });
+        expect(await stopDispatch(input, env, { ...real, stateDir, runTick })).toEqual({
+          stdout: '',
+        });
+      }
+      expect(runTick).not.toHaveBeenCalled();
+      // A project below home still ticks.
+      mkdirSync(join(cwd, '.cleo', 'goals'), { recursive: true });
+      const input = JSON.stringify({ session_id: 's', cwd });
+      await stopDispatch(input, env, { ...real, stateDir, runTick });
+      expect(runTick).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    'in-process',
+    'spawned',
+  ] as const)("a Stop from a monorepo package advances the root goal's turn (%s tick)", async (mode) => {
+    const repo = join(stateDir, 'repo');
+    const cwd = join(repo, 'packages', 'app');
+    const goal = join(repo, '.cleo', 'goals', 'ship-a');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(goal, { recursive: true });
+    writeFileSync(join(repo, '.gitignore'), '*\n');
+    writeFileSync(
+      join(goal, 'goal.yaml'),
+      [
+        'schema: goal/v1',
+        'id: ship-a',
+        'title: Ship A',
+        'intent: {verbatim: Ship A}',
+        'outcome: done.txt exists',
+        'non_goals: [anything else]',
+        'criteria:',
+        '  - {id: C1, statement: s, essential: true, check: {kind: command, run: "test -f done.txt"}}',
+        '',
+      ].join('\n'),
+    );
+    // The real runtime; without its exports map it can only be spawned.
+    const core = createRequire(new URL('../../../../core/package.json', import.meta.url));
+    const dist = dirname(core.resolve('@cleocode/goal/status'));
+    const pkg = join(stateDir, 'node_modules', '@cleocode', 'goal');
+    const bin = join(stateDir, 'bin');
+    mkdirSync(join(pkg, 'dist'), { recursive: true });
+    mkdirSync(bin);
+    const manifest = JSON.parse(readFileSync(join(dist, '..', 'package.json'), 'utf8'));
+    if (mode === 'spawned') delete manifest.exports;
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify(manifest));
+    for (const file of ['status.js', 'tick.js', 'cli.js']) {
+      copyFileSync(join(dist, file), join(pkg, 'dist', file));
+    }
+    const cli = join(pkg, 'dist', 'cli.js');
+    chmodSync(cli, 0o755);
+    symlinkSync(cli, join(bin, 'cleo-goal'));
+    vi.stubEnv('PATH', [bin, process.env.PATH].join(delimiter));
+    vi.stubEnv('XDG_DATA_HOME', join(stateDir, 'data'));
+    // The harness runs the hook in the package, not at the project root.
+    const processCwd = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    try {
+      const run = (file: string, args: string[]) =>
+        execFileSync(file, args, {
+          cwd: repo,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, [GOAL_TICK_PROVIDER_ENV]: 'claude-code' },
+        });
+      run('git', ['init', '-q']);
+      const author = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+      run('git', [...author, 'commit', '--allow-empty', '-qm', 'x']);
+      run(process.execPath, [cli, 'start', 'ship-a', '--session', 's1', '--json']);
+      const turn = (): number => JSON.parse(readFileSync(join(goal, 'run.json'), 'utf8')).turn;
+      const before = turn();
+      const env = { CLEO_AGENT_ROLE: 'worker', CLEO_ASK_ENFORCE: 'off' };
+      const real = processStopDispatchDeps('claude-code', env);
+      const runTick = vi.fn(real.runTick);
+      const input = JSON.stringify({ session_id: 's1', stop_hook_active: false, cwd });
+      const { stdout } = await stopDispatch(input, env, { ...real, stateDir, runTick });
+      expect(JSON.parse(stdout)).toMatchObject({ decision: 'block' });
+      expect(turn()).toBe(before + 1);
+      expect(runTick).toHaveBeenCalledTimes(mode === 'spawned' ? 1 : 0);
+    } finally {
+      processCwd.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  }, 45_000);
 
   it('ticks the resolved CLEO Goal bin (cleo-goal, then ocg); no bin means no tick', async () => {
     const found = deps({ started: true, status: 0, stdout: '' });
