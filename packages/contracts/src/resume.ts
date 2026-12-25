@@ -778,7 +778,10 @@ export interface LeadQueueItem {
 
 /** Original direction for inspection only. No inferred PR is authorized by this record. */
 export interface AmbiguousDirection {
+  /** Verbatim unless clipped, in which case read returns the complete original note. */
   text: string;
+  /** The direction exceeded the response budget and only a preview is shown. */
+  clipped?: true;
   boundPr: number;
   /** Revision recorded on the checkpoint, even if the live head has moved. */
   boundHead: string;
@@ -787,7 +790,7 @@ export interface AmbiguousDirection {
   actionText?: string;
   queue?: Pick<LeadQueueItem, 'prNumber' | 'head'>[];
   constraints?: string[];
-  /** Original note selector when the derived preview or list of names was too large. */
+  /** Original note selector when the direction or its derived details did not fit. */
   read?: string;
   /** Omitted while another lead holds the seat. */
   confirmCommand?: string;

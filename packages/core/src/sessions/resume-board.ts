@@ -889,6 +889,7 @@ export async function prepareLeadCheckpoint(
       ],
     };
   }
+  const page = input.confirmDirection && pages.get(continuation);
   return linkedCheckpointNote(
     projectRoot,
     input.taskId,
@@ -897,6 +898,7 @@ export async function prepareLeadCheckpoint(
     input,
     sources.totals,
     input.checkpointPr === undefined ? undefined : refuse,
+    page ? readNote(continuation, page.checkpointBeforeNote ?? page.beforeNote) : undefined,
   );
 }
 
@@ -1429,7 +1431,7 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
   const {
-    observeLead,
+    observeLeadSeat,
     readLeadPrHeads,
     leadActionNumber,
     parseLeadCheckpointNote,
@@ -1443,17 +1445,15 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
   const note = lead?.checkpoint ?? lead?.note ?? '';
   const target = prs ? leadActionNumber(note) : undefined;
   const saved = note && parseLeadCheckpointNote(note)?.leadHandoff;
-  const ambiguous =
-    saved && lead && saved.sourceTaskIds[0] === continuation
-      ? ambiguousDirection(
-          saved,
-          note,
-          readNote(continuation, lead.checkpointBeforeNote ?? lead.beforeNote),
-        )
+  const handoffRead =
+    lead && continuation
+      ? readNote(continuation, lead.checkpointBeforeNote ?? lead.beforeNote)
       : undefined;
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found);
-  const [observation, live] = await Promise.all([
-    mbx ? observeLead(projectRoot, projectId) : { state: 'skipped' as const },
+  const [{ incumbent: observation, held }, live] = await Promise.all([
+    mbx
+      ? observeLeadSeat(projectRoot, projectId)
+      : { incumbent: { state: 'skipped' as const }, held: false },
     prs
       ? readLeadPrHeads(
           projectRoot,
@@ -1464,6 +1464,10 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
         )
       : undefined,
   ]);
+  const ambiguous =
+    saved && saved.sourceTaskIds[0] === continuation
+      ? ambiguousDirection(saved, note, handoffRead, observation.state === 'live' && !held)
+      : undefined;
   return {
     projectRoot,
     projectId,
@@ -1477,7 +1481,7 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
     open: stateCounts(db, now).open,
     holds: found.holds,
     ...(ambiguous &&
-      saved && { ambiguousDirection: ambiguous, historicalBlockers: saved.blockers }),
+      saved && { ambiguousDirection: ambiguous, historicalBlockers: saved.blockers, handoffRead }),
   };
 }
 
@@ -1663,6 +1667,13 @@ async function projectLeadSnapshot(
     for (const row of roots) row.title = undefined;
     return true;
   };
+  if (result.ambiguousDirection && input.handoffRead && !fitNotes()) {
+    const { pageAmbiguousDirection } = await import('./resume-lead-view.js');
+    result.ambiguousDirection = pageAmbiguousDirection(
+      result.ambiguousDirection,
+      input.handoffRead,
+    );
+  }
   // The total stays exact when an older quote does not fit.
   while (result.holds && result.holds.notes.length > 1 && !fits(result))
     result.holds.notes = result.holds.notes.slice(0, -1);
@@ -2520,7 +2531,7 @@ async function leadResumeView(
       recovery.released.length ||
       recovery.failed.length);
   const handoffRead = readNote(continuation, savedAt);
-  const ambiguous = ambiguousDirection(saved, handoffNote, handoffRead);
+  const ambiguous = ambiguousDirection(saved, handoffNote, handoffRead, !!notice);
   // Drift or a newer hold can refuse the checkpoint before the target check.
   const namedPr =
     !handoff.success && 'prNumber' in saved && leadActionNumber(saved.savedNextAction);
@@ -2533,7 +2544,7 @@ async function leadResumeView(
   let view = fitLeadView({
     ...(notice && { notice }),
     ...(ambiguous
-      ? { ambiguousDirection: notice ? { ...ambiguous, confirmCommand: undefined } : ambiguous }
+      ? { ambiguousDirection: ambiguous }
       : {
           savedNextAction: handoff.success
             ? handoff.data.savedNextAction

@@ -362,6 +362,7 @@ export function ambiguousDirection(
   saved: ResumeLeadCheckpoint,
   note: string,
   read?: string,
+  readOnly = false,
 ): AmbiguousDirection | undefined {
   if ('kind' in saved || !checkpointAction(saved).conflict) return;
   const text = saved.savedNextAction;
@@ -391,7 +392,9 @@ export function ambiguousDirection(
           namedPrs: namedPrs.slice(0, 32),
           read: read ?? `cleo show ${task} --field /data/task/notes`,
         }),
-    confirmCommand: `cleo update ${task} --checkpoint-pr ${saved.prNumber} --confirm-direction ${hash('sha256', note, 'hex')}`,
+    ...(!readOnly && {
+      confirmCommand: `cleo update ${task} --checkpoint-pr ${saved.prNumber} --confirm-direction ${hash('sha256', note, 'hex')}`,
+    }),
   };
 }
 
@@ -438,6 +441,7 @@ export async function linkedCheckpointNote(
   >,
   rootNotes: Readonly<Record<string, number>>,
   refuse?: (reason: string, fix?: string) => never,
+  confirmationRead?: string,
 ) {
   const parsed = z
     .object({
@@ -514,7 +518,7 @@ export async function linkedCheckpointNote(
       });
       // Declared dispositions are part of the instruction. Never downgrade
       // them silently to a heads-only checksum.
-      return boundedCheckpoint(packed, [source.identity.sourceTaskIds[1]]);
+      return boundedCheckpoint(packed, [source.identity.sourceTaskIds[1]], confirmationRead);
     }
   }
   // Old OPEN links can outlive a merge. Never reconstruct a queue from them.
@@ -544,7 +548,7 @@ export async function linkedCheckpointNote(
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
-  return boundedCheckpoint(encode(undefined), [source.identity.sourceTaskIds[1]]);
+  return boundedCheckpoint(encode(undefined), [source.identity.sourceTaskIds[1]], confirmationRead);
 }
 
 // The lead board shares one copy of the action between the note and the handoff,
@@ -558,7 +562,7 @@ function checkpointBytes(note: string) {
 }
 
 /** Refuse an oversized checkpoint by its size, never as a failed binding (T15702). */
-function boundedCheckpoint(note: string, roots: readonly string[]) {
+function boundedCheckpoint(note: string, roots: readonly string[], confirmationRead?: string) {
   const bytes = checkpointBytes(note);
   if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return note;
   // This is our own encoded wrapper. Measure the escaped contributions,
@@ -577,8 +581,9 @@ function boundedCheckpoint(note: string, roots: readonly string[]) {
     {
       codeName: 'E_CHECKPOINT_TOO_LARGE',
       // Holds stay in the typed note, where every board read shows them.
-      fix:
-        field === 'openPRs'
+      fix: confirmationRead
+        ? `Read the original direction with ${confirmationRead}. Save a shorter checkpoint with --note and preserve every hold in --blocker.`
+        : field === 'openPRs'
           ? `Check openPRs[].disposition and the declared queue size on ${roots[0]}. Keep every hold. Shortening --note alone cannot reduce the saved queue.`
           : field === 'blockers'
             ? 'Keep every hold in --blocker. Shorten repeated explanations, preserving the condition for lifting each hold.'

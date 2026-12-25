@@ -14,6 +14,7 @@ import { callTool } from '@cleocode/runtime/gateway/mcp';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { readProjectResumeAnchors } from '../../../../../core/src/project-info.js';
+import { readResumeLead } from '../../../../../core/src/sessions/resume-board.js';
 import { readLeadHandoff } from '../../../../../core/src/sessions/resume-lead.js';
 import {
   createTestDb,
@@ -22,6 +23,8 @@ import {
 } from '../../../../../core/src/store/__tests__/test-db-helper.js';
 import * as train from '../../../../../core/src/tasks/merge-train.js';
 import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
+import { taskShowOperation } from '../../../../../core/src/tasks/show.js';
+import { updateTask } from '../../../../../core/src/tasks/update.js';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
 import { SessionHandler } from '../../../dispatch/domains/session.js';
 import { cliOutput } from '../../renderers/index.js';
@@ -137,6 +140,135 @@ const queueText =
   '#3366 at cd5598b4 (delta SAFE, T4534 AC1 pending), #3373 (fix eb7ce374 held unpushed), #3374 (CI rerun owed).';
 const constraints = 'Keep the release paused until the owner confirms. No deploy.';
 const withQueue = `${immediate} Queue after it: ${queueText} Holds: ${constraints}`;
+
+async function seedLegacyDirection(savedNextAction: string) {
+  const note = JSON.stringify({
+    leadHandoff: {
+      ...handoff.data,
+      sourceTaskIds: ['T001', 'T002'],
+      receiptId: 'Ref-0001',
+      revisionSha: 'a3'.repeat(20),
+      savedNextAction,
+    },
+  });
+  await seedTasks(env.accessor, [
+    { id: 'T001', title: 'Continuation', notes: [note, 'Later progress'] },
+  ]);
+  return note;
+}
+
+it.each([
+  'reader',
+  'CLI',
+  'MCP',
+])('T15816 hides confirmation from a live lead observer on the %s board', async (surface) => {
+  const text = 'Review #431.';
+  await seedLegacyDirection(text);
+  const mbx = await import('../../../../../core/src/orchestrate/agentmbx.js');
+  vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+    missing: false,
+    exitCode: 0,
+    stderr: '',
+    stdout: JSON.stringify({
+      key: 'handoff-note-project',
+      state: 'live',
+      epoch: 1,
+      evidence: null,
+      head: {
+        agent: 'lead',
+        host: 'box',
+        exp: '2099-01-01T00:00:00Z',
+        kind: 'owner',
+        authority: 'owner',
+      },
+      liveness: {
+        state: 'active',
+        authoritative: true,
+        scope: 'native',
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { session_id: 'incumbent-session' },
+      },
+    }),
+  }));
+  const board =
+    surface === 'reader'
+      ? await readResumeLead(env.tempDir)
+      : surface === 'CLI'
+        ? await cli(sessionCommand, 'board', '--lead', '--mbx')
+        : await viaMcp('lead', true, false);
+  expect(board).toMatchObject({
+    incumbent: { state: 'live' },
+    leadTransfer: { authorized: false },
+    status: 'unconfirmed',
+    ambiguousDirection: { text, boundPr: 317, namedPrs: [431] },
+  });
+  expect(board).not.toHaveProperty('ambiguousDirection.confirmCommand');
+  expect(JSON.stringify(board)).not.toContain('--confirm-direction');
+  if (surface === 'reader') {
+    const { TERMINAL_KEY_SOURCES } = await import(
+      '../../../../../core/src/sessions/terminal-identity.js'
+    );
+    for (const { kind, envVar } of TERMINAL_KEY_SOURCES)
+      if (kind === 'provider') vi.stubEnv(envVar, undefined);
+    vi.stubEnv('CODEX_THREAD_ID', 'incumbent-session');
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    vi.stubEnv('CLEO_AGENT_ID', 'lead');
+    expect((await readResumeLead(env.tempDir)).ambiguousDirection?.confirmCommand).toContain(
+      '--confirm-direction',
+    );
+  }
+});
+
+it('T15816 pages a 9 KB legacy direction on both boards and both resume surfaces', async () => {
+  const text = 'Review #431. ' + 'Δ'.repeat(4500);
+  const note = await seedLegacyDirection(text);
+  const read = 'cleo show T001 --recent-notes 1 --before-note 1 --field /data/task/notePage';
+  const current = (await view()) as ResumeLeadView;
+  for (const result of [
+    current,
+    await lead(),
+    await viaMcp('lead', false, false),
+    await viaMcp('resume', false, false),
+  ]) {
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+    expect(result).toMatchObject({
+      status: 'unconfirmed',
+      ambiguousDirection: {
+        text: expect.stringMatching(/^Review #431\. Δ+…$/u),
+        clipped: true,
+        read,
+        boundPr: 317,
+        namedPrs: [431],
+      },
+    });
+    expect(result).not.toHaveProperty('savedNextAction');
+    expect(result).not.toHaveProperty('handoff.data');
+    expect(JSON.stringify(result)).not.toContain(text);
+  }
+  expect(current.budget.bytes).toBeLessThanOrEqual(current.budget.limitBytes);
+  expect(
+    await taskShowOperation(env.tempDir, { taskId: 'T001', recentNotes: 1, beforeNote: 1 }),
+  ).toMatchObject({
+    data: { task: { notePage: { items: [note] } } },
+  });
+  await expect(
+    updateTask(
+      { taskId: 'T001', checkpointPr: 317, confirmDirection: hash('sha256', note, 'hex') },
+      env.tempDir,
+    ),
+  ).rejects.toMatchObject({
+    codeName: 'E_CHECKPOINT_TOO_LARGE',
+    fix: expect.stringContaining(read),
+  });
+});
+
+async function viaMcp(mode: 'lead' | 'resume', mbx = false, prs = true) {
+  const gateway = createGatewayHandler({ handlers: new Map([['session', new SessionHandler()]]) });
+  const reply = await callTool(gateway, 'cleo_session_board', { [mode]: true, mbx, prs });
+  return JSON.parse(reply.content[0]!.text).data;
+}
 
 it('T15816 separates the action, ordered queue and constraints before validating and binding the note', async () => {
   await linkTaskPr(
@@ -271,15 +403,6 @@ it.each([
     pullRequests: { totalCount: heads.length, pageInfo: { hasNextPage: false }, nodes: heads },
   };
   vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify({ data: { repository } }));
-  const gateway = createGatewayHandler({ handlers: new Map([['session', new SessionHandler()]]) });
-  const viaMcp = async (mode: 'lead' | 'resume') => {
-    const reply = await callTool(gateway, 'cleo_session_board', {
-      [mode]: true,
-      mbx: false,
-      prs: true,
-    });
-    return JSON.parse(reply.content[0]!.text).data;
-  };
   const checked = await readLeadHandoff(
     'T001',
     new Map([
