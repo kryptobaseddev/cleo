@@ -253,7 +253,7 @@ export type QueryTasksShowData = {
          */
         recentNotes?: number;
         /**
-         * With recentNotes, pass notePage.nextBeforeNote to read the preceding page.
+         * With recentNotes, use notePage.nextBeforeNote for older notes. For later updates, follow notePage.newer.params until absent.
          */
         beforeNote?: number;
     };
@@ -321,6 +321,17 @@ export type QueryTasksShowResponses = {
                     items: Array<string>;
                     total: number;
                     nextBeforeNote: number | null;
+                    /**
+                     * Later notes and the next tasks.show read in storage order.
+                     */
+                    newer?: {
+                        count: number;
+                        params: {
+                            taskId: string;
+                            recentNotes: number;
+                            beforeNote: number;
+                        };
+                    };
                 };
                 labels?: Array<unknown>;
                 /**

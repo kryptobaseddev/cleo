@@ -25,7 +25,12 @@ it('accepts a release page on the shared worker board and refuses to replay it o
       success: false,
       error: { code: 'E_VALIDATION' },
     });
-    for (const cursor of ['releases.0.' + digest, 'releases.10.short', 'releases.-1.' + digest]) {
+    for (const cursor of [
+      'releases.0.' + digest,
+      'releases.10.short',
+      'releases.-1.' + digest,
+      'ack-retries.short',
+    ]) {
       expect(await board.query('board', { workers: true, cursor })).toMatchObject({
         success: false,
         error: { code: 'E_VALIDATION' },
@@ -38,7 +43,13 @@ it('accepts a release page on the shared worker board and refuses to replay it o
       success: false,
       error: { code: 'E_CURSOR_STALE' },
     });
-    expect(probe).toHaveBeenCalledTimes(1);
+    expect(
+      await board.query('board', { workers: true, cursor: 'ack-retries.' + digest }),
+    ).toMatchObject({
+      success: false,
+      error: { code: 'E_CURSOR_STALE' },
+    });
+    expect(probe).toHaveBeenCalledTimes(2);
   } finally {
     probe.mockRestore();
   }

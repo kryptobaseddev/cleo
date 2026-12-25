@@ -324,7 +324,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'beforeNote',
         type: 'number',
         required: false,
-        description: 'With recentNotes, pass notePage.nextBeforeNote to read the preceding page.',
+        description:
+          'With recentNotes, use notePage.nextBeforeNote for older notes. For later updates, follow notePage.newer.params until absent.',
         cli: { flag: 'before-note' },
       },
     ] satisfies ParamDef[],
