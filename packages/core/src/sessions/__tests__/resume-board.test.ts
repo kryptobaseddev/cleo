@@ -5011,6 +5011,43 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15799 separates legacy version and path context from a local PR action', async () => {
+      queue(pr);
+      const action = 'Review PR #430.';
+      for (const context of ['Watch v1/example.', 'Watch v1.', '5 open items on T4009.']) {
+        continuation({ savedNextAction: context + ' ' + action });
+        expect((await read()).handoff).toMatchObject({
+          success: true,
+          data: { ...saved, savedNextAction: action, historicalContext: context },
+        });
+      }
+      continuation({ savedNextAction: action });
+      expect((await read()).handoff).toEqual({
+        success: true,
+        data: { ...saved, savedNextAction: action },
+      });
+      for (const text of [
+        'Review PR #431.',
+        'Watch v1/example. Review PR #431.',
+        'Watch v1/example. Review PR #430. Merge #431.',
+        'Watch v1/example. Review PR #430. gh pr merge 431',
+        'Watch v1/example. Review PR #430. Recheck 431.',
+        'Watch v1/example. Review PR #430. 431.',
+        'Watch v1/example. Review PR #430. PR 431.',
+        'Watch v1/example. Review PR #430. GH_REPO=other/repo',
+        'Watch v1/example. Review PR #430. Use other/repo.',
+        'Do not proceed on v1/example. Merge #430.',
+        'STOP: keep v1/example offline. Merge #430.',
+        'Watch v1/example. Review PR #430. See pull/431.',
+        'Watch v1/example. Review PR #430. See https://github.com/other/repo/pull/431.',
+        'Watch v1/example. Review other/repo PR #430.',
+        'Watch v1/example. Review PR #430 and 431.',
+      ]) {
+        continuation({ savedNextAction: text });
+        expect((await refused()).roots[0]?.note).toContain(text);
+      }
+    });
+
     it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
       const action = 'Review PR #430 at 320 and 390 pixels per T4009';
       continuation({ savedNextAction: action });
