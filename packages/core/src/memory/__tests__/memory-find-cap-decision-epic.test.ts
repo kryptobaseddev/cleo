@@ -125,13 +125,15 @@ describe('memory find caps a broad term (T14930)', () => {
   });
 });
 
-it('keeps the same recovery lesson and ranking prefix across small limits (T15733)', async () => {
+it.each([
+  25, 50, 300,
+])('keeps the same recovery lesson and ranking prefix behind %i short hits (T15733 T15737)', async (count) => {
   const { getBrainAccessor } = await import('../../store/memory-accessor.js');
   const accessor = await getBrainAccessor(env.tempDir);
   const query = 'Axiom lead recovery';
   // Short, repeated body matches outscore the longer lesson in full-text
   // search. Only the lesson has the exact phrase in its title.
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < count; i++) {
     await accessor.addObservation({
       id: 'O-older' + i,
       type: 'discovery',
