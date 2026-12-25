@@ -9,6 +9,7 @@
  * @task T15648
  */
 
+import { randomUUID } from 'node:crypto';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { SessionEndMailbox } from '@cleocode/contracts/operations/session.js';
 import type { Session } from '@cleocode/contracts/session.js';
@@ -278,6 +279,7 @@ export async function releaseSessionMailbox(
       }
     }
     claim.proof = proof;
+    if (proof.callerRequestId) claim.receiptId = randomUUID();
   }
   if (claims.length > pending.length) await save(claims);
   for (const [index, claim] of claims.entries()) {
@@ -288,6 +290,7 @@ export async function releaseSessionMailbox(
       // @sync-invariant none:local-only unresolved legacy claims cannot borrow today's lease
       throw unprovable(claim, 'the saved claim has no original generation and seat epoch');
     }
+    let requestId = proof.callerRequestId ? claim.receiptId : undefined;
     if (!claim.receipt && pending.includes(claim)) {
       const found = claim.receiptId
         ? await client.releaseReceipt(claim.receiptId, { cli, session: id }, name, proof)
@@ -310,6 +313,19 @@ export async function releaseSessionMailbox(
         // A lost response (or a crash before saving the id) leaves the
         // original request in doubt even when the same holder is visible.
         const settled = found?.ok && (found.value === 'refused' || found.value === 'missing');
+        // Reuse the exact ID after a miss, even if a delayed first send races this one.
+        // Only a definitive refusal allows a new request against the same lease.
+        if (
+          ours &&
+          !claim.absent &&
+          found?.ok &&
+          found.value === 'refused' &&
+          proof.callerRequestId
+        ) {
+          requestId = randomUUID();
+          claims[index] = { name, cli, session: id, proof, receiptId: requestId };
+          await save(claims);
+        }
         if (!ours || claim.absent || !settled) {
           if (!ours && !claim.absent) {
             claims[index] = { ...claim, absent: true };
@@ -340,6 +356,7 @@ export async function releaseSessionMailbox(
         name,
         proof.seatEpoch,
         proof.generation,
+        requestId,
       );
       claims[index] = released.ok
         ? { name, cli, session: id, proof, receipt: true }
@@ -349,7 +366,9 @@ export async function releaseSessionMailbox(
             session: id,
             proof,
             refused: released.warning,
-            ...(released.receiptId && { receiptId: released.receiptId }),
+            ...(requestId
+              ? { receiptId: requestId }
+              : released.receiptId && { receiptId: released.receiptId }),
           };
       await save(claims);
       // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
