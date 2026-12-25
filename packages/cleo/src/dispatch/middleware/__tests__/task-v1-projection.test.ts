@@ -48,4 +48,14 @@ describe('task/v1 dispatch middleware', () => {
     await middleware(req, async () => response(req));
     expect(emit).not.toHaveBeenCalled();
   });
+
+  it('skips loading the runtime emitter for plain tasks.update notes (T15739)', async () => {
+    const middleware = createTaskV1Projection();
+    const req: DispatchRequest = {
+      ...request('update'),
+      params: { taskId: 'T100', notes: 'plain progress note' },
+    };
+    const res = response(req);
+    expect(await middleware(req, async () => res)).toBe(res);
+  });
 });

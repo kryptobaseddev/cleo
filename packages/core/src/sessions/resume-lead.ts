@@ -23,6 +23,9 @@ import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
+import { isHandoffNote, isHandoffValue, noteValue } from './handoff-note.js';
+
+export { isHandoffNote };
 
 const receipt = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
 const revision = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
@@ -64,17 +67,6 @@ const queueNote = z.object({
   openPRs: z.array(z.object({ number, head: revision, receiptId: receipt.optional() })),
 });
 
-// Only whole JSON notes, optionally prefixed by the stamp from tasks.update.
-// Never extract fields from prose, a preview, a previous note or model output.
-function noteValue(note?: string): unknown {
-  if (!note) return null;
-  try {
-    return JSON.parse(note.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, ''));
-  } catch {
-    return null;
-  }
-}
-
 /** Parse a complete typed lead checkpoint note without reading or changing project state. */
 export function parseLeadCheckpointNote(note: string) {
   const parsed = continuationNote.safeParse(noteValue(note));
@@ -111,16 +103,6 @@ export function newestLeadHandoff(taskId: string, notes: readonly unknown[]) {
     }
   }
   return null;
-}
-
-/** A whole JSON value with the wrapper's key, whether or not its contents are valid. */
-function isHandoffValue(value: unknown): value is { leadHandoff: unknown } {
-  return !!value && typeof value === 'object' && 'leadHandoff' in value;
-}
-
-/** Whether a note is written as a handoff or a retirement, valid or not (T15639). */
-export function isHandoffNote(note: string): boolean {
-  return isHandoffValue(noteValue(note));
 }
 
 // Preserve the exact PR digest format. The task variant separates its evidence by kind.

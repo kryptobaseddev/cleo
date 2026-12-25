@@ -27,6 +27,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
+import { isHandoffNote } from '../sessions/handoff-note.js';
 import type { PreparedLeadCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -446,12 +447,22 @@ export async function updateTask(
   // Only an explicit flag replaces or retires a saved lead handoff (T15639).
   let handoff: UpdateTaskResult['handoff'];
   const history = task.notes ?? [];
+  if (!checkpoint && !options.retireHandoff && notes.some(isHandoffNote)) {
+    // @sync-invariant none:input-shape A plain note never replaces or retires a handoff.
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      'A plain note cannot save or retire a lead handoff.',
+      {
+        fix: 'Use --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff to retire it.',
+      },
+    );
+  }
   if (
     checkpoint ||
     options.retireHandoff ||
-    (notes.length > 0 && [...history, ...notes].some((note) => note.includes('"leadHandoff"')))
+    (notes.length > 0 && history.some((note) => note.includes('"leadHandoff"')))
   ) {
-    const { isHandoffNote, newestLeadHandoff } = await import('../sessions/resume-lead.js');
+    const { newestLeadHandoff } = await import('../sessions/resume-lead.js');
     const saved = newestLeadHandoff(options.taskId, history);
     if (options.retireHandoff) {
       if (checkpoint || !saved) {
@@ -480,15 +491,6 @@ export async function updateTask(
       handoff = 'retired';
     } else if (checkpoint) {
       handoff = saved ? 'replaced' : 'saved';
-    } else if (notes.some(isHandoffNote)) {
-      // @sync-invariant none:input-shape A plain note never replaces or retires a handoff.
-      throw new CleoError(
-        ExitCode.VALIDATION_ERROR,
-        'A plain note cannot save or retire a lead handoff.',
-        {
-          fix: 'Use --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff to retire it.',
-        },
-      );
     } else if (saved) handoff = 'kept';
   }
 
