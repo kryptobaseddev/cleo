@@ -350,8 +350,12 @@ describe.skipIf(!HAS_BUNDLE)('mutation exit and persistence contract (T12258)', 
         'global',
         '--name',
         'Isolated CLI test',
+        '--field',
+        '/data/id',
       ]);
       expect(started.status, started.stderr || started.stdout).toBe(0);
+      // A node host identifies no agent: each later call names its session (T15876).
+      childEnv['CLEO_SESSION_ID'] = started.stdout.trim();
       const saga = runCli([
         'saga',
         'create',

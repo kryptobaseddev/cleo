@@ -29,7 +29,8 @@ import { trackBackgroundOp } from '../store/background-ops.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
-  bindCallingTerminal,
+  bindStartedSession,
+  checkSessionSelection,
   findSessionStartConflicts,
   getSession,
   requireOwnedSessionForEnd,
@@ -143,49 +144,100 @@ export async function startSession(
 ): Promise<Session> {
   const accessor = await getTaskAccessor(projectRoot);
   const scope = parseScope(params.scope?.trim() ? params.scope.trim() : 'global');
-  // T14453: only the active rows — the guard needs nothing else.
-  const sessions = await accessor.loadSessions({ status: 'active' });
+  // T15876: one transaction from the guard to the binding, as `sessionStart` in engine-ops does.
+  const { session, supersededFrom, supersededClaims } = await accessor.transaction(async () => {
+    // T14453: only the active rows — the guard needs nothing else.
+    const sessions = await accessor.loadSessions({ status: 'active' });
 
-  // Start guard (T12530). A session this terminal already OWNS blocks in ANY
-  // scope: starting another would move the terminal's binding and orphan it.
-  // Scope narrows only which UNOWNED sessions block — a same-scope session no
-  // binding names may be the caller's own. A session another terminal owns
-  // never blocks.
-  const active = sessions.filter((s: Session) => s.status === 'active');
-  let { held, blocking } = await findSessionStartConflicts(active, projectRoot);
-  // T14996: the terminal's implicit session, run by no other live process, is
-  // replaced; its tasks move to the new session below, audited.
-  let supersededClaims: string[] = [];
-  let supersededFrom: string | null = null;
-  if (held) {
-    const recovery = await import('./orphan-recovery.js');
-    if (await recovery.isSupersedableImplicit(projectRoot, held.session)) {
-      const implicitId = held.session.id;
-      supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicitId);
-      supersededFrom = implicitId;
-      blocking = blocking.filter((s) => s.id !== implicitId);
-      held = null;
+    // Start guard (T12530). A session this terminal already OWNS blocks in ANY
+    // scope: starting another would move the terminal's binding and orphan it.
+    // Scope narrows only which UNOWNED sessions block — a same-scope session no
+    // binding names may be the caller's own. A session another terminal owns
+    // never blocks.
+    const active = sessions.filter((s: Session) => s.status === 'active');
+    let { held, blocking } = await findSessionStartConflicts(active, projectRoot);
+    // T14996: the terminal's implicit session, run by no other live process, is
+    // replaced; its tasks move to the new session below, audited.
+    let supersededClaims: string[] = [];
+    let supersededFrom: string | null = null;
+    if (held) {
+      const recovery = await import('./orphan-recovery.js');
+      if (await recovery.isSupersedableImplicit(projectRoot, held.session)) {
+        const implicitId = held.session.id;
+        supersededClaims = await recovery.supersedeImplicitSession(projectRoot, implicitId);
+        supersededFrom = implicitId;
+        blocking = blocking.filter((s) => s.id !== implicitId);
+        held = null;
+      }
     }
-  }
-  const blocker =
-    held?.session ??
-    blocking.find((s) => s.scope.type === scope.type && s.scope.epicId === scope.epicId);
-  if (blocker) {
-    const message = held
-      ? `This terminal already has an active session (${blocker.id}, scope ` +
-        `${blocker.scope.type === 'epic' ? `epic:${blocker.scope.epicId}` : 'global'}); ` +
-        `a second session started here would take over its binding`
-      : `Active session already exists for scope ${params.scope}: ${blocker.id}`;
-    throw new CleoError(ExitCode.SCOPE_CONFLICT, message, {
-      fix: held
-        ? `Continue in ${blocker.id}, or end it first with 'cleo session end'`
-        : `Resume with 'cleo session resume ${blocker.id}' if it is yours`,
-      alternatives: held
-        ? [{ action: 'End your session', command: 'cleo session end' }]
-        : [{ action: 'Resume existing', command: `cleo session resume ${blocker.id}` }],
-    });
-  }
+    const blocker =
+      held?.session ??
+      blocking.find((s) => s.scope.type === scope.type && s.scope.epicId === scope.epicId);
+    if (blocker) {
+      const message = held
+        ? `This terminal already has an active session (${blocker.id}, scope ` +
+          `${blocker.scope.type === 'epic' ? `epic:${blocker.scope.epicId}` : 'global'}); ` +
+          `a second session started here would take over its binding`
+        : `Active session already exists for scope ${params.scope}: ${blocker.id}`;
+      throw new CleoError(ExitCode.SCOPE_CONFLICT, message, {
+        fix: held
+          ? `Continue in ${blocker.id}, or end it first with 'cleo session end'`
+          : `Resume with 'cleo session resume ${blocker.id}' if it is yours`,
+        alternatives: held
+          ? [{ action: 'End your session', command: 'cleo session end' }]
+          : [{ action: 'Resume existing', command: `cleo session resume ${blocker.id}` }],
+      });
+    }
 
+    // Fork-tree PARENT session edge (T11639 · T11629): the supervisor stamps
+    // CLEO_PARENT_SESSION_ID on every worker it spawns (PR #996). Capture it at
+    // start so the session row records the orchestrator→worker spawn edge.
+    // Without one, a session inside another's harness records that owner (T15649).
+    const id = generateSessionId();
+    const parentSessionId =
+      resolveParentSessionIdFromEnv() ??
+      (await resolveHarnessParent(id, projectRoot)).parentSessionId;
+
+    const session: Session = {
+      id,
+      name: params.name ?? `session-${Date.now()}`,
+      status: 'active',
+      scope,
+      taskWork: {
+        taskId: params.startTask ?? null,
+        setAt: params.startTask ? new Date().toISOString() : null,
+      },
+      startedAt: new Date().toISOString(),
+      notes: [],
+      tasksCompleted: [],
+      tasksCreated: [],
+      parentSessionId,
+    };
+
+    // If grade mode enabled, mark the session; the env vars for audit middleware follow its commit
+    if (params.grade) {
+      session.notes = ['[grade-mode:enabled]', ...(session.notes ?? [])];
+    }
+
+    await accessor.upsertSingleSession(session);
+    // T12501: a fresh per-session focus key, so the start task is the session's
+    // focus under THE focus-key rule (as `sessionStart` in engine-ops does) —
+    // readers never take it from `taskWork`, and the session never adopts the
+    // legacy global focus.
+    await writeFocusState(accessor, session.id, {
+      currentTask: params.startTask ?? null,
+      currentPhase: null,
+      blockedUntil: null,
+      sessionNote: null,
+      sessionNotes: [],
+      nextAction: null,
+      primarySession: session.id,
+    });
+    // T12500: the terminal that starts a session is bound to it, so the SDK's
+    // `sessions.end()` from this terminal resolves THIS session.
+    await bindStartedSession(session.id, projectRoot, null);
+    return { session, supersededFrom, supersededClaims };
+  });
   // Auto-detect runtime provider for session tracking (T5240)
   let detectedProviderId: string | null = null;
   try {
@@ -196,56 +248,11 @@ export async function startSession(
     // Provider detection is best-effort
   }
 
-  // Fork-tree PARENT session edge (T11639 · T11629): the supervisor stamps
-  // CLEO_PARENT_SESSION_ID on every worker it spawns (PR #996). Capture it at
-  // start so the session row records the orchestrator→worker spawn edge.
-  // Without one, a session inside another's harness records that owner (T15649).
-  const id = generateSessionId();
-  const parentSessionId =
-    resolveParentSessionIdFromEnv() ??
-    (await resolveHarnessParent(id, projectRoot)).parentSessionId;
-
-  const session: Session = {
-    id,
-    name: params.name ?? `session-${Date.now()}`,
-    status: 'active',
-    scope,
-    taskWork: {
-      taskId: params.startTask ?? null,
-      setAt: params.startTask ? new Date().toISOString() : null,
-    },
-    startedAt: new Date().toISOString(),
-    notes: [],
-    tasksCompleted: [],
-    tasksCreated: [],
-    parentSessionId,
-  };
-
-  // If grade mode enabled, mark session and set env vars for audit middleware
   if (params.grade) {
-    session.notes = ['[grade-mode:enabled]', ...(session.notes ?? [])];
     process.env.CLEO_SESSION_GRADE = 'true';
     process.env.CLEO_SESSION_ID = session.id;
     process.env.CLEO_SESSION_GRADE_ID = session.id;
   }
-
-  await accessor.upsertSingleSession(session);
-  // T12501: a fresh per-session focus key, so the start task is the session's
-  // focus under THE focus-key rule (as `sessionStart` in engine-ops does) —
-  // readers never take it from `taskWork`, and the session never adopts the
-  // legacy global focus.
-  await writeFocusState(accessor, session.id, {
-    currentTask: params.startTask ?? null,
-    currentPhase: null,
-    blockedUntil: null,
-    sessionNote: null,
-    sessionNotes: [],
-    nextAction: null,
-    primarySession: session.id,
-  });
-  // T12500: the terminal that starts a session is bound to it, so the SDK's
-  // `sessions.end()` from this terminal resolves THIS session.
-  await bindCallingTerminal(session.id, projectRoot);
   if (supersededFrom && supersededClaims.length > 0) {
     const { reclaimTasks } = await import('./orphan-recovery.js');
     await reclaimTasks(
@@ -367,6 +374,7 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
   let session: Session | undefined;
   if (params.sessionId) {
     session = (await loadById(params.sessionId)).find((s: Session) => s.id === params.sessionId);
+    if (session) await checkSessionSelection(session, projectRoot, 'end');
   } else {
     // Adopters (an agent in a human's tab session) may not end it implicitly.
     const bound = await requireOwnedSessionForEnd(projectRoot);
@@ -549,26 +557,8 @@ export async function sessionStatus(
       ? getSession(params.sessionId, projectRoot)
       : null;
   }
-  // T12500: the caller's BOUND session first. Only when unbound does this fall
-  // back to the newest active row — acceptable here because every caller is
-  // read-only (SDK `sessions.status()`, `status`) or an existence check
-  // (session enforcement: "is ANY session active?"). Mutations never use it.
   const bound = (await resolveBoundSession(projectRoot))?.session;
-  if (bound?.status === 'active') return bound;
-  // T14853: only the active rows. This runs on EVERY mutation through session
-  // enforcement; the old whole-table read pulled every ended session's
-  // debrief/handoff JSON (780 MB on one store) and aborted `cleo add` with a
-  // V8 OOM (exit 134) before it could report its validation error.
-  const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions({ status: 'active' });
-  const active = sessions
-    .filter((s: Session) => s.status === 'active')
-    // get-active-session-allowed: read-only / existence fallback for an UNBOUND caller (see above)
-    .sort(
-      (a: Session, b: Session) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
-    )[0];
-
-  return active ?? null;
+  return bound?.status === 'active' ? bound : null;
 }
 
 /**
@@ -591,6 +581,7 @@ export async function resumeSession(
     });
   }
 
+  await checkSessionSelection(session, projectRoot, 'resume');
   if (session.status === 'active' || session.status === 'orphaned' || session.status === 'ended') {
     const { resumeAsHolder } = await import('./role-guard.js');
     await resumeAsHolder(projectRoot, accessor, session.id, async () => {

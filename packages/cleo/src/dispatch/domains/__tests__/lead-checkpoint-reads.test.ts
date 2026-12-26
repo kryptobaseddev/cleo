@@ -209,10 +209,13 @@ describe('printed lead commands, through the built CLI (T15649)', () => {
   }, 300_000);
 
   it('prints the recovery of a taken agent name, and its commands work', () => {
-    const start = (harness: string) =>
-      run(['session', 'start', '--agent', 'the-lead'], { CLAUDE_CODE_SESSION_ID: harness });
-    const first = (start('harness-1').envelope.data as Session).id;
-    const { status, envelope } = start('harness-2');
+    // Keep ps from attributing the two simulated conversations to the host test runner's harness.
+    const owner = { PATH: root, CLAUDE_CODE_SESSION_ID: 'harness-1' };
+    const other = { PATH: root, CLAUDE_CODE_SESSION_ID: 'harness-2' };
+    const start = (env: Record<string, string>) =>
+      run(['session', 'start', '--agent', 'the-lead'], env);
+    const first = (start(owner).envelope.data as Session).id;
+    const { status, envelope } = start(other);
     expect(status).not.toBe(0);
     expect(envelope).toMatchObject({ success: false, error: { codeName: 'E_SESSION_CONFLICT' } });
     const fix = envelope.error?.fix ?? '';
@@ -224,7 +227,13 @@ describe('printed lead commands, through the built CLI (T15649)', () => {
       `cleo session end --session ${first}`,
       'cleo session start --agent the-lead',
     ]);
-    for (const command of commands.slice(1))
-      expect(runPrinted(command, { CLAUDE_CODE_SESSION_ID: 'harness-2' }).status, command).toBe(0);
+    for (const command of commands.slice(0, 2)) {
+      expect(runPrinted(command, other).envelope, command).toMatchObject({
+        success: false,
+        error: { codeName: 'E_SESSION_UNBOUND' },
+      });
+      expect(runPrinted(command, owner).status, command).toBe(0);
+    }
+    expect(runPrinted(commands[2]!, other).status).toBe(0);
   }, 300_000);
 });

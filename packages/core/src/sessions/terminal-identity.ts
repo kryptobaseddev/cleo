@@ -668,8 +668,27 @@ const HARNESS_HINTS_FILE = 'harness-anchor-hints.json';
 /** Slack for the boot-time estimate (`os.uptime()` against the wall clock). */
 const BOOT_SLACK_MS = 5000;
 
+/** The agent name on a qualified provider or process key. */
+export function callerAgent(
+  keys: readonly Pick<TerminalKey, 'key' | 'kind'>[],
+): string | undefined {
+  const agent = keys.find((k) => k.kind === 'agent');
+  const harness = keys.find((k) => k.kind === 'harness');
+  return agent?.key.match(/\|agent:([^|]+)$/)?.[1] ?? harness?.key.match(/#agent=([^|]+)/)?.[1];
+}
+
+/** Conversation recorded directly, on a qualified agent key, or under its harness process. */
+export function conversationKey(keys: readonly Pick<TerminalKey, 'key'>[]): string | undefined {
+  for (const { key } of keys) {
+    const match = /(?:^|\|)(env:([A-Z0-9_]+)=[^|]+)/.exec(key);
+    if (match && TERMINAL_KEY_SOURCES.some((s) => s.kind === 'provider' && s.envVar === match[2]))
+      return match[1];
+  }
+  return undefined;
+}
+
 /** Hash of a provider key; the file never stores the key itself. */
-function hintId(providerKey: string): string {
+export function hintId(providerKey: string): string {
   return createHash('sha256').update(providerKey).digest('hex').slice(0, 32);
 }
 

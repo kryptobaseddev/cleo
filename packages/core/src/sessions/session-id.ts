@@ -150,6 +150,31 @@ export function resolveSessionIdFromEnv(
   return null;
 }
 
+/** The env session id the current CLI caller was refused, or `null`. */
+let refusedEnvSessionId: string | null = null;
+
+/**
+ * Record whether the CLI caller resolved to a session (T15876), so an envelope never names
+ * a `CLEO_SESSION_ID` the caller was refused. Each CLI dispatch overwrites the last one.
+ *
+ * @param sessionId - The session the caller resolved to, or `null`.
+ * @task T15876
+ */
+export function noteCallerSession(sessionId: string | null): void {
+  refusedEnvSessionId = sessionId ? null : resolveSessionIdFromEnv();
+}
+
+/**
+ * {@link resolveSessionIdFromEnv}, without an id {@link noteCallerSession} recorded as refused.
+ *
+ * @returns The session id to report for the caller, or `null`.
+ * @task T15876
+ */
+export function reportedSessionIdFromEnv(): string | null {
+  const id = resolveSessionIdFromEnv();
+  return id === refusedEnvSessionId ? null : id;
+}
+
 /**
  * Resolve the active agent identity handle from the environment (T11343).
  *

@@ -564,7 +564,8 @@ fn text_may_trigger_ask_enforce(text: &str) -> bool {
 /// Detect the live ancestor anchor without spawning `/bin/ps` on macOS
 /// (uses `proc_pidinfo` + `sysctl(KERN_PROCARGS2)` in ~0.02 ms), delegating
 /// to `cleo_store::session::detect_live_ancestor_anchor` on Linux/Windows.
-fn detect_fast_ancestor_anchor() -> AncestorKind {
+/// `any_harness` as in `cleo_store::session::classify_ancestor_anchor`.
+fn detect_fast_ancestor_anchor(any_harness: bool) -> AncestorKind {
     #[cfg(target_os = "macos")]
     {
         let ppid = std::os::unix::process::parent_id();
@@ -573,11 +574,16 @@ fn detect_fast_ancestor_anchor() -> AncestorKind {
             .split_whitespace()
             .filter_map(|pid| pid.parse().ok())
             .collect();
-        cleo_store::session::classify_ancestor_anchor(ppid, &launcher_pids, &read_macos_process_row)
+        cleo_store::session::classify_ancestor_anchor(
+            ppid,
+            &launcher_pids,
+            any_harness,
+            &read_macos_process_row,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        cleo_store::session::detect_live_ancestor_anchor()
+        cleo_store::session::detect_live_ancestor_anchor(any_harness)
     }
 }
 
@@ -785,6 +791,20 @@ fn has_any_session_or_terminal_env() -> bool {
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 
+/// Answer the resolver from the anchor probed before opening the store. That probe
+/// ran with `any_harness == false`; the other mode reads the chain differently, so
+/// it always probes again (T15876).
+fn reuse_anchor(
+    probed: Option<AncestorKind>,
+    any_harness: bool,
+    probe: impl Fn(bool) -> AncestorKind,
+) -> AncestorKind {
+    match probed {
+        Some(kind) if !any_harness => kind,
+        _ => probe(any_harness),
+    }
+}
+
 /// Decide whether a detached `--refresh-lead-checkpoint` child is needed,
 /// avoiding both SQLite opens and Node startup on non-lead / unbound Stops.
 fn should_refresh_lead_checkpoint(
@@ -808,7 +828,7 @@ fn should_refresh_lead_checkpoint(
     let ancestor = if has_env || root.join(".git").is_file() {
         None
     } else {
-        let kind = detect_fast_ancestor_anchor();
+        let kind = detect_fast_ancestor_anchor(false);
         if kind == AncestorKind::None {
             return false;
         }
@@ -823,7 +843,7 @@ fn should_refresh_lead_checkpoint(
     let now = std::time::SystemTime::now();
     let now_iso = utc_rfc3339_millis(now);
     let caller_wt = resolve_project_paths().and_then(|p| p.caller_worktree_root);
-    let detect = || ancestor.unwrap_or_else(detect_fast_ancestor_anchor);
+    let detect = |any| reuse_anchor(ancestor, any, detect_fast_ancestor_anchor);
     has_bound_active_session_candidate_with_ancestor(
         store.connection(),
         now,
@@ -873,8 +893,10 @@ fn spawn_detached_lead_checkpoint_refresh(bin_dir: &Path, provider: StopProvider
 mod tests {
     use super::{
         StopProvider, TranscriptScan, inspect_stop_workspace, normalize_dir_for_compare,
-        parse_native_stop_args, scan_transcript_last_assistant_text, text_may_trigger_ask_enforce,
+        parse_native_stop_args, reuse_anchor, scan_transcript_last_assistant_text,
+        text_may_trigger_ask_enforce,
     };
+    use cleo_store::session::{AncestorKind, ProcessRow, classify_ancestor_anchor};
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -942,6 +964,39 @@ mod tests {
                 "kimi"
             ])),
             None
+        );
+    }
+
+    #[test]
+    fn an_anchor_probed_in_one_mode_never_answers_the_other() {
+        // An interactive shell below Codex: the shell anchors a caller without a
+        // provider key, while a caller with one is under a harness.
+        let row = |ppid, command: &str| {
+            Some(ProcessRow {
+                ppid,
+                command: command.to_owned(),
+                args: Some(command.to_owned()),
+            })
+        };
+        let probe = |any_harness| {
+            classify_ancestor_anchor(20, &[], any_harness, &|pid| match pid {
+                20 => row(30, "zsh"),
+                30 => row(1, "codex"),
+                _ => None,
+            })
+        };
+        let probed = Some(probe(false));
+        assert_eq!(probed, Some(AncestorKind::Shell));
+        for cached in [probed, None] {
+            for _ in 0..2 {
+                assert_eq!(reuse_anchor(cached, false, probe), AncestorKind::Shell);
+                assert_eq!(reuse_anchor(cached, true, probe), AncestorKind::Harness);
+            }
+        }
+        // The probe that was made is reused, not repeated.
+        assert_eq!(
+            reuse_anchor(probed, false, |_| unreachable!("probed again")),
+            AncestorKind::Shell
         );
     }
 

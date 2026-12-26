@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.64.0
+  version: 2.65.0
   tier: core
   install: harness
   covers:
@@ -129,9 +129,9 @@ Use `cleo session end --next-action "Check the queue" --next-action "Report the 
 
 `cleo session start` binds the calling agent process (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, …), pane (`TMUX_PANE`, …), tab (`TERM_SESSION_ID`, …), CI job (`GITHUB_RUN_ID`+`GITHUB_RUN_ATTEMPT`+`GITHUB_JOB`, `CI_JOB_ID`) or ssh login tty (`SSH_TTY`+`SSH_CONNECTION`).
 With no provider key it also walks the process tree (T12864): a known single-agent harness (Kimi, aider, amp, cursor-agent, … — past its per-call `bash -c` shells) or an interactive / script shell becomes the identity, so `session start` then `cleo start` in separate `bash -c` calls share one session; a harness below a human's tab / pane, an ssh login or a CI job gets its own, more specific key, so it must run `cleo session start` itself.
-Any other host (a node / python orchestrator, an IDE extension host, a daemon, anything under pid 1) identifies nobody and keeps the single-session guard: multi-agent hosts and multi-step scripts must set `CLEO_SESSION_ID` (or `CLEO_AGENT_ID`, only in a long-lived host process: under a short-lived one such as `make` the key changes per call) per agent.
+Any other host (a node / python orchestrator, an IDE extension host, a daemon, anything under pid 1) identifies nobody, even after it ran `cleo session start`: multi-agent hosts and multi-step scripts must set `CLEO_SESSION_ID` (or `CLEO_AGENT_ID`, only in a long-lived host process: under a short-lived one such as `make` the key changes per call) per agent. A caller with no conversation id cannot resume a session another live conversation holds. An idle conversation retains its own binding when its provider id still matches.
 On `E_SESSION_UNBOUND`, use `cleo session start`, `cleo session resume <id>`, `CLEO_SESSION_ID=<id>` or `--session <id>`. Export `CLEO_SESSION_ID` for separate one-shot `ssh host 'cleo …'` calls.
-Unattributed mutations warn on stderr; `session status` / `briefing` label a guessed session `unbound: true`.
+Check `bindingSource` in `cleo session status` after a restart. A conflicting agent or conversation leaves the caller unbound and blocks writes. Start your own session with `cleo session start --agent <handle>`. When `CLEO_AGENT_ID` differs from the handle, the session still resolves for that caller; if that name already has a live session, the start is refused and prints the command to use.
 
 - A session a human started in a tab is adopted by Claude Code in that tab
   (also after a Claude restart). An adopter works in it but cannot end it without

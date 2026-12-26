@@ -1383,14 +1383,17 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   process.once('SIGTERM', interrupted);
   process.once('SIGINT', interrupted);
   try {
-    runCli('session-start', [
+    // A node host identifies no agent: each later call names its session (T15876).
+    runtimeEnv.CLEO_SESSION_ID = runCli('session-start', [
       'session',
       'start',
       '--scope',
       'global',
       '--name',
       'Packed artifact fixture',
-    ]);
+      '--field',
+      '/data/id',
+    ]).trim();
     const saga = runCli('saga-create', [
       'saga',
       'create',

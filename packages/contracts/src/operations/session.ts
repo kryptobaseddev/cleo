@@ -55,7 +55,21 @@ export interface SessionStatusParams {
  */
 export interface SessionStatusResult {
   /** Evidence identifying the caller, omitted for an explicit selection or an unbound read. */
-  bindingSource?: 'connection' | 'env' | 'terminal' | 'agent' | 'seat' | 'mailbox';
+  bindingSource?:
+    | 'connection'
+    | 'env'
+    | 'terminal'
+    | 'agent'
+    | 'seat'
+    | 'mailbox'
+    | 'worktree'
+    | 'conversation'
+    | 'pane'
+    | 'harness';
+  /** No session belongs to this caller. */
+  unbound?: true;
+  /** How to establish a binding before attempting a write. */
+  fix?: string;
   /** True when the selected session is active. */
   hasActiveSession: boolean;
   /** On explicit reads, the caller's own session ID, or null when unbound. */

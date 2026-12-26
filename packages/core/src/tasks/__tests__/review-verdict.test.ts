@@ -1416,15 +1416,25 @@ describe('review identity hardening (T14852)', () => {
 
   it('AC1: a claimed author cannot review by setting CLEO_AGENT_ID to another name', async () => {
     const id = await claimed();
-    await expect(verdictFrom(id, 'ses_author', 'agent-worker', 'someone-else')).rejects.toThrow(
-      /names a different agent than the bound session/,
-    );
+    await expect(
+      verdictFrom(id, 'ses_author', 'agent-worker', 'someone-else'),
+    ).rejects.toMatchObject({
+      code: ExitCode.SESSION_UNBOUND,
+      fix: expect.stringContaining('cleo session start'),
+    });
     expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
   });
 
-  it('AC1: the same agent spelled differently in CLEO_AGENT_ID and the handle is not a disagreement', async () => {
+  it('T15876: a normalized author key cannot grant access to a differently named session', async () => {
     const id = await claimed();
-    const v = await verdictFrom(id, 'ses_rev', 'Reviewer-One', 'reviewer_one@mac-mini');
+    expect(identityKey('Reviewer-One')).toBe(identityKey('reviewer_one@mac-mini'));
+    await expect(
+      verdictFrom(id, 'ses_rev', 'Reviewer-One', 'reviewer_one@mac-mini'),
+    ).rejects.toMatchObject({
+      code: ExitCode.SESSION_UNBOUND,
+    });
+    expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
+    const v = await verdictFrom(id, 'ses_rev', 'Reviewer-One', 'Reviewer-One');
     expect(v.reviewer).toEqual({ sessionId: 'ses_rev', agentId: 'Reviewer-One' });
   });
 

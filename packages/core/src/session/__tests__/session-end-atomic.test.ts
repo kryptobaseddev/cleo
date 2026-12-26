@@ -1006,9 +1006,19 @@ describe('session end mailbox (T15648)', () => {
     data: { ended: true, mailbox: { state: 'released', name: MAILBOX } },
   };
 
-  it('releases by the recorded harness when the caller runs in another one', async () => {
+  it('refuses a different harness before ending the session or releasing its mailbox', async ({
+    onTestFinished,
+  }) => {
+    const parent = vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
+    onTestFinished(() => parent.mockRestore());
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'harness-2');
     const box = agentmbx();
+    expect(await sessionEnd(root, NOTE)).toMatchObject({
+      success: false,
+      error: { code: 'E_SESSION_UNBOUND' },
+    });
+    expect(box.released).toEqual([]);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', HARNESS);
     expect(await sessionEnd(root, NOTE)).toMatchObject(released);
     expect(box.released).toEqual([`claude:${HARNESS}`]);
   });

@@ -1155,7 +1155,13 @@ export async function resolveReviewer(
   const { ensureAgentSession, resolveBoundSession } = await import('../store/session-store.js');
   // T14269: an agent in a shared harness session reviews as its own session.
   const { resolveTerminalKeys } = await import('../sessions/terminal-identity.js');
-  await ensureAgentSession(projectRoot, resolveTerminalKeys({ env }), env);
+  await ensureAgentSession(
+    projectRoot,
+    resolveTerminalKeys({ env }),
+    env,
+    undefined,
+    'record a verdict without the reviewer’s own CLEO session',
+  );
   const bound = await resolveBoundSession(projectRoot, env);
   if (bound === null) {
     // @sync-invariant none:local-only the reviewer's own session binding is local; nothing is written without it

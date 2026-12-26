@@ -45,6 +45,7 @@ import {
   insertHandoffEntry,
   isImplicitSession,
   isSessionProvenGone,
+  linkSessionSuccessor,
   listLiveAgentsUnderProvider,
   listSessionBindingKeys,
   resolveBoundSession,
@@ -58,6 +59,9 @@ import {
 import { generateSessionId } from './session-id.js';
 import {
   bindingProcess,
+  callerAgent,
+  conversationKey,
+  hintId,
   isBindingProcessLive,
   resolveTerminalKeys,
   TERMINAL_KEY_SOURCES,
@@ -100,6 +104,8 @@ export function adoptCommand(sessionId: string): string {
  * tab) and its `CLEO_AGENT_ID` agent.
  */
 export interface HarnessSignature {
+  /** Hash only: an orphan handoff can leave the machine. */
+  conversation?: string;
   /** The `worktree:<root>` key, or `null` outside a linked worktree. */
   worktree: string | null;
   /** Harness program (`claude`), provider variable, or tab/pane key; `null` when nothing names one. */
@@ -124,16 +130,13 @@ export function harnessSignature(
 ): HarnessSignature {
   const find = (kind: TerminalKey['kind']): string | null =>
     keys.find((k) => k.kind === kind)?.key ?? null;
-  const agentKey = find('agent');
   const harnessKey = find('harness');
-  const providerKey = find('provider');
-  const agent =
-    (agentKey ? /\|agent:([^|]+)$/.exec(agentKey)?.[1] : undefined) ??
-    (harnessKey ? /#agent=([^|]+)/.exec(harnessKey)?.[1] : undefined) ??
-    null;
+  const providerKey = conversationKey(keys);
+  const agent = callerAgent(keys) ?? null;
   const program = harnessKey ? (/^harness:([^:]+):/.exec(harnessKey)?.[1] ?? null) : null;
   const providerVar = providerKey ? (/^env:([^=]+)=/.exec(providerKey)?.[1] ?? null) : null;
   return {
+    ...(providerKey && { conversation: hintId(providerKey) }),
     worktree: find('worktree'),
     harness: program ?? providerVar ?? find('multiplexer') ?? find('terminal'),
     agent,
@@ -152,6 +155,7 @@ export function sameHarness(a: HarnessSignature, b: HarnessSignature): boolean {
   return (
     a.harness !== null &&
     a.harness === b.harness &&
+    a.conversation === b.conversation &&
     a.worktree === b.worktree &&
     a.agent === b.agent
   );
@@ -1222,8 +1226,7 @@ async function startImplicitSessionLocked(
   }
   const caller = harnessSignature(keys);
   const { closed } = await closeOrphans(projectRoot, { ...opts, callerSessionId: null }, caller);
-  const match =
-    caller.harness === null ? null : await continuableOrphan(projectRoot, caller, closed);
+  let match = caller.harness === null ? null : await continuableOrphan(projectRoot, caller, closed);
   const agentId = process.env['CLEO_AGENT_ID'] || null;
   let id: string;
   if (agentKey) {
@@ -1259,7 +1262,7 @@ async function startImplicitSessionLocked(
       return null;
     }
   }
-  if (match) await updateSession(id, { previousSessionId: match.view.sessionId }, projectRoot);
+  if (match && !(await linkSessionSuccessor(match.view.sessionId, id, projectRoot))) match = null;
   const adopted = match
     ? (await adoptOrphanClaims(projectRoot, match.view.sessionId, { sessionId: id, agentId }))
         .adopted

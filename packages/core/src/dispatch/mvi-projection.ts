@@ -1179,6 +1179,7 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     }
     reserve.paths.push(
       '/hasActiveSession',
+      '/bindingSource',
       '/unbound',
       '/overrideCount',
       '/session/id',

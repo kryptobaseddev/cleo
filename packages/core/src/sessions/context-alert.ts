@@ -11,7 +11,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getCleoDir } from '../paths.js';
-import { resolveSessionIdFromEnv } from './session-id.js';
+import { reportedSessionIdFromEnv } from './session-id.js';
 
 /** Synchronous config value reader (avoids async config pipeline for sync functions). */
 function readConfigValueSync(path: string, defaultValue: unknown, cwd?: string): unknown {
@@ -66,11 +66,11 @@ function getAlertStateFile(cwd?: string): string {
  * return null. `cwd` is retained for signature stability.
  *
  * @param _cwd - Unused (retained for API stability after the dead-file removal).
- * @returns The resolved session id, or `null`.
+ * @returns The resolved session id, or `null` when unset or refused to this caller (T15876).
  * @task T11347
  */
 export function getCurrentSessionId(_cwd?: string): string | null {
-  return resolveSessionIdFromEnv();
+  return reportedSessionIdFromEnv();
 }
 
 /** Get the root session ID that originated the current workflow/saga, if any. */

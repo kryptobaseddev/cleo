@@ -10,7 +10,7 @@
  *
  * On a real store holding many large ended sessions plus one active session:
  *  1. `sessionStatus` / `getActiveSessionInfo` (the enforcement read) make no
- *     unfiltered `loadSessions` call and still find the active session.
+ *     unfiltered `loadSessions` call and still find the bound session.
  *  2. `resumeSession`, `endSession` with an id, `listSessions` with a status
  *     and `endStaleSessions` read only the rows they need, with the same
  *     results as before.
@@ -145,14 +145,12 @@ afterEach(async () => {
 
 describe('session reads on the mutation path stay bounded (T14853)', () => {
   it('sessionStatus (the enforcement read for every mutation) never loads the whole table', async () => {
-    const session = await sessionStatus(tempDir, {});
-    expect(session?.id).toBe(ACTIVE_ID);
-    expectBounded();
-
-    loadCalls.length = 0;
-    const info = await getActiveSessionInfo(tempDir);
-    expect(info?.id).toBe(ACTIVE_ID);
-    expectBounded();
+    expect(await sessionStatus(tempDir, {})).toBeNull();
+    expect(await getActiveSessionInfo(tempDir)).toBeNull();
+    vi.stubEnv('CLEO_SESSION_ID', ACTIVE_ID);
+    expect((await sessionStatus(tempDir, {}))?.id).toBe(ACTIVE_ID);
+    expect((await getActiveSessionInfo(tempDir))?.id).toBe(ACTIVE_ID);
+    expect(loadCalls).toHaveLength(0);
   });
 
   it('sessionStatus returns null, still bounded, when no session is active', async () => {
@@ -164,7 +162,7 @@ describe('session reads on the mutation path stay bounded (T14853)', () => {
     } as Session);
     loadCalls.length = 0;
     expect(await sessionStatus(tempDir, {})).toBeNull();
-    expectBounded();
+    expect(loadCalls).toHaveLength(0);
   });
 
   it('resumeSession reads only the target row and reactivates an ended session', async () => {

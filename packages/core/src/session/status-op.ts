@@ -21,6 +21,7 @@ import {
   getSession,
   resolveBoundSessionId,
   resolveSessionForRead,
+  SESSION_UNBOUND_FIX,
 } from '../store/session-store.js';
 
 /**
@@ -45,12 +46,6 @@ export async function sessionStatus(
     SessionStatusResult & {
       /** Running CLEO_OWNER_OVERRIDE count for the active session. */
       overrideCount: number;
-      /**
-       * `true` when this caller is NOT bound to a session and `session` is only
-       * the newest active row — possibly another agent's (T12500). Omitted when
-       * the session is the caller's own.
-       */
-      unbound?: true;
     }
   >
 > {
@@ -62,11 +57,6 @@ export async function sessionStatus(
       return engineError('E_INVALID_INPUT', 'Invalid session ID', { fix });
     }
     const accessor = await getTaskAccessor(projectRoot);
-    // T11344 — env-first identity resolution. The CALLER's session
-    // (`CLEO_SESSION_ID`) wins over the DB's most-recent active row so a
-    // spawned agent's `cleo session status` reports ITS own session.
-    // T12500 — read-only: an unbound caller may still SEE the newest active
-    // row, but the envelope labels it `unbound: true`.
     const read = explicit
       ? { session: await getSession(sessionId, projectRoot), unbound: false }
       : await resolveSessionForRead(projectRoot);
@@ -74,6 +64,16 @@ export async function sessionStatus(
     if (explicit && !active) {
       // @sync-invariant none:local-only the requested row was absent during a read, no session was written
       return engineError('E_NOT_FOUND', `Session '${sessionId}' not found`, { fix });
+    }
+    if (unbound) {
+      return engineSuccess({
+        hasActiveSession: false,
+        session: null,
+        taskWork: null,
+        overrideCount: 0,
+        unbound: true as const,
+        fix: SESSION_UNBOUND_FIX,
+      });
     }
     // T11345 — read the per-session focus_state key for the resolved session.
     // T12684: the live focus — a finished task is reported as staleFocus.
@@ -111,7 +111,6 @@ export async function sessionStatus(
             }),
           }
         : {}),
-      ...(unbound ? { unbound: true as const } : {}),
     });
   } catch (err) {
     if (err instanceof CleoError) return cleoErrorToEngineResult(err);
