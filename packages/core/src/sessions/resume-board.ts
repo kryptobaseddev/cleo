@@ -1795,13 +1795,13 @@ function savedPrRevisions(saved: ResumeLeadHandoff, live: LeadHeads | null): Res
       .filter(([number]) => number !== saved.prNumber)
       .map(([number, head]) => [number, head] as const),
   ];
-  return rows.flatMap(([number, savedHead], i): ResumeSavedPr[] => {
-    const currentHead = heads.get(number);
+  return rows.flatMap(([number, oldSha], i): ResumeSavedPr[] => {
+    const newSha = heads.get(number);
     const known = live?.states[number];
     const revision =
-      currentHead === undefined
+      newSha === undefined
         ? 'unknown'
-        : currentHead === savedHead
+        : newSha === oldSha
           ? 'saved-head'
           : 'moved since the checkpoint';
     if (i && (!live || revision === 'saved-head')) return [];
@@ -1809,16 +1809,16 @@ function savedPrRevisions(saved: ResumeLeadHandoff, live: LeadHeads | null): Res
     return [
       {
         number,
-        state: !live
+        onGitHub: !live
           ? 'unknown'
-          : currentHead
+          : newSha
             ? 'open'
             : known === 'merged' || known === 'closed'
               ? known
               : 'not-open',
         revision,
-        savedHead,
-        ...(currentHead && currentHead !== savedHead && { currentHead }),
+        oldSha,
+        ...(newSha && newSha !== oldSha && { newSha }),
         ...(actionDependsOnIt && { actionDependsOnIt }),
       },
     ];
@@ -3176,7 +3176,14 @@ async function leadResumeView(
             pr: {
               number: saved.prNumber,
               head: saved.revisionSha,
-              state: board.actionPrStatus,
+              // Never say open beside a head that has moved.
+              state:
+                board.actionPrStatus === 'verified-open' &&
+                live?.nodes.some(
+                  (row) => row.number === saved.prNumber && row.headRefOid !== saved.revisionSha,
+                )
+                  ? ('moved' as const)
+                  : board.actionPrStatus,
             },
           }),
     },
@@ -3223,8 +3230,8 @@ async function leadResumeView(
     const { pr } = view.checkpoint;
     if (live === undefined || 'kind' in saved || !pr) return view;
     const rows = savedPrRevisions(saved, live);
-    const { revision = 'unknown', currentHead } = rows[0] ?? {};
-    const moved = rows.filter((row) => row.currentHead);
+    const { revision = 'unknown', newSha: currentHead } = rows[0] ?? {};
+    const moved = rows.filter((row) => row.newSha);
     const { budget, ...body } = view;
     const checkpoint = {
       ...view.checkpoint,
@@ -3255,8 +3262,7 @@ async function leadResumeView(
         ...moved
           .slice(0, count)
           .map(
-            (row) =>
-              `PR #${row.number} ${row.revision}: saved ${row.savedHead}, now ${row.currentHead}.`,
+            (row) => `PR #${row.number} ${row.revision}: saved ${row.oldSha}, now ${row.newSha}.`,
           ),
         moved.length > count && `${moved.length - count} more PR(s) moved.`,
         'Recheck with cleo session board --lead --prs before acting.',

@@ -831,12 +831,13 @@ export type ResumeLeadCheckpoint = ResumeLeadHandoff | ResumeTaskHandoff;
 /** A saved PR against GitHub now (T15916). Open and still at the saved head are separate facts. */
 export interface ResumeSavedPr {
   number: number;
-  state: 'open' | 'merged' | 'closed' | 'not-open' | 'unknown';
+  /** Its state on GitHub now. Says nothing about its revision. */
+  onGitHub: 'open' | 'merged' | 'closed' | 'not-open' | 'unknown';
   revision: 'saved-head' | 'moved since the checkpoint' | 'unknown';
   /** The head when the checkpoint was saved. Never evidence of the current one. */
-  savedHead: string;
+  oldSha: string;
   /** The head now, when it differs. */
-  currentHead?: string;
+  newSha?: string;
   /** The saved action names this PR: recheck it before acting. */
   actionDependsOnIt?: boolean;
 }
@@ -1021,8 +1022,8 @@ export interface ResumeLeadView extends DuplicateSessionReport {
       number: number;
       /** The head when the checkpoint was saved, not necessarily the current one. */
       head: string;
-      /** Whether the PR is open or closed now. Says nothing about its revision. */
-      state: ActionPrStatus;
+      /** `moved`: open, but no longer at `head`. */
+      state: ActionPrStatus | 'moved';
       /** Whether it is still at the saved head. Absent when PRs were not read. */
       revision?: ResumeSavedPr['revision'];
       /** The head now, when it moved. */

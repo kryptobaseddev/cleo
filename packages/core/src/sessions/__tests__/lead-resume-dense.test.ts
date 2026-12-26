@@ -226,15 +226,19 @@ describe('PRs that changed after the checkpoint (T15916)', () => {
       expect(shown).toContain(ACTION);
       for (const text of BLOCKERS) expect(shown).toContain(text);
     } else expect(saved).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
-    expect(saved?.prs?.[0]).toMatchObject({ number: 334, state: 'open', actionDependsOnIt: true });
-    expect(saved?.prs?.filter((pr) => pr.currentHead)).toEqual(
+    expect(saved?.prs?.[0]).toMatchObject({
+      number: 334,
+      onGitHub: 'open',
+      actionDependsOnIt: true,
+    });
+    expect(saved?.prs?.filter((pr) => pr.newSha)).toEqual(
       moved.map((number) =>
         expect.objectContaining({
           number,
-          state: 'open',
+          onGitHub: 'open',
           revision: 'moved since the checkpoint',
-          savedHead: HEADS[number - 334],
-          currentHead: heads[number - 334],
+          oldSha: HEADS[number - 334],
+          newSha: heads[number - 334],
         }),
       ),
     );
@@ -249,7 +253,8 @@ describe('PRs that changed after the checkpoint (T15916)', () => {
       status: 'unconfirmed',
       checkpoint: {
         pr: {
-          state: 'verified-open',
+          // Open at the saved head, or moved: never both facts in one word.
+          state: heads[0] === HEADS[0] ? 'verified-open' : 'moved',
           head: HEADS[0],
           revision: heads[0] === HEADS[0] ? 'saved-head' : 'moved since the checkpoint',
         },
@@ -280,9 +285,9 @@ describe('PRs that changed after the checkpoint (T15916)', () => {
     expect(saved?.prs).toEqual([
       {
         number: 334,
-        state: 'unknown',
+        onGitHub: 'unknown',
         revision: 'unknown',
-        savedHead: HEADS[0],
+        oldSha: HEADS[0],
         actionDependsOnIt: true,
       },
     ]);
