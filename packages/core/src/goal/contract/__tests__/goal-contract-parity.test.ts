@@ -74,4 +74,40 @@ describe('goal/v1 parity with open-goal #69 (T15397, T15463)', () => {
       expect(checked.error?.issues ?? []).toEqual([]);
     });
   }
+
+  it('T15877: mirrors open-goal #224 (T407) autonomous unblock instructions for tick harnesses ({ tools: false }) while keeping default renders byte-identical', () => {
+    const yaml = readFileSync(join(corpus, 'synthetic__autonomy-standard.goal.yaml'), 'utf8');
+    const parsed = parseContract(yaml, { decisions: [] });
+    expect(parsed.contract).toBeDefined();
+    if (!parsed.contract) return;
+
+    const withTools = renderSystemBlock(parsed.contract, parsed.lock, '.cleo/goals');
+    const explicitTools = renderSystemBlock(parsed.contract, parsed.lock, '.cleo/goals', {
+      tools: true,
+    });
+    expect(explicitTools).toBe(withTools);
+
+    const tickRender = renderSystemBlock(parsed.contract, parsed.lock, '.cleo/goals', {
+      tools: false,
+    });
+    expect(tickRender).toContain(
+      '- If you are blocked: do NOT stop the goal. Try a workaround and independent work first, and ask the lead or another agent for help (AgentMBX, a worker/subagent, or a CLEO task). Record the blocker with `ocg block --key "<key>" --reason "<what is missing>"`: the goal stays live and the host schedules unblock turns; clear it with `ocg unblock` when resolved. Hard, slow or uncertain work is not blocked.',
+    );
+    expect(tickRender).toContain(
+      '- Do not ask the owner questions during the run. Make the most reasonable reversible choice and record the assumption in your progress summary; if it truly needs an owner decision, record the blocker and keep working around it while the goal stays live.',
+    );
+    expect(tickRender).not.toContain('call goal_block');
+
+    const delegateYaml = readFileSync(join(corpus, 'synthetic__delegate-rebase.goal.yaml'), 'utf8');
+    const delegateParsed = parseContract(delegateYaml, { decisions: [] });
+    expect(delegateParsed.contract).toBeDefined();
+    if (!delegateParsed.contract) return;
+    const delegateTick = renderSystemBlock(
+      delegateParsed.contract,
+      delegateParsed.lock,
+      '.cleo/goals',
+      { tools: false },
+    );
+    expect(delegateTick).toContain('may run them through the owner surface, journaled');
+  });
 });

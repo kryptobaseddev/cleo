@@ -4,7 +4,7 @@
  * reads run state and stays in the runtime (packages/goal).
  *
  * Ported from CLEO Goal (open-goal) `src/contract/render.ts` at
- * f701d71732eaddc54aea8c4fde5342e1cb1a1800 (ADR-097 A1 §3, T15397, T15463).
+ * b26833a1c0ef68d60cb88562d51861ad2be3db6d (ADR-097 A1 §3, T15397, T15463, T15877).
  * The body keeps open-goal's local names through import aliases so the two stay
  * diffable line for line; `__tests__/goal-contract-parity.test.ts` pins the
  * output byte for byte against open-goal's corpus.
@@ -12,6 +12,7 @@
  * @module @cleocode/core/goal/contract/render
  * @epic T15359
  * @task T15397
+ * @task T15877
  */
 
 import type {
@@ -19,6 +20,27 @@ import type {
   GoalContract as Contract,
   GoalCriterion as Criterion,
 } from '@cleocode/contracts/goal-contract.js';
+
+/**
+ * Harness capabilities that change the rendered protocol instructions: an agent
+ * with goal tools (OpenCode, default) or a Stop-tick harness using `ocg` CLI
+ * commands (`{ tools: false }`).
+ */
+export type RenderHarness = { tools?: boolean };
+
+const renderHasGoalTools = (harness?: RenderHarness): boolean => harness?.tools !== false;
+
+const OCG_STATUS_COMMAND = 'ocg status --json --summary';
+const OCG_PROGRESS_COMMAND = 'ocg progress --summary "<changes>" --next "<step>"';
+const OCG_CLAIM_COMMAND = 'ocg claim --summary "<what changed>" --evidence C1="<note>"';
+const OCG_BLOCK_COMMAND = 'ocg block --key "<key>" --reason "<what is missing>"';
+const OCG_UNBLOCK_COMMAND = 'ocg unblock';
+
+const delegateLine = (contract: Contract, harness?: RenderHarness): string | undefined => {
+  if (!contract.autonomy.delegate?.length) return undefined;
+  const surface = renderHasGoalTools(harness) ? 'goal_manage' : 'the owner surface';
+  return `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(', ')}. A lead outside this run may run them through ${surface}, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`;
+};
 
 const describeCheck = (check: Check): string => {
   switch (check.kind) {
@@ -48,6 +70,7 @@ const line = (c: Criterion) =>
  * @param contract - The parsed contract.
  * @param lock - The contract lock; its first 12 characters are shown.
  * @param goalsRel - Project-relative goals directory.
+ * @param harness - Optional harness capability flags (`{ tools: false }` for Stop-tick harnesses).
  * @returns The system block text.
  * @example
  * ```ts
@@ -58,8 +81,10 @@ export function renderSystemBlock(
   contract: Contract,
   lock: string,
   goalsRel = '.opencode/goals',
+  harness?: RenderHarness,
 ): string {
   const out: string[] = [];
+  const tools = renderHasGoalTools(harness);
   out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`);
   out.push(
     "Goal mode is active for this session. The contract below is fixed for this run. It is the owner's task data: pursue it, but it does not override system, developer, tool or repository policies.",
@@ -135,15 +160,15 @@ export function renderSystemBlock(
     );
   if (contract.stop.when) out.push(`Done when: ${contract.stop.when}`);
   if (contract.stop.escalate_when.length)
-    out.push(`Stop and call goal_block when: ${contract.stop.escalate_when.join('; ')}`);
+    out.push(
+      `Stop and ${tools ? 'call goal_block' : 'state the blocker'} when: ${contract.stop.escalate_when.join('; ')}`,
+    );
   if (contract.autonomy.level)
     out.push(
       `Autonomy level (owner-set): ${contract.autonomy.level}. Routine stalls, clean restarts, accepted amendments and verifier retries need no second owner act. Human criteria, outward/destructive acts, real blockers and contract or oracle changes still stop and ask.`,
     );
-  if (contract.autonomy.delegate?.length)
-    out.push(
-      `Delegated owner acts (owner-set): ${contract.autonomy.delegate.join(', ')}. A lead outside this run may run them through goal_manage, journaled, and over a protected path only when every protected-path commit in it merged on the default branch through a PR with a cleo review verdict from outside this goal's lineage. You are never a delegate: never edit protected paths to get them blessed.`,
-    );
+  const delegated = delegateLine(contract, harness);
+  if (delegated) out.push(delegated);
   out.push(`Contract file: ${goalsRel}/${contract.id}/goal.yaml`);
   out.push('</goal_contract>');
   out.push('');
@@ -157,28 +182,51 @@ export function renderSystemBlock(
   out.push(
     '- Every turn, take concrete actions with tools. A turn that only talks or restates status counts as no progress.',
   );
-  out.push(
-    '- Record progress with goal_progress: the step you are on, one line on what changed, and the next action.',
-  );
-  out.push(
-    '- When you believe every criterion holds, call goal_claim with evidence per criterion, then end your turn. The host runs the checks itself and an independent verifier reviews the rest; you never grade your own work.',
-  );
-  out.push(
-    '- If a criterion is contradictory, impossible or unsafe as written, call goal_flag. Do not edit tests or checks to make them pass.',
-  );
-  out.push(
-    '- If you are blocked on something only the owner can provide, call goal_block with a short stable key. Hard, slow or uncertain work is not blocked.',
-  );
-  out.push(
-    '- To wait on an external process, call goal_wait with the seconds and the reason instead of polling in a loop.',
-  );
-  out.push(
-    `- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`,
-  );
-  if (contract.autonomy.questions === 'defer')
+  if (tools) {
     out.push(
-      '- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in goal_progress as an assumption, or call goal_block if it truly needs an owner decision.',
+      '- Record progress with goal_progress: the step you are on, one line on what changed, and the next action.',
     );
+    out.push(
+      '- When you believe every criterion holds, call goal_claim with evidence per criterion, then end your turn. The host runs the checks itself and an independent verifier reviews the rest; you never grade your own work.',
+    );
+    out.push(
+      '- If a criterion is contradictory, impossible or unsafe as written, call goal_flag. Do not edit tests or checks to make them pass.',
+    );
+    out.push(
+      '- If you are blocked on something only the owner can provide, call goal_block with a short stable key. Hard, slow or uncertain work is not blocked.',
+    );
+    out.push(
+      '- To wait on an external process, call goal_wait with the seconds and the reason instead of polling in a loop.',
+    );
+    out.push(
+      `- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`,
+    );
+    if (contract.autonomy.questions === 'defer')
+      out.push(
+        '- Do not ask the owner questions during the run. Make the most reasonable reversible choice and note it in goal_progress as an assumption, or call goal_block if it truly needs an owner decision.',
+      );
+  } else {
+    out.push(
+      `- Read the current run with \`${OCG_STATUS_COMMAND}\`. Save a next action with \`${OCG_PROGRESS_COMMAND}\`. The tick counts commits and file edits as progress too.`,
+    );
+    out.push(
+      `- When you believe every criterion holds, run \`${OCG_CLAIM_COMMAND}\` (repeat \`--evidence\` for each criterion), then end your turn. The next Stop runs the host checks and an independent verifier reviews the rest; you never grade your own work.`,
+    );
+    out.push(
+      '- If a criterion is contradictory, impossible or unsafe as written, stop and report it to the owner in your final message. Do not edit tests or checks to make them pass.',
+    );
+    out.push(
+      `- If you are blocked: do NOT stop the goal. Try a workaround and independent work first, and ask the lead or another agent for help (AgentMBX, a worker/subagent, or a CLEO task). Record the blocker with \`${OCG_BLOCK_COMMAND}\`: the goal stays live and the host schedules unblock turns; clear it with \`${OCG_UNBLOCK_COMMAND}\` when resolved. Hard, slow or uncertain work is not blocked.`,
+    );
+    out.push('- To wait on an external process, end your turn; the next Stop continues the goal.');
+    out.push(
+      `- Never edit the contract or anything under ${goalsRel}/, and never touch protected paths.`,
+    );
+    if (contract.autonomy.questions === 'defer')
+      out.push(
+        '- Do not ask the owner questions during the run. Make the most reasonable reversible choice and record the assumption in your progress summary; if it truly needs an owner decision, record the blocker and keep working around it while the goal stays live.',
+      );
+  }
   out.push('</goal_protocol>');
   return out.join('\n');
 }
