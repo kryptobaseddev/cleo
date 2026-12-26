@@ -376,6 +376,33 @@ export function bareTaskIds(query: string | undefined): string[] {
 }
 
 /**
+ * Extract safe lowercase ASCII terms that can be pushed down into SQLite's
+ * `INSTR(LOWER(col), term)` candidate prefilter without narrowing lexical
+ * coverage (T15805). Returns `undefined` when any term is non-ASCII (SQLite
+ * `LOWER()` is ASCII-only) or contains JSON-escapable characters while
+ * searching `notes_json`, preserving the full summary fallback.
+ */
+function safeSqlLexicalTerms(
+  query: string,
+  fields: readonly TaskMatch['fields'][number][],
+): readonly string[] | undefined {
+  const rawTerms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  if (rawTerms.length === 0) return undefined;
+  const includesNotes = fields.includes('notes');
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const term of rawTerms) {
+    if (!/^[\x20-\x7e]+$/.test(term)) return undefined;
+    if (includesNotes && /["\\]/.test(term)) return undefined;
+    if (!seen.has(term)) {
+      seen.add(term);
+      unique.push(term);
+    }
+  }
+  return unique;
+}
+
+/**
  * Search tasks lexically, by explicit fuzzy matching, ID, exact title, or filters.
  * Returns minimal fields only (context-efficient).
  *
@@ -451,10 +478,12 @@ async function searchTasks(
 
   const acc = accessor ?? (await getTaskAccessor(cwd));
 
-  // T15079: summary rows, keeping only the text the search scores; archive
-  // rows come whole, so an archive search reads every row whole as before.
+  // T15079 / T15805: summary rows with safe SQL candidate filters pushed down
+  // so non-matching rows are not materialized before lexical ranking; archive
+  // searches, fuzzy searches, and non-ASCII terms retain the full fallback.
   const textSearch = options.query != null && !options.id && !options.exact;
   const summary = !options.includeArchive;
+  const deferRelations = summary && typeof acc.loadTaskRelations === 'function';
   const filters: TaskQueryFilters = {
     status: options.status,
     label: options.label,
@@ -462,6 +491,10 @@ async function searchTasks(
     kind: options.kind,
     ...(summary && {
       summary: true,
+      ...(deferRelations && { skipRelations: true }),
+      ...(options.urgent && { urgent: true }),
+      ...(options.exact && options.query != null && { exactTitle: options.query }),
+      ...(options.id && /^[\x20-\x7e]+$/.test(options.id) && { idContains: options.id }),
       summaryKeep: textSearch
         ? fields.filter((f): f is 'description' | 'notes' => f === 'description' || f === 'notes')
         : [],
@@ -477,9 +510,20 @@ async function searchTasks(
     candidates.length && summary && !options.urgent
       ? await readTaskPopulation(acc, { ...filters, ids: candidates })
       : [];
+  const sqlTerms =
+    summary &&
+    textSearch &&
+    !options.fuzzy &&
+    options.query != null &&
+    !(candidates.length > 0 && options.urgent)
+      ? safeSqlLexicalTerms(options.query, fields)
+      : undefined;
+  const populationFilters: TaskQueryFilters = sqlTerms
+    ? { ...filters, anyTerms: { terms: sqlTerms, fields } }
+    : filters;
   let allTasks = byId.length
     ? byId
-    : await readTaskPopulation(acc, filters, options.includeArchive);
+    : await readTaskPopulation(acc, populationFilters, options.includeArchive);
 
   // T9905: unified urgency filter. Disjunctive across the two orthogonal axes:
   //   priority IN ('critical','high') OR severity IN ('P0','P1')
@@ -672,17 +716,27 @@ async function searchTasks(
   );
   results = rows;
 
-  // T15079: a printed row is disclosed against its whole record: the summary
-  // row plus its free text, read (and JSON-parsed) for the printed rows only.
+  // T15079 / T15805: a printed row is disclosed against its whole record: the
+  // summary row plus its free text and relations, read for the printed rows only.
   // A task deleted since the population read is dropped.
   if (summary) {
-    const text = await acc.loadTaskText(results.map((r) => r.id));
+    const printedIds = results.map((r) => r.id);
+    const [text, relations] = await Promise.all([
+      acc.loadTaskText(printedIds),
+      deferRelations && acc.loadTaskRelations ? acc.loadTaskRelations(printedIds) : undefined,
+    ]);
     results = results.filter((r) => text.has(r.id));
     population.returned = results.length;
     population.truncated = results.length < population.matched;
     for (const r of results) {
       const source = sourceById.get(r.id);
-      if (source) sourceById.set(r.id, { ...source, ...text.get(r.id) });
+      if (source) {
+        sourceById.set(r.id, {
+          ...source,
+          ...text.get(r.id),
+          ...(relations ? { relates: relations.get(r.id) ?? [] } : {}),
+        });
+      }
     }
   }
 
