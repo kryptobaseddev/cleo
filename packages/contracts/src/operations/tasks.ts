@@ -2054,6 +2054,8 @@ export interface TasksClaimShowResult {
   secondsRemaining: number;
   /** True when the caller's bound session holds the lease. Null when no session is bound or the task is unclaimed. */
   heldByCaller: boolean | null;
+  /** Live ownership for this agent. A session match alone can include a different worker. */
+  callerState: 'held' | 'other' | 'expired' | 'unclaimed' | 'unknown';
   /** The lease, absent when the task was never claimed or the claim was released. */
   claim?: TaskClaim;
 }
