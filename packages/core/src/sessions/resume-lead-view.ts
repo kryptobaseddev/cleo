@@ -310,6 +310,7 @@ function build(
       duplicateSessions: source.duplicateSessions,
       moreDuplicates: source.moreDuplicates,
     }),
+    ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
     ...(kept.action && { savedNextAction: kept.action }),
     ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
@@ -341,6 +342,7 @@ function build(
     directives: kept.directives
       ? source.directives.map((d) => ({ taskId: d.taskId, ...noteOf(d, noteBytes) }))
       : [],
+    ...(source.unknownHolders && { unknownHolders: source.unknownHolders }),
     inFlight: source.inFlight.slice(0, rows).map(({ note, title, ...row }) => ({
       ...row,
       ...(title && { title: cut(title, 72) }),
@@ -575,7 +577,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.pendingQuestions?.count === null) gaps.add('owner questions');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');
-  const { governed } = view.workers;
+  const governed = view.workers?.governed;
   if (governed && (governed.unknown || governed.unregistered || governed.gaps?.length))
     gaps.add('governed runs');
   if (rootsWithoutNote.some((root) => root.reason !== 'no-notes')) gaps.add('notes');
