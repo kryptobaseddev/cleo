@@ -18,7 +18,7 @@
 import { randomUUID } from 'node:crypto';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '@cleocode/core/errors';
-import { resolveSessionIdFromEnv } from '@cleocode/core/sessions/session-id';
+import { noteCallerSession, resolveSessionIdFromEnv } from '@cleocode/core/sessions/session-id';
 import { createDispatchMeta } from '@cleocode/runtime/gateway/dispatch';
 import { getBoundSession } from '../context/session-context.js';
 import type { DispatchNext, DispatchRequest, DispatchResponse, Middleware } from '../types.js';
@@ -123,7 +123,9 @@ export function createSessionResolver(
     // Tier 3: CLI active session lookup (best-effort SQLite query)
     if (cliSessionLookup && req.source === 'cli') {
       try {
+        noteCallerSession(null);
         const activeId = await cliSessionLookup(req);
+        noteCallerSession(activeId);
         if (activeId) {
           req.sessionId = activeId;
           req.originSessionId ??= resolveOriginSessionId(req.sessionId, req.executionSessionId);

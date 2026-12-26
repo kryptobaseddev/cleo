@@ -59,7 +59,6 @@ import {
 } from '../../store/session-store.js';
 import { safestop } from '../../system/safestop.js';
 import { endSession, startSession } from '../index.js';
-import { duplicateSessions } from '../role-guard.js';
 import { SESSION_ENV_KEY_PRECEDENCE } from '../session-id.js';
 import { setCallerDirectory, TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
 
@@ -310,13 +309,8 @@ describe('unbound callers (T12500)', () => {
   it('T15876: a caller that names its session differently still owns it, and only it does', async () => {
     const caller = { ...TERMINAL_A, CLEO_AGENT_ID: 'agent-a' };
     const id = await startIn(caller, 'reviewer');
-    expect(await getSession(id, tempDir)).toMatchObject({
-      agentIdentifier: 'reviewer',
-      agent: 'agent-a',
-    });
-    // A second session from the same environment holds its own role, not a copy of the first's.
-    await startIn({ ...TERMINAL_B, CLEO_AGENT_ID: 'agent-a' }, 'reviewer-2');
-    expect(await duplicateSessions(tempDir)).toEqual({});
+    // Rebinding by a resume keeps the proof of who started it.
+    expect((await inTerminal(caller, () => sessionResume(tempDir, id))).success).toBe(true);
     for (const vars of [caller, { ...caller, CLEO_SESSION_ID: id }]) {
       expect((await inTerminal(vars, () => requireBoundSession('write', tempDir)))?.id).toBe(id);
     }

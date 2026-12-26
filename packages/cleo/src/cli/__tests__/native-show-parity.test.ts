@@ -22,7 +22,7 @@
  * @epic T15357
  */
 
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
@@ -188,6 +188,36 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       };
     }
 
+    /**
+     * Shell words that run a command below init: the script leaves it orphaned and it waits
+     * for that, so the harness running this suite is never its ancestor. The exit status goes
+     * to fd 3, and the caller's pipes stay open until the command ends.
+     */
+    const NEUTRAL: readonly string[] = [
+      '-c',
+      `/bin/sh -c 'while kill -0 "$0" 2>/dev/null; do sleep 0.01; done; "$@" 3>&-; echo $? >&3' $$ "$@" &`,
+      'neutral',
+    ];
+
+    /** {@link spawnSync} below init (see {@link NEUTRAL}). */
+    function runNeutral(
+      command: string,
+      args: readonly string[],
+      options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number },
+    ): { status: number | null; stdout: string; stderr: string } {
+      const res = spawnSync('/bin/sh', [...NEUTRAL, command, ...args], {
+        ...options,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+      });
+      const status = res.output?.[3]?.trim();
+      return {
+        status: status ? Number(status) : null,
+        stdout: res.stdout,
+        stderr: res.stderr,
+      };
+    }
+
     function runNode(
       project: string,
       home: string,
@@ -195,10 +225,9 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       extraEnv: Record<string, string> = {},
     ) {
       const cli = nodeCli as NonNullable<typeof nodeCli>;
-      return spawnSync(cli.cmd, [...cli.prefixArgs, ...args], {
+      return runNeutral(cli.cmd, [...cli.prefixArgs, ...args], {
         cwd: project,
         env: baseEnv(home, { CLEO_NATIVE: '0', ...extraEnv }),
-        encoding: 'utf8',
         timeout: 30_000,
       });
     }
@@ -209,7 +238,7 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       args: string[],
       extraEnv: Record<string, string> = {},
     ) {
-      return spawnSync(nativeBin as string, args, {
+      return runNeutral(nativeBin as string, args, {
         cwd: project,
         env: baseEnv(home, {
           CLEO_NATIVE: '1',
@@ -218,7 +247,6 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
           ...extraEnv,
         }),
-        encoding: 'utf8',
         timeout: 15_000,
       });
     }
@@ -229,14 +257,13 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       args: string[],
       extraEnv: Record<string, string> = {},
     ) {
-      return spawnSync(nativeBin as string, args, {
+      return runNeutral(nativeBin as string, args, {
         cwd: project,
         env: baseEnv(home, {
           CLEO_WARM_DIRECT: BIN_DIR,
           PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
           ...extraEnv,
         }),
-        encoding: 'utf8',
         timeout: 15_000,
       });
     }
@@ -249,7 +276,7 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       extraEnv: Record<string, string> = {},
     ) {
       const cli = nodeCli as NonNullable<typeof nodeCli>;
-      return spawnSync(nativeBin as string, args, {
+      return runNeutral(nativeBin as string, args, {
         cwd: project,
         env: baseEnv(home, {
           CLEO_NATIVE: '1',
@@ -257,7 +284,6 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           PATH: `${realNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
           ...extraEnv,
         }),
-        encoding: 'utf8',
         timeout: 30_000,
       });
     }
@@ -1224,9 +1250,6 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       const sesAgentWt = startBoundSession(wtAgent, 'worker-beta', {
         CLEO_AGENT_ID: 'worker-beta',
       });
-      // T15876: `--agent` names the session; the caller's own name still resolves it.
-      const starterEnv = { ...claudeEnv, CLEO_AGENT_ID: 'worker-gamma' };
-      const sesStarter = startBoundSession(bindProject, 'gamma-role', starterEnv);
 
       const parityCases: Array<{
         label: string;
@@ -1339,12 +1362,6 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           env: { CLEO_AGENT_ID: 'worker-beta' },
           expectedSessionId: sesAgentWt,
         },
-        {
-          label: 'agent that started its session under another name',
-          cwd: bindProject,
-          env: starterEnv,
-          expectedSessionId: sesStarter,
-        },
       ];
 
       for (const tc of parityCases) {
@@ -1405,6 +1422,62 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       expect(procSpy.status, 'session with process-anchored binding must fall back').toBe(91);
     }, 90_000);
 
+    it('T15876: a start under a live agent name is refused, and native and Node agree after it', async () => {
+      const project = copySeededProject('t15876-shared-name');
+      const conversation = { CLAUDE_CODE_SESSION_ID: 'claude-shared-name' };
+      const leadEnv = { ...conversation, CLEO_AGENT_ID: 'lead' };
+      /** The session both clients name for `show`. */
+      const shownTo = (env: Record<string, string>): string | undefined => {
+        const args = ['show', activeTaskId];
+        const node = runNode(project, fixtureHome, args, env);
+        const native = runNativeWithRealFallback(project, fixtureHome, args, env);
+        expect(normalizeEnvelope(native.stdout)).toBe(normalizeEnvelope(node.stdout));
+        return (JSON.parse(node.stdout) as { meta: { sessionId?: string } }).meta.sessionId;
+      };
+      const startArgs = (name: string) => [
+        'session',
+        'start',
+        '--scope',
+        'global',
+        '--agent',
+        name,
+      ];
+
+      const lead = startBoundSession(project, 'lead', leadEnv);
+      const refused = runNode(project, fixtureHome, startArgs('worker'), leadEnv);
+      expect(refused.status, refused.stdout).not.toBe(0);
+      expect(refused.stdout).toContain('CLEO_AGENT_ID=worker cleo session start --agent worker');
+      expect(shownTo(leadEnv)).toBe(lead);
+
+      const workerEnv = { ...conversation, CLEO_AGENT_ID: 'worker' };
+      const worker = startBoundSession(project, 'worker', workerEnv);
+      expect(shownTo(workerEnv)).toBe(worker);
+      expect(shownTo(leadEnv)).toBe(lead);
+
+      // Two processes race under one exported name: one wins, and both clients name it.
+      const hookEnv = { ...conversation, CLEO_AGENT_ID: 'a1b2c3' };
+      const cli = nodeCli as NonNullable<typeof nodeCli>;
+      const race = await Promise.all(
+        ['one', 'two'].map(
+          (name) =>
+            new Promise<string | null>((done) => {
+              execFile(
+                '/bin/sh',
+                [...NEUTRAL, cli.cmd, ...cli.prefixArgs, ...startArgs(name)],
+                { cwd: project, env: baseEnv(fixtureHome, { CLEO_NATIVE: '0', ...hookEnv }) },
+                (_err, stdout) => {
+                  const res = JSON.parse(stdout) as { success: boolean; data?: { id: string } };
+                  done(res.success ? (res.data?.id ?? null) : null);
+                },
+              );
+            }),
+        ),
+      );
+      const winners = race.filter((id) => id !== null);
+      expect(winners).toHaveLength(1);
+      expect(shownTo(hookEnv)).toBe(winners[0]);
+    }, 90_000);
+
     it('T15876: native never names a session Node refuses', () => {
       const project = copySeededProject('t15876-refusals');
       const claude = (id: string) => ({ CLAUDE_CODE_SESSION_ID: id });
@@ -1463,6 +1536,11 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           cwd: project,
           env: { ...claude('stranger'), CLEO_SESSION_ID: owned },
         },
+        {
+          label: 'another agent name with the explicit id',
+          cwd: project,
+          env: { ...claude('owner'), CLEO_AGENT_ID: 'crossed', CLEO_SESSION_ID: owned },
+        },
         { label: 'an idle session nobody proves to own', cwd: wtIdle, env: {} },
         { label: 'a session proven gone', cwd: wtGone, env: {} },
         {
@@ -1480,6 +1558,13 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
         });
         const nodeRes = runNode(tc.cwd, fixtureHome, args, tc.env);
         const nativeRes = runNativeWithRealFallback(tc.cwd, fixtureHome, args, tc.env);
+        for (const [client, res] of Object.entries({ node: nodeRes, native: nativeRes })) {
+          const { meta } = JSON.parse(res.stdout) as {
+            meta: { sessionId?: string; originSessionId?: string };
+          };
+          expect.soft(meta.sessionId, `${tc.label}: ${client} names no session`).toBeUndefined();
+          expect.soft(meta.originSessionId, `${tc.label}: ${client} origin`).not.toBe(owned);
+        }
         expect
           .soft(normalizeEnvelope(nativeRes.stdout), `${tc.label}: parity`)
           .toBe(normalizeEnvelope(nodeRes.stdout));
@@ -1491,10 +1576,9 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       const kimi = join(rootDir, 'kimi');
       symlinkSync('/bin/bash', kimi);
       const underKimi = (command: string, commandArgs: string[], env: NodeJS.ProcessEnv) =>
-        spawnSync(kimi, ['-c', '"$@"; exit $?', 'kimi', command, ...commandArgs], {
+        runNeutral(kimi, ['-c', '"$@"; exit $?', 'kimi', command, ...commandArgs], {
           cwd: project,
           env,
-          encoding: 'utf8',
           timeout: 30_000,
         });
       const cli = nodeCli as NonNullable<typeof nodeCli>;

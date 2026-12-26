@@ -667,7 +667,6 @@ struct SessionMetaRow {
     grade_mode: bool,
     agent_handle: Option<String>,
     agent_identifier: Option<String>,
-    agent: Option<String>,
     started_at: Option<String>,
     last_activity: Option<String>,
 }
@@ -680,7 +679,7 @@ fn load_session_meta(
     let row = conn
         .query_row(
             "SELECT status, COALESCE(grade_mode, 0), agent_handle, agent_identifier,
-                    agent, started_at, last_activity
+                    started_at, last_activity
              FROM main.tasks_sessions
              WHERE id = ?1
              LIMIT 1",
@@ -695,9 +694,8 @@ fn load_session_meta(
                     grade_mode: grade_mode != 0,
                     agent_handle,
                     agent_identifier,
-                    agent: r.get(4)?,
-                    started_at: r.get(5)?,
-                    last_activity: r.get(6)?,
+                    started_at: r.get(4)?,
+                    last_activity: r.get(5)?,
                 })
             },
         )
@@ -764,7 +762,7 @@ fn provider_keys(keys: &[(TerminalKeyKind, String)]) -> Vec<&str> {
 }
 
 /// Whether `matchesCaller` in `session-store.ts` provably accepts this caller:
-/// its agent name is the session's, or the one that started it, and every
+/// its agent name is the session's (Node alone judges a starter's other name), and every
 /// provider conversation bound to the session is the caller's only one.
 /// `false` means "let Node decide", not "refused".
 fn caller_matches(
@@ -779,7 +777,6 @@ fn caller_matches(
         .find_map(|n| n.as_deref().filter(|n| !n.is_empty()));
     if let (Some(aid), Some(name)) = (agent_id, name)
         && name != aid
-        && meta.agent.as_deref() != Some(aid)
     {
         return Ok(false);
     }

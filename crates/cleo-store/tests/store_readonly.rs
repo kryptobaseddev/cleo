@@ -124,7 +124,6 @@ fn seed_migrated_project_db(path: &Path) -> Result<Connection, Box<dyn std::erro
             grade_mode INTEGER,
             agent_handle TEXT,
             agent_identifier TEXT,
-            agent TEXT,
             started_at TEXT,
             last_activity TEXT
         );
@@ -768,7 +767,7 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
     let db_path = dir.path().join("cleo.db");
     let wt = Path::new("/w/T1");
     let conn = seed_migrated_project_db(&db_path)?;
-    // One session `s` named `alpha`, started by `starter`, seen at `seen`, with (key, kind, bound_by_provider) rows.
+    // One session `s` named `alpha`, seen at `seen`, with (key, kind, bound_by_provider) rows.
     let resolve = |seen: &str,
                    rows: &[(&str, &str, i64)],
                    env: &[(&str, &str)],
@@ -778,8 +777,8 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
         conn.execute_batch(&format!(
             "DELETE FROM main.session_terminal_bindings;
              DELETE FROM main.tasks_sessions;
-             INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_identifier, agent, started_at)
-             VALUES ('s', 'active', 0, 'alpha', 'starter', {seen});"
+             INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_identifier, started_at)
+             VALUES ('s', 'active', 0, 'alpha', {seen});"
         ))?;
         for (key, kind, by_provider) in rows {
             conn.execute(
@@ -828,14 +827,6 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
             None,
             none,
         ),
-        (
-            "agent that started it",
-            IDLE,
-            &[starter],
-            &[CLAUDE, ("CLEO_AGENT_ID", "starter")],
-            None,
-            none,
-        ),
         ("conversation", IDLE, &[own], &[CLAUDE], None, none),
         ("worktree", IDLE, &[own, tree], &[CLAUDE], Some(wt), none),
         ("bare worktree", FRESH, &[tree], &[], Some(wt), none),
@@ -855,6 +846,14 @@ fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>
     }
 
     let refused: &[Case<'_>] = &[
+        (
+            "starter under another name",
+            IDLE,
+            &[starter],
+            &[CLAUDE, ("CLEO_AGENT_ID", "starter")],
+            None,
+            none,
+        ),
         (
             "crossed agent key",
             FRESH,

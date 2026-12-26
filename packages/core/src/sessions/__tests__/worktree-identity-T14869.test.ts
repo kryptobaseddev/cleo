@@ -219,6 +219,15 @@ describe('worktree-bound session resolution (T14869)', () => {
   const resolveFrom = (dir: string | null, vars: Record<string, string>) =>
     inCaller(dir, vars, async () => (await resolveBoundSession(project))?.session.id ?? null);
 
+  it('T15876: a subagent’s start leaves its unnamed lead’s worktree binding alone', async () => {
+    const lead = await startFrom(wtA, LEAD, 'lead', 'lead');
+    // The hook exports a name of its own for a subagent's cleo command.
+    const hook = { ...LEAD, CLEO_AGENT_ID: 'a1b2c3' };
+    const worker = await startFrom(wtA, hook, 'worker', 'worker');
+    expect(await resolveFrom(wtA, hook)).toBe(worker.id);
+    expect(await resolveFrom(wtA, LEAD)).toBe(lead.id);
+  });
+
   it('AC1: a session started in a worktree resolves from it and its subdirectories with no env', async () => {
     const started = await startFrom(wtA, {}, 'worker-a', 'worker-a');
     expect(started.boundTo[0]).toBe('worktree');

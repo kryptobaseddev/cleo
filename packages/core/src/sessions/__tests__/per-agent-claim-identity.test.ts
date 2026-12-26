@@ -39,7 +39,19 @@ vi.mock('../terminal-identity.js', async (importOriginal) => {
   };
 });
 
+// session start refreshes GLOBAL provider instruction files; never touch the
+// developer's real files from a test.
+vi.mock('../../injection.js', () => ({
+  refreshStaleGlobalInstructions: vi.fn().mockResolvedValue({
+    status: 'skipped',
+    stale: [],
+    duplicates: [],
+    updated: [],
+  }),
+}));
+
 import { CleoError } from '../../errors.js';
+import { sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import {
   bindTerminalToSession,
@@ -209,6 +221,114 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
     expect(await resolveBoundSession(env.tempDir)).toBeNull();
     as('');
     expect((await resolveBoundSession(env.tempDir))?.session.id).toBe(LEAD);
+  });
+
+  describe('T15876: a start never takes a live agent key', () => {
+    const start = (agentHandle?: string) => sessionStart(env.tempDir, { agentHandle });
+    const boundId = async () => (await resolveBoundSession(env.tempDir))?.session.id;
+    const started = async (agentHandle?: string): Promise<string> => {
+      const res = await start(agentHandle);
+      if (!res.success) throw new Error(res.error?.message);
+      return res.data?.id ?? '';
+    };
+    /** Every row a start writes. */
+    const rows = async () => {
+      const { getDb, getNativeTasksDb } = await import('../../store/sqlite.js');
+      await getDb(env.tempDir);
+      const db = getNativeTasksDb(env.tempDir);
+      return [
+        'SELECT id, status, next_session_id FROM tasks_sessions ORDER BY id',
+        'SELECT binding_key, session_id FROM session_terminal_bindings ORDER BY binding_key',
+        "SELECT key, value FROM tasks_schema_meta WHERE key NOT LIKE 'twin_collapse:%' ORDER BY key",
+        'SELECT id, claimed_by_session, claimed_at FROM tasks_tasks ORDER BY id',
+      ].map((sql) => db?.prepare(sql).all());
+    };
+
+    it('refuses a worker that inherited the lead’s name, and the lead keeps its session and claims', async () => {
+      as('lead');
+      const lead = await started('lead');
+      await startTask('T001', env.tempDir, env.accessor);
+      const before = await rows();
+
+      const refused = await start('worker');
+      expect(refused).toMatchObject({
+        success: false,
+        error: {
+          code: 'E_SESSION_CONFLICT',
+          fix: expect.stringContaining('CLEO_AGENT_ID=worker cleo session start --agent worker'),
+          details: { callerAgent: 'lead', requestedAgent: 'worker', activeSessionId: lead },
+        },
+      });
+      expect(refused.error?.message).toMatch(/lead.*worker/);
+      expect(await rows()).toEqual(before);
+
+      expect(await boundId()).toBe(lead);
+      await startTask('T002', env.tempDir, env.accessor);
+      expect((await claimOf('T002'))?.sessionId).toBe(lead);
+
+      // The printed command gives the worker a session its next bare call resolves.
+      as('worker');
+      const worker = await started('worker');
+      expect(await boundId()).toBe(worker);
+      as('lead');
+      expect(await boundId()).toBe(lead);
+    });
+
+    it('lets an agent start again after its own session ended', async () => {
+      as('lead');
+      await endSession(await started('lead'), undefined, env.tempDir);
+      const again = await started('lead');
+      expect(await boundId()).toBe(again);
+    });
+
+    it('gives two concurrent starts under one name one winner', async () => {
+      as('shared');
+      const results = await Promise.all([start('one'), start('two')]);
+      const [won, ...others] = results.filter((r) => r.success);
+      expect(others).toEqual([]);
+      expect(results.find((r) => !r.success)?.error?.code).toBe('E_SESSION_CONFLICT');
+      expect(await boundId()).toBe(won?.data?.id);
+    });
+
+    it('a subagent under the hook’s exported name starts its own session once', async () => {
+      // The hook exports a unique name per subagent; the lead has none.
+      as('a1b2c3');
+      const worker = await started('worker');
+      expect(await boundId()).toBe(worker);
+      expect((await start('worker-2')).error?.code).toBe('E_SESSION_CONFLICT');
+      expect(await boundId()).toBe(worker);
+      as('');
+      expect(await boundId()).toBe(LEAD);
+
+      // One whose first write already made a session keeps it.
+      as('d4e5f6');
+      await startTask('T001', env.tempDir, env.accessor);
+      const own = (await claimOf('T001'))?.sessionId;
+      expect((await start('other')).error?.details).toMatchObject({ activeSessionId: own });
+      expect(await boundId()).toBe(own);
+    });
+
+    it('an old row’s agent field is no alias, even when the caller’s key names the row', async () => {
+      const id = 'ses_20260101000000_01dd01';
+      await createSession(
+        {
+          id,
+          name: 'old',
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: new Date().toISOString(),
+          agent: 'claude-code',
+          agentHandle: 'fixture-other',
+        },
+        env.tempDir,
+      );
+      as('claude-code');
+      await bindTerminalToSession(id, env.tempDir, resolveTerminalKeys());
+      expect(await resolveBoundSession(env.tempDir)).toBeNull();
+      vi.stubEnv('CLEO_SESSION_ID', id);
+      expect(await resolveBoundSession(env.tempDir)).toBeNull();
+    });
   });
 
   describe('non-provider parent resolution without ppid:1 (T15242)', () => {

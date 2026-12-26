@@ -35,6 +35,7 @@ import {
   sql,
 } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
 import {
   getCurrentConnectionSessionId,
@@ -1045,11 +1046,26 @@ function splitTerminalKeys(keys: readonly TerminalKey[]): TerminalKeyTiers {
   };
 }
 
+/** The key of one named agent: qualified by its name, or its `#agent=` process anchor. */
+function ownAgentKey(keys: readonly TerminalKey[]): TerminalKey | undefined {
+  return (
+    keys.find((k) => k.kind === 'agent') ??
+    keys.find((k) => k.kind === 'harness' && k.key.includes('#agent='))
+  );
+}
+
 /** One stored binding row, as read for resolution (T12500). */
 interface BindingRow {
   readonly sessionId: string;
   readonly boundByProvider: boolean;
+  readonly keySource: string;
 }
+
+/**
+ * `key_source` of an agent key whose caller started the session under another `--agent` name
+ * (T15876). Written only by {@link bindStartedSession}; no earlier release wrote it.
+ */
+const STARTED_UNDER_OTHER_NAME = 'session-start';
 
 /**
  * Read one binding row by key (T12500).
@@ -1066,6 +1082,7 @@ async function readBinding(
     .select({
       sessionId: sessionTerminalBindings.sessionId,
       boundByProvider: sessionTerminalBindings.boundByProvider,
+      keySource: sessionTerminalBindings.keySource,
     })
     .from(sessionTerminalBindings)
     .where(eq(sessionTerminalBindings.bindingKey, key.key))
@@ -1100,9 +1117,28 @@ function upsertBinding(
     })
     .onConflictDoUpdate({
       target: sessionTerminalBindings.bindingKey,
-      set: { keySource: key.source, keyKind: key.kind, sessionId, boundByProvider, boundAt },
+      set: {
+        // Rebinding the same session keeps STARTED_UNDER_OTHER_NAME.
+        keySource: sql`CASE WHEN ${sessionTerminalBindings.sessionId} = ${sessionId} THEN ${sessionTerminalBindings.keySource} ELSE ${key.source} END`,
+        keyKind: key.kind,
+        sessionId,
+        boundByProvider,
+        boundAt,
+      },
     })
     .run();
+}
+
+/** The live session other than `sessionId` that `key` names; one proven gone holds nothing. */
+async function otherLiveHolder(
+  db: Awaited<ReturnType<typeof getDb>>,
+  key: TerminalKey,
+  sessionId: string,
+  root: string,
+): Promise<Session | null> {
+  const row = await readBinding(db, key);
+  if (!row || row.sessionId === sessionId) return null;
+  return (await isSessionProvenGone(row.sessionId, root)) ? null : getSession(row.sessionId, root);
 }
 
 /**
@@ -1257,6 +1293,14 @@ export async function bindTerminalToSession(
     const db = await getDb(scope.worktreeRoot);
     const bound: TerminalKey[] = [];
     for (const key of candidates) {
+      // T15876: a named agent resolves by its own key, so it never takes the worktree
+      // from the live session (its lead's) that worktree names.
+      if (
+        agent &&
+        key === worktree &&
+        (await otherLiveHolder(db, key, sessionId, scope.worktreeRoot))
+      )
+        continue;
       // T14869: a caller in its own worktree is identified by it, so the keys
       // it shares with teammates (provider id, pane, tab) never move off
       // another live session; they are bound only when free.
@@ -1358,6 +1402,72 @@ export async function bindCallingTerminalKinds(
     // refused with E_SESSION_UNBOUND until it binds another way.
     return [];
   }
+}
+
+/**
+ * Bind the session a `session start` just inserted (T15876). Call it inside the
+ * transaction that inserted the row: a refusal rolls the whole start back.
+ *
+ * Two agents that share a conversation and a `CLEO_AGENT_ID` share one agent key, and
+ * CLEO cannot tell their calls apart. So a start never takes that key from another live
+ * session, and one named differently from `CLEO_AGENT_ID` must end up holding it, or its
+ * own caller could not resolve it.
+ *
+ * @param sessionId - The inserted session.
+ * @param root - Project root.
+ * @param name - The agent name the session was started under.
+ * @returns Bound key kinds, most specific first.
+ * @throws CleoError `E_SESSION_CONFLICT` naming both identities and the command to run.
+ * @task T15876
+ */
+export async function bindStartedSession(
+  sessionId: string,
+  root: string,
+  name: string | null,
+): Promise<TerminalKeyKind[]> {
+  const key = ownAgentKey(resolveTerminalKeys());
+  const db = await getDb(root);
+  const holder = key ? await otherLiveHolder(db, key, sessionId, root) : null;
+  // While serving a connection the keys are the host's: leave a held one alone.
+  if (isServingConnection()) return holder ? [] : bindCallingTerminalKinds(sessionId, root);
+  const caller = process.env['CLEO_AGENT_ID']?.trim();
+  const crossed = Boolean(caller && name && name !== caller);
+  if (!holder) {
+    const bound = await bindCallingTerminalKinds(sessionId, root);
+    if (!crossed) return bound;
+    const t = sessionTerminalBindings;
+    const marked =
+      key &&
+      db
+        .update(t)
+        .set({ keySource: STARTED_UNDER_OTHER_NAME })
+        .where(and(eq(t.bindingKey, key.key), eq(t.sessionId, sessionId)))
+        .run();
+    if (marked && Number(marked.changes) === 1) return bound;
+  }
+  const renamed = crossed && name ? shellQuote(name) : null;
+  const start = renamed
+    ? `As a separate agent, run 'CLEO_AGENT_ID=${renamed} cleo session start --agent ${renamed}' and set CLEO_AGENT_ID=${renamed} on every later cleo command.`
+    : "As a separate agent, set CLEO_AGENT_ID=<your agent name> on every cleo command, then run 'cleo session start --agent <your agent name>'.";
+  // @sync-invariant none:local-only Terminal bindings are machine-local; a held agent key stops a start here only.
+  throw new CleoError(
+    ExitCode.SESSION_EXISTS,
+    holder
+      ? `CLEO_AGENT_ID=${caller} already has an active session (${holder.id}, agent '${holder.agentIdentifier || holder.agentHandle || caller}'); starting '${name ?? caller}' under the same CLEO_AGENT_ID would take over its binding.`
+      : `A session named '${name}' could not be bound to CLEO_AGENT_ID=${caller}, so this caller could not use it.`,
+    {
+      codeName: 'E_SESSION_CONFLICT',
+      fix: holder
+        ? `${start} If ${holder.id} is your own, keep working in it, or run 'cleo session end' before starting another.`
+        : start,
+      details: {
+        field: 'CLEO_AGENT_ID',
+        callerAgent: caller ?? null,
+        requestedAgent: name,
+        ...(holder && { activeSessionId: holder.id }),
+      },
+    },
+  );
 }
 
 /**
@@ -1568,8 +1678,12 @@ async function matchesCaller(
   agentId = callerAgent(keys),
 ): Promise<boolean> {
   const name = session.agentIdentifier || session.agentHandle;
-  // `agent` holds the CLEO_AGENT_ID that started a session under another --agent name.
-  if (agentId && name && name !== agentId && session.agent !== agentId) return false;
+  if (agentId && name && name !== agentId) {
+    // Only the row `bindStartedSession` marked proves this caller started it under that name.
+    const own = ownAgentKey(keys);
+    const row = own && (await readBinding(await getDb(root), own));
+    if (row?.sessionId !== session.id || row.keySource !== STARTED_UNDER_OTHER_NAME) return false;
+  }
   const provider = keys.find((k) => k.kind === 'provider');
   if (!provider) return true;
   return (await boundConversations(session.id, root)).every((key) => key === provider.key);
@@ -2237,13 +2351,9 @@ export async function ensureAgentSession(
   parentSessionId?: string | null,
   operation?: string,
 ): Promise<string | null> {
-  const { agent: named, worktree, provider, pane } = splitTerminalKeys(keys);
+  const { worktree, provider } = splitTerminalKeys(keys);
   const agentId = env['CLEO_AGENT_ID']?.trim();
-  const agent =
-    named ??
-    (agentId && pane?.kind === 'harness' && pane.key.includes(`#agent=${agentId}`)
-      ? pane
-      : undefined);
+  const agent = ownAgentKey(keys);
   const ambiguous = keys.find((k) => k.kind === 'ambiguous');
   if (!provider && !agent && !ambiguous) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
