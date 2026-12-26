@@ -333,6 +333,23 @@ describe('T15075 — released lease rows are pruned on claim', () => {
     }
     expect(laneRows()).toBe(1);
   });
+
+  it('T15086: MAX(epoch) claim scan uses covering index ix_writer_leases_scope_lane_epoch (O(log n)) on both scopes', () => {
+    for (const [label, db, scope] of [
+      ['project', projectNative, 'project'],
+      ['global', globalNative, 'global'],
+    ] as const) {
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT COALESCE(MAX(epoch), 0) + 1 AS e FROM ${WRITER_LEASES_TABLE} WHERE scope = ? AND lane = ?`,
+        )
+        .all(scope, 'tasks') as Array<{ detail: string }>;
+      const joined = plan.map((r) => r.detail).join(' | ');
+      expect(joined, `${label} query plan`).toContain('ix_writer_leases_scope_lane_epoch');
+      expect(joined, `${label} query plan`).toContain('SEARCH');
+      expect(joined, `${label} query plan`).not.toContain('SCAN');
+    }
+  });
 });
 
 // ── AC2 — per-scope independence ──────────────────────────────────────────────

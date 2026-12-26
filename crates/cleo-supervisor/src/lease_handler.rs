@@ -473,6 +473,17 @@ impl LeaseArbiter {
                             req.ttl_ms,
                         ],
                     )?;
+                    // Prune the lane's released rows in the same BEGIN IMMEDIATE
+                    // transaction (T15086, mirrors Node T15075). The new active row
+                    // holds the highest epoch, keeping the fence monotonic and
+                    // preventing unbounded table growth.
+                    conn.execute(
+                        &format!(
+                            "DELETE FROM {WRITER_LEASES_TABLE} \
+                             WHERE scope = ?1 AND lane = ?2 AND active = 0"
+                        ),
+                        rusqlite::params![scope, lane],
+                    )?;
                     Ok(ClaimOutcome::Granted { epoch: next_epoch })
                 }
                 Some(row) if row.holder_id == req.holder_id => {
@@ -798,6 +809,7 @@ mod tests {
           acquired_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL, \
           reentrancy_depth INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 1);\
         CREATE UNIQUE INDEX IF NOT EXISTS ux_writer_leases_active ON _writer_leases (scope, lane) WHERE active = 1;\
+        CREATE INDEX IF NOT EXISTS ix_writer_leases_scope_lane_epoch ON _writer_leases (scope, lane, epoch);\
         CREATE TABLE IF NOT EXISTS _writer_queue (\
           ticket INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, lane TEXT NOT NULL, \
           holder_id TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 100, \

@@ -52,6 +52,7 @@ const BOOTSTRAP_DDL: &str = "\
       acquired_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL, \
       reentrancy_depth INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 1);\
     CREATE UNIQUE INDEX IF NOT EXISTS ux_writer_leases_active ON _writer_leases (scope, lane) WHERE active = 1;\
+    CREATE INDEX IF NOT EXISTS ix_writer_leases_scope_lane_epoch ON _writer_leases (scope, lane, epoch);\
     CREATE TABLE IF NOT EXISTS _writer_queue (\
       ticket INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, lane TEXT NOT NULL, \
       holder_id TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 100, \
@@ -305,4 +306,116 @@ async fn v1_1_without_arbiter_returns_unavailable() {
     }
 
     server.abort();
+}
+
+/// T15086: supervisor claim prunes released `_writer_leases` rows in the same
+/// transaction, keeps the epoch fence strictly monotonic, and leaves sibling
+/// lanes untouched.
+#[test]
+fn supervisor_claim_prunes_released_rows_and_keeps_epoch_fence_monotonic() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cleo.db");
+    let conn = rusqlite::Connection::open(&db_path).expect("open");
+    conn.execute_batch(BOOTSTRAP_DDL).expect("bootstrap");
+
+    let now = 1_700_000_000_000_i64;
+    for epoch in 1..=50_i64 {
+        conn.execute(
+            "INSERT INTO main._writer_leases \
+             (scope, lane, holder_id, holder_pid, epoch, acquired_at, heartbeat_at, ttl_ms, reentrancy_depth, active) \
+             VALUES ('project', 'tasks', 'old', 1, ?1, ?2, ?2, 30000, 0, 0)",
+            rusqlite::params![epoch, now],
+        )
+        .expect("seed released tasks row");
+    }
+    conn.execute(
+        "INSERT INTO main._writer_leases \
+         (scope, lane, holder_id, holder_pid, epoch, acquired_at, heartbeat_at, ttl_ms, reentrancy_depth, active) \
+         VALUES ('project', 'brain', 'other-lane', 1, 7, ?1, ?1, 30000, 0, 0)",
+        rusqlite::params![now],
+    )
+    .expect("seed sibling brain row");
+
+    let resolver_path = db_path.clone();
+    let resolver: ScopeDbResolver = Arc::new(move |_scope| Ok(resolver_path.clone()));
+    let arbiter = LeaseArbiter::new(resolver);
+
+    let count_lane = |lane: &str| -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM main._writer_leases WHERE scope = 'project' AND lane = ?1",
+            rusqlite::params![lane],
+            |r| r.get(0),
+        )
+        .expect("count")
+    };
+    let acquire_req = |holder: &str| {
+        LeaseRequest::LeaseAcquire(LeaseAcquireReq {
+            scope: DbScope::Project,
+            lane: LeaseLane::Tasks,
+            holder_id: holder.into(),
+            priority: 0,
+            ttl_ms: 30_000,
+            reentrant: true,
+        })
+    };
+
+    // First supervisor claim sees MAX(epoch) = 50, takes 51, and prunes the 50 released rows.
+    let epoch1 = match arbiter.handle(acquire_req("h1")) {
+        LeaseResponse::LeaseGranted(g) => g.epoch,
+        other => panic!("expected grant, got {other:?}"),
+    };
+    assert_eq!(epoch1, 51);
+    assert_eq!(count_lane("tasks"), 1, "released tasks rows must be pruned");
+    assert_eq!(count_lane("brain"), 1, "sibling lane rows must stay untouched");
+
+    // Repeated release + claim keeps the epoch fence strictly monotonic and row count at 1.
+    for i in 1..=5_u64 {
+        let holder = format!("h{i}");
+        let next_holder = format!("h{}", i + 1);
+        let rel = arbiter.handle(LeaseRequest::LeaseRelease(LeaseReleaseReq {
+            scope: DbScope::Project,
+            lane: LeaseLane::Tasks,
+            holder_id: holder,
+            epoch: 50 + i,
+        }));
+        assert!(matches!(rel, LeaseResponse::LeaseGranted(_)), "got {rel:?}");
+        let next_epoch = match arbiter.handle(acquire_req(&next_holder)) {
+            LeaseResponse::LeaseGranted(g) => g.epoch,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(next_epoch, 51 + i);
+        assert_eq!(count_lane("tasks"), 1);
+    }
+}
+
+/// T15086: per-lane `MAX(epoch)` claim query uses covering index
+/// `ix_writer_leases_scope_lane_epoch` (`O(log n)` `SEARCH`, never `SCAN`).
+#[test]
+fn supervisor_max_epoch_query_uses_covering_index() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("cleo.db");
+    let conn = rusqlite::Connection::open(&db_path).expect("open");
+    conn.execute_batch(BOOTSTRAP_DDL).expect("bootstrap");
+
+    let mut stmt = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT COALESCE(MAX(epoch), 0) + 1 FROM main._writer_leases \
+             WHERE scope = ?1 AND lane = ?2",
+        )
+        .expect("prepare explain");
+    let details: Vec<String> = stmt
+        .query_map(rusqlite::params!["project", "tasks"], |r| r.get::<_, String>(3))
+        .expect("query plan")
+        .collect::<Result<_, _>>()
+        .expect("collect plan");
+    let joined = details.join(" | ");
+    assert!(
+        joined.contains("ix_writer_leases_scope_lane_epoch"),
+        "expected covering index ix_writer_leases_scope_lane_epoch, got: {joined}"
+    );
+    assert!(
+        joined.contains("SEARCH") && !joined.contains("SCAN"),
+        "expected O(log n) SEARCH without table SCAN, got: {joined}"
+    );
 }

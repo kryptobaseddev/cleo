@@ -84,6 +84,7 @@ import { installSchemaWriteGuard } from './worktree-build-guard.js';
 import {
   assertWriterLeaseActiveIndexPresent,
   WRITER_LEASES_ACTIVE_INDEX,
+  WRITER_LEASES_EPOCH_INDEX,
   WRITER_LEASES_TABLE,
   WRITER_QUEUE_TABLE,
 } from './writer-lease-schema.js';
@@ -1573,6 +1574,7 @@ const COLD_OPEN_LEASE_BOOTSTRAP_DDL: readonly string[] = [
      active INTEGER NOT NULL DEFAULT 1
    )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS ${WRITER_LEASES_ACTIVE_INDEX} ON ${WRITER_LEASES_TABLE} (scope, lane) WHERE active = 1`,
+  `CREATE INDEX IF NOT EXISTS ${WRITER_LEASES_EPOCH_INDEX} ON ${WRITER_LEASES_TABLE} (scope, lane, epoch)`,
   `CREATE TABLE IF NOT EXISTS ${WRITER_QUEUE_TABLE} (
      ticket INTEGER PRIMARY KEY AUTOINCREMENT,
      scope TEXT NOT NULL,
@@ -1595,11 +1597,12 @@ const COLD_OPEN_LEASE_BOOTSTRAP_DDL: readonly string[] = [
 function ensureColdOpenLeaseTables(nativeDb: DatabaseSync): void {
   // Every object present: run no DDL at all, so a read-only open stays DDL-free (T15073).
   const present = nativeDb
-    .prepare('SELECT count(*) AS n FROM main.sqlite_master WHERE name IN (?, ?, ?, ?, ?)')
+    .prepare('SELECT count(*) AS n FROM main.sqlite_master WHERE name IN (?, ?, ?, ?, ?, ?)')
     .get(
       '__drizzle_migrations',
       WRITER_LEASES_TABLE,
       WRITER_LEASES_ACTIVE_INDEX,
+      WRITER_LEASES_EPOCH_INDEX,
       WRITER_QUEUE_TABLE,
       'ix_writer_queue_order',
     ) as { n: number };

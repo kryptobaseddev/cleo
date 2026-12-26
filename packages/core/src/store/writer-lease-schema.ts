@@ -56,6 +56,11 @@ export const WRITER_QUEUE_TABLE = '_writer_queue' as const;
 export const WRITER_LEASES_ACTIVE_INDEX = 'ux_writer_leases_active' as const;
 
 /**
+ * Covering index for per-lane `MAX(epoch)` lookups during lease claims (T15086).
+ */
+export const WRITER_LEASES_EPOCH_INDEX = 'ix_writer_leases_scope_lane_epoch' as const;
+
+/**
  * `_writer_leases` — at most ONE active row per `(scope, lane)`.
  *
  * The single-active invariant is enforced by the raw-SQL partial-UNIQUE index
@@ -65,30 +70,34 @@ export const WRITER_LEASES_ACTIVE_INDEX = 'ux_writer_leases_active' as const;
  * a `.unique()` here (it would emit a NON-partial unique that wrongly forbids a
  * second released row for the same lane).
  */
-export const writerLeases = sqliteTable(WRITER_LEASES_TABLE, {
-  /** Surrogate primary key (autoincrement via INTEGER PRIMARY KEY rowid alias). */
-  id: integer('id').primaryKey(),
-  /** The cleo.db scope — `'project'` | `'global'`. */
-  scope: text('scope').notNull(),
-  /** The write lane — `'tasks'` | `'brain'` | `'bulk'`. */
-  lane: text('lane').notNull(),
-  /** Process+lane holder identity (e.g. `pid-42:tasks`). */
-  holderId: text('holder_id').notNull(),
-  /** OS process id of the holder, used for stale-holder pid-liveness reclaim. */
-  holderPid: integer('holder_pid').notNull(),
-  /** Monotonic fence, bumped on reclaim; epoch-CAS rejects a stale holder's write. */
-  epoch: integer('epoch').notNull(),
-  /** Acquisition timestamp (epoch ms). */
-  acquiredAt: integer('acquired_at').notNull(),
-  /** Last heartbeat timestamp (epoch ms), advanced by renew. */
-  heartbeatAt: integer('heartbeat_at').notNull(),
-  /** Lease time-to-live in milliseconds. */
-  ttlMs: integer('ttl_ms').notNull(),
-  /** Re-entrancy depth — the durable refcount; row freed when it returns to 0. */
-  reentrancyDepth: integer('reentrancy_depth').notNull().default(1),
-  /** `1` while held, `0` once released. The partial-unique index keys on `active = 1`. */
-  active: integer('active').notNull().default(1),
-});
+export const writerLeases = sqliteTable(
+  WRITER_LEASES_TABLE,
+  {
+    /** Surrogate primary key (autoincrement via INTEGER PRIMARY KEY rowid alias). */
+    id: integer('id').primaryKey(),
+    /** The cleo.db scope — `'project'` | `'global'`. */
+    scope: text('scope').notNull(),
+    /** The write lane — `'tasks'` | `'brain'` | `'bulk'`. */
+    lane: text('lane').notNull(),
+    /** Process+lane holder identity (e.g. `pid-42:tasks`). */
+    holderId: text('holder_id').notNull(),
+    /** OS process id of the holder, used for stale-holder pid-liveness reclaim. */
+    holderPid: integer('holder_pid').notNull(),
+    /** Monotonic fence, bumped on reclaim; epoch-CAS rejects a stale holder's write. */
+    epoch: integer('epoch').notNull(),
+    /** Acquisition timestamp (epoch ms). */
+    acquiredAt: integer('acquired_at').notNull(),
+    /** Last heartbeat timestamp (epoch ms), advanced by renew. */
+    heartbeatAt: integer('heartbeat_at').notNull(),
+    /** Lease time-to-live in milliseconds. */
+    ttlMs: integer('ttl_ms').notNull(),
+    /** Re-entrancy depth — the durable refcount; row freed when it returns to 0. */
+    reentrancyDepth: integer('reentrancy_depth').notNull().default(1),
+    /** `1` while held, `0` once released. The partial-unique index keys on `active = 1`. */
+    active: integer('active').notNull().default(1),
+  },
+  (table) => [index(WRITER_LEASES_EPOCH_INDEX).on(table.scope, table.lane, table.epoch)],
+);
 
 /**
  * `_writer_queue` — FIFO + priority waiters per `(scope, lane)`.
