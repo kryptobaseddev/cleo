@@ -131,6 +131,36 @@ describe('cloud status sync clause: the stream position (T13370)', () => {
     );
     const before = syncStreamClause(stream(none));
     expect(before).not.toContain('cut at');
-    expect(before).toContain('server fields unknown until T12343/S4');
+    // T13717: the real state, never a slice that shipped.
+    expect(before).not.toMatch(/T12343|S4|server fields unknown/);
+    // The fact's own reason is what is shown.
+    expect(before).toContain('not yet');
+  });
+});
+
+describe('cloud status sync clause: live server facts (T13717)', () => {
+  const none = { count: 0, oldestAt: null, long: [], warnDays: 7 };
+  it('shows last pushed, pulled, server head, lag and synced devices once known', () => {
+    const line = syncStreamClause({
+      ...stream(none),
+      unsentOps: { known: true, value: 0 },
+      lastPushedSeq: { known: true, value: 8 },
+      lastPulledSeq: { known: true, value: 9 },
+      serverHeadSeq: { known: true, value: 9 },
+      lag: { known: true, value: { ops: 0, ms: 0 } },
+      devices: { known: true, value: [{ deviceId: 'd1', lastSyncAt: null }] },
+    });
+    expect(line).toContain('pushed to 8');
+    expect(line).toContain('pulled to 9');
+    expect(line).toContain('server head 9');
+    expect(line).toContain('lag 0 op(s)');
+    expect(line).toContain('1 device(s) synced');
+    expect(line).not.toMatch(/T12343|S4|server fields unknown|server head not read/);
+  });
+
+  it('says the server head was not read when the journal is live but the server was not asked', () => {
+    const line = syncStreamClause({ ...stream(none), unsentOps: { known: true, value: 2 } });
+    expect(line).toContain('server head not read');
+    expect(line).not.toMatch(/T12343|S4/);
   });
 });

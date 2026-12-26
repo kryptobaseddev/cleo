@@ -137,3 +137,8 @@ kinds:
     canonicalHome: ssot
     publishMirror: docs/migration/
     rawMdAllowed: false
+  # T15039: a task's runnable procedure, one per task; store-only like handoffs.
+  runbook:
+    canonicalHome: ssot
+    publishMirror: docs/runbook/
+    rawMdAllowed: false

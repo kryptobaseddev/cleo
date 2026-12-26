@@ -38,7 +38,7 @@ import type { BrainObservationType } from '../facade.js';
  * - `agent`           — produced by a spawned agent at task time.
  * - `session-debrief` — synthesized at session end by the debrief pipeline.
  * - `claude-mem`      — imported from a claude-mem migration batch.
- * - `manual`          — typed directly by the owner via `cleo memory observe`.
+ * - `manual`          — captured directly by a human or agent via `cleo memory observe`.
  *
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
@@ -81,9 +81,9 @@ export interface ObserveBrainParams {
   /**
    * T549 Wave 1-A: source reliability level.
    * Overrides the default routing. If omitted, routing is determined automatically:
-   * - sourceType 'manual' → 'owner'
    * - sourceType 'session-debrief' → 'task-outcome'
-   * - otherwise → 'agent'
+   * - otherwise (including manual capture) → 'agent'
+   * Capture method alone does not establish owner authority or verification.
    */
   sourceConfidence?: BrainSourceConfidence;
   /**

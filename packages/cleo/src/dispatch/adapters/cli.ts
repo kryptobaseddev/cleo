@@ -14,7 +14,9 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type * as DescribeOperation from '@cleocode/core/dispatch/describe-operation';
+import { CleoError } from '@cleocode/core/errors';
 import { hooks, RESPONSE_HOOK_BUDGET_MS } from '@cleocode/core/hooks/registry';
 import type { HookDispatchOutcome } from '@cleocode/core/hooks/types';
 import { pushWarning } from '@cleocode/core/output';
@@ -32,7 +34,7 @@ import { Dispatcher } from '../dispatcher.js';
 import { createLazyDomainHandlers } from '../domains/lazy.js';
 import { createAudit } from '../middleware/audit.js';
 import { createBudgetEnforcement } from '../middleware/budget-enforcement.js';
-import { createClaimHeartbeat } from '../middleware/claim-heartbeat.js';
+import { createClaimHeartbeat, isPureReadClaimOp } from '../middleware/claim-heartbeat.js';
 import { createFieldFilter } from '../middleware/field-filter.js';
 import { createIdempotency } from '../middleware/idempotency.js';
 import { createMutateMinimalEnvelope } from '../middleware/mutate-minimal-envelope.js';
@@ -40,6 +42,7 @@ import { createMviRecordProjection } from '../middleware/mvi-record-projection.j
 import { createSanitizer } from '../middleware/sanitizer.js';
 import { createSessionResolver } from '../middleware/session-resolver.js';
 import { createStoreWriteGuard } from '../middleware/store-write-guard.js';
+import { createTaskV1Projection } from '../middleware/task-v1-projection.js';
 import { createTelemetry } from '../middleware/telemetry.js';
 import { createWriteActor } from '../middleware/write-actor.js';
 import type { DispatchRequest, DispatchResponse, Gateway } from '../types.js';
@@ -203,8 +206,15 @@ const BARREL_FREE_OPERATIONS: ReadonlySet<string> = new Set([
   'query:tasks.find',
   'query:tasks.list',
   'query:tasks.current',
+  // T15800: ranking (including --explain) and worktree classification read
+  // tasks, patterns or git state without hooks, release rules or skills.
+  'query:tasks.next',
+  'query:worktree.list',
   'query:session.status',
   'query:session.briefing.show',
+  // Both read through DocsReadModel without the CAAMP skill catalog or its parsers.
+  'query:docs.fetch',
+  'query:docs.list',
 ]);
 
 /**
@@ -226,6 +236,24 @@ export async function prepareCoreFor(
   if (BARREL_FREE_OPERATIONS.has(`${gateway}:${domain}.${operation}`)) return;
   await import('@cleocode/core/registrations');
   await ensureCaampLibrary();
+}
+
+/**
+ * Tell CORE which directory this CLI caller runs in (T14869), so a call from
+ * a linked git worktree resolves the session bound to that worktree with no
+ * `CLEO_SESSION_ID`. Only the CLI registers it: the daemon gateway serves
+ * many callers, and its own cwd identifies none of them.
+ */
+async function registerCliCaller(): Promise<void> {
+  let cwd: string;
+  try {
+    cwd = process.cwd();
+  } catch {
+    // A deleted cwd identifies no worktree.
+    return;
+  }
+  const { setCallerDirectory } = await import('@cleocode/core/sessions/terminal-identity');
+  setCallerDirectory(cwd);
 }
 
 let _dispatcher: Dispatcher | null = null;
@@ -290,18 +318,40 @@ export function createCliGatewayHandler(): GatewayHandler {
  * There is no newest-active-row tier: from an unbound terminal it names
  * another agent's session, so an unbound request carries NO session id.
  *
- * Returns null on any failure (many CLI commands don't need a session).
+ * Ambiguous mutations must stop before implicit start. Session commands
+ * resolve their own selectors so explicit inspection and resume still work.
  *
  * @epic T4959
  * @task T11344
  * @task T12499
  * @task T12500
  */
-export async function lookupCliSession(): Promise<string | null> {
+export async function lookupCliSession(
+  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
+): Promise<string | null> {
   try {
-    const { resolveBoundSessionId } = await import('@cleocode/core/store/session-store');
-    return await resolveBoundSessionId();
-  } catch {
+    const { resolveBoundSessionId, takeCrashResumeNotices } = await import(
+      '@cleocode/core/store/session-store'
+    );
+    // T14863: a pure-read claim op resolves its caller without writing a binding row.
+    const status = req?.domain === 'session' && req.operation === 'status';
+    const readOnly = status || (req !== undefined && isPureReadClaimOp(req));
+    const id = await resolveBoundSessionId(
+      undefined,
+      undefined,
+      readOnly ? { readOnly } : undefined,
+    );
+    // T14996: a session resumed after a crash under the same provider id is reported once.
+    for (const notice of takeCrashResumeNotices()) reportSessionNotice(req, notice);
+    return id;
+  } catch (error) {
+    if (
+      req?.gateway === 'mutate' &&
+      req.domain !== 'session' &&
+      error instanceof CleoError &&
+      error.code === ExitCode.SESSION_AMBIGUOUS
+    )
+      throw error;
     return null;
   }
 }
@@ -309,10 +359,11 @@ export async function lookupCliSession(): Promise<string | null> {
 /**
  * Session heartbeat for the CLI (T12502 · T12540 · T14546). After a bound
  * session's mutation succeeds: refresh its `lastActivity` (at most once a
- * minute) and renew every claim lease it holds in the current project — one
- * best-effort beat, never a second write per command. Before a bound session's
- * read: renew only a lease whose time is half gone, so a worker that waited on
- * CI or a review round reads its claim as live.
+ * minute), renew every claim lease it holds in the current project, and refresh
+ * a lead's crash checkpoint — one best-effort beat, never a second write per
+ * command for ordinary workers. Before a bound session's read: renew only a
+ * lease whose time is half gone, so a worker that waited on CI or a review
+ * round reads its claim as live.
  *
  * @param req - The mutation that just succeeded, or the read about to run.
  * @param sessionId - The bound session that made it.
@@ -336,27 +387,88 @@ export async function heartbeatCliSession(req: DispatchRequest, sessionId: strin
 }
 
 /**
- * Warn on stderr when a CLI mutation runs with no bound session (T12500).
+ * Report a CLI mutation that runs with no bound session (T12500, T14866).
  *
  * Without a binding the mutation is attributed to NO session (audit row,
  * completion stamp, memory links) and the lifecycle epic-scope guard has no
- * session to check. That used to be silent. One line on stderr — never stdout,
- * which carries the single LAFS envelope (ADR-086) — and only when some
- * session IS active, i.e. when the old newest-row fallback would have
- * attributed the call to it. Suppressed by `--quiet`.
+ * session to check, so the caller must be told. Only when some session IS
+ * active, i.e. when the old newest-row fallback would have attributed the call.
+ *
+ * Where it goes (T14866): in JSON mode it is a W_SESSION_UNBOUND entry in the
+ * envelope's meta.warnings and nothing is written to stderr, so
+ * cleo add ... 2>&1 | jq still parses (stdout and stderr both carry only the
+ * one envelope). In human mode it stays one stderr line. --quiet drops it.
  *
  * @param req - The unattributed mutation request.
  * @task T12500
+ * @task T14866
  */
 export async function warnUnboundMutation(req: DispatchRequest): Promise<void> {
-  if (getFormatContext().quiet) return;
+  const ctx = getFormatContext();
+  if (ctx.quiet) return;
   const { hasActiveSession } = await import('@cleocode/core/store/session-store');
   if (!(await hasActiveSession())) return;
-  process.stderr.write(
-    `[cleo] warning: no session is bound to this terminal; ${req.domain}.${req.operation} ` +
-      "is not attributed to any session (bind: 'cleo session start' | " +
-      "'cleo session resume <id>' | CLEO_SESSION_ID=<id>)\n",
-  );
+  const message =
+    'no session is bound to this terminal; ' +
+    req.domain +
+    '.' +
+    req.operation +
+    " is not attributed to any session (bind: 'cleo session start' | " +
+    "'cleo session resume <id>', from your worktree when you have one | CLEO_SESSION_ID=<id>)";
+  if (ctx.format === 'human') {
+    process.stderr.write('[cleo] warning: ' + message + '\n');
+    return;
+  }
+  pushWarning({
+    // @sync-invariant none:input-shape the warning only reports missing attribution; the mutation still runs and nothing is rejected
+    code: 'W_SESSION_UNBOUND',
+    message,
+  });
+}
+
+/**
+ * Start a session for a CLI mutation that resolved none (T14996): session
+ * start is implicit on the first mutation. Core starts and binds it when the
+ * caller's terminal identity is unambiguous, closing orphaned sessions first;
+ * when one of them ran in the same harness and worktree, the new session
+ * continues it and adopts its claims. That is reported once, like the unbound
+ * warning: a W_SESSION_CONTINUED entry in meta.warnings in JSON mode, one
+ * stderr line in human mode, nothing with --quiet.
+ *
+ * @param req - The unbound mutation request.
+ * @returns The started session id, or `null` when none was started.
+ * @task T14996
+ */
+export async function startImplicitCliSession(req: DispatchRequest): Promise<string | null> {
+  const { startImplicitSession } = await import('@cleocode/core/sessions/orphan-recovery');
+  const started = await startImplicitSession(getProjectRoot());
+  if (!started) return null;
+  if (started.notice) reportSessionNotice(req, started.notice);
+  return started.sessionId;
+}
+
+/**
+ * Report a one-time session continuity notice (T14996): a W_SESSION_CONTINUED
+ * entry in meta.warnings in JSON mode, one stderr line in human mode, nothing
+ * with --quiet.
+ *
+ * @param req - The request the notice arose in, when known.
+ * @param notice - The notice text.
+ */
+function reportSessionNotice(
+  req: Pick<DispatchRequest, 'domain' | 'operation'> | undefined,
+  notice: string,
+): void {
+  const ctx = getFormatContext();
+  if (ctx.quiet) return;
+  const message = req ? `${req.domain}.${req.operation}: ${notice}` : notice;
+  if (ctx.format === 'human') process.stderr.write('[cleo] ' + message + '\n');
+  else
+    pushWarning({
+      // @sync-invariant none:input-shape a one-time notice; the command runs and nothing is rejected
+      code: 'W_SESSION_CONTINUED',
+      message,
+    });
 }
 
 /**
@@ -377,7 +489,7 @@ export function createCliDispatcher(): Dispatcher {
       // T12535: refuse mutating ops while the store's twin collapse is failed
       // (reads stay available, served from the merged TEMP shadows).
       createStoreWriteGuard(() => getProjectRoot()),
-      createSessionResolver(lookupCliSession, warnUnboundMutation), // T4959: session identity first; T12500: warn when unbound
+      createSessionResolver(lookupCliSession, warnUnboundMutation, startImplicitCliSession), // T4959: session identity first; T14996: start one implicitly; T12500: warn when still unbound
       createWriteActor(), // T13229: local write frames record the command as actor.op
       createClaimHeartbeat(heartbeatCliSession), // T12502 · T12540 · T14546: a bound session's mutation refreshes lastActivity + renews its leases; its read renews a stale lease
       createSanitizer(() => getProjectRoot()),
@@ -396,6 +508,7 @@ export function createCliDispatcher(): Dispatcher {
       // and BEFORE audit/telemetry (so they record the final budget-enforced
       // bytes). Enforces per-op ceilings from BUDGET_POLICIES (e.g. focus ≤1500).
       createBudgetEnforcement(),
+      createTaskV1Projection(), // T14981: local ledger results become durable signed task/v1 facts
       createAudit(), // T4959: CLI now gets audit trail
       createIdempotency(), // T10600: duplicate retry protection after audit wraps the response
       createTelemetry(), // T624: opt-in self-improvement telemetry
@@ -523,6 +636,7 @@ export async function dispatchFromCli(
   }
 
   await prepareCoreFor(gateway, domain, operation);
+  await registerCliCaller();
   const dispatcher = getCliDispatcher();
   const projectRoot = getProjectRoot();
   const dispatchStart = Date.now();
@@ -630,6 +744,7 @@ export async function dispatchFromCli(
         name: errorCode,
         details: response.error?.details,
         fix: response.error?.fix,
+        retryable: response.error?.retryable,
         alternatives: response.error?.alternatives,
       },
       {
@@ -686,6 +801,7 @@ function emitRawError(
       name: errorCode,
       details: response.error?.details,
       fix: response.error?.fix,
+      retryable: response.error?.retryable,
       alternatives: response.error?.alternatives,
     },
     {
@@ -732,6 +848,7 @@ export async function dispatchRaw(
   params?: Record<string, unknown>,
 ): Promise<DispatchResponse> {
   await prepareCoreFor(gateway, domain, operation);
+  await registerCliCaller();
   const dispatcher = getCliDispatcher();
   const projectRoot = getProjectRoot();
   const dispatchStart = Date.now();

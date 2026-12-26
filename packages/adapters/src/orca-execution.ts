@@ -6,7 +6,10 @@ import { execFile, execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { WorkerMcpReport } from '@cleocode/contracts/operations/orchestrate.js';
 import type {
+  OrcaActiveWorkerFailure,
+  OrcaActiveWorkerPage,
   OrcaAttempt,
   OrcaCommandReply,
   OrcaCommandResult,
@@ -25,6 +28,7 @@ import type {
 import {
   ORCA_LEAD_LAUNCH_REFUSAL,
   orcaAccountReplySchema,
+  orcaActiveWorkerPageSchema,
   orcaCommandRegistrySchema,
   orcaContextSchema,
   orcaLaunchSchema,
@@ -35,6 +39,7 @@ import {
 } from '@cleocode/contracts/orca-execution.js';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
 import { findOnPath, pathDelimiterFor, splitPathEnv } from '@cleocode/paths';
+import { stripSigningSecrets } from './providers/shared/signing-env.js';
 
 const AGENTS = { 'claude-code': 'claude', codex: 'codex', opencode: 'opencode2', grok: 'grok' };
 const MAX_DIAGNOSTIC_LENGTH = 4_096;
@@ -214,17 +219,34 @@ export class OrcaExecutionError extends Error {
 }
 
 /** Bounded argv-only process runner; stdin carries the prepared prompt unchanged. */
-export const runOrcaCommand: OrcaCommandRunner = (executable, args, cwd, input) =>
+export const runOrcaCommand: OrcaCommandRunner = (
+  executable,
+  args,
+  cwd,
+  input,
+  extraEnv,
+  timeoutMs,
+) =>
   new Promise((resolve) => {
+    const baseEnv = stripSigningSecrets(process.env);
     const child = execFile(
       executable,
       [...args],
-      { cwd, encoding: 'utf8', timeout: 90_000, maxBuffer: 4 * 1024 * 1024 },
+      {
+        cwd,
+        encoding: 'utf8',
+        timeout: timeoutMs ?? 90_000,
+        maxBuffer: 4 * 1024 * 1024,
+        // T15383: never leak parent or admin signing tokens into Orca CLI subprocesses;
+        // forward non-secret signing broker address when supplied for the launched worker.
+        env: extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv,
+      },
       (error, stdout, stderr) =>
         resolve({
           stdout,
           stderr: stderr || error?.message || '',
           exitCode: error ? (typeof error.code === 'number' ? error.code : null) : 0,
+          ...(error?.killed && { timedOut: true }),
         }),
     );
     // EPIPE is reported through the process result, never as evidence of worker exit.
@@ -254,6 +276,40 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
     this.executable = executable;
   }
 
+  /** Read a bounded local roster without choosing a coordinator or consuming mail. */
+  async activeWorkers(cwd: string): Promise<OrcaActiveWorkerPage | OrcaActiveWorkerFailure> {
+    const reply = await this.runner(
+      this.executable,
+      [
+        'orchestration',
+        'worker-list',
+        '--environment',
+        'local',
+        '--terminal-state',
+        'active',
+        '--limit',
+        '100',
+        '--full',
+        '--json',
+      ],
+      cwd,
+      undefined,
+      undefined,
+      3_000,
+    );
+    if (reply.timedOut) return 'orca-timeout';
+    if (reply.exitCode === null) return 'orca-unavailable';
+    if (reply.exitCode !== 0) return 'orca-command-failed';
+    let body: unknown;
+    try {
+      body = JSON.parse(reply.stdout);
+    } catch {
+      return 'orca-invalid-json';
+    }
+    const parsed = orcaActiveWorkerPageSchema.safeParse(body);
+    return parsed.success ? parsed.data : 'orca-invalid-response';
+  }
+
   /** Inspect hints without spawning a process; this cannot select an execution backend. */
   hasContextHints(): boolean {
     return Boolean(
@@ -263,6 +319,38 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
         process.env.ORCA_RUNTIME_SOURCE_ID ||
         process.env.ORCA_APP_VERSION,
     );
+  }
+
+  /**
+   * Write a worker's MCP profile into its worktree before worker-start (T15081).
+   * Claude Code and Codex read a project-scoped server selection from the
+   * worktree; OpenCode and Grok have none here, so their workers load every
+   * configured server and the report says so. The provider modules load on
+   * demand: they import this module.
+   * @param harness - The CLEO harness Orca launches.
+   * @param worktreePath - The worker's worktree.
+   * @param servers - Server names the worker loads.
+   * @returns What the worker loads.
+   */
+  async prepareWorkerMcp(
+    harness: OrcaLaunch['harness'],
+    worktreePath: string,
+    servers: readonly string[],
+  ): Promise<WorkerMcpReport> {
+    if (harness === 'claude-code') {
+      const { writeClaudeWorktreeMcp } = await import('./providers/claude-code/lead-mcp.js');
+      return writeClaudeWorktreeMcp(worktreePath, servers);
+    }
+    if (harness === 'codex') {
+      const { writeCodexWorktreeMcp } = await import('./providers/codex/spawn.js');
+      return writeCodexWorktreeMcp(worktreePath, servers);
+    }
+    return {
+      servers: [],
+      missing: [],
+      applied: false,
+      warning: `MCP profile not applied, an Orca ${harness} worker loads every configured server: no worktree-level server selection yet (T15099)`,
+    };
   }
 
   /**
@@ -1197,10 +1285,14 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
     try {
       await this.verifyRuntime(launch.projectRoot, attempt.context, launch.model !== undefined);
       sent = true;
+      const extraEnv = launch.signingBrokerSocket
+        ? { CLEO_SIGNING_BROKER_SOCKET: launch.signingBrokerSocket }
+        : undefined;
       const reply = await this.invoke(
         args,
         launch.projectRoot,
         binding.orcaTaskId ? undefined : launch.prompt,
+        extraEnv,
       );
       if (
         requestId &&
@@ -1545,19 +1637,23 @@ export class OrcaExecutionBackend implements OrcaRoutingAdapter {
     return reply;
   }
 
-  private async invoke(args: string[], cwd: string, input?: string): Promise<OrcaCommandReply> {
-    const result: OrcaCommandResult = await this.runner(
-      this.executable,
-      [
-        ...args,
-        '--environment',
-        'local',
-        '--json',
-        ...(args[0] === 'orchestration' ? ['--full'] : []),
-      ],
-      cwd,
-      input,
-    );
+  private async invoke(
+    args: string[],
+    cwd: string,
+    input?: string,
+    extraEnv?: Readonly<Record<string, string>>,
+  ): Promise<OrcaCommandReply> {
+    const fullArgs = [
+      ...args,
+      '--environment',
+      'local',
+      '--json',
+      ...(args[0] === 'orchestration' ? ['--full'] : []),
+    ];
+    const result: OrcaCommandResult =
+      extraEnv !== undefined
+        ? await this.runner(this.executable, fullArgs, cwd, input, extraEnv)
+        : await this.runner(this.executable, fullArgs, cwd, input);
     if (result.stdout.length > MAX_RECEIPT_LENGTH) {
       throw new OrcaExecutionError(
         'E_ORCA_RECEIPT',

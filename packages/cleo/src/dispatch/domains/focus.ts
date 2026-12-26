@@ -32,6 +32,7 @@ import type {
   FocusShowResult,
 } from '@cleocode/contracts/operations/focus';
 import type { MemoryCompactHit } from '@cleocode/contracts/operations/memory';
+import type { TaskRunbook } from '@cleocode/contracts/operations/tasks';
 import { runKnowledgeDoctor } from '@cleocode/core/doctor/knowledge';
 import {
   compactKnowledgeCoverage,
@@ -69,6 +70,9 @@ function roughTokenCount(value: unknown): number {
     return 0;
   }
 }
+
+/** Notes carried by the focus envelope: the newest five, as `cleo show` renders (T15044). */
+const FOCUS_RECENT_NOTES = 5;
 
 /** Pattern for a valid CLEO task ID (`T####`). */
 const TASK_ID_RE = /^T\d+$/i;
@@ -159,6 +163,32 @@ async function fetchAttachedDocs(
   } catch (error) {
     diagnostics['docs'] = { status: 'failed', reasons: [String(error)], evidence: [] };
     return [];
+  }
+}
+
+/**
+ * Read the task's runbook (T15039) when one of its attached docs is one.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param taskId - The focused task.
+ * @param docs - The task's attached docs.
+ * @param diagnostics - Source diagnostics; a failed read is recorded as `runbook`.
+ *
+ * @internal
+ */
+async function fetchRunbook(
+  projectRoot: string,
+  taskId: string,
+  docs: readonly FocusAttachedDoc[] | undefined,
+  diagnostics: Record<string, KnowledgeDiagnostic>,
+): Promise<TaskRunbook | null> {
+  if (!docs?.some((doc) => doc.type === 'runbook')) return null;
+  try {
+    const { readTaskRunbook } = await import('@cleocode/core/docs/runbook');
+    return await readTaskRunbook(projectRoot, taskId);
+  } catch (error) {
+    diagnostics['runbook'] = { status: 'failed', reasons: [String(error)], evidence: [] };
+    return null;
   }
 }
 
@@ -329,7 +359,7 @@ async function buildFocusEnvelope(
     };
   }
 
-  const knowledge = await runKnowledgeDoctor(projectRoot, { fix: true, budgetMs: 2000 });
+  const knowledge = await runKnowledgeDoctor(projectRoot, { budgetMs: 2000 });
   const sourceDiagnostics: Record<string, KnowledgeDiagnostic> = {};
   const task = showResult.data!.task;
 
@@ -442,6 +472,7 @@ async function buildFocusEnvelope(
   const recentActivity = fetchRecentActivity(id, projectRoot, sourceDiagnostics);
 
   // ── 9. Assemble result ────────────────────────────────────────────────────
+  const recentNotes = (task.notes ?? []).slice(-FOCUS_RECENT_NOTES);
 
   const members: FocusSagaMember[] | undefined =
     sagaMembersResult.status === 'fulfilled' && sagaMembersResult.value != null
@@ -494,9 +525,12 @@ async function buildFocusEnvelope(
       evidence: [],
     };
   }
+  const runbook = await fetchRunbook(projectRoot, id, attachedDocs, sourceDiagnostics);
   const envelope: FocusShowResult = {
     identity,
     scope,
+    // Early in the envelope: the token budget drops trailing fields first.
+    ...(runbook != null ? { runbook } : {}),
     coverage: compactKnowledgeCoverage(knowledge.health.coverage),
     ...(brainContext != null ? { brainContext } : {}),
     blockers,
@@ -506,6 +540,7 @@ async function buildFocusEnvelope(
     ...(members != null ? { members } : {}),
     ...(attachedDocs != null ? { attachedDocs } : {}),
     ...(recentActivity.length > 0 ? { recentActivity } : {}),
+    ...(recentNotes.length > 0 ? { recentNotes } : {}),
     ...(attentionDigest != null ? { attentionDigest } : {}),
     tokensEstimated: 0,
   };
@@ -534,7 +569,7 @@ const QUERY_OPS = new Set<string>(['show']);
  */
 export class FocusHandler implements DomainHandler {
   /**
-   * Execute a focus query with bounded deterministic knowledge maintenance.
+   * Execute a focus query with a bounded, read-only knowledge assessment.
    *
    * @param operation - Operation name (`'show'`).
    * @param params    - Raw params (must contain `id: string`).

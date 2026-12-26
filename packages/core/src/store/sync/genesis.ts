@@ -44,7 +44,13 @@ import {
 } from './capture.js';
 import { isSyncFlagOn, readSyncFlags, setSyncFlag } from './flags.js';
 import { type StreamCursor, writeStreamCursor } from './pull.js';
-import { baselineRowMeta, planRepair } from './repair.js';
+import {
+  baselineRowMeta,
+  identityFillAdvice,
+  planRepair,
+  syncJournalRepairCommand,
+  syncTriggersRepairCommand,
+} from './repair.js';
 import { activeReplica, persistStoreSeq, RECONCILE_DUE_KEY, type ReconcileDue } from './replica.js';
 import { hasTable } from './schema.js';
 import { sealerRowView, sealPending, sealPreconditions } from './sealer.js';
@@ -205,36 +211,38 @@ export function genesisPreconditions(
   const drift = captureTriggerDrift(db, opts.scope);
   const drifted = [...drift.missing, ...drift.differing, ...drift.extra];
   if (drifted.length > 0) {
-    return `capture triggers differ from the schema (${drifted.slice(0, 3).join(', ')}): run \`cleo doctor sync-triggers --repair\``;
+    return `capture triggers differ from the schema (${drifted.slice(0, 3).join(', ')}): run \`${syncTriggersRepairCommand(opts.scope)}\``;
   }
   if (hasTriggerSuspendTable(db)) {
     const owned = verifyOwnedTriggers(db).map((f) => `${f.name} (${f.problem})`);
-    if (owned.length > 0) return `owned triggers are unsound: ${owned.slice(0, 3).join(', ')}`;
+    if (owned.length > 0) {
+      return `owned triggers are unsound: ${owned.slice(0, 3).join(', ')}: run \`${syncTriggersRepairCommand(opts.scope)}\``;
+    }
   }
   const seal = sealPreconditions(db, env, opts.allowUnreleased === true);
   if (seal) return seal;
   if (!activeReplica(db, opts.scope)) return 'no bound replica';
   if (!rowIdentityRecipeCurrent(db, opts.scope)) {
-    return 'row identity does not follow the current recipe: run the identity fill first';
+    return 'row identity does not follow the current recipe: run `cleo doctor row-identity --refill` to plan the refill (`--refill --apply` runs it)';
   }
   const unidentified = Object.entries(unidentifiedRows(db, opts.scope));
   if (unidentified.length > 0) {
     return `rows without uid or birth_fp (${unidentified
       .slice(0, 3)
       .map(([t, n]) => `${t}: ${n}`)
-      .join(', ')}): run the identity fill first`;
+      .join(', ')}): ${identityFillAdvice(opts.scope)}`;
   }
   const suspect = db
     .prepare("SELECT substr(key, 9) AS t FROM _sync_meta WHERE key LIKE 'suspect:%' LIMIT 3")
     .all() as Array<{ t: string }>;
   if (suspect.length > 0) {
-    return `suspect tables (${suspect.map((r) => r.t).join(', ')}): run \`cleo doctor sync-journal --repair\` first`;
+    return `suspect tables (${suspect.map((r) => r.t).join(', ')}): run \`${syncJournalRepairCommand(opts.scope)}\` first`;
   }
   if (
     hasTable(db, '_sync_quarantine') &&
     db.prepare('SELECT 1 FROM _sync_quarantine LIMIT 1').get() !== undefined
   ) {
-    return 'quarantined captures: run `cleo doctor sync-journal --repair` first';
+    return `quarantined captures: run \`${syncJournalRepairCommand(opts.scope)}\` first`;
   }
   return null;
 }
@@ -278,13 +286,13 @@ function drain(
     if (r.pending.length > 0) {
       return {
         sealed,
-        refused: `captures cannot seal yet (${r.pending[0]?.reason ?? 'pending'}): run the identity fill first`,
+        refused: `captures cannot seal yet (${r.pending[0]?.reason ?? 'pending'}): ${identityFillAdvice(opts.scope)}`,
       };
     }
     if (r.quarantined.length > 0) {
       return {
         sealed,
-        refused: 'captures were quarantined: run `cleo doctor sync-journal --repair` first',
+        refused: `captures were quarantined: run \`${syncJournalRepairCommand(opts.scope)}\` first`,
       };
     }
     if (r.captures === 0) return { sealed, refused: null };

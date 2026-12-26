@@ -103,6 +103,48 @@ describe('createMviRecordProjection middleware', () => {
     expect(req.params?.['_projection']).toBeUndefined();
   });
 
+  it.each([
+    'mcp',
+    'rpc',
+    'http',
+  ] as const)('selects only search row fields on %s and keeps page metadata', async (source) => {
+    const req = makeRequest('tasks', 'find', { fields: ' id, description, id, constructor ' });
+    req.source = source;
+    const population = { matched: 5, returned: 2, truncated: true };
+    const response = await createMviRecordProjection()(req, async () =>
+      makeSuccessResponse({ results: [FULL_TASK, { id: 'T2' }], total: 5, population }),
+    );
+    expect(response.data).toEqual({
+      results: [{ id: FULL_TASK.id, description: FULL_TASK.description }, { id: 'T2' }],
+      total: 5,
+      population,
+    });
+  });
+
+  it('limits a verbose search to that request and respects the explicit compact override', async () => {
+    const mw = createMviRecordProjection();
+    const search = (params: Record<string, unknown>) => {
+      const req = makeRequest('tasks', 'find', params);
+      req.source = 'mcp';
+      return mw(req, async () => makeSuccessResponse({ results: [FULL_TASK] }));
+    };
+    const verbose = await search({ verbose: true });
+    expect(verbose.data).toEqual({ results: [FULL_TASK] });
+    expect(verbose.meta.projection).toBe('full');
+    const picked = await search({ verbose: true, fields: 'id' });
+    expect(picked.data).toEqual({ results: [{ id: FULL_TASK.id }] });
+    for (const params of [
+      {},
+      { verbose: 'false' },
+      { fields: ' , ' },
+      { verbose: true, _projection: 'mvi' },
+    ]) {
+      const compact = await search(params);
+      expect(compact.meta.projection).toBe('mvi');
+      expect(compact.data).not.toHaveProperty('results.0.description');
+    }
+  });
+
   it('does not project ops absent from PROJECTION_PLANS', async () => {
     const mw = createMviRecordProjection();
     const req = makeRequest('tasks', 'add', { title: 'x' });

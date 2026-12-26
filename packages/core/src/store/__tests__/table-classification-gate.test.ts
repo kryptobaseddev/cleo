@@ -172,6 +172,10 @@ const NOT_A_CREDENTIAL: Readonly<Record<string, string>> = Object.fromEntries(
         ['conduit_attachment_versions.storage_key', 'conduit_attachments.storage_key'],
       ],
       [
+        'verified operation identity (caller, project, operation and idempotency key), with no grant or credential bytes; it must sync to prevent replay',
+        ['tasks_rpc_grant_usage.operation_key', 'tasks_task_operation_results.key'],
+      ],
+      [
         'row key naming a projection, criterion source or profile trait',
         [
           'tasks_acceptance_projection_dirty.projection_key',
@@ -384,7 +388,10 @@ beforeAll(async () => {
     .filter(([type]) => type === 'trigger')
     .map(([, name, table]) => ({ name: name as string, table: table as string }));
 
-  if (process.env.CLEO_UPDATE_COLUMN_SNAPSHOT === '1') {
+  if (
+    process.env.CLEO_UPDATE_COLUMN_SNAPSHOT === '1' ||
+    process.env.CLEO_TEST_UPDATE_COLUMN_SNAPSHOT === '1'
+  ) {
     writeFileSync(COLUMN_SNAPSHOT, `${JSON.stringify(snapshotOf(), null, 2)}\n`);
     console.log(`[gate-a] column snapshot written: ${COLUMN_SNAPSHOT}`);
   }

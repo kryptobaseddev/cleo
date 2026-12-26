@@ -25,7 +25,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import type { LoggerConfig, LoggingConfig } from '@cleocode/contracts';
-import { getCleoHome } from '@cleocode/paths';
+import { getGlobalConfigPath, getLegacyGlobalConfigPaths } from '@cleocode/paths';
 import pino from 'pino';
 
 // T9766 — `LoggerConfig` lives in `@cleocode/contracts`. Re-export here so
@@ -323,11 +323,19 @@ function readConfigFile(path: string): Record<string, unknown> {
  * @returns The merged logger configuration.
  */
 export function resolveLoggerConfig(cleoDir: string): LoggerConfig {
-  const globalConfig = readConfigFile(join(getCleoHome(), 'config.json'));
+  // Read-only fallback: lower-precedence legacy files first, canonical target wins (T15338).
+  let globalLogging: Partial<LoggerConfig> = {};
+  for (const candidate of [...getLegacyGlobalConfigPaths().reverse(), getGlobalConfigPath()]) {
+    if (!existsSync(candidate)) continue;
+    globalLogging = {
+      ...globalLogging,
+      ...pickLoggerFields(asRecord(readConfigFile(candidate).logging)),
+    };
+  }
   const projectConfig = readConfigFile(join(cleoDir, 'config.json'));
   const config: LoggerConfig = {
     ...LOGGER_CONFIG_DEFAULTS,
-    ...pickLoggerFields(asRecord(globalConfig.logging)),
+    ...globalLogging,
     ...pickLoggerFields(asRecord(projectConfig.pinoLogging)),
     ...pickLoggerFields(asRecord(projectConfig.logging)),
   };

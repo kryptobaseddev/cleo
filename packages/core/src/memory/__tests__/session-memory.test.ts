@@ -344,6 +344,32 @@ describe('Session Memory', () => {
       expect(typeof context.tokensEstimated).toBe('number');
     });
 
+    it('lists scoped decisions newest first, a resolved successor included (T15050)', async () => {
+      const { getSessionMemoryContext } = await import('../session-memory.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      const accessor = await getBrainAccessor(tempDir);
+      const add = (id: string, decision: string, createdAt: string) =>
+        accessor.addDecision({
+          id,
+          type: 'architecture',
+          decision,
+          rationale: 'r',
+          confidence: 'high',
+          createdAt,
+        });
+      await add('D101', 'Old wording for T5150', '2026-01-01 00:00:00');
+      await add('D102', 'Successor wording', '2026-02-01 00:00:00');
+      await add('D103', 'Newest decision for T5150', '2026-03-01 00:00:00');
+      await accessor.updateDecision('D101', {
+        supersededBy: 'D102',
+        confirmationState: 'superseded',
+      });
+
+      const context = await getSessionMemoryContext(tempDir, { type: 'epic', rootTaskId: 'T5150' });
+
+      expect(context.recentDecisions.map((hit) => hit.id)).toEqual(['D103', 'D102']);
+    });
+
     it('returns recent session-debrief observations', async () => {
       const { getSessionMemoryContext } = await import('../session-memory.js');
       const { observeBrain } = await import('../brain-retrieval.js');
@@ -363,6 +389,28 @@ describe('Session Memory', () => {
       // by the search even with T200 as query (may or may not match)
       expect(context).toHaveProperty('recentObservations');
       expect(Array.isArray(context.recentObservations)).toBe(true);
+    });
+
+    it('keeps session grades out of both learning previews before limiting results', async () => {
+      const { getSessionMemoryContext } = await import('../session-memory.js');
+      const { fetchPeerMemory } = await import('../brain-retrieval.js');
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      const brain = await getBrainAccessor(tempDir);
+      for (let i = 0; i <= 10; i++) {
+        await brain.addLearning({
+          id: `L${i}`,
+          source: i ? `grade:ses_${i}` : 'manual',
+          insight: i ? `Session ses_${i} scored 50/100` : 'Verify the grade before release',
+          confidence: 0.8,
+          createdAt: i ? '2026-02-01 00:00:00' : '2026-01-01 00:00:00',
+        });
+      }
+      const context = await getSessionMemoryContext(tempDir, undefined, { limit: 1 });
+      expect(context.recentLearnings.map((row) => row.id)).toEqual(['L0']);
+      for (const peer of ['global', 'cleo-prime']) {
+        expect((await fetchPeerMemory(peer)).peerLearnings.map((row) => row.id)).toEqual(['L0']);
+      }
+      expect(await brain.getLearning('L1')).toBeTruthy();
     });
 
     it('returns recent patterns', async () => {

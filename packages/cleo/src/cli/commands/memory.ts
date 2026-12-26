@@ -6,10 +6,14 @@
  *   cleo memory find        — cross-table FTS5 search
  *   cleo memory stats       — pattern + learning statistics
  *   cleo memory observe     — save observation to brain.db
+ *   cleo memory usage-report — explicitly report used/unused memory for a local task
  *   cleo memory timeline    — chronological context around anchor
  *   cleo memory fetch       — full details for observation IDs
  *   cleo memory decision-find   — search architectural decisions (primary lookup)
+ *   cleo memory decision-get    — one decision by id, with the call that recorded it
  *   cleo memory decision-store  — store an architectural decision
+ *   cleo memory lesson-replace — replace a lesson with a corrected one
+ *   cleo memory lesson-retire  — retire a lesson that no longer applies
  *   cleo memory link        — connect a decision/observation to a task
  *   cleo memory trace       — BFS graph traversal
  *   cleo memory related     — 1-hop graph neighbours
@@ -43,6 +47,8 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '@cleocode/core/errors';
 import { getDreamStatus, triggerManualDream } from '@cleocode/core/memory/dream-cycle';
 import { runLockedConsolidation } from '@cleocode/core/memory/dream-lock';
 import { importMemoryFiles } from '@cleocode/core/memory/import-from-provider.js';
@@ -54,6 +60,7 @@ import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
 import { asCleoErrorLike, cleoErrorCodeName } from '../cleo-error-like.js';
 import { negatedFlag } from '../lib/negated-flag.js';
+import { assertKnownFlags, CLI_GLOBAL_VALUE_FLAGS, UnknownFlagError } from '../lib/strict-args.js';
 import { CLEO_DIR_NAME, MIGRATE_MEMORY_HASHES_JSON } from '../paths.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
@@ -211,7 +218,21 @@ const findCommand = defineCommand({
     },
     limit: {
       type: 'string',
-      description: 'Maximum results (0 = every match)',
+      description: 'Maximum results (default 10; 0 = every match)',
+    },
+    'include-partial': {
+      type: 'boolean',
+      description:
+        'Include marked partial matches and lesson suggestions (default except with pattern or learning filters).',
+    },
+    'exact-only': {
+      type: 'boolean',
+      description: 'Exclude partial matches and lesson suggestions.',
+    },
+    compact: {
+      type: 'boolean',
+      description:
+        'Each hit as id, type, title, date and its fetch command only (T15046); combine with --limit',
     },
     // T418: agent filter for per-agent mental model retrieval
     agent: {
@@ -247,6 +268,24 @@ const findCommand = defineCommand({
       return;
     }
 
+    const filtered =
+      args['pattern-type'] !== undefined || args['min-confidence'] !== undefined || args.actionable;
+    if (args['include-partial'] && (args['exact-only'] || filtered)) {
+      // @sync-invariant none:input-shape incompatible search flags
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        '--include-partial cannot be combined with --exact-only, --pattern-type, --min-confidence or --actionable.',
+        { fix: 'Omit --include-partial to keep those filters.' },
+      );
+    }
+    const includePartial =
+      !filtered && !args['exact-only'] && !negatedFlag(args, 'include-partial');
+    // T15659: only a requested partial search refuses when a store cannot be read.
+    const partial = {
+      includePartial,
+      ...(includePartial && !args['include-partial'] && { allowIncomplete: true }),
+    };
+
     if (memType === 'lesson') {
       // T14321: lessons are observations in either brain, matched on rule and why.
       await dispatchFromCli(
@@ -257,10 +296,18 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           lessons: true,
+          ...partial,
+          compact: args.compact === true,
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'pattern' && !args.history && !args.docs) {
+    } else if (
+      memType === 'pattern' &&
+      !args.history &&
+      !args.docs &&
+      !args.compact &&
+      !includePartial
+    ) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -272,7 +319,13 @@ const findCommand = defineCommand({
         },
         { command: 'memory', operation: 'memory.find' },
       );
-    } else if (memType === 'learning' && !args.history && !args.docs) {
+    } else if (
+      memType === 'learning' &&
+      !args.history &&
+      !args.docs &&
+      !args.compact &&
+      !includePartial
+    ) {
       await dispatchFromCli(
         'query',
         'memory',
@@ -295,6 +348,7 @@ const findCommand = defineCommand({
           query,
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           includeHistory: args.history,
+          ...partial,
           // T14197: docs are a default source of an untyped, agent-free search.
           ...findTables(
             memType,
@@ -303,6 +357,7 @@ const findCommand = defineCommand({
           ),
           // T418: forward agent filter when provided
           ...(args.agent !== undefined && { agent: args.agent }),
+          compact: args.compact === true,
         },
         { command: 'memory', operation: 'memory.find' },
       );
@@ -316,13 +371,17 @@ const statsCommand = defineCommand({
   async run() {
     // Output format is controlled by the global --json/--human flags (format-context),
     // not by a per-command --json option (the global flag is resolved pre-dispatch).
+    // T15046: a capped default names this command's own full view.
+    const _capView = 'cleo memory stats --full';
     const pResponse = await dispatchRaw('query', 'memory', 'pattern.find', {
       query: '',
       limit: 0,
+      _capView,
     });
     const lResponse = await dispatchRaw('query', 'memory', 'learning.find', {
       query: '',
       limit: 0,
+      _capView,
     });
 
     const result: Record<string, unknown> = {};
@@ -378,7 +437,7 @@ const observeCommand = defineCommand({
     scope: {
       type: 'string',
       description:
-        'Store to write: project (default) or global (the main brain, synced across your devices)',
+        'Lessons default to global (owner memory across projects). Use --scope project to keep rules with this project. Other observations default to project.',
     },
   },
   async run({ args }) {
@@ -398,6 +457,66 @@ const observeCommand = defineCommand({
       },
       { command: 'memory', operation: 'memory.observe' },
     );
+  },
+});
+
+/** cleo memory usage-report — commit an explicit report for the selected memory store. */
+const usageReportCommand = defineCommand({
+  meta: {
+    name: 'usage-report',
+    description:
+      'Report memory application with --task T123 --used true|false. ' +
+      'Missing reports remain unreported; false explicitly records unused. ' +
+      'Lifecycle outcome remains unknown; reporting does not verify an owner or task success.',
+  },
+  args: {
+    'memory-id': {
+      type: 'positional',
+      required: true,
+      description: 'Existing memory ID from the selected store',
+    },
+    scope: {
+      type: 'string',
+      description:
+        'project (default) or global for owner memory. Required when the ID occurs in both.',
+    },
+    task: { type: 'string', required: true, description: 'Existing task in this project' },
+    used: {
+      type: 'string',
+      required: true,
+      description: 'Explicit true (applied) or false (unused); no default',
+    },
+  },
+  async run({ args, rawArgs }) {
+    try {
+      assertKnownFlags(rawArgs, usageReportCommand.args, 'memory usage-report');
+    } catch (error) {
+      if (!(error instanceof UnknownFlagError)) throw error;
+      throw new CleoError(ExitCode.VALIDATION_ERROR, error.message, {
+        codeName: error.code,
+        fix: error.fix,
+      });
+    }
+    if (args.used !== 'true' && args.used !== 'false') {
+      throw new CleoError(ExitCode.VALIDATION_ERROR, '--used must be exactly true or false.');
+    }
+    if (args.scope !== undefined && args.scope !== 'global' && args.scope !== 'project') {
+      throw new CleoError(ExitCode.VALIDATION_ERROR, '--scope must be project or global.');
+    }
+    const response = await dispatchRaw('mutate', 'memory', 'usage.report', {
+      memoryId: args['memory-id'],
+      taskId: args.task,
+      used: args.used === 'true',
+      ...(args.scope !== undefined ? { scope: args.scope } : {}),
+    });
+    if (!response.success) {
+      throw new CleoError(
+        response.error?.exitCode ?? ExitCode.VALIDATION_ERROR,
+        response.error?.message ?? 'Memory report failed.',
+        { codeName: response.error?.code, fix: response.error?.fix ?? undefined },
+      );
+    }
+    cliOutput(response.data, { command: 'memory usage-report', operation: 'memory.usage.report' });
   },
 });
 
@@ -442,9 +561,14 @@ const timelineCommand = defineCommand({
 const fetchCommand = defineCommand({
   meta: { name: 'fetch', description: 'Fetch full details for specific observation IDs' },
   args: {
-    // Note: citty doesn't support variadic positional args, so we accept a single
-    // positional and split on commas/spaces to support: `cleo memory fetch ID1,ID2`
-    // Output format is controlled by the global --json/--human flags (format-context).
+    // Citty treats undeclared options as booleans, making their values IDs.
+    // Bind them once, including when a direct caller skips the root parser.
+    ...Object.fromEntries(
+      [...CLI_GLOBAL_VALUE_FLAGS, '--session', '--idempotency-key'].map((flag) => [
+        flag.slice(2),
+        { type: 'string' as const },
+      ]),
+    ),
     ids: {
       type: 'positional',
       description: 'Comma- or space-separated observation IDs',
@@ -452,10 +576,7 @@ const fetchCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const ids = args.ids
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const ids = args._.flatMap((part) => part.trim().split(/\s*,\s*|\s+/));
     await dispatchFromCli(
       'query',
       'memory',
@@ -494,6 +615,10 @@ const decisionFindCommand = defineCommand({
       description:
         'Include AGT-* agent dispatch rows (excluded by default — use to surface execution history)',
     },
+    epic: {
+      type: 'string',
+      description: 'Only decisions linked to this epic or a task under it (T14930)',
+    },
     json: {
       type: 'boolean',
       description: 'Output as JSON',
@@ -509,8 +634,43 @@ const decisionFindCommand = defineCommand({
         limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
         // T1830: pass flag so the engine can filter by decision_category
         includeAgentDispatch: args['include-agent-dispatch'] === true,
+        ...(args.epic !== undefined && { epicId: args.epic }),
       },
       { command: 'memory', operation: 'memory.decision.find' },
+    );
+  },
+});
+
+/** cleo memory decision-get — one decision by id, with the call that recorded it (T15597). */
+const decisionGetCommand = defineCommand({
+  meta: {
+    name: 'decision-get',
+    description:
+      'Read one decision by id with the session and agent that recorded it. recorder.agentId is the caller-set CLEO_AGENT_ID: a same-user convention, not an attestation, until per-agent keys exist (T15383)',
+  },
+  args: {
+    id: {
+      type: 'positional',
+      description: 'Decision ID (e.g. D042)',
+      required: true,
+    },
+    scope: {
+      type: 'string',
+      description:
+        'Store to read: project (default) or global (the main brain); each numbers its own decisions',
+    },
+    json: {
+      type: 'boolean',
+      description: 'Output as JSON',
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'query',
+      'memory',
+      'decision.get',
+      { id: args.id, ...(args.scope !== undefined && { scope: args.scope }) },
+      { command: 'memory', operation: 'memory.decision.get' },
     );
   },
 });
@@ -554,11 +714,12 @@ const decisionStoreCommand = defineCommand({
     },
     supersedes: {
       type: 'string',
-      description: 'Decision ID that this decision supersedes (e.g. D001)',
+      description:
+        'Decision ID that this decision replaces, in the same store (e.g. D001). An accepted decision stays current until this one is stored with --confirmation-state accepted',
     },
     'superseded-by': {
       type: 'string',
-      description: 'Decision ID that has superseded this decision (e.g. D002)',
+      description: 'Current decision ID that already replaces this one (e.g. D002)',
     },
     'confirmation-state': {
       type: 'string',
@@ -2524,7 +2685,7 @@ const diaryWriteCommand = makeMemorySubcommand({
 const lessonsCommand = makeMemorySubcommand({
   name: 'lessons',
   description:
-    'List lessons (one-line rule + why) newest first, superseded hidden. Write one with: cleo memory observe "<why>" --type lesson --title "<rule>"',
+    'List current lessons newest first. Save project rules with cleo memory observe "<why>" --type lesson --scope project --title "<rule>". Lessons default to global.',
   args: {
     scope: {
       type: 'string',
@@ -2541,6 +2702,57 @@ const lessonsCommand = makeMemorySubcommand({
   paramBuilder: (args) => ({
     ...(args['scope'] !== undefined && { scope: args['scope'] as string }),
     ...(args['limit'] !== undefined && { limit: parseInt(args['limit'] as string, 10) }),
+  }),
+});
+
+const lessonScopeArg = {
+  type: 'string',
+  description: 'Store holding the lesson: project or global (found by id when omitted)',
+} as const;
+
+/** cleo memory lesson-replace — store a corrected lesson and retire the old one (T15658). */
+const lessonReplaceCommand = makeMemorySubcommand({
+  name: 'lesson-replace',
+  description:
+    'Replace a lesson with a corrected one: --title is the new one-line rule, the text is why. The old lesson is kept as history and no longer served.',
+  args: {
+    id: { type: 'positional', description: 'Current lesson ID (O-...)', required: true },
+    text: { type: 'positional', description: 'Why the new rule applies', required: true },
+    title: { type: 'string', description: 'The new one-line rule', required: true },
+    scope: lessonScopeArg,
+  },
+  gateway: 'mutate',
+  operation: 'lesson.replace',
+  output: { command: 'memory-lesson-replace', operation: 'memory.lesson.replace' },
+  paramBuilder: (args) => ({
+    id: args['id'],
+    text: args['text'],
+    title: args['title'],
+    ...(args['scope'] !== undefined && { scope: args['scope'] }),
+  }),
+});
+
+/** cleo memory lesson-retire — stop serving a lesson that no longer applies (T15658). */
+const lessonRetireCommand = makeMemorySubcommand({
+  name: 'lesson-retire',
+  description:
+    'Retire a lesson that no longer applies and has no replacement. It is kept as history and no longer served.',
+  args: {
+    id: { type: 'positional', description: 'Current lesson ID (O-...)', required: true },
+    reason: {
+      type: 'string',
+      description: 'Why it no longer applies; kept in the audit log',
+      required: true,
+    },
+    scope: lessonScopeArg,
+  },
+  gateway: 'mutate',
+  operation: 'lesson.retire',
+  output: { command: 'memory-lesson-retire', operation: 'memory.lesson.retire' },
+  paramBuilder: (args) => ({
+    id: args['id'],
+    reason: args['reason'],
+    ...(args['scope'] !== undefined && { scope: args['scope'] }),
   }),
 });
 
@@ -2743,16 +2955,18 @@ export const memoryCommand = defineCommand({
   meta: {
     name: 'memory',
     description:
-      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions)',
+      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions; usage-report for explicit application)',
   },
   subCommands: {
     store: storeCommand,
     find: findCommand,
     stats: statsCommand,
     observe: observeCommand,
+    'usage-report': usageReportCommand,
     timeline: timelineCommand,
     fetch: fetchCommand,
     'decision-find': decisionFindCommand,
+    'decision-get': decisionGetCommand,
     'decision-store': decisionStoreCommand,
     link: linkCommand,
     trace: traceCommand,
@@ -2776,6 +2990,8 @@ export const memoryCommand = defineCommand({
     'dedup-scan': dedupScanCommand,
     'prune-stubs': pruneStubsCommand,
     lessons: lessonsCommand,
+    'lesson-replace': lessonReplaceCommand,
+    'lesson-retire': lessonRetireCommand,
     'quarantine-auto-rows': quarantineAutoRowsCommand,
     'supersede-rollback': supersedeRollbackCommand,
     'contradiction-rollback': contradictionRollbackCommand,

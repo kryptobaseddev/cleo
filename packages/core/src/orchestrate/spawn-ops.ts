@@ -73,6 +73,10 @@ import type {
   WorktreeHook,
 } from '@cleocode/contracts';
 import {
+  DEFAULT_WORKER_MCP_SERVERS,
+  WORKER_MCP_LABEL_PREFIX,
+} from '@cleocode/contracts/operations/orchestrate.js';
+import {
   ORCA_LEAD_LAUNCH_REFUSAL,
   type OrcaLeadTerminal,
   type OrcaLeadTerminalLauncher,
@@ -105,10 +109,11 @@ import type { SpawnPayload } from '../orchestration/spawn.js';
 import { composeSpawnPayload } from '../orchestration/spawn.js';
 import { resolveEffectiveTier } from '../orchestration/tier-selector.js';
 import { validateSpawnReadiness } from '../orchestration/validate-spawn.js';
-import { getProjectRoot } from '../paths.js';
+import { allocateScratch, getProjectRoot, releaseScratch } from '../paths.js';
 import {
   type AgentSessionLease,
   releaseAgentLease,
+  updateAgentLease,
   writeAgentLease,
 } from '../resources/agent-lease.js';
 import {
@@ -130,19 +135,22 @@ import {
   requireSpawnSession,
   type SpawnSessionResolution,
 } from '../spawn/agent-identity.js';
+import type { LaneSpawnState } from './lane-admission.js';
 
 /** A successful spawn-session resolution (session allocated, task claimed). */
 type SpawnSessionClaimed = Extract<SpawnSessionResolution, { ok: true }>;
 
+import { hostPresenceEnrolled, registerWorkerPresence } from '../cloud/nexus-host-presence.js';
+import { recordLocalOnlySpawn, validateLocalOnly } from '../spawn/publish-instruction.js';
 import {
   auditWorktreeLockReclaim,
   resolveLockSessionProbe,
   resolveSpawnLockHolder,
 } from '../spawn/worktree-lock-holder.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { resolveBoundSession } from '../store/session-store.js';
+import { bindWorktreeToSession, resolveBoundSession } from '../store/session-store.js';
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
-import { resolveLeadMailbox } from './agentmbx.js';
+import { harnessOfMbxCli, resolveLeadMailbox, workerMailboxName } from './agentmbx.js';
 import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
 import { openAgentRegistryDbForComposer } from './plan.js';
 import {
@@ -648,6 +656,50 @@ async function applyCantBodySubstitution(
 // ---------------------------------------------------------------------------
 
 /**
+ * Bind a spawned worker's worktree to its session (T14869), so its `cleo`
+ * calls from there resolve that session with no per-call env. Best-effort:
+ * a failure leaves the env override the prompt documents.
+ *
+ * @param worktreePath - The worker's worktree.
+ * @param sessionId - The worker's own session.
+ * @param projectRoot - Project root.
+ */
+async function bindSpawnWorktree(
+  worktreePath: string,
+  sessionId: string,
+  projectRoot: string,
+): Promise<void> {
+  try {
+    await bindWorktreeToSession(worktreePath, sessionId, projectRoot);
+  } catch (err) {
+    getLogger('engine:orchestrate').warn(
+      { worktreePath, sessionId, err: err instanceof Error ? err.message : String(err) },
+      'worktree session binding failed; the worker needs CLEO_SESSION_ID',
+    );
+  }
+}
+
+/**
+ * The MCP servers a task's worker loads (T15065): {@link DEFAULT_WORKER_MCP_SERVERS}
+ * plus each server the task names with an `mcp:<server>` label, deduplicated.
+ *
+ * @param labels - The task's labels.
+ * @returns Server names, the defaults first.
+ * @example
+ * ```ts
+ * workerMcpServers(['perf', 'mcp:playwright']); // ['mbx', 'playwright']
+ * ```
+ * @task T15065
+ */
+export function workerMcpServers(labels: readonly string[] | undefined): string[] {
+  const extra = (labels ?? [])
+    .filter((label) => label.startsWith(WORKER_MCP_LABEL_PREFIX))
+    .map((label) => label.slice(WORKER_MCP_LABEL_PREFIX.length).trim())
+    .filter((name) => name.length > 0);
+  return [...new Set([...DEFAULT_WORKER_MCP_SERVERS, ...extra])];
+}
+
+/**
  * Compose a spawn payload through {@link composeSpawnPayload} with a task-id
  * lookup shortcut.
  *
@@ -682,6 +734,8 @@ export async function composeSpawnForTask(
     worktreeBranch?: string;
     /** AgentMBX mailbox of the spawning lead, printed in the prompt (T13943). */
     leadMailbox?: string;
+    /** Mailbox the worker claims, printed in the prompt (T14884). */
+    workerMailbox?: string;
     /**
      * Glob patterns excluded from the worktree (T9226). When set, a
      * `## Worktree Scope` section is injected into the spawn prompt.
@@ -689,6 +743,8 @@ export async function composeSpawnForTask(
      * @task T9226
      */
     spawnCloneExclude?: readonly string[];
+    /** T14775 AC3 — approved `--local-only` opt-out; the prompt tells the worker not to publish. */
+    localOnly?: { reason: string };
     /**
      * T9214 / T10430 atomicity waiver. When `'orchestrator-defer'`, flows
      * through to {@link composeSpawnPayload}'s `scope` option so the worker
@@ -743,8 +799,14 @@ export async function composeSpawnForTask(
       ...(options.verdictOnly ? { verdictOnly: true } : {}),
       worktreePath: options.worktreePath,
       worktreeBranch: options.worktreeBranch,
-      ...(leadMailbox ? { leadMailbox } : {}),
+      ...(leadMailbox
+        ? { leadMailbox, explicitLeadMailbox: options.leadMailbox !== undefined }
+        : {}),
+      ...(options.workerMailbox && !options.verdictOnly
+        ? { workerMailbox: options.workerMailbox }
+        : {}),
       spawnCloneExclude: options.spawnCloneExclude,
+      ...(options.localOnly ? { localOnly: options.localOnly } : {}),
       // T10430 — pass the atomicity waiver into the composer. When set to
       // 'orchestrator-defer', checkAtomicity grants the spawn for a worker
       // without declared files and stamps atomicity_waiver in the result.
@@ -802,6 +864,8 @@ export async function orchestrateSpawnSelectProvider(
  * @task T9548
  */
 export interface OrchestrateSpawnExecuteOpts {
+  /** T14805 — bypass the per-lane session cap and the load queue; the reason is audited. */
+  laneOverride?: { reason: string };
   /** Host execution port supplied by product dispatch; absence preserves native SDK behavior. */
   orca?: OrcaRoutingAdapter;
   /** Exact account constraints refuse on Orca; its public launch API cannot enforce them. */
@@ -836,6 +900,16 @@ export interface OrchestrateSpawnExecuteOpts {
    * gets no worker record, and is never auto-integrated.
    */
   lead?: LeadSpawnOptions;
+  /**
+   * T15383 — optional signing broker credentials held in memory by the
+   * orchestrator/lead launcher so `orchestrateSpawnExecute` can register the
+   * spawned child session and pass ONLY its own single-use bootstrap token.
+   * Never forwarded into child env, JSON responses, argv, or logs.
+   */
+  signingBroker?: {
+    readonly socketPath: string;
+    readonly adminToken: string;
+  };
 }
 
 /**
@@ -928,7 +1002,6 @@ export async function orchestrateSpawnExecute(
   const cwd = getProjectRoot(projectRoot);
   // T14363: a lead does no work of its own, so there is nothing to integrate.
   const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
-
   // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
   // process is provisioned, so a denial under memory pressure leaves NO partial
   // artifacts behind — the orchestrator gets a structured, retryable deferral
@@ -967,6 +1040,10 @@ export async function orchestrateSpawnExecute(
   let dispatched = false;
   /** T14359 — worker record written before spawn (only with `orchestrate.leadWorker.v1`). */
   let pendingWorker: WorkerRecord | null = null;
+  /** T14805 — the lane slot this spawn reserved, and whether a running worker still needs it. */
+  let execReservation: string | null = null;
+  let execLane: LaneSpawnState | null = null;
+  let keepExecReservation = false;
   try {
     const custodyBudget = new AbortController();
     const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
@@ -1044,6 +1121,13 @@ export async function orchestrateSpawnExecute(
     // orchestrateSpawn for the full rationale. T12500 — no fallback: a failed
     // allocation refuses the spawn with the REAL store error instead of handing
     // over the orchestrator's (newest active) session.
+    // T14805 — the lane cap and load queue, after the custody, adapter and capability
+    // refusals and before the task is claimed: an admitted spawn reserves its slot.
+    const lane = await laneAdmit(taskId, cwd, opts.laneOverride);
+    if ('refusal' in lane) return lane.refusal;
+    execReservation = lane.reservation;
+    execLane = lane.lane;
+
     const coordinatorSessionId = (await resolveBoundSession(cwd))?.session.id ?? null;
     const spawnSession = await requireSpawnSession(cwd, taskId);
     if (!spawnSession.ok) {
@@ -1070,6 +1154,10 @@ export async function orchestrateSpawnExecute(
       role: opts.lead ? 'lead' : 'worker',
     };
 
+    // T14884 AC3 — on a host with a presence enrolment, a worker gets a named
+    // mailbox: its prompt says to claim it, and spawn posts it to the hub directory.
+    const workerMailbox =
+      opts.lead === undefined && hostPresenceEnrolled() ? workerMailboxName(taskId) : null;
     let payload = await composeSpawnForTask(taskId, cwd, {
       tier,
       sessionId: activeSessionId,
@@ -1078,6 +1166,7 @@ export async function orchestrateSpawnExecute(
       protocol: protocolType,
       ...(orca ? { harnessHint: 'generic' as const } : {}),
       ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+      ...(workerMailbox ? { workerMailbox } : {}),
       // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
       ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
     });
@@ -1151,10 +1240,98 @@ export async function orchestrateSpawnExecute(
     // `orchestrate.leadWorker.v1` on (or a `--base` asked for) the spawn is
     // refused; otherwise it falls back to the project root without isolation.
     let agentWorkingDirectory = cwd;
+    const spawnRole = opts.lead ? 'lead' : 'worker';
+    const { getInProcessSigningBroker } = await import('../identity/signing-broker.js');
+    const inProcessBroker = getInProcessSigningBroker();
+    const brokerSocket =
+      opts.signingBroker?.socketPath ??
+      process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim() ??
+      inProcessBroker?.socketPath;
+    // T15383: admin capability comes ONLY from an explicit in-process handle
+    // (lead host or warm daemon) — NEVER read from process.env! When running
+    // inside a spawned lead, peer-credential ancestry authenticates the lead
+    // to register child workers without any env token.
+    const brokerAdminToken =
+      opts.signingBroker?.adminToken ??
+      (inProcessBroker && inProcessBroker.socketPath === brokerSocket
+        ? inProcessBroker.adminToken
+        : undefined);
+    // T15383: zero bearer tokens in child env. Pass ONLY the broker socket
+    // address (`CLEO_SIGNING_BROKER_SOCKET`), and scrub any stray legacy
+    // bearer-token env vars defensively.
+    const childSigningScrub: Record<string, string> = {};
+    for (const secretKey of [
+      'CLEO_SIGNING_ADMIN_TOKEN',
+      'CLEO_SIGNING_TOKEN',
+      'CLEO_SIGNING_BOOTSTRAP_TOKEN',
+    ] as const) {
+      if (process.env[secretKey] !== undefined) {
+        childSigningScrub[secretKey] = '';
+      }
+    }
+    const childSigningEnv: Record<string, string> = {
+      ...childSigningScrub,
+      ...(brokerSocket ? { CLEO_SIGNING_BROKER_SOCKET: brokerSocket } : {}),
+    };
+    const brokerRegistrationsByPid = new Map<number, Promise<void>>();
+    const registerRootPidWithBroker = async (pid: number | null | undefined): Promise<void> => {
+      if (!brokerSocket) return;
+      if (!pid || !Number.isInteger(pid) || pid <= 0) {
+        const { SigningBrokerError } = await import('../identity/signing-broker.js');
+        // @sync-invariant none:local-only refuse unregistered spawn when broker is active
+        throw new SigningBrokerError(
+          'E_SIGNING_PEER_MISMATCH',
+          `E_SIGNING_PEER_MISMATCH: spawned process for ${taskId} reported no valid root PID to register on the signing broker.`,
+        );
+      }
+      const existing = brokerRegistrationsByPid.get(pid);
+      if (existing) return existing;
+      const promise = (async () => {
+        const { registerSpawnSigningRoot } = await import('../identity/session-signing.js');
+        // T15383: never swallow registration failures — a failed registration
+        // must kill the gated child and fail the spawn.
+        await registerSpawnSigningRoot({
+          sessionId: activeSessionId,
+          agentId: spawnAgentId,
+          role: spawnRole,
+          rootPid: pid,
+          parentSessionId: coordinatorSessionId,
+          projectRoot: cwd,
+          socketPath: brokerSocket,
+          adminToken: brokerAdminToken,
+        });
+      })();
+      brokerRegistrationsByPid.set(pid, promise);
+      return promise;
+    };
+    const extractOrcaWorkerPid = (receipt: string | null | undefined): number | null => {
+      if (!receipt) return null;
+      try {
+        const parsed = JSON.parse(receipt) as {
+          result?: {
+            pid?: unknown;
+            terminal?: { processId?: unknown; pid?: unknown };
+            worker?: { processId?: unknown; pid?: unknown };
+          };
+        };
+        const candidate =
+          parsed.result?.terminal?.processId ??
+          parsed.result?.terminal?.pid ??
+          parsed.result?.worker?.processId ??
+          parsed.result?.worker?.pid ??
+          parsed.result?.pid;
+        return typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0
+          ? candidate
+          : null;
+      } catch {
+        return null;
+      }
+    };
     let agentEnvOverride: Record<string, string> = {
       CLEO_SESSION_ID: activeSessionId,
       CLEO_AGENT_ID: spawnAgentId,
-      CLEO_AGENT_ROLE: opts.lead ? 'lead' : 'worker',
+      CLEO_AGENT_ROLE: spawnRole,
+      ...childSigningEnv,
     };
     const leadWorkerV1 = await isLeadWorkerV1Enabled(cwd);
     const provisionWorktree = async () => {
@@ -1189,7 +1366,22 @@ export async function orchestrateSpawnExecute(
     if (isolationResolution.kind === 'isolated') {
       const { worktreeResult, isolation } = isolationResolution.result;
       agentWorkingDirectory = isolation.cwd;
-      agentEnvOverride = isolation.env;
+      // T15383: strip any inherited signing secrets from isolation.env before
+      // applying only this child's scrubbed + freshly minted signing env.
+      const cleanIsolationEnv: Record<string, string> = {};
+      for (const [key, value] of Object.entries(isolation.env)) {
+        if (
+          key === 'CLEO_SIGNING_ADMIN_TOKEN' ||
+          key === 'CLEO_SIGNING_TOKEN' ||
+          key === 'CLEO_SIGNING_BOOTSTRAP_TOKEN'
+        ) {
+          continue;
+        }
+        cleanIsolationEnv[key] = value;
+      }
+      agentEnvOverride = { ...cleanIsolationEnv, ...childSigningEnv };
+      // T14869: the worker's calls from its worktree resolve its own session.
+      await bindSpawnWorktree(worktreeResult.path, activeSessionId, cwd);
       if (worktreeResult.lock) {
         execLock = {
           projectHash: worktreeResult.projectHash,
@@ -1205,6 +1397,7 @@ export async function orchestrateSpawnExecute(
         worktreePath: worktreeResult.path,
         worktreeBranch: worktreeResult.branch,
         ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+        ...(workerMailbox ? { workerMailbox } : {}),
       });
     } else if (isolationResolution.kind === 'refused') {
       const wtErr = isolationResolution.error;
@@ -1290,7 +1483,9 @@ export async function orchestrateSpawnExecute(
       }
       try {
         const { launchRoutedOrcaWorker } = await import('./orca-routing.js');
-        const record = await launchRoutedOrcaWorker(
+        // T15081 — an Orca worker loads only the MCP servers its task needs.
+        const orcaTask = await (await getTaskAccessor(cwd)).loadSingleTask(taskId);
+        const { record, workerMcp } = await launchRoutedOrcaWorker(
           {
             projectId: identity.projectId,
             projectRoot: cwd,
@@ -1305,11 +1500,17 @@ export async function orchestrateSpawnExecute(
             lockToken: execLock.token,
             prompt: rawPrompt,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            // T15383: forward the broker socket address (not a bearer token) to Orca launch.
+            ...(brokerSocket ? { signingBrokerSocket: brokerSocket } : {}),
           },
           orca,
           opts.orca,
           adapterId,
+          workerMcpServers(orcaTask?.labels),
         );
+        if (workerMcp?.warning) {
+          getLogger('engine:orchestrate').warn({ taskId, workerMcp }, workerMcp.warning);
+        }
         const execution = record.execution;
         // @sync-invariant none:local-only admission requires the persisted external binding
         if (!execution) throw new Error('The Orca worker has no durable execution binding.');
@@ -1325,10 +1526,25 @@ export async function orchestrateSpawnExecute(
             fix: `Inspect cleo orchestrate worker show ${record.recordId}; recover its original issued request before dispatching another editor.`,
           });
         }
+        // T15383: Orca launches worker terminals as children of the Orca app
+        // process, NOT as children of the lead process, so their OS parent
+        // chain never reaches the lead root. Before registration completes,
+        // any broker call from an unregistered Orca worker has zero registered
+        // ancestor and is refused (`E_SIGNING_UNAUTHORIZED`) — it never falls
+        // back to the lead or any sibling. Post-launch registration is
+        // therefore safe, and fails closed if the broker rejects registration.
+        const orcaRootPid = record.pid ?? extractOrcaWorkerPid(execution.lastReceipt);
+        if (orcaRootPid !== null) {
+          await registerRootPidWithBroker(orcaRootPid);
+        } else if (brokerSocket) {
+          await registerRootPidWithBroker(null);
+        }
         return {
           success: true,
           data: {
             backend: 'orca',
+            // T14805 follow-up: the lane this spawn was admitted to (holders, queue, limits).
+            lane: execLane,
             instanceId: record.instanceId,
             recordId: record.recordId,
             status: execution.state === 'ready' ? 'running' : 'pending',
@@ -1339,6 +1555,8 @@ export async function orchestrateSpawnExecute(
             role: payload.role,
             tier: tier ?? null,
             atomicity: payload.atomicity,
+            // T15081 — the MCP servers the Orca worker loads.
+            ...(workerMcp ? { workerMcp } : {}),
             execution: {
               runtimeId: execution.context.runtimeId,
               runId: execution.runId,
@@ -1424,9 +1642,33 @@ export async function orchestrateSpawnExecute(
       // T14363 — a lead spawn loses its denied tools; the bridge refuses a
       // provider that cannot strip them (T14357).
       ...(opts.lead !== undefined ? { leadDeniedTools: opts.lead.deniedTools } : {}),
-      ...(opts.lead?.onStarted ? { onLeadStarted: opts.lead.onStarted } : {}),
+      ...(opts.lead?.onStarted
+        ? {
+            onLeadStarted: (pid: number) => {
+              opts.lead?.onStarted?.(pid);
+            },
+          }
+        : {}),
+      // T15383: pre-register before exec whenever a signing broker is active,
+      // allocating pre-exec gate dirs through core's scratch API (gate 45).
+      ...(brokerSocket
+        ? {
+            onProcessStarted: async (pid: number) => {
+              await registerRootPidWithBroker(pid);
+            },
+            scratch: {
+              allocate: (owner: string, purpose: string) => allocateScratch({ owner, purpose }),
+              release: (dir: string) => releaseScratch(dir),
+            },
+          }
+        : {}),
       ...(leadTerminalLauncher ? { leadTerminalLauncher } : {}),
     };
+    // T15065 — a worker loads only the MCP servers its task needs.
+    if (opts.lead === undefined) {
+      const spawnTask = await (await getTaskAccessor(cwd)).loadSingleTask(taskId);
+      cleoSpawnContext.workerMcpServers = workerMcpServers(spawnTask?.labels);
+    }
     if (opts.lead?.sessionId !== undefined) {
       cleoSpawnContext.options = {
         ...cleoSpawnContext.options,
@@ -1512,11 +1754,46 @@ export async function orchestrateSpawnExecute(
 
     // Execute spawn
     const result = await adapter.spawn(cleoSpawnContext);
+    // T15383: idempotent post-spawn registration fallback for adapters that
+    // report their root pid via `result.ownership.pid` rather than `onProcessStarted`.
+    if (brokerSocket && result.status !== 'failed' && result.ownership?.pid !== undefined) {
+      await registerRootPidWithBroker(result.ownership.pid);
+    }
+    // T15065 — a profile that could not be applied (no valid mbx) is said out loud.
+    if (result.workerMcp?.warning) {
+      getLogger('engine:orchestrate').warn(
+        { taskId, workerMcp: result.workerMcp },
+        result.workerMcp.warning,
+      );
+    }
     // T12502 — an adapter may REPORT a failure (status `failed`) instead of
     // throwing: the child never ran, so the claim goes back exactly as for a
     // throw (the `finally` abandons the spawn session).
     dispatched = result.status !== 'failed';
     keepExecLock = result.status === 'running' || result.status === 'pending';
+    // T14805 — a running worker holds its lane slot through an agent-session lease
+    // that carries its process (whether or not orchestrate.leadWorker.v1 is on), so
+    // the lane counts it and its task's completion can end it. A lead is not a worker.
+    if (keepExecLock && opts.lead === undefined) {
+      const leased = await holdLaneLease(taskId, cwd, activeSessionId, result.ownership);
+      keepExecReservation = !leased;
+    }
+
+    // T14884 AC3 — list the started worker in the Nexus hub directory with its
+    // harness. Best effort and bounded: it never fails or blocks the spawn.
+    if (workerMailbox && dispatched) {
+      const presence = await registerWorkerPresence({
+        name: workerMailbox,
+        harness: harnessOfMbxCli(adapter.providerId),
+        status: 'online',
+      }).catch(() => ({ posted: false as const, reason: 'error' }));
+      if (!presence.posted) {
+        getLogger('engine:orchestrate').warn(
+          { taskId, mailbox: workerMailbox, reason: presence.reason },
+          'T14884 worker not posted to the Nexus hub directory',
+        );
+      }
+    }
 
     // Run declarative post-start worktree hooks after the agent is spawned.
     // Best-effort: never block the orchestration on hook failures.
@@ -1652,6 +1929,8 @@ export async function orchestrateSpawnExecute(
         status: result.status,
         providerId: adapter.providerId,
         taskId,
+        // T14805 follow-up: the lane this spawn was admitted to (holders, queue, limits).
+        lane: execLane,
         timing: result.timing,
         tier: tier ?? null,
         atomicity: payload.atomicity,
@@ -1679,6 +1958,8 @@ export async function orchestrateSpawnExecute(
         harnessHint: payload.harnessHint,
         // T14423 — the MCP servers a lead spawn loaded.
         ...(result.leadMcp ? { leadMcp: result.leadMcp } : {}),
+        // T15065 — the MCP servers a worker spawn loaded.
+        ...(result.workerMcp ? { workerMcp: result.workerMcp } : {}),
         // T14363 — a detached lead's temp dir, for its lead record.
         ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
         ...(result.leadTerminal ? { leadTerminal: result.leadTerminal } : {}),
@@ -1718,6 +1999,9 @@ export async function orchestrateSpawnExecute(
     await admit.release().catch(() => {
       /* Idempotent release — slot already reaped (e.g. stale recovery). */
     });
+    // T14805 — the lane slot: its lease holds it now, or the spawn ended; a running
+    // worker whose lease could not be written keeps the reservation until it lapses.
+    if (!keepExecReservation) await releaseLaneSlot(execReservation, cwd);
   }
 }
 
@@ -1803,10 +2087,31 @@ export async function orchestrateSpawn(
    * ({@link buildDependencyIntegration}); same restrictions as `baseRef`.
    */
   includeDeps?: boolean,
+  /**
+   * T14805 — bypass the per-lane session cap and the load queue, with the reason
+   * written to the audit log (`cleo orchestrate spawn --override --override-reason`).
+   */
+  laneOverride?: { reason: string },
+  /**
+   * T14775 AC3 — do not tell the worker to run `cleo worktree publish`. Needs
+   * {@link localOnlyReason}; the pair is audited to `.cleo/audit/spawn-local-only.jsonl`.
+   */
+  localOnly?: boolean,
+  /** T14775 AC3 — why the worker stays local (at least 10 characters). */
+  localOnlyReason?: string,
 ): Promise<EngineResult> {
   if (!taskId) {
     return engineError('E_INVALID_INPUT', 'taskId is required');
   }
+  const localOnlyCheck = validateLocalOnly(localOnly, localOnlyReason);
+  if (!localOnlyCheck.ok)
+    // @sync-invariant none:input-shape a --local-only without its reason is refused before any write
+    return engineError('E_INVALID_INPUT', localOnlyCheck.message, {
+      fix:
+        'cleo orchestrate spawn ' +
+        taskId +
+        ' --local-only --reason "<why this worker never publishes>"',
+    });
   if ((baseRef !== undefined || includeDeps) && (resume || noWorktree)) {
     const flag = baseRef !== undefined ? '--base' : '--include-deps';
     // @sync-invariant none:input-shape a contradictory flag set is refused before any write
@@ -1849,6 +2154,10 @@ export async function orchestrateSpawn(
   /** T14133 — the agent-session lease this spawn holds; a new one is given back on failure. */
   let spawnLease: AgentSessionLease | null = null;
   let spawnLeaseReused = false;
+  /** T14805 — the lane slot this spawn reserved; given back on failure or once leased. */
+  let laneReservation: string | null = null;
+  let laneState: LaneSpawnState | null = null;
+  let laneLeaseHeld = false;
 
   /**
    * Build the E_TIMEOUT envelope AND run bounded auto-cleanup on the
@@ -2011,6 +2320,14 @@ export async function orchestrateSpawn(
         },
       );
     }
+
+    // T14805 — the lane cap and load queue, after the readiness checks (a task that
+    // is not ready never holds a queue place) and before anything is claimed or
+    // provisioned. An admitted spawn holds a reserved slot until its lease is written.
+    const lane = await laneAdmit(taskId, root, laneOverride);
+    if ('refusal' in lane) return lane.refusal;
+    laneReservation = lane.reservation;
+    laneState = lane.lane;
 
     // T14045 — build the dependency integration commit before anything is
     // claimed or provisioned, so a refusal leaves nothing behind.
@@ -2329,6 +2646,15 @@ export async function orchestrateSpawn(
     // T9545: bounded by the overall spawn budget — a stalled DB or composer
     // step now surfaces as E_TIMEOUT instead of wedging the parent.
     spawnLogger.info({ taskId, step: 'compose-prompt' }, 'generating spawn prompt');
+    // T14869: the worker's calls from its worktree resolve its own session.
+    if (worktreePath) await bindSpawnWorktree(worktreePath, activeSessionId, root);
+    // T14775 AC3: the opt-out from publishing is audited, never silent.
+    if (localOnlyCheck.localOnly)
+      recordLocalOnlySpawn(root, {
+        taskId,
+        reason: localOnlyCheck.localOnly.reason,
+        sessionId: activeSessionId,
+      });
     const payload = await raceAgainstAbort(
       composeSpawnForTask(taskId, root, {
         tier,
@@ -2340,6 +2666,7 @@ export async function orchestrateSpawn(
         worktreeBranch,
         ...(leadMailbox ? { leadMailbox } : {}),
         spawnCloneExclude: appliedWorktreeExcludePatterns,
+        ...(localOnlyCheck.localOnly ? { localOnly: localOnlyCheck.localOnly } : {}),
         // T10430 — forward the atomicity waiver into the composer's scope
         // option so workers without explicit AC.files can be spawned when
         // an orchestrator passes `--orchestrator-defer`.
@@ -2368,9 +2695,27 @@ export async function orchestrateSpawn(
     // adapters that spawn from `worktreeEnv` inject the agent's OWN
     // `CLEO_SESSION_ID` / `CLEO_AGENT_ID`, not the orchestrator's. Only set
     // when non-empty so an unallocated identity never clobbers.
+    // T15383: NEVER emit signing tokens (admin, session, or bootstrap) into
+    // `orchestrateSpawn`'s JSON `data.worktreeEnv` output, argv, or logs.
+    // Signing tokens are provisioned strictly on direct process execution
+    // (`orchestrateSpawnExecute`). Strip any signing secret from worktree env.
     const identityEnv: Record<string, string> = {};
     if (activeSessionId) identityEnv.CLEO_SESSION_ID = activeSessionId;
     if (spawnAgentId) identityEnv.CLEO_AGENT_ID = spawnAgentId;
+    const sanitizeJsonWorktreeEnv = (raw: Record<string, string>): Record<string, string> => {
+      const clean: Record<string, string> = {};
+      for (const [key, value] of Object.entries(raw)) {
+        if (
+          key === 'CLEO_SIGNING_ADMIN_TOKEN' ||
+          key === 'CLEO_SIGNING_TOKEN' ||
+          key === 'CLEO_SIGNING_BOOTSTRAP_TOKEN'
+        ) {
+          continue;
+        }
+        clean[key] = value;
+      }
+      return clean;
+    };
     const worktreeAdapterResult: import('@cleocode/contracts').WorktreeSpawnResult | null =
       sdkWorktreeResult
         ? {
@@ -2383,7 +2728,7 @@ export async function orchestrateSpawn(
               createdAt: sdkWorktreeResult.createdAt,
               locked: sdkWorktreeResult.locked,
             },
-            envVars: { ...sdkWorktreeResult.envVars, ...identityEnv },
+            envVars: sanitizeJsonWorktreeEnv({ ...sdkWorktreeResult.envVars, ...identityEnv }),
             cwd: sdkWorktreeResult.path,
             preamble: sdkWorktreeResult.preamble,
           }
@@ -2402,13 +2747,24 @@ export async function orchestrateSpawn(
     if (spawnLease !== null) {
       // T14133: on success the lease ends with this session (its end or its
       // heartbeat finds it by id). A failed spawn never re-tags a reused lease.
-      writeAgentLease({ ...spawnLease, sessionId: activeSessionId });
+      const tagged = updateAgentLease(spawnLease.id, (cur) => ({
+        ...cur,
+        sessionId: activeSessionId,
+      }));
+      if (tagged === null) writeAgentLease({ ...spawnLease, sessionId: activeSessionId });
+    } else {
+      // T14805: no lease came from the governor (RESOURCES_MODE=off, or its state was not
+      // writable), yet the lane cap counts leases: write one now, so the running session
+      // holds the slot for its whole life and not only for the reservation's 5 minutes.
+      laneLeaseHeld = await holdLaneLease(taskId, root, activeSessionId, undefined);
     }
     spawnSucceeded = true;
     return {
       success: true,
       data: {
         taskId,
+        // T14805 follow-up: the lane this spawn was admitted to (holders, queue, limits).
+        lane: laneState,
         prompt: finalPrompt,
         // T13494: identity, persona and role named separately (see OrchestrateSpawnResult).
         agentId: spawnAgentId,
@@ -2476,5 +2832,221 @@ export async function orchestrateSpawn(
     if (spawnLease !== null && !spawnLeaseReused && !spawnSucceeded) {
       releaseAgentLease(spawnLease.id);
     }
+    // T14805 — the lane slot: freed on failure, handed to the lease on success (the
+    // governor's, or the lane's own when the governor gave none). Only a lease that
+    // could not be written keeps the reservation, until it lapses.
+    if (laneReservation !== null && (!spawnSucceeded || spawnLease !== null || laneLeaseHeld)) {
+      await releaseLaneSlot(
+        laneReservation,
+        partialState.rootResolved ?? getProjectRoot(projectRoot),
+      );
+    }
+  }
+}
+
+/**
+ * T14805: admit a spawn to its lane, or queue it when the lane already runs its cap of
+ * sessions or the machine load is above the threshold. Nothing is provisioned for a
+ * queued spawn; the refusal names the sessions that hold the lane and its place in
+ * the queue, and tells the caller when to retry. An admitted spawn holds a reserved
+ * slot (`reservation`) the caller gives back with {@link releaseLaneSlot}.
+ *
+ * Fails closed (T14805 follow-up): a queue that cannot be read, written or locked
+ * refuses the spawn with a retryable `E_SPAWN_LANE_UNAVAILABLE` and a fix, so the cap
+ * is never silently skipped; the refusal is logged and written to the lane audit log.
+ *
+ * @param taskId - The task to spawn.
+ * @param projectRoot - The project (lane) root.
+ * @param override - A reason that bypasses both limits.
+ * @returns The retryable refusal, or the reservation to go on with.
+ */
+async function laneAdmit(
+  taskId: string,
+  projectRoot: string | undefined,
+  override: { reason: string } | undefined,
+): Promise<
+  | { readonly refusal: EngineResult }
+  | { readonly reservation: string | null; readonly lane: LaneSpawnState }
+> {
+  const {
+    admitSpawnToLane,
+    auditLaneEvent,
+    laneQueueFile,
+    laneQueuedMessage,
+    LANE_LOCK_WAIT_MS,
+    LANE_QUEUED_CODE,
+    LANE_RETRY_AFTER_MS,
+    LANE_UNAVAILABLE_CODE,
+  } = await import('./lane-admission.js');
+  if (override !== undefined && override.reason.trim().length < 10) {
+    const message =
+      '--override needs --override-reason "<why>" of at least 10 characters; it is written to .cleo/audit/spawn-override.jsonl';
+    return {
+      // @sync-invariant none:input-shape a bypass without a stated reason is refused before any write
+      refusal: engineError('E_INVALID_INPUT', message),
+    };
+  }
+  const root = getProjectRoot(projectRoot);
+  let admission: Awaited<ReturnType<typeof admitSpawnToLane>>;
+  try {
+    admission = await admitSpawnToLane(taskId, root, override);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const lockFile = laneQueueFile(root) + '.lock';
+    getLogger('engine:orchestrate').warn(
+      { taskId, err: message },
+      'lane admission failed: the spawn queue could not be read, written or locked; spawn refused (retryable)',
+    );
+    auditLaneEvent(root, { action: 'spawn.lane-admission-failed', taskId, error: message });
+    return {
+      // @sync-invariant none:local-only the lane queue is a local file; nothing was claimed or provisioned
+      refusal: engineError(
+        LANE_UNAVAILABLE_CODE,
+        'spawn refused: the lane queue could not be locked within ' +
+          Math.round(LANE_LOCK_WAIT_MS / 1000) +
+          's or read/written (' +
+          message +
+          '). Nothing was claimed or provisioned. Retry after ' +
+          Math.round(LANE_RETRY_AFTER_MS / 1000) +
+          's.',
+        {
+          exitCode: 75,
+          details: {
+            retryable: true,
+            retryAfterMs: LANE_RETRY_AFTER_MS,
+            taskId,
+            lockFile,
+            error: message,
+          },
+          fix:
+            'Retry after ' +
+            Math.round(LANE_RETRY_AFTER_MS / 1000) +
+            's. If it keeps failing and no cleo spawn is running, check ' +
+            lockFile +
+            ' (a lock older than 10s is taken over automatically). --override does not help here: it needs the same lane lock and queue file. Retry.',
+        },
+      ),
+    };
+  }
+  if (admission.admitted) {
+    return {
+      reservation: admission.reservation,
+      lane: {
+        overridden: admission.overridden,
+        holders: admission.holders,
+        queue: admission.queue,
+        load1: admission.load1,
+        maxPerLane: admission.limits.maxPerLane,
+        loadQueueThreshold: admission.limits.loadQueueThreshold,
+      },
+    };
+  }
+  return {
+    // @sync-invariant none:local-only a queued spawn writes only its place in the local lane queue
+    refusal: engineError(LANE_QUEUED_CODE, laneQueuedMessage(admission), {
+      exitCode: 75,
+      details: {
+        queued: true,
+        why: admission.why,
+        taskId,
+        holders: admission.holders,
+        queue: admission.queue,
+        position: admission.position,
+        load1: admission.load1,
+        maxPerLane: admission.limits.maxPerLane,
+        loadQueueThreshold: admission.limits.loadQueueThreshold,
+        retryAfterMs: admission.retryAfterMs,
+      },
+      fix: 'Retry after retryAfterMs; queued spawns start in order. To bypass: --override --override-reason "<why>".',
+    }),
+  };
+}
+
+/**
+ * T14805: give back a lane reservation (the spawn failed, or its lease now holds the
+ * slot). Best-effort: a reservation that cannot be given back lapses on its own.
+ *
+ * @param token - The reservation, or null when there is none.
+ * @param projectRoot - The lane.
+ */
+async function releaseLaneSlot(token: string | null, projectRoot: string): Promise<void> {
+  if (token === null) return;
+  try {
+    const { releaseLaneReservation } = await import('./lane-admission.js');
+    releaseLaneReservation(token, projectRoot);
+  } catch (err) {
+    getLogger('engine:orchestrate').warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'lane reservation not released; it lapses on its own',
+    );
+  }
+}
+
+/**
+ * T14805: hold a running worker's lane slot with an agent-session lease, carrying its
+ * process when CLEO started it (spawn-execute), so the lane counts it while it runs and
+ * its task's completion can end it. A task that already holds a lease (a resume) keeps
+ * it, with the new process; the change is made under the lease's lock.
+ * Fails open: a lease that cannot be written is logged and audited.
+ *
+ * @returns True when the lease was written.
+ */
+async function holdLaneLease(
+  taskId: string,
+  projectRoot: string,
+  sessionId: string | null,
+  ownership: { readonly pid?: number; readonly pgid?: number } | undefined,
+): Promise<boolean> {
+  try {
+    const { resolve } = await import('node:path');
+    const { randomUUID } = await import('node:crypto');
+    const { liveAgentLeases } = await import('../resources/agent-lease.js');
+    const { taskClaimLeaseMs } = await import('../store/task-claim.js');
+    const root = resolve(projectRoot);
+    const now = Date.now();
+    const pid = typeof ownership?.pid === 'number' ? ownership.pid : null;
+    // Only a group CLEO started the worker in (it leads it) is the worker's own.
+    const pgid =
+      typeof ownership?.pgid === 'number' && (pid === null || ownership.pgid === pid)
+        ? ownership.pgid
+        : null;
+    // A packet spawn has no process to record yet: its first heartbeat probes for one.
+    const known = pid !== null || pgid !== null;
+    const proc = known ? { pid, pgid, procStartedAtMs: now, procProbed: true } : {};
+    const held = liveAgentLeases().find((l) => l.taskId === taskId && l.projectRoot === root);
+    const updated =
+      held === undefined
+        ? null
+        : updateAgentLease(held.id, (cur) => ({
+            ...cur,
+            ...proc,
+            sessionId: sessionId ?? cur.sessionId,
+            expiresAtMs: Math.max(cur.expiresAtMs, now + taskClaimLeaseMs()),
+          }));
+    if (updated === null) {
+      writeAgentLease({
+        id: randomUUID(),
+        taskId,
+        projectRoot: root,
+        sessionId,
+        takenAtMs: now,
+        expiresAtMs: now + taskClaimLeaseMs(),
+        ...proc,
+      });
+    }
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    getLogger('engine:orchestrate').warn(
+      { taskId, err: message },
+      'spawn-execute worker lease not written; the lane does not count this worker',
+    );
+    try {
+      const { auditLaneEvent } = await import('./lane-admission.js');
+      auditLaneEvent(projectRoot, { action: 'spawn.lease-write-failed', taskId, error: message });
+    } catch {
+      // the warning carries it
+    }
+    return false;
   }
 }

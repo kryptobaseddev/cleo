@@ -1101,11 +1101,14 @@ export function releaseWorktreeTaskLock(
  *
  * @param projectHash - Project hash.
  * @param sessionId - The ended session.
+ * @param keep - Optional: return `true` for a task whose lock must stay held
+ *   (T14776: its worktree holds unsaved work). Such locks are left untouched.
  * @returns The released locks' records.
  */
 export function releaseWorktreeTaskLocksForSession(
   projectHash: string,
   sessionId: string,
+  keep?: (taskId: string) => boolean,
 ): WorktreeLockRecord[] {
   const dir = dirname(resolveWorktreeTaskLockPath(projectHash, '_'));
   let names: string[];
@@ -1119,6 +1122,7 @@ export function releaseWorktreeTaskLocksForSession(
     const taskId = name.slice(0, -'.lock'.length);
     const seen = readWorktreeTaskLock(projectHash, taskId);
     if (seen === null || seen.sessionId !== sessionId) continue;
+    if (keep?.(taskId) === true) continue;
     const removed = releaseLockIf(
       resolveWorktreeTaskLockPath(projectHash, taskId),
       (r) => r.kind === 'record' && r.record.sessionId === sessionId,

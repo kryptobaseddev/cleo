@@ -13,7 +13,11 @@
 
 import { MVI_TRUTH_FIELDS } from '@cleocode/core/dispatch/mvi-projection';
 import type { BudgetEnforcementResult } from '@cleocode/lafs';
-import { applyBudgetEnforcement, BUDGET_EXCEEDED_CODE, checkBudget } from '@cleocode/lafs';
+import {
+  applyBudgetEnforcement,
+  BUDGET_EXCEEDED_CODE,
+  checkBudget,
+} from '@cleocode/lafs/budgetEnforcement';
 import type { _ProtoEnvelopeStub } from './proto-envelope.js';
 
 /**

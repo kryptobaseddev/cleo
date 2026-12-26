@@ -10,6 +10,7 @@
  *   - Attachment      → attachment.schema.json
  *   - GateResult      → gate-result.schema.json
  *   - TaskEvidence    → task-evidence.schema.json
+ *   - GoalContract    → goal-contract.schema.json   (goal/v1, T15397)
  *
  * @epic T760
  * @task T803
@@ -33,6 +34,9 @@ const {
   gateResultDetailsSchema,
   taskEvidenceSchema,
 } = await import('../dist/index.js');
+// Imported from its own module: the goal/v1 schema stays out of the barrel so
+// the CLI's barrel-loading probes gain no module (gate 39, T15397).
+const { goalContractSchema } = await import('../dist/goal-contract-schema.js');
 
 // ─── Task schema (built manually from field-level schemas) ────────────────────
 // Task is a complex interface, not fully Zod-backed. We emit a JSON Schema
@@ -87,6 +91,12 @@ const schemaMap = {
     schema: taskEvidenceSchema,
     title: 'TaskEvidence',
     description: 'Typed evidence artifact attached to a verification record — discriminated by kind',
+  },
+  'goal-contract.schema.json': {
+    schema: goalContractSchema,
+    title: 'GoalContract',
+    description: 'A parsed goal/v1 contract (CLEO Goal src/contract/types.ts, field for field)',
+    comment: 'Describes the normalised contract core/goal/contract parseContract returns (wallMs, integer tokens, defaults filled), not the laxer raw goal.yaml; the lock is the sha256 of the raw goal.yaml bytes.',
   },
 };
 

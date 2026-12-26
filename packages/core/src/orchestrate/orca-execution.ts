@@ -30,7 +30,15 @@ import { resolveSpawnReturnContract } from '../orchestration/spawn-prompt.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { isLiveClaim } from '../store/task-claim.js';
 import { parseReturnMessage } from '../validation/protocol-common.js';
-import { type AgentMbxClient, createAgentMbxClient, MBX_NAME } from './agentmbx.js';
+import {
+  type AgentMbxClient,
+  createAgentMbxClient,
+  createProjectAgentMbxClient,
+  isMbxTimeoutWarning,
+  MBX_NAME,
+  type SendRetryOptions,
+  sendWithRetry,
+} from './agentmbx.js';
 import {
   isCurrentOrcaWorker,
   listWorkerRecords,
@@ -477,8 +485,31 @@ export async function ingestOrcaWorkerReport(
     },
     cwd,
   );
+  // T15059: the dispatch reported worker_done, so the servers its worker started
+  // under supervision stop now; an idle harness would otherwise keep them alive.
+  await stopDispatchServers(cwd, record.taskId);
   return relayOrcaWorkerReport(recordId, cwd, mailboxClient);
 }
+
+/**
+ * Stop the supervised servers of a dispatch that reported worker_done (T15059).
+ * Best-effort: a failure never blocks report ingestion.
+ *
+ * @param cwd - Owning project root.
+ * @param taskId - The dispatch's task.
+ * @returns Ids of the jobs stopped.
+ */
+export async function stopDispatchServers(cwd: string, taskId: string): Promise<string[]> {
+  try {
+    const { stopSupervisedServers } = await import('../resources/supervised-server.js');
+    return await stopSupervisedServers(cwd, taskId);
+  } catch {
+    return [];
+  }
+}
+
+/** Test seams for {@link relayOrcaWorkerReport}'s retry of a timed-out send. */
+export type RelayRetryOptions = SendRetryOptions;
 
 /**
  * Deliver a stored canonical report to its lead using the same durable AgentMBX key.
@@ -496,6 +527,7 @@ export async function relayOrcaWorkerReport(
   recordId: string,
   cwd: string,
   client: AgentMbxClient = createAgentMbxClient(),
+  retry?: RelayRetryOptions,
 ): Promise<WorkerRecord> {
   let record = await loadOrcaWorker(recordId, cwd, true);
   if (
@@ -518,19 +550,30 @@ export async function relayOrcaWorkerReport(
   if (delivery.state === 'delivered') return record;
   let lastError: string | null = null;
   let messageId: string | null = null;
+  let attempts = 0;
   try {
     if (!delivery.mailbox || !MBX_NAME.test(delivery.mailbox)) {
       lastError =
         'No valid lead mailbox was recorded; retain the report and restore its original lead routing.';
     } else {
-      const result = await client.send({
-        as: delivery.mailbox,
-        to: delivery.mailbox,
-        subject: `${record.taskId} worker report (${record.recordId}; ${record.report.event.messageId})`,
-        body: record.report.reportText,
-        kind: 'message',
-        idempotencyKey: delivery.key,
-      });
+      // T14807: the 3 s agentmbx limit (T14804) fails open, so a busy mailbox
+      // database times a send out. A timed-out send is retried with backoff and
+      // the SAME idempotency key (a send that landed is not duplicated); any
+      // other answer, including a refusal, is final for this call.
+      const sent = await sendWithRetry(
+        await createProjectAgentMbxClient(cwd, client),
+        {
+          as: delivery.mailbox,
+          to: delivery.mailbox,
+          subject: `${record.taskId} worker report (${record.recordId}; ${record.report.event.messageId})`,
+          body: record.report.reportText,
+          kind: 'message',
+          idempotencyKey: delivery.key,
+        },
+        retry,
+      );
+      attempts = sent.attempts;
+      const result = sent.outcome;
       if (result.ok) messageId = result.value.id;
       lastError = result.ok
         ? messageId
@@ -540,6 +583,18 @@ export async function relayOrcaWorkerReport(
     }
   } catch (error) {
     lastError = String(error);
+  }
+  if (!messageId && lastError !== null && (attempts > 1 || isMbxTimeoutWarning(lastError))) {
+    // The report is kept (state pending, same key) and flagged, never lost.
+    lastError =
+      'UNDELIVERED: the lead did not receive the worker report for ' +
+      record.taskId +
+      ' after ' +
+      Math.max(attempts, 1) +
+      (attempts > 1 ? ' attempts (' : ' attempt (') +
+      lastError +
+      '). It is stored; retry with: cleo orchestrate worker relay-report ' +
+      record.recordId;
   }
   return recordWorkerReportDelivery(
     recordId,

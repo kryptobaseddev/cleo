@@ -124,7 +124,7 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
  * @param db - The store; must not be inside a transaction.
  * @param scope - The store's scope.
  * @param actor - The frame's actor (JSON of the remote writer), or null.
- * @param fn - The synchronous body.
+ * @param fn - The synchronous body. Change capture actor between transactions of one rebase page.
  * @returns What `fn` returned.
  * @throws {ApplyFrameError} On a nested call or a thenable result.
  * @throws SQLITE_BUSY when another writer holds the store past `busy_timeout`.
@@ -133,7 +133,7 @@ export function withApplyFrame<T>(
   db: DatabaseSync,
   scope: TableScope,
   actor: string | null,
-  fn: (api: ApplyApi) => SyncResult<T>,
+  fn: (api: ApplyApi, selectActor: (actor: string | null) => void) => SyncResult<T>,
 ): SyncResult<T> {
   if (db.isTransaction) {
     // @sync-invariant none:local-only programming-error guard on the local apply frame
@@ -153,16 +153,24 @@ export function withApplyFrame<T>(
     }
   };
   try {
-    const frame = openCaptureFrame(db, 'apply', actor);
+    let frame = openCaptureFrame(db, 'apply', actor);
     const api: ApplyApi = {
-      frame,
-      ...createApplyWriteApi(db, scope, frame, assertActive),
+      get frame() {
+        return frame;
+      },
+      ...createApplyWriteApi(db, scope, () => frame, assertActive),
       clockReceive(replica, remoteHlc, nowMs) {
         assertActive();
         return receiveClock(db, replica, remoteHlc, nowMs);
       },
     };
-    const out = fn(api);
+    const out = fn(api, (next) => {
+      assertActive();
+      if (actor === next) return;
+      finishCaptureFrame(db, frame);
+      actor = next;
+      frame = openCaptureFrame(db, 'apply', actor);
+    });
     if (isThenable(out)) {
       // Never leave the dropped promise unhandled: a rejection would crash
       // the process (#1872 LOW-2).

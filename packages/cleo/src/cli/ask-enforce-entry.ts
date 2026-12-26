@@ -42,6 +42,7 @@ import type { AskEnforceMode, AskEnforceVerdict, HookJsonValue } from '@cleocode
 
 /** Harnesses `cleo hook ask-enforce` answers for. */
 export const ASK_ENFORCE_PROVIDERS = [
+  'antigravity',
   'claude-code',
   'codex',
   'copilot-cli',
@@ -225,7 +226,7 @@ export function parseStopTurn(
     lastAssistantText:
       str(raw.last_assistant_message) ?? str(raw.prompt_response) ?? scanned.lastAssistantText,
     toolCalls: [...toolCalls, ...scanned.toolCalls],
-    stopHookActive: raw.stop_hook_active === true,
+    stopHookActive: raw.stop_hook_active === true || raw.continuationActive === true,
     loopCount: typeof raw.loop_count === 'number' ? raw.loop_count : 0,
     status: str(raw.status),
   };
@@ -274,6 +275,8 @@ export function renderStopAnswer(
       : SILENT;
   }
   switch (provider) {
+    case 'antigravity':
+      return json({ decision: 'continue', reason });
     case 'claude-code':
     case 'codex':
     case 'copilot-cli':
@@ -293,7 +296,7 @@ export function renderStopAnswer(
 
 /** Ask-tool lookup the hook needs (CAAMP in production; injectable for tests). */
 export interface AskToolLookup {
-  /** The provider's own ask tool, or `null` (use the `hitl.request` fallback). */
+  /** The provider's own ask tool, or `null` (park the task with `cleo ask`). */
   readonly toolFor: (provider: AskEnforceProvider) => string | null;
   /** Every ask-tool name any harness uses (a misidentified provider never blocks a real ask). */
   readonly allNames: () => readonly string[];
@@ -310,6 +313,33 @@ export async function caampAskToolLookup(): Promise<AskToolLookup> {
         ...(entry.additionalToolNames ?? []),
       ]),
   };
+}
+
+/**
+ * Whether this turn would be blocked before ask-tool names are considered.
+ * Those names only ever turn a block into an allow, so `false` is final and
+ * spares the common turn, which asks nothing, CAAMP and the config (T15623).
+ *
+ * @param stdin - the Stop payload.
+ * @param env - environment (mode).
+ * @returns `false` when {@link askEnforceHook} would answer {@link SILENT}.
+ */
+export async function mayBlockTurn(
+  stdin: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<boolean> {
+  if (askEnforceMode(env) === 'off') return false;
+  const turn = parseStopTurn(stdin);
+  if (turn === null) return false;
+  const { classifyOwnerAsk } = await import('@cleocode/core/harness/ask-enforce.js');
+  const verdict = classifyOwnerAsk({
+    lastAssistantText: turn.lastAssistantText,
+    turnToolCalls: turn.toolCalls,
+    askToolNames: [],
+    stopHookActive: turn.stopHookActive,
+    blocksThisTurn: turn.loopCount,
+  });
+  return verdict.verdict === 'block';
 }
 
 /**

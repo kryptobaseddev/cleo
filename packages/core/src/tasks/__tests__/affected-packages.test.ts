@@ -995,13 +995,21 @@ describe('tool:test-affected evidence', () => {
       expect(r.ok && r.atom.kind === 'tool' && r.atom.scopeReason).toMatch(/pnpm-lock\.yaml/);
     });
 
-    it('no origin falls back to the full suite', async () => {
+    it('unresolvable origin falls back to the full suite while a no-remote repo scopes locally (T15353)', async () => {
       initRepo('node -e "process.exit(3)" {packages}');
-      git(root, ['remote', 'remove', 'origin']);
+      // Remote configured without origin default tracking refs: fails closed to full suite (AC3).
+      git(root, ['symbolic-ref', '-d', 'refs/remotes/origin/HEAD']);
+      git(root, ['update-ref', '-d', 'refs/remotes/origin/main']);
       changeC();
       const r = await validateAtom({ kind: 'tool', tool: 'test' }, root);
       expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({ scope: 'full' });
       expect(r.ok && r.atom.kind === 'tool' && r.atom.scopeReason).toMatch(/cannot diff/);
+
+      // Local-only repo (zero remotes): resolves local main and runs affected scope instead of whole suite.
+      git(root, ['remote', 'remove', 'origin']);
+      const local = await validateAtom({ kind: 'tool', tool: 'test' }, root);
+      expect(local.ok).toBe(false);
+      if (!local.ok) expect(local.reason).toMatch(/affected:.*@x\/c/);
     });
 
     it('testing.preferAffected=false opts out', async () => {
@@ -1059,6 +1067,38 @@ describe('tool:test-affected evidence', () => {
       const r = await validateAtom({ kind: 'tool', tool: 'test' }, root, 'T1', undefined, merged);
       expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({ scope: 'full' });
       expect(r.ok && r.atom.kind === 'tool' && r.atom.scopeReason).toMatch(/merged/);
+    });
+
+    it('T14916: on main after the merge, tool:test-affected runs the merged change (commit:+files:)', async () => {
+      initRepo(
+        `node -e "process.exit(process.argv.slice(1).join(',')==='@x/a,@x/b,@x/d'?0:3)" {packages}`,
+      );
+      writeFileSync(join(root, 'packages/a/src/index.ts'), "export const n = 'changed';\n");
+      git(root, ['commit', '-q', '-am', 'T1: change a']);
+      const sha = git(root, ['rev-parse', 'HEAD']);
+      git(root, ['switch', '-q', 'main']);
+      git(root, ['merge', '-q', '--ff-only', 'task/T1']);
+      git(root, ['push', '-q', 'origin', 'main']);
+      git(root, ['branch', '-q', '-D', 'task/T1']);
+      // No task: nothing differs from origin, so the scope still fails closed.
+      const bare = await validateAtom({ kind: 'tool', tool: 'test-affected' }, root);
+      expect(!bare.ok && bare.reason, JSON.stringify(bare)).toMatch(/touches no workspace package/);
+      const landed = context([
+        { kind: 'commit', sha, shortSha: sha.slice(0, 7) },
+        { kind: 'files', files: [{ path: 'packages/a/src/index.ts', sha256: 'x' }] },
+      ] as EvidenceAtom[]);
+      const r = await validateAtom(
+        { kind: 'tool', tool: 'test-affected' },
+        root,
+        'T1',
+        undefined,
+        landed,
+      );
+      expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({
+        tool: 'test-affected',
+        scope: 'affected',
+        affectedPackages: ['@x/a', '@x/b', '@x/d'],
+      });
     });
 
     it('an affected dependent with no test project fails closed to the full suite', async () => {

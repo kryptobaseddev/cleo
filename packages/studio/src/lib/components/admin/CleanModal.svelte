@@ -11,9 +11,24 @@
 <script lang="ts">
   import { Button, Input, Modal } from '$lib/ui';
 
+  interface CleanCandidate {
+    projectId: string;
+    projectPath: string;
+    reasons?: string[];
+  }
+
+  interface CleanRefused {
+    projectId: string;
+    projectPath: string;
+    reason: string;
+    remedy?: string;
+  }
+
   interface CleanResult {
     removed?: number;
     paths?: string[];
+    candidates?: CleanCandidate[];
+    refused?: CleanRefused[];
     dryRun?: boolean;
   }
 
@@ -32,7 +47,25 @@
   let pattern = $state('');
 
   let purgeInput = $state('');
-  const purgeConfirmed = $derived(purgeInput === 'PURGE');
+  let previewFingerprint = $state<string | null>(null);
+  let previewCandidates = $state<CleanCandidate[]>([]);
+
+  const currentFingerprint = $derived(
+    JSON.stringify({
+      includeTemp,
+      includeTests,
+      includeUnhealthy,
+      includeNeverIndexed,
+      pattern: pattern.trim(),
+    }),
+  );
+
+  const previewCurrent = $derived(
+    previewFingerprint !== null &&
+      previewFingerprint === currentFingerprint &&
+      previewCandidates.length > 0,
+  );
+  const purgeConfirmed = $derived(purgeInput === 'PURGE' && previewCurrent);
 
   let loading = $state(false);
   let result = $state<CleanResult | null>(null);
@@ -49,17 +82,27 @@
     errorMsg = null;
 
     try {
+      const payload: Record<string, unknown> = {
+        includeTemp,
+        includeTests,
+        includeUnhealthy,
+        includeNeverIndexed,
+        pattern: pattern.trim() || undefined,
+        dryRun,
+      };
+      if (!dryRun) {
+        payload['confirm'] = {
+          rows: previewCandidates.map((c) => ({
+            projectId: c.projectId,
+            projectPath: c.projectPath,
+          })),
+        };
+      }
+
       const res = await fetch('/api/project/clean', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          includeTemp,
-          includeTests,
-          includeUnhealthy,
-          includeNeverIndexed,
-          pattern: pattern.trim() || undefined,
-          dryRun,
-        }),
+        body: JSON.stringify(payload),
       });
 
       const envelope = (await res.json()) as {
@@ -72,12 +115,29 @@
         errorMsg = envelope.error?.message ?? 'Clean failed';
       } else {
         const data = envelope.data ?? {};
+        const candidates = Array.isArray(data['candidates'])
+          ? (data['candidates'] as CleanCandidate[])
+          : [];
+        const refused = Array.isArray(data['refused']) ? (data['refused'] as CleanRefused[]) : [];
+        const isDry = typeof data['dryRun'] === 'boolean' ? data['dryRun'] : dryRun;
         result = {
-          removed: typeof data['removed'] === 'number' ? data['removed'] : undefined,
-          dryRun: typeof data['dryRun'] === 'boolean' ? data['dryRun'] : dryRun,
-          paths: Array.isArray(data['paths']) ? (data['paths'] as string[]).slice(0, 50) : undefined,
+          removed: typeof data['removed'] === 'number' ? data['removed'] : candidates.length,
+          dryRun: isDry,
+          candidates,
+          refused,
+          paths: Array.isArray(data['paths'])
+            ? (data['paths'] as string[]).slice(0, 50)
+            : candidates.map((c) => c.projectPath).slice(0, 50),
         };
-        if (!dryRun) onSuccess?.();
+        if (isDry) {
+          previewFingerprint = currentFingerprint;
+          previewCandidates = candidates;
+        } else {
+          previewFingerprint = null;
+          previewCandidates = [];
+          purgeInput = '';
+          onSuccess?.();
+        }
       }
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Unexpected error';
@@ -119,7 +179,9 @@
     <div class="purge-section">
       <p class="purge-label">Confirm destructive purge</p>
       <p class="purge-hint">
-        Type <strong class="purge-keyword">PURGE</strong> to enable the red button.
+        Run <strong>Preview</strong> first to inspect the exact rows, then type
+        <strong class="purge-keyword">PURGE</strong> to purge only the previewed rows.
+        Projects whose path may have moved are never removed.
       </p>
       <input
         type="text"
@@ -158,6 +220,17 @@
           </ul>
         {:else}
           <p class="empty">No matching projects.</p>
+        {/if}
+        {#if result.refused && result.refused.length > 0}
+          <p class="empty">
+            Skipped {result.refused.length} project{result.refused.length === 1 ? '' : 's'} whose
+            path may have moved or belongs to another host:
+          </p>
+          <ul class="paths">
+            {#each result.refused as r}
+              <li class="path">{r.projectPath} ({r.reason})</li>
+            {/each}
+          </ul>
         {/if}
       </div>
     {/if}

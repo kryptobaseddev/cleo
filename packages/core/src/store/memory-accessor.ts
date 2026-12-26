@@ -10,10 +10,12 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import type { SQL } from 'drizzle-orm';
 import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
+import { CleoError } from '../errors.js';
 import { type AutoRowRuleId, autoRowGuard } from '../memory/auto-row-rules.js';
 import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { assertOperationWriteFence } from './background-jobs.js';
@@ -283,6 +285,290 @@ export function restoreObservationSupersedesNative(
     let deleted = 0;
     for (const id of created) deleted += Number(remove.run(id).changes);
     return { restored, deleted };
+  });
+}
+
+/** The supersession links one `decision-store` call asks for (T15658). */
+export interface DecisionLinks {
+  /** Decision the stored one replaces. */
+  supersedes?: string;
+  /** Decision that replaces the stored one. */
+  supersededBy?: string;
+}
+
+/** The supersession columns of one decision. */
+type DecisionLinkRow = {
+  id: string;
+  confirmation_state: string;
+  supersedes: string | null;
+  superseded_by: string | null;
+  invalid_at: string | null;
+};
+
+const isCurrentDecision = (row: DecisionLinkRow): boolean =>
+  !row.superseded_by && !row.invalid_at && row.confirmation_state !== 'superseded';
+
+/**
+ * Read a decision a supersede names, refusing an id the store does not hold (T15658).
+ *
+ * @param nativeDb - The store's handle, project or global: ids are numbered per store.
+ * @param id - Decision id.
+ * @returns The row's supersession columns.
+ * @throws CleoError `E_NOT_FOUND` when the store has no such decision.
+ */
+export function requireDecisionNative(nativeDb: DatabaseSync, id: string): DecisionLinkRow {
+  const row = nativeDb
+    .prepare(
+      'SELECT id, confirmation_state, supersedes, superseded_by, invalid_at FROM main.brain_decisions WHERE id = ?',
+    )
+    .get(id) as DecisionLinkRow | undefined;
+  if (row) return row;
+  // @sync-invariant none:input-shape an unknown decision id is refused before any write
+  throw new CleoError(ExitCode.NOT_FOUND, `Decision not found in this store: ${id}`, {
+    codeName: 'E_NOT_FOUND',
+    fix: 'cleo memory decision-find "<words of the decision>" (project and global decisions are numbered separately: --scope picks the store)',
+  });
+}
+
+/** The refusal for a decision that is already retired, naming the current one that replaced it. */
+function retiredDecisionError(nativeDb: DatabaseSync, row: DecisionLinkRow): CleoError {
+  const seen = new Set([row.id]);
+  let head = row;
+  while (head.superseded_by && !seen.has(head.superseded_by)) {
+    head = requireDecisionNative(nativeDb, head.superseded_by);
+    seen.add(head.id);
+  }
+  const current = isCurrentDecision(head) ? head.id : null;
+  // @sync-invariant supersession.graph
+  return new CleoError(
+    ExitCode.VERSION_CONFLICT,
+    current ? `${row.id} was already replaced by ${current}` : `${row.id} is already retired`,
+    {
+      codeName: 'E_DECISION_RETIRED',
+      fix: current
+        ? `Read it with cleo memory decision-get ${current}, then name ${current} instead of ${row.id}`
+        : `Store the decision without naming ${row.id}`,
+    },
+  );
+}
+
+/**
+ * Replace one decision by another (T15658). Both must be current, which also
+ * keeps chains acyclic. An accepted decision is retired only by an accepted
+ * one: until then the successor's `supersedes` records the held replacement.
+ */
+function replaceDecision(
+  nativeDb: DatabaseSync,
+  oldId: string,
+  newId: string,
+  at: string,
+): 'applied' | 'held' {
+  if (oldId === newId) {
+    // @sync-invariant supersession.graph
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `Decision ${oldId} cannot supersede itself`, {
+      codeName: 'E_SELF_SUPERSEDE',
+      fix: `To replace ${oldId}, store different --decision text; to re-record it, omit --supersedes and --superseded-by`,
+    });
+  }
+  const old = requireDecisionNative(nativeDb, oldId);
+  if (old.superseded_by === newId) return 'applied';
+  const successor = requireDecisionNative(nativeDb, newId);
+  for (const row of [old, successor]) {
+    // @sync-invariant supersession.graph
+    if (!isCurrentDecision(row)) throw retiredDecisionError(nativeDb, row);
+  }
+  if (old.confirmation_state === 'accepted' && successor.confirmation_state !== 'accepted') {
+    return 'held';
+  }
+  nativeDb
+    .prepare(
+      'UPDATE main.brain_decisions SET superseded_by = ?, invalid_at = ?, updated_at = ? WHERE id = ?',
+    )
+    .run(newId, at, at, oldId);
+  return 'applied';
+}
+
+/**
+ * Apply a stored decision's supersession links (T15658). Run it inside the
+ * transaction that wrote the row, so a refusal stores nothing.
+ *
+ * `supersedes` retires the target, or holds the replacement while the target
+ * is accepted and this decision is not. With no `supersedes`, an accepted
+ * decision settles the replacement it held.
+ *
+ * @param nativeDb - The store's handle, project or global.
+ * @param id - The decision just inserted or re-recorded.
+ * @param links - The links the call asked for.
+ * @param at - Timestamp written to retired rows.
+ * @throws CleoError `E_NOT_FOUND`, `E_SELF_SUPERSEDE`, `E_DECISION_RETIRED` or `E_SUPERSEDE_UNACCEPTED`.
+ */
+export function linkDecisionNative(
+  nativeDb: DatabaseSync,
+  id: string,
+  links: DecisionLinks,
+  at: string,
+): void {
+  const point = nativeDb.prepare('UPDATE main.brain_decisions SET supersedes = ? WHERE id = ?');
+  const row = requireDecisionNative(nativeDb, id);
+  if (links.supersedes) {
+    replaceDecision(nativeDb, links.supersedes, id, at);
+    point.run(links.supersedes, id);
+  } else if (row.supersedes && row.confirmation_state === 'accepted') {
+    const target = requireDecisionNative(nativeDb, row.supersedes);
+    // A target swept with no successor left nothing to retire.
+    if (target.superseded_by || isCurrentDecision(target)) {
+      replaceDecision(nativeDb, target.id, id, at);
+    }
+  }
+  if (links.supersededBy) {
+    if (replaceDecision(nativeDb, id, links.supersededBy, at) === 'held') {
+      // @sync-invariant supersession.graph
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${links.supersededBy} is not accepted, so it cannot retire an accepted decision`,
+        {
+          codeName: 'E_SUPERSEDE_UNACCEPTED',
+          fix: `Accept ${links.supersededBy} first: store its decision text again with --confirmation-state accepted`,
+        },
+      );
+    }
+    if (!requireDecisionNative(nativeDb, links.supersededBy).supersedes) {
+      point.run(id, links.supersededBy);
+    }
+  }
+}
+
+/**
+ * Refuse to withdraw the acceptance of a decision that retired an accepted one:
+ * neither would be served (T15658).
+ *
+ * @param nativeDb - The store's handle, project or global.
+ * @param id - The accepted decision being re-recorded as not accepted.
+ * @throws CleoError `E_SUPERSEDE_UNACCEPTED` when it replaced an accepted decision.
+ */
+export function assertDecisionDemotable(nativeDb: DatabaseSync, id: string): void {
+  const replaced = nativeDb
+    .prepare(
+      "SELECT id FROM main.brain_decisions WHERE superseded_by = ? AND confirmation_state = 'accepted' LIMIT 1",
+    )
+    .get(id);
+  if (!replaced) return;
+  // @sync-invariant supersession.graph
+  throw new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `${id} replaced the accepted ${replaced.id}, so it must stay accepted`,
+    {
+      codeName: 'E_SUPERSEDE_UNACCEPTED',
+      fix: `Store the corrected decision as accepted with --supersedes ${id}`,
+    },
+  );
+}
+
+/** Synchronous work that must commit with a decision write, on the same connection (T15658). */
+export interface DecisionWriteStep {
+  /** The project brain handle the accessor writes through. */
+  nativeDb: DatabaseSync;
+  /** Runs after the row is written; a throw rolls the write back. */
+  run: (id: string) => void;
+}
+
+/** One decision row's supersede-link correction (T15660). */
+export interface DecisionSupersedeLinkRepair {
+  /** Decision row to correct. */
+  decisionId: string;
+  /** Clear `superseded_by`, which makes the decision current again. */
+  clearSupersededBy: boolean;
+  /** New `supersedes` value; omit to leave the column alone. */
+  supersedes?: string | null;
+}
+
+/** Captured decision supersede fields for exact rollback restoration (T15660). */
+export interface DecisionSupersedeSnapshot {
+  /** Decision identifier. */
+  id: string;
+  /** Previous `invalid_at` timestamp. */
+  invalid_at: string | null;
+  /** Previous `superseded_by` pointer. */
+  superseded_by: string | null;
+  /** Previous `supersedes` pointer. */
+  supersedes: string | null;
+  /** Previous `confirmation_state` value. */
+  confirmation_state: string;
+  /** Previous `outcome`; absent when the repair did not write it. */
+  outcome?: string | null;
+}
+
+/**
+ * Correct decision supersede links inside one savepoint without modifying
+ * decision text, rationale, or `updated_at` (T15660).
+ *
+ * Clearing `superseded_by` also clears `invalid_at` and undoes the markers a
+ * supersede wrote: `outcome` returns from `'superseded'` to the `'pending'`
+ * default, and a `'superseded'` confirmation state returns to `'proposed'`,
+ * since the store cannot prove an earlier acceptance.
+ *
+ * @param nativeDb - Project database handle holding `main.brain_decisions`.
+ * @param repairs - Validated link corrections, at most one per decision.
+ * @example
+ * ```ts
+ * repairDecisionSupersedeLinksNative(nativeDb, [{ decisionId: 'D11208', clearSupersededBy: true }]);
+ * ```
+ */
+export function repairDecisionSupersedeLinksNative(
+  nativeDb: DatabaseSync,
+  repairs: readonly DecisionSupersedeLinkRepair[],
+): void {
+  const clear = nativeDb.prepare(
+    `UPDATE main.brain_decisions
+     SET superseded_by = NULL,
+         invalid_at = NULL,
+         outcome = CASE WHEN outcome = 'superseded' THEN 'pending' ELSE outcome END,
+         confirmation_state = CASE WHEN confirmation_state = 'superseded' THEN 'proposed' ELSE confirmation_state END
+     WHERE id = ?`,
+  );
+  const point = nativeDb.prepare('UPDATE main.brain_decisions SET supersedes = ? WHERE id = ?');
+  inSavepoint(nativeDb, 'decision_supersede_link_repair', () => {
+    for (const repair of repairs) {
+      if (repair.clearSupersededBy) clear.run(repair.decisionId);
+      if (repair.supersedes !== undefined) point.run(repair.supersedes, repair.decisionId);
+    }
+  });
+}
+
+/**
+ * Restore captured decision supersede columns inside one savepoint (T15660).
+ *
+ * `outcome` is put back only where the repair changed it and nothing has
+ * recorded a real outcome since.
+ *
+ * @param nativeDb - Project database handle holding `main.brain_decisions`.
+ * @param snapshots - Prior decision column images captured before mutation.
+ * @example
+ * ```ts
+ * restoreDecisionSupersedeSnapshotsNative(nativeDb, snapshots);
+ * ```
+ */
+export function restoreDecisionSupersedeSnapshotsNative(
+  nativeDb: DatabaseSync,
+  snapshots: readonly DecisionSupersedeSnapshot[],
+): void {
+  const restore = nativeDb.prepare(
+    `UPDATE main.brain_decisions
+     SET invalid_at = ?, superseded_by = ?, supersedes = ?, confirmation_state = ?,
+         outcome = CASE WHEN ? = 'superseded' AND outcome = 'pending' THEN 'superseded' ELSE outcome END
+     WHERE id = ?`,
+  );
+  inSavepoint(nativeDb, 'decision_supersede_restore', () => {
+    for (const row of snapshots) {
+      restore.run(
+        row.invalid_at,
+        row.superseded_by,
+        row.supersedes,
+        row.confirmation_state,
+        row.outcome ?? null,
+        row.id,
+      );
+    }
   });
 }
 
@@ -619,17 +905,27 @@ export class BrainDataAccessor {
    * overridden by the computed id.
    *
    * @param row - The decision row to insert (its `id` field is ignored).
+   * @param step - Work that commits with the insert, or rolls it back (T15658).
    * @returns The persisted decision row, including the allocated `id`.
    *
    * @task T11552
    */
-  async addDecisionWithSequentialId(row: NewBrainDecisionRow): Promise<BrainDecisionRow> {
+  async addDecisionWithSequentialId(
+    row: NewBrainDecisionRow,
+    step?: DecisionWriteStep,
+  ): Promise<BrainDecisionRow> {
     const nextId = sql`'D' || printf('%03d', COALESCE((SELECT MAX(CAST(substr(${brainSchema.brainDecisions.id}, 2) AS INTEGER)) FROM ${brainSchema.brainDecisions} WHERE ${brainSchema.brainDecisions.id} GLOB 'D[0-9]*'), 0) + 1)`;
-    const inserted = await this.db
+    const insert = this.db
       .insert(brainSchema.brainDecisions)
       .values({ ...row, id: nextId })
       .returning();
-    return inserted[0]!;
+    if (!step) return (await insert)[0]!;
+    const id = inSavepoint(step.nativeDb, 'decision_store', () => {
+      const inserted = insert.all()[0]!;
+      step.run(inserted.id);
+      return inserted.id;
+    });
+    return (await this.getDecision(id))!;
   }
 
   async getDecision(id: string): Promise<BrainDecisionRow | null> {
@@ -655,6 +951,11 @@ export class BrainDataAccessor {
        * Pass true to include all categories.
        */
       includeAgentDispatch?: boolean;
+      /**
+       * T14930: only decisions inside an epic: its own `context_epic_id`, or a
+       * `context_task_id` among `taskIds` (the epic and its descendants).
+       */
+      withinEpic?: { epicId: string; taskIds: string[] };
     } = {},
   ): Promise<BrainDecisionRow[]> {
     const conditions: SQL[] = params.includeHistory
@@ -677,11 +978,23 @@ export class BrainDataAccessor {
     if (!params.includeAgentDispatch) {
       conditions.push(ne(brainSchema.brainDecisions.decisionCategory, 'agent_dispatch'));
     }
+    if (params.withinEpic) {
+      const epicMatch = eq(brainSchema.brainDecisions.contextEpicId, params.withinEpic.epicId);
+      conditions.push(
+        params.withinEpic.taskIds.length > 0
+          ? (or(
+              epicMatch,
+              inArray(brainSchema.brainDecisions.contextTaskId, params.withinEpic.taskIds),
+            ) as SQL)
+          : epicMatch,
+      );
+    }
 
     let query = this.db
       .select()
       .from(brainSchema.brainDecisions)
-      .orderBy(desc(brainSchema.brainDecisions.createdAt));
+      // Decisions have second precision. Break ties by local insertion order.
+      .orderBy(desc(brainSchema.brainDecisions.createdAt), desc(sql`rowid`));
 
     if (conditions.length > 0) {
       query = query.where(and(...conditions)) as typeof query;
@@ -694,11 +1007,23 @@ export class BrainDataAccessor {
     return query;
   }
 
-  async updateDecision(id: string, updates: Partial<NewBrainDecisionRow>): Promise<void> {
-    await this.db
+  async updateDecision(
+    id: string,
+    updates: Partial<NewBrainDecisionRow>,
+    step?: DecisionWriteStep,
+  ): Promise<void> {
+    const update = this.db
       .update(brainSchema.brainDecisions)
       .set({ ...updates, updatedAt: new Date().toISOString().replace('T', ' ').slice(0, 19) })
       .where(eq(brainSchema.brainDecisions.id, id));
+    if (!step) {
+      await update;
+      return;
+    }
+    inSavepoint(step.nativeDb, 'decision_update', () => {
+      update.run();
+      step.run(id);
+    });
   }
 
   // =========================================================================
@@ -1698,7 +2023,11 @@ export async function getBrainAccessor(cwd?: string): Promise<BrainDataAccessor>
 // ============================================================================
 
 /** The columns a main-brain observation is written with. */
-export interface GlobalObservationInsert {
+export interface GlobalObservationInsert
+  extends Pick<
+    NewBrainObservationRow,
+    'project' | 'sourceSessionId' | 'attachmentsJson' | 'origin' | 'provenanceChain'
+  > {
   id: string;
   type: string;
   title: string;
@@ -1724,27 +2053,42 @@ export interface GlobalDecisionInsert {
   confirmationState: string;
   decidedBy: string;
   createdAt: string;
+  /** Bound CLEO session of the recording call, or null (T15597). */
+  recorderSessionId: string | null;
+  /** `CLEO_AGENT_ID` of the recording call, or null (T15597). */
+  recorderAgentId: string | null;
 }
 
 /**
  * Run one write on the global store inside `BEGIN IMMEDIATE` and one capture
  * frame, so the sealer seals it as one transaction (no frame when capture is off).
+ * @param write - Synchronous operation in the open frame.
+ * @param busyTimeoutMs - Optional shorter lock wait for best-effort telemetry.
+ * @returns The operation result after commit.
+ * @internal
  */
-async function inGlobalCaptureFrame<T>(write: (db: DatabaseSync) => T): Promise<T> {
+export async function inGlobalCaptureFrame<T>(
+  write: (db: DatabaseSync) => T,
+  busyTimeoutMs?: number,
+): Promise<T> {
   const { getDualScopeNativeDb, openDualScopeDb } = await import('./dual-scope-db.js');
   const { finishCaptureFrame, openCaptureFrame } = await import('./sync/capture.js');
   const { currentWriteActorJson } = await import('./sync/write-actor.js');
   const db = getDualScopeNativeDb(await openDualScopeDb('global'));
-  db.exec('BEGIN IMMEDIATE');
+  const { withImmediateTransaction } = await import('./sync/clock-store.js');
+  const prior =
+    busyTimeoutMs === undefined ? undefined : db.prepare('PRAGMA busy_timeout').get()?.timeout;
   try {
-    const frame = openCaptureFrame(db, 'write', currentWriteActorJson());
-    const out = write(db);
-    finishCaptureFrame(db, frame);
-    db.exec('COMMIT');
-    return out;
-  } catch (err) {
-    if (db.isTransaction) db.exec('ROLLBACK');
-    throw err;
+    if (typeof prior === 'number' && Number.isSafeInteger(busyTimeoutMs))
+      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    return withImmediateTransaction(db, () => {
+      const frame = openCaptureFrame(db, 'write', currentWriteActorJson());
+      const out = write(db);
+      finishCaptureFrame(db, frame);
+      return out;
+    });
+  } finally {
+    if (typeof prior === 'number') db.exec(`PRAGMA busy_timeout = ${prior}`);
   }
 }
 
@@ -1775,17 +2119,23 @@ export async function addGlobalObservation(row: GlobalObservationInsert): Promis
     if (existing) return String(existing.id);
     db.prepare(
       `INSERT INTO main.brain_observations
-         (id, type, title, narrative, content_hash, source_type, agent,
+         (id, type, title, narrative, content_hash, project, source_session_id, source_type, agent,
+          attachments_json, origin, provenance_chain,
           source_confidence, verified, quality_score, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       row.id,
       row.type,
       row.title,
       row.narrative,
       row.contentHash,
+      row.project ?? null,
+      row.sourceSessionId ?? null,
       row.sourceType,
       row.agent,
+      row.attachmentsJson ?? null,
+      row.origin ?? null,
+      row.provenanceChain ?? null,
       row.sourceConfidence,
       row.verified ? 1 : 0,
       row.qualityScore,
@@ -1835,20 +2185,68 @@ export async function setGlobalInvalidAtWhere(
  * the next `Dnnn` id inside the INSERT (race-free, as
  * {@link BrainDataAccessor.addDecisionWithSequentialId}).
  *
+ * With `restate`, a current decision with the same text is re-recorded in place
+ * instead, which is how a held replacement is accepted (T15658).
+ *
  * @param row - The decision's columns.
- * @returns The allocated decision id.
+ * @param links - Supersession links, applied in the same capture frame.
+ * @param restate - The call states a confirmation state, so it may re-record a decision.
+ * @returns The id of the decision written.
  * @task T13720
+ * @task T15658
  */
-export async function addGlobalDecision(row: GlobalDecisionInsert): Promise<string> {
+export async function addGlobalDecision(
+  row: GlobalDecisionInsert,
+  links: DecisionLinks = {},
+  restate = false,
+): Promise<string> {
+  // @sync-side-effect supersession.graph the decision and its supersession links commit in one capture frame
   return inGlobalCaptureFrame((db) => {
+    // Before the insert, which could otherwise allocate the missing id.
+    if (links.supersedes) requireDecisionNative(db, links.supersedes);
+    if (links.supersededBy) requireDecisionNative(db, links.supersededBy);
+    const recorded = restate
+      ? db
+          .prepare(
+            `SELECT id, confirmation_state FROM main.brain_decisions
+             WHERE lower(decision) = lower(?) AND superseded_by IS NULL AND invalid_at IS NULL
+               AND confirmation_state != 'superseded' ORDER BY created_at DESC, id DESC LIMIT 1`,
+          )
+          .get(row.decision)
+      : undefined;
+    if (recorded) {
+      const id = String(recorded.id);
+      if (recorded.confirmation_state === 'accepted' && row.confirmationState !== 'accepted') {
+        assertDecisionDemotable(db, id);
+      }
+      db.prepare(
+        `UPDATE main.brain_decisions
+         SET rationale = ?, alternatives_json = COALESCE(?, alternatives_json),
+             adr_path = COALESCE(?, adr_path), confirmation_state = ?, decided_by = ?,
+             recorder_session_id = ?, recorder_agent_id = ?, updated_at = ? WHERE id = ?`,
+      ).run(
+        row.rationale,
+        row.alternativesJson,
+        row.adrPath,
+        row.confirmationState,
+        row.decidedBy,
+        row.recorderSessionId,
+        row.recorderAgentId,
+        row.createdAt,
+        id,
+      );
+      linkDecisionNative(db, id, links, row.createdAt);
+      return id;
+    }
     const inserted = db
       .prepare(
         `INSERT INTO main.brain_decisions
            (id, type, decision, rationale, confidence, outcome, alternatives_json,
-            adr_path, confirmation_state, decided_by, created_at)
+            adr_path, confirmation_state, decided_by, created_at,
+            recorder_session_id, recorder_agent_id)
          VALUES ('D' || printf('%03d', COALESCE((SELECT MAX(CAST(substr(id, 2) AS INTEGER))
                    FROM main.brain_decisions WHERE id GLOB 'D[0-9]*'), 0) + 1),
-                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          RETURNING id`,
       )
       .get(
@@ -1862,7 +2260,10 @@ export async function addGlobalDecision(row: GlobalDecisionInsert): Promise<stri
         row.confirmationState,
         row.decidedBy,
         row.createdAt,
+        row.recorderSessionId,
+        row.recorderAgentId,
       ) as { id: string };
+    linkDecisionNative(db, inserted.id, links, row.createdAt);
     return inserted.id;
   });
 }

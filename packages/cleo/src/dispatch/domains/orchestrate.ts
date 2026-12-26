@@ -203,6 +203,13 @@ interface OrchestrateSpawnParams {
   baseRef?: string;
   /** T14045 — base the task branch on a merge of its dependencies' branches. */
   includeDeps?: boolean;
+  /** T14805 — bypass the lane session cap and load queue; audited. */
+  override?: boolean;
+  overrideReason?: string;
+  /** T14775 AC3 — the worker is not told to publish; needs {@link localOnlyReason}. */
+  localOnly?: boolean;
+  /** T14775 AC3 — why the worker stays local. */
+  localOnlyReason?: string;
   /** T9807 — sparse-checkout scope prefix (e.g. `packages/cleo`). */
   spawnScope?: string;
   /**
@@ -231,12 +238,16 @@ interface OrchestrateHandoffParams {
 }
 
 interface OrchestrateSpawnExecuteParams {
+  leadMbx?: string;
   taskId: string;
   adapterId?: string;
   protocolType?: string;
   tier?: 0 | 1 | 2;
   /** T14046 — ref the task branch is created from instead of HEAD. */
   baseRef?: string;
+  /** T14805 — bypass the lane session cap and load queue; audited. */
+  override?: boolean;
+  overrideReason?: string;
 }
 
 interface OrchestrateValidateParams {
@@ -448,6 +459,9 @@ async function orchestrateSpawnOp(params: OrchestrateSpawnParams) {
     params.leadMbx,
     params.baseRef,
     params.includeDeps,
+    params.override === true ? { reason: params.overrideReason ?? '' } : undefined,
+    params.localOnly,
+    params.localOnlyReason,
   );
 }
 
@@ -478,6 +492,10 @@ async function orchestrateSpawnExecuteOp(params: OrchestrateSpawnExecuteParams) 
     params.tier,
     {
       ...(params.baseRef !== undefined ? { baseRef: params.baseRef } : {}),
+      ...(params.leadMbx !== undefined ? { leadMailbox: params.leadMbx } : {}),
+      ...(params.override === true
+        ? { laneOverride: { reason: params.overrideReason ?? '' } }
+        : {}),
       orca: new OrcaExecutionBackend(),
     },
   );
@@ -844,6 +862,19 @@ export class OrchestrateHandler implements DomainHandler {
     const startTime = Date.now();
 
     try {
+      // T13943 — the lead mailbox is printed into the prompt, so accept
+      // only a plain mailbox name (no markdown or whitespace).
+      const leadMbx =
+        operation === 'spawn' || operation === 'spawn.execute' ? params?.leadMbx : undefined;
+      if (leadMbx !== undefined && !(typeof leadMbx === 'string' && MBX_NAME.test(leadMbx)))
+        return errorResult(
+          'mutate',
+          'orchestrate',
+          operation,
+          'E_INVALID_INPUT', // @sync-invariant none:input-shape a malformed lead mailbox name is refused before any write
+          'leadMbx must be an AgentMBX mailbox name (letters, digits, . _ - @ :)',
+          startTime,
+        );
       switch (operation) {
         case 'start': {
           if (!params?.epicId)
@@ -879,18 +910,6 @@ export class OrchestrateHandler implements DomainHandler {
           const atomicityScopeRaw = params.atomicityScope;
           const atomicityScope: 'orchestrator-defer' | undefined =
             atomicityScopeRaw === 'orchestrator-defer' ? 'orchestrator-defer' : undefined;
-          // T13943 — the lead mailbox is printed into the prompt, so accept
-          // only a plain mailbox name (no markdown or whitespace).
-          const leadMbx = params.leadMbx;
-          if (leadMbx !== undefined && !(typeof leadMbx === 'string' && MBX_NAME.test(leadMbx)))
-            return errorResult(
-              'mutate',
-              'orchestrate',
-              operation,
-              'E_INVALID_INPUT', // @sync-invariant none:input-shape a malformed lead mailbox name is refused before any write
-              'leadMbx must be an AgentMBX mailbox name (letters, digits, . _ - @ :)',
-              startTime,
-            );
           const p: OrchestrateSpawnParams = {
             taskId: params.taskId as string,
             protocolType: params.protocolType as string | undefined,
@@ -905,6 +924,18 @@ export class OrchestrateHandler implements DomainHandler {
             ...(leadMbx ? { leadMbx } : {}),
             ...(typeof params.baseRef === 'string' ? { baseRef: params.baseRef } : {}),
             ...(params.includeDeps === true ? { includeDeps: true } : {}),
+            ...(params.override === true
+              ? {
+                  override: true,
+                  ...(typeof params.overrideReason === 'string'
+                    ? { overrideReason: params.overrideReason }
+                    : {}),
+                }
+              : {}),
+            ...(params.localOnly === true ? { localOnly: true } : {}),
+            ...(typeof params.localOnlyReason === 'string'
+              ? { localOnlyReason: params.localOnlyReason }
+              : {}),
           };
           return wrapResult(await coreOps.spawn(p), 'mutate', 'orchestrate', operation, startTime);
         }
@@ -963,11 +994,20 @@ export class OrchestrateHandler implements DomainHandler {
           const tier =
             tierRaw === 0 || tierRaw === 1 || tierRaw === 2 ? (tierRaw as 0 | 1 | 2) : undefined;
           const p: OrchestrateSpawnExecuteParams = {
+            ...(leadMbx !== undefined ? { leadMbx } : {}),
             taskId: params.taskId as string,
             adapterId: params.adapterId as string | undefined,
             protocolType: params.protocolType as string | undefined,
             tier,
             ...(typeof params.baseRef === 'string' ? { baseRef: params.baseRef } : {}),
+            ...(params.override === true
+              ? {
+                  override: true,
+                  ...(typeof params.overrideReason === 'string'
+                    ? { overrideReason: params.overrideReason }
+                    : {}),
+                }
+              : {}),
           };
           return wrapResult(
             await coreOps['spawn.execute'](p),

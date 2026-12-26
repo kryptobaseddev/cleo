@@ -21,6 +21,7 @@ import { migrateSync } from 'drizzle-orm/sqlite-core';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { readMigrationFilesCached } from './migration-files.js';
+import { schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { isSqliteBusy } from './with-retry.js';
 import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
 
@@ -338,10 +339,7 @@ export function findPostCutoverHashDrift(
  * Check whether a table exists in a SQLite database.
  */
 export function tableExists(nativeDb: DatabaseSync, tableName: string): boolean {
-  const result = nativeDb
-    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
-    .get(tableName) as Record<string, unknown> | undefined;
-  return !!result;
+  return schemaObjectExists(nativeDb, 'table', tableName);
 }
 
 /**
@@ -375,10 +373,7 @@ function insertJournalEntry(
   // Ensure the name and applied_at columns exist (Drizzle v1 beta schema).
   // These are added by upgradeSyncIfNeeded, but reconcileJournal may run before
   // the first migrate() call that triggers the upgrade.
-  const columns = nativeDb.prepare('PRAGMA table_info("__drizzle_migrations")').all() as Array<{
-    name: string;
-  }>;
-  const colNames = new Set(columns.map((c) => c.name));
+  const colNames = new Set(tableColumns(nativeDb, '__drizzle_migrations').map((c) => c.name));
   if (!colNames.has('name')) {
     nativeDb.exec('ALTER TABLE "__drizzle_migrations" ADD COLUMN "name" text');
   }
@@ -492,8 +487,10 @@ function probeAndMarkApplied(
   // by reconcileBrainMigrationsForConsolidatedDb and Scenario 3 below.
   const fullSql = stripSqlComments(sqlStatements.join('\n'));
 
-  // Extract DDL targets we can probe.
-  const alterColumnRegex = /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
+  // Match the journal's own main schema, never another attached scope.
+  // The BRAIN migration may already have added a consolidated column (T15770).
+  const alterColumnRegex =
+    /ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
   const createTableRegex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?(\w+)[`"]?/gi;
   const createIndexRegex =
     /CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?(\w+)[`"]?/gi;
@@ -735,10 +732,16 @@ function ensureJournalHashUnique(nativeDb: DatabaseSync): void {
         'DELETE FROM "__drizzle_migrations" WHERE id NOT IN ' +
           '(SELECT MIN(id) FROM "__drizzle_migrations" GROUP BY hash)',
       );
-    // A no-op that takes no lock once the index exists.
-    nativeDb.exec(
-      `CREATE UNIQUE INDEX IF NOT EXISTS "${JOURNAL_HASH_UNIQUE_INDEX}" ON "__drizzle_migrations" ("hash")`,
-    );
+    // Once the index exists, nothing runs: a read-only open executes no DDL (T15073).
+    const indexed =
+      nativeDb
+        .prepare("SELECT 1 AS found FROM main.sqlite_master WHERE type = 'index' AND name = ?")
+        .get(JOURNAL_HASH_UNIQUE_INDEX) !== undefined;
+    if (!indexed) {
+      nativeDb.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS "${JOURNAL_HASH_UNIQUE_INDEX}" ON "__drizzle_migrations" ("hash")`,
+      );
+    }
   } catch {
     // Best-effort convergence aid — never block an open on the index/dedup.
     // INSERT OR IGNORE already guards duplicate inserts at the row level even
@@ -813,13 +816,7 @@ export function upgradeSharedJournalFormat(
   lineageFolders: readonly string[],
 ): { named: number; unnamed: number } | null {
   if (!tableExists(nativeDb, '__drizzle_migrations')) return null;
-  const cols = new Set(
-    (
-      nativeDb.prepare('PRAGMA main.table_info("__drizzle_migrations")').all() as Array<{
-        name: string;
-      }>
-    ).map((c) => c.name),
-  );
+  const cols = new Set(tableColumns(nativeDb, '__drizzle_migrations').map((c) => c.name));
   if (cols.has('name')) return null;
   const nameByHash = new Map<string, string>();
   for (const folder of lineageFolders) {
@@ -1021,9 +1018,9 @@ export function reconcileJournal(
       name: string | null;
     };
     // `name` arrived with drizzle v1; an older journal has no such column.
-    const journalHasName = (
-      nativeDb.prepare('PRAGMA table_info("__drizzle_migrations")').all() as Array<{ name: string }>
-    ).some((c) => c.name === 'name');
+    const journalHasName = tableColumns(nativeDb, '__drizzle_migrations').some(
+      (c) => c.name === 'name',
+    );
     const dbEntries = nativeDb
       .prepare(
         `SELECT id, hash, created_at, ${journalHasName ? 'name' : 'NULL AS name'} FROM "__drizzle_migrations"`,
@@ -1118,7 +1115,7 @@ export function reconcileJournal(
       // drizzle's readMigrationFiles returns sql as string[] (one entry per
       // statement-breakpoint-separated statement), so join them for regex scanning.
       const alterColumnRegex =
-        /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?\s*(.*?)(?:;|$)/gi;
+        /ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?\s*(.*?)(?:;|$)/gi;
       const alterMatches: Array<{ table: string; column: string; ddl: string }> = [];
       const sqlStatements = Array.isArray(migration.sql) ? migration.sql : [migration.sql ?? ''];
       const fullSql = sqlStatements.join('\n');
@@ -1299,10 +1296,9 @@ export function reconcileJournal(
   // hash matches a known local migration file.
   if (tableExists(nativeDb, '__drizzle_migrations') && tableExists(nativeDb, existenceTable)) {
     // Check if the name column exists before querying it
-    const migCols = nativeDb.prepare('PRAGMA table_info("__drizzle_migrations")').all() as Array<{
-      name: string;
-    }>;
-    const hasMigNameCol = migCols.some((c) => c.name === 'name');
+    const hasMigNameCol = tableColumns(nativeDb, '__drizzle_migrations').some(
+      (c) => c.name === 'name',
+    );
     if (!hasMigNameCol) return; // name column absent — upgradeSyncIfNeeded will handle it
 
     const localMigrations = readMigrationFilesCached(migrationsFolder);
@@ -1381,15 +1377,18 @@ export function reconcileBrainMigrationsForConsolidatedDb(
   nativeDb: DatabaseSync,
   migrationsFolder: string,
 ): { marked: number; applied: number } {
-  nativeDb.exec(`
-    CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
-      id INTEGER PRIMARY KEY,
-      hash text NOT NULL,
-      created_at numeric,
-      name text,
-      applied_at TEXT
-    )
-  `);
+  // Skipped once the journal exists, so a steady open runs no DDL (T15073).
+  if (!tableExists(nativeDb, '__drizzle_migrations')) {
+    nativeDb.exec(`
+      CREATE TABLE IF NOT EXISTS "__drizzle_migrations" (
+        id INTEGER PRIMARY KEY,
+        hash text NOT NULL,
+        created_at numeric,
+        name text,
+        applied_at TEXT
+      )
+    `);
+  }
   const localMigrations = sanitizeMigrationStatements(readMigrationFilesCached(migrationsFolder));
   const existingHashes = new Set(
     (
@@ -1403,7 +1402,8 @@ export function reconcileBrainMigrationsForConsolidatedDb(
   const eliminatedTables = computeEliminatedTables(localMigrations);
   const createTableRegex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`"]?(\w+)[`"]?/gi;
   const renameRegex = /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+RENAME\s+TO\s+[`"]?(\w+)[`"]?/gi;
-  const addColumnRegex = /ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
+  const addColumnRegex =
+    /ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/gi;
   const columnExists = (table: string, column: string): boolean => {
     if (!tableExists(nativeDb, table)) return false;
     const cols = nativeDb.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
@@ -1482,9 +1482,10 @@ export function reconcileBrainMigrationsForConsolidatedDb(
     // column set (an interrupted run, or an older ad-hoc ALTER) must not throw
     // "duplicate column name" on every open.
     for (const statement of m.sql) {
-      const add = /^ALTER\s+TABLE\s+[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/i.exec(
-        stripSqlComments(statement).trim(),
-      );
+      const add =
+        /^ALTER\s+TABLE\s+(?:main\.)?[`"]?(\w+)[`"]?\s+ADD\s+COLUMN\s+[`"]?(\w+)[`"]?/i.exec(
+          stripSqlComments(statement).trim(),
+        );
       if (add && columnExists(add[1] as string, add[2] as string)) continue;
       nativeDb.exec(statement);
     }
@@ -1755,11 +1756,7 @@ export function requiredColumnsPresent(
   requiredColumns: readonly RequiredColumn[],
 ): boolean {
   if (!tableExists(nativeDb, tableName)) return true;
-  const existing = new Set(
-    (nativeDb.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>).map(
-      (c) => c.name,
-    ),
-  );
+  const existing = new Set(tableColumns(nativeDb, tableName).map((c) => c.name));
   return requiredColumns.every((req) => existing.has(req.name));
 }
 
@@ -1773,10 +1770,7 @@ export function ensureColumns(
   if (!tableExists(nativeDb, tableName)) return;
   if (requiredColumns.length === 0) return;
 
-  const columns = nativeDb.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
-    name: string;
-  }>;
-  const existingCols = new Set(columns.map((c) => c.name));
+  const existingCols = new Set(tableColumns(nativeDb, tableName).map((c) => c.name));
 
   for (const req of requiredColumns) {
     if (!existingCols.has(req.name)) {

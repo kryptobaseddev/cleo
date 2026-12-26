@@ -101,3 +101,4 @@ Generated from the CLEO docs store (T14108, 2026-11-14): one row per ADR mirror 
 | [ADR-088](ADR-088-release-pipeline-coherence.md) | Release Pipeline Coherence |  |
 | [ADR-089](ADR-089-cleo-daemon-native-dispatch.md) | Cleo Daemon — Native Autonomous Dispatch for Saga Lifecycles | [adr-097-goal-protocol-ocg-runtime](ADR-097-goal-protocol-ocg-runtime.md) |
 | [ADR-097](ADR-097-goal-protocol-ocg-runtime.md) | CLEO owns the goal protocol; CLEO Goal is the goal runtime |  |
+| [ADR-101](adr-101-runtime-and-language-strategy-rust-hot-path-kernel-with.md) | Runtime and Language Strategy — Rust Hot-Path Kernel & Native Daemon with Thin Node.js Shell |  |

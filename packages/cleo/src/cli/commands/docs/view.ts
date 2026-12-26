@@ -17,7 +17,7 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { createDocsReadModel } from '@cleocode/core/docs/docs-read-model';
+import { createDocsReadModel, describeDocRefMiss } from '@cleocode/core/docs/docs-read-model';
 import { buildDocsFetchResult } from '@cleocode/core/docs/fetch-result';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { type DocsViewOptions, renderDocsView } from '@cleocode/core/render/docs/view';
@@ -105,19 +105,20 @@ const viewCommand = defineCommand({
       }
     }
 
+    // T14872 — the shared fetch resolution: every listed slug resolves, and
+    // a miss names the nearest slugs.
     const model = createDocsReadModel();
-    const doc =
-      (await model.resolveBySlug(ref)) ??
-      (await model.resolveLatest(ref)) ??
-      (await model.resolveByAttachmentId(ref));
-
-    if (!doc) {
-      cliError(`Doc not found: ${ref}`, ExitCode.NOT_FOUND, {
+    const resolved = await model.resolveRef(ref);
+    if (!resolved.ok) {
+      const miss = describeDocRefMiss(ref, resolved, { verb: 'view' });
+      cliError(miss.message, ExitCode.NOT_FOUND, {
         name: 'E_NOT_FOUND',
-        fix: `Check available docs with: cleo docs list --type all`,
+        fix: miss.fix,
+        details: miss.details,
       });
       return;
     }
+    const { doc } = resolved;
 
     const content = await model.fetchContent(doc);
     if (content === null) {

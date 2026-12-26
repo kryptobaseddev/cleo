@@ -43,11 +43,18 @@
  * exact `cleo cloud restore <name>` command for each. With no terminal and no
  * target, `cleo login` signs in to Cleo Nexus (T13288).
  *
+ * ## AgentMBX (T14917)
+ *
+ * A Cleo Nexus sign-in also links this host's AgentMBX to the same account
+ * (`@cleocode/core/cloud/nexus-agentmbx-link.js`): the single sign-in for
+ * both (AgentMBX D048). A failure there warns and never fails the login.
+ *
  * @module cli/commands/login
  * @task T11725
  * @task T13288
  * @task T12712
  * @task T13102
+ * @task T14917
  * @epic T11671 (E6-ONBOARDING-FRONT-DOOR)
  */
 
@@ -597,7 +604,7 @@ export const loginCommand = defineCommand({
     // captures only the first plain string literal (concatenations + backticks
     // truncate the `cleo --help` text mid-sentence).
     description:
-      'Log in to a Cleo Nexus account (cleo login nexus: device code, --api-url, --no-browser) or to an LLM provider, binding a usable profile in one step. The picker lists the Cleo Nexus account first, then the providers. Without a terminal and no target, cleo login signs in to Cleo Nexus (an agent needs no extra word); the picker and every prompt need stdin and stderr on a terminal; with stdin on a terminal but stderr redirected (cleo login 2>log) a person may be there who cannot see the question, so the run links nothing and only prints the next commands. After a Cleo Nexus sign-in inside an unlinked CLEO project it links the project and backs it up: a terminal is asked, --yes or a non-interactive run (an agent) does it, a restore over this copy is never done unasked, and CI only prints the next command; outside a project it lists your projects with the cleo cloud restore command for each. For a provider it picks an auth method (browser OAuth or API key), selects a model, binds it, and validates the binding. cleo auth login and cleo llm login resolve to this same flow. Prompts/URLs go to stderr; the result is a human line on a terminal or a JSON envelope when piped / --json.',
+      'Log in to a Cleo Nexus account (cleo login nexus: device code, --api-url, --no-browser) or to an LLM provider, binding a usable profile in one step. The picker lists the Cleo Nexus account first, then the providers. Without a terminal and no target, cleo login signs in to Cleo Nexus (an agent needs no extra word); the picker and every prompt need stdin and stderr on a terminal; with stdin on a terminal but stderr redirected (cleo login 2>log) a person may be there who cannot see the question, so the run links nothing and only prints the next commands. After a Cleo Nexus sign-in inside an unlinked CLEO project it links the project and backs it up: a terminal is asked, --yes or a non-interactive run (an agent) does it, a restore over this copy is never done unasked, and CI only prints the next command; outside a project it lists your projects with the cleo cloud restore command for each. A Cleo Nexus sign-in also links AgentMBX to the same account (a short-lived Nexus assertion handed to agentmbx login --from-cleo on stdin; a failure there only warns). For a provider it picks an auth method (browser OAuth or API key), selects a model, binds it, and validates the binding. cleo auth login and cleo llm login resolve to this same flow. Prompts/URLs go to stderr; the result is a human line on a terminal or a JSON envelope when piped / --json.',
   },
   args: LOGIN_ARGS,
   async run({ args }) {

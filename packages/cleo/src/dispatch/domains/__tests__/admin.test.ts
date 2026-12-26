@@ -188,6 +188,7 @@ describe('AdminHandler', () => {
         'smoke',
         'smoke.provider',
         'hooks.matrix',
+        'tool-tree',
       ]);
     });
 

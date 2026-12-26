@@ -10,6 +10,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
       "dash",
       "help",
       "smoke",
+      "tool-tree",
     ],
   },
   "focus": {
@@ -45,6 +46,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
     "query": [
       "status",
       "handoff.show",
+      "board",
       "briefing.show",
     ],
   },
@@ -74,6 +76,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
       "saga.list",
       "saga.members",
       "saga.rollup",
+      "claim.show",
     ],
   },
   "tools": {
@@ -87,7 +90,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `44`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `47`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — verbose operations snapshot (cost-hint surface) > tier-0-verboseOperations 1`] = `
 [
@@ -100,7 +103,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "minimal",
-    "description": "tasks.find (query)",
+    "description": "Search tasks. Supply query, id, or a filter (status, kind, label, parent or urgent=true).",
     "domain": "tasks",
     "gateway": "query",
     "operation": "find",
@@ -128,7 +131,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "minimal",
-    "description": "session.status (query)",
+    "description": "Show current or selected session status without rebinding",
     "domain": "session",
     "gateway": "query",
     "operation": "status",
@@ -139,6 +142,13 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
     "domain": "session",
     "gateway": "query",
     "operation": "handoff.show",
+  },
+  {
+    "costHint": "heavy",
+    "description": "Resume or continue any project. First call with only lead=true. Check the current lead, saved next steps, holds and review order. For a separate task list, omit lead. Read only. No IDs required.",
+    "domain": "session",
+    "gateway": "query",
+    "operation": "board",
   },
   {
     "costHint": "minimal",
@@ -317,6 +327,13 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "minimal",
+    "description": "tasks.claim.show (query) — read the lease on a task (holder session and agent, expiry, live or expired) without changing anything",
+    "domain": "tasks",
+    "gateway": "query",
+    "operation": "claim.show",
+  },
+  {
+    "costHint": "minimal",
     "description": "tasks.unclaim (mutate) — release the caller session's claim lease (never the human assignee)",
     "domain": "tasks",
     "gateway": "mutate",
@@ -394,6 +411,13 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
   },
   {
     "costHint": "minimal",
+    "description": "admin.tool-tree (query) — the whole tool tree in one call: every CLI command and subcommand with args, every operation with params and examples, the MCP tool name of each exposed operation, and the gaps between the three surfaces",
+    "domain": "admin",
+    "gateway": "query",
+    "operation": "tool-tree",
+  },
+  {
+    "costHint": "minimal",
     "description": "focus.show (query) — single-envelope orientation for a task, epic, or saga. Aggregates identity + scope + members + blockers + readyWave + attachedDocs + recentActivity + brainContext into ≤ 1 500 tokens.",
     "domain": "focus",
     "gateway": "query",
@@ -464,6 +488,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "smoke",
       "smoke.provider",
       "hooks.matrix",
+      "tool-tree",
       "map",
     ],
   },
@@ -478,6 +503,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
   },
   "check": {
     "mutate": [
+      "review.verdict",
       "compliance.record",
       "test.run",
       "compliance.sync",
@@ -493,6 +519,8 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "test",
       "test.coverage",
       "coherence",
+      "review.packet",
+      "review.check",
       "gate.status",
       "gate.run",
       "archive.stats",
@@ -555,6 +583,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
   },
   "memory": {
     "mutate": [
+      "usage.report",
       "observe",
       "decision.store",
       "pattern.store",
@@ -563,6 +592,8 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "code.link",
       "code.auto-link",
       "sweep",
+      "lesson.replace",
+      "lesson.retire",
       "diary.write",
       "verify",
       "precompact-flush",
@@ -575,6 +606,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "timeline",
       "fetch",
       "decision.find",
+      "decision.get",
       "pattern.find",
       "learning.find",
       "quality",
@@ -736,6 +768,11 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "gc",
       "record.decision",
       "record.assumption",
+      "job.hold",
+      "job.release",
+      "directive.add",
+      "directive.replace",
+      "directive.retire",
       "adopt",
     ],
     "query": [
@@ -745,6 +782,9 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "decision.log",
       "context.drift",
       "handoff.show",
+      "job.list",
+      "directive.list",
+      "board",
       "briefing.show",
       "find",
       "lint",
@@ -812,7 +852,6 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "workgraph.audit",
       "list",
       "find",
-      "tree",
       "blockers",
       "depends",
       "deps.validate",
@@ -833,6 +872,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "saga.members",
       "saga.rollup",
       "sync.links",
+      "claim.show",
       "context",
     ],
   },
@@ -868,6 +908,8 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "prune",
       "forceUnlock",
       "preserveReports",
+      "publish",
+      "sweepMerged",
       "adopt",
       "destroy",
     ],
@@ -878,7 +920,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `339`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `357`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -941,6 +983,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "smoke",
       "smoke.provider",
       "hooks.matrix",
+      "tool-tree",
       "map",
     ],
   },
@@ -955,6 +998,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
   },
   "check": {
     "mutate": [
+      "review.verdict",
       "compliance.record",
       "test.run",
       "compliance.sync",
@@ -970,6 +1014,8 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "test",
       "test.coverage",
       "coherence",
+      "review.packet",
+      "review.check",
       "gate.status",
       "gate.run",
       "archive.stats",
@@ -1059,6 +1105,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
   },
   "memory": {
     "mutate": [
+      "usage.report",
       "observe",
       "decision.store",
       "pattern.store",
@@ -1069,6 +1116,8 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "code.link",
       "code.auto-link",
       "sweep",
+      "lesson.replace",
+      "lesson.retire",
       "diary.write",
       "verify",
       "precompact-flush",
@@ -1081,6 +1130,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "timeline",
       "fetch",
       "decision.find",
+      "decision.get",
       "pattern.find",
       "learning.find",
       "graph.show",
@@ -1353,6 +1403,11 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "gc",
       "record.decision",
       "record.assumption",
+      "job.hold",
+      "job.release",
+      "directive.add",
+      "directive.replace",
+      "directive.retire",
       "adopt",
     ],
     "query": [
@@ -1362,6 +1417,9 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "decision.log",
       "context.drift",
       "handoff.show",
+      "job.list",
+      "directive.list",
+      "board",
       "briefing.show",
       "find",
       "lint",
@@ -1430,7 +1488,6 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "subscribe",
       "list",
       "find",
-      "tree",
       "blockers",
       "depends",
       "deps.validate",
@@ -1451,6 +1508,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "saga.members",
       "saga.rollup",
       "sync.links",
+      "claim.show",
       "context",
     ],
   },
@@ -1487,6 +1545,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "provider.hooks",
       "adapter.list",
       "adapter.show",
+      "adapter.capabilities",
       "adapter.detect",
       "adapter.health",
     ],
@@ -1504,6 +1563,8 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "prune",
       "forceUnlock",
       "preserveReports",
+      "publish",
+      "sweepMerged",
       "adopt",
       "destroy",
     ],
@@ -1514,4 +1575,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `464`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `483`;

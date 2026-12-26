@@ -242,8 +242,13 @@ export function scopeCovers(scope: ReleaseAuthorizationScope, version: string): 
   return scope === version;
 }
 
-/** Parse `30m`, `24h` or `7d` into milliseconds; null when malformed or over 30 days. */
-function parseExpiry(raw: string): number | null {
+/**
+ * Parse `30m`, `24h` or `7d` into milliseconds. Shared with owner approvals (T14928).
+ *
+ * @param raw - The expiry as typed.
+ * @returns Milliseconds, or null when malformed or over 30 days.
+ */
+export function parseExpiry(raw: string): number | null {
   const m = /^(\d+)([mhd])$/.exec(raw.trim());
   if (!m) return null;
   const ms = Number(m[1]) * { m: 60_000, h: 3_600_000, d: 86_400_000 }[m[2] as 'm' | 'h' | 'd'];
@@ -327,7 +332,7 @@ export async function listReleaseAuthorizations(
       why = 'the project and global copies differ or one is missing';
     } else if (owner.kind !== 'ok') {
       state = 'tampered';
-      why = owner.kind === 'tampered' ? owner.why : 'no owner is enrolled';
+      why = owner.kind === 'none' ? 'no owner is enrolled' : owner.why;
     } else if (revocationWhy !== null) {
       state = 'tampered';
       why = revocationWhy;
@@ -426,10 +431,14 @@ export async function grantReleaseAuthorization(
   const state = await judgeOwnerState(projectRoot);
   if (state.kind !== 'ok')
     return refuse(
-      'E_OWNER_NOT_ENROLLED', // @sync-invariant none:local-only release grants are device-local owner files; refused before any write
-      state.kind === 'tampered'
-        ? `Owner settings are not usable: ${state.why}`
-        : 'No owner is enrolled for this project; the owner enrolls first with `cleo config owner-enroll`.',
+      state.kind === 'none'
+        ? 'E_OWNER_NOT_ENROLLED' // @sync-invariant none:local-only release grants are device-local owner files; refused before any write
+        : state.kind === 'unconfirmed'
+          ? 'E_OWNER_ENROLLMENT_UNCONFIRMED' // @sync-invariant none:local-only release grants are device-local owner files; refused before any write
+          : 'E_OWNER_SETTINGS_TAMPERED', // @sync-invariant none:local-only release grants are device-local owner files; refused before any write
+      state.kind === 'none'
+        ? 'No owner is enrolled for this project; the owner enrolls first with `cleo config owner-enroll`.'
+        : `Owner settings are not usable: ${state.why}`,
     );
   const key = await ownerKey(input.password, state.file.salt);
   if (key.pubkeyHex !== state.file.ownerPubkey)
@@ -523,10 +532,14 @@ export async function revokeReleaseAuthorization(
   const state = await judgeOwnerState(projectRoot);
   if (state.kind !== 'ok')
     return refuse(
-      'E_OWNER_NOT_ENROLLED', // @sync-invariant none:local-only release grants are device-local owner files; refused before any write
-      state.kind === 'tampered'
-        ? `Owner settings are not usable: ${state.why}`
-        : 'No owner is enrolled for this project.',
+      state.kind === 'none'
+        ? 'E_OWNER_NOT_ENROLLED' // @sync-invariant none:local-only release grants are device-local owner files; refused before any write
+        : state.kind === 'unconfirmed'
+          ? 'E_OWNER_ENROLLMENT_UNCONFIRMED' // @sync-invariant none:local-only release grants are device-local owner files; refused before any write
+          : 'E_OWNER_SETTINGS_TAMPERED', // @sync-invariant none:local-only release grants are device-local owner files; refused before any write
+      state.kind === 'none'
+        ? 'No owner is enrolled for this project.'
+        : `Owner settings are not usable: ${state.why}`,
     );
   const key = await ownerKey(input.password, state.file.salt);
   if (key.pubkeyHex !== state.file.ownerPubkey)

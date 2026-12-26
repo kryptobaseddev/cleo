@@ -95,8 +95,14 @@ vi.mock('@cleocode/core', async (importOriginal) => {
   return {
     ...actual,
     getCleoHome: vi.fn(() => '/tmp/cleo-test-home'),
+    getGlobalConfigPath: vi.fn(() => '/tmp/cleo-test-config/config.json'),
   };
 });
+
+const mockEnsureMigrated = vi.fn();
+vi.mock('@cleocode/core/llm/global-config-migration.js', () => ({
+  ensureGlobalConfigMigrated: mockEnsureMigrated,
+}));
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -212,6 +218,24 @@ describe('createSentientSubsystem (T11255 R4)', () => {
     expect(calls.length).toBeGreaterThan(0);
     const bootTickOpts = calls[0]![0];
     expect(bootTickOpts.scopeSagaId).toBe('T9999');
+
+    await registry.shutdownAll();
+  });
+
+  it('delegates studio supervision and curator config reads to daemon read-only SSoT without migrating (T15338)', async () => {
+    const { readCuratorConfig, readSuperviseStudioConfig } = await import(
+      '@cleocode/core/sentient'
+    );
+
+    const registry = new SubsystemRegistry();
+    registry.register(createSentientSubsystem(projectRoot));
+    await registry.startAll();
+
+    // Bare startup reads delegate to daemon.ts read-only canonical+legacy helpers
+    // (opts.globalConfigPath === undefined) and never invoke migration.
+    expect(vi.mocked(readSuperviseStudioConfig)).toHaveBeenCalledWith(undefined);
+    expect(vi.mocked(readCuratorConfig)).toHaveBeenCalledWith(undefined);
+    expect(mockEnsureMigrated).not.toHaveBeenCalled();
 
     await registry.shutdownAll();
   });

@@ -68,10 +68,72 @@ export async function runOwnerEnroll(reset: boolean, confirm = false): Promise<v
     {
       fingerprint: result.fingerprint,
       reset: result.reset,
+      ...(result.unconfirmed ? { unconfirmed: true } : {}),
+      ...(result.notice ? { notice: result.notice } : {}),
       file: '.cleo/owner-settings.json',
-      next: 'Commit .cleo/owner-settings.json so a delete or forge shows in git.',
+      next: 'Commit .cleo/owner-settings.json to the default branch so owner-authority checks accept this key.',
     },
     { command: 'config-owner-enroll', operation: 'config.owner-enroll' },
+  );
+}
+
+/** Flags of `cleo config owner-approve`. */
+export interface OwnerApproveArgs {
+  tasks?: string;
+  gates?: string;
+  expires?: string;
+  reason?: string;
+  list?: boolean;
+}
+
+/**
+ * `cleo config owner-approve`: list approvals, or sign one covering a list of
+ * tasks and gates that a lead session redeems per task (T14928).
+ *
+ * @param args - The parsed flags.
+ * @task T14928
+ */
+export async function runOwnerApprove(args: OwnerApproveArgs): Promise<void> {
+  const meta = { command: 'config-owner-approve', operation: 'config.owner-approve' };
+  if (args.list) {
+    const [core, { getProjectRoot }] = await Promise.all([
+      import('@cleocode/core/internal'),
+      import('@cleocode/core/project-scope'),
+    ]);
+    cliOutput({ approvals: await core.listOwnerApprovals(getProjectRoot()) }, meta);
+    return;
+  }
+  if (!args.tasks || !args.gates || !args.expires || !args.reason) {
+    cliError(
+      'Sign with --tasks <T1,T2> --gates <gate,gate> --expires <30m|24h|7d> --reason <why>, or use --list',
+      ExitCode.VALIDATION_ERROR,
+      { name: 'E_VALIDATION' },
+      { operation: meta.operation },
+    );
+    process.exit(ExitCode.VALIDATION_ERROR);
+    return;
+  }
+  const { core, root, caller } = await ownerCaller('owner approval');
+  const result = await core.grantOwnerApproval(root, {
+    ...caller,
+    tasks: args.tasks.split(','),
+    gates: args.gates.split(','),
+    expires: args.expires,
+    reason: args.reason,
+  });
+  if (!result.ok) {
+    const exit =
+      result.code === 'E_VALIDATION' ? ExitCode.VALIDATION_ERROR : ExitCode.GENERAL_ERROR;
+    cliError(result.message, exit, { name: result.code }, { operation: meta.operation });
+    process.exit(exit);
+    return;
+  }
+  cliOutput(
+    {
+      approval: result.approval,
+      redeem: `CLEO_OWNER_APPROVAL=${result.approval.id} cleo verify <task> --gate <gate> --evidence "<atoms>"`,
+    },
+    meta,
   );
 }
 

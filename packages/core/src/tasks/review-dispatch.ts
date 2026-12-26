@@ -36,6 +36,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
+  ReviewCarry,
   ReviewDispatch,
   ReviewDispatchDecision,
   ReviewDispatchResult,
@@ -52,6 +53,7 @@ import {
   REVIEW_SECRET_FILE_ENV,
   REVIEWER_AGENT_PREFIX,
   type ReviewDeps,
+  reviewerIsAuthor,
 } from './review-verdict.js';
 
 export { REVIEW_DISPATCH_ACTION } from './review-verdict.js';
@@ -229,8 +231,10 @@ async function criteriaToReview(
   prNumber: number,
   headSha: string,
   shadow: boolean,
-): Promise<string[]> {
-  const { currentAcTexts, judgeReviewVerdicts, reviewVerdictsFor, shadowVerdictsFor } =
+  review: ReviewDeps,
+  record: boolean,
+): Promise<{ acs: string[]; carried: ReviewCarry[] }> {
+  const { currentAcTexts, judgeReviewVerdicts, reviewVerdictsCarriedTo, shadowVerdictsFor } =
     await import('./review-verdict.js');
   if (shadow) {
     const done = new Set(
@@ -238,16 +242,21 @@ async function criteriaToReview(
         .filter((v) => v.headSha === headSha)
         .map((v) => v.ac),
     );
-    return acs.filter((ac) => !done.has(ac));
+    return { acs: acs.filter((ac) => !done.has(ac)), carried: [] };
   }
+  // T14908: a verdict on an older head counts when the PR's net diff is unchanged; a dry run
+  // writes no audit row for it.
   const judged = judgeReviewVerdicts(
-    await reviewVerdictsFor(root, taskId, prNumber),
+    await reviewVerdictsCarriedTo(root, taskId, prNumber, headSha, review, { record }),
     acs,
     headSha,
     await currentAcTexts(root, taskId),
   );
   // An `unmet` on this head was judged: the author fixes it with a new head.
-  return judged.gaps.filter((g) => g.kind !== 'unmet').map((g) => g.ac);
+  return {
+    acs: judged.gaps.filter((g) => g.kind !== 'unmet').map((g) => g.ac),
+    carried: judged.carried ?? [],
+  };
 }
 
 /** Create the reviewer's own session, bound to its agent id. */
@@ -298,7 +307,10 @@ async function judgePr(
     now: () => number;
   },
 ): Promise<ReviewDispatchDecision> {
-  const base = { prNumber: pr.number, headSha: pr.headSha };
+  const base: { prNumber: number; headSha: string; carried?: ReviewCarry[] } = {
+    prNumber: pr.number,
+    headSha: pr.headSha,
+  };
   const skip = (reason: string): ReviewDispatchDecision => ({ ...base, action: 'skip', reason });
   if (pr.isDraft) return skip('draft');
   const { parseMergeDirectives } = await import('./merge-close.js');
@@ -340,26 +352,26 @@ async function judgePr(
       await accessor.queryAuditLog({ taskIds: [line.taskId], actions: CLAIM_AUTHOR_ACTIONS }),
       commitMessages,
     );
-    const { sessionId, agentId } = ctx.dispatcher;
-    if (
-      (sessionId !== null && authors.sessionIds.includes(sessionId)) ||
-      (agentId !== null && authors.agentIds.includes(agentId))
-    )
+    if (reviewerIsAuthor(authors, ctx.dispatcher))
       return skip(
         `the dispatcher is an author of ${line.taskId}; the dispatch must come from someone else`,
       );
-    if (authors.agentIds.includes(agent))
+    if (reviewerIsAuthor(authors, { sessionId: null, agentId: agent }))
       return skip(`the reviewer agent id ${agent} is an author of ${line.taskId}`);
     for (const d of await reviewDispatchesFor(root, line.taskId, pr.number))
       if (d.mode === ctx.mode) heads.add(d.headSha);
-    const acs = await criteriaToReview(
+    const { acs, carried } = await criteriaToReview(
       root,
       line.taskId,
       line.acs,
       pr.number,
       pr.headSha,
       ctx.mode === 'shadow',
+      ctx.deps.review,
+      ctx.execute,
     );
+    // T14908: show the carries; every decision below spreads `base`.
+    if (carried.length > 0) base.carried = [...(base.carried ?? []), ...carried];
     if (acs.length === 0) continue;
     dispatches.push({
       prNumber: pr.number,
@@ -370,7 +382,7 @@ async function judgePr(
       reviewerAgentId: agent,
       reviewerSessionId: '',
       reviewerSecretSha256: '',
-      dispatcherSessionId: sessionId,
+      dispatcherSessionId: ctx.dispatcher.sessionId,
       dispatchedAt: new Date(ctx.now()).toISOString(),
     });
   }
@@ -483,7 +495,11 @@ export async function runReviewDispatch(
     const bound = await resolveBoundSession(root, env);
     const dispatcher = {
       sessionId: bound?.session.id ?? null,
-      agentId: env['CLEO_AGENT_ID'] || null,
+      agentId:
+        bound?.session.agentHandle ||
+        bound?.session.agentIdentifier ||
+        env['CLEO_AGENT_ID'] ||
+        null,
     };
     const ctx = { deps: d, mode, execute, dispatcher, now };
     const prs = [...(await d.openPrs())].sort((a, b) => a.number - b.number);

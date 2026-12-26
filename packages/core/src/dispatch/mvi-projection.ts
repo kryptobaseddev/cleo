@@ -25,7 +25,9 @@
 
 import type { RecordProjectionDisclosure } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { projectionFieldBytes, TokenEstimator } from '@cleocode/lafs';
+import type { CompactResumeBudgetFit, ResumeBudgetFit } from '@cleocode/contracts/resume.js';
+import { projectionFieldBytes } from '@cleocode/lafs/budgetEnforcement';
+import { TokenEstimator } from '@cleocode/lafs/tokenEstimator';
 import { CleoError } from '../errors.js';
 
 /**
@@ -153,6 +155,7 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'type',
     'kind',
     'relationCounts',
+    'notePage',
   ]),
   epic: new Set(['id', 'title', 'status', 'priority', 'parentId', 'type', 'kind', 'childRollup']),
   saga: new Set(['id', 'title', 'status', 'priority', 'type', 'label', 'childRollup']),
@@ -566,6 +569,20 @@ export function applyProjectionPlan(
   if (mode === 'full') return data;
   const plan = PROJECTION_PLANS[operation];
   if (!plan) return data;
+  // A note read must also withhold unrequested siblings such as AC rows and runbooks.
+  if (
+    operation === 'tasks.show' &&
+    isRecord(data) &&
+    isRecord(data.task) &&
+    isRecord(data.task.notePage)
+  ) {
+    const { id, title, status, notePage } = data.task;
+    return discloseProjection(data, {
+      task: discloseProjection(data.task, { id, title, status, notePage }),
+      ...('history' in data && { history: data.history }),
+      ...('relations' in data && { relations: data.relations }),
+    });
+  }
   let projected = applySinglePlan(data, plan);
   for (const sibling of plan.also ?? []) projected = applySinglePlan(projected, sibling);
   return projected;
@@ -650,4 +667,904 @@ function hoistListWithheld(
  */
 export function resolveProjectionMode(signal: boolean | undefined): ProjectionMode {
   return signal === true ? 'full' : 'mvi';
+}
+
+// ---------------------------------------------------------------------------
+// Default-envelope byte cap (T15046)
+// ---------------------------------------------------------------------------
+//
+// The MVI token budget trims a payload by dropping trailing top-level fields,
+// and keeps an over-budget payload whole when the oversized value sits inside a
+// field it must keep. One careless default call (`cleo session start`,
+// `cleo briefing`, `cleo memory find`) then returned more than a megabyte.
+// capEnvelopeData is the backstop. It lives here, beside MVI_TRUTH_FIELDS, so
+// the dispatch chokepoint loads no extra module (CLI startup budgets, gate 39).
+
+/**
+ * Documented cap, in UTF-8 bytes of serialized JSON, on the `data` payload of a
+ * default (not `--full`) envelope from a capped operation (T15046).
+ */
+export const ENVELOPE_DATA_BYTE_CAP = 8192;
+
+/** Disclosure stamped on a payload that {@link capEnvelopeData} cut. */
+export interface EnvelopeCapMarker {
+  /** The cap the payload was cut to, in bytes. */
+  capBytes: number;
+  /** Serialized size of the payload before the cut, in bytes. */
+  originalBytes: number;
+  /** JSON-pointer-like paths of the values that were shortened or emptied (at most 20 listed). */
+  trimmed: string[];
+  /** How many distinct paths were shortened; above `trimmed.length` when the list was cut. */
+  trimmedCount: number;
+  /** The command that prints the uncut payload. */
+  fullView: string;
+}
+
+/** Options for {@link capEnvelopeData}. */
+export interface EnvelopeCapOptions {
+  /** The command that prints the uncut payload (named in the marker). */
+  fullView: string;
+  /** Byte cap; defaults to {@link ENVELOPE_DATA_BYTE_CAP}. */
+  capBytes?: number;
+}
+
+/** Result of {@link capEnvelopeData}. */
+export interface EnvelopeCapResult {
+  /** The payload: the input unchanged when it fit, else a cut copy. */
+  data: unknown;
+  /** True when the payload was cut. */
+  capped: boolean;
+  /** Serialized size of the input, in bytes. */
+  originalBytes: number;
+  /** Serialized size of the returned payload, in bytes. */
+  bytes: number;
+}
+
+/** A shortened string keeps at least this many characters; one under twice it is never cut. */
+const MIN_STRING_CHARS = 120;
+/** At most this many trimmed paths are listed in the marker. */
+export const MAX_TRIMMED_PATHS = 20;
+
+/** UTF-8 byte length of a value's JSON serialization. */
+function jsonBytes(value: unknown): number {
+  const text = JSON.stringify(value);
+  return text === undefined ? 0 : Buffer.byteLength(text, 'utf8');
+}
+
+/**
+ * Share identical records only after all page selection and budget cuts.
+ * Every reference targets a retained inline value. Never rewrite user text.
+ *
+ * @param fit - The final inline page from computeFittedResumeBoard.
+ * @returns The same page with smaller repeated values and an updated estimate.
+ * @task T15303
+ */
+export function compactResumeBoard(fit: ResumeBudgetFit): CompactResumeBudgetFit {
+  const { board } = fit;
+  const projected: CompactResumeBudgetFit['board'] = { ...board };
+  let changed = false;
+  const handoff = board.projectHandoff;
+  if (handoff) {
+    const ids = handoff.openBlockers;
+    const blockers = { $ref: '#/projectHandoff/openBlockers' } as const;
+    const shareBlockers = jsonBytes(ids) > jsonBytes(blockers);
+    const workstreams = handoff.workstreams.map((row) => {
+      const openBlockers =
+        shareBlockers &&
+        row.openBlockers.length === ids.length &&
+        ids.every((id, i) => row.openBlockers[i] === id)
+          ? blockers
+          : row.openBlockers;
+      // Continuity and workstreams are capped independently. Match the writer
+      // and exact text in the returned rows, never by position in the history.
+      const index =
+        row.note && board.continuity
+          ? board.continuity.findIndex(
+              (s) =>
+                s.id === row.sessionId &&
+                s.endedAt === row.endedAt &&
+                s.agent === row.agent &&
+                s.note === row.note,
+            )
+          : -1;
+      const ref = { $ref: `#/continuity/${index}/note` } as const;
+      const note = index >= 0 && jsonBytes(row.note) > jsonBytes(ref) ? ref : row.note;
+      if (note === row.note && openBlockers === row.openBlockers) return row;
+      changed = true;
+      return { ...row, openBlockers, note };
+    });
+    if (changed) projected.projectHandoff = { ...handoff, workstreams };
+  }
+  if (board.tasks) {
+    const items = board.tasks.items.map((row, i) => {
+      const intent = row.intent;
+      if (!intent?.latest || !intent.sources[0]) return row;
+      if (
+        intent.latest !== intent.sources[0] &&
+        JSON.stringify(intent.latest) !== JSON.stringify(intent.sources[0])
+      )
+        return row;
+      const latest = { $ref: `#/tasks/items/${i}/intent/sources/0` } as const;
+      if (jsonBytes(intent.latest) <= jsonBytes(latest)) return row;
+      changed = true;
+      return { ...row, intent: { ...intent, latest } };
+    });
+    projected.tasks = { ...board.tasks, items };
+  }
+  if (!changed) return fit;
+  const estimatedTokens = new TokenEstimator().estimate(projected);
+  return estimatedTokens < fit.estimatedTokens
+    ? { ...fit, board: projected, estimatedTokens }
+    : fit;
+}
+
+/** A value that can be shortened, with its size and where it sits. */
+interface Candidate {
+  parent: Record<string, unknown> | unknown[];
+  key: string | number;
+  path: string;
+  size: number;
+  protectedField: boolean;
+}
+
+/** Plain-object check (arrays and null excluded). */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Walk a value, returning its approximate serialized size (characters) and
+ * pushing every shortenable child into `out`.
+ */
+function collect(
+  value: unknown,
+  path: string,
+  protectedField: boolean,
+  parent: Candidate['parent'] | null,
+  key: string | number,
+  out: Candidate[],
+): number {
+  let size: number;
+  let shortenable = false;
+  if (typeof value === 'string') {
+    size = value.length + 2;
+    shortenable = value.length >= 2 * MIN_STRING_CHARS;
+  } else if (Array.isArray(value)) {
+    size = 2;
+    value.forEach((item, i) => {
+      size += collect(item, `${path}/${i}`, protectedField, value, i, out) + 1;
+    });
+    // A one-item container shrinks through its item, which keeps more of it.
+    shortenable = value.length > 1;
+  } else if (isRecord(value)) {
+    size = 2;
+    const keys = Object.keys(value);
+    for (const k of keys) {
+      // The top level decides which fields are protected; nested ones inherit.
+      const prot = parent === null ? MVI_TRUTH_FIELDS.includes(k) : protectedField;
+      size += k.length + 4 + collect(value[k], `${path}/${k}`, prot, value, k, out);
+    }
+    shortenable = parent !== null && keys.length > 1;
+  } else {
+    size = JSON.stringify(value ?? null).length;
+  }
+  if (shortenable && parent !== null) out.push({ parent, key, path, size, protectedField });
+  return size;
+}
+
+/** Halve one value in place (a string keeps its first half, a list or object its first half of items). */
+function shorten(c: Candidate): void {
+  const holder = c.parent as Record<string | number, unknown>;
+  const value = holder[c.key];
+  if (typeof value === 'string') {
+    const keep = Math.floor(value.length / 2);
+    holder[c.key] = `${value.slice(0, keep)}…[${value.length - keep} chars cut]`;
+  } else if (Array.isArray(value)) {
+    holder[c.key] = value.slice(0, Math.ceil(value.length / 2));
+  } else if (isRecord(value)) {
+    const keys = Object.keys(value);
+    const kept = keys.slice(0, Math.ceil(keys.length / 2));
+    holder[c.key] = Object.fromEntries(kept.map((k) => [k, value[k]]));
+  }
+}
+
+/** Keep identity and freshness atomic. Trim prose before dropping a reference or shortening a hash. */
+function reserveResume(
+  root: Record<string, unknown>,
+  cap: number,
+): { paths: string[]; trimmed?: string } {
+  const nested = isRecord(root['resume']);
+  const summary = nested ? root['resume'] : root;
+  if (
+    !isRecord(summary) ||
+    !isRecord(summary['projectAnchors']) ||
+    !isRecord(summary['totals']) ||
+    !isRecord(summary['open'])
+  )
+    return { paths: [] };
+  const anchors = summary['projectAnchors'];
+  // Reserve the entry point and its ancestors, leaving ready and waiting
+  // previews eligible for reduction even when nested inside a briefing.
+  const prefix = nested ? '/resume' : '';
+  const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
+  // Keep holds, counts and the registry lookup together, including in the minimal fallback.
+  if (isRecord(summary['registeredJobs'])) paths.push(prefix + '/registeredJobs');
+  // Leave room for the cut marker and native section commands.
+  const allowance = cap - 1024;
+  if (jsonBytes(summary) <= allowance) return { paths };
+  const before = jsonBytes(anchors);
+  const shortenText = (record: Record<string, unknown>, key: string) => {
+    const text = record[key];
+    if (typeof text === 'string' && text.length > 100) record[key] = text.slice(0, 96) + '…';
+  };
+  shortenText(anchors, 'reason');
+  const roots = Array.isArray(anchors['roots']) ? anchors['roots'] : [];
+  const continuation = anchors['continuation'];
+  for (const resolution of [
+    ...roots,
+    anchors['index'],
+    anchors['source'],
+    anchors['continuation'],
+  ]) {
+    if (!isRecord(resolution)) continue;
+    shortenText(resolution, 'reason');
+    const task = resolution['task'];
+    if (!isRecord(task)) continue;
+    // The continuation can share a task object with a root. Never shorten its
+    // checkpoint command through the other role.
+    if (
+      !isRecord(continuation) ||
+      task !== continuation['task'] ||
+      (typeof task['title'] === 'string' && task['title'].length > 256)
+    )
+      shortenText(task, 'title');
+    const evidence = task['lastEvidence'];
+    if (
+      isRecord(evidence) &&
+      Array.isArray(evidence['atoms']) &&
+      jsonBytes(evidence['atoms']) > 512
+    ) {
+      // Keep gate, time and author even when the recorded atoms are too large.
+      evidence['atoms'] = evidence['atoms']
+        .filter((atom) => typeof atom === 'string' && atom.length <= 160)
+        .slice(0, 3);
+    }
+    // A long review history must not crowd out the current head, observation
+    // time, stale count or the other anchors. Preserve one example per state.
+    if (Array.isArray(task['linkedPrs']))
+      for (const pr of task['linkedPrs']) {
+        if (!isRecord(pr) || !Array.isArray(pr['verdicts']) || jsonBytes(pr['verdicts']) <= 1024)
+          continue;
+        const verdicts = pr['verdicts'];
+        pr['verdicts'] = [true, false].flatMap((stale) => {
+          const verdict = verdicts.find((v) => isRecord(v) && v['stale'] === stale);
+          return isRecord(verdict) ? [verdict] : [];
+        });
+      }
+  }
+  return {
+    paths,
+    ...(jsonBytes(anchors) < before ? { trimmed: nested ? '/resume' : '/projectAnchors' } : {}),
+  };
+}
+
+function handoffPreview(handoff: Record<string, unknown>) {
+  const { note, noteChars, nextAction, nextActionChars, continuation, openBlockers } = handoff;
+  const clip = (v: unknown) =>
+    typeof v === 'string' && v.length > 140 ? v.slice(0, 139) + '…' : v;
+  const first = (rows: unknown) => (Array.isArray(rows) ? rows.slice(0, 2).map(clip) : undefined);
+  return {
+    note: clip(note),
+    noteChars,
+    nextAction: clip(nextAction),
+    actionPrStatus: handoff['actionPrStatus'],
+    nextActionChars,
+    nextActionTruncation: handoff['nextActionTruncation'],
+    continuation: isRecord(continuation)
+      ? {
+          nextActions: first(continuation['nextActions']),
+          blockers: first(continuation['blockers']),
+        }
+      : continuation,
+    openBlockers: first(openBlockers),
+    ...(Array.isArray(handoff['claimedTaskIdsAtEnd']) && {
+      claimedTaskIdsAtEnd: handoff['claimedTaskIdsAtEnd'].slice(0, 8),
+      claimCountAtEnd: handoff['claimedTaskIdsAtEnd'].length,
+    }),
+  };
+}
+
+// The chronological predecessor may be an empty worker. Point at the newest
+// actionable project record independently of agent names and the session chain.
+// Use the original workstreams because the inner cap may drop the whole row.
+function projectHandoffRead(root: Record<string, unknown>) {
+  const previous = root['previousSessionId'];
+  const scope = root['scope'];
+  if (!isRecord(root['briefing']) || !isRecord(scope)) return;
+  const project = root['briefing']['projectHandoff'];
+  const epic = scope['rootTaskId'] ?? scope['epicId'];
+  if (scope['type'] !== 'global' && (scope['type'] !== 'epic' || typeof epic !== 'string' || !epic))
+    return;
+  if (typeof previous !== 'string' || !isRecord(project) || !Array.isArray(project['workstreams']))
+    return;
+  const written = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+  const anyWritten = (value: unknown) => Array.isArray(value) && value.some(written);
+  for (const row of project['workstreams']) {
+    if (!isRecord(row)) continue;
+    if (scope['type'] === 'epic' && row['key'] !== `epic:${epic}`) continue;
+    const sessionId = row['sessionId'];
+    if (row['generatedContinuation'] === true) continue;
+    const saved = row['continuation'];
+    if (
+      !written(row['nextAction']) &&
+      !(isRecord(saved) && (anyWritten(saved['nextActions']) || anyWritten(saved['blockers'])))
+    )
+      continue;
+    // Never interpolate arbitrary stored text or silently pick an older substitute.
+    if (
+      typeof sessionId !== 'string' ||
+      sessionId === previous ||
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(sessionId)
+    )
+      return;
+    return {
+      cli: `cleo session show ${sessionId} --include debrief`,
+      mcp: { name: 'cleo_session_show', arguments: { sessionId, include: 'debrief' } },
+    };
+  }
+  return undefined;
+}
+
+/** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
+function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed: string[]) {
+  if (isRecord(root['worktreeRecovery'])) paths.push('/worktreeRecovery');
+  const resume = root['resume'];
+  if (isRecord(resume) && Array.isArray(resume['ready'])) {
+    // Match ResumeSummary's ten IDs. open.ready and next carry the total and board command.
+    if (resume['ready'].length > 10) {
+      resume['ready'] = resume['ready'].slice(0, 10);
+      trimmed.push('/resume/ready');
+    }
+    paths.push('/resume/ready');
+  }
+  const protect = (key: string, value: unknown) => {
+    root[key] = value;
+    paths.push('/' + key);
+    trimmed.push('/' + key);
+  };
+  // Remove only anonymous copies of a queue already carried by a writer.
+  // Otherwise halving the workstream array can keep only empty recent sessions.
+  const project = root['projectHandoff'];
+  if (isRecord(project) && Array.isArray(project['workstreams'])) {
+    const rows = project['workstreams'];
+    const queues = new Set<string>();
+    for (const row of rows) {
+      if (
+        isRecord(row) &&
+        (row['nextAction'] || row['continuation']) &&
+        Array.isArray(row['openBlockers']) &&
+        row['openBlockers'].length === 0 &&
+        Array.isArray(row['nextSuggested'])
+      )
+        queues.add(JSON.stringify(row['nextSuggested']));
+    }
+    const kept = rows.filter((row) => {
+      if (!isRecord(row)) return true;
+      const {
+        key,
+        sessionId,
+        endedAt,
+        nextSuggested,
+        openBlockers,
+        tasksCompleted,
+        agent,
+        lastTask,
+        note,
+        nextAction,
+        ...extra
+      } = row;
+      return !(
+        typeof sessionId === 'string' &&
+        key === 'session:' + sessionId &&
+        typeof endedAt === 'string' &&
+        agent === null &&
+        lastTask === null &&
+        note === null &&
+        nextAction === null &&
+        Array.isArray(openBlockers) &&
+        openBlockers.length === 0 &&
+        Array.isArray(tasksCompleted) &&
+        tasksCompleted.length === 0 &&
+        Object.keys(extra).length === 0 &&
+        queues.has(JSON.stringify(nextSuggested))
+      );
+    });
+    if (kept.length < rows.length) {
+      root['projectHandoff'] = { ...project, workstreams: kept, truncated: true };
+      trimmed.push('/projectHandoff/workstreams');
+    }
+  }
+  const unowned = root['unownedClaims'];
+  if (isRecord(unowned) && Array.isArray(unowned['items'])) {
+    protect('unownedClaims', { ...unowned, items: unowned['items'].slice(0, 1) });
+  }
+  const last = root['lastSession'];
+  if (last === null) paths.push('/lastSession');
+  if (isRecord(last) && isRecord(last['handoff'])) {
+    protect('lastSession', {
+      endedAt: last['endedAt'],
+      authority: 'historical',
+      handoff: handoffPreview(last['handoff']),
+    });
+  }
+  const coverage = root['knowledgeCoverage'];
+  if (isRecord(coverage)) {
+    const { status, reasonCount, evidenceCount, detailsCommand } = coverage;
+    protect('knowledgeCoverage', { status, reasonCount, evidenceCount, detailsCommand });
+  }
+  // Keep rules and their fetch commands together. A partial rule can reverse its meaning.
+  for (const key of ['lessons', 'currentGuidance']) {
+    const rows = root[key];
+    if (Array.isArray(rows) && !rows.length) Reflect.deleteProperty(root, key);
+    if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
+    const first = rows[0];
+    if (jsonBytes(rows) <= 384) {
+      paths.push('/' + key);
+    } else if (jsonBytes(first) <= 384) {
+      protect(key, [first]);
+    } else {
+      const { id, scope, _next } = first;
+      if (isRecord(_next) && jsonBytes({ id, scope, _next }) <= 384)
+        protect(key, [{ id, scope, _next }]);
+    }
+  }
+}
+
+/**
+ * Cut a default envelope's `data` payload to a byte cap, disclosing every cut.
+ *
+ * A payload at or under the cap is returned as-is (same reference). Otherwise a
+ * deep copy is shortened, largest value first, until it fits. Fields outside
+ * {@link MVI_TRUTH_FIELDS} go first while they alone hold the excess; past that
+ * the largest value anywhere is cut; when even that
+ * cannot fit, the payload is reduced to its disclosure alone. A cut object
+ * payload gains `_truncated: true` and `_capped` ({@link EnvelopeCapMarker});
+ * any other payload is wrapped as `{ _truncated, _capped, value }`.
+ *
+ * @param data - The envelope's `data` payload.
+ * @param options - The full-view command and optional cap.
+ * @returns The (possibly cut) payload and its sizes.
+ *
+ * @example
+ * ```ts
+ * const { data } = capEnvelopeData(briefing, { fullView: 'cleo briefing --full' });
+ * ```
+ *
+ * @task T15046
+ */
+export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): EnvelopeCapResult {
+  const capBytes = options.capBytes ?? ENVELOPE_DATA_BYTE_CAP;
+  const read = isRecord(data) ? projectHandoffRead(data) : undefined;
+  if (read && isRecord(data)) data = { ...data, projectHandoffRead: read };
+  const originalBytes = jsonBytes(data);
+  if (originalBytes <= capBytes) {
+    return { data, capped: false, originalBytes, bytes: originalBytes };
+  }
+  const root: Record<string, unknown> = isRecord(data)
+    ? (structuredClone(data) as Record<string, unknown>)
+    : { value: structuredClone(data) };
+  const reserve = reserveResume(root, capBytes);
+  const trimmed: string[] = reserve.trimmed ? [reserve.trimmed] : [];
+  const debrief = root['handoff'];
+  if (isRecord(debrief)) {
+    // A long note must shrink before a short continuation, regardless of key order.
+    reserve.paths.push('/sessionId', '/handoff/actionPrStatus');
+    const preview = handoffPreview(debrief);
+    for (const key of ['continuation', 'nextAction'] as const) {
+      if (debrief[key] == null) continue;
+      if (jsonBytes(debrief[key]) > capBytes / 2) {
+        debrief[key] = preview[key];
+        trimmed.push('/handoff/' + key);
+      }
+      reserve.paths.push('/handoff/' + key);
+    }
+  }
+  const session = root['session'];
+  if (typeof root['hasActiveSession'] === 'boolean' && isRecord(session)) {
+    // Drop serialized history atomically. A shortened JSON string cannot be replayed.
+    for (const key of ['debriefJson', 'handoffJson']) {
+      if (typeof session[key] !== 'string') continue;
+      Reflect.deleteProperty(session, key);
+      trimmed.push('/session/' + key);
+    }
+    reserve.paths.push(
+      '/hasActiveSession',
+      '/unbound',
+      '/overrideCount',
+      '/session/id',
+      '/session/status',
+      '/session/taskWork',
+      '/taskWork/currentTask',
+    );
+  }
+  if ('lastSession' in root) {
+    reserveBriefing(root, reserve.paths, trimmed);
+  }
+  const disclosure = {
+    _truncated: true,
+    _capped: {
+      capBytes,
+      originalBytes,
+      trimmed: ['/'],
+      trimmedCount: 1,
+      fullView: options.fullView,
+    },
+  };
+  // Session start embeds a briefing and a separate, sometimes different predecessor.
+  if (isRecord(root['briefing'])) {
+    const prior = root['previousDebrief'];
+    const handoff = isRecord(prior) ? prior['handoff'] : root['previousHandoff'];
+    if (isRecord(handoff)) {
+      const preview = handoffPreview(handoff);
+      const key = isRecord(prior) ? 'previousDebrief' : 'previousHandoff';
+      root[key] = isRecord(prior) ? { handoff: preview } : preview;
+      trimmed.push('/' + key);
+      reserve.paths.push('/' + key);
+    }
+    if (read) reserve.paths.push('/projectHandoffRead');
+    // Only the essential receipt competes with the briefing. The outer pass trims the rest.
+    reserve.paths.push('/id', '/sessionId', '/previousSessionId', '/boundTo', '/exportCommand');
+    const receipt = Object.fromEntries(reserve.paths.map((path) => [path, root[path.slice(1)]]));
+    // Charge the actual minimal outer receipt before fitting the inner board.
+    const overhead = jsonBytes({ ...receipt, briefing: null, ...disclosure }) - jsonBytes(null);
+    root['briefing'] = capEnvelopeData(root['briefing'], {
+      fullView: 'cleo briefing --full',
+      capBytes: Math.max(1024, capBytes - overhead),
+    }).data;
+    trimmed.push('/briefing');
+    reserve.paths.push('/briefing');
+  }
+  const trimmedPaths = new Set<string>(trimmed);
+  const marker: EnvelopeCapMarker = {
+    capBytes,
+    originalBytes,
+    trimmed,
+    trimmedCount: trimmed.length,
+    fullView: options.fullView,
+  };
+  const stamped = (): Record<string, unknown> => ({ ...root, _truncated: true, _capped: marker });
+  const unprotectedBytes = (): number =>
+    Object.keys(root)
+      .filter(
+        (k) => !MVI_TRUTH_FIELDS.includes(k) && !reserve.paths.some((p) => p.split('/')[1] === k),
+      )
+      .reduce((sum, k) => sum + jsonBytes(root[k]), 0);
+
+  // Each pass halves one value, so the loop is bounded by the payload's size.
+  for (let pass = 0; pass < 10_000; pass++) {
+    const excess = jsonBytes(stamped()) - capBytes;
+    if (excess <= 0) break;
+    const candidates: Candidate[] = [];
+    collect(root, '', false, null, '', candidates);
+    // Unprotected fields go first only while cutting them alone can fit the
+    // payload; otherwise the largest contributor is cut, wherever it sits.
+    const eligible = reserve.paths.length
+      ? candidates.filter(
+          (c) =>
+            !reserve.paths.some(
+              (p) => c.path === p || c.path.startsWith(p + '/') || p.startsWith(c.path + '/'),
+            ),
+        )
+      : candidates;
+    const unprotected = eligible.filter((c) => !c.protectedField);
+    const pool = unprotected.length > 0 && unprotectedBytes() > excess ? unprotected : eligible;
+    if (pool.length === 0) break;
+    const largest = pool.reduce((a, b) => (b.size > a.size ? b : a));
+    shorten(largest);
+    trimmedPaths.add(largest.path);
+    if (!trimmed.includes(largest.path) && trimmed.length < MAX_TRIMMED_PATHS) {
+      trimmed.push(largest.path);
+    }
+    marker.trimmedCount = trimmedPaths.size;
+  }
+
+  let result = stamped();
+  if (jsonBytes(result) > capBytes) {
+    // Keep the entry point even if thousands of tiny siblings cannot shrink.
+    const essential: Record<string, unknown> = {};
+    for (const path of reserve.paths) {
+      const [, key, child] = path.split('/');
+      if (!key) continue;
+      const source = root[key];
+      if (child && isRecord(source)) {
+        essential[key] ??= {};
+        const nested = essential[key] as Record<string, unknown>;
+        nested[child] = source[child];
+      } else essential[key] = source;
+    }
+    const minimal: Record<string, unknown> = { ...essential, ...disclosure };
+    const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
+    const anchors = summary['projectAnchors'];
+    // Try exact memory links before discarding every root task. If they don't
+    // buy enough space, keep the original previews for the fallback below.
+    const links: Record<string, unknown> = {};
+    if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
+      for (const key of ['lessons', 'currentGuidance']) {
+        const rows = essential[key];
+        if (!Array.isArray(rows) || !isRecord(rows[0])) continue;
+        const { id, scope, _next } = rows[0];
+        if (isRecord(_next)) links[key] = [{ id, scope, _next }];
+      }
+      if (jsonBytes({ ...minimal, ...links }) <= capBytes) Object.assign(minimal, links);
+    }
+    // Retain root identity and resolution before sacrificing any startup instructions.
+    if (
+      'lastSession' in essential &&
+      isRecord(anchors) &&
+      Array.isArray(anchors['roots']) &&
+      jsonBytes(minimal) > capBytes
+    ) {
+      anchors['roots'] = anchors['roots'].map((entry) =>
+        isRecord(entry) ? { ...entry, task: undefined } : entry,
+      );
+    }
+    // Fall back to exact references before giving up job holds or ownership.
+    if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
+      Object.assign(minimal, links);
+      if (jsonBytes(minimal) > capBytes) {
+        for (const key of ['lessons', 'currentGuidance']) {
+          if (key in essential) {
+            disclosure._capped.trimmed.push('/' + key);
+            Reflect.deleteProperty(minimal, key);
+          }
+        }
+        disclosure._capped.trimmedCount = disclosure._capped.trimmed.length;
+      }
+    }
+    const jobs = summary['registeredJobs'];
+    if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
+      jobs['preview'] = [];
+      jobs['truncated'] = true;
+    }
+    result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
+  }
+  return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };
+}
+
+/** Omit repeated empty evidence pairs in a capped start receipt without changing shared tasks. */
+export function compactEmptyRootEvidence(resume: unknown) {
+  if (!isRecord(resume)) return;
+  const anchors = resume['projectAnchors'];
+  if (!isRecord(anchors) || !Array.isArray(anchors['roots'])) return;
+  const compact = (entry: unknown) => {
+    if (!isRecord(entry) || !isRecord(entry['task'])) return entry;
+    const { lastEvidence, linkedPrs, ...task } = entry['task'];
+    if (lastEvidence !== null || !Array.isArray(linkedPrs) || linkedPrs.length) return entry;
+    return { ...entry, task };
+  };
+  const roots = anchors['roots'].map(compact);
+  return {
+    ...resume,
+    projectAnchors: { ...anchors, roots, continuation: compact(anchors['continuation']) },
+  };
+}
+
+/** Restore the latest author's whole change list independently of the step preview. */
+export function writtenInstructions(original: unknown, projected: Record<string, unknown>) {
+  if (!isRecord(original)) return;
+  const source = isRecord(original['briefing']) ? original['briefing'] : original;
+  const latest = source['lastSession'];
+  const visible = projected['lastSession'];
+  if (!isRecord(latest) || !isRecord(visible) || latest['endedAt'] !== visible['endedAt']) return;
+  const saved = latest['handoff'];
+  const shown = visible['handoff'];
+  if (!isRecord(saved) || !isRecord(shown)) return;
+  const full = saved['continuation'];
+  const preview = shown['continuation'];
+  if (!isRecord(full) || !isRecord(preview) || 'changedWork' in preview) return;
+  const { changedWork } = full;
+  if (!Array.isArray(changedWork) || !changedWork.length) return;
+  return { ...visible, handoff: { ...shown, continuation: { ...preview, changedWork } } };
+}
+
+/** Earlier writers recorded an input position, before blanks and duplicates
+ * were removed. Only the first cut was identified. A retained position cannot
+ * be later than that input position. Never assign a cut to an unrelated step.
+ * @internal
+ */
+export function retainedActionReceipt<T>(receipt: T, actions: unknown): T | undefined {
+  if (
+    !receipt ||
+    typeof receipt !== 'object' ||
+    'steps' in receipt ||
+    !('step' in receipt) ||
+    typeof receipt.step !== 'number' ||
+    !Array.isArray(actions)
+  )
+    return receipt;
+  const input = receipt.step;
+  const candidates: number[] = [];
+  for (let i = 0; i < input && i < actions.length; i++) {
+    const step = actions[i];
+    if (typeof step === 'string' && step.length >= 490 && step.length <= 500)
+      candidates.push(i + 1);
+  }
+  // Lost inputs cannot be reconstructed. Let the reader flag all plausible
+  // steps as possibly clipped when the exact one cannot be established.
+  if (candidates.length !== 1) return undefined;
+  const step = candidates[0]!;
+  return step === input
+    ? receipt
+    : {
+        ...receipt,
+        step,
+        warning: `Step ${step} was shortened. Check the saved evidence before acting.`,
+      };
+}
+
+/** Keep a shortening warning inseparable from its historical step, even
+ * when the caller projects only the step list. A fetch returns the stored
+ * evidence, which may itself have been clipped by the original writer.
+ * @internal
+ */
+export function displayedSteps<T>(
+  row: { sessionId?: unknown; nextAction?: unknown; nextActionTruncation?: T },
+  steps: unknown,
+  compact = false,
+) {
+  const nextActionTruncation = retainedActionReceipt(row.nextActionTruncation, steps);
+  const marker = isRecord(nextActionTruncation) ? nextActionTruncation : undefined;
+  const hint = typeof row.nextAction === 'string' ? row.nextAction : undefined;
+  const source =
+    typeof row.sessionId === 'string' && /^[\w-]+$/.test(row.sessionId)
+      ? 'cleo session status --session ' + row.sessionId + ' --full'
+      : 'cleo briefing inject --section projectHandoff --full';
+  const actions = Array.isArray(steps) && steps.length ? steps : undefined;
+  const nextActions = actions?.map((step: string, index: number) => {
+    if (typeof step !== 'string') return step;
+    const n = index + 1;
+    const entries = marker?.['steps'];
+    const entry = Array.isArray(entries)
+      ? entries.find((item) => isRecord(item) && item['step'] === n)
+      : marker?.['step'] === n
+        ? marker
+        : undefined;
+    const original =
+      typeof entry?.['originalChars'] === 'number' ? entry['originalChars'] : undefined;
+    // Reading an old continuation trims trailing spaces after its original cut.
+    // With a complete receipt, only the listed positions were clipped.
+    // Longer steps were never bounded by the 500-character writer.
+    if (
+      !original &&
+      (Array.isArray(entries) || marker?.['count'] === 1 || step.length < 490 || step.length > 500)
+    )
+      return step;
+    if (
+      !index &&
+      hint &&
+      hint.trim().length > step.length &&
+      hint.startsWith(step) &&
+      (!original || original === hint.length)
+    )
+      return hint;
+    const status = original ? 'clipped' : 'possibly clipped';
+    return compact
+      ? `[step ${n} ${status}. Check ${source}]`
+      : step +
+          ` [${status}: ${step.length}${original ? ' of ' + original : ''} characters. Check ${source}]`;
+  });
+  const match = hint
+    ? actions?.findIndex((step) => step === hint || step === hint.trim())
+    : undefined;
+  const nextAction = match !== undefined && match >= 0 ? nextActions?.[match] : hint;
+  return { nextAction, nextActions, nextActionTruncation };
+}
+
+/**
+ * Prefer an earlier blocker. When the last writer left no steps, also
+ * consider the newest earlier ordered plan. Neither is present authority.
+ * @param original - The unabridged briefing or session start receipt.
+ * @param projected - The compact briefing with recovery links.
+ * @returns The earlier writer's whole instructions, if available.
+ * @task T15409
+ */
+export function historicalHandoffPreview(
+  original: unknown,
+  projected: Record<string, unknown>,
+  compact = false,
+) {
+  if (!isRecord(original)) return;
+  const source = isRecord(original['briefing']) ? original['briefing'] : original;
+  const project = source['projectHandoff'];
+  const last = projected['lastSession'];
+  if (
+    !isRecord(last) ||
+    typeof last['endedAt'] !== 'string' ||
+    !isRecord(project) ||
+    !Array.isArray(project['workstreams'])
+  )
+    return;
+  const end = Date.parse(last['endedAt']);
+  const prior = project['workstreams'].find(
+    (row) =>
+      isRecord(row) &&
+      row['generatedContinuation'] !== true &&
+      typeof row['sessionId'] === 'string' &&
+      typeof row['endedAt'] === 'string' &&
+      Date.parse(row['endedAt']) < end &&
+      isRecord(row['continuation']) &&
+      Array.isArray(row['continuation']['blockers']) &&
+      row['continuation']['blockers'].length > 0,
+  );
+  if (prior) {
+    const { sessionId, note, continuation } = prior;
+    const { changedWork } = continuation;
+    const { nextActions, nextAction, nextActionTruncation } = displayedSteps(
+      prior,
+      continuation.nextActions,
+      compact,
+    );
+    return {
+      sessionId,
+      note,
+      nextAction,
+      ...(nextActionTruncation ? { nextActionTruncation } : {}),
+      actionPrStatus: prior['actionPrStatus'],
+      blockers: [...continuation.blockers],
+      ...(Array.isArray(nextActions) && nextActions.length
+        ? {
+            authority: 'historical',
+            endedAt: prior['endedAt'],
+            nextActions,
+            changedWork,
+            ...(!compact && Array.isArray(continuation.prHeads) && continuation.prHeads.length
+              ? { prHeads: continuation.prHeads }
+              : {}),
+          }
+        : {}),
+    };
+  }
+  const latest = source['lastSession'];
+  const handoff = isRecord(latest) ? latest['handoff'] : undefined;
+  if (!isRecord(handoff) || handoff['nextAction']) return;
+  const saved = handoff['continuation'];
+  if (
+    isRecord(saved) &&
+    [saved['nextActions'], saved['blockers']].some((items) => Array.isArray(items) && items.length)
+  )
+    return;
+  for (const row of project['workstreams']) {
+    if (
+      !isRecord(row) ||
+      row['generatedContinuation'] === true ||
+      typeof row['sessionId'] !== 'string' ||
+      !row['sessionId'] ||
+      typeof row['endedAt'] !== 'string' ||
+      !(Date.parse(row['endedAt']) < end)
+    )
+      continue;
+    const steps = row['continuation'];
+    const {
+      nextActions: plan,
+      nextAction: hint,
+      nextActionTruncation,
+    } = displayedSteps(row, isRecord(steps) ? steps['nextActions'] : undefined, compact);
+    const nextActions = plan ?? (typeof hint === 'string' && hint.trim() ? [hint] : undefined);
+    if (!nextActions) continue;
+    return {
+      authority: 'historical',
+      sessionId: row['sessionId'],
+      endedAt: row['endedAt'],
+      note: row['note'],
+      ...(nextActionTruncation ? { nextActionTruncation } : {}),
+      actionPrStatus: row['actionPrStatus'] ?? 'unknown',
+      nextActions,
+      changedWork: isRecord(steps) ? steps['changedWork'] : undefined,
+      ...(!compact && isRecord(steps) && Array.isArray(steps['prHeads']) && steps['prHeads'].length
+        ? { prHeads: steps['prHeads'] }
+        : {}),
+      blockers: [],
+    };
+  }
+  return undefined;
 }

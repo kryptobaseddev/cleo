@@ -30,6 +30,7 @@ import {
 } from '../row-identity.js';
 import {
   captureRemints,
+  captureRemintsPending,
   clearCaptureFrame,
   finishCaptureFrame,
   openCaptureFrame,
@@ -75,6 +76,10 @@ export function filledTables(scope: TableScope, report: RowUidFillReport): strin
  *
  * Never throws, like {@link prepareRowIdentity}: a failed bracket (busy,
  * a broken sync schema) is logged and reported as no fill.
+ *
+ * A steady store (the caller's `pending` is empty and no re-mint is due)
+ * writes nothing, so it skips the bracket: dropping and re-creating every
+ * capture trigger on each open cost 70-100 ms of DDL per read command (T15073).
  */
 export function prepareRowIdentityUnderCapture(
   db: DatabaseSync,
@@ -82,7 +87,7 @@ export function prepareRowIdentityUnderCapture(
   options: Parameters<typeof prepareRowIdentity>[2] = {},
 ): IdentityFillUnderCapture {
   const capture = readSyncFlags(db)['sync.capture'] && hasTable(db, '_sync_capture');
-  if (!capture) {
+  if (!capture || (options.pending?.length === 0 && !captureRemintsPending(db, scope))) {
     return { report: prepareRowIdentity(db, scope, options), suspect: [], remints: {} };
   }
   try {

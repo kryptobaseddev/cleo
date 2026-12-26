@@ -18,6 +18,7 @@ import type {
   DomainHandler,
   Middleware,
 } from '@cleocode/contracts/gateway';
+import { withErrorRecovery } from '@cleocode/core/errors';
 import { createDispatchMeta } from './meta.js';
 import { compose } from './pipeline.js';
 import { resolve, validateRequiredParams } from './registry.js';
@@ -50,7 +51,17 @@ export class Dispatcher {
       : (_req, next) => next();
   }
 
+  /**
+   * Route one request and return its response. Every failed response carries
+   * `error.retryable` and `error.fix` (`null` when none is known), resolved by
+   * the shared recovery table, so every operation and transport inherits them
+   * (T14867).
+   */
   async dispatch(request: DispatchRequest): Promise<DispatchResponse> {
+    return withErrorRecovery(await this.route(request));
+  }
+
+  private async route(request: DispatchRequest): Promise<DispatchResponse> {
     const startTime = Date.now();
     ensureRequestSessionLineage(request);
 

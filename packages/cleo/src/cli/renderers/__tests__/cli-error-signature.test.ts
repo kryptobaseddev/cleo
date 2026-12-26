@@ -242,7 +242,9 @@ describe('cliError signature compatibility (T4808 regression)', () => {
 
     const output = JSON.parse(written);
     expect('codeName' in output.error).toBe(false);
-    expect('fix' in output.error).toBe(false);
+    // T14867: retryable and fix are always present; fix is null when none is known.
+    expect(output.error.fix).toBeNull();
+    expect(output.error.retryable).toBe(false);
     expect('alternatives' in output.error).toBe(false);
     expect('details' in output.error).toBe(false);
   });
@@ -268,9 +270,87 @@ describe('cliError signature compatibility (T4808 regression)', () => {
 
     const output = JSON.parse(written);
     expect('codeName' in output.error).toBe(false);
-    expect('fix' in output.error).toBe(false);
+    expect(output.error.fix).toBeNull();
+    expect(output.error.retryable).toBe(false);
     expect('alternatives' in output.error).toBe(false);
     expect('details' in output.error).toBe(false);
+  });
+
+  // -----------------------------------------------------------------------
+  // T14867: every error envelope says whether an unchanged retry can work
+  // and the exact next command; human text prints the same fix.
+  // -----------------------------------------------------------------------
+  describe('retryable and fix on every error (T14867)', () => {
+    function captureJson(run: () => void): { error: Record<string, unknown> } {
+      const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+      try {
+        run();
+        return JSON.parse(String(stdout.mock.calls[0]?.[0]));
+      } finally {
+        stdout.mockRestore();
+      }
+    }
+
+    it('carries retryable false and fix null on an error without a fix', () => {
+      const envelope = captureJson(() =>
+        cliError('Task T999 not found', 4, { name: 'E_NOT_FOUND' }),
+      );
+      expect(envelope.error).toMatchObject({ retryable: false, fix: null });
+    });
+
+    it('marks a busy store retryable', () => {
+      const envelope = captureJson(() =>
+        cliError('store held by pid 42', 7, { name: 'E_STORE_IN_USE' }),
+      );
+      expect(envelope.error['retryable']).toBe(true);
+    });
+
+    // The real `cleo add` refusals (runnable fixes from addTask) are covered
+    // end to end in commands/__tests__/add-validation-fix-T14867.test.ts.
+    it('marks a validation refusal not retryable, keeping the fix it was given', () => {
+      const envelope = captureJson(() =>
+        cliError('Title too short', 6, {
+          name: 'E_VALIDATION',
+          fix: 'cleo add --title "A longer title" --acceptance "..."',
+        }),
+      );
+      expect(envelope.error).toMatchObject({
+        retryable: false,
+        fix: 'cleo add --title "A longer title" --acceptance "..."',
+      });
+    });
+
+    it('lets the raising code set retryable explicitly', () => {
+      const envelope = captureJson(() =>
+        cliError('transient', 1, { name: 'E_SOMETHING', retryable: true }),
+      );
+      expect(envelope.error['retryable']).toBe(true);
+    });
+
+    it('marks a stale index not retryable and supplies the reindex command', () => {
+      const envelope = captureJson(() =>
+        cliError('index is stale', 111, { name: 'E_NEXUS_INDEX_STALE' }),
+      );
+      expect(envelope.error).toMatchObject({ retryable: false, fix: 'cleo nexus analyze' });
+    });
+
+    it('prints the envelope fix in human mode, including a table-supplied fix', () => {
+      const json = captureJson(() =>
+        cliError('index is stale', 111, { name: 'E_NEXUS_INDEX_STALE' }),
+      );
+      vi.mocked(getFormatContext).mockReturnValueOnce({
+        format: 'human',
+        quiet: false,
+      } as ReturnType<typeof getFormatContext>);
+      const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+      try {
+        cliError('index is stale', 111, { name: 'E_NEXUS_INDEX_STALE' });
+        const text = stderr.mock.calls.map((c) => String(c[0])).join('');
+        expect(text).toContain(`Fix: ${String(json.error['fix'])}\n`);
+      } finally {
+        stderr.mockRestore();
+      }
+    });
   });
 
   // -----------------------------------------------------------------------

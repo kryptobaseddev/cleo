@@ -50,9 +50,9 @@ import type {
   TaskMutationEnvelope,
   TaskMutationWarning,
   TaskPlanResult,
-  TaskTreeNode,
   TaskView,
 } from '../tasks/index.js';
+import type { TasksTreeParamsInput, WorkGraphTreeResult } from '../workgraph.js';
 import type { DocsType } from './docs.js';
 import type { JsonSchema, OperationInputContract } from './input-contract.js';
 
@@ -136,21 +136,17 @@ export interface TasksListResult {
 /**
  * Parameters for `tasks.find`.
  *
- * @remarks
- * Re-synced to match `taskFind(projectRoot, query, limit, options)` in the
- * dispatch layer. Legacy contract exposed only `{query, limit}` and hid
- * the 7 additional filter options agents actually need.
- *
- * @task T963 — contract↔impl drift reconciliation (T910 audit)
+ * Supply text, an ID or a filter (status, kind, label, parent or urgent=true).
+ * The search engine rejects requests without a selector.
  */
 export interface TasksFindParams {
-  /** Free-text search query. @task T963 */
-  query: string;
+  /** Free-text search query or full task ID. */
+  query?: string;
   /** Max results. @task T963 */
   limit?: number;
-  /** Exact task ID lookup (bypasses search). @task T963 */
+  /** Case-insensitive task ID fragment. */
   id?: string;
-  /** When true, require exact string match instead of fuzzy. @task T963 */
+  /** Require a case-sensitive full title match. */
   exact?: boolean;
   /** Explicitly allow character-subsequence matching. Default is lexical. */
   fuzzy?: boolean;
@@ -158,6 +154,11 @@ export interface TasksFindParams {
   field?: string;
   /** Filter by status. @task T963 */
   status?: TaskStatus;
+  /**
+   * When true, leave out terminal tasks (done, cancelled, archived) unless
+   * `status` names one or the search is an id lookup. @task T14929
+   */
+  openOnly?: boolean;
   /** When true, include archived tasks in the search. @task T963 */
   includeArchive?: boolean;
   /** Offset into the results (pagination). @task T963 */
@@ -222,6 +223,12 @@ export interface TasksFindResult {
   population: TaskPopulation;
   query: string;
   searchType: TaskMatch['kind'];
+  /**
+   * Terminal-status matches left out because the search was open-only
+   * (`cleo find` without `--all` or `--status`); absent otherwise.
+   * @task T14929
+   */
+  hiddenTerminal?: number;
 }
 
 /**
@@ -243,6 +250,10 @@ export interface TasksShowParams {
   history?: boolean;
   /** When true, include expanded relation/doc ID lists alongside compact counts. */
   relations?: boolean;
+  /** Return this many complete task notes in storage order, starting at the tail. */
+  recentNotes?: number;
+  /** Exclusive zero-based end from the previous page. Stable across appends. */
+  beforeNote?: number;
 }
 
 /**
@@ -270,6 +281,28 @@ export interface TaskShowAttachmentEntry {
   type?: DocsType;
   /** Storage kind — discriminant for the full attachment variant. */
   kind: string;
+}
+
+/**
+ * A task's runbook (T15039): the runnable procedure (commands or queries and
+ * when to run them) its work depends on. One `runbook` doc per task, read by
+ * `cleo show` and `cleo focus`.
+ *
+ * @task T15039
+ */
+export interface TaskRunbook {
+  /** Attachment id of the runbook doc. */
+  attachmentId: string;
+  /** Doc slug, when assigned. */
+  slug: string | null;
+  /** Doc title, when known. */
+  title: string | null;
+  /** When to run it (the body's `Schedule:` line), or `null` when unstated. */
+  schedule: string | null;
+  /** Each fenced code block of the body: one command or query. */
+  commands: string[];
+  /** The command that prints the whole runbook. */
+  fetch: string;
 }
 
 export interface TaskShowRelationsEntry {
@@ -328,6 +361,8 @@ export interface TasksShowResult extends RecordProjectionDisclosure {
    * @epic T10381
    */
   acRows?: TaskShowAcRowEntry[];
+  /** The task's runbook (T15039); omitted when it carries none. */
+  runbook?: TaskRunbook;
   /** Expanded relation/doc lists returned only when `cleo show --relations` is requested. */
   relations?: TaskShowRelationsEntry;
 }
@@ -357,22 +392,10 @@ export interface TaskShowAcRowEntry {
   text: string;
 }
 
-// tasks.tree dispatch params (with optional withBlockers flag — dispatch alias)
-export interface TasksTreeDispatchParams {
-  taskId?: string;
-  withBlockers?: boolean;
-}
-/**
- * Result of `tasks.tree` — the hierarchical task tree.
- *
- * @task T1703
- */
-export interface TasksTreeDispatchResult {
-  /** Hierarchical tree of task nodes. */
-  tree: TaskTreeNode[];
-  /** Total number of nodes (tasks) in the tree. */
-  totalNodes: number;
-}
+/** The dispatch operation takes a root. Use core taskTree for the legacy nested tree. */
+export type TasksTreeDispatchParams = TasksTreeParamsInput;
+/** A bounded page of descendants with containment edges and one-based depth. */
+export type TasksTreeDispatchResult = WorkGraphTreeResult;
 
 // tasks.blockers dispatch params (with optional analyze/limit)
 export interface TasksBlockersQueryParams {
@@ -1407,7 +1430,8 @@ export interface TasksAddBatchParams {
     priority?: string;
     labels?: string[];
     type?: TaskType; // SSoT-EXEMPT:kind≠type — 'type' is hierarchy(saga|epic|task|subtask), 'kind' is intent(work|bug|...) — separate axes T944 // ssot-exempt-ok: pre-existing exempt, narrowed string→TaskType (T10328)
-    acceptance?: string[];
+    /** Array, or a pipe-separated string as for `cleo add --acceptance` (T14929). */
+    acceptance?: string[] | string;
     phase?: string;
     size?: string;
     notes?: string;
@@ -1421,6 +1445,8 @@ export interface TasksAddBatchParams {
   }>;
   /** Optional default parent ID applied when a task spec omits `parent`. */
   defaultParent?: string;
+  /** Reject the batch when the parent's retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Dry-run mode: validate each spec and return predicted IDs without
    * writing to the database. Created count is always 0 in dry-run.
@@ -1531,6 +1557,8 @@ export interface TasksAddParams {
   kind?: string;
   scope?: string;
   severity?: string;
+  /** What the task waits on: owner, person, pr, lab or ci (T14921). */
+  waitingOn?: string;
   /**
    * Bypass the E_DUPLICATE_TASK_LIKELY guard.
    *
@@ -1543,7 +1571,46 @@ export interface TasksAddParams {
   forceDuplicate?: boolean;
   /** Resolve design-point 3 in-line by decomposing a text-AC parent. @task T12298 */
   autoDecompose?: boolean;
+  /**
+   * Retry key (T14871): a repeat with the same key returns the task the first
+   * call created instead of creating another. Reusing a key for a different
+   * title or parent is refused with `E_IDEMPOTENCY_KEY_REUSED`.
+   */
+  idempotencyKey?: string;
 }
+
+/**
+ * `tasks.add` returned the task an earlier call created with the same
+ * idempotency key; nothing was created (T14871).
+ */
+export interface TaskAddIdempotentMatch {
+  /** How the existing task was found. */
+  matched: 'key';
+  /** The idempotency key, trimmed. */
+  key: string;
+  /** The task the first call created. */
+  existingId: string;
+  /** When that task was created (ISO-8601). */
+  createdAt: string;
+  /** Human-readable note: the task already exists and nothing was created. */
+  note: string;
+}
+
+/**
+ * `tasks.add` without a key matched a task this session filed moments ago with
+ * the same title and parent, and returned it as a retried add (T14871).
+ */
+export interface TaskAddWindowMatch {
+  /** How the existing task was found. */
+  matched: 'window';
+  /** The task the earlier call created. */
+  existingId: string;
+  /** The retry window, in seconds. */
+  windowSeconds: number;
+  /** Human-readable note naming the match and the `--force-duplicate` escape. */
+  note: string;
+}
+
 /**
  * Result of `tasks.add` — the newly created task.
  *
@@ -1556,6 +1623,10 @@ export interface TasksAddResult extends TaskMutationEnvelope<TaskRecord[], [], [
   duplicate: boolean;
   /** Whether this was a dry run (task not actually saved). @defaultValue undefined */
   dryRun?: boolean;
+  /** Set when an idempotency key matched an existing task (T14871). @defaultValue undefined */
+  idempotent?: TaskAddIdempotentMatch;
+  /** Set when a keyless retry matched by the retry window (T14871). @defaultValue undefined */
+  duplicateOf?: TaskAddWindowMatch;
   /** Non-blocking validation warnings. @defaultValue undefined */
   warnings?: string[];
   /** Standardized created bucket; contains `task` on live create, empty on dry-run. @task T10608 */
@@ -1581,7 +1652,18 @@ export interface TasksUpdateQueryParams {
   priority?: string;
   /** Project-defined task phase, persisted independently of pipelineStage. */
   phase?: string;
-  notes?: string;
+  /** One note or an ordered batch to append atomically. Checkpoints take one note. */
+  notes?: string | string[];
+  /** Bind the exact note as the next action to a PR linked to a project root. */
+  checkpointPr?: number;
+  /** Digest of the ambiguous handoff to confirm for review with checkpointPr. */
+  confirmDirection?: string;
+  /** Bind the action to a separate, open task in this project when no PR is in flight. */
+  checkpointTask?: string;
+  /** Explicit holds for this checkpoint, independent of task status. */
+  checkpointBlockers?: string[];
+  /** Retire the saved lead handoff. A plain note always keeps it. */
+  retireHandoff?: boolean;
   labels?: string[];
   addLabels?: string[];
   removeLabels?: string[];
@@ -1608,6 +1690,12 @@ export interface TasksUpdateQueryParams {
    * Persists a signed project-identity assertion in the task transaction audit.
    */
   severity?: string;
+  /** What the task waits on: owner, person, pr, lab or ci; `null` clears it (T14921). */
+  waitingOn?: string | null;
+  /** The party or condition that ends the wait (T14997); `null` clears it. */
+  waitingFor?: string | null;
+  /** When to look at the wait again, ISO-8601 (T14997); `null` clears it. */
+  waitingUntil?: string | null;
   /**
    * Operator override reason for AC-immutability guard (T1590).
    * Required to mutate `acceptance` once stage >= implementation.
@@ -1639,6 +1727,10 @@ export interface TasksUpdateQueryParams {
    * @task T12800
    */
   expectedUpdatedAt?: string;
+  /** Reject the update when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
+  forceClaim?: boolean;
 }
 /**
  * Result of `tasks.update` — the updated task record with change list.
@@ -1702,6 +1794,11 @@ export interface TasksCompleteQueryParams {
    */
   waiveReason?: string;
   /**
+   * Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row.
+   * Optional, so existing callers keep working.
+   */
+  waiveApprovedBy?: string;
+  /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate (PM-Core V2
    * design-point 4). When the parent has `cancelled` children, completion is
    * blocked unless this waiver is supplied — a cancelled child is abandoned
@@ -1719,6 +1816,10 @@ export interface TasksCompleteQueryParams {
    * @task T11954 (DHQ-071)
    */
   waiveDependsReason?: string;
+  /** T14776: complete even though the task worktree holds unsaved work (needs `abandonReason`, audited). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind. */
+  abandonReason?: string;
   /**
    * The PR `cleo done --pr <n>` named, so completion judges the change through
    * the same carrier the plan did (T13637).
@@ -1734,6 +1835,8 @@ export interface TasksCompleteQueryParams {
    * @task T12800
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree integration (`--no-integrate`): the task branch and worktree
    * are left untouched (T14053).
@@ -1903,6 +2006,10 @@ export interface TasksClaimParams {
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** Reject the claim when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Optional progress note appended atomically with the claim renewal. */
+  note?: string;
 }
 /**
  * Result of `tasks.claim` — the lease now held.
@@ -1920,6 +2027,38 @@ export interface TasksClaimResult {
 }
 
 /**
+ * Params for tasks.claim.show: read the lease on a task without touching it (T14863).
+ *
+ * @task T14863
+ */
+export interface TasksClaimShowParams {
+  /** Task whose lease to read. */
+  taskId: string;
+}
+
+/**
+ * Result of tasks.claim.show: who holds the lease, until when, and whether it is still live.
+ *
+ * @task T14863
+ */
+export interface TasksClaimShowResult {
+  /** The task whose lease was read. */
+  taskId: string;
+  /** True when the task carries a claim row at all (live or expired). */
+  claimed: boolean;
+  /** True when the lease has not lapsed. */
+  live: boolean;
+  /** True when a claim row exists but its lease has lapsed. */
+  expired: boolean;
+  /** Whole seconds until the lease lapses; 0 when expired or unclaimed. */
+  secondsRemaining: number;
+  /** True when the caller's bound session holds the lease. Null when no session is bound or the task is unclaimed. */
+  heldByCaller: boolean | null;
+  /** The lease, absent when the task was never claimed or the claim was released. */
+  claim?: TaskClaim;
+}
+
+/**
  * Params for `tasks.unclaim` — release the caller session's lease (T12502).
  *
  * @task T12502
@@ -1929,6 +2068,18 @@ export interface TasksUnclaimParams {
   taskId: string;
   /** Release a lease held by ANOTHER session (`--force-claim`, audited). */
   forceClaim?: boolean;
+  /** Reject the release when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Reserve the released task for one full target mailbox address (task/v1 handoff). */
+  reserveFor?: string;
+  /** ISO-8601 reservation expiry, at most 15 minutes ahead and never past the intent horizon. */
+  reserveUntil?: string;
+  /** Handoff note appended atomically with the release. */
+  note?: string;
+  /** T14776: release even though the task worktree holds unsaved work (needs `reason`, audited). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind. */
+  reason?: string;
 }
 /**
  * Result of `tasks.unclaim` — agent release confirmation.
@@ -2410,6 +2561,7 @@ export type TasksOps = {
   readonly 'sync.links.remove': readonly [TasksSyncLinksRemoveParams, TasksSyncLinksRemoveResult];
   readonly claim: readonly [TasksClaimParams, TasksClaimResult];
   readonly unclaim: readonly [TasksUnclaimParams, TasksUnclaimResult];
+  readonly 'claim.show': readonly [TasksClaimShowParams, TasksClaimShowResult];
   // Saga sub-domain ops (ADR-088 — PM-Core V2 containment)
   readonly 'saga.create': readonly [TasksSagaCreateParams, TasksSagaCreateResult];
   readonly 'saga.add': readonly [TasksSagaAddParams, TasksSagaAddResult];
@@ -2472,8 +2624,11 @@ export interface TasksAddBatchEntry {
   labels?: string[];
   /** Task type (saga | epic | task | subtask). */
   type?: TaskType; // SSoT-EXEMPT:kind≠type — same axis split as TasksAddBatchParams (T944) // ssot-exempt-ok: mirrors parent type
-  /** Acceptance criteria as a JSON array; pipe-delimited strings are not canonical. */
-  acceptance?: string[];
+  /**
+   * Acceptance criteria: a JSON array, or one pipe-separated string split the
+   * way `cleo add --acceptance "AC1|AC2"` splits it (T14929).
+   */
+  acceptance?: string[] | string;
   /** Phase slug to assign the task to. */
   phase?: string;
   /** Scope size estimate (small | medium | large). */
@@ -2530,8 +2685,10 @@ export const TASKS_ADD_INPUT_SCHEMA: JsonSchema = {
     },
     scope: { type: 'string', enum: ['project', 'feature', 'unit'] },
     severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
+    waitingOn: { type: 'string', enum: ['owner', 'person', 'pr', 'lab', 'ci'] },
     forceDuplicate: { type: 'boolean' },
     autoDecompose: { type: 'boolean' },
+    idempotencyKey: { type: 'string', minLength: 1, maxLength: 200 },
   },
 };
 
@@ -2596,9 +2753,10 @@ export const TASKS_ADD_BATCH_INPUT_SCHEMA: JsonSchema = {
           },
           type: { type: 'string', enum: ['saga', 'epic', 'task', 'subtask'] },
           acceptance: {
-            type: 'array',
+            type: ['array', 'string'],
             items: { type: 'string' },
-            'x-fix-hint': 'pass acceptance as a JSON array, not a pipe-delimited string',
+            'x-fix-hint':
+              'pass acceptance as a JSON array of strings, or one pipe-separated string as for cleo add --acceptance "AC1|AC2"',
           },
           phase: { type: 'string' },
           size: { type: 'string', enum: ['small', 'medium', 'large'] },
@@ -2616,6 +2774,7 @@ export const TASKS_ADD_BATCH_INPUT_SCHEMA: JsonSchema = {
       },
     },
     defaultParent: { type: 'string' },
+    expectedEpoch: { type: 'number', minimum: 0 },
     dryRun: { type: 'boolean' },
   },
 };
@@ -2682,7 +2841,17 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
     phase: { type: 'string' },
-    notes: { type: 'string' },
+    notes: {
+      type: ['string', 'array'],
+      pattern: '\\S',
+      minItems: 1,
+      items: { type: 'string', pattern: '\\S' },
+    },
+    checkpointPr: { type: 'integer', minimum: 1 },
+    confirmDirection: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+    checkpointTask: { type: 'string', minLength: 1 },
+    checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
+    retireHandoff: { type: 'boolean' },
     labels: { type: 'array', items: { type: 'string' } },
     addLabels: { type: 'array', items: { type: 'string' } },
     removeLabels: { type: 'array', items: { type: 'string' } },
@@ -2703,6 +2872,9 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     scope: { type: 'string', enum: ['project', 'feature', 'unit'] },
     severity: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'] },
+    waitingOn: { type: 'string', enum: ['owner', 'person', 'pr', 'lab', 'ci', 'none'] },
+    waitingFor: { type: 'string' },
+    waitingUntil: { type: 'string' },
     reason: { type: 'string' },
     dependsWaiver: { type: 'string' },
     blockedBy: { type: 'string' },
@@ -2736,6 +2908,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
     },
     removeRelates: { type: 'array', items: { type: 'string' } },
     expectedUpdatedAt: { type: 'string', minLength: 1 },
+    expectedEpoch: { type: 'number', minimum: 0 },
   },
 };
 

@@ -65,6 +65,11 @@ describe('cleo orchestrate spawn --no-worktree (T12520)', () => {
     expect(params['noWorktree']).toBe(false);
   });
 
+  it('forwards an explicit spawn-execute lead mailbox (T15005)', async () => {
+    const params = await runSpawn(['T1', '--lead-mbx', 'cleocode-lead'], 'spawn-execute');
+    expect(params).toEqual({ taskId: 'T1', leadMbx: 'cleocode-lead' });
+  });
+
   it('forwards an explicit spawn-execute adapter parsed by citty (T14449)', async () => {
     const params = await runSpawn(['T1', '--adapter', 'claude-code'], 'spawn-execute');
     expect(params).toEqual({ taskId: 'T1', adapterId: 'claude-code' });

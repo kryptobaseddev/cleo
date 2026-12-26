@@ -14,11 +14,19 @@
  * to weaken the assertion.
  */
 
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { CANONICAL_PRAGMA_SQL, CANONICAL_PRAGMAS, renderPragmaSql } from '../sqlite-pragmas.js';
+import {
+  applyPerfPragmas,
+  CANONICAL_PRAGMA_SQL,
+  CANONICAL_PRAGMAS,
+  readJournalMode,
+  renderPragmaSql,
+} from '../sqlite-pragmas.js';
 
 interface SqlitePragmaSpec {
   readonly version: number;
@@ -69,5 +77,37 @@ describe('sqlite-pragmas SSoT (T9053)', () => {
       .map(([name, value]) => `PRAGMA ${name} = ${value}`)
       .join(';\n');
     expect(CANONICAL_PRAGMA_SQL).toBe(rustEquivalent);
+  });
+});
+
+describe('applyPerfPragmas journal_mode (T15080)', () => {
+  /** Open `path`, apply the pragmas, and return every SQL string passed to exec. */
+  function applyAndRecord(path: string): string[] {
+    const db = new DatabaseSync(path);
+    const execs: string[] = [];
+    const exec = db.exec.bind(db);
+    db.exec = (sql: string): void => {
+      execs.push(sql);
+      exec(sql);
+    };
+    try {
+      applyPerfPragmas(db);
+      expect(readJournalMode(db)).toBe('wal');
+    } finally {
+      db.close();
+    }
+    return execs;
+  }
+
+  it('sets WAL on a new store and issues no journal_mode write once it is WAL', () => {
+    const dir = mkdtempSync(join(tmpdir(), 't15080-'));
+    try {
+      const path = join(dir, 'store.db');
+      const isJournalWrite = (sql: string): boolean => /journal_mode\s*=/i.test(sql);
+      expect(applyAndRecord(path).filter(isJournalWrite)).toHaveLength(1);
+      expect(applyAndRecord(path).filter(isJournalWrite)).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -82,6 +82,8 @@ export interface AutoSyncOptions {
   syncEnabled?: (dbPath: string) => Promise<boolean>;
   /** Governor admission; `null` = deferred. */
   admit?: () => Promise<{ release: () => Promise<void> } | null>;
+  /** Whether another process is writing to a store; defaults to its live writer leases (T15192). */
+  writerActive?: (dbPath: string) => boolean;
   /** Single-flight lock; throws when held. `onCompromised` fires if the lock is lost while held. */
   lock?: (
     onCompromised: (err: Error) => void,
@@ -211,6 +213,16 @@ async function defaultAdmit(): Promise<{ release: () => Promise<void> } | null> 
   }
 }
 
+/** Whether another process holds a live writer lease on the store at `dbPath`. Unreadable is idle. */
+async function storeWriterActive(dbPath: string): Promise<boolean> {
+  try {
+    const { foreignWriterLeases } = await import('../store/writer-lease.js');
+    return foreignWriterLeases(dbPath).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function errorCode(err: unknown): string {
   return err instanceof Error && 'code' in err && typeof err.code === 'string'
     ? err.code
@@ -282,6 +294,16 @@ export async function autoCloudSync(
     }
     try {
       if (!due()) return 'throttled';
+      // T15192: a CLI writer at work goes first; the next trigger syncs. A writer is
+      // seen only by its live writer lease (`_writer_leases`), which every write
+      // through the store's accessors and bulk lanes holds; one without a lease (raw
+      // SQL on the file) is not seen here, and gets in between apply frames instead.
+      const stores = [join(resolveCleoDir(projectRoot), 'cleo.db'), join(cleoHome, 'cleo.db')];
+      for (const db of stores) {
+        if (opts.writerActive ? opts.writerActive(db) : await storeWriterActive(db)) {
+          return 'deferred';
+        }
+      }
       const admission = await (opts.admit ?? defaultAdmit)();
       if (admission === null) return 'deferred';
       const state = readAutoSyncState(cleoHome);
@@ -322,6 +344,8 @@ export async function autoCloudSync(
       } catch (err) {
         const code = errorCode(err);
         if (QUIET_SKIP_CODES.has(code)) return 'skipped';
+        // T15192: a manual `cloud sync` holds the machine's sync lock.
+        if (code === 'E_NEXUS_VAULT_STORE_BUSY') return 'busy';
         const message = err instanceof Error ? err.message : String(err);
         writeState(cleoHome, {
           ...state,

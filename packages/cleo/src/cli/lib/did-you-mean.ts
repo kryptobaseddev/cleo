@@ -41,6 +41,35 @@ export function levenshteinDistance(input: string, candidate: string): number {
 }
 
 /**
+ * Invocations an agent reaches for by intent rather than by spelling (T15044).
+ *
+ * Edit distance cannot connect `comment` to `update --note`, so a verb an
+ * agent guesses for an action maps here to the commands that do it. Values are
+ * written without the leading `cleo`, like the fuzzy suggestions.
+ */
+export const INTENT_SUGGESTIONS: Readonly<Record<string, readonly string[]>> = {
+  notes: ['note <taskId> "<text>"', 'update <taskId> --note "<text>"'],
+  comment: ['note <taskId> "<text>"', 'update <taskId> --note "<text>"'],
+  annotate: ['note <taskId> "<text>"', 'update <taskId> --note "<text>"'],
+};
+
+/**
+ * Suggestions for an unknown command by intent, then by spelling.
+ *
+ * @param input - The unknown command
+ * @param candidates - Known command names
+ * @returns Intent matches first, then fuzzy matches (max 3), de-duplicated
+ * @example
+ * ```ts
+ * suggestCommands('comment', ['update']); // ['note <taskId> "<text>"', 'update <taskId> --note "<text>"']
+ * ```
+ */
+export function suggestCommands(input: string, candidates: string[]): string[] {
+  const intent = INTENT_SUGGESTIONS[input.toLowerCase()] ?? [];
+  return [...new Set([...intent, ...didYouMean(input, candidates, 3)])];
+}
+
+/**
  * Find did-you-mean suggestions for a mistyped command.
  *
  * Returns candidates with edit distance <= maxDistance, sorted by distance

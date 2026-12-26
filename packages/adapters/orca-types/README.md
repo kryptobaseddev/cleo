@@ -1,6 +1,6 @@
 # Orca plugin typings (snapshot)
 
-The typings Orca generates for plugin authors, copied from Orca **1.4.255**: the `engines.orca`
+The typings Orca generates for plugin authors, copied from Orca **1.4.309**: the `engines.orca`
 floor of `packages/adapters/orca-plugin`. `packages/adapters/orca-plugin/tsconfig.json` type-checks
 the plugin against this folder, so CI (which has no Orca) can run it through the root `tsc -b`.
 

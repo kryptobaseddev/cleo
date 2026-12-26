@@ -15,6 +15,7 @@ import {
   buildWorkspaceOptions,
   type FocusContext,
   type HostWorkspace,
+  isWorkspaceSelection,
   resolveSelection,
 } from './workspaces.ts';
 
@@ -39,7 +40,11 @@ export type CleoHandlers = {
  * @param source - Orca's workspace list and focus.
  * @param run - Runs one bounded `cleo` read.
  */
-export function createHandlers(source: WorkspaceSource, run: CleoRunner): CleoHandlers {
+export function createHandlers(
+  source: WorkspaceSource,
+  run: CleoRunner,
+  registered?: (path: string, signal: AbortSignal) => Promise<boolean>,
+): CleoHandlers {
   /** Orca's current workspaces, or why they could not be listed. */
   async function listed(signal: AbortSignal) {
     try {
@@ -52,6 +57,16 @@ export function createHandlers(source: WorkspaceSource, run: CleoRunner): CleoHa
 
   /** The local directory a request's selection resolves to right now. */
   async function directory(selection: unknown, signal: AbortSignal) {
+    if (
+      registered &&
+      isWorkspaceSelection(selection) &&
+      selection.id === '' &&
+      selection.hostId === null
+    ) {
+      return (await registered(selection.path, signal))
+        ? { ok: true as const, path: selection.path }
+        : failure('workspace-unavailable', 'Choose a local registered CLEO project.');
+    }
     const current = await listed(signal);
     return current.ok ? resolveSelection(current.workspaces, selection) : current;
   }

@@ -9,7 +9,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
-import { createClaimHeartbeat } from '../claim-heartbeat.js';
+import { createClaimHeartbeat, isPureReadClaimOp } from '../claim-heartbeat.js';
 
 function request(gateway: DispatchRequest['gateway'], sessionId?: string): DispatchRequest {
   return {
@@ -104,5 +104,49 @@ describe('createClaimHeartbeat (T12502)', () => {
     expect(res.success).toBe(true);
     expect(renew).toHaveBeenCalledTimes(1);
     expect(Date.now() - started).toBeLessThan(1000);
+  });
+});
+
+describe('pure-read claim ops skip the heartbeat (T14863)', () => {
+  it('a bound read of tasks.claim.show never renews; other reads still do', async () => {
+    const renew = vi.fn(async () => undefined);
+    const heartbeat = createClaimHeartbeat(renew);
+    const show: DispatchRequest = { ...request('query', 'ses-a'), operation: 'claim.show' };
+    await heartbeat(show, async () => response(true));
+    expect(renew).not.toHaveBeenCalled();
+    await heartbeat(request('query', 'ses-a'), async () => response(true));
+    expect(renew).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    2, 0,
+  ])('never renews a bound session before a board read with limit %i', async (limit) => {
+    const renew = vi.fn(async () => undefined);
+    const board: DispatchRequest = {
+      ...request('query', 'ses-a'),
+      source: 'mcp',
+      domain: 'session',
+      operation: 'board',
+      params: { limit },
+    };
+    const result = await createClaimHeartbeat(renew)(board, async () => response(limit > 0));
+    expect(result.success).toBe(limit > 0);
+    expect(renew).not.toHaveBeenCalled();
+  });
+
+  it('isPureReadClaimOp matches only the query form', () => {
+    expect(isPureReadClaimOp({ gateway: 'query', domain: 'session', operation: 'job.list' })).toBe(
+      true,
+    );
+    expect(isPureReadClaimOp({ gateway: 'mutate', domain: 'session', operation: 'job.hold' })).toBe(
+      false,
+    );
+    expect(isPureReadClaimOp({ gateway: 'query', domain: 'tasks', operation: 'claim.show' })).toBe(
+      true,
+    );
+    expect(isPureReadClaimOp({ gateway: 'mutate', domain: 'tasks', operation: 'claim' })).toBe(
+      false,
+    );
+    expect(isPureReadClaimOp({ gateway: 'query', domain: 'tasks', operation: 'show' })).toBe(false);
   });
 });

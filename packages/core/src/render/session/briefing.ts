@@ -8,7 +8,7 @@
  * only when their backing data is non-empty so a quiet briefing stays quiet.
  *
  * Sections (in order):
- * 1. Last session — handoff note, completed/created tasks, decisions
+ * 1. Last session and project handoff across workstreams
  * 2. Current task
  * 3. Active blockers
  * 4. Next suggested
@@ -21,8 +21,21 @@
  * @task T10131
  */
 
+import type { ProjectHandoff, SessionContinuation } from '@cleocode/contracts';
 import { BOLD, DIM, NC, priorityColor, RED, statusColor, statusSymbol, YELLOW } from '../colors.js';
 
+/** Each structured-continuation list (T14959) with its label, in display order. */
+const CONTINUATION_LABELS: ReadonlyArray<readonly [keyof SessionContinuation, string]> = [
+  ['changedWork', 'Changed'],
+  ['nextActions', 'Next actions'],
+  ['blockers', 'Blockers'],
+  ['branches', 'Branches'],
+  ['worktrees', 'Worktrees'],
+  ['prHeads', 'PR heads'],
+  ['refs', 'Refs'],
+];
+
+/** Render the session briefing, or just suggested task IDs in quiet mode. */
 export function renderBriefing(data: Record<string, unknown>, quiet: boolean): string {
   if (quiet) {
     // Quiet mode: emit only IDs of next-suggested tasks (one per line).
@@ -68,9 +81,54 @@ export function renderBriefing(data: Record<string, unknown>, quiet: boolean): s
     } else {
       lines.push(`  ${DIM}Next action:${NC} ${DIM}(none set)${NC}`);
     }
+    // T14959: the structured continuation, one line per list it carries.
+    const continuation = handoff['continuation'] as Record<string, unknown> | null | undefined;
+    for (const [key, label] of CONTINUATION_LABELS) {
+      const items = continuation?.[key];
+      if (Array.isArray(items) && items.length > 0) {
+        lines.push(`  ${DIM}${label}:${NC} ${items.map(String).join('; ')}`);
+      }
+    }
     lines.push('');
   } else {
     lines.push(`${BOLD}Last Session${NC}  ${DIM}(none — fresh session)${NC}`);
+    lines.push('');
+  }
+
+  const project = data['projectHandoff'] as ProjectHandoff | undefined;
+  const fetch = data['_withheldFetch'] as Record<string, string> | undefined;
+  if (project?.workstreams?.length || project?.truncated || fetch?.['projectHandoff']) {
+    lines.push(`${BOLD}Project Handoff${NC}  ${DIM}(historical)${NC}`);
+    let snapshots = 0;
+    for (const row of project?.workstreams ?? []) {
+      if (
+        row.key?.startsWith('session:') &&
+        !row.lastTask &&
+        !row.note &&
+        !row.nextAction &&
+        !row.continuation &&
+        !row.tasksCompleted?.length
+      ) {
+        snapshots++;
+        continue;
+      }
+      const task = row.lastTask && row.key?.startsWith('session:') ? ` · ${row.lastTask}` : '';
+      const actor = row.agent ? ` · ${row.agent}` : '';
+      lines.push(`  ${row.key ?? row.sessionId}${task}${actor}${row.note ? ` — ${row.note}` : ''}`);
+      for (const blocker of row.continuation?.blockers ?? []) {
+        lines.push(`    ${YELLOW}Blocker${NC}  ${blocker}`);
+      }
+      const actions = new Set(row.continuation?.nextActions);
+      if (row.nextAction) actions.add(row.nextAction);
+      for (const action of actions) lines.push(`    Next  ${action}`);
+    }
+    if (snapshots) lines.push(`  ${DIM}Snapshots without recorded work  ${snapshots}${NC}`);
+    if (project?.truncated) {
+      lines.push(`  ${YELLOW}History truncated by the session window or workstream limit.${NC}`);
+    }
+    if (fetch?.['projectHandoff']) {
+      lines.push(`  More handoffs available through ${fetch['projectHandoff']}`);
+    }
     lines.push('');
   }
 

@@ -63,28 +63,11 @@ import type {
   DocsUpdateResult,
   LlmOutputMode,
 } from '@cleocode/contracts/operations/docs';
-import { LLM_OUTPUT_MODES } from '@cleocode/contracts/operations/docs';
-import { parseChangesetFrontmatter } from '@cleocode/core/changesets/parse-frontmatter';
 import { resolveInvokingCheckout } from '@cleocode/core/core-paths';
 import { readAuditLog, verifyAuditTrail, writeAuditEntry } from '@cleocode/core/docs/docs-audit';
-import { createDocsReadModel } from '@cleocode/core/docs/docs-read-model';
-import {
-  DOCS_UPDATE_LIFECYCLE_STATUS_LIST,
-  isLifecycleStatus,
-  docsUpdateMimeFromPath as mimeFromPath,
-  shellQuote,
-} from '@cleocode/core/docs/docs-update';
+import { createDocsReadModel, describeDocRefMiss } from '@cleocode/core/docs/docs-read-model';
 import { buildDocsFetchResult } from '@cleocode/core/docs/fetch-result';
-import { createAttachmentStoreDocsAccessor } from '@cleocode/core/docs/import/attachment-store-accessor';
-import { makeClassifierForScanRoot } from '@cleocode/core/docs/import/scanner';
 import { AUTO_TOKEN } from '@cleocode/core/docs/numbering';
-import {
-  captureDocumentProjection,
-  projectDocumentAttachment,
-} from '@cleocode/core/docs/projection';
-import { consumeReservedSlug, releaseReservedSlug } from '@cleocode/core/docs/slug-allocator';
-import { SUPERSEDE_NOT_FOUND_CODE, SUPERSEDE_SAME_SLUG_CODE } from '@cleocode/core/docs/supersede';
-import { validateDocBody } from '@cleocode/core/docs/validate-body';
 import { CleoError } from '@cleocode/core/errors';
 import type {
   AttachmentBackend,
@@ -95,6 +78,7 @@ import type {
   LocalFileAttachment,
   UrlAttachment,
 } from '@cleocode/core/internal';
+import { shellQuote } from '@cleocode/core/lib/shell-quote';
 import { generateProjectHash } from '@cleocode/core/nexus/hash';
 import { pushWarning } from '@cleocode/core/output';
 import { worktreeScope } from '@cleocode/core/paths.js';
@@ -176,9 +160,6 @@ const searchAllProjectDocs = lazyOperation(
 const searchDocs = lazyOperation(
   async () => (await import('@cleocode/core/docs/docs-ops')).searchDocs,
 );
-const supersedeDoc = lazyOperation(
-  async () => (await import('@cleocode/core/docs/supersede')).supersedeDoc,
-);
 const triageDocs = lazyOperation(
   async () => (await import('@cleocode/core/docs/triage')).triageDocs,
 );
@@ -202,9 +183,6 @@ async function sqliteForMigration(): Promise<typeof import('@cleocode/core/store
 }
 const syncFromGit = lazyOperation(
   async () => (await import('@cleocode/core/docs/docs-ops')).syncFromGit,
-);
-const updateDocBySlug = lazyOperation(
-  async () => (await import('@cleocode/core/docs/docs-update')).updateDocBySlug,
 );
 const writeChangesetEntry = lazyOperation(
   async () => (await import('@cleocode/core/changesets/writer')).writeChangesetEntry,
@@ -798,6 +776,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     }
     let mode: LlmOutputMode;
     if (params.mode !== undefined) {
+      const { LLM_OUTPUT_MODES } = await import('@cleocode/contracts/operations/docs');
       const raw = String(params.mode);
       if (!(LLM_OUTPUT_MODES as readonly string[]).includes(raw)) {
         return lafsError(
@@ -879,11 +858,16 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     }
 
     // T11050 — route fetch through the canonical DocsReadModel
+    // T14872 — one resolution for every fetch surface: registry slug, then
+    // attachment id / sha, then any slug `docs list` shows (manifest-only
+    // blobs included); a miss names the nearest slugs.
     const model = createDocsReadModel();
-    const doc = (await model.resolveLatest(ref)) ?? (await model.resolveByAttachmentId(ref));
-    if (!doc) {
-      return lafsError('E_NOT_FOUND', `Attachment not found: ${ref}`, 'fetch');
+    const resolved = await model.resolveRef(ref);
+    if (!resolved.ok) {
+      const miss = describeDocRefMiss(ref, resolved);
+      return lafsError('E_NOT_FOUND', miss.message, 'fetch', miss.fix, miss.details);
     }
+    const { doc } = resolved;
 
     // Fetch content through the read model
     const content = await model.fetchContent(doc);
@@ -1113,6 +1097,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
   // ── docs.add ───────────────────────────────────────────────────────────────
 
   add: async (params) => {
+    const startedAt = Date.now();
     const {
       ownerId,
       file: filePath,
@@ -1126,6 +1111,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       type: rawType,
       strict: strictMode,
       newBecause,
+      applySuggested,
     } = params;
     if (!ownerId) {
       return lafsError('E_INVALID_INPUT', 'ownerId is required', 'add');
@@ -1152,6 +1138,13 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       );
     }
 
+    const { captureDocumentProjection, projectDocumentAttachment } = await import(
+      '@cleocode/core/docs/projection'
+    );
+    const { consumeReservedSlug, releaseReservedSlug } = await import(
+      '@cleocode/core/docs/slug-allocator'
+    );
+    const { validateDocBody } = await import('@cleocode/core/docs/validate-body');
     const projectRoot = getProjectRoot();
     return worktreeScope.run(
       {
@@ -1164,6 +1157,8 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
           projectRoot,
           rawAttachedBy ?? 'cleo-docs-add',
           randomUUID(),
+          undefined,
+          startedAt,
         );
         try {
           // T10159 (Saga T9855 / Epic T10157) — resolve the literal `AUTO` token
@@ -1182,6 +1177,22 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 rawSlug: candidate,
               });
               candidate = allocated.resolvedSlug;
+            }
+            // T14929: --apply-suggested takes the naming rule's suggestion
+            // instead of refusing; every check below runs on the new slug.
+            if (applySuggested === true) {
+              const nameCheck = await docNameViolation(
+                candidate,
+                typeof rawType === 'string' ? rawType : undefined,
+              );
+              if (nameCheck !== null) {
+                pushWarning({
+                  // @sync-invariant none:input-shape the warning reports a slug swap the caller asked for; nothing is rejected
+                  code: 'W_DOC_SLUG_SUGGESTED',
+                  message: `slug "${candidate}" breaks the doc naming rule; using "${nameCheck.suggestion}" (--apply-suggested)`,
+                });
+                candidate = nameCheck.suggestion;
+              }
             }
             const check = validateSlug(candidate);
             if (!check.valid) {
@@ -1245,6 +1256,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             } catch {
               return lafsError('E_FILE_ERROR', `Cannot read file: ${absPath}`, 'add');
             }
+            const { parseChangesetFrontmatter } = await import(
+              '@cleocode/core/changesets/parse-frontmatter'
+            );
             const parsed = parseChangesetFrontmatter(bytes.toString('utf-8'));
             if (!parsed.ok) {
               // Map the discriminated parser failure to a single envelope code.
@@ -1445,8 +1459,37 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 'E_DOC_NAME_RULE', // @sync-invariant none:input-shape a slug that breaks the doc naming rule is refused before anything is written
                 await describeDocNameViolation(slug, nameCheck),
                 'add',
-                `cleo docs add ... --slug ${nameCheck.suggestion}`,
+                // T14929: the same add, runnable, with --apply-suggested (inline
+                // content is read back from stdin by `--content -`).
+                [
+                  'cleo docs add',
+                  shellQuote(String(ownerId)),
+                  filePath
+                    ? shellQuote(String(filePath))
+                    : url
+                      ? `--url ${shellQuote(String(url))}`
+                      : '--content -',
+                  ...(type !== undefined ? [`--type ${type}`] : []),
+                  `--slug ${shellQuote(slug)}`,
+                  '--apply-suggested',
+                ].join(' '),
                 { suggestion: nameCheck.suggestion, reasons: nameCheck.reasons },
+              );
+            }
+          }
+
+          // T15039 (D11272): a runbook belongs to a task, and a task has one
+          // runbook, updated in place: a second one is refused before any write.
+          if (type === 'runbook') {
+            const { runbookAddRefusal } = await import('@cleocode/core/docs/runbook');
+            const refusal = await runbookAddRefusal(projectRoot, String(ownerId));
+            if (refusal !== null) {
+              return lafsError(
+                'E_DOC_DUPLICATE', // @sync-invariant none:input-shape a second runbook for a task is refused before anything is written
+                refusal.message,
+                'add',
+                refusal.fix,
+                refusal.existing !== null ? { existing: refusal.existing } : undefined,
               );
             }
           }
@@ -1628,7 +1671,8 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
               }
             }
 
-            const mime = mimeFromPath(absPath);
+            const { docsUpdateMimeFromPath } = await import('@cleocode/core/docs/docs-update');
+            const mime = docsUpdateMimeFromPath(absPath);
             const attachment: Omit<LocalFileAttachment, 'sha256'> = {
               kind: 'local-file',
               path: absPath,
@@ -2091,6 +2135,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
   // ── docs.update (T10161 — E12.C4 / Saga T9855) ─────────────────────────────
 
   update: async (params) => {
+    const {
+      DOCS_UPDATE_LIFECYCLE_STATUS_LIST,
+      isLifecycleStatus,
+      docsUpdateMimeFromPath,
+      updateDocBySlug,
+    } = await import('@cleocode/core/docs/docs-update');
     const { slug: rawSlug, file: filePath, content: inlineContent, status: rawStatus } = params;
 
     if (typeof rawSlug !== 'string' || rawSlug.length === 0) {
@@ -2177,7 +2227,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         const updatedBytes = hasFile
           ? new Uint8Array(await readFile(resolve(filePath as string)))
           : new Uint8Array(Buffer.from(inlineContent as string, 'utf-8'));
-        const contentType = hasFile ? mimeFromPath(resolve(filePath as string)) : 'text/plain';
+        const contentType = hasFile
+          ? docsUpdateMimeFromPath(resolve(filePath as string))
+          : 'text/plain';
         const store = createAttachmentStore();
         const rows = await store.listAllInProject(projectRoot);
         const ownerIds = Array.from(
@@ -2342,6 +2394,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       return lafsError('E_INVALID_INPUT', '<newSlug> is required', 'supersede');
     }
 
+    const { supersedeDoc, SUPERSEDE_NOT_FOUND_CODE, SUPERSEDE_SAME_SLUG_CODE } = await import(
+      '@cleocode/core/docs/supersede'
+    );
     try {
       const result = await supersedeDoc(getProjectRoot(), {
         oldSlug,
@@ -2710,6 +2765,10 @@ async function dispatchDocsLegacyMutate(
       return syncResult;
     }
     case 'import': {
+      const { createAttachmentStoreDocsAccessor } = await import(
+        '@cleocode/core/docs/import/attachment-store-accessor'
+      );
+      const { makeClassifierForScanRoot } = await import('@cleocode/core/docs/import/scanner');
       const scanRoot = String(params['scanRoot']);
       const accessor = createAttachmentStoreDocsAccessor(projectRoot);
       try {

@@ -17,12 +17,15 @@ import {
   MergeTrainApiError,
   type MergeTrainDeps,
   type MergeTrainGitHub,
+  normalizeReviewerName,
   parseMergeAfter,
+  parseNamedReviewers,
   rerunSafeConcurrency,
   runMergeTrain,
   type TrainJob,
   type TrainPr,
   type TrainRun,
+  unparseableReviewerLines,
 } from '../merge-train.js';
 
 const sha = (c: string): string => c.repeat(40);
@@ -126,6 +129,14 @@ let gaps: Map<number, string[]>;
 let reviewedHead: Map<number, string>;
 let closures: Map<number, Partial<MergeSweepResult['prs'][number]>>;
 let swept: number[];
+/** Agent ids holding a met verdict, by PR head sha (T14806). */
+let metOnHead: Map<string, string[]>;
+/** Reviewers stored per PR number (T14806 durable store). */
+let stored: Map<number, string[]>;
+/** Withdrawn reviewers per PR number. */
+let withdrawn: Map<number, string[]>;
+/** Reviewer keys of the task's authors (T14806 review). */
+let authors: string[];
 
 function deps(): MergeTrainDeps {
   return {
@@ -138,6 +149,21 @@ function deps(): MergeTrainDeps {
         met: l.acs,
         gaps: (gaps.get(pr) ?? []).map((reason) => ({ ac: 'AC1', kind: 'stale' as const, reason })),
       }));
+    },
+    async storedReviewers(_r, pr) {
+      return stored.get(pr) ?? [];
+    },
+    async withdrawnReviewers(_r, pr) {
+      return withdrawn.get(pr) ?? [];
+    },
+    async storeReviewers(_r, pr, _tasks, names) {
+      stored.set(pr, [...new Set([...(stored.get(pr) ?? []), ...names])]);
+    },
+    async authorAgents() {
+      return authors;
+    },
+    async reviewersWithMetVerdict(_r, _pr, _tasks, head) {
+      return metOnHead.get(head) ?? [];
     },
     async closureDryRun(_r, pr) {
       const outcomes: MergeTaskOutcome[] = [{ taskId: 'T1', acs: ['AC1'], action: 'closed' }];
@@ -197,9 +223,51 @@ beforeEach(() => {
   reviewedHead = new Map();
   closures = new Map();
   swept = [];
+  metOnHead = new Map();
+  stored = new Map();
+  withdrawn = new Map();
+  authors = [];
 });
 
 describe('dry run (AC1)', () => {
+  it('bounds overlapping reads and keeps retries and decisions on their sorted heads', async () => {
+    mainGreen();
+    for (const n of [14, 11, 13, 10, 12]) {
+      const head = sha((n + 1).toString(16));
+      pr(n, head);
+      github.addRun(n, head, [{ name: 'CI' }]);
+    }
+    const d = deps();
+    const check = d.reviewCheck;
+    let active = 0;
+    let peak = 0;
+    const finished: number[] = [];
+    d.reviewCheck = async (r, n, lines, opts) => {
+      peak = Math.max(peak, ++active);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (n === 10) await new Promise<void>((resolve) => setImmediate(resolve));
+      active--;
+      finished.push(n);
+      if (n === 11) throw new MergeTrainApiError('review unavailable');
+      return check(r, n, lines, opts);
+    };
+    const result = await runMergeTrain(root, {}, d);
+    expect(peak).toBe(3);
+    expect(finished.indexOf(11)).toBeLessThan(finished.indexOf(10));
+    expect(
+      result.decisions.map(({ prNumber, headSha, action }) => [prNumber, headSha, action]),
+    ).toEqual([
+      [10, sha('b'), 'merge'],
+      [11, sha('c'), 'retry'],
+      [12, sha('d'), 'merge'],
+      [13, sha('e'), 'merge'],
+      [14, sha('f'), 'merge'],
+    ]);
+    expect(result.decisions[1]?.reason).toContain('review unavailable');
+    expect(github.merges).toEqual([]);
+    expect(github.reruns).toEqual([]);
+  });
+
   it('prints merge or skip with a reason for each open PR, and changes nothing', async () => {
     mainGreen();
     pr(10, sha('b'));
@@ -221,6 +289,31 @@ describe('dry run (AC1)', () => {
 });
 
 describe('execute (AC2, rule 1)', () => {
+  it('stops before checking the next PR if the lock is lost during a merge', async () => {
+    mainGreen();
+    pr(11, sha('c'));
+    pr(10, sha('b'));
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    github.addRun(11, sha('c'), [{ name: 'CI' }]);
+    const d = deps();
+    const check = d.reviewCheck;
+    const checked: number[] = [];
+    d.reviewCheck = async (r, n, lines, opts) => {
+      checked.push(n);
+      return check(r, n, lines, opts);
+    };
+    const merge = github.merge.bind(github);
+    github.merge = async (n, head) => {
+      const merged = await merge(n, head);
+      writeFileSync(join(root, '.cleo', 'merge-train.lock'), 'someone-else');
+      return merged;
+    };
+    const result = await runMergeTrain(root, { execute: true }, d);
+    expect(result.stopped).toContain('lost the merge-train lock before PR #11');
+    expect(checked).toEqual([10]);
+    expect(github.merges).toEqual([{ pr: 10, head: sha('b') }]);
+  });
+
   it('merges only a PR green on its head and reviewed, pinned to that head', async () => {
     mainGreen();
     pr(10, sha('b'));
@@ -586,5 +679,243 @@ describe('no silent death (rule 9)', () => {
     expect(
       JSON.parse(readFileSync(join(root, '.cleo', 'merge-train-state.json'), 'utf-8')).running,
     ).toBeUndefined();
+  });
+});
+
+describe('a named reviewer holds the merge (rule 10, T14806)', () => {
+  beforeEach(() => mainGreen());
+
+  it('parses Reviewer: lines into normalised names', () => {
+    expect(parseNamedReviewers('Closes: T1 AC1\nReviewer: Axiom Dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('- reviewers: @EscapePlan-Dev, axiom_dev and Vida Dev')).toEqual([
+      'escapeplan-dev',
+      'axiom-dev',
+      'vida-dev',
+    ]);
+    expect(parseNamedReviewers('Closes: T1 AC1\nThe reviewer: is nice')).toEqual([]);
+    expect(parseNamedReviewers('Reviewer:   ')).toEqual([]);
+    expect(normalizeReviewerName(' Axiom Dev ')).toBe('axiom-dev');
+  });
+
+  it('with no named reviewer a non-author verdict still releases the merge', async () => {
+    pr(10, sha('b'));
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    expect((await decision(10, true))?.action).toBe('merged');
+  });
+
+  it('waits while the named reviewer has no verdict, even when another agent has a met verdict', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    metOnHead.set(sha('b'), ['escapeplan-dev']);
+    const d = await decision(10, true);
+    expect(d?.action).toBe('skip');
+    expect(d?.reason).toContain('waiting for named reviewer axiom-dev');
+    expect(github.merges).toEqual([]);
+  });
+
+  it('merges once the named reviewer has a met verdict on the current head', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: Axiom Dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    metOnHead.set(sha('b'), ['axiom-dev']);
+    const d = await decision(10, true);
+    expect(d?.action).toBe('merged');
+    expect(github.merges).toEqual([{ pr: 10, head: sha('b') }]);
+  });
+
+  it('a met verdict on an old head does not count after a push', async () => {
+    pr(10, sha('c'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('c'), [{ name: 'CI' }]);
+    metOnHead.set(sha('b'), ['axiom-dev']);
+    const d = await decision(10, true);
+    expect(d?.action).toBe('skip');
+    expect(d?.reason).toContain('no met verdict from them on head ccccccccc');
+  });
+
+  it('every named reviewer is needed', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev, escapeplan-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    metOnHead.set(sha('b'), ['axiom-dev']);
+    expect((await decision(10))?.reason).toContain('waiting for named reviewer escapeplan-dev');
+    metOnHead.set(sha('b'), ['axiom-dev', 'escapeplan-dev']);
+    expect((await decision(10))?.action).toBe('merge');
+  });
+
+  it('holds a PR that names a reviewer when verdicts cannot be read', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    const d = deps();
+    delete d.reviewersWithMetVerdict;
+    const r = await runMergeTrain(root, { execute: true }, d);
+    expect(r.decisions[0]?.action).toBe('skip');
+    expect(github.merges).toEqual([]);
+  });
+
+  it('reads the reviewer from headings, bold, backticks, no-break spaces and quotes (T14806)', () => {
+    const nb = '\u00a0';
+    expect(parseNamedReviewers('## Reviewer: axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('**Reviewer:** axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('- **Reviewer**: `axiom-dev`')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('> Reviewer:' + nb + 'Axiom' + nb + 'Dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer' + nb + ': axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('### Reviewer\n\naxiom-dev\n\n### Next')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('### Reviewer\n### Next')).toEqual([]);
+  });
+
+  it('drops a trailing note after the name instead of holding the PR forever (T14806)', () => {
+    expect(parseNamedReviewers('Reviewer: axiom-dev (SQL changes only)')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer: axiom-dev - after CI is green')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer: Axiom Dev. Please look at the lock.')).toEqual([
+      'axiom-dev',
+    ]);
+    expect(parseNamedReviewers('Reviewer: axiom-dev, escapeplan-dev (second look)')).toEqual([
+      'axiom-dev',
+      'escapeplan-dev',
+    ]);
+  });
+
+  it('editing or deleting the Reviewer: line cannot release the gate once it was stored', async () => {
+    const p = pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    // the first execute run stores the body-named reviewer, and holds the PR
+    expect((await decision(10, true))?.action).toBe('skip');
+    expect(stored.get(10)).toEqual(['axiom-dev']);
+    // the author blanks the line, or renames it: the stored name still holds
+    p.body = 'Closes: T1 AC1';
+    expect((await decision(10, true))?.reason).toContain('waiting for named reviewer axiom-dev');
+    p.body = 'Closes: T1 AC1\nReviewer: someone-else';
+    expect((await decision(10))?.reason).toContain('axiom-dev');
+    // the named reviewer's verdict on the head releases it
+    metOnHead.set(sha('b'), ['axiom-dev', 'someone-else']);
+    expect((await decision(10))?.action).toBe('merge');
+  });
+
+  it('a dry run stores nothing; a stored reviewer holds a PR whose body names nobody', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    await decision(10);
+    expect(stored.get(10)).toBeUndefined();
+    pr(11, sha('c'));
+    github.addRun(11, sha('c'), [{ name: 'CI' }]);
+    stored.set(11, ['escapeplan-dev']);
+    expect((await decision(11))?.reason).toContain('waiting for named reviewer escapeplan-dev');
+  });
+
+  it('reads a backticked line, an HTML comment, a checklist item, a table row and a fullwidth colon (T14806 review)', () => {
+    const bt = String.fromCharCode(96);
+    expect(parseNamedReviewers(bt + 'Reviewer: axiom-dev' + bt)).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('<!-- Reviewer: axiom-dev -->')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('- [ ] Reviewer: axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('- [x] Reviewer: axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('| Field | Value |\n|---|---|\n| Reviewer | axiom-dev |')).toEqual([
+      'axiom-dev',
+    ]);
+    expect(parseNamedReviewers('Reviewer\uff1a axiom-dev')).toEqual(['axiom-dev']);
+  });
+
+  it('AxiomDev with no separator is the same reviewer as axiom-dev', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: AxiomDev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    expect((await decision(10))?.reason).toContain('waiting for named reviewer axiomdev');
+    metOnHead.set(sha('b'), ['axiom-dev']);
+    expect((await decision(10))?.action).toBe('merge');
+  });
+
+  it('stores a body-named reviewer before the draft and CI early returns (T14806 review)', async () => {
+    const p = pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    p.isDraft = true;
+    expect((await decision(10, true))?.reason).toBe('draft');
+    expect(stored.get(10)).toEqual(['axiom-dev']);
+    // CI pending also returns early; a different PR is stored on first sight too
+    pr(11, sha('c'), { body: 'Closes: T1 AC1\nReviewer: escapeplan-dev' });
+    await decision(11, true);
+    expect(stored.get(11)).toEqual(['escapeplan-dev']);
+  });
+
+  it('holds on a line that looks like a Reviewer line but does not parse (T14806 review)', async () => {
+    const bad = ['| Reviewer: axiom-dev | extra |', 'Reviewer = axiom-dev', 'Reviewer: '];
+    for (const line of bad) {
+      expect(unparseableReviewerLines(`Closes: T1 AC1\n${line}`), line).toEqual([line.trim()]);
+      pr(10, sha('b'), { body: `Closes: T1 AC1\n${line}` });
+      expect((await decision(10))?.reason, line).toContain('unparseable reviewer line');
+    }
+    // lines that parse, and prose that only mentions a reviewer, are not held
+    for (const line of [
+      'Reviewer: axiom-dev',
+      '| Reviewer | axiom-dev |',
+      '### Reviewer: axiom-dev',
+      'The reviewer will check this later',
+    ])
+      expect(unparseableReviewerLines(`Closes: T1 AC1\n${line}`), line).toEqual([]);
+  });
+
+  it('reads an HTML-escaped colon as a colon', () => {
+    expect(parseNamedReviewers('Reviewer&#58; axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer&#x3a; axiom-dev')).toEqual(['axiom-dev']);
+    expect(parseNamedReviewers('Reviewer&colon; axiom-dev')).toEqual(['axiom-dev']);
+    expect(unparseableReviewerLines('Reviewer&#58; axiom-dev')).toEqual([]);
+  });
+
+  it('refuses a named reviewer who is an author of the change (self-review)', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: Cleo Dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    authors = ['cleodev'];
+    metOnHead.set(sha('b'), ['cleo-dev']);
+    expect((await decision(10))?.reason).toContain('is an author of this change');
+    authors = ['someoneelse'];
+    expect((await decision(10))?.action).toBe('merge');
+  });
+
+  it('a --withdraw wins over the body line, which never re-adds the name', async () => {
+    pr(10, sha('b'), { body: 'Closes: T1 AC1\nReviewer: axiom-dev' });
+    github.addRun(10, sha('b'), [{ name: 'CI' }]);
+    withdrawn.set(10, ['axiom-dev']);
+    expect((await decision(10, true))?.action).toBe('merged');
+    expect(stored.get(10)).toBeUndefined();
+  });
+});
+
+describe('main judged on push checks (Axiom bug: main red when green)', () => {
+  const OLD = sha('1');
+  const NEW = sha('2');
+
+  it('a main push run whose PR-only required job is skipped is green, judged by the push checks', async () => {
+    github.addRun(
+      1,
+      MAIN,
+      [
+        { name: 'PR checks', conclusion: 'skipped' },
+        { name: 'Main full suite', conclusion: 'success' },
+      ],
+      { event: 'push' },
+    );
+    const d = deps();
+    d.requiredChecks = async (_r, event) =>
+      event === 'push' ? ['Main full suite'] : ['PR checks'];
+    const r = await runMergeTrain(root, {}, d);
+    expect(r.main?.state).toBe('green');
+    expect(r.main?.sha).toBe(MAIN);
+  });
+
+  it('a skipped required job on main is not applicable, even when it is in the judged list', async () => {
+    github.addRun(
+      1,
+      MAIN,
+      [
+        { name: 'CI', conclusion: 'skipped' },
+        { name: 'Other', conclusion: 'success' },
+      ],
+      { event: 'push' },
+    );
+    const r = await runMergeTrain(root, {}, deps());
+    expect(r.main?.state).toBe('green');
+  });
+
+  it('newer unfinished main runs are pending and name their commit, not an older completed one', async () => {
+    github.addRun(1, OLD, [{ name: 'CI', conclusion: 'failure' }], { event: 'push' });
+    github.addRun(2, NEW, [{ name: 'CI' }], { event: 'push', status: 'in_progress' });
+    const r = await runMergeTrain(root, {}, deps());
+    expect(r.main?.state).toBe('unknown');
+    expect(r.main?.sha).toBe(NEW);
+    expect(r.main?.reason).toContain('pending');
   });
 });

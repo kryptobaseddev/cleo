@@ -12,7 +12,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-db.js';
 import {
@@ -175,6 +175,27 @@ describe('the open-time identity fill with capture on', () => {
     const seen = maxSeq(again);
     const third = await open();
     expect(maxSeq(third)).toBe(seen);
+  });
+});
+
+describe('a steady store reopens without trigger DDL (T15073)', () => {
+  it('a second open of an unchanged capture store creates and drops no trigger', async () => {
+    await captureStoreWithTask();
+    const db = await open(); // settles anything the first open after capture-on still had to do
+    const schemaVersion = (d: DatabaseSync) =>
+      (d.prepare('PRAGMA main.schema_version').get() as { schema_version: number }).schema_version;
+    const before = schemaVersion(db);
+    const exec = vi.spyOn(DatabaseSync.prototype, 'exec');
+    try {
+      const again = await open();
+      const ddl = exec.mock.calls
+        .map(([sql]) => String(sql))
+        .filter((sql) => /\b(CREATE|DROP)\s+TRIGGER\b/i.test(sql));
+      expect(ddl).toEqual([]);
+      expect(schemaVersion(again)).toBe(before);
+    } finally {
+      exec.mockRestore();
+    }
   });
 });
 

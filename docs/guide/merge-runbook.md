@@ -60,6 +60,49 @@ is a personal-account repository, where GraphQL `repository.mergeQueue` is
    break-glass step (log it in `.cleo/audit/force-bypass.jsonl` with PR,
    reason, operator and time).
 
+## Which checks run on each event
+
+For code changes, `ci.yml` uses `scripts/ci-platform-matrix.mjs` to select
+Node versions separately for `Type Check` and `Unit Tests`. The CI floor is
+Node 24.16.0. Each Linux version runs eight shards.
+
+| Event | Type Check | Linux unit tests | macOS unit tests in the same workflow |
+|---|---|---|---|
+| Ready `pull_request` to `main` | Floor | Floor, affected projects with a full-suite fallback | Four floor shards for the `macos` label or a Darwin-specific change |
+| `push` to `main` | Floor and 26 | Floor, full suite | None |
+| `merge_group` (if enabled) | Floor and 26 | Floor and 26, full suite | Eight floor shards |
+| Nightly `schedule` (07:17 UTC) or full `workflow_dispatch` | Floor and 26 | Floor and 26, full suite | None |
+| Release preflight in `release-prepare.yml` | Node 24 | Node 26 always, plus Node 24 unless reused | None |
+
+For older runs, look for the `test-nodes` output in `release-prepare.yml`
+(T15792). On revisions without it, main pushes also ran Node 26 unit tests
+and release preflight ran only the Node 24 shards unless it reused them.
+
+Draft PRs skip the heavy CI jobs until marked ready. Path filters can skip
+code checks, and a version-only bump can skip unit tests. Nightly CI forces
+the full Linux run. `Build` and `Build & Verify` use the same OS selection as
+`Unit Tests` in `ci.yml`. CI adds the `macos` label and runs the macOS jobs
+immediately for a Darwin-specific change. After adding the label manually,
+rerun CI or push a commit.
+
+**Release Readiness** runs separately in `release-readiness.yml` on
+`pull_request` and `merge_group` targeting `main`. It builds on Ubuntu and
+runs `cleo doctor release-readiness`. The required `CI` check includes
+`Changeset Lint` independently. A push to `main` or a release dispatch does
+not trigger Release Readiness.
+
+**macOS on main.** `macos-main.yml` builds and runs eight unit shards every
+six hours at 01:41, 07:41, 13:41 and 19:41 UTC. A push does not start this
+workflow. To check between runs, use `gh workflow run macos-main.yml --ref main`.
+A failure on `main` opens or updates the `macos-regression` issue. Neither PR
+merges nor release preparation wait for this scheduled check.
+
+**macOS at release.** After opening the bump PR, `release-prepare.yml`
+dispatches `worktree-napi-prebuild.yml` on the release branch alongside CI.
+A cache miss builds the native addon for Darwin ARM64 on macOS. Before
+tagging, run `node scripts/release-mac-smoke.mjs` on the owner's Mac to
+check the release commit against copies of real stores.
+
 ## How a merged PR closes its tasks (merge sweep, T14101)
 
 - On merge, `merge-close.yml` runs `cleo done --from-merge <pr> --receipt
@@ -106,8 +149,8 @@ protection is satisfied without human intervention.
 
 One subtlety worth keeping in mind if you edit `ci.yml`: `dorny/paths-filter`
 infers its comparison point from the event (base branch for `pull_request`,
-previous commit for `push`). A `workflow_dispatch` run has neither, so the filter
-is given an explicit `base` of the default branch for that event only. Without it
+previous commit for `push`). For `workflow_dispatch` and `merge_group`, the
+filter uses the default branch as its explicit `base`. Without it
 every path filter reports `false`, every job skips, and the aggregate `CI` job
 passes **vacuously** — a green check that tested nothing.
 
@@ -207,21 +250,23 @@ files alone (`retargetPreflightSkips`). The workflow re-verifies the reused run
 Two mechanisms keep the release off the slow path when nothing new would be
 learned. Both are recorded where an operator can see them.
 
-- **Preflight test skips.** `cleo release open` checks main's HEAD SHA with
-  `gh` (each call bounded to 15s). If the `ci.yml` push run for that exact SHA
-  is green AND its Linux `Unit Tests` shards all ran and succeeded (a green
-  docs-only push skips them, and does not qualify) it dispatches
-  `release-prepare` with `skip-tests=true`. `release-prepare` runs no macOS
-  shards at all (T14104): macOS is validated on main by `macos-main.yml`
-  (every push, nightly, on demand; a failure files a `macos-regression`
-  issue) and on the owner's Mac by `node scripts/release-mac-smoke.mjs`
-  before the tag. The SHA goes along as `verified-sha`, and the
-  workflow ignores every skip if it checked out a different commit, or if
-  `verified-sha` is empty (a skip must name the commit it was verified on). The
-  decision and its reason are in the "Preflight test decision" block of the
-  run summary and in `cleo release open`'s result (`preflight`). Any `gh`
-  error or unfinished run means the tests run. To force the full preflight,
-  dispatch `release-prepare.yml` manually without the skip inputs.
+- **Preflight test skips.** `skip-tests=true` reuses only the Linux Node 24
+  shards. Release preflight still runs all eight Node 26 shards, lint,
+  typecheck and build. A green `Type Check (Node 26)` on a main push
+  provides no unit test results for Node 26.
+
+  `cleo release open` looks for a successful `ci.yml` push to `main` where
+  every Linux `Unit Tests` shard ran and passed. A green docs-only run with
+  skipped shards cannot supply that evidence. An earlier tested commit
+  qualifies only across release-plan changes. The workflow checks that
+  `verified-sha` matches the checkout and rechecks `reused-ci-run`, including
+  any plan-only diff. If verification fails, all preflight shards run.
+  To force them, dispatch `release-prepare.yml` without the skip inputs.
+
+  Check `preflight` in the `cleo release open` result for the requested skip.
+  The **Preflight test decision** in the run summary and **Preflight evidence**
+  in the bump-PR body list the Node versions tested and link the reused main run,
+  if any.
 - **Native binary reuse.** cant-napi (8 triples + WASI) and worktree-napi
   (4 triples) are stamped with a native SOURCE hash
   (`node scripts/native-source-hash.mjs cant|worktree`) instead of the commit
@@ -234,11 +279,12 @@ learned. Both are recorded where an operator can see them.
 
 ## Flaky tests: re-run once, file, quarantine (T13145)
 
-Each unit shard runs vitest through `scripts/ci-flaky-quarantine.mjs`:
+Each `ci.yml` unit shard runs vitest through `scripts/ci-flaky-quarantine.mjs`.
+Release preflight runs vitest directly.
 
 - When a test fails, its file is re-run once, without `--shard`. If it passes on the re-run, it is a
   **flake**: CI stays green, and the test is listed in the run summary and in the shard's
-  `flaky-report-<os>-<shard>` artifact.
+  `flaky-report-<os>-<node>-<shard>` artifact.
 - A test that fails twice blocks. Three other cases block without a re-run:
   - more than 10 files fail (a broad failure, not a flake);
   - vitest reports an error outside any test (an `Unhandled Errors` section or an `Errors` summary
@@ -318,9 +364,13 @@ installed CLIs show the stronger HOTFIX notice once it is `latest` (see
 
 ### `cleo/merge-close` is red on a green PR
 
-Read its description: a missing, unmet or stale verdict, an unknown task or
-criterion, or a malformed line. Fix the body (`gh pr edit <pr> --body-file
-...`) or get a verdict on the current head, then re-check with
+Red (`failure`) is a real refusal: an unmet verdict, a verdict by the task's
+own author, an unknown task or criterion, an unbound criterion, a `Closes:`
+line on an epic or closed task, or a malformed line. A criterion or named
+reviewer still waiting for a verdict on the current head (none yet, or only on
+an older head or an edited criterion) is `pending`, never red, so a merge
+watcher may treat red as red (T15041). Fix the body (`gh pr edit <pr>
+--body-file ...`) or get a verdict on the current head, then re-check with
 `cleo done --from-merge <pr> --dry-run`. After a push, verdicts must be
 recorded again on the new head.
 

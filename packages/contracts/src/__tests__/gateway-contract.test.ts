@@ -134,6 +134,7 @@ describe('gateway contract — field-shape snapshot (drift guard)', () => {
         "domain",
         "executionSessionId",
         "gateway",
+        "idempotencyKey",
         "operation",
         "originSessionId",
         "params",
@@ -173,6 +174,7 @@ describe('gateway-contract v1.0 FREEZE', () => {
   });
 
   it('error fields are frozen', () => {
+    // T14867 added `retryable` (optional, additive: no version bump).
     expect(Object.keys(dispatchErrorSchema.shape).sort()).toMatchInlineSnapshot(`
       [
         "alternatives",
@@ -182,8 +184,18 @@ describe('gateway-contract v1.0 FREEZE', () => {
         "fix",
         "message",
         "problemDetails",
+        "retryable",
       ]
     `);
+  });
+
+  it('accepts the recovery block on an error: retryable and a null fix (T14867)', () => {
+    const base = { code: 'E_NOT_FOUND', message: 'Task T1 not found' };
+    expect(dispatchErrorSchema.safeParse({ ...base, retryable: false, fix: null }).success).toBe(
+      true,
+    );
+    expect(dispatchErrorSchema.safeParse({ ...base, fix: 'cleo find T1' }).success).toBe(true);
+    expect(dispatchErrorSchema.safeParse({ ...base, retryable: 'no' }).success).toBe(false);
   });
 
   it('response meta fields are frozen (catchall preserves extensibility)', () => {

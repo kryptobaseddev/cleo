@@ -128,6 +128,21 @@ export const RETIRED_FLAG_GUIDANCE: ReadonlyMap<string, ReadonlyMap<string, stri
   ],
 ]);
 
+/**
+ * The exact next command for a retired flag (T14867): for `complete --force`
+ * (and `done`), `cleo done <id> --plan`, the read-only step that names the
+ * evidence each gate needs. `undefined` when the invocation names no task.
+ */
+function retiredFlagFix(
+  command: string,
+  invocation: FlagInvocation | undefined,
+): string | undefined {
+  const key = RETIRED_FLAG_ALIASES.get(command) ?? command;
+  if (key !== 'complete') return undefined;
+  const taskId = invocation?.argv.find((token) => /^T\d+$/.test(token));
+  return taskId !== undefined ? `cleo done ${taskId} --plan` : undefined;
+}
+
 /** `complete`'s alias shares its retired-flag guidance. */
 const RETIRED_FLAG_ALIASES: ReadonlyMap<string, string> = new Map([['done', 'complete']]);
 
@@ -256,7 +271,12 @@ export class UnknownFlagError extends Error {
   readonly suggestions: readonly string[];
   /** The full list of known flags accepted by the command (long form + short). */
   readonly knownFlags: readonly string[];
-  /** Suggested fix string for {@link CliErrorDetails.fix}. */
+  /**
+   * Suggested fix for {@link CliErrorDetails.fix}: the caller's own command
+   * with the unknown flag replaced by the closest valid one (e.g.
+   * `cleo find --type task` for `cleo find --typ task`), or
+   * `cleo <command> --help` when no flag is close (T14867).
+   */
   readonly fix: string;
   /** Set when the flag was REMOVED rather than mistyped. @task T12139 */
   readonly retiredGuidance?: string;
@@ -277,9 +297,18 @@ export class UnknownFlagError extends Error {
      * @task T12139
      */
     retiredGuidance?: string;
+    /**
+     * The full invocation after `cleo` and the index of the unknown token in
+     * it, so the fix can be the caller's command rewritten (T14867).
+     */
+    invocation?: FlagInvocation;
   }) {
     const suggestionPart =
-      input.suggestions.length > 0 ? ` Did you mean: ${input.suggestions.join(', ')}?` : '';
+      input.retiredGuidance !== undefined
+        ? ` ${input.retiredGuidance}`
+        : input.suggestions.length > 0
+          ? ` Did you mean: ${input.suggestions.join(', ')}?`
+          : '';
     super(
       `${E_UNKNOWN_FLAG}: unknown flag '${input.flag}' for '${input.command}'.${suggestionPart}`,
     );
@@ -289,13 +318,63 @@ export class UnknownFlagError extends Error {
     this.suggestions = input.suggestions;
     this.knownFlags = input.knownFlags;
     this.retiredGuidance = input.retiredGuidance;
-    this.fix = input.retiredGuidance
-      ? input.retiredGuidance
-      : input.suggestions.length > 0
-        ? `Try one of: ${input.suggestions.join(', ')}. ` +
-          `Run \`cleo ${input.command} --help\` for the full flag list.`
-        : `Run \`cleo ${input.command} --help\` for the full flag list.`;
+    // T14867: a retired flag's fix is the exact next command, not prose (the
+    // guidance is in the message); otherwise the caller's command rewritten.
+    this.fix =
+      (input.retiredGuidance !== undefined
+        ? retiredFlagFix(input.command, input.invocation)
+        : rewriteInvocation(input.invocation, input.flag, input.suggestions[0])) ??
+      `cleo ${input.command} --help`;
   }
+}
+
+/**
+ * Where an unknown flag sits in the caller's command: every argv token after
+ * `cleo` (command words included) and the offending token's index.
+ *
+ * @task T14867
+ */
+export interface FlagInvocation {
+  /** Every token after `cleo`, command words included. */
+  readonly argv: readonly string[];
+  /** Index in {@link FlagInvocation.argv} of the token holding the unknown flag. */
+  readonly index: number;
+}
+
+/** Tokens a POSIX shell reads literally; anything else is single-quoted. */
+const SHELL_SAFE_TOKEN = /^[A-Za-z0-9_@%+=:,./-]+$/;
+
+/** Quote one argv token so the rebuilt command runs as the caller's did. */
+function shellQuote(token: string): string {
+  if (SHELL_SAFE_TOKEN.test(token)) return token;
+  return `'${token.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * The caller's command with the unknown flag replaced by `suggestion`, or
+ * `undefined` when it cannot be rewritten exactly (no suggestion, no
+ * invocation, or a combined / value-attached short-flag token).
+ *
+ * @task T14867
+ */
+function rewriteInvocation(
+  invocation: FlagInvocation | undefined,
+  flag: string,
+  suggestion: string | undefined,
+): string | undefined {
+  if (!invocation || !suggestion) return undefined;
+  const token = invocation.argv[invocation.index];
+  if (token === undefined) return undefined;
+  let replaced: string;
+  if (token.startsWith('--') && (token === flag || token.startsWith(`${flag}=`))) {
+    replaced = `${suggestion}${token.slice(flag.length)}`;
+  } else if (token === flag) {
+    replaced = suggestion;
+  } else {
+    return undefined;
+  }
+  const argv = invocation.argv.map((t, i) => (i === invocation.index ? replaced : t));
+  return `cleo ${argv.map(shellQuote).join(' ')}`;
 }
 
 /**
@@ -385,6 +464,9 @@ function collectSuggestionCandidates(schema: Record<string, ArgDef>): string[] {
  * @param schema  - The command's `args:` schema (e.g. `addCommand.args`).
  * @param commandName - Human-readable command label for the error message
  *   (e.g. `'docs add'`).
+ * @param invocation - The full argv after `cleo` and the offset of `rawArgs[0]`
+ *   in it, when `rawArgs` is a slice; the unknown-flag fix rewrites this whole
+ *   command (default: `<commandName> <rawArgs>`, T14867).
  *
  * @throws {UnknownFlagError} when an unknown flag is found.
  *
@@ -404,8 +486,15 @@ export function assertKnownFlags(
   rawArgs: readonly string[] | undefined,
   schema: CittyArgsSchema,
   commandName: string,
+  invocation?: { readonly argv: readonly string[]; readonly offset: number },
 ): void {
   if (!rawArgs || rawArgs.length === 0) return;
+  // T14867: the fix rewrites the caller's whole command. By default the
+  // command is `<commandName> <rawArgs>`; a caller validating a slice of a
+  // longer argv passes the full argv and the slice's offset in it.
+  const argv = invocation?.argv ?? [...commandName.split(' '), ...rawArgs];
+  const offset = invocation?.offset ?? argv.length - rawArgs.length;
+  const at = (i: number): FlagInvocation => ({ argv, index: offset + i });
   if (schema === undefined) return;
 
   // Narrow the Resolvable<ArgsDef> shape to its plain-record form.
@@ -460,6 +549,7 @@ export function assertKnownFlags(
           command: commandName,
           suggestions: didYouMean(flagName, candidates, 3),
           knownFlags: [...known].sort(),
+          invocation: at(i),
         });
       }
     } else {
@@ -478,6 +568,7 @@ export function assertKnownFlags(
           command: commandName,
           suggestions: didYouMean(first, candidates, 3),
           knownFlags: [...known].sort(),
+          invocation: at(i),
         });
       }
       // If multi-letter combined form, check the remaining short flags.
@@ -496,6 +587,7 @@ export function assertKnownFlags(
                 command: commandName,
                 suggestions: didYouMean(short, candidates, 3),
                 knownFlags: [...known].sort(),
+                invocation: at(i),
               });
             }
           }
@@ -587,4 +679,182 @@ function isBooleanAlias(schema: Record<string, ArgDef>, letter: string | undefin
     if (Array.isArray(alias) && alias.includes(letter)) return true;
   }
   return false;
+}
+
+/**
+ * Stable LAFS error code emitted when a command that takes no positional
+ * argument is given one (T15764).
+ *
+ * @task T15764
+ */
+export const E_UNEXPECTED_ARGUMENT = 'E_UNEXPECTED_ARGUMENT' as const;
+
+/**
+ * The positional `index.ts` appends for `--describe`, so citty's required
+ * positional check passes; the command short-circuits before reading it.
+ *
+ * @task T15764
+ */
+export const DESCRIBE_SENTINEL = '__cleo_describe__';
+
+/**
+ * What a command that takes no positional argument offers instead when it is
+ * given one (T15764).
+ *
+ * @task T15764
+ */
+export interface NoPositionalGuidance {
+  /**
+   * Commands to run instead, most likely first. The first is the error's
+   * `fix`; with none, the fix is `cleo <command> --help`.
+   */
+  readonly instead?: readonly string[];
+}
+
+/** Commands declared by {@link rejectPositionals}, keyed by their definition. */
+const NO_POSITIONAL_COMMANDS = new WeakMap<object, NoPositionalGuidance>();
+
+/**
+ * Declare that a command takes no positional argument, so a stray word is
+ * refused before the command runs instead of being ignored (T15764).
+ *
+ * citty parses with `strict: false` and binds an undeclared positional to
+ * `args._`, which a command that declares none never reads: `cleo cloud sync
+ * status` ran a full sync. The lazy-command preflight (`lazy-command.ts`)
+ * checks every declared command with {@link assertNoPositionals}, beside the
+ * unknown-flag check. Commands that read `args._` or declare positionals must
+ * not be declared.
+ *
+ * @param command - The command definition (returned unchanged).
+ * @param guidance - What to suggest instead of the stray word.
+ * @returns `command`, for use around a `defineCommand(...)` call.
+ *
+ * @example
+ * ```ts
+ * const syncSubCommand = rejectPositionals(defineCommand({ ... }), {
+ *   instead: ['cleo cloud status'],
+ * });
+ * ```
+ *
+ * @task T15764
+ */
+export function rejectPositionals<T extends object>(
+  command: T,
+  guidance: NoPositionalGuidance = {},
+): T {
+  NO_POSITIONAL_COMMANDS.set(command, guidance);
+  return command;
+}
+
+/**
+ * Structured error thrown by {@link assertNoPositionals} when a command that
+ * takes no positional argument is given one.
+ *
+ * @task T15764
+ */
+export class UnexpectedArgumentError extends Error {
+  /** Stable LAFS error code string for envelope emission. */
+  readonly code = E_UNEXPECTED_ARGUMENT;
+  /** The stray positional token as it appeared in argv. */
+  readonly argument: string;
+  /** Human-readable command label (e.g. `'cloud sync'`). */
+  readonly command: string;
+  /** Commands to run instead, most likely first. */
+  readonly instead: readonly string[];
+  /** Suggested fix: the first of {@link UnexpectedArgumentError.instead}. */
+  readonly fix: string;
+
+  /**
+   * @param input - The stray token, the command label and the guidance.
+   */
+  constructor(input: { argument: string; command: string; instead: readonly string[] }) {
+    const help = `cleo ${input.command} --help`;
+    const instead = input.instead.length > 0 ? input.instead : [help];
+    super(
+      `${E_UNEXPECTED_ARGUMENT}: '${input.command}' takes no positional argument, got '${input.argument}'; nothing was run. Instead: ${instead.join(', ')}.`,
+    );
+    this.name = 'UnexpectedArgumentError';
+    this.argument = input.argument;
+    this.command = input.command;
+    this.instead = instead.includes(help) ? instead : [...instead, help];
+    this.fix = instead[0] ?? help;
+  }
+}
+
+/**
+ * The positional tokens citty would bind to `args._` for `rawArgs` under a
+ * resolved schema: tokens that are not flags and not a value-taking flag's
+ * value (the schema's string, enum and positional args, their aliases, and
+ * {@link CLI_GLOBAL_VALUE_FLAGS}), plus everything after `--`. The
+ * {@link DESCRIBE_SENTINEL} is never counted.
+ *
+ * @internal
+ * @task T15764
+ */
+function collectPositionalTokens(
+  rawArgs: readonly string[],
+  schema: Record<string, ArgDef>,
+): string[] {
+  const valueFlags = collectValueFlags(schema);
+  for (const flag of CLI_GLOBAL_VALUE_FLAGS) valueFlags.add(flag);
+  const valueShorts = new Set<string>();
+  for (const def of Object.values(schema)) {
+    if (!def || !VALUE_ARG_TYPES.has(def.type ?? '')) continue;
+    const alias = (def as { alias?: string | string[] }).alias;
+    for (const a of typeof alias === 'string' ? [alias] : (alias ?? [])) {
+      if (a.length === 1) valueShorts.add(`-${a}`);
+    }
+  }
+  const positionals: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const token = rawArgs[i];
+    if (token === undefined || token === DESCRIBE_SENTINEL) continue;
+    if (token === '--') {
+      positionals.push(...rawArgs.slice(i + 1).filter((t) => t !== DESCRIBE_SENTINEL));
+      break;
+    }
+    if (token.startsWith('-') && token !== '-') {
+      if (valueFlags.has(token) || valueShorts.has(token)) i++;
+      continue;
+    }
+    positionals.push(token);
+  }
+  return positionals;
+}
+
+/**
+ * Refuse a positional argument given to a command declared with
+ * {@link rejectPositionals} (T15764). Commands not declared, and thunk or
+ * promise schemas, are never judged.
+ *
+ * @param command - The resolved command definition.
+ * @param rawArgs - The command's argv (after its own name).
+ * @param schema - The command's `args:` schema.
+ * @param commandName - Human-readable command label (e.g. `'cloud sync'`).
+ *
+ * @throws {UnexpectedArgumentError} on the first stray positional.
+ *
+ * @task T15764
+ */
+export function assertNoPositionals(
+  command: object,
+  rawArgs: readonly string[] | undefined,
+  schema: CittyArgsSchema,
+  commandName: string,
+): void {
+  const guidance = NO_POSITIONAL_COMMANDS.get(command);
+  if (guidance === undefined || !rawArgs || rawArgs.length === 0) return;
+  if (
+    typeof schema === 'function' ||
+    (typeof schema === 'object' && schema !== null && 'then' in schema)
+  ) {
+    return;
+  }
+  const [argument] = collectPositionalTokens(rawArgs, schema ?? {});
+  if (argument === undefined) return;
+  throw new UnexpectedArgumentError({
+    argument,
+    command: commandName,
+    instead: guidance.instead ?? [],
+  });
 }

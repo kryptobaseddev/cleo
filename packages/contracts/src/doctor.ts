@@ -124,6 +124,37 @@ export type WorktreeAnomalyKind =
   | 'non-canonical-location'
   | 'rogue-worktrees-directory';
 
+/** Local recovery evidence for one checkout. Null probe results mean unavailable. */
+export interface WorktreeRecoveryEntry {
+  path: string;
+  branch: string | null;
+  taskId: string | null;
+  head: string | null;
+  dirtyTracked: string[] | null;
+  untracked: string[] | null;
+  /** Commit ids unreachable from all locally known remote-tracking refs. */
+  localOnlyCommits: string[] | null;
+  mergeInProgress: boolean | null;
+  rebaseInProgress: boolean | null;
+  upstream: string | null;
+  /** No remote upstream configured, or the configured ref is gone. */
+  missingUpstream: boolean | null;
+  unassessed: string[];
+}
+
+/** Counts of checkouts, with overlapping categories and a pointer to the full inventory. */
+export interface WorktreeRecoverySummary {
+  total: number;
+  dirty: number;
+  untracked: number;
+  unpushed: number;
+  merging: number;
+  rebasing: number;
+  missingUpstream: number;
+  incomplete: number;
+  command: 'cleo doctor worktrees';
+}
+
 /**
  * One anomaly surfaced by the comprehensive worktree audit.
  */
@@ -1139,6 +1170,13 @@ export interface SupersededStoreConflict {
    * skipped, so copying it would dangle. `carried-then-deleted`
    * (bare-strands mode): an earlier reconcile copied the row into the twin
    * (its copy receipt is in the store) and the runtime deleted it since.
+   * `id-conflict` (bare-strands mode, T15013): the row is, or refers to, a
+   * bare task whose id a DIFFERENT live task holds (another title and
+   * creation time); the owner decides, and it is never renumbered.
+   * `older-copy-skipped` (bare-strands mode, T15013): mutable state (a label,
+   * dependency, relation, criterion, …) of a bare task that is an older copy
+   * of the live task with its id; live wins, so it is never copied over live.
+   * Append-only history of such a task (commits, release links) is copied.
    */
   reason:
     | 'live-authoritative'
@@ -1148,7 +1186,9 @@ export interface SupersededStoreConflict {
     | 'deleted-live'
     | 'parent-absent'
     | 'parent-skipped'
-    | 'carried-then-deleted';
+    | 'carried-then-deleted'
+    | 'id-conflict'
+    | 'older-copy-skipped';
   /** The legacy ids left uncopied, when the run can name them. */
   ids?: string[];
   /**

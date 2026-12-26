@@ -22,6 +22,7 @@
  * | 7 | `tmpRemoved`             | Stale CLEO temp directories                          |
  * | 8 | `attachmentsRepaired`    | Attachment rows/files repaired                       |
  * | 9 | `configsRepaired`        | Corrupt config files restored                        |
+ * | 10 | `serversReaped`         | Supervised servers whose supervisor died (T15059)    |
  *
  * ## Amendment compliance
  *
@@ -61,7 +62,8 @@ import { join } from 'node:path';
 import { repairConfigFile } from '../config/config-repair.js';
 import { getCleoHome, resolveOrCwd } from '../paths.js';
 import { repairAttachmentStore } from '../store/attachment-repair.js';
-import { pruneOrphanTempDirs, pruneOrphanWorktrees } from './cleanup.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
+import { pruneOrphanTempDirs, pruneOrphanWorktrees, reclaimScratch } from './cleanup.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -135,12 +137,14 @@ export interface JanitorResult {
   readonly worktreesPruned: number;
   /** Dirty/unpushed worktrees quarantined (not deleted). */
   readonly worktreesQuarantined: number;
-  /** Stale CLEO tmp dirs removed. */
+  /** Stale CLEO tmp dirs removed, plus reclaimed scratch dirs and gate checkouts (T15068). */
   readonly tmpRemoved: number;
   /** Attachment orphans marked or deleted. */
   readonly attachmentsRepaired: number;
   /** Corrupt config files restored from backup. */
   readonly configsRepaired: number;
+  /** Supervised servers whose supervisor died, stopped and recorded (T15059). */
+  readonly serversReaped: number;
   /** Total non-fatal errors encountered. */
   readonly errors: number;
   /** True when `dryRun: true` was set — no mutations were performed. */
@@ -191,6 +195,7 @@ export interface JanitorOptions {
     tmp?: boolean;
     attachments?: boolean;
     config?: boolean;
+    servers?: boolean;
   };
 }
 
@@ -215,7 +220,7 @@ function auditLog(
       ts: new Date().toISOString(),
       action,
       dryRun,
-      agentId: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+      agentId: resolveAuditActor(),
       ...detail,
     });
     appendFileSync(auditPath, `${entry}\n`, { encoding: 'utf-8' });
@@ -935,6 +940,16 @@ export async function runJanitor(opts: JanitorOptions = {}): Promise<JanitorResu
       for (const p of tmpResult.removedPaths) {
         auditLog(cleoDir, 'prune-tmp', { path: p }, dryRun);
       }
+      // T15068: expired and dead-owner scratch dirs, and dead-owner gate checkouts.
+      const scratch = await reclaimScratch({ dryRun });
+      tmpRemoved += scratch.removed.length + scratch.disposedWorktrees.length;
+      errors += scratch.errors.length;
+      for (const r of scratch.removed) {
+        auditLog(cleoDir, 'prune-scratch', { path: r.path, reason: r.reason }, dryRun);
+      }
+      for (const p of scratch.disposedWorktrees) {
+        auditLog(cleoDir, 'prune-scratch', { path: p, reason: 'owner-gone-worktree' }, dryRun);
+      }
     } catch (err) {
       errors++;
       auditLog(
@@ -1001,6 +1016,25 @@ export async function runJanitor(opts: JanitorOptions = {}): Promise<JanitorResu
     }
   }
 
+  // ── Category 10: Supervised servers whose supervisor died (T15059) ────────
+  let serversReaped = 0;
+  if (!skip.servers && !dryRun) {
+    try {
+      const { reapOrphanedServers } = await import('../resources/supervised-server.js');
+      const ids = await reapOrphanedServers(join(cleoDir, '..'));
+      serversReaped = ids.length;
+      if (ids.length > 0) auditLog(cleoDir, 'reap-supervised-servers', { jobs: ids }, dryRun);
+    } catch (err) {
+      errors++;
+      auditLog(
+        cleoDir,
+        'error',
+        { category: 'servers', error: err instanceof Error ? err.message : String(err) },
+        dryRun,
+      );
+    }
+  }
+
   return {
     reaped,
     scopesStopped,
@@ -1011,6 +1045,7 @@ export async function runJanitor(opts: JanitorOptions = {}): Promise<JanitorResu
     tmpRemoved,
     attachmentsRepaired,
     configsRepaired,
+    serversReaped,
     errors,
     dryRun,
   };

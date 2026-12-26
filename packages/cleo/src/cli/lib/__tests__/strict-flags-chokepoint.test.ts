@@ -250,10 +250,13 @@ describe('a retired flag is rejected WITH the replacement mechanism (T12139)', (
       caught = err instanceof UnknownFlagError ? err : undefined;
     }
     expect(caught?.retiredGuidance).toBeDefined();
-    expect(caught?.fix).toContain('ADR-051');
-    expect(caught?.fix).toContain('cleo verify');
-    // The caller's problem is not a typo, so no spelling suggestion.
-    expect(caught?.fix).not.toContain('Try one of:');
+    // T14867: the guidance is in the message; the fix is the exact next
+    // command, the read-only plan that names each gate's evidence.
+    expect(caught?.message).toContain('ADR-051');
+    expect(caught?.message).toContain('cleo verify');
+    expect(caught?.fix).toBe('cleo done T123 --plan');
+    // The caller's problem is not a typo, so no spelling rewrite.
+    expect(caught?.fix).not.toContain('cleo complete T123');
   });
 
   it('applies the guidance to the `done` alias too', () => {
@@ -264,7 +267,8 @@ describe('a retired flag is rejected WITH the replacement mechanism (T12139)', (
     } catch (err) {
       caught = err instanceof UnknownFlagError ? err : undefined;
     }
-    expect(caught?.fix).toContain('ADR-051');
+    expect(caught?.message).toContain('ADR-051');
+    expect(caught?.fix).toBe('cleo done T123 --plan');
   });
 
   it('is scoped per command — a normal unknown flag keeps the did-you-mean', async () => {
@@ -276,6 +280,8 @@ describe('a retired flag is rejected WITH the replacement mechanism (T12139)', (
       caught = err instanceof UnknownFlagError ? err : undefined;
     }
     expect(caught?.retiredGuidance).toBeUndefined();
-    expect(caught?.fix).toContain('Try one of:');
+    expect(caught?.message).toContain('Did you mean');
+    // T14867: the fix is the caller's command with the closest flag.
+    expect(caught?.fix).toMatch(/^cleo list --stat\w+$/);
   });
 });

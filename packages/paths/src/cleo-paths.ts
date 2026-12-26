@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 // T11280: node:sqlite is loaded LAZILY (via createRequire below) rather than as
 // an eager top-level value import. @cleocode/paths is imported transitively by
 // core's sqlite.ts; an eager `node:sqlite` import here pulls the native binding
@@ -22,6 +22,7 @@ import { dirname, join, resolve } from 'node:path';
 // sqlite-lazy-init.test.ts (T1331). Only resolveCanonicalCleoDir's nexus-registry
 // lookup actually opens a database.
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import envPaths from 'env-paths';
 import { boundedExecOptions } from './exec-path.js';
 import {
   createPlatformPathsResolver,
@@ -31,6 +32,9 @@ import {
 import { readPortableProjectId, type TrackedIdentityFile } from './portable-project-id.js';
 
 const TEMPLATES_SUBDIR = 'templates';
+
+/** Machine-local background job registry, relative to the project root. */
+export const BACKGROUND_JOBS_FILE = join('.cleo', 'background-jobs.json');
 
 /**
  * Returns the `node:sqlite` `DatabaseSync` constructor, loaded on first use.
@@ -79,6 +83,186 @@ export function getCleoHome(): string {
 }
 
 /**
+ * Strict upper bound (in UTF-8 bytes) on every warm socket path derived by
+ * {@link getWarmSocketPath} (T15741).
+ *
+ * @public
+ */
+export const WARM_SOCKET_MAX_BYTES = 64;
+
+/**
+ * Optional platform/environment overrides for {@link getWarmSocketPath}.
+ *
+ * @public
+ */
+export interface WarmSocketPathOptions {
+  /** Target OS platform (`process.platform` by default). */
+  readonly platform?: NodeJS.Platform;
+  /** Override for `XDG_RUNTIME_DIR` (`process.env.XDG_RUNTIME_DIR` by default). */
+  readonly xdgRuntimeDir?: string;
+  /** Override for POSIX user id (`process.getuid?.()` by default). */
+  readonly uid?: number;
+}
+
+/**
+ * Derive the warm CLI daemon's socket path under a hash-shortened runtime
+ * directory, guaranteed to stay strictly under {@link WARM_SOCKET_MAX_BYTES}
+ * (64 UTF-8 bytes) on every platform regardless of `CLEO_HOME` length (T15741).
+ *
+ * macOS caps Unix domain socket `sun_path` at 104 bytes (`UNIX_PATH_MAX`), so
+ * placing `warm.sock` under `<CLEO_HOME>/run/` fails whenever `CLEO_HOME` is
+ * long (such as macOS's `~/Library/Application Support/cleo` or test sandboxes).
+ *
+ * Derivation (mirrored verbatim in `crates/cleo-warm-client/src/main.rs`):
+ * - `hash12`: first 12 lowercase hex chars of `SHA-256(cleoHome)` after
+ *   trimming trailing `/` and `\` (preserving root `/`).
+ * - Windows: `\\.\pipe\cleo-w-<hash12>` (28 bytes).
+ * - Unix with absolute `XDG_RUNTIME_DIR` where `<xdg>/cleo-w-<hash12>/warm.sock`
+ *   is under 64 UTF-8 bytes: uses that path.
+ * - Unix fallback: `/tmp/cleo-w-<uid>-<hash12>/warm.sock` (omitting `<uid>-`
+ *   if it would reach 64 bytes).
+ *
+ * @param cleoHome - CLEO home directory. @defaultValue getCleoHome()
+ * @param opts - Optional platform/env overrides for cross-platform tests.
+ * @returns Platform-safe socket path strictly shorter than 64 UTF-8 bytes.
+ * @public
+ * @task T15741
+ */
+export function getWarmSocketPath(
+  cleoHome: string = getCleoHome(),
+  opts: WarmSocketPathOptions = {},
+): string {
+  const platform = opts.platform ?? process.platform;
+  const trimmed = cleoHome.length > 1 ? cleoHome.replace(/[\\/]+$/, '') : cleoHome;
+  const normalized = trimmed.length > 0 ? trimmed : cleoHome;
+  const hash12 = createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12);
+  if (platform === 'win32') {
+    return `\\\\.\\pipe\\cleo-w-${hash12}`;
+  }
+  const rawXdg = opts.xdgRuntimeDir ?? process.env['XDG_RUNTIME_DIR'];
+  if (rawXdg?.startsWith('/')) {
+    const xdg = rawXdg.length > 1 ? rawXdg.replace(/\/+$/, '') : rawXdg;
+    const candidate = `${xdg}/cleo-w-${hash12}/warm.sock`;
+    if (Buffer.byteLength(candidate, 'utf8') < WARM_SOCKET_MAX_BYTES) {
+      return candidate;
+    }
+  }
+  const uid = opts.uid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
+  if (uid !== undefined && Number.isInteger(uid) && uid >= 0) {
+    const candidate = `/tmp/cleo-w-${uid}-${hash12}/warm.sock`;
+    if (Buffer.byteLength(candidate, 'utf8') < WARM_SOCKET_MAX_BYTES) {
+      return candidate;
+    }
+  }
+  return `/tmp/cleo-w-${hash12}/warm.sock`;
+}
+
+/**
+ * Derive a 12-character lowercase hex key identifying a warm socket path
+ * (first 12 hex chars of `SHA-256(socketPath)`).
+ *
+ * Used to key per-socket `warm-<key>.token`, `warm-<key>.lock`, and
+ * `warm-<key>.json` files under `<CLEO_HOME>/run/` so daemons bound to
+ * different sockets (e.g. differing `XDG_RUNTIME_DIR` values or a legacy
+ * `<CLEO_HOME>/run/warm.sock` daemon idling out after upgrade) never
+ * overwrite or remove each other's token, lock, or state files (T15741).
+ *
+ * Mirrored verbatim in `crates/cleo-warm-client/src/main.rs`.
+ *
+ * @param socketPath - Resolved warm socket path from {@link getWarmSocketPath}.
+ * @returns 12-character lowercase hex digest.
+ * @public
+ * @task T15741
+ */
+export function getWarmSocketKey(socketPath: string): string {
+  return createHash('sha256').update(socketPath, 'utf8').digest('hex').slice(0, 12);
+}
+
+/**
+ * Get the canonical absolute path to CLEO's global `config.json`.
+ *
+ * Lives in the OS config directory (`getCleoPlatformPaths().config`),
+ * overridden by `CLEO_CONFIG_HOME`:
+ *   - Linux:   `$XDG_CONFIG_HOME/cleo/config.json` (`~/.config/cleo/config.json`)
+ *   - macOS:   `~/Library/Preferences/cleo/config.json`
+ *   - Windows: `%APPDATA%\cleo\Config\config.json`
+ *
+ * Single source of truth for every global config reader and writer
+ * (`cleo config --global`, `cleo setup`, first-run detection, LLM config,
+ * logger, sentient daemon, curator, global scaffold, daemon service installer).
+ *
+ * @returns Absolute path to the canonical global `config.json`. Not created.
+ *
+ * @public
+ * @task T15338
+ */
+export function getGlobalConfigPath(): string {
+  return join(cleoResolver.getPlatformPaths().config, 'config.json');
+}
+
+/**
+ * Return whether two config file paths resolve to the same physical file
+ * (identical canonical path, identical canonical parent + basename, or same
+ * `(dev, ino)` on disk).
+ *
+ * @internal
+ */
+function isSameGlobalConfigFile(a: string, b: string): boolean {
+  if (canonicalizePath(a) === canonicalizePath(b)) return true;
+  if (
+    basename(a) === basename(b) &&
+    canonicalizePath(dirname(a)) === canonicalizePath(dirname(b))
+  ) {
+    return true;
+  }
+  if (existsSync(a) && existsSync(b)) {
+    try {
+      const sa = statSync(a);
+      const sb = statSync(b);
+      if (sa.ino !== 0 && sa.dev === sb.dev && sa.ino === sb.ino) return true;
+    } catch {
+      // Fall through to lexical/canonical verdict above.
+    }
+  }
+  return false;
+}
+
+/**
+ * Return every distinct legacy global `config.json` path in descending
+ * precedence order:
+ *   1. `<getCleoHome()>/config.json` (data directory)
+ *   2. `~/.cleo/config.json` (legacy home directory, when distinct)
+ *
+ * Any candidate resolving to the same canonical path or inode as
+ * {@link getGlobalConfigPath} (or as an earlier candidate) is excluded.
+ * Strictly read-only — creates nothing on disk.
+ *
+ * @returns Distinct legacy `config.json` paths.
+ *
+ * @public
+ * @task T15338
+ */
+export function getLegacyGlobalConfigPaths(): string[] {
+  const canonical = getGlobalConfigPath();
+  const candidates = [
+    join(getCleoHome(), 'config.json'),
+    join(resolveLegacyCleoDir(), 'config.json'),
+  ];
+  const distinct: string[] = [];
+  for (const candidate of candidates) {
+    if (isSameGlobalConfigFile(candidate, canonical)) continue;
+    if (distinct.some((prev) => isSameGlobalConfigFile(prev, candidate))) continue;
+    distinct.push(candidate);
+  }
+  return distinct;
+}
+
+/** The platform data directory before a CLEO_HOME override, for locating an earlier installation. */
+export function getDefaultCleoHome(): string {
+  return envPaths('cleo', { suffix: '' }).data;
+}
+
+/**
  * Get the absolute path to CLEO's global state directory.
  *
  * State is data CLEO keeps between runs but can rebuild or lose: warn-once
@@ -91,18 +275,40 @@ export function getCleoHome(): string {
  * macOS and Windows have no XDG state dir, so state lives beside the data it
  * describes and follows a `CLEO_HOME` override.
  *
+ * @param home - Home to inspect on platforms with per-home state.
  * @returns Absolute path of the state directory. Not created.
  *
  * @public
  * @task T12602
  */
-export function getCleoStateDir(): string {
+export function getCleoStateDir(home?: string): string {
   const paths = cleoResolver.getPlatformPaths();
   if (process.platform === 'darwin' || process.platform === 'win32') {
-    return join(paths.data, 'state');
+    return join(home ?? paths.data, 'state');
   }
   // env-paths maps `log` to $XDG_STATE_HOME/<app> on Linux.
   return paths.log;
+}
+
+/**
+ * Get the root of CLEO's scratch space: `<OS cache dir>/scratch`.
+ *
+ * Every temporary directory CLEO creates lives below this root, allocated and
+ * released through core's scratch API (`allocateScratch`/`releaseScratch`),
+ * which records an owner, purpose and expiry beside each directory so a
+ * crashed process's leftovers can be found and removed (T15068 · D11282).
+ *
+ * Linux:   `$XDG_CACHE_HOME/cleo/scratch` (default `~/.cache/cleo/scratch`)
+ * macOS:   `~/Library/Caches/cleo/scratch`
+ * Windows: `%LOCALAPPDATA%\cleo\Cache\scratch`
+ *
+ * @returns Absolute path of the scratch root. Not created.
+ *
+ * @public
+ * @task T15068
+ */
+export function getCleoScratchRoot(): string {
+  return join(cleoResolver.getPlatformPaths().cache, 'scratch');
 }
 
 /**
@@ -177,17 +383,18 @@ export function resolveNexusVaultStatePath(): string {
  * on another device is not read there.
  *
  * @param deviceId - The stable device id (`getStableDeviceId()`).
+ * @param home - Home to inspect on platforms with per-home state.
  * @returns Absolute path of the registry file. Not created.
  * @throws {Error} When `deviceId` is not a plain identifier.
  *
  * @public
  * @task T12342
  */
-export function resolveSyncReplicaRegistryPath(deviceId: string): string {
+export function resolveSyncReplicaRegistryPath(deviceId: string, home?: string): string {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(deviceId)) {
     throw new Error(`invalid device id for the sync replica registry: ${deviceId}`);
   }
-  return join(getCleoStateDir(), 'sync', `replicas-${deviceId}.json`);
+  return join(getCleoStateDir(home), 'sync', `replicas-${deviceId}.json`);
 }
 
 /**
@@ -706,6 +913,13 @@ export function resolveProjectByCwd(cwd?: string): ResolvedProject | null {
  * This enables cross-project lookups: given a stable project ID, resolve where
  * that project lives on disk without walking from a working directory.
  *
+ * **Kept open (T15093):** one read-only connection to the global `cleo.db`
+ * stays open between calls and answers are cached on it until
+ * `PRAGMA data_version` changes (any other connection, in this process or
+ * another, committed) or the file is replaced. A warm process therefore pays
+ * one stat and one pragma per call instead of an open; a registry change is
+ * seen by the next call. {@link releaseCanonicalCleoDirLookup} closes it.
+ *
  * @param projectId - The project ID to look up. Can be a canonical 12-hex-char
  *   ID, a legacy UUID, or a legacy base64url(path) ID.
  * @returns Absolute path to the `.cleo/` directory, or `null` if the
@@ -714,87 +928,191 @@ export function resolveProjectByCwd(cwd?: string): ResolvedProject | null {
  * @task T11008
  * @task T11023
  * @task T11569
+ * @task T15093
  */
 export function resolveCanonicalCleoDir(projectId: string): string | null {
-  const cleoHome = getCleoHome();
   // T11569: read the consolidated GLOBAL `cleo.db` (the registry moved out of
   // the now-gone `nexus.db` at E6-L4/T11524). T11578 · AC3: the PREFIXED
   // `nexus_project_registry` table inside `cleo.db` is the live runtime registry
   // SSoT.
-  const globalDbPath = join(cleoHome, 'cleo.db');
-
-  if (!existsSync(globalDbPath)) return null;
-
-  let db: DatabaseSyncType | undefined;
+  const lookup = registryLookupFor(join(getCleoHome(), 'cleo.db'));
+  if (lookup === null) return null;
+  const hit = lookup.answers.get(projectId);
+  if (hit !== undefined) return hit;
   try {
-    const DatabaseSync = getDatabaseSyncCtor();
-    db = new DatabaseSync(globalDbPath, { readOnly: true }); // db-open-allowed: leaf path package cannot depend on core DB chokepoint
-
-    // Try direct nexus_project_registry lookup first (T11578 · AC3).
-    const directStmt = db.prepare(
-      'SELECT project_path FROM nexus_project_registry WHERE project_id = ? LIMIT 1',
-    );
-    const directRow = directStmt.get(projectId) as { project_path: string } | undefined;
-
-    if (
-      directRow &&
-      typeof directRow.project_path === 'string' &&
-      directRow.project_path.length > 0
-    ) {
-      return join(directRow.project_path, '.cleo');
-    }
-
-    // T11023 AC4: Fall back to nexus_project_id_aliases for legacy ID resolution
-    // (T11578 · AC3 prefixed table). Legacy base64url(path) IDs and old UUIDs are
-    // mapped to canonical IDs in the aliases table. Try resolving the input as a
-    // legacy ID first, then look up the canonical ID.
-    try {
-      const aliasStmt = db.prepare(
-        'SELECT canonical_id FROM nexus_project_id_aliases WHERE legacy_id = ? LIMIT 1',
-      );
-      const aliasRow = aliasStmt.get(projectId) as { canonical_id: string } | undefined;
-
-      if (
-        aliasRow &&
-        typeof aliasRow.canonical_id === 'string' &&
-        aliasRow.canonical_id.length > 0
-      ) {
-        // T12589: a truncated legacy key shared by several projects names none.
-        const recorded: RecordedProjectPath[] = db
-          .prepare('SELECT project_id, project_path FROM nexus_project_registry')
-          .all()
-          .map((row) => ({
-            projectId: String(row['project_id']),
-            path: String(row['project_path']),
-          }));
-        if (legacyAliasClaimants(projectId, aliasRow.canonical_id, recorded).length > 1)
-          return null;
-        // Resolved a legacy alias — look up the canonical ID.
-        const canonicalRow = directStmt.get(aliasRow.canonical_id) as
-          | { project_path: string }
-          | undefined;
-        if (
-          canonicalRow &&
-          typeof canonicalRow.project_path === 'string' &&
-          canonicalRow.project_path.length > 0
-        ) {
-          return join(canonicalRow.project_path, '.cleo');
-        }
-      }
-    } catch {
-      // nexus_project_id_aliases table may not exist yet (pre-migration) — non-fatal.
-    }
-
-    return null;
+    const answer = lookupCanonicalCleoDir(lookup.db, projectId);
+    lookup.answers.set(projectId, answer);
+    return answer;
   } catch {
+    // Not cached: a transient failure (a lock in rollback-journal mode) must
+    // not pin a null answer.
     return null;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // Best-effort close
-    }
   }
+}
+
+/**
+ * The registry lookup state {@link resolveCanonicalCleoDir} keeps between
+ * calls (T15093): one read-only connection to the global `cleo.db` and the
+ * answers read through it, valid while `PRAGMA data_version` on that
+ * connection is unchanged. SQLite changes that value whenever ANY other
+ * connection (another process, or this process's own read-write handle)
+ * commits, so a registry change is seen by the next lookup.
+ */
+interface RegistryLookup {
+  /** Absolute path of the global `cleo.db` the connection reads. */
+  readonly path: string;
+  /** Device and inode of that file at open: a replaced file (restore, re-init) reopens. */
+  readonly dev: number;
+  readonly ino: number;
+  /** The read-only connection. */
+  readonly db: DatabaseSyncType;
+  /** `PRAGMA data_version` when {@link answers} was last known current. */
+  version: number;
+  /** projectId → `.cleo` directory (null: not registered). */
+  readonly answers: Map<string, string | null>;
+}
+
+let registryLookup: RegistryLookup | null = null;
+
+/**
+ * Read `PRAGMA data_version` on a connection.
+ *
+ * @param db - The connection.
+ * @returns The data version.
+ */
+function dataVersion(db: DatabaseSyncType): number {
+  return Number((db.prepare('PRAGMA data_version').get() as { data_version: number }).data_version);
+}
+
+/**
+ * The registry lookup for `globalDbPath`, its cached answers dropped when the
+ * store changed since they were read. Opens the connection only when there is
+ * none for this file (first call, another `CLEO_HOME`, a replaced file).
+ *
+ * @param globalDbPath - Absolute path of the global `cleo.db`.
+ * @returns The lookup, or null when the file is absent or cannot be opened.
+ */
+function registryLookupFor(globalDbPath: string): RegistryLookup | null {
+  let file: { dev: number; ino: number };
+  try {
+    file = statSync(globalDbPath);
+  } catch {
+    releaseCanonicalCleoDirLookup();
+    return null;
+  }
+  const held = registryLookup;
+  try {
+    if (
+      held !== null &&
+      held.path === globalDbPath &&
+      held.dev === file.dev &&
+      held.ino === file.ino &&
+      held.db.isOpen
+    ) {
+      const version = dataVersion(held.db);
+      if (version !== held.version) {
+        held.answers.clear();
+        held.version = version;
+      }
+      return held;
+    }
+    releaseCanonicalCleoDirLookup();
+    const DatabaseSync = getDatabaseSyncCtor();
+    const db = new DatabaseSync(globalDbPath, { readOnly: true }); // db-open-allowed: leaf path package cannot depend on core DB chokepoint; one read-only handle kept for the registry lookup (T15093)
+    registryLookup = {
+      path: globalDbPath,
+      dev: file.dev,
+      ino: file.ino,
+      db,
+      version: dataVersion(db),
+      answers: new Map(),
+    };
+    return registryLookup;
+  } catch {
+    releaseCanonicalCleoDirLookup();
+    return null;
+  }
+}
+
+/**
+ * Close the read-only global `cleo.db` connection {@link resolveCanonicalCleoDir}
+ * keeps between calls and drop its answers. Safe to call when none is open;
+ * the next lookup reopens. Core's `closeAllDatabases` calls it, so a teardown
+ * leaves no handle on the global store (a Windows temp-dir removal needs that).
+ *
+ * @public
+ * @task T15093
+ */
+export function releaseCanonicalCleoDirLookup(): void {
+  const held = registryLookup;
+  registryLookup = null;
+  try {
+    held?.db.close();
+  } catch {
+    // Already closed.
+  }
+}
+
+/**
+ * Look `projectId` up in the registry, then in its legacy aliases.
+ *
+ * @param db - A connection to the global `cleo.db`.
+ * @param projectId - Canonical, legacy UUID or legacy base64url(path) id.
+ * @returns The project's `.cleo` directory, or null when not registered.
+ * @throws When the registry table cannot be read.
+ */
+function lookupCanonicalCleoDir(db: DatabaseSyncType, projectId: string): string | null {
+  // Try direct nexus_project_registry lookup first (T11578 · AC3).
+  const directStmt = db.prepare(
+    'SELECT project_path FROM nexus_project_registry WHERE project_id = ? LIMIT 1',
+  );
+  const directRow = directStmt.get(projectId) as { project_path: string } | undefined;
+
+  if (
+    directRow &&
+    typeof directRow.project_path === 'string' &&
+    directRow.project_path.length > 0
+  ) {
+    return join(directRow.project_path, '.cleo');
+  }
+
+  // T11023 AC4: Fall back to nexus_project_id_aliases for legacy ID resolution
+  // (T11578 · AC3 prefixed table). Legacy base64url(path) IDs and old UUIDs are
+  // mapped to canonical IDs in the aliases table. Try resolving the input as a
+  // legacy ID first, then look up the canonical ID.
+  try {
+    const aliasStmt = db.prepare(
+      'SELECT canonical_id FROM nexus_project_id_aliases WHERE legacy_id = ? LIMIT 1',
+    );
+    const aliasRow = aliasStmt.get(projectId) as { canonical_id: string } | undefined;
+
+    if (aliasRow && typeof aliasRow.canonical_id === 'string' && aliasRow.canonical_id.length > 0) {
+      // T12589: a truncated legacy key shared by several projects names none.
+      const recorded: RecordedProjectPath[] = db
+        .prepare('SELECT project_id, project_path FROM nexus_project_registry')
+        .all()
+        .map((row) => ({
+          projectId: String(row['project_id']),
+          path: String(row['project_path']),
+        }));
+      if (legacyAliasClaimants(projectId, aliasRow.canonical_id, recorded).length > 1) return null;
+      // Resolved a legacy alias — look up the canonical ID.
+      const canonicalRow = directStmt.get(aliasRow.canonical_id) as
+        | { project_path: string }
+        | undefined;
+      if (
+        canonicalRow &&
+        typeof canonicalRow.project_path === 'string' &&
+        canonicalRow.project_path.length > 0
+      ) {
+        return join(canonicalRow.project_path, '.cleo');
+      }
+    }
+  } catch {
+    // nexus_project_id_aliases table may not exist yet (pre-migration) — non-fatal.
+  }
+
+  return null;
 }
 
 /**

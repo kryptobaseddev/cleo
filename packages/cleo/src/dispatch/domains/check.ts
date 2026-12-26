@@ -17,6 +17,9 @@
 
 import type {
   CheckOps,
+  CheckReviewCheckParams,
+  CheckReviewPacketParams,
+  CheckReviewVerdictParams,
   ValidateArchiveStatsParams,
   ValidateCanonDocsParams,
   ValidateCanonParams,
@@ -40,6 +43,7 @@ import type {
 import { resolveInvokingCheckout, resolveWorktreeRouting } from '@cleocode/core/core-paths';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
+import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import { joinCommandLine } from '@cleocode/core/tasks/command-line';
 import {
   checkComplianceRecord,
@@ -522,6 +526,106 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
     }
   },
 
+  // T14879: PR review for agents without the CLI (MCP, hosted cleo-rpc). Same core
+  // calls as cleo review packet | check | verdict.
+  'review.packet': async (params: CheckReviewPacketParams) => {
+    const pr = Number(params.prNumber);
+    if (!Number.isInteger(pr) || pr <= 0 || !params.taskId) {
+      // @sync-invariant none:input-shape a read-only packet query rejects a bad PR number or task id; nothing is written
+      return lafsError(
+        // @sync-invariant none:input-shape a read-only packet query rejects a bad PR number or task id; nothing is written
+        'E_INVALID_INPUT',
+        'prNumber (a positive integer) and taskId are required',
+        'review.packet',
+      );
+    }
+    const { buildReviewPacket } = await import('@cleocode/core/tasks/review-verdict.js');
+    return lafsSuccess(
+      await buildReviewPacket(getProjectRoot(), pr, params.taskId),
+      'review.packet',
+    );
+  },
+
+  'review.check': async (params: CheckReviewCheckParams) => {
+    const pr = Number(params.prNumber);
+    const list = (raw: string | undefined): string[] =>
+      String(raw ?? '')
+        .split(',')
+        .map((x) => x.trim())
+        .filter((x) => x !== '');
+    const taskIds = list(params.taskIds);
+    if (!Number.isInteger(pr) || pr <= 0 || taskIds.length === 0) {
+      // @sync-invariant none:input-shape a read-only review check rejects a bad PR number or empty task list; nothing is written
+      return lafsError(
+        // @sync-invariant none:input-shape a read-only review check rejects a bad PR number or empty task list; nothing is written
+        'E_INVALID_INPUT',
+        'prNumber (a positive integer) and taskIds are required',
+        'review.check',
+      );
+    }
+    const { checkPrReviews } = await import('@cleocode/core/tasks/review-verdict.js');
+    const acs = params.acs !== undefined ? list(params.acs) : undefined;
+    // T14908: a query writes nothing, so a verdict carried to the new head is read, not recorded.
+    const checks = await checkPrReviews(getProjectRoot(), pr, taskIds, {
+      ...(acs !== undefined ? { acs } : { claimedFromBody: true }),
+      record: false,
+    });
+    return lafsSuccess(
+      { prNumber: pr, ready: checks.every((c) => c.gaps.length === 0), checks },
+      'review.check',
+    );
+  },
+
+  'review.verdict': async (params: CheckReviewVerdictParams) => {
+    const pr = Number(params.prNumber);
+    if (!Number.isInteger(pr) || pr <= 0) {
+      // @sync-invariant none:input-shape a bad PR number is refused before any verdict row is written
+      return lafsError('E_INVALID_INPUT', 'prNumber must be a positive integer', 'review.verdict');
+    }
+    if (params.verdict !== 'met' && params.verdict !== 'unmet') {
+      // @sync-invariant none:input-shape a verdict other than met or unmet is refused before any row is written
+      return lafsError('E_INVALID_INPUT', 'verdict must be met or unmet', 'review.verdict');
+    }
+    const root = getProjectRoot();
+    const { recordReviewVerdict } = await import('@cleocode/core/tasks/review-verdict.js');
+    // The reviewer is the caller, not the host: over cleo-rpc `agent` is the authenticated
+    // caller's label, so a host-side CLEO_AGENT_ID never names who reviewed (T14879 nit).
+    const callerAgent = typeof params.agent === 'string' ? params.agent.trim() : '';
+    const verdict = await recordReviewVerdict(
+      root,
+      {
+        prNumber: pr,
+        taskId: String(params.taskId),
+        ac: String(params.ac),
+        verdict: params.verdict,
+        reason: String(params.reason ?? ''),
+        packetSha256: String(params.packetSha256 ?? ''),
+        expectedEpoch: params.expectedEpoch,
+        ...(params.answers ? { answers: params.answers } : {}),
+        ...(params.shadow === true ? { shadow: true } : {}),
+      },
+      callerAgent === '' ? {} : { env: { ...process.env, CLEO_AGENT_ID: callerAgent } },
+    );
+    // T14817: a counted verdict refreshes the PR's cleo/merge-close status, as the CLI does.
+    if (params.shadow !== true) {
+      const { reviewRefreshReceipt, startMergeSweep } = await import(
+        '../../cli/merge-sweep-spawn.js'
+      );
+      // Coalesced per PR (15 s): a remote caller cannot start a detached child per call.
+      const started = await startMergeSweep(root, {
+        throttled: false,
+        command: 'review',
+        prNumber: pr,
+        minIntervalMs: 15_000,
+      });
+      return lafsSuccess(
+        { ...verdict, mergeClose: reviewRefreshReceipt(pr, started) },
+        'review.verdict',
+      );
+    }
+    return lafsSuccess(verdict, 'review.verdict');
+  },
+
   'gate.status': async (params: ValidateGateParams) => {
     const projectRoot = getProjectRoot();
     if (!params.taskId) {
@@ -841,15 +945,23 @@ const _checkTypedHandler = defineTypedHandler<CheckOps>('check', {
       runTyped: params.runTyped,
     };
     const result = await validateGateVerify(projectRoot, gateParams);
-    // T994: Track memory usage on gate verification (fire-and-forget; must not block).
-    setImmediate(async () => {
-      try {
-        const { trackMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
-        await trackMemoryUsage(projectRoot, params.taskId!, true, params.taskId!, 'verified');
-      } catch {
-        // Quality tracking errors must never surface to the verify flow
-      }
-    });
+    // T14759: a typed/status read can succeed without setting a gate.
+    // Correlate only the engine's performed write, using its resolved task.
+    const performed = result.success ? result.data : undefined;
+    if (
+      performed &&
+      (performed.action === 'set_gate' || performed.action === 'set_all') &&
+      params.value !== false
+    ) {
+      void trackBackgroundOp(async () => {
+        try {
+          const { trackTaskMemoryOutcome } = await import('@cleocode/core/memory/quality-feedback');
+          await trackTaskMemoryOutcome(projectRoot, performed.taskId, 'verified');
+        } catch {
+          // Quality tracking errors must never surface to the verify flow
+        }
+      });
+    }
     // T14299 + T14536: keep the verify refusal's own fix and exit code (e.g.
     // E_GATE_ADMISSION_REFUSED, exit 28) through the re-wrap.
     return wrapCoreResult(result, 'gate.set');
@@ -952,8 +1064,10 @@ export class CheckHandler implements DomainHandler {
         'canon',
         'canon.docs',
         'verify.explain',
+        'review.packet',
+        'review.check',
       ],
-      mutate: ['compliance.record', 'compliance.sync', 'test.run', 'gate.set'],
+      mutate: ['compliance.record', 'compliance.sync', 'test.run', 'gate.set', 'review.verdict'],
     };
   }
 }

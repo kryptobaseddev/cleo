@@ -15,11 +15,15 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sagaCreate } from '../../sagas/create.js';
-import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import {
+  bindTestSession,
+  createTestDb,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb, resetDbState } from '../../store/sqlite.js';
-import { addBatchTasks } from '../add-batch.js';
+import { addBatchTasks, tasksAddBatchOp } from '../add-batch.js';
 
 /** Independently read committed task nodes from a fresh bounded readonly process. */
 function readGraphNodes(env: TestDbEnv): { id: string; label: string }[] {
@@ -72,6 +76,7 @@ describe('addBatchTasks', () => {
 
   afterEach(async () => {
     delete process.env['CLEO_DIR'];
+    delete process.env['CLEO_SESSION_ID'];
     resetDbState();
     await env.cleanup();
   });
@@ -106,6 +111,41 @@ describe('addBatchTasks', () => {
     if (!saga.success) throw new Error(saga.error.message);
     expect((await accessor.loadSingleTask(saga.data.task.id))?.acceptance).toEqual(expected);
     expect((await accessor.getAcRows(saga.data.task.id)).map((row) => row.text)).toEqual(expected);
+  });
+
+  it('the wire op splits a pipe-separated acceptance string as cleo add does (T14929)', async () => {
+    const saga = await sagaCreate(env.tempDir, {
+      title: 'Wire acceptance root',
+      description: 'Root saga for the wire-format acceptance fixture',
+      acceptance: ['one', 'two', 'three', 'four', 'five'],
+    });
+    if (!saga.success) throw new Error(saga.error.message);
+    const result = await tasksAddBatchOp(env.tempDir, {
+      defaultParent: saga.data.task.id,
+      tasks: [
+        {
+          title: 'Pipe acceptance fixture',
+          description: 'A pipe string becomes one criterion per segment',
+          type: 'epic',
+          acceptance: 'first ac|ENUM (hot|cold)|third ac',
+        },
+        {
+          title: 'Array acceptance fixture',
+          description: 'An array stays literal, pipes included',
+          type: 'epic',
+          acceptance: ['literal a|b'],
+        },
+      ],
+    });
+    expect(result.success, JSON.stringify(result)).toBe(true);
+    if (!result.success) return;
+    const [piped, listed] = result.data.tasks.map((entry) => entry.task.id);
+    expect((await accessor.loadSingleTask(piped!))?.acceptance).toEqual([
+      'first ac',
+      'ENUM (hot|cold)',
+      'third ac',
+    ]);
+    expect((await accessor.loadSingleTask(listed!))?.acceptance).toEqual(['literal a|b']);
   });
 
   it.each([
@@ -477,5 +517,92 @@ describe('addBatchTasks', () => {
     expect(childResult.created).toBe(2);
     expect(childResult.tasks[0]!.task.parentId).toBe(epicId);
     expect(childResult.tasks[1]!.task.parentId).toBe(epicId);
+  });
+
+  it('fences child creation to the parent claim generation', async () => {
+    await bindTestSession(env, 'ses_a');
+    await bindTestSession(env, 'ses_b');
+    const parent = await addBatchTasks(
+      { tasks: [{ title: 'Epoch parent', type: 'epic', skipContainmentInvariant: true }] },
+      accessor,
+      env.tempDir,
+    );
+    const parentId = parent.tasks[0]!.task.id;
+    await accessor.claimTask(parentId, { sessionId: 'ses_a', agentId: null, mode: 'acquire' });
+    await accessor.claimTask(parentId, {
+      sessionId: 'ses_b',
+      agentId: null,
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    await expect(
+      addBatchTasks(
+        {
+          tasks: [{ title: 'Stale child' }],
+          defaultParent: parentId,
+          expectedEpoch: 1,
+        },
+        accessor,
+        env.tempDir,
+      ),
+    ).rejects.toMatchObject({ code: 35 });
+    expect(await accessor.getChildren(parentId)).toEqual([]);
+    process.env['CLEO_SESSION_ID'] = 'ses_a';
+    await expect(
+      addBatchTasks(
+        {
+          tasks: [{ title: 'Another holder must not create a child' }],
+          defaultParent: parentId,
+          expectedEpoch: 2,
+        },
+        accessor,
+        env.tempDir,
+      ),
+    ).rejects.toMatchObject({ code: 35 });
+    expect(await accessor.getChildren(parentId)).toEqual([]);
+    process.env['CLEO_SESSION_ID'] = 'ses_b';
+    const current = await addBatchTasks(
+      {
+        tasks: [{ title: 'Current child' }],
+        defaultParent: parentId,
+        expectedEpoch: 2,
+      },
+      accessor,
+      env.tempDir,
+    );
+    expect(current.created).toBe(1);
+    expect((await accessor.loadSingleTask(parentId))?.claimEpoch).toBe(2);
+    const sameGeneration = await addBatchTasks(
+      {
+        tasks: [{ title: 'Another child under the unchanged generation' }],
+        defaultParent: parentId,
+        expectedEpoch: 2,
+      },
+      accessor,
+      env.tempDir,
+    );
+    expect(sameGeneration.created).toBe(1);
+    expect((await accessor.loadSingleTask(parentId))?.claimEpoch).toBe(2);
+    expect(await accessor.getChildren(parentId)).toHaveLength(2);
+  });
+
+  it("allows ordinary add-batch under another session's claimed parent", async () => {
+    await bindTestSession(env, 'ses_a');
+    await bindTestSession(env, 'ses_b');
+    const parent = await addBatchTasks(
+      { tasks: [{ title: 'Legacy parent', type: 'epic', skipContainmentInvariant: true }] },
+      accessor,
+      env.tempDir,
+    );
+    const parentId = parent.tasks[0]!.task.id;
+    await accessor.claimTask(parentId, { sessionId: 'ses_a', agentId: null, mode: 'acquire' });
+    process.env['CLEO_SESSION_ID'] = 'ses_b';
+    const result = await addBatchTasks(
+      { tasks: [{ title: 'Legacy child' }], defaultParent: parentId },
+      accessor,
+      env.tempDir,
+    );
+    expect(result.created).toBe(1);
+    expect((await accessor.loadSingleTask(parentId))?.claimEpoch).toBe(1);
   });
 });

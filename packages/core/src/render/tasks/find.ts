@@ -15,9 +15,19 @@ import { BOLD, DIM, NC, priorityColor, statusColor, statusSymbol } from './color
 export function renderFind(data: Record<string, unknown>, quiet: boolean): string {
   const results = (data['results'] as Task[] | undefined) ?? [];
   const total = (data['total'] as number | undefined) ?? results.length;
+  // T14929: find is open-only by default; say how many terminal matches it left out.
+  const hidden = typeof data['hiddenTerminal'] === 'number' ? data['hiddenTerminal'] : 0;
+  const hiddenNote =
+    hidden > 0
+      ? `${hidden} done, cancelled or archived match${hidden !== 1 ? 'es' : ''} hidden; re-run with --all to include ${hidden !== 1 ? 'them' : 'it'}.`
+      : '';
 
   if (results.length === 0) {
-    return quiet ? '' : 'No matching tasks found.';
+    return quiet
+      ? ''
+      : hiddenNote
+        ? `No open tasks matched. ${hiddenNote}`
+        : 'No matching tasks found.';
   }
 
   if (quiet) {
@@ -26,6 +36,7 @@ export function renderFind(data: Record<string, unknown>, quiet: boolean): strin
 
   const lines: string[] = [];
   lines.push(`${BOLD}Found ${total} result${total !== 1 ? 's' : ''}${NC}`);
+  if (hiddenNote) lines.push(`${DIM}${hiddenNote}${NC}`);
   lines.push('');
 
   for (const t of results) {

@@ -512,6 +512,9 @@ describe('addTask with BRAIN duplicate detection', () => {
       ),
     ).rejects.toMatchObject({
       code: ExitCode.DUPLICATE_TASK_LIKELY,
+      // T14867: the fix inspects the likeliest duplicate; the bypass is never
+      // handed back as a command an agent would run verbatim.
+      fix: 'cleo show T001',
     });
   });
 

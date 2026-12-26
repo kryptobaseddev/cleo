@@ -22,6 +22,7 @@ import {
   codeSearch,
   codeUnfold,
   toolsAdapterActivate,
+  toolsAdapterCapabilities,
   toolsAdapterDetect,
   toolsAdapterDispose,
   toolsAdapterHealth,
@@ -173,6 +174,7 @@ export class ToolsHandler implements DomainHandler {
         // adapter
         'adapter.list',
         'adapter.show',
+        'adapter.capabilities',
         'adapter.detect',
         'adapter.health',
       ],
@@ -660,6 +662,31 @@ export class ToolsHandler implements DomainHandler {
         }
         const result = toolsAdapterShow(this.projectRoot, id);
         return wrapResult(result, 'query', 'tools', 'adapter.show', startTime);
+      }
+      case 'capabilities': {
+        const { id, compact } = params ?? {};
+        if (
+          typeof id !== 'string' ||
+          !id.trim() ||
+          (compact !== undefined && typeof compact !== 'boolean')
+        ) {
+          return errorResult(
+            'query',
+            'tools',
+            'adapter.capabilities',
+            'E_INVALID_INPUT', // @sync-invariant none:input-shape Reject malformed inputs before inspecting a host.
+            'Expected a nonempty host id and an optional boolean compact flag',
+            startTime,
+          );
+        }
+        const result = toolsAdapterCapabilities(this.projectRoot, id);
+        return wrapResult(
+          compact && result.success ? { ...result, data: { report: result.data.report } } : result,
+          'query',
+          'tools',
+          'adapter.capabilities',
+          startTime,
+        );
       }
       case 'detect': {
         const result = toolsAdapterDetect(this.projectRoot);

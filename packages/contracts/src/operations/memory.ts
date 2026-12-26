@@ -23,6 +23,7 @@
  * @see packages/contracts/src/brain.ts
  */
 
+import { z } from 'zod';
 import type { BrainCognitiveType, BrainMemoryTier, BrainSourceConfidence } from '../brain.js';
 import type { LAFSPage } from '../lafs.js';
 import type { MemoryScope } from '../memory/search.js';
@@ -43,6 +44,7 @@ export type MemoryEntryType = 'observation' | 'decision' | 'pattern' | 'learning
 
 /** Memory observation subtype categories (from `brain_observations.type`). */
 export type MemoryObservationKind =
+  | 'lesson'
   | 'discovery'
   | 'change'
   | 'feature'
@@ -186,6 +188,8 @@ export interface MemoryFindParams {
   agent?: string;
   /** When true (default), apply Reciprocal Rank Fusion across FTS + vector sources. */
   useRRF?: boolean;
+  /** Return each hit as id, type, title, date and its `_next` fetch command only (T15046). */
+  compact?: boolean;
 }
 /** Result of `memory.find`. */
 export interface MemoryFindResult {
@@ -224,10 +228,16 @@ export interface MemoryTimelineResult {
 // memory.fetch → batch fetch by IDs (layer-2 retrieval)
 // --------------------------------------------------------------------------
 
+/** Validate complete batches before either brain is read. ID prefixes are open-ended. */
+export const memoryFetchIdsSchema = z
+  .array(z.string().regex(/^[^\s,]+$/))
+  .min(1)
+  .describe('One or more BRAIN entry IDs, one per array item.');
+
 /** Parameters for `memory.fetch`. */
 export interface MemoryFetchParams {
   /** One or more memory entry IDs to retrieve. Must be non-empty. */
-  ids: string[];
+  ids: z.infer<typeof memoryFetchIdsSchema>;
 }
 /** Result of `memory.fetch`. */
 export interface MemoryFetchResult {
@@ -261,6 +271,8 @@ export interface MemoryDecisionFindParams {
    * @default false
    */
   includeAgentDispatch?: boolean;
+  /** T14930: only decisions linked to this epic or a task under it. */
+  epicId?: string;
 }
 /** A single decision entry returned by the API. */
 export interface MemoryDecisionEntry {
@@ -344,6 +356,55 @@ export interface MemoryDecisionEntry {
 }
 /** Result of `memory.decision.find`. */
 export type MemoryDecisionFindResult = MemoryDecisionEntry[];
+
+// --------------------------------------------------------------------------
+// memory.decision.get → one decision with its recorder (T15597)
+// --------------------------------------------------------------------------
+
+/**
+ * The call that recorded a decision (T15597).
+ *
+ * `agentId` is a same-user convention, not an attestation: any process of the
+ * same user can set `CLEO_AGENT_ID`, until per-agent keys exist (T15383).
+ */
+export interface MemoryDecisionRecorder {
+  /** CLEO session bound to the call; null when unbound or recorded before T15597. */
+  sessionId: string | null;
+  /** `CLEO_AGENT_ID` of the call; null when unset or recorded before T15597. */
+  agentId: string | null;
+}
+
+/** Parameters for `memory.decision.get`. */
+export interface MemoryDecisionGetParams {
+  /** Decision id (`D###`), read from exactly one store. */
+  id: string;
+  /** Store to read: `project` (default) or `global`; the two number decisions separately. */
+  scope?: MemoryScope;
+}
+
+/** Result of `memory.decision.get`. */
+export interface MemoryDecisionGetResult {
+  /** Decision id. */
+  id: string;
+  /** Decision statement. */
+  decision: string;
+  /** Rationale body. */
+  rationale: string;
+  /** Who the row says decided; recorded by the caller, not verified. */
+  decidedBy: 'owner' | 'council' | 'agent';
+  /** Lifecycle state. */
+  confirmationState: 'proposed' | 'accepted' | 'superseded';
+  /** Linked task, or null. */
+  linkedTask: string | null;
+  /** The store the row was read from. */
+  scope: MemoryScope;
+  /** ISO 8601 creation timestamp. */
+  createdAt: string;
+  /** Id of the decision that replaced this one, or null while current. */
+  supersededBy: string | null;
+  /** The recording call. */
+  recorder: MemoryDecisionRecorder;
+}
 
 // --------------------------------------------------------------------------
 // memory.pattern.find → pattern memory search
@@ -781,7 +842,7 @@ export interface MemoryObserveParams {
   attachmentRefs?: string[];
   /** Cross-reference to other memory or external IDs (T794). */
   crossRef?: string[];
-  /** Store to write: `project` (default) or `global`, the synced main brain (T13720). */
+  /** Lessons default to global. Use project for project rules. Other observations default to project. */
   scope?: MemoryScope;
 }
 /** Result of `memory.observe`. */
@@ -821,12 +882,15 @@ export interface MemoryDecisionStoreParams {
    */
   adrPath?: string | null;
   /**
-   * ID of the `brain_decisions` row this decision supersedes.
+   * ID of the decision this one supersedes, in the same store.
    *
-   * When provided, the older row's `supersededBy` will be updated to this decision's ID
-   * and its `confirmationState` set to `'superseded'`.
+   * The older row is retired and points at this one. An accepted decision is
+   * retired only by an accepted one: until this decision is stored again as
+   * accepted, the replacement is held and both stay current (T15658).
    */
   supersedes?: string | null;
+  /** ID of the current decision that already replaces this one (T15658). */
+  supersededBy?: string | null;
   /**
    * Lifecycle state in the confirmation workflow.
    *
@@ -856,6 +920,56 @@ export interface MemoryDecisionStoreResult {
   id: string;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
+  /** Decision this one retired. */
+  supersededId?: string;
+  /** Accepted decision this one replaces once it is accepted; still current (T15658). */
+  heldSupersedeId?: string;
+  /** Decision that replaces this one. */
+  supersededBy?: string;
+}
+
+// --------------------------------------------------------------------------
+// memory.lesson.replace / memory.lesson.retire (T15658)
+// --------------------------------------------------------------------------
+
+/** Parameters for `memory.lesson.replace`. */
+export interface MemoryLessonReplaceParams {
+  /** Current lesson to replace. */
+  id: string;
+  /** Why the new rule applies. */
+  text: string;
+  /** The new one-line rule. */
+  title: string;
+  /** Store holding the lesson; found by id when omitted. */
+  scope?: MemoryScope;
+}
+/** Result of `memory.lesson.replace`. */
+export interface MemoryLessonReplaceResult {
+  /** The lesson now served. */
+  id: string;
+  /** The retired lesson. */
+  replacedId: string;
+  /** Store holding both. */
+  scope: MemoryScope;
+}
+
+/** Parameters for `memory.lesson.retire`. */
+export interface MemoryLessonRetireParams {
+  /** Current lesson to retire. */
+  id: string;
+  /** Why it no longer applies; kept in the audit log. */
+  reason: string;
+  /** Store holding the lesson; found by id when omitted. */
+  scope?: MemoryScope;
+}
+/** Result of `memory.lesson.retire`. */
+export interface MemoryLessonRetireResult {
+  /** The retired lesson. */
+  id: string;
+  /** Store holding it. */
+  scope: MemoryScope;
+  /** When it was retired. */
+  retiredAt: string;
 }
 
 // --------------------------------------------------------------------------

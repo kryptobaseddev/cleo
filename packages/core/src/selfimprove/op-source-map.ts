@@ -105,7 +105,10 @@ const OP_SOURCE_MAP: Readonly<Record<string, OpSourceEntry>> = {
   },
   'tasks.tree': {
     handlerFiles: ['packages/cleo/src/dispatch/domains/tasks.ts'],
-    coreFiles: ['packages/core/src/tasks/generic-tree.ts'],
+    coreFiles: [
+      'packages/core/src/tasks/engine-wrap.ts',
+      'packages/core/src/workgraph/containment.ts',
+    ],
   },
   'tasks.analyze': {
     handlerFiles: ['packages/cleo/src/dispatch/domains/tasks.ts'],

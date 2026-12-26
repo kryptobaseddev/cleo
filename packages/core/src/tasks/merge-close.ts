@@ -23,48 +23,71 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   closeSync,
   existsSync,
-  linkSync,
+  mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   statSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { basename, join } from 'node:path';
 import type {
   EngineResult,
   GhPrViewPayload,
   MacosRegressionSync,
   MergeAttributionReceipt,
+  MergeCloseRefreshResult,
   MergeDirective,
   MergedCleanupResult,
+  MergeLifecycleReceipt,
   MergePrOutcome,
   MergeReceipt,
   MergeSweepHooks,
   MergeSweepOptions,
+  MergeSweepReclaimedLock,
   MergeSweepReconcile,
   MergeSweepResult,
   MergeTaskOutcome,
+  ReviewCarry,
+  ReviewGap,
   ReviewVerdict,
   Task,
   TaskAuditLogRow,
+  WorktreeDependentsScan,
 } from '@cleocode/contracts';
+import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
-import { captureProjectScope, worktreeScope } from '../project-scope.js';
+import {
+  _resolveMainRepoFromGitlink,
+  captureProjectScope,
+  isGitLinkedCheckout,
+  retiredWorktreeRoot,
+  withoutWorktreeScope,
+  worktreeScope,
+} from '../project-scope.js';
 import type { RepoWorkflow } from '../release/ci-evidence.js';
+import { withLockSync } from '../store/lock.js';
+import { probePidLiveness } from '../store/pid-alive.js';
+import { createTaskCommandContext } from './command-context.js';
 
 /** The audit action of an applied `Closes:` / `Refs:` line. */
 export const MERGE_CLOSE_AUDIT_ACTION = 'merge_close';
 
 /** The audit action of the one rerun of a merge commit's cancelled CI run (never repeated). */
 export const MERGE_CLOSE_RERUN_ACTION = 'merge_close_rerun';
+
+/** The audit action of a merged task's retirement receipt (T15063): worker, sessions, worktree. */
+export const MERGE_LIFECYCLE_AUDIT_ACTION = 'merge_lifecycle';
 
 /** The audit action of a refusal already reported on the PR (posted once). */
 export const MERGE_CLOSE_REFUSED_ACTION = 'merge_close_refused';
@@ -74,6 +97,16 @@ export const MERGE_SWEEP_INTERVAL_MS = 5 * 60_000;
 
 /** A detached sweep child exits after this long, so a hung `gh` leaves no process behind. */
 export const MERGE_SWEEP_CHILD_TIMEOUT_MS = 2 * 60_000;
+
+/** How long a verdict's one-PR refresh waits for a running sweep to release the lock (T14817). */
+export const MERGE_REFRESH_LOCK_WAIT_MS = 5 * 60_000;
+
+/** A refresh child lives long enough to wait for the lock and then judge its PR (T14817). */
+export const MERGE_REFRESH_CHILD_TIMEOUT_MS =
+  MERGE_REFRESH_LOCK_WAIT_MS + MERGE_SWEEP_CHILD_TIMEOUT_MS;
+
+/** How often a waiting refresh tries the lock again. */
+const MERGE_LOCK_POLL_MS = 2_000;
 
 /** The lock file, under `.cleo/`: held for the whole of one sweep. */
 const SWEEP_LOCK_FILE = 'merge-sweep.lock';
@@ -95,8 +128,8 @@ export const MERGE_SWEEP_OVERLAP_MS = 15 * 60_000;
 export const MERGE_SWEEP_MAX_RUN_MS = 90_000;
 
 /**
- * A sweep lock whose heartbeat is older than this is stale and may be taken:
- * several times the longest a sweep runs ({@link MERGE_SWEEP_CHILD_TIMEOUT_MS}).
+ * Grace period for old or incomplete sweep tokens without a usable PID.
+ * A known live sweep retains its lock even when its heartbeat is late.
  */
 export const MERGE_SWEEP_LOCK_STALE_MS = 5 * MERGE_SWEEP_CHILD_TIMEOUT_MS;
 
@@ -177,6 +210,17 @@ export interface MergeCloseDeps {
   ): Promise<StepResult>;
   /** Complete the task, as `cleo done --pr` does after recording. */
   complete(storeRoot: string, taskId: string, prNumber: number): Promise<StepResult>;
+  /**
+   * The task's typed test gates the merge commit's green test jobs ran, keyed
+   * by task and requirement with each proof, and why CI could not be read
+   * (T14484); consulted only with `evidence.ciSatisfies` on. Unset: none is proven.
+   */
+  typedGateCiProof?(
+    storeRoot: string,
+    root: string,
+    task: Task,
+    mergeSha: string,
+  ): Promise<{ proven: ReadonlyMap<string, string>; problems: readonly string[] }>;
   /** Open issues carrying a label (one `gh` call), or null when `gh` failed. */
   listLabelledIssues(
     root: string,
@@ -208,21 +252,70 @@ export interface MergeCloseDeps {
    * `task/*` branches, nested repository copies. Runs only when
    * {@link MergeCloseDeps.canCleanup} says so.
    */
-  cleanupMerged?(storeRoot: string, taskIds: string[]): Promise<MergedCleanupResult>;
+  cleanupMerged?(
+    storeRoot: string,
+    taskIds: string[],
+    dryRun?: boolean,
+    mergePreview?: WorktreeDependentsScan,
+  ): Promise<MergedCleanupResult>;
+  /**
+   * Stop the worker processes of the tasks a merged PR closed (T14805), with the
+   * same per-task `endTaskWorker` that `cleo complete` runs: the task's own recorded
+   * process group only, never another task's or lane's. Runs on every applied sweep,
+   * before any cleanup or session end; throws when a stop fails. Returns the groups (or pids) signalled;
+   * under `dryRun` (T15063), those every ownership check proves and would signal.
+   */
+  endTaskWorkers?(storeRoot: string, taskIds: string[], dryRun?: boolean): Promise<number[]>;
   /**
    * Whether this sweep may delete (T14142). Off by default: a sweep that
    * deletes on its own proves itself on a few releases first.
    */
   canCleanup?(): boolean;
   /**
+   * End the spawned worker sessions of tasks a merged PR closed (T14803): only a
+   * session the spawn created whose `taskWork` names the task, never a lead's, a
+   * human's or the caller's own (T15063); throws when one could not end. Returns
+   * the ended session ids (under `dryRun`, T15063: those that would end). Idempotent:
+   * an ended session is skipped.
+   */
+  endTaskSessions?(storeRoot: string, taskIds: string[], dryRun?: boolean): Promise<string[]>;
+  /**
    * Reconcile the newest published release's provenance (T14102).
    */
   reconcile?(storeRoot: string): Promise<MergeSweepReconcile>;
   /**
-   * The independent reviewer verdicts recorded for a task's PR (T14122,
-   * `cleo review`). Unset: no verdicts, so nothing closes.
+   * Verify whether a pinned always-running CI scope gate marked a merged PR's
+   * heavy checks `not-applicable` (D11295, T15241). Consulted only when the
+   * PR's head rollup failed solely due to missing required checks (never
+   * failed, cancelled, or pending). Returns the verified scope ref, or null.
    */
-  reviewVerdicts?(storeRoot: string, taskId: string, prNumber: number): Promise<ReviewVerdict[]>;
+  verifyScopeNotApplicable?(
+    storeRoot: string,
+    root: string,
+    pr: MergedPrRecord,
+    dryRun: boolean,
+  ): Promise<CiScopeManifestRef | null>;
+  /**
+   * The independent reviewer verdicts recorded for a task's PR (T14122,
+   * `cleo review`). Unset: no verdicts, so nothing closes. Given the head being judged, a
+   * verdict on an older head whose net diff is unchanged reads as on it (T14908); `record: false`
+   * (a dry run) applies the carry without writing its audit row.
+   */
+  reviewVerdicts?(
+    storeRoot: string,
+    taskId: string,
+    prNumber: number,
+    headSha?: string,
+    opts?: { record?: boolean },
+  ): Promise<ReviewVerdict[]>;
+  /** Stored and withdrawn reviewers (T14806); a throw holds the PR. Defaults to the store's audit log. */
+  reviewerState?(
+    storeRoot: string,
+    taskIds: readonly string[],
+    prNumber: number,
+  ): Promise<{ named: string[]; withdrawn: string[] }>;
+  /** The agents that authored the PR's tasks, as reviewer keys; a named reviewer among them is held (T14806 review). */
+  authorAgents?(storeRoot: string, prNumber: number, taskIds: readonly string[]): Promise<string[]>;
   /**
    * The workflow whose push run on a merge commit stands for a required check
    * (T14535): the `workflow` of the check's `release.prRequiredWorkflows`
@@ -253,6 +346,8 @@ export interface MergeCloseDeps {
   rerunRun(root: string, runId: number): Promise<boolean>;
   /** The clock (ms), for the run cap, backoff and age-out; tests inject it. */
   now?(): number;
+  /** Wait `ms` (a refresh waiting for the sweep lock, T14817); tests inject it. */
+  sleep?(ms: number): Promise<void>;
   /**
    * Whether this sweep may rerun a cancelled merge-commit CI run. Opt-in:
    * since T14136 a rerun gets its own per-sha concurrency group, but only on a
@@ -299,6 +394,8 @@ export interface MergeCiRun {
   status: string;
   /** The conclusion once completed, else null. */
   conclusion: string | null;
+  /** The run's page on GitHub, named in every wait and refusal (T14874); absent when gh gave none. */
+  url?: string;
 }
 
 /** `gh`'s answer when `--workflow` names no workflow of the repository. */
@@ -321,6 +418,31 @@ async function workflowAbsent(
   if (!listed?.ok) return false;
   return !listed.workflows.some((w) => w.name === workflow || basename(w.path) === workflow);
 }
+
+/** The width GitHub keeps of a commit status description. */
+const STATUS_DESCRIPTION_MAX = 140;
+
+/** `" (judged 2026-12-10 16:45Z)"`: when a status was judged, appended to its description (T14817). */
+const JUDGED_SUFFIX = / \(judged \d{4}-\d{2}-\d{2} \d{2}:\d{2}Z\)$/;
+
+/** A status description with the time it was judged, within GitHub's width. */
+function withJudgedAt(base: string, atMs: number): string {
+  const stamp = new Date(atMs).toISOString().slice(0, 16).replace('T', ' ');
+  const suffix = ` (judged ${stamp}Z)`;
+  return base.slice(0, STATUS_DESCRIPTION_MAX - suffix.length) + suffix;
+}
+
+/** The description without its judged-at time: what decides whether the status changed. */
+function withoutJudgedAt(description: string): string {
+  return description.replace(JUDGED_SUFFIX, '');
+}
+
+/**
+ * Verdict gaps that mean a criterion still awaits review on the head (no
+ * verdict, one on an older head, or one on an edited criterion): the PR's
+ * status is `pending` for them, never `failure` (T15041).
+ */
+const AWAITING_REVIEW: ReadonlySet<ReviewGap['kind']> = new Set(['missing', 'stale', 'edited']);
 
 /** The commit status the pre-merge verdict check sets on an open PR's head. */
 export const MERGE_CLOSE_STATUS_CONTEXT = 'cleo/merge-close';
@@ -360,6 +482,108 @@ async function currentTexts(
 
 const DIRECTIVE_LINE = /^[ \t>*-]*(Closes|Refs)[ \t]*:[ \t]*(.*)$/gim;
 const DIRECTIVE_PAYLOAD = /^(T\d+)\s+(AC\d+(?:\s*,\s*AC\d+)*)\s*$/i;
+/**
+ * One loosely written task item (T14774): a task id, optional criteria
+ * (comma- or space-separated), an optional separator. Used only to build the
+ * exact rewrite of a malformed line; the stored grammar stays strict
+ * (council 2026-12-10, KEEP: one task per line, every criterion named).
+ */
+const LOOSE_ITEM = /^\s*(T\d+)\b(?:[\s:]+(AC\d+(?:\s*[,\s]\s*AC\d+)*)\b)?\s*(?:[,;&+]|\band\b)?/i;
+
+/** A task item read loosely from a CLEO line (T14774); `acs` is empty for a bare id. */
+export interface LooseDirectiveItem {
+  /** `closes` or `refs`, from the line's keyword. */
+  kind: MergeDirective['kind'];
+  /** The task the item names. */
+  taskId: string;
+  /** Criteria written for it, or empty when the line named none. */
+  acs: string[];
+}
+
+/** Read a payload's task items loosely (T14774); stops at the first non-item text. */
+function looseItems(kind: MergeDirective['kind'], payload: string): LooseDirectiveItem[] {
+  const items: LooseDirectiveItem[] = [];
+  let rest = payload;
+  for (;;) {
+    const match = LOOSE_ITEM.exec(rest);
+    if (!match || match[0].length === 0) break;
+    const acs = (match[2] ?? '')
+      .split(/[\s,]+/)
+      .filter((a) => a.length > 0)
+      .map((a) => a.toUpperCase());
+    items.push({ kind, taskId: (match[1] ?? '').toUpperCase(), acs: [...new Set(acs)] });
+    rest = rest.slice(match[0].length);
+  }
+  return items;
+}
+
+/**
+ * Every CLEO `Closes:` / `Refs:` task item in a body, read loosely and folded
+ * per task (T14774): `closes` wins over `refs`, criteria are unioned, and a
+ * bare id anywhere leaves the criteria empty (every criterion).
+ *
+ * @param body - The PR body.
+ * @returns One item per task, in first-seen order.
+ */
+export function looseMergeDirectives(body: string): LooseDirectiveItem[] {
+  const folded: LooseDirectiveItem[] = [];
+  const bare = new Set<string>();
+  for (const match of body.matchAll(DIRECTIVE_LINE)) {
+    const kind = (match[1] ?? '').toLowerCase() === 'closes' ? 'closes' : 'refs';
+    const payload = (match[2] ?? '').replace(/`/g, '').trim();
+    if (!/^T\d/i.test(payload)) continue;
+    for (const item of looseItems(kind, payload)) {
+      const prior = folded.find((f) => f.taskId === item.taskId);
+      if (item.acs.length === 0) bare.add(item.taskId);
+      if (!prior) {
+        folded.push({ ...item });
+        continue;
+      }
+      if (item.kind === 'closes') prior.kind = 'closes';
+      prior.acs = [...new Set([...prior.acs, ...item.acs])];
+    }
+  }
+  for (const f of folded) if (bare.has(f.taskId)) f.acs = [];
+  return folded;
+}
+
+/** Render one strict line; `acs` empty renders the `AC…` placeholder. */
+function strictLine(item: LooseDirectiveItem): string {
+  const keyword = item.kind === 'closes' ? 'Closes' : 'Refs';
+  return `${keyword}: ${item.taskId} ${item.acs.length > 0 ? item.acs.join(',') : 'AC…'}`;
+}
+
+/**
+ * The exact lines that replace a body's malformed `Closes:` / `Refs:` lines
+ * (T14774): one strict line per task, a bare id expanded to the task's own
+ * criteria from the store, a multi-task line split, a task named twice folded
+ * into one line. A task the store does not know keeps the `AC…` placeholder.
+ *
+ * @param storeRoot - The CLEO store.
+ * @param body - The PR body.
+ * @returns The rewrite, one strict line per task.
+ */
+export async function rewriteMergeDirectives(storeRoot: string, body: string): Promise<string[]> {
+  const items = looseMergeDirectives(body);
+  if (items.length === 0) return [];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(storeRoot);
+  const lines: string[] = [];
+  for (const item of items) {
+    if (item.acs.length > 0) {
+      lines.push(strictLine(item));
+      continue;
+    }
+    const task = await accessor.loadSingleTask(item.taskId).catch(() => null);
+    const rows = task ? await accessor.getAcRows(item.taskId) : [];
+    const acs = [...rows]
+      .filter((row) => row.kind !== 'child_task')
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((row) => `AC${row.ordinal}`);
+    lines.push(strictLine({ ...item, acs }));
+  }
+  return lines;
+}
 
 /**
  * Parse a PR body's `Closes:` / `Refs:` lines (T14101). A line whose payload
@@ -387,20 +611,63 @@ export function parseMergeDirectives(body: string): {
     if (!/^T\d/i.test(payload)) continue;
     const parsed = DIRECTIVE_PAYLOAD.exec(payload);
     if (!parsed) {
+      // T14774: say exactly what to write instead (one strict line per task).
+      const items = looseItems(keyword === 'Closes' ? 'closes' : 'refs', payload);
+      const rewrite = items.length > 0 ? ` rewrite as: ${items.map(strictLine).join(' | ')}` : '';
       errors.push(
-        `"${keyword}: ${payload}" is not "${keyword}: T#### AC1,AC2": name the task, then every criterion this PR delivers (no wildcard).`,
+        `"${keyword}: ${payload}" is not "${keyword}: T#### AC1,AC2": one task per line, then every criterion this PR delivers (no wildcard).${rewrite}`,
       );
       continue;
     }
     const taskId = (parsed[1] ?? '').toUpperCase();
-    if (directives.some((d) => d.taskId === taskId)) {
-      errors.push(`${taskId} is named on more than one Closes:/Refs: line; use one line per task.`);
+    const named = directives.find((d) => d.taskId === taskId);
+    if (named) {
+      const acs = [
+        ...new Set([
+          ...named.acs,
+          ...(parsed[2] ?? '').split(',').map((a) => a.trim().toUpperCase()),
+        ]),
+      ];
+      const kind = named.kind === 'closes' || keyword === 'Closes' ? 'closes' : 'refs';
+      errors.push(
+        `${taskId} is named on more than one Closes:/Refs: line; use one line per task: rewrite as: ${strictLine({ kind, taskId, acs })}`,
+      );
       continue;
     }
     const acs = [...new Set((parsed[2] ?? '').split(',').map((a) => a.trim().toUpperCase()))];
     directives.push({ kind: keyword === 'Closes' ? 'closes' : 'refs', taskId, acs });
   }
   return { directives, errors };
+}
+
+async function judgeMergedPrDetailed(
+  pr: MergedPrRecord,
+  required: readonly string[],
+): Promise<{ receipt: MergeReceipt; checksStatus: 'missing' | 'pending' | 'failed' | null }> {
+  const { directives, errors } = parseMergeDirectives(pr.body);
+  const { evaluateRollup } = await import('../release/pr-evidence.js');
+  const ci = evaluateRollup(pr.statusCheckRollup ?? [], required, { prNumber: pr.number });
+  const closesNothing =
+    errors.length > 0
+      ? `its Closes:/Refs: lines are malformed: ${errors.join(' ')}`
+      : directives.length === 0
+        ? 'its body names no task (add "Closes: T#### AC1,AC2" or "Refs: T#### AC1").'
+        : !ci.ok
+          ? `its required checks were not green on its head ${pr.headRefOid?.slice(0, 12) ?? '(unknown)'}: ${ci.reason}`
+          : undefined;
+  return {
+    receipt: {
+      prNumber: pr.number,
+      mergeSha: pr.mergeCommitSha,
+      headSha: pr.headRefOid,
+      directives,
+      errors,
+      ciGreen: ci.ok,
+      ...(ci.ok ? {} : { ciReason: ci.reason }),
+      ...(closesNothing !== undefined ? { closesNothing } : {}),
+    },
+    checksStatus: ci.ok ? null : ci.checksStatus,
+  };
 }
 
 /**
@@ -416,27 +683,7 @@ export async function judgeMergedPr(
   pr: MergedPrRecord,
   required: readonly string[],
 ): Promise<MergeReceipt> {
-  const { directives, errors } = parseMergeDirectives(pr.body);
-  const { evaluateRollup } = await import('../release/pr-evidence.js');
-  const ci = evaluateRollup(pr.statusCheckRollup ?? [], required, { prNumber: pr.number });
-  const closesNothing =
-    errors.length > 0
-      ? `its Closes:/Refs: lines are malformed: ${errors.join(' ')}`
-      : directives.length === 0
-        ? 'its body names no task (add "Closes: T#### AC1,AC2" or "Refs: T#### AC1").'
-        : !ci.ok
-          ? `its required checks were not green on its head ${pr.headRefOid?.slice(0, 12) ?? '(unknown)'}: ${ci.reason}`
-          : undefined;
-  return {
-    prNumber: pr.number,
-    mergeSha: pr.mergeCommitSha,
-    headSha: pr.headRefOid,
-    directives,
-    errors,
-    ciGreen: ci.ok,
-    ...(ci.ok ? {} : { ciReason: ci.reason }),
-    ...(closesNothing !== undefined ? { closesNothing } : {}),
-  };
+  return (await judgeMergedPrDetailed(pr, required)).receipt;
 }
 
 /** The persisted cursor: the newest merge read, and an unread older window. */
@@ -593,80 +840,418 @@ function writeSweepState(storeRoot: string, state: SweepState): void {
   renameSync(tmp, path);
 }
 
+/** Options for {@link acquireHeartbeatLock} (T14616). */
+export interface HeartbeatLockOptions {
+  /**
+   * Probe a PID's process start time (`ps -o lstart=` in UTC/C locale).
+   * Defaults to {@link readProcessStartTime} when a liveness probe is supplied.
+   */
+  readStartTime?: (pid: number) => string | null;
+  /** Called once when acquisition reclaims a stale lock. */
+  onReclaimed?: (info: MergeSweepReclaimedLock) => void;
+  /**
+   * Release the lock automatically on normal exit, uncaught exception, or
+   * termination signals (`SIGINT`, `SIGTERM`, `SIGHUP`). Defaults to `true`.
+   */
+  releaseOnExit?: boolean;
+}
+
 /**
- * Take the sweep lock for a store (T14101): an `O_EXCL` lock file held for
- * the whole sweep, its mtime refreshed while the sweep runs. A lock whose
- * heartbeat is older than {@link MERGE_SWEEP_LOCK_STALE_MS} is moved aside by
- * `rename` (only one caller's rename succeeds) and taken. Null when another
- * sweep holds it.
+ * Take the sweep lock for a store (T14101, T14616, T14840): an `O_EXCL` lock
+ * file held for the whole sweep. Records owner PID, host, process start time,
+ * and kernel boot scope; reclaims an exited or PID-recycled local holder
+ * immediately via atomic rename-aside + `O_EXCL`. A live holder is never
+ * displaced. Foreign or unrecognized tokens retain the heartbeat grace period.
  *
  * @param storeRoot - CLEO store root.
+ * @param now - Clock (ms).
+ * @param onReclaimed - Optional callback invoked if a stale lock was reclaimed.
+ * @param options - Optional overrides (e.g. start-time probe for tests).
  * @returns The release function, or null.
  */
 export function acquireMergeSweepLock(
   storeRoot: string,
   now: () => number = Date.now,
+  onReclaimed?: (info: MergeSweepReclaimedLock) => void,
+  options?: Omit<HeartbeatLockOptions, 'onReclaimed'>,
 ): (() => void) | null {
   return acquireHeartbeatLock(
     join(storeRoot, '.cleo', SWEEP_LOCK_FILE),
     MERGE_SWEEP_LOCK_STALE_MS,
     now,
+    probePidLiveness,
+    onReclaimed || options ? { ...options, ...(onReclaimed ? { onReclaimed } : {}) } : undefined,
   );
+}
+
+// A boot UUID cannot change within this process. Avoid a sysctl on every
+// retry while a verdict waits for a sweep.
+let cachedSweepPidScope: string | undefined;
+
+// Keep PS locale/TZ pinning inline (matching @cleocode/contracts/process-probe)
+// so merge-close.ts adds zero runtime modules to the built CLI startup graph (Gate 39).
+const PS_STABLE_ENV_OVERRIDES = { TZ: 'UTC', LC_ALL: 'C', LANG: 'C' } as const;
+
+let cachedOwnProcessStartTime: string | null | undefined;
+
+/**
+ * Read a process's start time via `ps -o lstart=` in UTC/C locale (T14616).
+ * Returns `null` on Windows, for invalid PIDs, or when `ps` cannot answer.
+ */
+function readProcessStartTime(pid: number): string | null {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff) {
+    return null;
+  }
+  if (pid === process.pid && cachedOwnProcessStartTime !== undefined) {
+    return cachedOwnProcessStartTime;
+  }
+  try {
+    const out = execFileSync(
+      'ps',
+      ['-o', 'lstart=', '-p', String(pid)],
+      boundedExecOptions({
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2000,
+        maxBuffer: 1024,
+        env: { ...process.env, ...PS_STABLE_ENV_OVERRIDES },
+      }),
+    ).trim();
+    const normalized = out.length > 0 ? out.replace(/\s+/g, ' ') : null;
+    if (pid === process.pid) cachedOwnProcessStartTime = normalized;
+    return normalized;
+  } catch {
+    if (pid === process.pid) cachedOwnProcessStartTime = null;
+    return null;
+  }
+}
+
+/**
+ * A hostname alone does not identify a machine. Require the kernel's boot
+ * UUID and, on Linux, its PID namespace before probing a shared store's PID.
+ * Unavailable or unrecognized identities retain the usual heartbeat grace.
+ */
+function sweepPidScope(): string | null {
+  if (cachedSweepPidScope) return cachedSweepPidScope;
+  try {
+    const host = hostname();
+    if (!host) return null;
+    let boot: string;
+    const scope = [process.platform, host];
+    if (process.platform === 'linux') {
+      boot = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+      const namespace = readlinkSync('/proc/self/ns/pid');
+      if (!/^pid:\[\d+\]$/.test(namespace)) return null;
+      scope.push(boot, namespace);
+    } else if (process.platform === 'darwin') {
+      boot = execFileSync(
+        '/usr/sbin/sysctl',
+        ['-n', 'kern.bootsessionuuid'],
+        boundedExecOptions({
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2000,
+          maxBuffer: 1024,
+        }),
+      ).trim();
+      scope.push(boot);
+    } else {
+      return null;
+    }
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(boot)) return null;
+    cachedSweepPidScope = createHash('sha256').update(JSON.stringify(scope)).digest('hex');
+    return cachedSweepPidScope;
+  } catch {
+    return null;
+  }
+}
+
+const SCOPED_LOCK_TOKEN_RE =
+  /^([1-9]\d*):(\d+):\d+(?:\.\d+)?(?:e-\d+)?(?::host=([^:\s]+))?(?::start=([^:\s]+))?:v1:([a-f0-9]{64})$/;
+const LEGACY_LOCK_TOKEN_RE = /^([1-9]\d*):(\d+):/;
+
+interface ParsedLockToken {
+  pid: number | null;
+  acquiredAtMs: number | null;
+  host: string | null;
+  startedAt: string | null;
+  scope: string | null;
+}
+
+function decodeTokenField(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseLockToken(raw: string): ParsedLockToken {
+  const scoped = SCOPED_LOCK_TOKEN_RE.exec(raw);
+  if (scoped) {
+    return {
+      pid: Number(scoped[1]),
+      acquiredAtMs: Number(scoped[2]),
+      host: decodeTokenField(scoped[3]),
+      startedAt: decodeTokenField(scoped[4]),
+      scope: scoped[5] ?? null,
+    };
+  }
+  const legacy = LEGACY_LOCK_TOKEN_RE.exec(raw);
+  if (legacy) {
+    return {
+      pid: Number(legacy[1]),
+      acquiredAtMs: Number(legacy[2]),
+      host: null,
+      startedAt: null,
+      scope: null,
+    };
+  }
+  return { pid: null, acquiredAtMs: null, host: null, startedAt: null, scope: null };
+}
+
+function buildLockToken(
+  acquiredAtMs: number,
+  scope: string | null,
+  readStartTime: (pid: number) => string | null,
+): string {
+  let token = `${process.pid}:${acquiredAtMs}:${Math.random()}`;
+  if (scope) {
+    const host = hostname();
+    if (host) token += `:host=${encodeURIComponent(host)}`;
+    const ownStart = readStartTime(process.pid);
+    if (ownStart) token += `:start=${encodeURIComponent(ownStart)}`;
+    token += `:v1:${scope}`;
+  }
+  return token;
+}
+
+function classifyStaleLock(
+  lock: string,
+  parsed: ParsedLockToken,
+  scope: string | null,
+  staleMs: number,
+  now: () => number,
+  probe: typeof probePidLiveness | undefined,
+  readStartTime: (pid: number) => string | null,
+): MergeSweepReclaimedLock['reason'] | null {
+  if (probe && scope && parsed.scope === scope && parsed.pid !== null) {
+    if (parsed.pid <= 1 || parsed.pid > 0x7fffffff) return null;
+    const state = probe(parsed.pid);
+    if (state === 'gone') return 'pid-dead';
+    if (state === 'alive' && parsed.startedAt !== null) {
+      const currentStart = readStartTime(parsed.pid);
+      if (currentStart !== null && currentStart !== parsed.startedAt) return 'pid-reused';
+    }
+    return null;
+  }
+  return now() - statSync(lock).mtimeMs >= staleMs ? 'stale-heartbeat' : null;
+}
+
+const LOCK_RELEASE_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
+interface ActiveHeartbeatLock {
+  readonly release: () => void;
+}
+
+const activeHeartbeatLocks = new Set<ActiveHeartbeatLock>();
+let heartbeatExitHooksInstalled = false;
+const heartbeatSignalHandlers = new Map<NodeJS.Signals, () => void>();
+
+function releaseAllActiveHeartbeatLocks(): void {
+  for (const entry of [...activeHeartbeatLocks]) {
+    entry.release();
+  }
+}
+
+function onHeartbeatProcessExit(): void {
+  releaseAllActiveHeartbeatLocks();
+}
+
+function onHeartbeatUncaughtException(): void {
+  releaseAllActiveHeartbeatLocks();
+}
+
+function installHeartbeatExitHooks(): void {
+  if (heartbeatExitHooksInstalled) return;
+  heartbeatExitHooksInstalled = true;
+  process.on('exit', onHeartbeatProcessExit);
+  process.on('uncaughtExceptionMonitor', onHeartbeatUncaughtException);
+  for (const sig of LOCK_RELEASE_SIGNALS) {
+    const handler = (): void => {
+      releaseAllActiveHeartbeatLocks();
+      if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+    };
+    heartbeatSignalHandlers.set(sig, handler);
+    // Prepend so our cleanup removes itself before passive exit-hook listeners
+    // (such as proper-lockfile's signal-exit) check process.listeners(sig).length.
+    process.prependListener(sig, handler);
+  }
+}
+
+function uninstallHeartbeatExitHooks(): void {
+  if (!heartbeatExitHooksInstalled) return;
+  heartbeatExitHooksInstalled = false;
+  process.removeListener('exit', onHeartbeatProcessExit);
+  process.removeListener('uncaughtExceptionMonitor', onHeartbeatUncaughtException);
+  for (const [sig, handler] of heartbeatSignalHandlers) {
+    process.removeListener(sig, handler);
+  }
+  heartbeatSignalHandlers.clear();
+}
+
+/**
+ * Describe an existing sweep lock for `skippedReason` (T14840): reports the
+ * holder PID (and host, if recorded) and lock age in seconds.
+ */
+function describeHeldSweepLock(storeRoot: string, now: () => number): string {
+  const lock = join(storeRoot, '.cleo', SWEEP_LOCK_FILE);
+  try {
+    const raw = readFileSync(lock, 'utf-8');
+    const st = statSync(lock);
+    const parsed = parseLockToken(raw);
+    const currentMs = now();
+    const refMs =
+      parsed.acquiredAtMs !== null && parsed.acquiredAtMs <= currentMs
+        ? parsed.acquiredAtMs
+        : st.mtimeMs;
+    const ageSec = Math.max(0, Math.round((currentMs - refMs) / 1000));
+    const parts: string[] = [];
+    if (parsed.pid !== null) {
+      parts.push(parsed.host ? `pid ${parsed.pid} on ${parsed.host}` : `pid ${parsed.pid}`);
+    }
+    parts.push(`lock age ${ageSec}s`);
+    return `another merge sweep is running (${parts.join(', ')})`;
+  } catch {
+    return 'another merge sweep is running';
+  }
 }
 
 /**
  * Take an `O_EXCL` lock file held for a whole run, its mtime refreshed every
- * 30 s while the run lasts (the lock behind {@link acquireMergeSweepLock};
- * the worktree census uses it too, T14275). A lock whose heartbeat is older
- * than `staleMs` is moved aside by `rename` (only one caller's rename
- * succeeds) and taken. Null when another run holds it.
+ * 30 s while the run lasts. Sweep locks also prove an exited or PID-recycled
+ * local holder via `kill(pid, 0)` plus process start time, and release on
+ * normal exit, uncaught error, or `SIGINT`/`SIGTERM`/`SIGHUP`. Unscoped locks
+ * (including the worktree census) use heartbeat age.
  *
  * @param lock - The lock file path.
- * @param staleMs - Heartbeat age after which the lock is stale.
+ * @param staleMs - Heartbeat age after which an unscoped/foreign lock is stale.
  * @param now - Clock (ms).
+ * @param probe - For local sweep locks, use holder liveness for complete tokens.
+ * @param options - Optional start-time probe, reclaim callback, and exit-hook toggle.
  * @returns The release function, or null.
  */
 export function acquireHeartbeatLock(
   lock: string,
   staleMs: number,
   now: () => number = Date.now,
+  probe?: typeof probePidLiveness,
+  options?: HeartbeatLockOptions,
 ): (() => void) | null {
+  const scope = probe ? sweepPidScope() : null;
+  const readStartTime = options?.readStartTime ?? readProcessStartTime;
   let judged: string | null = null;
   try {
-    if (now() - statSync(lock).mtimeMs < staleMs) return null;
     judged = readFileSync(lock, 'utf-8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
   }
-  if (judged !== null && !stealStaleLock(lock, judged)) return null;
-  const token = `${process.pid}:${Date.now()}:${Math.random()}`;
-  try {
-    const fd = openSync(lock, 'wx');
-    writeFileSync(fd, token);
-    closeSync(fd);
-  } catch {
+  let token = '';
+  let acquiredAt = 0;
+  const writeOwnLock = (): boolean => {
+    acquiredAt = Math.max(0, Math.trunc(now()));
+    token = buildLockToken(acquiredAt, scope, readStartTime);
+    try {
+      const fd = openSync(lock, 'wx');
+      try {
+        writeFileSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let reclaimedParsed: ParsedLockToken | null = null;
+  let reclaimedReason: MergeSweepReclaimedLock['reason'] | null = null;
+  let prevMtimeMs: number | null = null;
+  if (judged !== null) {
+    try {
+      const parsed = parseLockToken(judged);
+      try {
+        prevMtimeMs = statSync(lock).mtimeMs;
+      } catch {
+        prevMtimeMs = null;
+      }
+      const checkStale = (): MergeSweepReclaimedLock['reason'] | null =>
+        classifyStaleLock(lock, parsed, scope, staleMs, now, probe, readStartTime);
+      const initialReason = checkStale();
+      if (initialReason === null) return null;
+      reclaimedReason = initialReason;
+      const won = stealStaleLock(
+        lock,
+        judged,
+        () => {
+          const rechecked = checkStale();
+          if (rechecked !== null) reclaimedReason = rechecked;
+          return rechecked !== null;
+        },
+        writeOwnLock,
+      );
+      if (!won) return null;
+      reclaimedParsed = parsed;
+    } catch {
+      return null;
+    }
+  } else if (!writeOwnLock()) {
     return null;
   }
   // T14139: a third party may have swapped the lock between our steal and our
   // create; sweep only if the lock path holds our own token.
   if (!lockHolds(lock, token)) return null;
+  if (reclaimedParsed !== null && reclaimedReason !== null && options?.onReclaimed) {
+    const refMs =
+      reclaimedParsed.acquiredAtMs !== null && reclaimedParsed.acquiredAtMs <= acquiredAt
+        ? reclaimedParsed.acquiredAtMs
+        : (prevMtimeMs ?? acquiredAt);
+    options.onReclaimed({
+      pid: reclaimedParsed.pid,
+      host: reclaimedParsed.host,
+      reason: reclaimedReason,
+      ageMs: Math.max(0, acquiredAt - refMs),
+    });
+  }
   const heartbeat = setInterval(() => {
     try {
-      const now = new Date();
-      utimesSync(lock, now, now);
+      const refreshed = new Date();
+      utimesSync(lock, refreshed, refreshed);
     } catch {
       // A lost lock is noticed at release.
     }
   }, 30_000);
   heartbeat.unref();
-  return () => {
-    clearInterval(heartbeat);
-    try {
-      if (lockHolds(lock, token)) unlinkSync(lock);
-    } catch {
-      // Already gone or taken over: nothing of ours to remove.
-    }
+  let released = false;
+  const entry: ActiveHeartbeatLock = {
+    release: () => {
+      if (released) return;
+      released = true;
+      clearInterval(heartbeat);
+      activeHeartbeatLocks.delete(entry);
+      if (activeHeartbeatLocks.size === 0) uninstallHeartbeatExitHooks();
+      try {
+        if (lockHolds(lock, token)) unlinkSync(lock);
+      } catch {
+        // Already gone or taken over: nothing of ours to remove.
+      }
+    },
   };
+  if (options?.releaseOnExit !== false) {
+    activeHeartbeatLocks.add(entry);
+    installHeartbeatExitHooks();
+  }
+  return entry.release;
 }
 
 /**
@@ -686,49 +1271,44 @@ export function lockHolds(lock: string, token: string): boolean {
 }
 
 /**
- * Move aside the stale lock whose token was `judged`, and only that one: rename
- * it to a unique name and read the token there. Another stealer may have
- * replaced the stale lock with a fresh one between the read and the rename; if
- * the renamed file is not the judged one, put it back (`link` refuses to
- * clobber a lock created meanwhile) and give up.
+ * Serialize stale takeovers, recheck the judged token while holding the
+ * takeover guard, atomically rename the stale lock aside before unlinking it,
+ * and optionally run `afterRemove` (e.g. `O_EXCL` create) before releasing the
+ * takeover guard.
  *
  * @param lock - The lock path.
  * @param judged - The token read from the lock judged stale.
- * @returns True when the judged lock was removed.
+ * @param stillStale - Recheck the heartbeat or PID while holding the takeover guard.
+ * @param afterRemove - Optional callback run while still holding the takeover guard.
+ * @returns True when the judged lock was removed (and `afterRemove`, if given, succeeded).
  * @internal Exported for tests.
  */
-export function stealStaleLock(lock: string, judged: string): boolean {
-  const aside = `${lock}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+export function stealStaleLock(
+  lock: string,
+  judged: string,
+  stillStale: () => boolean = () => true,
+  afterRemove?: () => boolean,
+): boolean {
   try {
-    renameSync(lock, aside);
+    return withLockSync(
+      lock + '.takeover',
+      () => {
+        if (!lockHolds(lock, judged) || !stillStale()) return false;
+        const aside = `${lock}.reclaimed.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+        renameSync(lock, aside);
+        try {
+          unlinkSync(aside);
+        } catch {
+          // Best-effort cleanup of the renamed-aside stale lock file.
+        }
+        return afterRemove ? afterRemove() : true;
+      },
+      { waitMs: 0 },
+    );
   } catch {
+    // A competing takeover, a lost lock or a filesystem error is not a win.
     return false;
   }
-  let got: string | null = null;
-  try {
-    got = readFileSync(aside, 'utf-8');
-  } catch {
-    // Unreadable: treat as not the judged lock.
-  }
-  if (got !== judged) {
-    try {
-      linkSync(aside, lock);
-    } catch {
-      // A newer lock already stands; it is the live one.
-    }
-    try {
-      unlinkSync(aside);
-    } catch {
-      // Nothing left to clean.
-    }
-    return false;
-  }
-  try {
-    unlinkSync(aside);
-  } catch {
-    // Already gone.
-  }
-  return true;
 }
 
 /**
@@ -817,7 +1397,36 @@ export function mergeSweepSpawnAllowed(env: NodeJS.ProcessEnv, home = homedir())
  * @task T14189
  */
 export function mergeSweepChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...discoveryEnv(env), CLEO_MERGE_SWEEP: 'off', CLEO_MERGE_SWEEP_CHILD: '1' };
+  // T15505: a worker shell's worktree scope would make the child's project root the worktree,
+  // which the sweep may outlive; the child resolves the project from its own cwd instead.
+  return {
+    ...withoutWorktreeScope(discoveryEnv(env)),
+    CLEO_MERGE_SWEEP: 'off',
+    CLEO_MERGE_SWEEP_CHILD: '1',
+  };
+}
+
+/**
+ * The root a merge sweep writes under (T15505): the main checkout for a linked worktree, null for
+ * a disposed worktree or a missing directory, else the root itself. A worktree is disposed when its
+ * task merges, often while a detached sweep started from it is still running; a sweep that
+ * kept the worktree path recreated it (`.cleo/cleo.db`, `merge-sweep.json`) as an unregistered
+ * folder that blocked reprovisioning. Nothing here creates a directory.
+ *
+ * @param root - The root the caller resolved (a worker shell resolves its worktree).
+ * @returns The store owner to sweep, or null when nothing may be written there.
+ * @example
+ * ```ts
+ * mergeSweepStoreRoot('/wt/T1'); // '/home/u/project' while the worktree is live, null once removed
+ * ```
+ * @task T15505
+ */
+export function mergeSweepStoreRoot(root: string): string | null {
+  const main = _resolveMainRepoFromGitlink(root);
+  if (main !== null) return main;
+  // A linked checkout whose main repository is not a CLEO project owns no store.
+  if (isGitLinkedCheckout(root)) return null;
+  return existsSync(root) && retiredWorktreeRoot(root) === null ? root : null;
 }
 
 /**
@@ -856,7 +1465,14 @@ async function priorBindings(
   taskId: string,
   prNumber: number,
   mergeSha: string | null,
-): Promise<{ acs: Set<string>; applied: boolean; reported: Set<string> }> {
+): Promise<{
+  acs: Set<string>;
+  /** This PR already closed the task, or bound its criteria with a Refs: line. */
+  applied: boolean;
+  /** This PR already closed the task (a Refs: binding does not count). */
+  closedByPr: boolean;
+  reported: Set<string>;
+}> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const rows: TaskAuditLogRow[] = await accessor.queryAuditLog({
@@ -866,11 +1482,13 @@ async function priorBindings(
   const acs = new Set<string>();
   const reported = new Set<string>();
   let applied = false;
+  let closedByPr = false;
   for (const row of rows) {
     const details = JSON.parse(row.detailsJson ?? '{}') as {
       prNumber?: number;
       mergeSha?: string | null;
       acs?: string[];
+      kind?: string;
       reason?: string;
       outcome?: 'refused' | 'waiting';
     };
@@ -880,9 +1498,13 @@ async function priorBindings(
       continue;
     }
     for (const ac of details.acs ?? []) acs.add(ac);
-    if (samePr) applied = true;
+    if (samePr) {
+      applied = true;
+      // A row with no kind is an older closing row; only a Refs: row binds without closing.
+      if (details.kind !== 'refs') closedByPr = true;
+    }
   }
-  return { acs, applied, reported };
+  return { acs, applied, closedByPr, reported };
 }
 
 async function appendMergeAudit(
@@ -922,6 +1544,7 @@ async function mergeCiWait(
   dryRun: boolean,
   refusal: string,
 ): Promise<{ reason: string; reran: boolean; final?: boolean } | null> {
+  const context = createTaskCommandContext(storeRoot, root);
   const sha = pr.mergeCommitSha;
   if (sha === null) return null;
   const check = (await deps.requiredChecks(storeRoot, 'push'))[0];
@@ -943,7 +1566,7 @@ async function mergeCiWait(
           `\`gh run list --workflow ${workflow}\` found no such workflow (${run.error.trim()}). ` +
           `Fix: set release.prRequiredWorkflows[].workflow for that check in .cleo/project-context.json ` +
           `to its workflow file or name, e.g. {"name":"${check}","workflow":".github/workflows/ci.yml"}, ` +
-          `then \`cleo done --from-merge ${pr.number}\``,
+          `then \`${context.cleo(`cleo done --from-merge ${pr.number}`)}\``,
         reran: false,
         final: true,
       };
@@ -954,25 +1577,31 @@ async function mergeCiWait(
   }
   if (run === null)
     return { reason: `no ${workflow} run on merge commit ${short} yet`, reran: false };
+  // T14874: every wait and refusal on a run names the run, so a reader opens it.
+  const seen = run.url ? ` (run ${run.url})` : ` (run ${run.runId})`;
   if (run.status !== 'completed')
-    return { reason: `${workflow} on merge commit ${short} is ${run.status}`, reran: false };
+    return {
+      reason: `${workflow} on merge commit ${short} is ${run.status}${seen}; nothing closes until it finishes green`,
+      reran: false,
+    };
   const { CURRENT_HEAD_STAND_IN_OPEN } = await import('../release/ci-evidence.js');
   // T14434: the ci: refusal says so while only a green head run is missing.
   const standInOpen = refusal.includes(CURRENT_HEAD_STAND_IN_OPEN);
-  const recheck = `re-checked every sweep; \`cleo done --from-merge ${pr.number}\` re-checks now`;
+  const recheck = `re-checked every sweep; \`${context.cleo(`cleo done --from-merge ${pr.number}`)}\` re-checks now`;
   if (run.conclusion === 'failure' || run.conclusion === 'timed_out') {
     if (standInOpen)
       return {
-        reason: `${workflow} failed on merge commit ${short}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
+        reason: `${workflow} failed on merge commit ${short}${seen}; waiting for a green ${workflow} run on the default branch's head, which stands in (${recheck}): ${refusal}`,
         reran: false,
       };
     // T14299, T14434: a failed run is never rerun. Name the commands that
     // close the task, never `cleo done --plan`, which offers the refused ci:<pr>.
     return {
       reason:
-        `${workflow} failed on merge commit ${short} and no later run stands in. To close ${taskId}, on the default branch's head run ` +
-        `\`cleo verify ${taskId} --gate testsPassed --evidence tool:test-affected\` and ` +
-        `\`cleo verify ${taskId} --gate qaPassed --evidence "tool:lint;tool:typecheck"\`, then \`cleo complete ${taskId}\``,
+        `${workflow} failed on merge commit ${short}${seen} and no later run stands in. To close ${taskId}, on the default branch's head run ` +
+        `\`${context.cleo(`cleo verify ${taskId} --gate testsPassed --evidence tool:test-affected`)}\` and ` +
+        `\`${context.cleo(`cleo verify ${taskId} --gate qaPassed --evidence "tool:lint;tool:typecheck"`)}\`, ` +
+        `then \`${context.cleo(`cleo complete ${taskId}`)}\``,
       reran: false,
       final: true,
     };
@@ -984,7 +1613,7 @@ async function mergeCiWait(
   const already = rows.some(
     (row) => (JSON.parse(row.detailsJson ?? '{}') as { mergeSha?: string }).mergeSha === sha,
   );
-  const was = `${workflow} on merge commit ${short} was ${run.conclusion} and no later run stands in`;
+  const was = `${workflow} on merge commit ${short} was ${run.conclusion}${seen} and no later run stands in`;
   if (already) return { reason: `${was}; its one rerun is done, waiting for it`, reran: false };
   if (dryRun || !deps.canRerun())
     return {
@@ -1024,14 +1653,25 @@ async function applyDirective(
   dryRun: boolean,
 ): Promise<MergeTaskOutcome & { reran?: boolean; ciWait?: boolean }> {
   const { taskId, acs } = directive;
-  const base = { taskId, acs };
+  const context = createTaskCommandContext(storeRoot, root);
+  const base: { taskId: string; acs: string[]; carried?: ReviewCarry[] } = { taskId, acs };
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(storeRoot);
   const task = await accessor.loadSingleTask(taskId);
   if (!task) return { ...base, action: 'unmapped', reason: unmappedReason(taskId) };
   const prior = await priorBindings(storeRoot, taskId, pr.number, pr.mergeCommitSha);
-  if (prior.applied)
-    return { ...base, action: 'already', reason: `PR #${pr.number} was already applied.` };
+  // T14820: a Refs: binding of this PR must not stand in for its Closes: line.
+  if (directive.kind === 'refs' ? prior.applied : prior.closedByPr)
+    return {
+      ...base,
+      action: 'already',
+      reason:
+        directive.kind === 'refs'
+          ? `PR #${pr.number} already bound these criteria with a Refs: line. Refs: lines bind and never close; ` +
+            `to close ${taskId}, record the reviewers' verdicts and run \`${context.cleo(`cleo done ${taskId} --satisfies ${acs.join(',')}`)}\`, ` +
+            'or put the criteria on a Closes: line.'
+          : `PR #${pr.number} was already applied.`,
+    };
   if (task.status === 'done' || task.status === 'cancelled')
     return { ...base, action: 'already', reason: `${taskId} is already ${task.status}.` };
   const own = (await accessor.getAcRows(taskId))
@@ -1059,8 +1699,16 @@ async function applyDirective(
   // T14122 (D11211): satisfies: comes only from an independent reviewer's
   // `met` verdict on the PR's final head, never from the author's line.
   const verdicts = deps.reviewVerdicts
-    ? await deps.reviewVerdicts(storeRoot, taskId, pr.number)
+    ? await deps.reviewVerdicts(storeRoot, taskId, pr.number, pr.headRefOid ?? undefined, {
+        record: !dryRun,
+      })
     : [];
+  // T14908: every outcome from here on shows the verdicts that count on this head by carry-forward.
+  if (pr.headRefOid) {
+    const { carriesOn } = await import('./review-carry.js');
+    const carried = carriesOn(verdicts, acs, pr.headRefOid);
+    if (carried.length > 0) base.carried = carried;
+  }
   const unverified = await unverifiedCriteria(
     verdicts,
     acs,
@@ -1090,9 +1738,20 @@ async function applyDirective(
     };
   if (open)
     return { ...base, action: 'closed', reason: 'would close once it merges with green CI' };
+  // T14484: with evidence.ciSatisfies on, a typed test gate whose test file the
+  // merge commit's green CI ran stands on that run; no local run is owed.
+  const { readCiSatisfies } = await import('../release/ci-evidence.js');
+  const ciProof =
+    pr.mergeCommitSha && deps.typedGateCiProof && readCiSatisfies(storeRoot)
+      ? await deps.typedGateCiProof(storeRoot, root, task, pr.mergeCommitSha)
+      : { proven: new Map<string, string>(), problems: [] };
+  const typedGateCiProven = ciProof.proven;
+  // A failed CI read leaves the gate waiting; the reason says why it was not proven.
+  const ciProblems = ciProof.problems.length > 0 ? ` (${ciProof.problems.join('; ')})` : '';
   const gateScope = {
     ...captureProjectScope(storeRoot, worktreeScope.getStore()),
     typedGateCommit: pr.mergeCommitSha ?? undefined,
+    ...(typedGateCiProven.size > 0 ? { typedGateCiProven } : {}),
   };
   const recorded = await worktreeScope.run(gateScope, () =>
     deps.record(storeRoot, taskId, pr.number, [...union], dryRun),
@@ -1105,9 +1764,12 @@ async function applyDirective(
       return { ...base, action: 'refused', reason: `${wait.reason}: ${recorded.reason}` };
     if (wait !== null)
       return { ...base, action: 'waiting', reason: wait.reason, reran: wait.reran, ciWait: true };
-    return { ...base, action: 'waiting', reason: recorded.reason };
+    return { ...base, action: 'waiting', reason: `${recorded.reason}${ciProblems}` };
   }
-  if (dryRun) return { ...base, action: 'closed' };
+  if (dryRun) {
+    const note = advisoryTypedNote(task);
+    return { ...base, action: 'closed', ...(note ? { reason: note } : {}) };
+  }
   const completed = await worktreeScope.run(gateScope, () =>
     deps.complete(storeRoot, taskId, pr.number),
   );
@@ -1118,9 +1780,39 @@ async function applyDirective(
       return { ...base, action: 'already', reason: `${taskId} was completed meanwhile.` };
     return { ...base, action: 'waiting', reason: completed.reason };
   }
-  await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, audit);
-  const flake = flakeStandInReason(await accessor.loadSingleTask(taskId));
-  return { ...base, action: 'closed', ...(flake ? { reason: flake } : {}) };
+  await appendMergeAudit(storeRoot, MERGE_CLOSE_AUDIT_ACTION, taskId, {
+    ...audit,
+    ...(typedGateCiProven.size > 0 ? { typedGateCi: Object.fromEntries(typedGateCiProven) } : {}),
+  });
+  const closedTask = await accessor.loadSingleTask(taskId);
+  const reason = [flakeStandInReason(closedTask), advisoryTypedNote(closedTask)]
+    .filter((r): r is string => r !== null)
+    .join('; ');
+  return { ...base, action: 'closed', ...(reason ? { reason } : {}) };
+}
+
+/**
+ * The advisory typed gates a closed task left without a pass (T14484): they
+ * never block the sweep, and the closed outcome still reports them.
+ *
+ * @param task - The task as stored after completion.
+ * @returns The note, or null when every advisory gate passed (or there is none).
+ * @task T14484
+ */
+export function advisoryTypedNote(
+  task: Pick<Task, 'acceptance' | 'verification'> | null,
+): string | null {
+  const results = task?.verification?.gateResults ?? [];
+  const open = (task?.acceptance ?? []).flatMap((item, index) =>
+    typeof item !== 'string' &&
+    item.advisory &&
+    !results.some((r) => r.index === index && r.result === 'pass')
+      ? [item.req ?? `AC${index + 1}`]
+      : [],
+  );
+  return open.length > 0
+    ? `advisory typed gate${open.length === 1 ? '' : 's'} ${open.join(', ')} had no current pass and did not block`
+    : null;
 }
 
 /**
@@ -1207,13 +1899,54 @@ async function applyMergedPrs(
 ): Promise<MergeSweepHooks> {
   const hooks: MergeSweepHooks = {};
   const silent = new Set<MergeTaskOutcome>();
+  // A preview reports only the named tasks' lifecycle. Read other checkouts'
+  // dependency links once for the sweep. No snapshot crosses into a write.
+  const mergePreview =
+    dryRun && deps.cleanupMerged && prs.some((pr) => pr.mergedAt !== '')
+      ? (await import('@cleocode/worktree')).createWorktreeDependentsScan()
+      : undefined;
   let attributed = 0;
   for (const pr of [...prs].sort((a, b) => a.mergedAt.localeCompare(b.mergedAt))) {
     if (clock() > deadline) {
       carried.push(pr.number);
       continue;
     }
-    const receipt = await judgeMergedPr(pr, required);
+    let { receipt, checksStatus } = await judgeMergedPrDetailed(pr, required);
+    // D11295 (T15241): when a merged PR's head rollup failed ONLY because
+    // required heavy checks were absent (never failed, cancelled, or pending),
+    // consult the pinned scope gate; only an explicit verified `not-applicable`
+    // manifest clears the missing-check refusal for docs-only PRs (including
+    // historical `workflow_dispatch` backfills).
+    if (
+      pr.mergedAt !== '' &&
+      !receipt.ciGreen &&
+      checksStatus === 'missing' &&
+      !headCiUnfinished(pr) &&
+      deps.verifyScopeNotApplicable
+    ) {
+      const scope = await deps
+        .verifyScopeNotApplicable(storeRoot, root, pr, dryRun)
+        .catch(() => null);
+      if (
+        scope !== null &&
+        scope.classification === 'docs-only' &&
+        scope.gateVerdicts.testsPassed === 'not-applicable' &&
+        scope.gateVerdicts.qaPassed === 'not-applicable'
+      ) {
+        const { ciReason: _dropCiReason, closesNothing: _dropCloses, ...rest } = receipt;
+        const nextClosesNothing =
+          rest.errors.length > 0
+            ? `its Closes:/Refs: lines are malformed: ${rest.errors.join(' ')}`
+            : rest.directives.length === 0
+              ? 'its body names no task (add "Closes: T#### AC1,AC2" or "Refs: T#### AC1").'
+              : undefined;
+        receipt = {
+          ...rest,
+          ciGreen: true,
+          ...(nextClosesNothing !== undefined ? { closesNothing: nextClosesNothing } : {}),
+        };
+      }
+    }
     const entry: MergePrOutcome = {
       prNumber: pr.number,
       mergeSha: pr.mergeCommitSha,
@@ -1246,6 +1979,12 @@ async function applyMergedPrs(
     if (receipt.directives.length === 0 || receipt.errors.length > 0) {
       // The CI job comments these; a PR naming no task is not this store's.
       if (receipt.closesNothing) entry.closesNothing = receipt.closesNothing;
+      // T14774: with the store at hand, name the exact lines to write instead.
+      if (receipt.errors.length > 0) {
+        const rewrite = await rewriteMergeDirectives(storeRoot, pr.body).catch(() => []);
+        if (rewrite.length > 0)
+          entry.closesNothing = `${entry.closesNothing ?? 'its Closes:/Refs: lines are malformed.'} Exact rewrite: ${rewrite.join(' | ')}`;
+      }
       result.prs.push(entry);
       continue;
     }
@@ -1285,21 +2024,140 @@ async function applyMergedPrs(
         .catch(() => []);
       hooks.docsRot = [...(hooks.docsRot ?? []), ...flagged];
     }
-    // T14142: clean up after the tasks this PR completed, only when opted in. A
-    // `Refs:` (bound) task is still in progress: its worktree and branch stay.
-    const closed = entry.outcomes.filter((o) => o.action === 'closed');
-    if (!dryRun && deps.cleanupMerged && deps.canCleanup?.() === true && closed.length > 0) {
-      const cleaned = await deps
-        .cleanupMerged(
-          storeRoot,
-          closed.map((o) => o.taskId),
-        )
-        .catch(() => null);
-      if (cleaned !== null) hooks.cleanup = [...(hooks.cleanup ?? []), cleaned];
+    // T14142/T14803/T14805/T15063: retire what each task this PR finished left
+    // behind, once per (PR, task), with a stored receipt. A `Refs:` (bound) task is
+    // still in progress: its worker, sessions, worktree and branch stay.
+    for (const receipt of await retireMergedTasks(
+      storeRoot,
+      pr,
+      entry.outcomes,
+      deps,
+      dryRun,
+      mergePreview,
+    )) {
+      hooks.lifecycle = [...(hooks.lifecycle ?? []), receipt.lifecycle];
+      if (!dryRun && receipt.lifecycle.workersSignalled.length > 0)
+        hooks.workersEnded = [...(hooks.workersEnded ?? []), ...receipt.lifecycle.workersSignalled];
+      if (!dryRun && receipt.cleanup !== null)
+        hooks.cleanup = [...(hooks.cleanup ?? []), receipt.cleanup];
     }
     result.prs.push(entry);
   }
   return hooks;
+}
+
+/**
+ * Retire what a merged PR's finished tasks left behind (T15063, AC1-AC3): for
+ * each task it closed, or found already done or cancelled with no receipt yet
+ * for this PR, stop the task's own worker (every ownership check of
+ * `endTaskWorker`), end its worker sessions, then dispose its worktree through
+ * `cleanupMergedWork` (the `disposeWorktree` engine, archive first, gate 41).
+ * Order matters: a session end releases the lease that records the worker's
+ * process group, and a live worker keeps its worktree in use.
+ *
+ * Each step runs per task and fails alone. Unless `dryRun`, a task whose every
+ * step completed gets one `merge_lifecycle` audit row, so a rerun of the PR never
+ * repeats it; a failed step or a kept worktree stores none, and is retried the
+ * next time a sweep reads the PR (`cleo done --from-merge <pr>` reads it on demand). A dry run
+ * plans the same steps, signalling, ending and removing nothing. An unmerged PR
+ * (a pre-merge dry run) retires nothing.
+ */
+async function retireMergedTasks(
+  storeRoot: string,
+  pr: MergedPrRecord,
+  outcomes: readonly MergeTaskOutcome[],
+  deps: MergeCloseDeps,
+  dryRun: boolean,
+  mergePreview?: WorktreeDependentsScan,
+): Promise<Array<{ lifecycle: MergeLifecycleReceipt; cleanup: MergedCleanupResult | null }>> {
+  if (pr.mergedAt === '') return [];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(storeRoot);
+  const taskIds: string[] = [];
+  for (const o of outcomes) {
+    if (taskIds.includes(o.taskId)) continue;
+    if (o.action === 'closed') {
+      taskIds.push(o.taskId);
+      continue;
+    }
+    if (o.action !== 'already') continue;
+    // Finished another way (a `Refs:` task completed by hand, a rerun): retire it once.
+    const task = await accessor.loadSingleTask(o.taskId).catch(() => null);
+    if (task?.status !== 'done' && task?.status !== 'cancelled') continue;
+    const rows: TaskAuditLogRow[] = await accessor
+      .queryAuditLog({ taskIds: [o.taskId], actions: [MERGE_LIFECYCLE_AUDIT_ACTION] })
+      .catch(() => []);
+    const retired = rows.some(
+      (row) =>
+        (JSON.parse(row.detailsJson ?? '{}') as { prNumber?: number }).prNumber === pr.number,
+    );
+    if (!retired) taskIds.push(o.taskId);
+  }
+  const cleanupOn = deps.cleanupMerged !== undefined && deps.canCleanup?.() === true;
+  const receipts: Array<{ lifecycle: MergeLifecycleReceipt; cleanup: MergedCleanupResult | null }> =
+    [];
+  for (const taskId of taskIds) {
+    // T15063: a step that fails or keeps the worktree leaves the task unreceipted, so the
+    // next sweep that reads this PR (or `cleo done --from-merge`) retries it.
+    const pending: string[] = [];
+    const failed = (step: string) => (err: Error) => {
+      pending.push(`${step}: ${err.message}`);
+    };
+    let workersSignalled: number[] = [];
+    if (deps.endTaskWorkers)
+      await deps
+        .endTaskWorkers(storeRoot, [taskId], dryRun)
+        .then((signalled) => {
+          workersSignalled = signalled;
+        })
+        .catch(failed('worker stop'));
+    let sessionsEnded: string[] = [];
+    if (deps.endTaskSessions)
+      await deps
+        .endTaskSessions(storeRoot, [taskId], dryRun)
+        .then((ended) => {
+          sessionsEnded = ended;
+        })
+        .catch(failed('session end'));
+    let cleanup: MergedCleanupResult | null = null;
+    let cleanupSkipped: string | undefined;
+    if (cleanupOn && deps.cleanupMerged) {
+      cleanup = await deps
+        .cleanupMerged(storeRoot, [taskId], dryRun, mergePreview)
+        .catch((err: Error) => {
+          cleanupSkipped = `cleanup failed: ${err.message}`;
+          pending.push(cleanupSkipped);
+          return null;
+        });
+      if (cleanup?.skippedReason) {
+        cleanupSkipped = cleanup.skippedReason;
+        pending.push(`cleanup: ${cleanup.skippedReason}`);
+      }
+    } else {
+      cleanupSkipped = 'merge-sweep cleanup is off (CLEO_MERGE_SWEEP_CLEANUP=0, or CI)';
+    }
+    const item = cleanup?.worktrees.find((w) => w.taskId === taskId);
+    if (item && !item.removed) pending.push(`worktree kept: ${item.reason}`);
+    const lifecycle: MergeLifecycleReceipt = {
+      prNumber: pr.number,
+      taskId,
+      dryRun,
+      workersSignalled,
+      sessionsEnded,
+      ...(item
+        ? { worktree: { path: item.target, removed: item.removed, reason: item.reason } }
+        : {}),
+      ...(cleanupSkipped !== undefined ? { cleanupSkipped } : {}),
+      ...(pending.length > 0 ? { pending } : {}),
+    };
+    if (!dryRun && pending.length === 0)
+      await appendMergeAudit(storeRoot, MERGE_LIFECYCLE_AUDIT_ACTION, taskId, {
+        ...lifecycle,
+        mergeSha: pr.mergeCommitSha,
+      }).catch(() => undefined);
+    receipts.push({ lifecycle, cleanup });
+  }
+  return receipts;
 }
 
 /**
@@ -1313,6 +2171,22 @@ async function taskCriteria(storeRoot: string, taskId: string): Promise<string[]
   return (await accessor.getAcRows(taskId))
     .filter((row) => row.kind !== 'child_task')
     .map((row) => `AC${row.ordinal}`);
+}
+
+/**
+ * Why a `Closes:` line cannot close `taskId` (T14995): it is an epic (an epic
+ * closes when its children do) or it is already done, cancelled or archived.
+ * Null when it can, or when the store does not hold it.
+ */
+async function closesTargetProblem(storeRoot: string, taskId: string): Promise<string | null> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const { CLOSED_TASK_STATUSES } = await import('../doctor/branch-bindings.js');
+  const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
+  if (task === null) return null;
+  if (task.type === 'epic') return `${taskId} is an epic: use Refs:, or Closes: its child task`;
+  if (CLOSED_TASK_STATUSES.has(task.status))
+    return `${taskId} is already ${task.status}: Closes: the open task this PR delivers`;
+  return null;
 }
 
 /** The mapping error for task ids this store does not hold (T14711). */
@@ -1400,6 +2274,67 @@ export function ghEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 }
 
 /**
+ * The named reviewers (T14806) of an open PR with no met verdict on its head:
+ * stored names plus body names not withdrawn, matched by agent id the same
+ * way the merge train matches them. `waiting` lists a named reviewer with no
+ * verdict yet (a pending status, T15041); `problems` holds the PR red.
+ */
+async function namedReviewerProblems(
+  storeRoot: string,
+  deps: MergeCloseDeps,
+  prNumber: number,
+  body: string,
+  taskIds: readonly string[],
+  headSha: string,
+  dryRun = false,
+): Promise<{ problems: string[]; waiting: string[] }> {
+  const { parseNamedReviewers, unparseableReviewerLines } = await import('./merge-train.js');
+  const { resolveNamedReviewers, reviewerKey, reviewerStateFor } = await import(
+    './review-request.js'
+  );
+  // A line that looks like a Reviewer line but does not parse holds the PR (T14806 review).
+  const problems = unparseableReviewerLines(body).map(
+    (l) => `unparseable reviewer line ${JSON.stringify(l.slice(0, 50))}`,
+  );
+  const waiting: string[] = [];
+  if (taskIds.length === 0) return { problems, waiting };
+  try {
+    // Never go green on a read error: a failed read holds the PR and the next sweep retries.
+    const state = await (deps.reviewerState ?? reviewerStateFor)(storeRoot, taskIds, prNumber);
+    const { named } = resolveNamedReviewers(
+      parseNamedReviewers(body),
+      state.named,
+      state.withdrawn,
+    );
+    if (named.length === 0) return { problems, waiting };
+    const authors = new Set(
+      (deps.authorAgents ? await deps.authorAgents(storeRoot, prNumber, taskIds) : []).map(
+        reviewerKey,
+      ),
+    );
+    const have = new Set<string>();
+    for (const taskId of taskIds) {
+      const verdicts = deps.reviewVerdicts
+        ? await deps.reviewVerdicts(storeRoot, taskId, prNumber, headSha, { record: !dryRun })
+        : [];
+      for (const v of verdicts)
+        if (v.headSha === headSha && v.verdict === 'met' && v.shadow !== true && v.reviewer.agentId)
+          have.add(reviewerKey(v.reviewer.agentId));
+    }
+    for (const who of named) {
+      if (authors.has(reviewerKey(who)))
+        problems.push(`named reviewer ${who} is an author of this change`);
+      else if (!have.has(reviewerKey(who))) waiting.push(`waiting for named reviewer ${who}`);
+    }
+  } catch (err) {
+    problems.push(
+      `named reviewers could not be read (${err instanceof Error ? err.message : String(err)}); held, retried next sweep`,
+    );
+  }
+  return { problems, waiting };
+}
+
+/**
  * The pre-merge check (T14122): for each open PR carrying Closes:/Refs:
  * lines, judge every named criterion against the store (a known task and
  * criterion, an independent `met` verdict on the PR's current head, and for
@@ -1414,14 +2349,40 @@ async function checkOpenPrs(
   deps: MergeCloseDeps,
   dryRun: boolean,
   posted: Record<string, string>,
+  only?: ReadonlySet<number>,
+  refresh: { force?: boolean; skip?: (prNumber: number, reason: string) => void } = {},
 ): Promise<NonNullable<MergeSweepResult['openChecks']>> {
+  // T14878: a targeted refresh says why it skipped a PR, never silently.
+  const skip = (prNumber: number, reason: string): void => {
+    if (only?.has(prNumber)) refresh.skip?.(prNumber, reason);
+  };
   const open = await deps.listOpenPrs(root);
-  if (open === null) return [];
+  if (open === null) {
+    for (const n of only ?? []) skip(n, 'gh could not list open PRs');
+    return [];
+  }
+  for (const n of only ?? [])
+    if (!open.some((pr) => pr.number === n)) skip(n, "not in gh's list of open PRs");
+  const nowMs = deps.now ?? Date.now;
+  const { judgeReviewVerdicts } = await import('./review-verdict.js');
   const checks: NonNullable<MergeSweepResult['openChecks']> = [];
   for (const pr of open) {
+    // T14817: a verdict refreshes only its own PR.
+    if (only !== undefined && !only.has(pr.number)) continue;
     const { directives, errors } = parseMergeDirectives(pr.body);
-    if ((directives.length === 0 && errors.length === 0) || !pr.headRefOid) continue;
-    const problems = [...errors];
+    if (directives.length === 0 && errors.length === 0) {
+      skip(pr.number, 'the PR body has no Closes:/Refs: lines');
+      continue;
+    }
+    if (!pr.headRefOid) {
+      skip(pr.number, 'gh returned no head sha for the PR');
+      continue;
+    }
+    // T14774: fail before merge with the exact rewrite first (the status keeps 140 chars).
+    const rewrite =
+      errors.length > 0 ? await rewriteMergeDirectives(storeRoot, pr.body).catch(() => []) : [];
+    const problems = [...(rewrite.length > 0 ? [`write: ${rewrite.join(' | ')}`] : []), ...errors];
+    const waiting: string[] = [];
     // T14711: a task this store does not know is a mapping error, never a
     // failing verdict: the PR may belong to another CLEO project's store.
     const unmapped: string[] = [];
@@ -1434,18 +2395,37 @@ async function checkOpenPrs(
       const unknown = d.acs.filter((ac) => !own.includes(ac));
       if (unknown.length > 0) problems.push(`${d.taskId} has no ${unknown.join(', ')}`);
       const verdicts = deps.reviewVerdicts
-        ? await deps.reviewVerdicts(storeRoot, d.taskId, pr.number)
+        ? await deps.reviewVerdicts(storeRoot, d.taskId, pr.number, pr.headRefOid ?? undefined, {
+            record: !dryRun,
+          })
         : [];
       const texts = await currentTexts(storeRoot, d.taskId);
-      for (const p of await unverifiedCriteria(verdicts, d.acs, pr.headRefOid, texts))
-        problems.push(`${d.taskId} ${p}`);
+      // T15041: a criterion still waiting for a verdict on this head is pending, never failure.
+      for (const gap of judgeReviewVerdicts(verdicts, d.acs, pr.headRefOid, texts).gaps)
+        (AWAITING_REVIEW.has(gap.kind) ? waiting : problems).push(`${d.taskId} ${gap.reason}`);
       if (d.kind === 'closes') {
+        // T14995 AC6: a Closes: line on an epic or an already-closed task is refused before merge.
+        const target = await closesTargetProblem(storeRoot, d.taskId);
+        if (target !== null) problems.push(target);
         const prior = await priorBindings(storeRoot, d.taskId, pr.number, null);
         const union = new Set([...prior.acs, ...d.acs]);
         const missing = own.filter((ac) => !union.has(ac));
         if (missing.length > 0) problems.push(`${d.taskId} ${missing.join(', ')} unbound`);
       }
     }
+    // T14806 AC2: a PR that names a reviewer waits for that reviewer's met verdict on this head.
+    const own = directives.map((d) => d.taskId).filter((id) => !unmapped.includes(id));
+    const reviewers = await namedReviewerProblems(
+      storeRoot,
+      deps,
+      pr.number,
+      pr.body,
+      own,
+      pr.headRefOid,
+      dryRun,
+    );
+    problems.push(...reviewers.problems);
+    waiting.push(...reviewers.waiting);
     const held = directives.length - unmapped.length;
     const note = unmapped.length > 0 ? unmappedReason(unmapped.join(', ')) : '';
     const mapped = unmapped.length > 0 ? { unmapped } : {};
@@ -1462,15 +2442,22 @@ async function checkOpenPrs(
       });
       const prior = posted[String(pr.number)];
       if (dryRun || prior === undefined) continue;
-      if (await deps.setStatus(root, pr.headRefOid, 'pending', description))
+      if (await deps.setStatus(root, pr.headRefOid, 'pending', withJudgedAt(description, nowMs())))
         delete posted[String(pr.number)];
+      else skip(pr.number, 'gh could not post the cleo/merge-close status');
       continue;
     }
-    const state = problems.length === 0 ? ('success' as const) : ('failure' as const);
+    // T15041: failure only for a refused or unmet criterion; no verdict yet is pending.
+    const state =
+      problems.length > 0
+        ? ('failure' as const)
+        : waiting.length > 0
+          ? ('pending' as const)
+          : ('success' as const);
     const description = [
       state === 'success'
         ? `${held} task(s): every criterion independently verified`
-        : problems.join('; '),
+        : [...problems, ...waiting].join('; '),
       ...(note ? [note] : []),
     ]
       .join('; ')
@@ -1478,13 +2465,21 @@ async function checkOpenPrs(
     checks.push({ prNumber: pr.number, headSha: pr.headRefOid, state, description, ...mapped });
     const key = `${pr.headRefOid}:${state}:${description}`;
     if (dryRun) continue;
-    if (posted[String(pr.number)] === key) {
+    // T14817 AC5: the posted description says when it was judged; the time never decides
+    // whether the status changed (a re-judged, unchanged status is not posted again).
+    const judged = withJudgedAt(description, nowMs());
+    // T14878: a forced refresh (`cleo merge-close --pr N`) posts whatever the cache says.
+    if (refresh.force !== true && posted[String(pr.number)] === key) {
       // The cache says posted; trust it only while GitHub still shows it (T14722).
       const remote = await deps.getStatus(root, pr.headRefOid).catch(() => null);
-      if (remote?.state === state && remote.description === description) continue;
+      if (
+        remote?.state === state &&
+        withoutJudgedAt(remote.description) === withoutJudgedAt(judged)
+      )
+        continue;
     }
-    if (await deps.setStatus(root, pr.headRefOid, state, description))
-      posted[String(pr.number)] = key;
+    if (await deps.setStatus(root, pr.headRefOid, state, judged)) posted[String(pr.number)] = key;
+    else skip(pr.number, 'gh could not post the cleo/merge-close status');
   }
   return checks;
 }
@@ -1538,8 +2533,33 @@ export async function sweepMergedClosures(
   opts: MergeSweepOptions = {},
   deps: MergeCloseDeps = defaultMergeCloseDeps,
 ): Promise<MergeSweepResult> {
-  const dryRun = opts.dryRun === true;
-  const empty: MergeSweepResult = {
+  // T15505: sweep the store owner, never a worktree path that may be removed mid-sweep.
+  const owner = mergeSweepStoreRoot(storeRoot);
+  const result =
+    owner === null
+      ? {
+          ...emptySweepResult(opts.dryRun === true),
+          skippedReason: `no CLEO project at ${storeRoot} (a removed worktree?); nothing written`,
+        }
+      : await sweepUnderLock(owner, opts, deps);
+  // T14878: a targeted refresh that did not happen says why, in the result and the refresh log.
+  const targets = opts.prNumbers ?? [];
+  if (result.skippedReason !== undefined && targets.length > 0)
+    result.refreshSkips = targets.map((prNumber) => ({
+      prNumber,
+      reason: result.skippedReason ?? '',
+    }));
+  if (!result.dryRun && owner !== null) {
+    const command = opts.forceStatus === true ? 'cleo merge-close' : 'cleo done --from-merge';
+    for (const s of result.refreshSkips ?? [])
+      logMergeCloseRefreshSkip(owner, { pr: s.prNumber, command, reason: s.reason });
+  }
+  return result;
+}
+
+/** A sweep result that swept nothing. */
+function emptySweepResult(dryRun: boolean): MergeSweepResult {
+  return {
     swept: false,
     dryRun,
     prs: [],
@@ -1549,19 +2569,122 @@ export async function sweepMergedClosures(
     waiting: 0,
     reran: 0,
   };
+}
+
+/** {@link sweepMergedClosures} up to its refresh report: throttle, gh, lock, then the sweep. */
+async function sweepUnderLock(
+  storeRoot: string,
+  opts: MergeSweepOptions,
+  deps: MergeCloseDeps,
+): Promise<MergeSweepResult> {
+  const dryRun = opts.dryRun === true;
+  const empty = emptySweepResult(dryRun);
   const targeted = (opts.prNumbers?.length ?? 0) > 0;
   if (!opts.force && !targeted && !claimMergeSweep(storeRoot))
     return { ...empty, skippedReason: 'throttled: the last sweep was under 5 minutes ago' };
   if (!(await deps.ghAvailable()))
     return { ...empty, skippedReason: 'gh is not available or not authenticated' };
   // One sweep at a time per store, for the whole sweep (a dry run writes nothing).
-  const release = dryRun ? () => undefined : acquireMergeSweepLock(storeRoot, deps.now);
-  if (release === null) return { ...empty, skippedReason: 'another merge sweep is running' };
+  let reclaimedLock: MergeSweepReclaimedLock | undefined;
+  const takeLock = () =>
+    acquireMergeSweepLock(storeRoot, deps.now, (info) => {
+      reclaimedLock = info;
+    });
+  let release = dryRun ? () => undefined : takeLock();
+  // T14817: a verdict's refresh waits for the running sweep instead of being dropped.
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  for (
+    let tries = Math.ceil((opts.waitForLockMs ?? 0) / MERGE_LOCK_POLL_MS);
+    release === null && tries > 0;
+    tries--
+  ) {
+    await sleep(MERGE_LOCK_POLL_MS);
+    release = takeLock();
+  }
+  if (release === null) {
+    return { ...empty, skippedReason: describeHeldSweepLock(storeRoot, deps.now ?? Date.now) };
+  }
   try {
-    return await runSweep(storeRoot, opts, deps, empty, targeted);
+    const result = await runSweep(storeRoot, opts, deps, empty, targeted);
+    return reclaimedLock !== undefined ? { ...result, reclaimedLock } : result;
   } finally {
     release();
   }
+}
+
+/** The refresh log under the project's `.cleo/logs/` (T14878). */
+export const MERGE_CLOSE_REFRESH_LOG = 'merge-close-refresh.jsonl';
+
+/**
+ * Append one line `{at, pr, command, reason}` to the project's merge-close refresh log
+ * (`.cleo/logs/merge-close-refresh.jsonl`) for a `cleo/merge-close` refresh that was skipped
+ * or failed (T14878). Best-effort: never throws.
+ *
+ * @param storeRoot - CLEO store root.
+ * @param entry - The PR, the command whose refresh was skipped, and why.
+ * @param now - Clock override for tests.
+ */
+export function logMergeCloseRefreshSkip(
+  storeRoot: string,
+  entry: { pr: number; command: string; reason: string },
+  now: () => number = Date.now,
+): void {
+  try {
+    // T15505: never create a `.cleo/` under a removed worktree; log to the store owner.
+    const owner = mergeSweepStoreRoot(storeRoot);
+    if (owner === null) return;
+    const dir = join(owner, '.cleo', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const line = { at: new Date(now()).toISOString(), ...entry };
+    appendFileSync(join(dir, MERGE_CLOSE_REFRESH_LOG), `${JSON.stringify(line)}\n`);
+  } catch {
+    // Best-effort: a log that cannot be written never fails the refresh it reports.
+  }
+}
+
+/**
+ * `cleo merge-close --pr N` (T14878): re-judge one PR in the foreground. An open PR gets its
+ * `cleo/merge-close` status posted on its head even when the posted-status cache matches; a
+ * merged PR is applied like `cleo done --from-merge N`. Nothing refreshed is a result with the
+ * reason and a fix, never a silent success.
+ *
+ * @param storeRoot - CLEO store root.
+ * @param prNumber - The PR.
+ * @param opts - `dryRun`: judge, post nothing.
+ * @param deps - Outside access; defaults to `gh`.
+ * @returns The refreshed check or merged outcome, or why nothing was refreshed.
+ */
+export async function refreshMergeCloseStatus(
+  storeRoot: string,
+  prNumber: number,
+  opts: { dryRun?: boolean } = {},
+  deps: MergeCloseDeps = defaultMergeCloseDeps,
+): Promise<MergeCloseRefreshResult> {
+  const dryRun = opts.dryRun === true;
+  const result = await sweepMergedClosures(
+    storeRoot,
+    { force: true, prNumbers: [prNumber], forceStatus: true, ...(dryRun ? { dryRun } : {}) },
+    deps,
+  );
+  const fix = `Resolve the reason, then run: cleo merge-close --pr ${prNumber}`;
+  const skipped = result.refreshSkips?.find((s) => s.prNumber === prNumber);
+  if (skipped !== undefined) return { refreshed: false, prNumber, reason: skipped.reason, fix };
+  const openCheck = result.openChecks?.find((c) => c.prNumber === prNumber);
+  const merged = result.prs.find((p) => p.prNumber === prNumber);
+  if (openCheck === undefined && merged === undefined) {
+    const reason = 'the sweep judged nothing for this PR';
+    if (!dryRun)
+      logMergeCloseRefreshSkip(storeRoot, { pr: prNumber, command: 'cleo merge-close', reason });
+    return { refreshed: false, prNumber, reason, fix };
+  }
+  return {
+    refreshed: true,
+    prNumber,
+    dryRun,
+    ...(openCheck !== undefined ? { openCheck } : {}),
+    ...(merged !== undefined ? { merged } : {}),
+    ...(result.reclaimedLock !== undefined ? { reclaimedLock: result.reclaimedLock } : {}),
+  };
 }
 
 /** The prefix of a reason that waits only for independent reviewer verdicts. */
@@ -1707,9 +2830,14 @@ async function runSweep(
   const waitingIn = normalizeWaiting(state.waiting, startedAt);
   const waitingOut: Record<string, WaitingEntry> = {};
   const agedOut: Array<[number, WaitingEntry]> = [];
+  const unreadSkips: NonNullable<MergeSweepResult['refreshSkips']> = [];
   if (targeted) {
     const viewed = await Promise.all((opts.prNumbers ?? []).map((n) => deps.viewPr(root, n)));
     prs = viewed.filter((pr): pr is MergedPrRecord => pr !== null);
+    // T14878: a PR gh could not read is a skipped refresh, never a silent one.
+    for (const n of opts.prNumbers ?? [])
+      if (!prs.some((pr) => pr.number === n))
+        unreadSkips.push({ prNumber: n, reason: 'gh could not read the PR' });
   } else {
     const listed = await listSweepWindows(deps, root, state, since, opts.since !== undefined);
     if (listed === null) return { ...empty, skippedReason: 'gh could not list merged PRs' };
@@ -1744,7 +2872,11 @@ async function runSweep(
     }
   }
   const required = await deps.requiredChecks(storeRoot);
-  const result: MergeSweepResult = { ...empty, swept: true };
+  const result: MergeSweepResult = {
+    ...empty,
+    swept: true,
+    ...(unreadSkips.length > 0 ? { refreshSkips: unreadSkips } : {}),
+  };
   const oldest = backlog[0];
   if (oldest)
     result.truncated = {
@@ -1754,6 +2886,16 @@ async function runSweep(
     };
   const statuses = { ...(state.statuses ?? {}) };
   const carried: number[] = [];
+  // T14817: a one-PR refresh of an open PR also refreshes that PR's status (and only that PR's);
+  // applying an open PR's lines stays a refusal ("has not merged").
+  // T14878: `cleo merge-close --pr N --dry-run` judges the open PR and posts nothing.
+  const refreshOpen =
+    targeted && (!dryRun || opts.forceStatus === true)
+      ? new Set(prs.filter((p) => p.mergedAt === '').map((p) => p.number))
+      : null;
+  const skip = (prNumber: number, reason: string): void => {
+    result.refreshSkips = [...(result.refreshSkips ?? []), { prNumber, reason }];
+  };
   const work = async (): Promise<MergeSweepHooks> => {
     const hooks = await applyMergedPrs(
       storeRoot,
@@ -1767,6 +2909,13 @@ async function runSweep(
       carried,
       clock,
     );
+    if (refreshOpen !== null && refreshOpen.size > 0) {
+      result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses, refreshOpen, {
+        force: opts.forceStatus === true,
+        skip,
+      });
+      if (!dryRun) writeSweepState(storeRoot, { ...readSweepState(storeRoot), statuses });
+    }
     if (!targeted) {
       result.openChecks = await checkOpenPrs(storeRoot, root, deps, dryRun, statuses);
       hooks.macosRegression = await syncMacosRegressionIssues(storeRoot, root, deps, dryRun);
@@ -2099,6 +3248,10 @@ function stepOf<T>(r: EngineResult<T>): StepResult {
 
 /** The default {@link MergeCloseDeps}: `gh`, and the `cleo done --pr` record and complete path. */
 export const defaultMergeCloseDeps: MergeCloseDeps = {
+  async typedGateCiProof(storeRoot, root, task, mergeSha) {
+    const { proveTypedGatesByCi } = await import('./typed-gate-ci.js');
+    return proveTypedGatesByCi(task, storeRoot, root, mergeSha);
+  },
   async listMergedPrs(root, since, until) {
     const out = await gh(
       [
@@ -2147,6 +3300,26 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   async ghAvailable() {
     const { isGhCliAvailable } = await import('../release/github-pr.js');
     return isGhCliAvailable();
+  },
+  async verifyScopeNotApplicable(storeRoot, root, pr, dryRun) {
+    const { loadProjectContext } = await import('../agents/variable-substitution.js');
+    const { readCiScopeGate } = await import('../release/ci-scope-manifest.js');
+    const ctx = loadProjectContext(storeRoot);
+    const projectContext = ctx.loaded ? ctx.context : null;
+    if (readCiScopeGate(projectContext) === null) return null;
+    const { resolvePrEvidenceAtom } = await import('../release/pr-evidence.js');
+    const resolved = await resolvePrEvidenceAtom(
+      pr.number,
+      { storeRoot, executionRoot: root },
+      { projectContext, readOnly: dryRun },
+    );
+    if (!resolved.ok || !resolved.scopeManifest) return null;
+    const sm = resolved.scopeManifest;
+    return sm.classification === 'docs-only' &&
+      sm.gateVerdicts.testsPassed === 'not-applicable' &&
+      sm.gateVerdicts.qaPassed === 'not-applicable'
+      ? sm
+      : null;
   },
   async record(storeRoot, taskId, prNumber, acs, dryRun) {
     const satisfies = acs;
@@ -2204,18 +3377,91 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
         : [];
     });
   },
-  async reviewVerdicts(storeRoot, taskId, prNumber) {
-    const { reviewVerdictsFor } = await import('./review-verdict.js');
-    return reviewVerdictsFor(storeRoot, taskId, prNumber);
+  async reviewVerdicts(storeRoot, taskId, prNumber, headSha, opts) {
+    const { defaultReviewDeps, reviewVerdictsCarriedTo, reviewVerdictsFor } = await import(
+      './review-verdict.js'
+    );
+    // T14908: a push that only merged main in leaves the verdicts on an older head standing.
+    return headSha === undefined
+      ? reviewVerdictsFor(storeRoot, taskId, prNumber)
+      : reviewVerdictsCarriedTo(storeRoot, taskId, prNumber, headSha, defaultReviewDeps, opts);
   },
-  async cleanupMerged(storeRoot, taskIds) {
+  async authorAgents(storeRoot, prNumber, taskIds) {
+    const { authorKeysFor } = await import('./review-request.js');
+    const { defaultReviewDeps } = await import('./review-verdict.js');
+    const messages =
+      (await defaultReviewDeps.prCommitMessages(storeRoot, prNumber).catch(() => null)) ?? [];
+    return authorKeysFor(storeRoot, taskIds, messages);
+  },
+  async endTaskWorkers(storeRoot, taskIds, dryRun) {
+    const { endTaskWorker } = await import('../orchestrate/worker-finish.js');
+    const signalled: number[] = [];
+    for (const taskId of taskIds) {
+      // T15063: a failure propagates, so the sweep keeps no receipt and retries.
+      signalled.push(...(await endTaskWorker(taskId, storeRoot, {}, { dryRun })).signalled);
+    }
+    return signalled;
+  },
+  async cleanupMerged(storeRoot, taskIds, dryRun, mergePreview) {
     const { cleanupMergedWork } = await import('../worktree/merged-cleanup.js');
-    return cleanupMergedWork({ projectRoot: storeRoot, taskIds, dryRun: false });
+    // T14803: rescue unsaved work to rescue/<lane>/<task> before removal.
+    const opts = {
+      projectRoot: storeRoot,
+      taskIds,
+      dryRun: dryRun === true,
+      rescue: true,
+    };
+    if (!opts.dryRun) return cleanupMergedWork(opts, { mergeApply: true });
+    return mergePreview ? cleanupMergedWork(opts, { mergePreview }) : cleanupMergedWork(opts);
   },
   canCleanup() {
-    // Off until it has proven itself on a few releases; opt in with
-    // CLEO_MERGE_SWEEP_CLEANUP=1, and never inside a CI job.
-    return process.env['CLEO_MERGE_SWEEP_CLEANUP'] === '1' && process.env['CI'] !== 'true';
+    // T14803 (charter 4b, 2026-12-10): on by default now that unsaved work is
+    // rescued first; opt out with CLEO_MERGE_SWEEP_CLEANUP=0. Never in CI.
+    return process.env['CLEO_MERGE_SWEEP_CLEANUP'] !== '0' && process.env['CI'] !== 'true';
+  },
+  async endTaskSessions(storeRoot, taskIds, dryRun) {
+    const sessions = await import('../sessions/index.js');
+    const { excludeLeadSessions, isSpawnedWorkerSession } = await import(
+      '../sessions/retire-worker-session.js'
+    );
+    const { getActiveSessionInfo } = await import('../sessions/session-enforcement.js');
+    const wanted = new Set(taskIds);
+    // T15063: never the caller's own session (the sweep's, or the agent that ran it).
+    const caller = new Set(
+      [
+        process.env['CLEO_SESSION_ID'],
+        (await getActiveSessionInfo(storeRoot).catch(() => null))?.id,
+      ].filter((id): id is string => typeof id === 'string' && id !== ''),
+    );
+    const active = await sessions.listSessions(storeRoot, { status: 'active' });
+    // `cleo start` writes taskWork on any bound session: only a proven spawned
+    // worker (spawn-written, not a lead) of the task is ended.
+    const candidates = active.filter(
+      (s) =>
+        !caller.has(s.id) &&
+        isSpawnedWorkerSession(s) &&
+        typeof s.taskWork?.taskId === 'string' &&
+        wanted.has(s.taskWork.taskId),
+    );
+    if (candidates.length === 0) return [];
+    const { getTaskAccessor } = await import('../store/data-accessor.js');
+    const all = await (await getTaskAccessor(storeRoot)).loadSessions();
+    const workers = await excludeLeadSessions(storeRoot, candidates, all);
+    if (dryRun) return workers.map((s) => s.id);
+    const ended: string[] = [];
+    const failed: string[] = [];
+    for (const session of workers) {
+      await sessions
+        .endSession(storeRoot, {
+          sessionId: session.id,
+          note: 'task ' + session.taskWork?.taskId + ' merged (T14803)',
+        })
+        .then(() => ended.push(session.id))
+        .catch((err: Error) => failed.push(session.id + ': ' + err.message));
+    }
+    // T15063: a failed end propagates, so the sweep keeps no receipt and retries.
+    if (failed.length > 0) throw new Error('could not end ' + failed.join('; ')); // @sync-invariant none:local-only the sweep's retry signal, caught in retireMergedTasks; nothing is written
+    return ended;
   },
   async attribute(storeRoot, root, pr, taskId, required, dryRun) {
     const { attributeMergedPr } = await import('../release/merge-attribution.js');
@@ -2242,16 +3488,22 @@ export const defaultMergeCloseDeps: MergeCloseDeps = {
   },
   async mergeCiRun(root, sha, workflow) {
     const args = ['run', 'list', '--commit', sha, '--workflow', workflow, '--limit', '1'];
-    const result = await ghOrError([...args, '--json', 'databaseId,status,conclusion'], root);
+    const result = await ghOrError([...args, '--json', 'databaseId,status,conclusion,url'], root);
     if ('error' in result) return result;
     const [run] = JSON.parse(result.out) as Array<{
       databaseId?: number;
       status?: string;
       conclusion?: string | null;
+      url?: string;
     }>;
     return run?.databaseId === undefined
       ? null
-      : { runId: run.databaseId, status: run.status ?? '', conclusion: run.conclusion ?? null };
+      : {
+          runId: run.databaseId,
+          status: run.status ?? '',
+          conclusion: run.conclusion ?? null,
+          ...(typeof run.url === 'string' && run.url !== '' ? { url: run.url } : {}),
+        };
   },
   async listWorkflows(root) {
     const { defaultListWorkflows } = await import('../release/ci-evidence.js');

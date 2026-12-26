@@ -1176,8 +1176,8 @@ export function createParentHeapGuard(sources: ParentHeapGuardSources = {}): Par
           `${mib(heap.heap_size_limit)} MiB V8 heap after receiving parse results for ` +
           `${filesReceived} of ${totalFiles} files, and a full collection did not free it, so ` +
           `finishing the index would abort the process. Nothing was published and the previous ` +
-          `graph is retained. Raise the CLI heap with CLEO_MAX_OLD_SPACE_MB=<MiB> (for example ` +
-          `${Math.max(2048, mib(heap.heap_size_limit) * 2)}), or index a narrower root.`,
+          `graph is retained. Run "cleo doctor" to check memory and store size, free memory on this ` +
+          `machine and retry (CLEO sizes its own heap from available RAM), or index a narrower root.`,
       );
     },
     dispose() {

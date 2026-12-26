@@ -28,9 +28,11 @@ import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../dual-scope-
 import { runBracketedMigrations } from '../../migration-runner.js';
 import { naturalRowUid } from '../../row-identity.js';
 import {
+  COVERED_KEY_PREFIX,
   captureTableDef,
   finishCaptureFrame,
   generateCaptureTriggers,
+  installCaptureTriggers,
   openCaptureFrame,
   setCaptureEnabled,
 } from '../capture.js';
@@ -46,6 +48,7 @@ import {
 import { GENESIS_CUT_KEY_PREFIX } from '../schema.js';
 import { rowChash, sealPending } from '../sealer.js';
 import { markSuspect } from '../structural.js';
+import { CAPTURE_TRIGGER_PREFIX } from '../trigger-classes.js';
 import { asOlderBuild } from './older-build.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
@@ -316,6 +319,26 @@ describe('the suspect key clears only after verification (T12987)', () => {
     expect(suspect(db)).toContain('tasks_tasks');
   });
 
+  it('a row its identity spec keeps local is not unidentified: the table clears (T15056)', async () => {
+    const db = await baselinedStore();
+    // A release change with no task (localWhenNull), as the bare-strand
+    // reconcile copied six of them: no uid by design, never captured.
+    uncaptured(
+      db,
+      `INSERT INTO tasks_releases (id, version, status) VALUES ('rel-1', 'v1.0.0', 'planned');
+       INSERT INTO tasks_release_changes (id, release_id, task_id, change_type, summary)
+       VALUES ('chg-1', 'rel-1', NULL, 'chore', 'release housekeeping')`,
+    );
+    expect(n(db, 'SELECT count(*) AS n FROM tasks_release_changes WHERE uid IS NULL')).toBe(1);
+    markSuspect(db, 'project', ['tasks_release_changes']);
+    const r = repair(db);
+    const t = r.tables.find((x) => x.table === 'tasks_release_changes');
+    expect(t?.counts.unidentified).toBe(0);
+    expect(t?.reason).toBeNull();
+    expect(t?.cleared).toBe(true);
+    expect(suspect(db)).not.toContain('tasks_release_changes');
+  });
+
   it('a ledger that disagrees with the count keeps the table suspect', async () => {
     const db = await baselinedStore();
     db.exec("UPDATE _sync_ledger SET live = live + 5 WHERE tbl = 'tasks_tasks'");
@@ -433,6 +456,16 @@ describe('NEW-8 order at a migration: seal and repair, then bracket, then re-bas
     migrate(db, 'UPDATE `tasks_tasks` SET `title` = upper(`title`)');
     expect(opsOn(db, 'uid-T1').at(-1)?.op.a?.title).toBe('captured edit');
     expect(metaOf(db, 'tasks_tasks', 'uid-T1')?.chash).toBe(liveChash(db, 'uid-T1'));
+  });
+
+  it('only the suspect tables a pending migration affects are repaired; the others keep their mark (T15691)', async () => {
+    const db = await baselinedStore();
+    markSuspect(db, 'project', ['tasks_tasks', 'tasks_releases']);
+    migrate(db, 'UPDATE `tasks_tasks` SET `title` = upper(`title`)');
+    expect(suspect(db)).toEqual(['tasks_releases']);
+    // Left for the explicit repair, which can still clear it.
+    repair(db);
+    expect(suspect(db)).toEqual([]);
   });
 });
 
@@ -632,5 +665,109 @@ describe('the JSON-null before slot is a repair capture only (T12987)', () => {
     const r = seal(db);
     expect(r.quarantined).toEqual([expect.objectContaining({ tbl: 'tasks_tasks' })]);
     expect(r.ops).toBe(0);
+  });
+});
+
+describe('a table that joins the journal after the stream started is repaired (T13810)', () => {
+  const covered = (db: DatabaseSync, t: string) =>
+    n(db, "SELECT count(*) AS n FROM _sync_meta WHERE key = '" + COVERED_KEY_PREFIX + t + "'");
+  const suspectKeys = (db: DatabaseSync) =>
+    (
+      db.prepare("SELECT key FROM _sync_meta WHERE key LIKE 'suspect:%'").all() as Array<{
+        key: string;
+      }>
+    ).map((r) => r.key);
+  const startStream = (db: DatabaseSync) =>
+    db
+      .prepare('INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?)')
+      .run(GENESIS_CUT_KEY_PREFIX + 'project:x', '1', '2026-10-05T00:00:00.000Z');
+  /** Put the table back to "before it joined": no triggers, no marker, one uncaptured row. */
+  function unjoin(db: DatabaseSync): void {
+    for (const r of db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '" +
+          CAPTURE_TRIGGER_PREFIX +
+          "tasks_tasks\\_%' ESCAPE '\\'",
+      )
+      .all() as Array<{ name: string }>) {
+      db.exec('DROP TRIGGER "' + r.name + '"');
+    }
+    db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(COVERED_KEY_PREFIX + 'tasks_tasks');
+    db.exec(
+      "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('OLD1', 'before join', 'task', 'pending', 'medium', 'uid-OLD1', 'fp-OLD1')",
+    );
+  }
+
+  it('opening a capture-on store records every table once, and marks nothing', async () => {
+    const db = await store();
+    expect(covered(db, 'tasks_tasks')).toBe(1);
+    expect(suspectKeys(db)).toEqual([]);
+    installCaptureTriggers(db, 'project');
+    expect(suspectKeys(db)).toEqual([]);
+  });
+
+  it('after the stream started, a table getting triggers for the first time is suspect, and its older rows repair as inserts', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    startStream(db);
+    unjoin(db);
+    installCaptureTriggers(db, 'project');
+    expect(suspectKeys(db)).toContain('suspect:tasks_tasks');
+    expect(covered(db, 'tasks_tasks')).toBe(1);
+    const r = repair(db);
+    expect(r.tables.find((t) => t.table === 'tasks_tasks')?.cleared).toBe(true);
+    expect(repairOps(db).map((o) => o.o + ':' + o.u)).toContain('I:uid-OLD1');
+  });
+
+  it('before the stream starts the table is recorded but not marked: the genesis cut carries its rows', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    unjoin(db);
+    installCaptureTriggers(db, 'project');
+    expect(suspectKeys(db)).not.toContain('suspect:tasks_tasks');
+    expect(covered(db, 'tasks_tasks')).toBe(1);
+  });
+
+  it('an empty table that joins later is recorded once and not marked, even when rows arrive after', async () => {
+    const db = await store();
+    startStream(db);
+    unjoin(db);
+    db.exec("DELETE FROM tasks_tasks WHERE id = 'OLD1'");
+    expect(covered(db, 'tasks_tasks')).toBe(0);
+    installCaptureTriggers(db, 'project');
+    expect(suspectKeys(db)).not.toContain('suspect:tasks_tasks');
+    // Recorded: without the marker the next pass would see a populated table with no record.
+    expect(covered(db, 'tasks_tasks')).toBe(1);
+    addTask(db, 'T2');
+    installCaptureTriggers(db, 'project');
+    expect(suspectKeys(db)).not.toContain('suspect:tasks_tasks');
+  });
+
+  it('a started store from before the markers seeds the tables it already journaled, never mass-marked', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    startStream(db);
+    db.exec("DELETE FROM _sync_meta WHERE key LIKE 'covered:%'");
+    installCaptureTriggers(db, 'project');
+    expect(covered(db, 'tasks_tasks')).toBe(1);
+    expect(suspectKeys(db)).toEqual([]);
+  });
+
+  it('the first upgrade is covered: a marker-less started store marks a table whose triggers are new in this pass', async () => {
+    const db = await store();
+    addTask(db, 'T1');
+    seal(db);
+    startStream(db);
+    unjoin(db); // tasks_tasks loses its triggers and holds an uncaptured row
+    db.exec("DELETE FROM _sync_meta WHERE key LIKE 'covered:%'"); // as every store before this build
+    installCaptureTriggers(db, 'project');
+    expect(suspectKeys(db)).toEqual(['suspect:tasks_tasks']);
+    expect(covered(db, 'tasks_tasks')).toBe(1);
+    const r = repair(db);
+    expect(r.tables.find((t) => t.table === 'tasks_tasks')?.cleared).toBe(true);
+    expect(repairOps(db).map((o) => o.o + ':' + o.u)).toContain('I:uid-OLD1');
   });
 });

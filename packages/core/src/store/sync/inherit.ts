@@ -23,6 +23,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import type { TableScope } from '@cleocode/contracts';
 import { hasTable } from './schema.js';
 
 /** The rows a rebind marked `inherited`. */
@@ -74,4 +75,34 @@ export function markInheritedRows(db: DatabaseSync): InheritedRows {
     );
   }
   return { captures, txns, segments };
+}
+
+/**
+ * Inherit every unsequenced transaction of a replica this store no longer is
+ * (T15148). A rebind inherits the old replica's unsent outbox, but a
+ * transaction it had already pushed stayed `segmented` and unsequenced: its
+ * echo arrives under the retired replica, so it is never sequenced as this
+ * store's own, and every rebase rewound it from under the inherited
+ * transactions between it and the rebind (a doc slug it freed was claimed
+ * back while an inherited row still held it). Inherited, it lands as history
+ * like the rest of the old replica's work (the undo-budget rebind does the
+ * same, `dropUndo`). Idempotent; runs before each apply, so a store that
+ * rebound before this rule is healed on its next sync.
+ *
+ * @param db - The store.
+ * @param scope - The store's scope.
+ * @param replica - This store's replica.
+ * @returns How many transactions were inherited.
+ */
+export function inheritRetiredTxns(db: DatabaseSync, scope: TableScope, replica: string): number {
+  if (!hasTable(db, '_sync_txn') || !hasTable(db, '_sync_sequenced')) return 0;
+  return Number(
+    db
+      .prepare(
+        `UPDATE _sync_txn SET state = 'inherited'
+          WHERE state IN ('sealed', 'segmented') AND scope = ? AND replica <> ?
+            AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = _sync_txn.txn)`,
+      )
+      .run(scope, replica).changes,
+  );
 }

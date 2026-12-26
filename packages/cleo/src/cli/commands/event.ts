@@ -262,7 +262,7 @@ const tailSub = defineCommand({
 });
 
 // ---------------------------------------------------------------------------
-// orchestrator command (cleo orchestrator tail)
+// `cleo orchestrator tail`: mounted by the orchestrator group in orchestrator.ts (T15166)
 // ---------------------------------------------------------------------------
 
 /**
@@ -272,11 +272,13 @@ const tailSub = defineCommand({
  * prints a formatted stream. Filters to agents whose log filename contains
  * the epic ID prefix or shows all when `--epic` is omitted.
  *
- * Ctrl-C exits cleanly.
+ * Ctrl-C exits cleanly. Mounted as `tail` by the `cleo orchestrator` group
+ * (`./orchestrator.ts`); deliberately not named `*Command`, so the manifest
+ * generator never registers it as a top-level command.
  *
  * @task T1652
  */
-const orchestratorTailSub = defineCommand({
+export const orchestratorTailSub = defineCommand({
   meta: {
     name: 'tail',
     description: 'Stream worker lifecycle events for an epic (agent.events.*)',
@@ -396,29 +398,6 @@ const orchestratorTailSub = defineCommand({
       process.stdout.write('\n[disconnected]\n');
       process.exit(0);
     });
-  },
-});
-
-/** Root `cleo orchestrator` command — orchestration observability tools. */
-export const orchestratorCommand = defineCommand({
-  meta: {
-    name: 'orchestrator',
-    description: 'Orchestration observability: stream worker event logs',
-  },
-  args: projectArgs,
-  subCommands: {
-    tail: orchestratorTailSub,
-  },
-  async run({ cmd, rawArgs }) {
-    if (isSubCommandDispatch(rawArgs, cmd.subCommands)) return;
-    cliOutput(
-      { subCommands: ['tail'] },
-      {
-        command: 'orchestrator',
-        message: 'Usage: cleo orchestrator tail [--epic <id>] [--follow]',
-        operation: 'orchestrator',
-      },
-    );
   },
 });
 

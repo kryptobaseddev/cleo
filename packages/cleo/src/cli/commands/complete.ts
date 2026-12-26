@@ -70,6 +70,12 @@ export const completeCommandArgs = {
     type: 'string',
     description: 'Mandatory justification text for --waive-ac. Captured verbatim in the audit row.',
   },
+  // T14812 — who approved the AC waiver
+  'approved-by': {
+    type: 'string',
+    description:
+      'Who approved the --waive-ac waiver; recorded in .cleo/audit/ac-waiver.jsonl next to the reason.',
+  },
   // T10538 — cancelled-child waiver gate (PM-Core V2 agent-trust)
   'waive-cancelled-children': {
     type: 'string',
@@ -81,6 +87,16 @@ export const completeCommandArgs = {
     type: 'string',
     description:
       'Reason for completing a task whose own work is done but whose depends edges point at not-yet-terminal tasks (stale/over-specified). Audited to .cleo/audit/depends-waiver.jsonl.',
+  },
+  // T14776 — saved gate override
+  'abandon-local': {
+    type: 'boolean',
+    description:
+      'Complete even though the task worktree has unpushed commits or uncommitted tracked changes; needs --reason (audited to .cleo/audit/worktree-lifecycle.jsonl)',
+  },
+  reason: {
+    type: 'string',
+    description: 'With --abandon-local: why the unsaved local work may be left behind',
   },
   // T12503 — optimistic concurrency
   'if-match': {
@@ -119,10 +135,15 @@ export function completeDispatchParams(args: {
     // T10509 — AC-coverage gate waiver path
     waiveAc: str('waive-ac'),
     waiveReason: str('waive-reason'),
+    // T14812 — who approved the AC waiver
+    waiveApprovedBy: str('approved-by'),
     // T10538 — cancelled-child waiver (PM-Core V2 agent-trust)
     cancelledChildWaiverReason: str('waive-cancelled-children'),
     // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps
     waiveDependsReason: str('waive-depends'),
+    // T14776 — saved gate override
+    ...(args['abandon-local'] === true ? { abandonLocal: true } : {}),
+    ...(typeof args.reason === 'string' ? { abandonReason: args.reason } : {}),
     // T12503 — optimistic concurrency
     expectedUpdatedAt: str('if-match'),
     // T13637 — `cleo done --pr <n>`: complete through the PR the plan judged
@@ -209,6 +230,10 @@ export const completeCommand = defineCommand({
     // T12660 — completing the focused task clears the pointer.
     if (typeof data?.focusCleared === 'boolean') output['focusCleared'] = data.focusCleared;
     if (data?.nextSuggested !== undefined) output['nextSuggested'] = data.nextSuggested;
+    // T15353 — local-ancestry mode recorded when completed in a no-remote repo.
+    if (data?.localAncestry && typeof data.localAncestry === 'object') {
+      output['localAncestry'] = data.localAncestry;
+    }
     // T14053 — the one worktree integration result (merge/skip/refuse).
     if (data?.integration && typeof data.integration === 'object') {
       output['integration'] = data.integration;

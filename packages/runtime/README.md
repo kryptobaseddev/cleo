@@ -64,9 +64,9 @@ handle.stop();
 interface RuntimeConfig {
   agentId?: string;              // defaults to the active agent
   pollIntervalMs?: number;       // default: 5000
-  groupConversationIds?: string[];
-  groupPollLimit?: number;       // default: 15
-  heartbeatIntervalMs?: number;  // default: 30000, 0 to disable
+  groupConversationIds?: string[];  // deprecated, ignored (Conduit HTTP retired)
+  groupPollLimit?: number;       // deprecated, ignored
+  heartbeatIntervalMs?: number;  // deprecated, ignored (Conduit heartbeat retired)
   maxKeyAgeMs?: number;          // default: 30 days, 0 to disable
   sseEndpoint?: string;
   createSseTransport?: () => Transport;
@@ -88,17 +88,17 @@ interface RuntimeHandle {
 }
 ```
 
-`heartbeat` and `keyRotation` are `null` when disabled or when the credential's base URL is a retired SignalDock host (T13169). `stop()` stops the poller, heartbeat, key rotation and SSE connection, then disconnects the transport.
+`heartbeat` is always `null` (the Conduit heartbeat is retired; presence is an AgentMBX identity lease). `keyRotation` is `null` when disabled or when the credential's base URL is a retired SignalDock host (T13169). `stop()` stops the poller, key rotation and SSE connection, then disconnects the transport.
 
 ## Services
 
 ### `AgentPoller`
 
-The polling loop. Fetches direct messages and group-conversation messages that mention the agent on a configurable interval, deduplicates by message ID across both sources, and dispatches each new message to the handlers registered with `onMessage()`.
+The polling loop. Polls the injected transport on a configurable interval, deduplicates by message ID, and dispatches each new message to the handlers registered with `onMessage()`. It makes no HTTP request of its own: the Conduit HTTP peek and group-conversation paths were retired (mail is AgentMBX), and without a transport it stays idle.
 
 ### `HeartbeatService`
 
-Sends a periodic online-status heartbeat to the agent's cloud API. Failures are retried silently. A retired SignalDock host is refused before any network I/O. Disabled when `heartbeatIntervalMs === 0`.
+Retired no-op, kept so existing code compiles. It used to send a Conduit cloud heartbeat; it now sends nothing and never counts a failure.
 
 ### `KeyRotationService`
 

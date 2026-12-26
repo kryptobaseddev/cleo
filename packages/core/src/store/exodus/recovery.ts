@@ -1,13 +1,38 @@
 /** Durable, resource-scoped recovery for Exodus INSERTs (T12260). */
 import { randomUUID } from 'node:crypto';
 import { constants, type DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { z } from 'zod';
 import { rowIdentityColumns } from '../row-identity-registry.js';
 
 const RECEIPTS = '_exodus_recovery_rows';
-const identitySchema = z.array(
-  z.tuple([z.enum(['null', 'integer', 'real', 'text', 'blob']), z.string()]),
-);
+/** The storage class tag of one encoded identity value. */
+export type IdentityKind = 'null' | 'integer' | 'real' | 'text' | 'blob';
+
+const IDENTITY_KINDS: ReadonlySet<string> = new Set(['null', 'integer', 'real', 'text', 'blob']);
+
+/**
+ * Decode an encoded identity: a JSON array of `[kind, value]` string pairs.
+ * Exported for the zod-equivalence test (T15077).
+ *
+ * @param encoded - The stored JSON text.
+ * @returns The pairs; throws {@link ExodusRecoveryError} when malformed.
+ */
+export function parseIdentity(encoded: string): Array<[IdentityKind, string]> {
+  const value: unknown = JSON.parse(encoded);
+  if (
+    !Array.isArray(value) ||
+    !value.every(
+      (pair) =>
+        Array.isArray(pair) &&
+        pair.length === 2 &&
+        typeof pair[0] === 'string' &&
+        IDENTITY_KINDS.has(pair[0]) &&
+        typeof pair[1] === 'string',
+    )
+  )
+    // @sync-invariant none:input-shape a recovery receipt whose identity is not [kind, value] pairs names no row
+    throw new ExodusRecoveryError('Invalid Exodus recovery identity encoding');
+  return value as Array<[IdentityKind, string]>;
+}
 
 /**
  * A copy whose effects cannot be recovered must abort the source transaction.
@@ -16,7 +41,7 @@ const identitySchema = z.array(
 export class ExodusRecoveryError extends Error {}
 
 function identityValues(encoded: string): SQLInputValue[] {
-  return identitySchema.parse(JSON.parse(encoded)).map(([kind, value]) => {
+  return parseIdentity(encoded).map(([kind, value]) => {
     if (kind === 'null') return null;
     if (kind === 'integer') return BigInt(value);
     if (kind === 'real')

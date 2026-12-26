@@ -26,7 +26,6 @@ import type { tasks as coreTasks } from '@cleocode/core';
 import { TASKS_SUGGESTED_NEXT_BUILDERS } from '@cleocode/core/dispatch/suggested-next';
 import { getLogger } from '@cleocode/core/logger';
 import { getProjectRoot } from '@cleocode/core/project-scope';
-import { trackBackgroundOp } from '@cleocode/core/store/background-ops';
 import {
   defineTypedHandler,
   lafsError,
@@ -35,7 +34,7 @@ import {
   typedDispatch,
   wrapCoreResult,
 } from '../adapters/typed.js';
-import type { DispatchResponse, DomainHandler } from '../types.js';
+import type { DispatchResponse, DomainHandler, GatewaySource } from '../types.js';
 import {
   envelopeToEngineResult,
   errorResult,
@@ -148,8 +147,8 @@ const taskReparent = lazyOperation(
 const taskRestore = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskRestore,
 );
-const taskTree = lazyOperation(
-  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskTree,
+const taskContainmentTree = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskContainmentTree,
 );
 const taskUnarchive = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskUnarchive,
@@ -192,6 +191,9 @@ const taskSlice = lazyOperation(
 );
 const taskUnclaim = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap-ops')).taskUnclaim,
+);
+const taskClaimShow = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap-ops')).taskClaimShow,
 );
 const taskFind = lazyOperation(async () => (await import('@cleocode/core/tasks/find')).taskFind);
 const taskLabelList = lazyOperation(
@@ -307,6 +309,8 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
         // resolveSagaMemberIds (ADR-073 §1) so saga members surface through
         // the same routing as `cleo list --parent`.
         parent: params.parent,
+        // T14929: `cleo find` leaves out terminal tasks unless --all.
+        openOnly: params.openOnly,
       }),
       'find',
     );
@@ -314,7 +318,7 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
 
   tree: async (params) => {
     const projectRoot = getProjectRoot();
-    return wrapCoreResult(await taskTree(projectRoot, params.taskId, params.withBlockers), 'tree');
+    return wrapCoreResult(await taskContainmentTree(projectRoot, params), 'tree');
   },
 
   blockers: async (params) => {
@@ -476,6 +480,7 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       await tasksAddBatchOp(projectRoot, {
         tasks: (params.tasks ?? []) as Parameters<typeof tasksAddBatchOp>[1]['tasks'],
         defaultParent: typeof params.defaultParent === 'string' ? params.defaultParent : undefined,
+        expectedEpoch: typeof params.expectedEpoch === 'number' ? params.expectedEpoch : undefined,
         dryRun: typeof params.dryRun === 'boolean' ? params.dryRun : undefined,
       }),
       'add-batch',
@@ -517,31 +522,23 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       // T10509 — AC-coverage gate waiver path
       waiveAc: params.waiveAc,
       waiveReason: params.waiveReason,
+      // T14812 — who approved the AC waiver
+      waiveApprovedBy: params.waiveApprovedBy,
       // T10538 — cancelled-child waiver (PM-Core V2 agent-trust)
       cancelledChildWaiverReason: params.cancelledChildWaiverReason,
       // T11954 (DHQ-071) — depends-edge waiver for stale/over-specified deps
       waiveDependsReason: params.waiveDependsReason,
+      // T14776 — saved gate override
+      ...(params.abandonLocal === true ? { abandonLocal: true } : {}),
+      ...(params.abandonReason !== undefined ? { abandonReason: params.abandonReason } : {}),
       // T12503 — optimistic concurrency (--if-match)
       expectedUpdatedAt: params.expectedUpdatedAt,
+      expectedEpoch: params.expectedEpoch,
       // T13637 — the PR `cleo done --pr` named
       prNumber: params.prNumber,
       // T14053 — `--no-integrate`
       noIntegrate: params.noIntegrate,
     });
-    // T994: Track memory usage on task completion; it must not block the
-    // complete flow. T12217: tracked, so teardown waits for its brain write
-    // instead of closing the store under it (an untracked setImmediate ran
-    // after teardown began and kept the process alive until the backstop).
-    void trackBackgroundOp(
-      (async () => {
-        try {
-          const { trackMemoryUsage } = await import('@cleocode/core/memory/quality-feedback');
-          await trackMemoryUsage(projectRoot, params.taskId, true, params.taskId, 'success');
-        } catch {
-          // Quality tracking errors must never surface to the complete flow
-        }
-      })(),
-    );
     return wrapCoreResult(result, 'complete');
   },
 
@@ -770,6 +767,11 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
     return wrapCoreResult(await taskClaim(projectRoot, params), 'claim');
   },
 
+  'claim.show': async (params) => {
+    const projectRoot = getProjectRoot();
+    return wrapCoreResult(await taskClaimShow(projectRoot, params), 'claim.show');
+  },
+
   unclaim: async (params) => {
     const projectRoot = getProjectRoot();
     return wrapCoreResult(await taskUnclaim(projectRoot, params), 'unclaim');
@@ -786,6 +788,7 @@ const QUERY_OPS = new Set<string>([
   'find',
   'tree',
   'blockers',
+  'claim.show',
   'depends',
   // T11787 (epic T11556 · CRUD-parity audit) — `slice` and `context` had
   // typed handlers but were ABSENT from this gate, so dispatch rejected them
@@ -1048,8 +1051,13 @@ export class TasksHandler implements DomainHandler {
    *
    * @param operation - The tasks query op name (e.g. 'show', 'list').
    * @param params - Raw params from the dispatcher (narrowed internally).
+   * @param source - Gateway transport requesting the record.
    */
-  async query(operation: string, params?: Record<string, unknown>): Promise<DispatchResponse> {
+  async query(
+    operation: string,
+    params?: Record<string, unknown>,
+    source?: GatewaySource,
+  ): Promise<DispatchResponse> {
     const startTime = Date.now();
 
     if (!QUERY_OPS.has(operation)) {
@@ -1139,6 +1147,18 @@ export class TasksHandler implements DomainHandler {
         operation,
         startTime,
       );
+      // Bare MCP gateways do not install CLI projection middleware. The SDK
+      // keeps all notes for --full and --field, even when a page was requested.
+      if (
+        response.success &&
+        source === 'mcp' &&
+        operation === 'show' &&
+        params?.recentNotes !== undefined
+      ) {
+        const { applyProjectionPlan } = await import('@cleocode/core/dispatch/mvi-projection');
+        response.data = applyProjectionPlan(response.data, 'tasks.show', 'mvi');
+        response.meta.projection = 'mvi';
+      }
       return stampSuggestedNext(response, operation, params ?? {});
     } catch (error) {
       getLogger('domain:tasks').error(
@@ -1210,9 +1230,9 @@ export class TasksHandler implements DomainHandler {
               'mutate',
               'tasks',
               operation,
-              // @sync-invariant none:input-shape a missing REQ-ID or gate is refused before any read; nothing is written
+              // @sync-invariant none:input-shape a missing selector or gate is refused before any read; nothing is written
               'E_INVALID_INPUT',
-              'req (REQ-ID) and gate (AcceptanceGate JSON text) are required; use req replace <task> <REQ-ID> --gate',
+              'Use req replace <task> <REQ-ID|ACn> --gate with gate JSON. For an unnamed gate, supply a unique "req" such as "HOOK-01".',
               startTime,
             );
           }
@@ -1358,6 +1378,7 @@ export class TasksHandler implements DomainHandler {
         'find',
         'tree',
         'blockers',
+        'claim.show',
         'depends',
         // T11787 (epic T11556) — slice/context: registered + implemented; now gated-in.
         'slice',

@@ -1,3 +1,5 @@
+import type { HostManifest } from '@cleocode/contracts/host-plugin.js';
+
 /**
  * Provider registry types
  *
@@ -479,6 +481,28 @@ export interface RegistryCapabilities {
 }
 
 /**
+ * CLEO's wired integration state for one host in the registry's hosts section.
+ *
+ * @public
+ */
+export interface RegistryHost {
+  /** Whether this host is a harness, workbench, or goal runtime. */
+  kind: HostManifest['kind'];
+  /** Lifecycle state used during capability negotiation. */
+  lifecycle: HostManifest['lifecycle'];
+  /** Explanation required for frozen and discovery hosts. */
+  lifecycleReason?: string;
+  /** Version of the adapter contract implementation. */
+  adapterVersion: string;
+  /** Tested host version range, or null when no installed version was proven. */
+  testedHostVersions: string | null;
+  /** Detection patterns for a host without a providers entry. */
+  detection?: HostManifest['detection'];
+  /** CLEO-wired capability declarations; omitted capabilities are unavailable. */
+  capabilities: Partial<HostManifest['capabilities']>;
+}
+
+/**
  * Top-level structure of the provider registry JSON file.
  *
  * @remarks
@@ -493,6 +517,8 @@ export interface ProviderRegistry {
   version: string;
   /** ISO 8601 timestamp of the last registry update. */
   lastUpdated: string;
+  /** CLEO-wired host integration definitions keyed by host ID. */
+  hosts?: Record<string, RegistryHost>;
   /** Provider definitions keyed by provider ID. */
   providers: Record<string, RegistryProvider>;
 }

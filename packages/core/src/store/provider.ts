@@ -8,7 +8,7 @@
  * @task W1-T6
  */
 
-import type { Session, Task, TaskStatus, TaskType } from '@cleocode/contracts';
+import type { Session, SessionStatusParams, Task, TaskStatus, TaskType } from '@cleocode/contracts';
 import type {
   TaskCurrentResult,
   TaskStartResult,
@@ -136,8 +136,8 @@ export interface StoreProvider {
   }): Promise<Session>;
   /** End a session, optionally by ID with a note. */
   richEndSession(options?: { sessionId?: string; note?: string }): Promise<Session>;
-  /** Get the current active session status. */
-  sessionStatus(): Promise<Session | null>;
+  /** Inspect a named session or get current session status. */
+  sessionStatus(params?: SessionStatusParams): Promise<Session | null>;
   /** Resume a previously ended session. */
   resumeSession(sessionId: string): Promise<Session>;
   /** List sessions with status/limit filters. */
@@ -263,7 +263,7 @@ async function createDomainOps(
     // The accessor (acc) and cwd are now resolved internally by Core via getTaskAccessor(projectRoot).
     startSession: (options) => sessions.startSession(cwd ?? '', options),
     richEndSession: (options) => sessions.endSession(cwd ?? '', { note: options?.note }),
-    sessionStatus: () => sessions.sessionStatus(cwd ?? '', {}),
+    sessionStatus: (params) => sessions.sessionStatus(cwd ?? '', params),
     resumeSession: (sessionId) => sessions.resumeSession(cwd ?? '', { sessionId }),
     richListSessions: (options) => sessions.listSessions(cwd ?? '', options ?? {}),
     gcSessions: (maxAgeHours) =>

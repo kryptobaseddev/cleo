@@ -24,6 +24,7 @@ import type { AcceptanceItem, Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { resolveOrCwd } from '../paths.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 /**
  * Pipeline stages at which acceptance criteria are considered locked.
@@ -380,7 +381,7 @@ function appendAcceptanceChangeAudit(input: {
     // retroactively rewrite the audit record.
     oldAcceptance: JSON.parse(JSON.stringify(input.oldAcceptance)) as AcceptanceItem[],
     newAcceptance: JSON.parse(JSON.stringify(input.newAcceptance)) as AcceptanceItem[],
-    agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+    agent: resolveAuditActor(),
     change: input.change,
   };
   try {

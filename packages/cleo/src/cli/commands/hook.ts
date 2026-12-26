@@ -175,7 +175,7 @@ const askEnforceSubcommand = defineCommand({
     provider: {
       type: 'string',
       description:
-        'Harness protocol to answer in: claude-code (default), codex, copilot-cli, gemini-cli, cursor, opencode, kimi',
+        'Harness protocol to answer in: claude-code (default), codex, copilot-cli, gemini-cli, cursor, opencode, kimi, antigravity',
     },
   },
   async run({ args }) {
@@ -189,12 +189,12 @@ const stopSubcommand = defineCommand({
   meta: {
     name: 'stop',
     description:
-      'Stop hook (T13796): ask the live goal runtime first (CLEO_GOAL_TICK_COMMAND, default `ocg tick`) and pass its block verbatim, else run ask-enforce. A turn end never ends the CLEO session (T13913). Fails open.',
+      'Run the goal tick before ask-enforce. An interrupted tick can block twice per session before falling through. A turn end never ends the CLEO session.',
   },
   args: {
     provider: {
       type: 'string',
-      description: 'Harness protocol to answer in: claude-code (default), codex',
+      description: 'Harness protocol to answer in: claude-code (default), codex, kimi, antigravity',
     },
   },
   async run({ args }) {
@@ -208,7 +208,7 @@ const sessionEndSubcommand = defineCommand({
   meta: {
     name: 'session-end',
     description:
-      'SessionEnd hook (T13913): the harness session really ended, so end the CLEO session (cleo session end, detached, waited for at most 20 s). Its stdin is not read; it prints nothing.',
+      'SessionEnd hook (T13913): the harness session really ended, so end the CLEO session (cleo session end, detached, waited for at most 20 s). Its stdin is not read. Exits 2 with a warning on stderr when the end was refused or is not confirmed.',
   },
   args: {
     provider: {

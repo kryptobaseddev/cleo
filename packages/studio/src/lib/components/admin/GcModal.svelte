@@ -1,36 +1,51 @@
 <!--
-  GcModal — dry-run preview + typed-word confirm for
-  `cleo nexus gc` garbage collection.
+  GcModal — read-only GC report powered by `cleo gc --report`.
 
   Safety pattern:
-    1. Preview (dry-run) is the default action — no side effects.
-    2. Live execution requires typing the literal word `CLEAN`.
+    Studio never deletes host-level transcripts or directories outside the
+    selected project. This modal surfaces the read-only disk, RAM, and stale
+    state report alongside dry-run CLI remedies for the operator to run in
+    their terminal.
 
   @task T990
+  @task T15314
   @wave 1E
 -->
 <script lang="ts">
   import { Button, Modal } from '$lib/ui';
 
-  interface GcResult {
-    removed?: number;
-    dryRun?: boolean;
+  interface GcReportItem {
+    id: string;
+    owner: string;
+    detail: string;
+    remedy?: {
+      dryRun?: string;
+      note?: string;
+    };
+  }
+
+  interface GcReportSection {
+    totalBytes: number;
+    items: GcReportItem[];
+  }
+
+  interface GcReportData {
+    readOnly?: boolean;
+    disk?: GcReportSection;
+    ram?: GcReportSection;
+    stale?: GcReportSection;
     [key: string]: unknown;
   }
 
   interface Props {
     open?: boolean;
     onClose?: () => void;
-    onSuccess?: () => void;
   }
 
-  let { open = $bindable(true), onClose, onSuccess }: Props = $props();
-
-  let confirmText = $state('');
-  const liveConfirmed = $derived(confirmText === 'CLEAN');
+  let { open = $bindable(true), onClose }: Props = $props();
 
   let loading = $state(false);
-  let result = $state<GcResult | null>(null);
+  let result = $state<GcReportData | null>(null);
   let errorMsg = $state<string | null>(null);
 
   function handleClose(): void {
@@ -38,7 +53,14 @@
     onClose?.();
   }
 
-  async function runGc(dryRun: boolean): Promise<void> {
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  }
+
+  async function runGcReport(): Promise<void> {
     loading = true;
     errorMsg = null;
     result = null;
@@ -47,18 +69,17 @@
       const res = await fetch('/api/project/gc', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dryRun }),
+        body: JSON.stringify({}),
       });
       const env = (await res.json()) as {
         success: boolean;
-        data?: GcResult;
+        data?: GcReportData;
         error?: { message: string };
       };
       if (!env.success) {
-        errorMsg = env.error?.message ?? 'GC failed';
+        errorMsg = env.error?.message ?? 'GC report failed';
       } else {
-        result = { ...(env.data ?? {}), dryRun };
-        if (!dryRun) onSuccess?.();
+        result = env.data ?? {};
       }
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Unexpected error';
@@ -66,14 +87,19 @@
       loading = false;
     }
   }
+
+  $effect(() => {
+    if (open && result === null && !loading) {
+      void runGcReport();
+    }
+  });
 </script>
 
-<Modal bind:open title="Garbage Collect" maxWidth={36} onclose={handleClose}>
+<Modal bind:open title="GC Report (Read-Only)" maxWidth={44} onclose={handleClose}>
   <div class="body">
     <p class="description">
-      Removes orphaned nexus rows (dead edges, unreferenced symbols).
-      Preview first; live run requires typing
-      <strong class="kw">CLEAN</strong>.
+      Runs read-only <code>cleo gc --report</code> to inspect disk, RAM, and stale state with
+      dry-run CLI remedies. Nothing is deleted from Studio.
     </p>
 
     {#if errorMsg}
@@ -81,49 +107,41 @@
     {/if}
 
     {#if result}
-      <div class="result" class:is-dry={result.dryRun}>
+      <div class="result">
         <div class="result-head">
-          {#if result.dryRun}
-            <span class="tag tag-dry">DRY RUN</span>
-          {:else}
-            <span class="tag tag-live">REMOVED</span>
-          {/if}
-          {#if typeof result.removed === 'number'}
+          <span class="tag tag-readonly">READ-ONLY</span>
+          {#if result.disk}
             <span class="result-summary">
-              {result.removed} row{result.removed === 1 ? '' : 's'}
-              {result.dryRun ? 'would be removed' : 'removed'}
+              Disk: {formatBytes(result.disk.totalBytes)} ({result.disk.items.length} item{result.disk.items.length === 1 ? '' : 's'})
+            </span>
+          {/if}
+          {#if result.stale}
+            <span class="result-summary">
+              Stale: {result.stale.items.length} item{result.stale.items.length === 1 ? '' : 's'}
             </span>
           {/if}
         </div>
+        {#if result.disk && result.disk.items.length > 0}
+          <ul class="item-list">
+            {#each result.disk.items.slice(0, 6) as item (item.id)}
+              <li class="item-row">
+                <div class="item-owner">{item.owner}</div>
+                <div class="item-detail">{item.detail}</div>
+                {#if item.remedy?.dryRun}
+                  <code class="item-remedy">{item.remedy.dryRun}</code>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
       </div>
     {/if}
-
-    <div class="confirm">
-      <label class="confirm-label" for="gc-confirm-input">
-        Type <strong class="kw">CLEAN</strong> to enable live run:
-      </label>
-      <input
-        id="gc-confirm-input"
-        type="text"
-        class="confirm-input"
-        placeholder="CLEAN"
-        autocomplete="off"
-        spellcheck="false"
-        bind:value={confirmText}
-      />
-    </div>
   </div>
 
   {#snippet footer()}
     <Button variant="ghost" onclick={handleClose}>Close</Button>
-    <Button variant="secondary" onclick={() => runGc(true)} {loading}>Preview</Button>
-    <Button
-      variant="danger"
-      disabled={!liveConfirmed || loading}
-      {loading}
-      onclick={() => runGc(false)}
-    >
-      Run GC
+    <Button variant="secondary" onclick={runGcReport} {loading}>
+      {loading ? 'Loading' : 'Refresh Report'}
     </Button>
   {/snippet}
 </Modal>
@@ -142,9 +160,12 @@
     margin: 0;
   }
 
-  .kw {
+  .description code {
     font-family: var(--font-mono);
-    color: var(--danger);
+    background: var(--bg-elev-1);
+    color: var(--accent);
+    padding: 1px var(--space-2);
+    border-radius: var(--radius-xs);
   }
 
   .alert {
@@ -157,14 +178,13 @@
   }
 
   .result {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
     padding: var(--space-3);
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
-  }
-
-  .result.is-dry {
-    border-color: color-mix(in srgb, var(--warning) 40%, transparent);
   }
 
   .result-head {
@@ -184,14 +204,9 @@
     font-weight: 700;
   }
 
-  .tag-dry {
-    background: var(--warning-soft);
-    color: var(--warning);
-  }
-
-  .tag-live {
-    background: var(--danger-soft);
-    color: var(--danger);
+  .tag-readonly {
+    background: var(--info-soft, var(--bg-elev-2));
+    color: var(--info, var(--accent));
   }
 
   .result-summary {
@@ -199,35 +214,42 @@
     color: var(--text-dim);
   }
 
-  .confirm {
+  .item-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
-    padding: var(--space-3);
-    background: var(--danger-soft);
-    border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
-    border-radius: var(--radius-md);
+    max-height: 280px;
+    overflow-y: auto;
   }
 
-  .confirm-label {
-    font-size: var(--text-sm);
-    color: var(--text);
-  }
-
-  .confirm-input {
-    background: var(--bg);
+  .item-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-2);
+    background: var(--bg-elev-1);
     border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    color: var(--text);
-    font-family: var(--font-mono);
-    font-size: var(--text-sm);
-    padding: var(--space-2) var(--space-3);
-    outline: none;
-    transition: border-color var(--ease), box-shadow var(--ease);
+    border-radius: var(--radius-sm);
   }
 
-  .confirm-input:focus-visible {
-    border-color: var(--danger);
-    box-shadow: 0 0 0 3px var(--danger-soft);
+  .item-owner {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .item-detail {
+    font-size: var(--text-xs);
+    color: var(--text-dim);
+  }
+
+  .item-remedy {
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    color: var(--accent);
+    word-break: break-all;
   }
 </style>

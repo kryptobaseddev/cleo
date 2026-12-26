@@ -62,7 +62,6 @@ import { doctorSplitBrainCommand } from './doctor-split-brain.js';
 import { doctorSupersededStoreCommand } from './doctor-superseded-store.js';
 import { doctorSyncJournalCommand } from './doctor-sync-journal.js';
 import { doctorSyncTriggersCommand } from './doctor-sync-triggers.js';
-import { doctorSystemCommand } from './doctor-system.js';
 import { doctorToolLocksCommand } from './doctor-tool-locks.js';
 import { doctorTwinCollapseCommand } from './doctor-twin-collapse.js';
 import { doctorTypeMatrixCommand } from './doctor-type-matrix.js';
@@ -280,12 +279,23 @@ export const doctorCommand = defineCommand({
     'twin-collapse': doctorTwinCollapseCommand,
     // T12460 — project stores stranded inside CLEO worktrees (read-only report)
     'worktree-stores': doctorWorktreeStoresCommand,
+    worktrees: async () => (await import('./doctor-worktrees.js')).doctorWorktreesCommand,
     // T12097 — machine-wide guard for test runs started OUTSIDE cleo verify
     'memory-guard': doctorMemoryGuardCommand,
     // T13435 — machine + project health: ranked findings with exact remedies (read-only)
-    system: doctorSystemCommand,
+    system: async () => (await import('./doctor-system.js')).doctorSystemCommand,
+    // T15350 — macOS Spotlight indexing audit across high-churn CLEO/agent/dev paths (read-only).
+    // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
+    spotlight: async () => (await import('./doctor-spotlight.js')).doctorSpotlightCommand,
+    // T15780 — workers in flight at the last unclean stop with SHA, heartbeat, failure kind, outcome.
+    // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
+    workers: async () => (await import('./doctor-workers.js')).doctorWorkersCommand,
     // T13124 — the heavy-command hook per agent harness in use (+ --fix installs it)
     'goal-runtime': doctorGoalRuntimeCommand,
+    // T14980 — the host's one AgentMBX install + agentmbx doctor --json (read-only)
+    agentmbx: async () => (await import('./doctor-agentmbx.js')).doctorAgentMbxCommand,
+    // T14995 — branch, worktree and PR task bindings: drift report + dry-run repair (--apply)
+    bindings: async () => (await import('./doctor-bindings.js')).doctorBindingsCommand,
     'heavy-command-hook': doctorHeavyCommandHookCommand,
     hooks: doctorHooksCommand,
     // T12353 · T12716 — tracked .cleo/project.json / project-id vs project-info.json (+ --resolve migrate / re-key)
@@ -383,7 +393,7 @@ export const doctorCommand = defineCommand({
     'audit-worktrees': {
       type: 'boolean',
       description:
-        'Audit orphaned agent worktree directories and report what cleo gc --worktrees would remove (T9043)',
+        'Audit orphaned agent worktree directories and report what cleo gc worktrees would remove (T9043)',
     },
     /**
      * T9790: list orphan `.cleo/` directories under
@@ -427,7 +437,7 @@ export const doctorCommand = defineCommand({
     'audit-temp': {
       type: 'boolean',
       description:
-        'Audit orphaned CLEO-generated temp directories and report what cleo gc --temp would remove (T9043)',
+        'Audit orphaned CLEO-generated temp directories and report what cleo gc temp would remove (T9043)',
     },
     /**
      * T10119: audit every Saga (`type='epic'` + `label='saga'`) for
@@ -714,6 +724,8 @@ export const doctorCommand = defineCommand({
         progress.complete('Coherence check complete');
       } else if (args.fix) {
         progress.step(4, 'Applying fixes');
+        // T15015: link a signed-in host's AgentMBX (stderr only; the envelope below is the report).
+        await (await import('../lib/nexus-first-run-cli.js')).runAgentMbxDoctorFix();
         await dispatchFromCli(
           'mutate',
           'admin',
@@ -834,7 +846,16 @@ export const doctorCommand = defineCommand({
       } else if (args['audit-worktrees']) {
         progress.step(0, 'Auditing orphaned agent worktrees');
         const { auditOrphanWorktrees } = await import('@cleocode/core/gc/index.js');
-        const checkResult = auditOrphanWorktrees();
+        const { loadActiveTaskIds } = await import('@cleocode/core/gc/cleanup.js');
+        const { computeProjectHash } = await import('@cleocode/paths');
+        // T15067: judge with the project's real preserve set, scoped to its hash
+        // directory, so the fix previews the same set (gc fails closed on none).
+        const projectRoot = getProjectRoot();
+        const checkResult = auditOrphanWorktrees(
+          undefined,
+          await loadActiveTaskIds(projectRoot),
+          computeProjectHash(projectRoot),
+        );
         progress.complete(`Worktree audit complete — ${checkResult.status}`);
 
         cliOutput(checkResult, { command: 'doctor', operation: 'doctor.audit-worktrees' });

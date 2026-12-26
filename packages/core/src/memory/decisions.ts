@@ -10,6 +10,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import type { DialecticInsights } from '@cleocode/contracts';
 import { DecisionValidatorFailedError } from '@cleocode/contracts/errors.js';
 import {
@@ -21,10 +22,18 @@ import type { DecideOptions } from '../decide/client.js';
 import type { DecisionSiteMode } from '../decide/site.js';
 import { getLogger } from '../logger.js';
 import { taskExistsInTasksDb } from '../store/cross-db-cleanup.js';
-import { getBrainAccessor } from '../store/memory-accessor.js';
+import {
+  assertDecisionDemotable,
+  type DecisionWriteStep,
+  getBrainAccessor,
+  linkDecisionNative,
+  requireDecisionNative,
+} from '../store/memory-accessor.js';
+import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import type { BrainDecisionRow, NewBrainDecisionRow } from '../store/schema/memory-schema.js';
 import { getDb } from '../store/sqlite.js';
 import { autoCrossLinkDecision } from './decision-cross-link.js';
+import { resolveDecisionRecorder } from './decision-recorder.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { addGraphEdge, upsertGraphNode } from './graph-auto-populate.js';
 import { computeDecisionQuality } from './quality-scoring.js';
@@ -49,10 +58,12 @@ export interface StoreDecisionParams {
   /**
    * ID of the `brain_decisions` row this decision supersedes.
    *
-   * When provided, the referenced row's `supersededBy` is updated and its
-   * `confirmationState` is set to `'superseded'`.
+   * The row is retired in the same transaction. An accepted row is retired only
+   * once this decision is accepted; until then the replacement is held (T15658).
    */
   supersedes?: string;
+  /** ID of the current decision that already replaces this one (T15658). */
+  supersededBy?: string;
   /**
    * Lifecycle state in the confirmation workflow.
    *
@@ -62,7 +73,8 @@ export interface StoreDecisionParams {
   /**
    * Who approved / originated this decision.
    *
-   * Defaults to `'agent'` for new rows.
+   * Defaults to `'agent'` for new rows; an omitted source on a duplicate
+   * preserves its recorded authority. Only explicit owner input receives owner confidence.
    */
   decidedBy?: BrainDecisionRow['decidedBy'];
   /**
@@ -79,6 +91,8 @@ export interface StoreDecisionParams {
    * no generative model call, never rejects.
    */
   validateWithLlm?: boolean;
+  /** Environment naming the recording call (T15597); defaults to `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 /** Parameters for searching decisions. */
@@ -584,6 +598,15 @@ export async function adviseDecisionConflicts(
   }
 }
 
+/** The project brain's native handle, opened on demand. */
+async function brainHandle(projectRoot: string): Promise<DatabaseSync> {
+  await getBrainDb(projectRoot);
+  const nativeDb = getBrainNativeDb(projectRoot);
+  // @sync-invariant none:local-only an unopened local store refuses the write
+  if (!nativeDb) throw new Error('BRAIN database unavailable while storing a decision');
+  return nativeDb;
+}
+
 /**
  * Store a new decision or update an existing one if a duplicate is found.
  * Duplicate detection: same decision text (case-insensitive).
@@ -614,6 +637,14 @@ export async function storeDecision(
         invalid,
       );
     }
+  }
+
+  // T15658: refuse an unknown link target before the row that would take its id.
+  const links = { supersedes: params.supersedes, supersededBy: params.supersededBy };
+  if (links.supersedes || links.supersededBy) {
+    const nativeDb = await brainHandle(projectRoot);
+    if (links.supersedes) requireDecisionNative(nativeDb, links.supersedes);
+    if (links.supersededBy) requireDecisionNative(nativeDb, links.supersededBy);
   }
 
   // Optional synthesis is separate from recording sourced decisions. An ADR
@@ -660,11 +691,15 @@ export async function storeDecision(
     }
   }
 
+  // An agent-written decision is not an owner verification (T15127).
+  const sourceConfidence = params.decidedBy === 'owner' ? 'owner' : 'agent';
+  const verified = params.decidedBy === 'owner';
+
   // T992: Route through verifyCandidate gate unless called internally from
   // storeVerifiedCandidate (which already ran the gate before calling here).
   // Uses verifyCandidate (not verifyAndStore) to avoid double-writes — this
   // function handles its own storage in the code below.
-  // Note: decisions use 'trusted:true' so only Check A (hash dedup) applies.
+  // Only explicit owner input retains the comparison bypass.
   if (!params._skipGate) {
     const { verifyCandidate } = await import('./extraction-gate.js');
     // Convert BrainDecisionRow confidence enum to numeric for gate
@@ -678,8 +713,8 @@ export async function storeDecision(
       tier: 'medium',
       confidence: numericConf,
       source: 'manual',
-      sourceConfidence: 'owner',
-      trusted: true,
+      sourceConfidence,
+      trusted: verified,
     });
     if (gateResult.action !== 'stored') {
       // Gate merged or rejected — return existing decision if possible
@@ -689,12 +724,41 @@ export async function storeDecision(
       if (existing) {
         return existing;
       }
-      // Fallback: proceed with write so decisions (owner-level trust) are never silently dropped
+      // Preserve the existing fallback for decisions without a matching row.
     }
     // Gate approved — fall through to native storage below (no recursion needed).
   }
 
+  const recorder = await resolveDecisionRecorder(projectRoot, params.env);
   const accessor = await getBrainAccessor(projectRoot);
+
+  // Write-guard: validate cross-db task references before writing
+  let validEpicId = params.contextEpicId;
+  let validTaskId = params.contextTaskId;
+  if (validEpicId || validTaskId) {
+    const tasksDb = await getDb(projectRoot);
+    if (validEpicId && !(await taskExistsInTasksDb(validEpicId, tasksDb))) {
+      validEpicId = undefined;
+    }
+    if (validTaskId && !(await taskExistsInTasksDb(validTaskId, tasksDb))) {
+      validTaskId = undefined;
+    }
+  }
+
+  // T15658: links commit with the row, or a refused link stores nothing.
+  const nativeDb = await brainHandle(projectRoot);
+  const linkStep = (before?: (id: string) => void): DecisionWriteStep => ({
+    nativeDb,
+    run: (id) => {
+      before?.(id);
+      linkDecisionNative(
+        nativeDb,
+        id,
+        links,
+        new Date().toISOString().replace('T', ' ').slice(0, 19),
+      );
+    },
+  });
 
   // Check for duplicate (same decision text, case-insensitive)
   const existing = await accessor.findDecisions({ type: params.type });
@@ -705,15 +769,55 @@ export async function storeDecision(
   if (duplicate) {
     // Update the existing decision
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    await accessor.updateDecision(duplicate.id, {
-      rationale: params.rationale.trim(),
+    // T15597: the recorder vouches for the row's state, task and decider, so
+    // they only change together. A call that states a confirmation state
+    // re-records the decision: all of them are its own. A call that states none
+    // leaves them; if it is another caller and rewrites the rationale, no single
+    // call wrote the row, so the recorder becomes unknown (null).
+    const restates = params.confirmationState !== undefined;
+    const decidedBy = params.decidedBy ?? (restates ? 'agent' : undefined);
+    const sameRecord =
+      params.rationale.trim() === duplicate.rationale ||
+      (recorder.sessionId === duplicate.recorderSessionId &&
+        recorder.agentId === duplicate.recorderAgentId);
+    const taskId = restates ? (validTaskId ?? null) : duplicate.contextTaskId;
+    const updatedQuality = computeDecisionQuality({
       confidence: params.confidence,
-      outcome: params.outcome ?? duplicate.outcome,
-      alternativesJson: params.alternatives
-        ? JSON.stringify(params.alternatives)
-        : duplicate.alternativesJson,
-      updatedAt: now,
+      rationale: params.rationale.trim(),
+      contextTaskId: taskId,
+      sourceConfidence:
+        decidedBy === undefined ? (duplicate.sourceConfidence ?? 'agent') : sourceConfidence,
+      memoryTier: duplicate.memoryTier ?? 'medium',
     });
+    const withdraws =
+      restates &&
+      duplicate.confirmationState === 'accepted' &&
+      params.confirmationState !== 'accepted';
+    await accessor.updateDecision(
+      duplicate.id,
+      {
+        rationale: params.rationale.trim(),
+        confidence: params.confidence,
+        outcome: params.outcome ?? duplicate.outcome,
+        alternativesJson: params.alternatives
+          ? JSON.stringify(params.alternatives)
+          : duplicate.alternativesJson,
+        updatedAt: now,
+        qualityScore: updatedQuality,
+        ...(restates
+          ? {
+              confirmationState: params.confirmationState,
+              contextTaskId: taskId,
+              recorderSessionId: recorder.sessionId,
+              recorderAgentId: recorder.agentId,
+            }
+          : sameRecord && params.decidedBy === undefined
+            ? {}
+            : { recorderSessionId: null, recorderAgentId: null }),
+        ...(decidedBy === undefined ? {} : { decidedBy, sourceConfidence, verified }),
+      },
+      linkStep(withdraws ? (id) => assertDecisionDemotable(nativeDb, id) : undefined),
+    );
     const updated = await accessor.getDecision(duplicate.id);
     // The rationale changed, so the stored vector is stale (T13740).
     scheduleEmbedding(
@@ -723,11 +827,6 @@ export async function storeDecision(
     );
 
     // Refresh the graph node for the updated decision (best-effort).
-    const updatedQuality = computeDecisionQuality({
-      confidence: params.confidence,
-      rationale: params.rationale.trim(),
-      contextTaskId: params.contextTaskId ?? null,
-    });
     upsertGraphNode(
       projectRoot,
       `decision:${duplicate.id}`,
@@ -743,30 +842,14 @@ export async function storeDecision(
     return updated!;
   }
 
-  // Write-guard: validate cross-db task references before inserting
-  let validEpicId = params.contextEpicId;
-  let validTaskId = params.contextTaskId;
-  if (validEpicId || validTaskId) {
-    const tasksDb = await getDb(projectRoot);
-    if (validEpicId && !(await taskExistsInTasksDb(validEpicId, tasksDb))) {
-      validEpicId = undefined;
-    }
-    if (validTaskId && !(await taskExistsInTasksDb(validTaskId, tasksDb))) {
-      validTaskId = undefined;
-    }
-  }
-
   // T549 Wave 1-A: Tier routing for decisions.
   // Decisions are always medium-term semantic entries — they are intentional acts,
   // always manually entered via cleo memory decision-store or the CLI.
-  // sourceConfidence = 'owner' (decisions are owner-stated facts by definition)
-  // verified = true (the act of deciding IS verification)
+  // Source confidence and verification follow the explicit writer above.
   // memoryTier = 'medium' (decisions skip short-term; may promote to long after 7d+outcome:success)
   // memoryType = 'semantic' (decisions are declarative architectural facts)
   const memoryTier = 'medium' as const;
   const memoryType = 'semantic' as const;
-  const sourceConfidence = 'owner' as const;
-  const verified = true;
 
   // Compute quality score from confidence level, rationale richness, task linkage,
   // and T549 source multiplier (owner = 1.0, medium tier = +0.05).
@@ -808,9 +891,10 @@ export async function storeDecision(
     contentHash: contentHashValue,
     // T1826: Decision Storage Consolidation — ADR tracking + governance columns
     adrPath: params.adrPath,
-    supersedes: params.supersedes,
     confirmationState: params.confirmationState,
-    decidedBy: params.decidedBy,
+    decidedBy: params.decidedBy ?? 'agent',
+    recorderSessionId: recorder.sessionId,
+    recorderAgentId: recorder.agentId,
   };
 
   // T11552: Insert with the sequential id allocated ATOMICALLY inside the
@@ -835,7 +919,10 @@ export async function storeDecision(
   let lastCollision: unknown;
   for (let attempt = 0; attempt < DECISION_ID_INSERT_MAX_RETRIES; attempt++) {
     try {
-      saved = await accessor.addDecisionWithSequentialId(row);
+      saved = await accessor.addDecisionWithSequentialId(
+        row,
+        links.supersedes || links.supersededBy ? linkStep() : undefined,
+      );
       break;
     } catch (err) {
       if (isDecisionIdCollision(err)) {

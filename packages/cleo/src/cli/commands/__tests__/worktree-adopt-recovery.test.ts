@@ -10,10 +10,9 @@ vi.mock('../../../dispatch/adapters/cli.js', () => ({
   dispatchFromCli: (...args: unknown[]) => mockDispatchFromCli(...args),
 }));
 
-vi.mock('@cleocode/core/internal', () => ({
-  getProjectRoot: vi.fn(() => '/repo'),
-  listWorktrees: vi.fn(),
-}));
+// T15074: the command imports per-module subpaths, not the core barrel.
+vi.mock('@cleocode/core/project-scope', () => ({ getProjectRoot: vi.fn(() => '/repo') }));
+vi.mock('@cleocode/core/worktree/list', () => ({ listWorktrees: vi.fn() }));
 
 import { worktreeCommand } from '../worktree.js';
 

@@ -43,7 +43,7 @@ import { LedgerOp } from '@cleocode/contracts/ledger';
 import { BIRTH_FP_COLUMN, UID_COLUMN } from '../row-identity-registry.js';
 import { type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { parseHlc } from './hlc.js';
-import { keyValues, keyWhere } from './repair.js';
+import { forgetUnjournaledOrphan, keyValues, keyWhere } from './repair.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
 import { undoEnabled } from './sequencing.js';
@@ -84,6 +84,8 @@ export interface TouchedRow {
   deleted: boolean;
   /** Columns an inherited U changed. */
   readonly cols: Set<string>;
+  /** The capture of an inherited, never-sealed delete: its local key and full image (T15089). */
+  deletion?: { readonly rk: string; readonly img: string };
   /** The time of its last inherited change (ms). */
   atMs: number;
 }
@@ -235,16 +237,25 @@ export function gatherInherited(
   //    order: what they changed, and the row counts they already moved.
   let txns = 0;
   if (hasTable(db, '_sync_txn')) {
+    // A transaction a pushed segment carries is on the stream already: its
+    // echo lands as history, so re-emitting it would only re-stamp its fields
+    // at a new HLC (T15148: the apply inherits a retired replica's pushed txns).
+    const unpushed =
+      hasTable(db, '_sync_segment_txn') && hasTable(db, '_sync_segment')
+        ? ` AND NOT EXISTS (SELECT 1 FROM _sync_segment_txn m JOIN _sync_segment s
+           ON s.stream = m.stream AND s.replica_id = m.replica_id AND s.replica_seq = m.replica_seq
+          WHERE m.txn = _sync_txn.txn AND s.state = 'pushed')`
+        : '';
     const txnRows = (
       o.previousReplica === null
         ? db
             .prepare(
-              "SELECT txn FROM _sync_txn WHERE state = 'inherited' AND kind != 'retire' ORDER BY local_seq",
+              `SELECT txn FROM _sync_txn WHERE state = 'inherited' AND kind != 'retire'${unpushed} ORDER BY local_seq`,
             )
             .all()
         : db
             .prepare(
-              "SELECT txn FROM _sync_txn WHERE state = 'inherited' AND replica = ? ORDER BY local_seq",
+              `SELECT txn FROM _sync_txn WHERE state = 'inherited' AND replica = ?${unpushed} ORDER BY local_seq`,
             )
             .all(o.previousReplica)
     ) as Array<{ txn: string }>;
@@ -325,8 +336,10 @@ export function gatherInherited(
       if (c.op === 'I') {
         r.inserted = true;
         r.deleted = false;
+        r.deletion = undefined;
       } else if (c.op === 'D') {
         r.deleted = true;
+        r.deletion = { rk: c.rk, img: c.img };
       } else {
         for (const col of Object.keys(JSON.parse(c.img) as Record<string, unknown>)) {
           r.cols.add(col);
@@ -428,7 +441,16 @@ export function emitRebindFrame(
     if (rk === null) {
       // Gone here. A row the stream never saw needs nothing; else it is a D.
       if (r.inserted) continue;
-      insRaw.run(r.tbl, 'D', JSON.stringify(['<orphan>', r.uid]), r.uid, '{}', r.atMs, frame);
+      // A D with its real before-image (T15089): the inherited delete's own
+      // capture, else (sealed) the sealer reads it from the journal. A row the
+      // journal never held is forgotten here, never sent with an empty image.
+      if (r.deletion) {
+        insRaw.run(r.tbl, 'D', r.deletion.rk, r.uid, r.deletion.img, r.atMs, frame);
+      } else if (forgetUnjournaledOrphan(db, r.tbl, r.uid)) {
+        continue;
+      } else {
+        insRaw.run(r.tbl, 'D', JSON.stringify(['<orphan>', r.uid]), r.uid, '{}', r.atMs, frame);
+      }
       if (undoOn) undo.run(frame, metaKey(db, r.tbl, r.uid));
       deletes += 1;
       continue;

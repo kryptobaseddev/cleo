@@ -44,7 +44,8 @@
 import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve as resolvePath } from 'node:path';
 import type { AgentSession, ContributionReceipt } from 'llmtxt/sdk';
-import { resolveOrCwd } from '../paths.js';
+import { assertLiveProjectRoot, resolveOrCwd } from '../paths.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
@@ -135,7 +136,7 @@ export interface WrappedResult<T> {
  * @adr ADR-051 §6
  */
 export function getReceiptsAuditPath(projectRoot: string): string {
-  return resolvePath(projectRoot, '.cleo', 'audit', 'receipts.jsonl');
+  return resolvePath(assertLiveProjectRoot(projectRoot), '.cleo', 'audit', 'receipts.jsonl');
 }
 
 /**
@@ -155,7 +156,7 @@ export async function openAgentSession(
   options: AgentSessionAdapterOptions = {},
 ): Promise<AgentSessionHandle | null> {
   const projectRoot = resolveOrCwd(options.projectRoot);
-  const agentId = options.agentId ?? process.env.CLEO_AGENT_ID ?? 'cleo';
+  const agentId = options.agentId ?? resolveAuditActor();
 
   let createBackendFn: typeof import('llmtxt').createBackend;
   let AgentSessionCtor: typeof import('llmtxt/sdk').AgentSession;
@@ -172,7 +173,7 @@ export async function openAgentSession(
   try {
     backend = await createBackendFn({
       topology: 'standalone',
-      storagePath: resolvePath(projectRoot, '.cleo', 'llmtxt'),
+      storagePath: resolvePath(assertLiveProjectRoot(projectRoot), '.cleo', 'llmtxt'),
     });
     await backend.open();
   } catch {

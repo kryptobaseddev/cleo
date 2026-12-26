@@ -16,17 +16,19 @@
  * A provider counts as in use when the project has its config directory, its
  * CLI is on `PATH`, its user config directory exists, or the hook config
  * already exists. The home directory is only READ for that check. CLEO writes
- * project-level configs only, never a user-global one.
+ * project-level configs only, except Codex's user-global `$CODEX_HOME/hooks.json`
+ * (T14999): Codex keys hook trust by the declaring file's path, so a project
+ * file is asked about again in every new checkout path.
  *
  * @task T13124
  * @epic T13121
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { JsonConfigParseError } from '@cleocode/caamp';
+import { JsonConfigParseError, updateJsonConfigFile } from '@cleocode/caamp';
 import type {
   HeavyCommandHookMode,
   HeavyCommandHookProvider,
@@ -40,11 +42,8 @@ import { findOnPath } from '@cleocode/paths';
 import { projectClaudeSettingsPath } from '../claude-code/paths.js';
 import {
   CLAUDE_LOCAL_SETTINGS,
-  CODEX_HOOKS_FILE,
-  codexHookSnippet,
-  codexHooksSharedReason,
-  excludedByCleo,
-  excludeHookFileFromGit,
+  CODEX_USER_ORDER_REMEDY,
+  codexGlobalHooksPath,
   excludeLocalSettingsFromGit,
   HEAVY_COMMAND_HOOK_ID,
   HeavyHookPathBlockedError,
@@ -60,18 +59,21 @@ import {
   OLDER_CLEO_MARKER_PREFIX,
   OPENCODE_PLUGIN_FILE,
   opencodeHeavyCommandPluginSource,
+  planCodexGlobalHooks,
+  planCodexProjectHookMigration,
+  STOP_DISPATCH_HOOK_ID,
+  STOP_DISPATCH_HOOK_TIMEOUT_SEC,
   sessionEndHookObject,
   stopDispatchHookObject,
   subagentStartHookObject,
   syncClaudeCodeHeavyCommandHook,
+  syncCodexGlobalHooks,
   syncCodexHeavyCommandHook,
   syncJsonSessionEndHook,
   syncJsonStopDispatchHook,
-  syncJsonSubagentStartHook,
   syncOpencodeHeavyCommandPlugin,
-  trackedFileModified,
 } from './heavy-command-hook-install.js';
-import { isPlainObject } from './hook-config.js';
+import { appendHookEntry, hookMap, isPlainObject } from './hook-config.js';
 
 /** Every provider the delivery considers, in report order. */
 export const HEAVY_HOOK_DELIVERY_PROVIDERS: readonly HeavyCommandHookProvider[] = Object.freeze([
@@ -86,11 +88,14 @@ export const HEAVY_HOOK_FIX_COMMAND = 'cleo doctor heavy-command-hook --fix';
 
 type Env = Readonly<Record<string, string | undefined>>;
 
-/** What to do when Codex's `hooks.json` is the project's own (review MED-3). */
-const CODEX_SHARED_REMEDY =
-  "if the team wants Codex governed here, add CLEO's PreToolUse entry (the snippet) to .codex/hooks.json yourself and commit it deliberately; CLEO never writes or hides a project's own hook config";
+/** What to do when a tracked project `.codex/hooks.json` still holds CLEO's Codex hooks (T14999). */
+const CODEX_TRACKED_REMEDY =
+  "remove CLEO's entries (# cleo-hook) from the committed .codex/hooks.json in a team change; CLEO's hooks in the user-global $CODEX_HOME/hooks.json replace them";
 
-/** Kimi has no project-level hook config, so CLEO cannot install for it. */
+/** Preview, then apply, the move of CLEO's Codex hooks out of project files (T14999). */
+const CODEX_MIGRATION_REMEDY = `preview with: cleo doctor heavy-command-hook --dry-run, then run: ${HEAVY_HOOK_FIX_COMMAND}`;
+
+/** Kimi has no auto-loaded project hook config for heavy-command delivery. */
 const KIMI_REASON =
   'Kimi reads hooks only from its global ~/.kimi/config.toml, and CLEO never writes user-global configs';
 const KIMI_REMEDY =
@@ -101,8 +106,9 @@ function homeOf(env: Env): string {
 }
 
 /**
- * The file a provider's project-level hook lives in (Kimi: its global config,
- * named for the report only; CLEO never writes it).
+ * The file a provider's hook lives in: project-level, except Codex's
+ * user-global `$CODEX_HOME/hooks.json` (T14999) and Kimi's global config
+ * (named for the report only; CLEO never writes it).
  *
  * @param provider - the harness.
  * @param projectDir - the project root.
@@ -118,7 +124,7 @@ export function heavyHookTarget(
     case 'claude-code':
       return join(projectDir, CLAUDE_LOCAL_SETTINGS);
     case 'codex':
-      return join(projectDir, CODEX_HOOKS_FILE);
+      return codexGlobalHooksPath(env);
     case 'opencode':
       return join(projectDir, OPENCODE_PLUGIN_FILE);
     case 'kimi':
@@ -202,39 +208,23 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** Sync one provider; never throws. */
 /**
- * Install CLEO's one Stop hook (T13796): goal tick → ask-enforce (T13420),
- * folding the separate ask-enforce and old session-end Stop hooks in place.
- * Claude Code always keeps it, with the SessionEnd hook that ends the CLEO
- * session when the harness session really ends (T13913; a turn's Stop never
- * does); Codex's rides the heavy-command delivery and is removed when that
- * mode is `off`. Ask-enforce inside it honours `CLEO_ASK_ENFORCE` at run time.
- * For Claude Code it also installs the SubagentStart lean hook (T13667),
- * removed when the heavy-command mode is `off`. Never fails the heavy-command
- * outcome.
+ * Install Claude Code's one Stop hook (T13796): goal tick → ask-enforce
+ * (T13420), folding the separate ask-enforce and old session-end Stop hooks in
+ * place. Claude Code always keeps it, with the SessionEnd hook that ends the
+ * CLEO session when the harness session really ends (T13913; a turn's Stop
+ * never does). Codex's Stop dispatcher rides its user-global heavy-command
+ * delivery (T14999). Ask-enforce inside it honours `CLEO_ASK_ENFORCE` at run
+ * time. Never fails the heavy-command outcome.
  */
-async function syncStopDispatch(
-  provider: 'claude-code' | 'codex',
-  target: string,
-  mode: HeavyCommandHookMode,
-): Promise<void> {
+async function syncStopDispatch(target: string): Promise<void> {
   try {
-    await syncJsonStopDispatchHook(target, provider, provider === 'claude-code' || mode !== 'off');
+    await syncJsonStopDispatchHook(target, 'claude-code', true);
   } catch {
     // Fail open: a config the Stop hook cannot be written to keeps the heavy-command result.
   }
-  if (provider !== 'claude-code') return;
   try {
     await syncJsonSessionEndHook(target, true);
-  } catch {
-    // Fail open, as above.
-  }
-  // T13667: the lean rules for harness-spawned subagents. The level (`off`
-  // included) is read at run time, so the hook is installed whenever the
-  // heavy-command hook is.
-  try {
-    await syncJsonSubagentStartHook(target, mode !== 'off');
   } catch {
     // Fail open, as above.
   }
@@ -244,10 +234,10 @@ async function syncStopDispatch(
  * Install only CLEO's Stop dispatcher (`cleo hook stop`, T13796) for one
  * provider in the project, whatever the heavy-command mode, and nothing
  * else (no `PreToolUse` hook). `cleo goal install --harness claude|codex`
- * uses it so the dispatcher runs the CLEO Goal tick (T13820). Project-level
- * only: a project that is the home directory, a target in the user-global
- * Claude config, or a shared `.codex/hooks.json` is refused unwritten.
- * Never throws.
+ * uses it so the dispatcher runs the CLEO Goal tick (T13820). Claude Code's is
+ * project-level only: a project that is the home directory or a target in the
+ * user-global Claude config is refused unwritten. Codex's goes to its
+ * user-global `$CODEX_HOME/hooks.json` (T14999). Never throws.
  *
  * @param projectDir - the project root.
  * @param provider - `claude-code` or `codex`.
@@ -258,7 +248,7 @@ export async function syncProjectStopDispatch(
   provider: 'claude-code' | 'codex',
 ): Promise<HeavyHookDeliveryOutcome> {
   let target = heavyHookTarget(provider, projectDir);
-  if (isUserHomeDir(projectDir)) {
+  if (provider === 'claude-code' && isUserHomeDir(projectDir)) {
     return {
       provider,
       status: 'skipped',
@@ -269,25 +259,145 @@ export async function syncProjectStopDispatch(
   }
   try {
     if (provider === 'claude-code') target = projectClaudeSettingsPath(projectDir);
-    else {
-      const shared = codexHooksSharedReason(projectDir);
-      if (shared !== null) throw new HeavyHookSharedConfigError(target, shared);
-    }
-    const status = await syncJsonStopDispatchHook(target, provider, true);
+    // Codex: surgically, in the user-global file, leaving the user's hooks where they are.
+    const status =
+      provider === 'codex'
+        ? await syncCodexGlobalHooks(process.env, ['Stop'])
+        : await syncJsonStopDispatchHook(target, provider, true);
     if (provider === 'claude-code') {
       // T13913: the Stop no longer ends the session; SessionEnd does.
       await syncJsonSessionEndHook(target, true);
       excludeLocalSettingsFromGit(projectDir);
-    } else excludeHookFileFromGit(projectDir, CODEX_HOOKS_FILE);
+    }
     return { provider, status, target };
   } catch (err) {
+    return { provider, status: 'failed', target, reason: errorText(err) };
+  }
+}
+
+/** Antigravity uses a flat Stop array, without a Claude matcher group. */
+async function syncProjectAntigravityStop(
+  projectDir: string,
+): Promise<HeavyHookDeliveryOutcome<'antigravity'>> {
+  const provider = 'antigravity';
+  const dir = join(projectDir, '.agents');
+  const target = join(dir, 'hooks.json');
+  const command = `${STOP_DISPATCH_HOOK_ID} --provider ${provider}`;
+  try {
+    const parent = lstatSync(dir, { throwIfNoEntry: false });
+    if (isUserHomeDir(projectDir) || (parent && !parent.isDirectory())) {
+      return {
+        provider,
+        target,
+        status: 'failed',
+        reason: 'Use a project-local .agents directory outside the home root.',
+      };
+    }
+    if (!parent) mkdirSync(dir, { mode: 0o700 });
+    const file = lstatSync(target, { throwIfNoEntry: false });
+    if (file && !file.isFile()) {
+      return {
+        provider,
+        target,
+        status: 'failed',
+        reason: 'Refusing a redirected or non-file hooks.json.',
+      };
+    }
+    const changed = await updateJsonConfigFile(target, (config) => {
+      const hooks = hookMap(config);
+      if (
+        Array.isArray(hooks.Stop) &&
+        hooks.Stop.some((h) => isPlainObject(h) && h.type === 'command' && h.command === command)
+      )
+        return false;
+      appendHookEntry(hooks, 'Stop', {
+        type: 'command',
+        command,
+        timeout: STOP_DISPATCH_HOOK_TIMEOUT_SEC,
+      });
+      return true;
+    });
+    return { provider, target, status: changed ? 'installed' : 'unchanged' };
+  } catch (err) {
+    return { provider, target, status: 'failed', reason: errorText(err) };
+  }
+}
+
+/** Kimi reads [[hooks]] only from its own home. Keep this opt-in home private and out of git. */
+function syncProjectKimiStop(projectDir: string): HeavyHookDeliveryOutcome {
+  const home = join(projectDir, '.cleo-kimi');
+  const target = join(home, 'config.toml');
+  const ignore = join(home, '.gitignore');
+  const provider = 'kimi';
+  const hook =
+    '[[hooks]]\nevent = "Stop"\ncommand = "cleo hook stop --provider kimi"\ntimeout = 120\n';
+  try {
+    if (isUserHomeDir(projectDir)) {
+      return {
+        provider,
+        target,
+        status: 'skipped',
+        reason: 'Run from a project outside the user home root.',
+      };
+    }
+    const existing = lstatSync(home, { throwIfNoEntry: false });
+    if (!existing) {
+      mkdirSync(home, { mode: 0o700 });
+      writeFileSync(ignore, '*\n', { flag: 'wx', mode: 0o600 });
+      writeFileSync(target, hook, { flag: 'wx', mode: 0o600 });
+      return { provider, target, status: 'installed' };
+    }
+    const matches = (path: string, expected: string): boolean => {
+      const file = lstatSync(path);
+      return (
+        file.isFile() && file.size === expected.length && readFileSync(path, 'utf8') === expected
+      );
+    };
+    // Refuse shared directories, redirects and configs we don't own.
+    if (
+      !existing.isDirectory() ||
+      (process.platform !== 'win32' && (existing.mode & 0o077) !== 0) ||
+      !matches(ignore, '*\n') ||
+      !matches(target, hook)
+    ) {
+      return {
+        provider,
+        target,
+        status: 'failed',
+        reason: 'Refusing to replace an existing Kimi home.',
+      };
+    }
+    return { provider, target, status: 'unchanged' };
+  } catch (err) {
+    return { provider, target, status: 'failed', reason: errorText(err) };
+  }
+}
+
+/**
+ * Codex without the owner's go-ahead to write user-global files (T13409): the
+ * outcome when its global hooks are not yet current, else `null` (migrating
+ * project files then writes only inside the project).
+ */
+function codexAwaitingGlobal(target: string): HeavyHookDeliveryOutcome | null {
+  const blocked = nonDirectoryAncestor(dirname(target));
+  if (blocked !== null) {
     return {
-      provider,
-      status: err instanceof HeavyHookSharedConfigError ? 'needs-consent' : 'failed',
+      provider: 'codex',
+      status: 'blocked',
       target,
-      reason: errorText(err),
+      reason: `${blocked} exists but is not a directory, so the hook cannot be installed`,
+      remedy: `remove or rename ${blocked} (it is not a directory), then run: ${HEAVY_HOOK_FIX_COMMAND}`,
     };
   }
+  const presence = jsonHookPresence(target, 'codex');
+  if (presence.kind === 'present' && presence.current) return null;
+  return {
+    provider: 'codex',
+    status: 'needs-consent',
+    target,
+    reason: `CLEO's Codex hooks are missing from the user-global ${target}, which cleo init and cleo upgrade never write (T13409); project .codex/hooks.json files stay until it holds them`,
+    remedy: CODEX_MIGRATION_REMEDY,
+  };
 }
 
 async function syncProvider(
@@ -295,6 +405,7 @@ async function syncProvider(
   projectDir: string,
   mode: HeavyCommandHookMode,
   env: Env,
+  userGlobal: boolean,
 ): Promise<HeavyHookDeliveryOutcome> {
   const target = heavyHookTarget(provider, projectDir, env);
   if (provider === 'kimi') {
@@ -302,14 +413,18 @@ async function syncProvider(
       ? { provider, status: 'unchanged', target }
       : { provider, status: 'unsupported', target, reason: KIMI_REASON, remedy: KIMI_REMEDY };
   }
+  if (provider === 'codex' && !userGlobal && mode !== 'off') {
+    const waiting = codexAwaitingGlobal(target);
+    if (waiting !== null) return waiting;
+  }
   try {
     const result =
       provider === 'claude-code'
         ? await syncClaudeCodeHeavyCommandHook(projectDir, mode)
         : provider === 'codex'
-          ? await syncCodexHeavyCommandHook(projectDir, mode)
+          ? await syncCodexHeavyCommandHook(projectDir, mode, env, userGlobal)
           : syncOpencodeHeavyCommandPlugin(projectDir, mode);
-    if (provider !== 'opencode') await syncStopDispatch(provider, target, mode);
+    if (provider === 'claude-code') await syncStopDispatch(target);
     return { provider, status: result, target };
   } catch (err) {
     if (err instanceof HeavyHookSharedConfigError) {
@@ -318,12 +433,7 @@ async function syncProvider(
         status: 'needs-consent',
         target,
         reason: err.message,
-        ...(mode === 'off'
-          ? {
-              remedy:
-                "the team committed CLEO's hook in .codex/hooks.json; remove it there in a team change if the team agrees",
-            }
-          : { remedy: CODEX_SHARED_REMEDY, snippet: codexHookSnippet() }),
+        remedy: err.remedy ?? CODEX_TRACKED_REMEDY,
       };
     }
     if (err instanceof HeavyHookPathBlockedError) {
@@ -351,7 +461,7 @@ async function syncProvider(
 /**
  * Install, refresh or (mode `off`) remove CLEO's heavy-command hook for every
  * provider in use in `projectDir`, each independently: one provider's failure
- * never stops another. Mode `off` cleans every provider, in use or not. The
+ * never stops another. Claude Code retains its identity hooks at `off`. The
  * home directory is skipped (its provider configs are the user-global ones).
  *
  * @param projectDir - the project root.
@@ -380,11 +490,11 @@ export async function syncProjectHeavyCommandHooks(
       continue;
     }
     const detection = detectHeavyHookProvider(provider, projectDir, env);
-    if (mode !== 'off' && !detection.detected) {
+    if (!detection.detected && (mode !== 'off' || provider === 'claude-code')) {
       outcomes.push({ provider, status: 'skipped', target, reason: detection.why });
       continue;
     }
-    outcomes.push(await syncProvider(provider, projectDir, mode, env));
+    outcomes.push(await syncProvider(provider, projectDir, mode, env, options.userGlobal === true));
   }
   return outcomes;
 }
@@ -404,29 +514,23 @@ type JsonHookPresence =
  * The hooks CLEO installs beside the heavy-command hook (T13960): the Stop
  * dispatcher, and for Claude Code the SessionEnd and SubagentStart hooks. A
  * binary updated without a hook re-sync keeps the old set, e.g. a Stop that
- * still ends the session and no SessionEnd, so each is audited too. With the
- * heavy-command mode `off`, Claude Code keeps only its Stop and SessionEnd
- * hooks and Codex keeps none (what sync installs).
+ * still ends the session and no SessionEnd, so each is audited too.
  */
 function companionHooks(
   provider: 'claude-code' | 'codex',
-  modeOff = false,
 ): ReadonlyArray<readonly [string, Record<string, unknown>, (hook: unknown) => boolean]> {
   const stop = ['Stop', stopDispatchHookObject(provider), isStopDispatchHookObject] as const;
-  if (provider === 'codex') return modeOff ? [] : [stop];
+  if (provider === 'codex') return [stop];
   const end = ['SessionEnd', sessionEndHookObject(), isSessionEndHookObject] as const;
-  return modeOff
-    ? [stop, end]
-    : [stop, end, ['SubagentStart', subagentStartHookObject(), isSubagentStartHookObject]];
+  return [stop, end, ['SubagentStart', subagentStartHookObject(), isSubagentStartHookObject]];
 }
 
 /** The first companion hook that is missing or differs from this build's, named, or null. */
 function staleCompanion(
   hooks: Record<string, unknown>,
   provider: 'claude-code' | 'codex',
-  modeOff = false,
 ): string | null {
-  for (const [event, desired, isMine] of companionHooks(provider, modeOff)) {
+  for (const [event, desired, isMine] of companionHooks(provider)) {
     const groups = hooks[event];
     const mine = (Array.isArray(groups) ? groups : [])
       .flatMap((g) => (isPlainObject(g) && Array.isArray(g.hooks) ? g.hooks : []))
@@ -437,25 +541,6 @@ function staleCompanion(
     }
   }
   return null;
-}
-
-/**
- * With the heavy-command mode `off`: the first of Claude Code's own Stop and
- * SessionEnd hooks that is missing or stale in `file`, or null (also when the
- * file cannot be read: that is reported elsewhere).
- */
-function offCompanionStale(file: string): string | null {
-  let config: unknown = {};
-  try {
-    const raw = readFileSync(file, 'utf-8');
-    if (raw.trim() !== '') config = JSON.parse(raw);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== 'ENOENT' && code !== 'ENOTDIR') return null;
-  }
-  if (!isPlainObject(config)) return null;
-  const hooks = isPlainObject(config.hooks) ? config.hooks : {};
-  return staleCompanion(hooks, 'claude-code', true);
 }
 
 /** Find CLEO's heavy-command hook in a JSON hook config (`hooks.PreToolUse[].hooks[]`). */
@@ -524,11 +609,89 @@ function presenceOf(
 }
 
 /** Each provider's hook file, relative to the project (forward slashes). */
-const HOOK_FILES: Readonly<Record<'claude-code' | 'codex' | 'opencode', string>> = {
+const HOOK_FILES: Readonly<Record<'claude-code' | 'opencode', string>> = {
   'claude-code': CLAUDE_LOCAL_SETTINGS,
-  codex: CODEX_HOOKS_FILE,
   opencode: OPENCODE_PLUGIN_FILE,
 };
+
+/**
+ * Inspect Codex (T14999): CLEO's hooks belong in the user-global
+ * `$CODEX_HOME/hooks.json`, trusted once per machine. Hooks still in a project
+ * `.codex/hooks.json` (the project's or a linked worktree's) are reported
+ * first: Codex asks to trust them again in every checkout path.
+ */
+function inspectCodex(
+  base: { readonly provider: 'codex'; readonly detected: boolean; readonly target: string },
+  projectDir: string,
+  mode: HeavyCommandHookMode,
+  why: string,
+  gitChecks: boolean,
+): HeavyHookInspection {
+  const { target, detected } = base;
+  const legacy = planCodexProjectHookMigration(projectDir, gitChecks);
+  if (legacy.length > 0) {
+    const tracked = legacy.every((step) => step.action === 'keep-tracked');
+    return {
+      ...base,
+      state: 'outdated',
+      detail: `CLEO's Codex hooks are still in ${legacy.map((step) => step.path).join(', ')}: Codex asks to trust a project hook again in every checkout path, so unattended workers never become ready; they belong in ${target}`,
+      remedy: tracked
+        ? CODEX_TRACKED_REMEDY
+        : legacy.some((step) => step.action === 'keep-user-order')
+          ? `${CODEX_USER_ORDER_REMEDY} (${legacy
+              .filter((step) => step.action === 'keep-user-order')
+              .map((step) => step.path)
+              .join(', ')})`
+          : CODEX_MIGRATION_REMEDY,
+    };
+  }
+  const presence = jsonHookPresence(target, 'codex');
+  if (presence.kind === 'unreadable') {
+    return {
+      ...base,
+      state: 'unreadable',
+      detail: `${target} cannot be read or parsed (${presence.error})`,
+      remedy: `fix ${target}, then run: ${HEAVY_HOOK_FIX_COMMAND}`,
+    };
+  }
+  // The user-global hooks serve every project and read the mode at run time.
+  if (mode === 'off') {
+    return { ...base, state: 'disabled', detail: 'resources.heavyCommandHook is off' };
+  }
+  if (presence.kind === 'present') {
+    return presence.current
+      ? {
+          ...base,
+          state: 'installed',
+          detail: `installed in ${target} (user-global: Codex asks once per machine to trust it in /hooks)`,
+        }
+      : {
+          ...base,
+          state: 'outdated',
+          detail:
+            presence.stale !== undefined
+              ? `the hook in ${target} is current, but ${presence.stale}`
+              : `the hook in ${target} was written by another CLEO build`,
+          remedy: `run: ${HEAVY_HOOK_FIX_COMMAND}`,
+        };
+  }
+  if (!detected) return { ...base, state: 'not-detected', detail: why };
+  const blocked = nonDirectoryAncestor(dirname(target));
+  if (blocked !== null) {
+    return {
+      ...base,
+      state: 'blocked',
+      detail: `${blocked} exists but is not a directory, so the hook cannot be installed (${why})`,
+      remedy: `remove or rename ${blocked}, then run: ${HEAVY_HOOK_FIX_COMMAND}`,
+    };
+  }
+  return {
+    ...base,
+    state: 'missing',
+    detail: `${why}, but CLEO's Codex hooks are missing from the user-global ${target} (cleo init and cleo upgrade never write it, T13409): agent-run tests and builds bypass the machine-wide budget`,
+    remedy: CODEX_MIGRATION_REMEDY,
+  };
+}
 
 /** Inspect one provider; never throws. */
 function inspectProvider(
@@ -555,6 +718,8 @@ function inspectProvider(
       ? { ...base, state: 'installed', detail: `a manual entry in ${target} runs the hook` }
       : { ...base, state: 'unsupported', detail: `${why}; ${KIMI_REASON}`, remedy: KIMI_REMEDY };
   }
+  if (provider === 'codex')
+    return inspectCodex({ ...base, provider }, projectDir, mode, why, gitChecks);
   const presence = presenceOf(provider, projectDir, target);
   if (presence.kind === 'unreadable') {
     return {
@@ -564,18 +729,7 @@ function inspectProvider(
       remedy: `fix ${target}, then run: ${HEAVY_HOOK_FIX_COMMAND}`,
     };
   }
-  if (mode === 'off') {
-    // T13960: Claude Code keeps its Stop and SessionEnd hooks whatever the mode,
-    // so an update without a re-sync must not read as `disabled`.
-    const stale = provider === 'claude-code' && detected ? offCompanionStale(target) : null;
-    if (stale !== null) {
-      return {
-        ...base,
-        state: 'outdated',
-        detail: `resources.heavyCommandHook is off, but ${stale} in ${target}`,
-        remedy: `run: ${HEAVY_HOOK_FIX_COMMAND}`,
-      };
-    }
+  if (mode === 'off' && provider === 'opencode') {
     return presence.kind === 'present'
       ? {
           ...base,
@@ -586,15 +740,7 @@ function inspectProvider(
       : { ...base, state: 'disabled', detail: 'resources.heavyCommandHook is off' };
   }
   if (presence.kind === 'present') {
-    // A project's own (committed) .codex/hooks.json is the team's: CLEO never
-    // writes its Stop entry there either, so a missing or stale companion is
-    // not CLEO's to flag (--fix would refuse it); the shared-config checks
-    // below still apply.
-    const companionOnly =
-      presence.stale !== undefined &&
-      provider === 'codex' &&
-      codexHooksSharedReason(projectDir, gitChecks) !== null;
-    if (!presence.current && !companionOnly) {
+    if (!presence.current) {
       return {
         ...base,
         state: 'outdated',
@@ -605,34 +751,9 @@ function inspectProvider(
         remedy: `run: ${HEAVY_HOOK_FIX_COMMAND}`,
       };
     }
-    if (!gitChecks) return { ...base, state: 'installed', detail: `installed in ${target}` };
-    // Codex's hooks.json may be a shared team config (review MED-3): CLEO's
-    // per-machine hook there must not ride along in a commit.
-    const shared = provider === 'codex' ? codexHooksSharedReason(projectDir, true) : null;
-    if (shared !== null && excludedByCleo(projectDir, CODEX_HOOKS_FILE)) {
-      return {
-        ...base,
-        state: 'outdated',
-        detail: `CLEO's info/exclude line hides ${target}, which ${shared}`,
-        remedy: `run: ${HEAVY_HOOK_FIX_COMMAND} (removes CLEO's exclude line)`,
-      };
-    }
-    if (shared !== null) {
-      const modified = trackedFileModified(projectDir, CODEX_HOOKS_FILE);
-      if (modified || hookFileVisibleToGit(projectDir, CODEX_HOOKS_FILE)) {
-        return {
-          ...base,
-          state: 'outdated',
-          detail: `CLEO's per-machine hook sits in ${target}, which ${shared}, as ${modified ? 'an uncommitted change' : 'an untracked file'}: one \`git commit -a\` ships it to the team, and it widens evidence scope`,
-          remedy:
-            "remove CLEO's entry from .codex/hooks.json, or commit it deliberately if the team wants Codex governed",
-        };
-      }
-      return { ...base, state: 'installed', detail: `installed in ${target}, which ${shared}` };
-    }
     // A per-machine hook file git can see shows in `git status` and widens
     // `cleo verify`'s evidence scope (gh#1805); the fix excludes it.
-    if (hookFileVisibleToGit(projectDir, HOOK_FILES[provider])) {
+    if (gitChecks && hookFileVisibleToGit(projectDir, HOOK_FILES[provider])) {
       return {
         ...base,
         state: 'outdated',
@@ -640,29 +761,11 @@ function inspectProvider(
         remedy: `run: ${HEAVY_HOOK_FIX_COMMAND} (adds it to the repository's info/exclude)`,
       };
     }
+    if (mode === 'off')
+      return { ...base, state: 'disabled', detail: 'resources.heavyCommandHook is off' };
     return { ...base, state: 'installed', detail: `installed in ${target}` };
   }
   if (!detected) return { ...base, state: 'not-detected', detail: why };
-  // The briefing (no git checks) still reads the file: a project's own
-  // hooks.json needs consent, it is not missing.
-  const shared = provider === 'codex' ? codexHooksSharedReason(projectDir, gitChecks) : null;
-  if (shared !== null && gitChecks && excludedByCleo(projectDir, CODEX_HOOKS_FILE)) {
-    return {
-      ...base,
-      state: 'outdated',
-      detail: `CLEO's info/exclude line hides ${target}, which ${shared}`,
-      remedy: `run: ${HEAVY_HOOK_FIX_COMMAND} (removes CLEO's exclude line)`,
-    };
-  }
-  if (shared !== null) {
-    return {
-      ...base,
-      state: 'needs-consent',
-      detail: `${target} ${shared}, so CLEO does not write or hide it; Codex runs ungoverned here until the team adds the entry (${why})`,
-      remedy: CODEX_SHARED_REMEDY,
-      snippet: codexHookSnippet(),
-    };
-  }
   const blocked = nonDirectoryAncestor(dirname(target));
   if (blocked !== null) {
     return {
@@ -675,7 +778,10 @@ function inspectProvider(
   return {
     ...base,
     state: 'missing',
-    detail: `${why}, but ${target} has no heavy-command hook: agent-run tests and builds bypass the machine-wide budget`,
+    detail:
+      mode === 'off'
+        ? `${why}, but ${target} has no subagent identity hook`
+        : `${why}, but ${target} has no heavy-command hook: agent-run tests and builds bypass the machine-wide budget`,
     remedy: `run: ${HEAVY_HOOK_FIX_COMMAND}`,
   };
 }
@@ -814,6 +920,11 @@ export function probeHeavyHookCli(
 export const heavyHookDeliveryApi: HeavyHookDeliveryApi = Object.freeze({
   syncProjectHeavyCommandHooks,
   syncProjectStopDispatch,
+  syncProjectKimiStop,
+  syncProjectAntigravityStop,
   inspectProjectHeavyCommandHooks,
   probeHeavyHookCli,
+  planCodexProjectHookMigration: (projectDir: string) => planCodexProjectHookMigration(projectDir),
+  planCodexGlobalHooks: (env?: Readonly<Record<string, string | undefined>>) =>
+    planCodexGlobalHooks(env),
 });

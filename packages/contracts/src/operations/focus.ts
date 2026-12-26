@@ -20,6 +20,7 @@ import type {
 import type { MviDigest } from '../mvi.js';
 import type { AttentionScopeKind } from './attention.js';
 import type { MemoryCompactHit } from './memory.js';
+import type { TaskRunbook } from './tasks.js';
 
 /**
  * A minimal preview element for the attention digest (T11374 · Epic T11288).
@@ -208,6 +209,11 @@ export interface FocusShowResult {
   /** Scope hierarchy (saga → epic → task) derived from ancestry. */
   scope: FocusScope;
   /**
+   * The task's runbook: its commands or queries and when to run them (T15039).
+   * Omitted when the task carries none.
+   */
+  runbook?: TaskRunbook;
+  /**
    * Saga member Epics with rollup statuses.
    * Populated only when `id` resolves to a Saga (`type='saga'`).
    */
@@ -232,6 +238,11 @@ export interface FocusShowResult {
    * Omitted when git is unavailable or no matching commits are found.
    */
   recentActivity?: FocusRecentCommit[];
+  /**
+   * The newest notes on the focused entity, oldest first (at most 5; T15044).
+   * Omitted when it has none. `cleo show <id> --full` returns every note.
+   */
+  recentNotes?: string[];
   /**
    * Scope-filtered brain context — up to 3 entries per category.
    * Omitted when the BRAIN store is unavailable.

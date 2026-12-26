@@ -23,8 +23,8 @@ function tripleName() {
   if (platform === 'darwin' && arch === 'x64') {
     throw new Error(
       '@cleocode/worktree-napi: macOS x64 prebuilds are not published. ' +
-        'Use an arm64 Node.js runtime on Apple Silicon or build locally with ' +
-        '`pnpm dlx @napi-rs/cli@3 build --release` inside `crates/worktree-napi/`.'
+        'Use an arm64 Node.js runtime on Apple Silicon or build locally ' +
+        'from the repo root: `pnpm --package=@napi-rs/cli@3.10.5 dlx napi build --cwd crates/worktree-napi --platform --release --no-js --dts ../../target/worktree-napi.d.ts`, then copy the built .node to `native/`.'
     );
   }
   if (platform === 'win32' && arch === 'x64') return 'win32-x64-msvc';
@@ -44,8 +44,7 @@ if (existsSync(localPath)) {
   throw new Error(
     `@cleocode/worktree-napi: missing native binding for ${triple} at ${localPath}. ` +
       `The @cleocode/worktree package must include \`native/worktree-napi.${triple}.node\`; ` +
-      `for local development, run \`pnpm dlx @napi-rs/cli@3 build --release\` inside ` +
-      `\`crates/worktree-napi/\` and rename the output to \`worktree-napi.${triple}.node\`.`
+      `for local development, run from the repo root: \`pnpm --package=@napi-rs/cli@3.10.5 dlx napi build --cwd crates/worktree-napi --platform --release --no-js --dts ../../target/worktree-napi.d.ts\`.`
   );
 }
 

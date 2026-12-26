@@ -23,6 +23,8 @@ import {
   heavyHookReportLines,
   inspectHeavyCommandHooks,
   loadHeavyHookDelivery,
+  planCodexGlobalHookFor,
+  planCodexHookMigrationFor,
 } from '../heavy-command-hook-delivery.js';
 
 let dir: string;
@@ -65,6 +67,37 @@ function fakeApi(
     probeHeavyHookCli: () => ({ state: 'current', path: '/bin/cleo', detail: 'd' }),
   };
 }
+
+describe('planCodexHookMigrationFor (T14999)', () => {
+  it('returns the adapters plan, or none from an adapters build without it', async () => {
+    const step = { path: '/p/.codex/hooks.json', entries: 2, action: 'delete-file' } as const;
+    const api = { ...fakeApi([], []), planCodexProjectHookMigration: () => [step] };
+    expect(await planCodexHookMigrationFor(project, { api })).toEqual([step]);
+    expect(await planCodexHookMigrationFor(project, { api: fakeApi([], []) })).toEqual([]);
+  });
+});
+
+describe('planCodexGlobalHookFor (T14999 dry-run)', () => {
+  it('returns the global write the fix would make, or null from an adapters build without it', async () => {
+    const plan = { path: '/h/.codex/hooks.json', action: 'install', held: 0 } as const;
+    const api = { ...fakeApi([], []), planCodexGlobalHooks: async () => plan };
+    expect(await planCodexGlobalHookFor({ api })).toStrictEqual(plan);
+    expect(await planCodexGlobalHookFor({ api: fakeApi([], []) })).toBeNull();
+  });
+
+  it('the real adapters module plans the install for a CODEX_HOME without hooks', async () => {
+    const codexHome = join(dir, 'codex-home');
+    mkdirSync(codexHome);
+    expect(
+      await planCodexGlobalHookFor({ env: { ...env(), CODEX_HOME: codexHome } }),
+    ).toStrictEqual({
+      path: join(codexHome, 'hooks.json'),
+      action: 'install',
+      held: 0,
+    });
+    expect(existsSync(join(codexHome, 'hooks.json'))).toBe(false);
+  });
+});
 
 describe('loadHeavyHookDelivery', () => {
   it('loads the adapters delivery module and installs through it', async () => {

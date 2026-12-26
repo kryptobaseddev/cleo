@@ -55,6 +55,7 @@ import {
   _resetAdmissionLedgerForTest,
   type AdmissionIoError,
   admissionCapacityBytes,
+  admissionCostBytes,
   admissionIoError,
   admit,
   budgetShare,
@@ -74,6 +75,8 @@ import {
   criticalMemoryReading,
   evaluateMemoryGate,
   externalPressureFix,
+  isCriticalMemoryForLight,
+  LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES,
   type MemoryGateReporter,
 } from './pressure-gate.js';
 import { parentRunJob } from './run-admission.js';
@@ -83,7 +86,12 @@ import {
   sendResourceAdmit,
   sendResourceRelease,
 } from './supervisor-admit.js';
-import { TOP_MEMORY_COUNT, topMemoryConsumers, withProjects } from './top-memory.js';
+import {
+  aggregateMemoryConsumers,
+  TOP_MEMORY_COUNT,
+  topMemoryConsumers,
+  withProjects,
+} from './top-memory.js';
 
 let _log: ReturnType<typeof getLogger> | null = null;
 function log(): ReturnType<typeof getLogger> {
@@ -239,7 +247,17 @@ export function computeClassBudget(
 
   if (isLedgerClass(cls)) {
     const share = budgetShare(sample, evaluateMemoryGate(sample, false).refuse);
-    if (share === 'none') return 0;
+    if (share === 'none') {
+      if (cls === 'light') {
+        const reclaimable = sample.darwinMemory?.reclaimableBytes ?? sample.memAvailableBytes;
+        return !isCriticalMemoryForLight(sample) &&
+          reclaimable !== null &&
+          reclaimable >= LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES
+          ? 1
+          : 0;
+      }
+      return 0;
+    }
     if (share === 'one') return 1;
     const capacity = admissionCapacityBytes(totalBytes);
     const footprint = Math.min(footprintForClass(cls, totalBytes), capacity);
@@ -519,23 +537,26 @@ export async function takeAgentSessionLease(
     }
 > {
   // Loaded here, not at module load: only spawns and admission read leases (gate 39).
-  const { liveAgentLeases, writeAgentLease } = await import('./agent-lease.js');
+  const { liveAgentLeases, updateAgentLease, writeAgentLease } = await import('./agent-lease.js');
   // T14154: leases store an absolute root, so a removed project can be detected.
   const root = resolve(projectRoot);
   const held = liveAgentLeases().find((l) => l.taskId === taskId && l.projectRoot === root);
   if (held !== undefined) {
-    const renewed = { ...held, expiresAtMs: Math.max(held.expiresAtMs, Date.now() + ttlMs) };
-    writeAgentLease(renewed);
-    return { lease: renewed, reused: true };
+    const renewed = updateAgentLease(held.id, (cur) => ({
+      ...cur,
+      expiresAtMs: Math.max(cur.expiresAtMs, Date.now() + ttlMs),
+    }));
+    return { lease: renewed ?? held, reused: true };
   }
   const sample = opts.sample ?? (await (opts.monitor ?? new ResourceMonitor()).sample());
   const reading = resolveGovernorMode() === 'off' ? null : criticalMemoryReading(sample);
   // The critical-memory veto has its own criterion, independent of the heavy gate's latch.
   if (reading !== null) {
-    const top = opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT));
+    const top = opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT * 5));
     const listed = (top() ?? []).filter((p) => p.pid !== process.pid);
     // Name each one's project (T14206); an injected list holds no real pids.
-    const processes = opts.topMemory === undefined ? withProjects(listed) : listed;
+    const named = opts.topMemory === undefined ? withProjects(listed) : listed;
+    const processes = aggregateMemoryConsumers(named, TOP_MEMORY_COUNT);
     const details = externalPressureDetails(
       { ...reading, topConsumers: { sampledAtMs: Date.now(), processes } },
       0,
@@ -646,7 +667,11 @@ async function admitThroughLedger(
   const fixed = opts.sample;
   const monitor = opts.monitor;
   const out = await admit(
-    { label: `class:${cls}`, footprintBytes: footprintForClass(cls, opts.totalMemBytes) },
+    {
+      label: `class:${cls}`,
+      footprintBytes: footprintForClass(cls, opts.totalMemBytes),
+      ...(cls === 'light' ? { boundedLight: true } : {}),
+    },
     {
       wait: opts.blocking ?? true,
       timeoutMs: opts.timeoutMs ?? 3_600_000,
@@ -893,7 +918,7 @@ function ledgerRunsAvailable(
   const admitted = readLedger().filter((e) => e.state === 'admitted');
   if (admitted.length === 0) return Math.max(1, computeClassBudget(cls, sample, opts));
   if (share === 'one') return 0;
-  const used = admitted.reduce((n, e) => n + Math.min(e.footprintBytes, capacity), 0);
+  const used = admitted.reduce((n, e) => n + admissionCostBytes(e, capacity), 0);
   const budget = share === 'half' ? capacity / 2 : capacity;
   const footprint = Math.min(footprintForClass(cls, totalBytes), capacity);
   return Math.max(0, Math.floor((budget - used) / footprint));

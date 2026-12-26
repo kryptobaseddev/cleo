@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import {
   type AppendSegmentRequest,
   AppendSegmentResult,
@@ -20,6 +24,8 @@ import {
   type Segment,
 } from '@cleocode/contracts/cloud';
 import {
+  createOpener,
+  createSealer,
   DecryptError,
   deriveKey,
   hmacSha256,
@@ -126,45 +132,90 @@ function uploaderFor(fetchImpl: FetchLike): Uploader {
   };
 }
 
-/** The default downloader: https only, no redirects, and it stops reading past `maxBytes`. */
-export function cappedDownloader(fetchImpl: FetchLike): Downloader {
-  return async (url, maxBytes) => {
-    if (!isSecureUrl(url)) throw refuse('E_PROTOCOL', 'payload', 'download URL must be https');
-    const abort = new AbortController();
-    const res = await fetchImpl(url, { redirect: 'error', signal: abort.signal });
-    if (!res.ok)
-      throw new NexusError(
-        'E_BLOB_MISSING',
-        `download failed: HTTP ${res.status}`,
-        res.status,
-        null,
-      );
-    const tooLarge = () => {
-      abort.abort();
-      return refuse(
-        'E_PAYLOAD_TOO_LARGE',
-        'too-large',
-        `download exceeds the expected ${maxBytes} bytes`,
-      );
-    };
-    const declared = Number(res.headers.get('content-length') ?? Number.NaN);
-    if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
-    if (!res.body) return Buffer.alloc(0);
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let received = 0;
+/**
+ * Stream `url` chunk by chunk: https only, no redirects, and it stops reading (and refuses) once
+ * more than `maxBytes` arrive. The streaming form of {@link cappedDownloader}, for blobs too large
+ * to hold whole (a vault snapshot over 2 GiB, T14977).
+ *
+ * @param fetchImpl - The fetch to use.
+ * @param url - The blob URL.
+ * @param maxBytes - The most bytes to read.
+ * @returns The body's chunks.
+ */
+export async function* cappedStream(
+  fetchImpl: FetchLike,
+  url: string,
+  maxBytes: number,
+): AsyncGenerator<Uint8Array> {
+  if (!isSecureUrl(url)) throw refuse('E_PROTOCOL', 'payload', 'download URL must be https');
+  const abort = new AbortController();
+  const res = await fetchImpl(url, { redirect: 'error', signal: abort.signal });
+  if (!res.ok)
+    throw new NexusError('E_BLOB_MISSING', `download failed: HTTP ${res.status}`, res.status, null);
+  const tooLarge = () => {
+    abort.abort();
+    return refuse(
+      'E_PAYLOAD_TOO_LARGE',
+      'too-large',
+      `download exceeds the expected ${maxBytes} bytes`,
+    );
+  };
+  const declared = Number(res.headers.get('content-length') ?? Number.NaN);
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  let received = 0;
+  try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       received += value.byteLength;
-      if (received > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw tooLarge();
-      }
-      chunks.push(value);
+      if (received > maxBytes) throw tooLarge();
+      yield value;
     }
+  } finally {
+    // Stops the transfer when the caller (or the cap) quits early; a no-op once it ended.
+    await reader.cancel().catch(() => {});
+  }
+}
+
+/** The default downloader: https only, no redirects, and it stops reading past `maxBytes`. */
+export function cappedDownloader(fetchImpl: FetchLike): Downloader {
+  return async (url, maxBytes) => {
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of cappedStream(fetchImpl, url, maxBytes)) chunks.push(chunk);
     return Buffer.concat(chunks);
   };
+}
+
+/**
+ * PUT the file at `filePath` (`sizeBytes` long) to a presigned `url` as a stream, with an explicit
+ * Content-Length (object stores refuse chunked uploads). Never reads the file whole (T14977).
+ */
+async function uploadFile(
+  fetchImpl: FetchLike,
+  url: string,
+  headers: Record<string, string>,
+  filePath: string,
+  sizeBytes: number,
+): Promise<void> {
+  if (!isSecureUrl(url)) throw refuse('E_PROTOCOL', 'payload', 'upload URL must be https');
+  const h = new Headers(headers);
+  h.set('content-length', String(sizeBytes));
+  const res = await fetchImpl(url, {
+    method: 'PUT',
+    headers: h,
+    body: Readable.toWeb(fs.createReadStream(filePath)) as ReadableStream<Uint8Array>,
+    duplex: 'half',
+    redirect: 'error',
+  });
+  if (!res.ok)
+    throw new NexusError(
+      'E_BLOB_INTEGRITY',
+      `upload refused: HTTP ${res.status}`,
+      res.status,
+      null,
+    );
 }
 
 export type SegmentMeta = SegmentMetaFields;
@@ -303,6 +354,39 @@ const metaOf = (s: SegmentMetaFields): SegmentMeta => ({
   ...(s.txnDeltas !== undefined && s.txnDeltas !== null ? { txnDeltas: s.txnDeltas } : {}),
 });
 
+/** A checkpoint's plaintext bundle: in memory, or a file streamed from disk (T14977). */
+export type CheckpointBundle = { bundle: Uint8Array } | { bundlePath: string };
+
+/**
+ * Seal the file at `srcPath` as a checkpoint envelope into `destPath`, chunk by chunk (T14977).
+ *
+ * @returns The envelope's sha256 and size.
+ */
+async function sealCheckpointFile(
+  key: Uint8Array,
+  srcPath: string,
+  destPath: string,
+  context: string,
+): Promise<{ sha256: string; sizeBytes: number }> {
+  const sealer = createSealer(key, 'checkpoint', context);
+  const hash = createHash('sha256');
+  let sizeBytes = 0;
+  const counted = (b: Buffer): Buffer => {
+    hash.update(b);
+    sizeBytes += b.length;
+    return b;
+  };
+  async function* envelope(): AsyncGenerator<Buffer> {
+    yield counted(sealer.header);
+    for await (const chunk of fs.createReadStream(srcPath)) {
+      yield counted(sealer.update(chunk as Buffer));
+    }
+    yield counted(sealer.final());
+  }
+  await pipeline(envelope(), fs.createWriteStream(destPath));
+  return { sha256: hash.digest('hex'), sizeBytes };
+}
+
 /**
  * One replica's view of one journal stream. The caller owns durable state (`nextReplicaSeq`, the
  * PullCursor and the highest checkpoint coversSeq seen) and must persist it in the same local
@@ -311,11 +395,13 @@ const metaOf = (s: SegmentMetaFields): SegmentMeta => ({
 export class Journal {
   private readonly up: Uploader;
   private readonly down: Downloader;
+  private readonly fetchImpl: FetchLike;
   private readonly base: string;
   private readonly maxSegmentBlobBytes: number;
 
   constructor(private readonly o: JournalOptions) {
     const f = o.fetch ?? ((i, init) => globalThis.fetch(i, init));
+    this.fetchImpl = f;
     this.up = o.uploader ?? uploaderFor(f);
     this.down = o.downloader ?? cappedDownloader(f);
     this.base = `/v1/streams/${encodeURIComponent(o.streamId)}`;
@@ -532,18 +618,19 @@ export class Journal {
    * fields ({@link manifestVersion}). The server verifies the signature and the replica map, and refuses
    * lineage breaks and regressions. A retry of the same checkpoint returns it again.
    */
-  async pushCheckpoint(args: {
-    bundle: Uint8Array;
-    manifest: Manifest;
-    cursor: PullCursor;
-    parentCheckpointId: string | null;
-    /**
-     * The id to register it under, minted by the caller so it can be recorded
-     * before the upload (a genesis push adopts its own stored checkpoint after
-     * a crash by this id, T13302). A fresh uuidv7 when absent.
-     */
-    checkpointId?: string;
-  }): Promise<Checkpoint> {
+  async pushCheckpoint(
+    args: CheckpointBundle & {
+      manifest: Manifest;
+      cursor: PullCursor;
+      parentCheckpointId: string | null;
+      /**
+       * The id to register it under, minted by the caller so it can be recorded
+       * before the upload (a genesis push adopts its own stored checkpoint after
+       * a crash by this id, T13302). A fresh uuidv7 when absent.
+       */
+      checkpointId?: string;
+    },
+  ): Promise<Checkpoint> {
     const { streamId, replicaId, deviceId } = this.o;
     if (!args.cursor.knowsAllReplicas)
       throw refuse(
@@ -557,13 +644,27 @@ export class Journal {
     }
     const coversSeq = args.cursor.after;
     const checkpointId = args.checkpointId ?? uuidv7();
-    const ciphertext = seal(
-      this.o.key,
-      args.bundle,
-      'checkpoint',
-      checkpointContext(streamId, checkpointId, coversSeq),
-    );
-    const blobSha256 = await this.uploadBlob(ciphertext, 'checkpoint');
+    const context = checkpointContext(streamId, checkpointId, coversSeq);
+    let blobSha256: string;
+    let sizeBytes: number;
+    if ('bundle' in args) {
+      const ciphertext = seal(this.o.key, args.bundle, 'checkpoint', context);
+      blobSha256 = await this.uploadBlob(ciphertext, 'checkpoint');
+      sizeBytes = ciphertext.length;
+    } else {
+      // Sealed to a file beside the bundle and uploaded as a stream: a snapshot
+      // over 2 GiB never fits one Buffer (T14977).
+      const sealedPath = `${args.bundlePath}.sealed`;
+      try {
+        const sealed = await sealCheckpointFile(this.o.key, args.bundlePath, sealedPath, context);
+        sizeBytes = sealed.sizeBytes;
+        blobSha256 = await this.presignAndPut(sealed.sha256, sizeBytes, 'checkpoint', (url, h) =>
+          uploadFile(this.fetchImpl, url, h, sealedPath, sizeBytes),
+        );
+      } finally {
+        fs.rmSync(sealedPath, { force: true });
+      }
+    }
     const record = {
       checkpointId,
       streamId,
@@ -574,7 +675,7 @@ export class Journal {
       manifest: args.manifest,
       replicas,
       blobSha256,
-      sizeBytes: ciphertext.length,
+      sizeBytes,
     };
     const signature = signEd25519(
       this.o.signing,
@@ -671,13 +772,102 @@ export class Journal {
    * Download, verify and decrypt a checkpoint bundle (point-in-time restore). `minCoversSeq` is the
    * highest checkpoint coversSeq this replica has already seen (the caller persists it): an older
    * checkpoint is refused, so the server cannot roll the replica back. The returned cursor resumes the
-   * pull after the checkpoint, seeded from its signed replica map.
+   * pull after the checkpoint, seeded from its signed replica map. The bundle is returned whole: use
+   * {@link restoreCheckpointTo} for a bundle that may not fit in memory.
    */
   async restoreCheckpoint(
     checkpointId: string,
     trustedSigners: TrustedSigners,
     opts: { minCoversSeq?: number } = {},
   ): Promise<{ bundle: Buffer; checkpoint: Checkpoint; cursor: PullCursor }> {
+    const { cp, url } = await this.checkpointDownload(checkpointId, trustedSigners, opts);
+    const ciphertext = await this.down(url, cp.sizeBytes);
+    if (ciphertext.length !== cp.sizeBytes) {
+      throw refuse('E_BLOB_INTEGRITY', 'blob-size', 'checkpoint bundle does not match its size');
+    }
+    if (sha256Hex(ciphertext) !== cp.blobSha256) {
+      throw refuse('E_BLOB_INTEGRITY', 'blob-hash', 'checkpoint bundle does not match its hash');
+    }
+    const bundle = this.decrypt(
+      ciphertext,
+      'checkpoint',
+      checkpointContext(this.o.streamId, cp.checkpointId, cp.coversSeq),
+      `checkpoint ${cp.checkpointId}`,
+    );
+    return { bundle, checkpoint: cp, cursor: cursorFromCheckpoint(cp) };
+  }
+
+  /**
+   * {@link restoreCheckpoint} as a stream (T14977): the bundle is downloaded, hashed and decrypted
+   * chunk by chunk into `destPath`, so its size is bounded by the disk, not the heap. The same checks
+   * run in the same order (size, then hash, then the AEAD tag); on any failure `destPath` is removed,
+   * so unauthenticated plaintext never survives. A null `destPath` verifies and discards the bundle
+   * (`cleo cloud verify --deep`).
+   *
+   * @param checkpointId - The checkpoint to restore.
+   * @param trustedSigners - The keys a checkpoint signature may verify under.
+   * @param destPath - Where to write the bundle, or null to discard it.
+   * @param opts - `minCoversSeq`: refuse a checkpoint older than this.
+   * @returns The verified checkpoint and the cursor that resumes the pull after it.
+   */
+  async restoreCheckpointTo(
+    checkpointId: string,
+    trustedSigners: TrustedSigners,
+    destPath: string | null,
+    opts: { minCoversSeq?: number } = {},
+  ): Promise<{ checkpoint: Checkpoint; cursor: PullCursor }> {
+    const { cp, url } = await this.checkpointDownload(checkpointId, trustedSigners, opts);
+    const what = `checkpoint ${cp.checkpointId}`;
+    const context = checkpointContext(this.o.streamId, cp.checkpointId, cp.coversSeq);
+    try {
+      const opener = createOpener(this.o.key, cp.sizeBytes, 'checkpoint', context);
+      const hash = createHash('sha256');
+      const fetchImpl = this.fetchImpl;
+      async function* plaintext(): AsyncGenerator<Buffer> {
+        let received = 0;
+        for await (const chunk of cappedStream(fetchImpl, url, cp.sizeBytes)) {
+          hash.update(chunk);
+          received += chunk.byteLength;
+          yield opener.update(chunk);
+        }
+        if (received !== cp.sizeBytes) {
+          throw refuse(
+            'E_BLOB_INTEGRITY',
+            'blob-size',
+            'checkpoint bundle does not match its size',
+          );
+        }
+        if (hash.digest('hex') !== cp.blobSha256) {
+          throw refuse(
+            'E_BLOB_INTEGRITY',
+            'blob-hash',
+            'checkpoint bundle does not match its hash',
+          );
+        }
+        yield opener.final();
+      }
+      if (destPath === null) {
+        for await (const _ of plaintext()) {
+          // discarded: verifying is the point
+        }
+      } else {
+        await pipeline(plaintext(), fs.createWriteStream(destPath));
+      }
+    } catch (err) {
+      if (destPath !== null) fs.rmSync(destPath, { force: true });
+      if (err instanceof DecryptError)
+        throw refuse('E_BLOB_INTEGRITY', 'decrypt', `${what} does not decrypt`);
+      throw err;
+    }
+    return { checkpoint: cp, cursor: cursorFromCheckpoint(cp) };
+  }
+
+  /** Find, verify and presign the download of a checkpoint (shared by both restore forms). */
+  private async checkpointDownload(
+    checkpointId: string,
+    trustedSigners: TrustedSigners,
+    opts: { minCoversSeq?: number },
+  ): Promise<{ cp: Checkpoint; url: string }> {
     if (!CheckpointId.safeParse(checkpointId).success)
       throw refuse('E_VALIDATION', 'payload', 'not a checkpoint id');
     const list = await this.o.http.request(
@@ -703,36 +893,34 @@ export class Journal {
     if (dl.sha256 !== cp.blobSha256 || dl.sizeBytes !== cp.sizeBytes) {
       throw refuse('E_BLOB_INTEGRITY', 'blob-hash', 'checkpoint download names a different bundle');
     }
-    const ciphertext = await this.down(dl.url, cp.sizeBytes);
-    if (ciphertext.length !== cp.sizeBytes) {
-      throw refuse('E_BLOB_INTEGRITY', 'blob-size', 'checkpoint bundle does not match its size');
-    }
-    if (sha256Hex(ciphertext) !== cp.blobSha256) {
-      throw refuse('E_BLOB_INTEGRITY', 'blob-hash', 'checkpoint bundle does not match its hash');
-    }
-    const bundle = this.decrypt(
-      ciphertext,
-      'checkpoint',
-      checkpointContext(this.o.streamId, cp.checkpointId, cp.coversSeq),
-      `checkpoint ${cp.checkpointId}`,
-    );
-    return { bundle, checkpoint: cp, cursor: cursorFromCheckpoint(cp) };
+    return { cp, url: dl.url };
   }
 
-  private async uploadBlob(
+  private uploadBlob(
     bytes: Buffer,
     purpose: 'segment' | 'checkpoint' | 'attachment',
   ): Promise<string> {
-    const sha256 = sha256Hex(bytes);
+    return this.presignAndPut(sha256Hex(bytes), bytes.length, purpose, (url, headers) =>
+      this.up(url, headers, bytes),
+    );
+  }
+
+  /** Presign a blob, `put` it unless the server already holds it, and complete the upload. */
+  private async presignAndPut(
+    sha256: string,
+    sizeBytes: number,
+    purpose: 'segment' | 'checkpoint' | 'attachment',
+    put: (url: string, headers: Record<string, string>) => Promise<void>,
+  ): Promise<string> {
     const pre = await this.o.http.request('POST', '/v1/blobs/presign', PresignUploadResult, {
       sha256,
-      sizeBytes: bytes.length,
+      sizeBytes,
       purpose,
     });
     if (!pre.alreadyPresent) {
       if (!pre.uploadUrl || !pre.uploadHeaders)
         throw new NexusError('E_INTERNAL', 'presign returned no URL', 0, null);
-      await this.up(pre.uploadUrl, pre.uploadHeaders, bytes);
+      await put(pre.uploadUrl, pre.uploadHeaders);
       const done = await this.o.http.request(
         'POST',
         `/v1/blobs/${sha256}/complete`,

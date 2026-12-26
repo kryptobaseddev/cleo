@@ -30,7 +30,7 @@ import { writeBackAnthropicTokens } from '../credential-writeback.js';
 // ---------------------------------------------------------------------------
 
 const SAVED_ENV: Record<string, string | undefined> = {};
-const ENV_KEYS = ['XDG_DATA_HOME', 'CLEO_HOME', 'HOME', 'USERPROFILE'];
+const ENV_KEYS = ['XDG_DATA_HOME', 'CLEO_HOME', 'CLEO_CONFIG_HOME', 'HOME', 'USERPROFILE'];
 
 function saveEnv(): void {
   for (const k of ENV_KEYS) SAVED_ENV[k] = process.env[k];
@@ -56,11 +56,14 @@ function isolateHomes(): IsolatedHomes {
   const xdgRoot = join(tmpdir(), `cleo-wb-xdg-${stamp}`);
   const home = join(tmpdir(), `cleo-wb-home-${stamp}`);
   const cleoHome = join(xdgRoot, 'cleo');
+  const cleoConfig = join(xdgRoot, 'cleo-config');
   const claudeDir = join(home, '.claude');
   mkdirSync(cleoHome, { recursive: true });
+  mkdirSync(cleoConfig, { recursive: true });
   mkdirSync(claudeDir, { recursive: true });
   process.env['XDG_DATA_HOME'] = xdgRoot;
   process.env['CLEO_HOME'] = cleoHome;
+  process.env['CLEO_CONFIG_HOME'] = cleoConfig;
   process.env['HOME'] = home;
   // Windows fallback used by `os.homedir()` in some envs.
   process.env['USERPROFILE'] = home;
@@ -73,10 +76,11 @@ function isolateHomes(): IsolatedHomes {
   };
 }
 
-/** Write a global config with the given auth block to `<cleoHome>/config.json`. */
-function writeGlobalConfig(cleoHome: string, auth: Record<string, unknown>): void {
+/** Write a global config with the given auth block to `<cleoConfigHome>/config.json`. */
+function writeGlobalConfig(_cleoHome: string, auth: Record<string, unknown>): void {
   const cfg = { auth };
-  writeFileSync(join(cleoHome, 'config.json'), `${JSON.stringify(cfg, null, 2)}\n`, 'utf-8');
+  const configDir = process.env['CLEO_CONFIG_HOME'] ?? _cleoHome;
+  writeFileSync(join(configDir, 'config.json'), `${JSON.stringify(cfg, null, 2)}\n`, 'utf-8');
 }
 
 /** Seed a Claude Code credential file with given scopes. */

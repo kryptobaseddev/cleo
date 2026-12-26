@@ -23,6 +23,7 @@ import { defineCommand, showUsage } from 'citty';
 import { dispatchRaw, handleRawError, maybeEmitDescribe } from '../../dispatch/adapters/cli.js';
 import { collectMutateInput } from '../lib/collect-input.js';
 import { cliError, cliOutput, humanInfo, humanWarn } from '../renderers/index.js';
+import { mergedAcceptance, strayArguments, strayArgumentsMessage } from '../repeated-flags.js';
 
 /**
  * cleo add — create a new task.
@@ -134,7 +135,10 @@ export const addCommand = defineCommand({
     },
     acceptance: {
       type: 'string',
-      description: 'Pipe-separated acceptance criteria (e.g. "AC1|AC2|AC3")',
+      description:
+        'Pipe-separated acceptance criteria (e.g. "AC1|AC2|AC3")' +
+        ' A criterion may contain a pipe: escape it as \\| ("a\\|b"), quote the span around the pipe, give the list as a JSON array, or repeat --acceptance once per criterion.' +
+        ' A value that starts with -- is a criterion unless it is a bare flag name (--files, --files=x); --my_flag and "--files only" are criteria, and a bare -- ends the flags.',
     },
     depends: {
       type: 'string',
@@ -199,6 +203,11 @@ export const addCommand = defineCommand({
       description:
         'Severity level (P0|P1|P2|P3) — valid for any --kind (T9073). Orthogonal to priority. Appends signed attestation.',
     },
+    /** What the task waits on (T14921); `cleo resume` groups the board by it. */
+    'waiting-on': {
+      type: 'string',
+      description: 'What the task waits on (owner|person|pr|lab|ci) (T14921)',
+    },
     /**
      * Bypass the E_DUPLICATE_TASK_LIKELY rejection guard.
      *
@@ -253,7 +262,7 @@ export const addCommand = defineCommand({
         'Comma-separated related task IDs with optional type suffix (e.g. "T001:blocks,T002")',
     },
   },
-  async run({ args, cmd }) {
+  async run({ args, cmd, rawArgs }) {
     // T11692 (DHQ-057) — `cleo add --describe` prints the op's I/O schema
     // (created task ID is a bare string at /data/created/0, NOT /data/created/0/id).
     if (maybeEmitDescribe('mutate', 'tasks', 'add', { command: 'add' })) return;
@@ -338,6 +347,23 @@ export const addCommand = defineCommand({
       return;
     }
 
+    // T14809: an extra positional word (say a second criterion left outside --acceptance) used
+    // to be dropped without a word. Refuse it, naming the word.
+    const stray = strayArguments(args);
+    if (stray.length > 0) {
+      cliError(
+        strayArgumentsMessage('add', stray),
+        ExitCode.VALIDATION_ERROR,
+        {
+          name: 'E_VALIDATION_FAILED',
+          fix: 'Quote the argument, or give several criteria as one --acceptance "A|B" (or repeat --acceptance).',
+        },
+        { operation: 'tasks.add' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+      return;
+    }
+
     // T10341: validate --severity against the canonical TaskSeverity enum
     // BEFORE dispatch. Replaces the late-stage SQLite
     // `CHECK constraint failed: severity` failure mode with a typed
@@ -401,6 +427,7 @@ export const addCommand = defineCommand({
     if (args.kind !== undefined) params['kind'] = args.kind;
     if (args.scope !== undefined) params['scope'] = args.scope;
     if (args.severity !== undefined) params['severity'] = args.severity;
+    if (args['waiting-on'] !== undefined) params['waitingOn'] = args['waiting-on'];
     // T1633: BRAIN duplicate-bypass flag
     if (args['force-duplicate'] !== undefined) params['forceDuplicate'] = args['force-duplicate'];
     if (args['auto-decompose'] !== undefined) params['autoDecompose'] = args['auto-decompose'];
@@ -422,7 +449,7 @@ export const addCommand = defineCommand({
       description: (args.description ?? args.desc) as string | undefined,
       filesInfer: args['files-infer'] as boolean | undefined,
       filesRaw: args.files as string | undefined,
-      acceptanceRaw: args.acceptance as string | undefined,
+      acceptanceRaw: mergedAcceptance(args.acceptance as string | undefined, rawArgs),
       parentRaw: parentRawForInference,
       type: params['type'] as string | undefined,
     });
@@ -460,7 +487,27 @@ export const addCommand = defineCommand({
     }
     const parentInferenceMeta = inferred.parentInference;
 
-    const response = await dispatchRaw('mutate', 'tasks', 'add', params);
+    // T15383: brokerless human owner CLI severity path authenticates via the
+    // T15381 enrolled owner key passed OUT-OF-BAND via AsyncLocalStorage
+    // (`withOwnerCaller`), NEVER inside dispatch `params` (which sync to
+    // `tasks_audit_log`).
+    let response: Awaited<ReturnType<typeof dispatchRaw>>;
+    if (
+      args.severity !== undefined &&
+      !process.env['CLEO_SIGNING_BROKER_SOCKET'] &&
+      !process.env['CLEO_AGENT_ROLE'] &&
+      process.stdin.isTTY &&
+      process.stderr.isTTY
+    ) {
+      const [{ ownerCaller }, { withOwnerCaller }] = await Promise.all([
+        import('../lib/owner-override-cap.js'),
+        import('@cleocode/core/internal'),
+      ]);
+      const { caller } = await ownerCaller('severity attestation');
+      response = await withOwnerCaller(caller, () => dispatchRaw('mutate', 'tasks', 'add', params));
+    } else {
+      response = await dispatchRaw('mutate', 'tasks', 'add', params);
+    }
 
     if (!response.success) {
       handleRawError(response, { command: 'add', operation: 'tasks.add' });

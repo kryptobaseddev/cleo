@@ -21,5 +21,6 @@ Read only manifests, never full subagent outputs. Subagents write
 to pipeline_manifest (via `cleo manifest append`); you read key_findings from manifest entries.
 
 Each subagent MUST stay under 185,000 tokens. If approaching that
-limit, the subagent MUST create a handoff and a new agent carries
-the work forward.
+limit, the subagent stops at a commit and a new agent carries the
+work forward. Nothing needs writing: `cleo resume` derives each
+task's state and intent from notes, commits, PRs and verdicts.

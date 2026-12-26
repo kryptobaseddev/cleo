@@ -97,9 +97,9 @@ describe('createWorktree — location guard (T9809)', () => {
       applyIncludePatterns: false,
     });
 
-    // The worktree path must live inside CLEO_HOME/worktrees/...
+    // T14803: the worktree path lives inside CLEO_HOME/Worktrees.noindex/<project>/...
     expect(result.path).toContain(cleoHome);
-    expect(result.path).toContain('worktrees');
+    expect(result.path).toContain('Worktrees.noindex');
     expect(result.path).toContain('T9809');
     expect(existsSync(result.path)).toBe(true);
   });
@@ -152,12 +152,13 @@ describe('createWorktree — location guard (T9809)', () => {
     // Path must still be under canonical CLEO_HOME — CLEO_FORCE_LOCATION has
     // no effect because the guard has no escape hatch.
     expect(result.path).toContain(cleoHome);
-    expect(result.path).toContain('worktrees');
+    expect(result.path).toContain('Worktrees.noindex');
   });
 
   it('the guard error names the forbidden path and the computed root, in its message and its fix (T14300)', async () => {
-    const { getCleoWorktreesRoot } = await import('@cleocode/paths');
-    const canonicalRoot = getCleoWorktreesRoot();
+    // T14803: the computed root is now ~/Worktrees.noindex (under CLEO_HOME in tests).
+    const { getNoindexWorktreesBase } = await import('@cleocode/paths');
+    const canonicalRoot = getNoindexWorktreesBase();
     const roguePath = '/mnt/projects/cleocode/T_ROGUE_TEST';
     let thrown: { code?: string; fix?: string; message?: string } | undefined;
     try {
@@ -174,5 +175,16 @@ describe('createWorktree — location guard (T9809)', () => {
     expect(() =>
       assertCanonicalWorktreeLocation(join(canonicalRoot, 'abc123', 'T_ROGUE_TEST')),
     ).not.toThrow();
+  });
+
+  it('accepts an existing legacy worktree but refuses a new one there (T14803)', async () => {
+    const { getCleoWorktreesRoot } = await import('@cleocode/paths');
+    const { mkdirSync } = await import('node:fs');
+    const legacy = join(getCleoWorktreesRoot(), 'abc123');
+    expect(() => assertCanonicalWorktreeLocation(join(legacy, 'T_NEW'))).toThrow(
+      /E_WT_LOCATION_FORBIDDEN/,
+    );
+    mkdirSync(join(legacy, 'T_OLD'), { recursive: true });
+    expect(() => assertCanonicalWorktreeLocation(join(legacy, 'T_OLD'))).not.toThrow();
   });
 });

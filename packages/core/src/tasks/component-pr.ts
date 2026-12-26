@@ -32,12 +32,10 @@
  * @task T14164
  */
 
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { ghQueryTimeoutMs, ghTimeoutReason, isGhTimeout } from '../release/github-pr.js';
 
 /** One component PR as `gh pr view` reports it. */
@@ -162,7 +160,7 @@ function runGit(
   opts: { input?: string; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
 ): string {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -213,7 +211,7 @@ export const defaultViewComponentPr: ViewComponentPr = async (prNumber, root) =>
   let row: Record<string, unknown>;
   try {
     row = JSON.parse(
-      execFileSync(
+      execQuerySync(
         'gh',
         [
           'pr',
@@ -450,7 +448,7 @@ function hunkChecker(
   let failed = false;
   const ready = (): NodeJS.ProcessEnv | null => {
     if (env || failed) return env;
-    dir = mkdtempSync(join(tmpdir(), 'cleo-component-index-'));
+    dir = allocateScratch({ owner: 'tasks/component-pr', purpose: 'landing-index' });
     // T14189: root's own repository, never an inherited GIT_DIR/GIT_WORK_TREE.
     const candidate = { ...discoveryEnv(), GIT_INDEX_FILE: join(dir, 'index') };
     try {
@@ -459,7 +457,7 @@ function hunkChecker(
     } catch (err) {
       // No index, no credit — and no retry leaving another temp dir behind.
       failed = true;
-      rmSync(dir, { recursive: true, force: true });
+      releaseScratch(dir);
       dir = null;
       if (err instanceof GitTimeoutError) throw err;
     }
@@ -499,7 +497,7 @@ function hunkChecker(
   };
   return Object.assign(check, {
     dispose: () => {
-      if (dir) rmSync(dir, { recursive: true, force: true });
+      if (dir) releaseScratch(dir);
     },
   });
 }
@@ -774,7 +772,7 @@ function searchMergedPrs(search: string, root: string): LandingSearch {
   let parsed: unknown;
   try {
     parsed = JSON.parse(
-      execFileSync(
+      execQuerySync(
         'gh',
         [
           'pr',

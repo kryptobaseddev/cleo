@@ -28,6 +28,7 @@
 
 import { existsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
+import type { TableScope } from '@cleocode/contracts';
 import {
   getDualScopeNativeDb,
   openDualScopeDb,
@@ -36,6 +37,7 @@ import {
 import { openCleoDbSnapshot } from '../store/open-cleo-db.js';
 import { captureTriggerDrift, syncCaptureOpenPass } from '../store/sync/capture.js';
 import { readSyncFlags } from '../store/sync/flags.js';
+import { syncTriggersRepairCommand } from '../store/sync/repair.js';
 import {
   CAPTURE_TRIGGER_PREFIX,
   classifyStoreTriggers,
@@ -79,12 +81,20 @@ export interface DanglingTrigger {
   readonly missing: string[];
 }
 
-const FIX =
-  "Run 'cleo doctor sync-triggers --repair' (any 'cleo' command in this project also runs the same open pass): it recreates cleo_trigger_suspend, re-runs the owned DDL of every differing trigger, and makes the capture triggers match sync.capture";
+const fixFor = (scope: TableScope): string =>
+  `Run '${syncTriggersRepairCommand(scope)}' (any 'cleo' command on this store also runs the same open pass): it recreates cleo_trigger_suspend, re-runs the owned DDL of every differing trigger, and makes the capture triggers match sync.capture`;
 
-/** Inspect the project store's triggers. Read-only. */
-export function inspectSyncTriggers(projectRoot: string): SyncTriggersReport {
-  const dbPath = resolveDualScopeDbPath('project', projectRoot);
+/**
+ * Inspect the project (default) or global store's triggers. Read-only.
+ *
+ * @param projectRoot - The project root (unused for the global scope).
+ * @param scope - Which store (T15146).
+ */
+export function inspectSyncTriggers(
+  projectRoot: string | undefined,
+  scope: TableScope = 'project',
+): SyncTriggersReport {
+  const dbPath = resolveDualScopeDbPath(scope, projectRoot);
   const empty: SyncTriggersReport = {
     dbPath,
     storeExists: false,
@@ -131,11 +141,11 @@ export function inspectSyncTriggers(projectRoot: string): SyncTriggersReport {
       clauseMigrationApplied: journaled,
       suspendTable: present ? 'present' : 'missing',
       suspendRows: rows,
-      unclassified: classifyStoreTriggers(db, 'project').unclassified,
+      unclassified: classifyStoreTriggers(db, scope).unclassified,
       owned: journaled ? verifyOwnedTriggers(db) : [],
       orphanedCaptureTriggers: hasCapture ? [] : captureTriggers,
       captureDrift: readSyncFlags(db)['sync.capture']
-        ? captureTriggerDrift(db, 'project')
+        ? captureTriggerDrift(db, scope)
         : { missing: [], differing: [], extra: [] },
       dangling: danglingTriggers(db),
     };
@@ -401,11 +411,19 @@ export function danglingTriggers(db: DatabaseSync): DanglingTrigger[] {
   return out;
 }
 
-/** The `sync_triggers` row of the default `cleo doctor` report. */
-export function syncTriggersDoctorCheck(projectRoot: string): SyncTriggersDoctorCheck {
+/**
+ * The `sync_triggers` row of the default `cleo doctor` report.
+ *
+ * @param projectRoot - The project root (unused for the global scope).
+ * @param scope - Which store (T15146).
+ */
+export function syncTriggersDoctorCheck(
+  projectRoot: string | undefined,
+  scope: TableScope = 'project',
+): SyncTriggersDoctorCheck {
   let r: SyncTriggersReport;
   try {
-    r = inspectSyncTriggers(projectRoot);
+    r = inspectSyncTriggers(projectRoot, scope);
   } catch (error) {
     return {
       check: 'sync_triggers',
@@ -414,7 +432,7 @@ export function syncTriggersDoctorCheck(projectRoot: string): SyncTriggersDoctor
     };
   }
   if (!r.storeExists) {
-    return { check: 'sync_triggers', status: 'ok', message: 'no project store yet' };
+    return { check: 'sync_triggers', status: 'ok', message: `no ${scope} store yet` };
   }
   const details = { ...r } as unknown as Record<string, unknown>;
   const problems: string[] = [];
@@ -460,7 +478,7 @@ export function syncTriggersDoctorCheck(projectRoot: string): SyncTriggersDoctor
       status: blocking ? 'error' : 'warning',
       message: problems.join('; '),
       details,
-      fix: FIX,
+      fix: fixFor(scope),
     };
   }
   if (!r.clauseMigrationApplied) {
@@ -491,7 +509,8 @@ export interface SyncTriggersRepairResult {
 
 /**
  * `cleo doctor sync-triggers --repair` (T12754): run the open pass's trigger
- * steps on the project store now, and report the row before and after.
+ * steps on the project (default) or global (T15146) store now, and report the
+ * row before and after.
  *
  * - step 0: recreate `cleo_trigger_suspend`, or clear a committed row;
  * - owned guard and side-effect triggers: drop and re-run their owned DDL
@@ -502,24 +521,33 @@ export interface SyncTriggersRepairResult {
  *
  * A trigger CLEO does not own that references a missing object is reported in
  * `after`, never dropped: it is not CLEO's to remove.
+ *
+ * @param projectRoot - The project root (unused for the global scope).
+ * @param scope - Which store (T15146).
  */
-export async function repairSyncTriggers(projectRoot: string): Promise<SyncTriggersRepairResult> {
-  const before = syncTriggersDoctorCheck(projectRoot);
-  if (!existsSync(resolveDualScopeDbPath('project', projectRoot))) {
+export async function repairSyncTriggers(
+  projectRoot: string | undefined,
+  scope: TableScope = 'project',
+): Promise<SyncTriggersRepairResult> {
+  const before = syncTriggersDoctorCheck(projectRoot, scope);
+  if (!existsSync(resolveDualScopeDbPath(scope, projectRoot))) {
     return { before, after: before, actions: [] };
   }
-  const was = inspectSyncTriggers(projectRoot);
+  const was = inspectSyncTriggers(projectRoot, scope);
   // A cold open already runs these steps in its schema pass; on a cached
   // handle they run here. Either way the actions come from the diff below.
-  const handle = await openDualScopeDb('project', projectRoot);
-  const db = getDualScopeNativeDb(handle);
+  const db = getDualScopeNativeDb(
+    scope === 'global'
+      ? await openDualScopeDb('global', projectRoot)
+      : await openDualScopeDb('project', projectRoot),
+  );
   ensureTriggerSuspendTable(db);
   verifyOwnedTriggers(db, { repair: true });
-  syncCaptureOpenPass(db, 'project');
-  const now = inspectSyncTriggers(projectRoot);
+  syncCaptureOpenPass(db, scope);
+  const now = inspectSyncTriggers(projectRoot, scope);
   return {
     before,
-    after: syncTriggersDoctorCheck(projectRoot),
+    after: syncTriggersDoctorCheck(projectRoot, scope),
     actions: repairActions(was, now),
   };
 }

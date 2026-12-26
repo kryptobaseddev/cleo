@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type {
   AppendSegmentRequest,
   Checkpoint,
@@ -16,6 +19,7 @@ import {
 } from '../crypto.js';
 import { Http, MAX_RETRY_AFTER_MS, retryDelay } from '../http.js';
 import {
+  AEAD_OVERHEAD,
   cappedDownloader,
   type Downloader,
   initialPullCursor,
@@ -193,16 +197,27 @@ function nexus() {
     if (!b) throw new Error('missing');
     return b.length > maxBytes ? b.subarray(0, maxBytes + 1) : b;
   };
-  const journal = (deviceId: string, replicaId: string) =>
+  // The streamed checkpoint path (T14977) talks to the blob store through fetch.
+  const blobFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const sha = url.replace('https://blob.test/', '');
+    if (init?.method === 'PUT') {
+      s.blobs.set(sha, Buffer.from(await new Response(init.body).arrayBuffer()));
+      return new Response(null, { status: 200 });
+    }
+    const b = s.blobs.get(sha);
+    return b ? new Response(new Uint8Array(b)) : new Response('missing', { status: 404 });
+  };
+  const journal = (deviceId: string, replicaId: string, journalKey: Buffer = key) =>
     new Journal({
       http,
       streamId,
       replicaId,
       deviceId,
       signing: devices[deviceId] as KeyPair,
-      key,
+      key: journalKey,
       uploader,
       downloader,
+      fetch: blobFetch,
     });
   return {
     ...s,
@@ -859,5 +874,91 @@ describe('registerProject', () => {
     expect(calls[0]).toBe('POST /v1/projects');
     expect(sent).toEqual({ projectId: project.projectId, organizationId });
     expect(res.project.organizationId).toBe(organizationId);
+  });
+});
+
+describe('streamed checkpoint bundles (T14977)', () => {
+  const H = 'e'.repeat(64);
+  const work = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-journal-stream-'));
+
+  it('pushes a bundle from a file and restores it to a file, interchangeably with the in-memory form', async () => {
+    const x = await withSegments(1);
+    const cursor = (await x.writerA.pull(initialPullCursor(), x.trusted)).cursor;
+    const dir = work();
+    try {
+      const bundle = Buffer.concat([Buffer.alloc(3 * 1024 * 1024, 7), Buffer.from('tail')]);
+      const bundlePath = path.join(dir, 'b.tar.gz');
+      fs.writeFileSync(bundlePath, bundle);
+      const cp = await x.writerA.pushCheckpoint({
+        bundlePath,
+        manifest: { schemaVersion: 1, tables: { tasks_tasks: { rows: 1, hash: H } } },
+        cursor,
+        parentCheckpointId: null,
+      });
+      expect(cp.sizeBytes).toBe(bundle.length + AEAD_OVERHEAD);
+      expect(fs.readdirSync(dir)).toEqual(['b.tar.gz']);
+      const out = path.join(dir, 'out.tar.gz');
+      const r = await x.reader.restoreCheckpointTo(cp.checkpointId, x.trusted, out);
+      expect(r.checkpoint.checkpointId).toBe(cp.checkpointId);
+      expect(fs.readFileSync(out).equals(bundle)).toBe(true);
+      // The streamed envelope is the in-memory one: either form reads the other's.
+      expect(
+        (await x.reader.restoreCheckpoint(cp.checkpointId, x.trusted)).bundle.equals(bundle),
+      ).toBe(true);
+      const mem = await x.writerA.pushCheckpoint({
+        bundle: Buffer.from('small'),
+        manifest: { schemaVersion: 1, tables: { tasks_tasks: { rows: 1, hash: H } } },
+        cursor,
+        parentCheckpointId: cp.checkpointId,
+      });
+      await x.reader.restoreCheckpointTo(mem.checkpointId, x.trusted, out);
+      expect(fs.readFileSync(out, 'utf8')).toBe('small');
+      // A null destination verifies and discards.
+      await expect(
+        x.reader.restoreCheckpointTo(cp.checkpointId, x.trusted, null),
+      ).resolves.toMatchObject({ checkpoint: { checkpointId: cp.checkpointId } });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a tampered or undecryptable stream and leaves no plaintext behind', async () => {
+    const x = await withSegments(1);
+    const cursor = (await x.writerA.pull(initialPullCursor(), x.trusted)).cursor;
+    const dir = work();
+    try {
+      const bundlePath = path.join(dir, 'b.tar.gz');
+      fs.writeFileSync(bundlePath, Buffer.alloc(256 * 1024, 3));
+      const cp = await x.writerA.pushCheckpoint({
+        bundlePath,
+        manifest: { schemaVersion: 1, tables: {} },
+        cursor,
+        parentCheckpointId: null,
+      });
+      const out = path.join(dir, 'out.tar.gz');
+      // Under another key the bytes match their hash but the tag fails.
+      const wrongKey = x.journal(deviceB, replicaB, randomKey());
+      await expect(
+        wrongKey.restoreCheckpointTo(cp.checkpointId, x.trusted, out),
+      ).rejects.toMatchObject(reason('decrypt'));
+      expect(fs.existsSync(out)).toBe(false);
+      // A flipped byte fails the hash before the tag is checked.
+      const stored = x.blobs.get(cp.blobSha256) as Buffer;
+      const flipped = Buffer.from(stored);
+      flipped[100] = (flipped[100] ?? 0) ^ 1;
+      x.blobs.set(cp.blobSha256, flipped);
+      await expect(
+        x.reader.restoreCheckpointTo(cp.checkpointId, x.trusted, out),
+      ).rejects.toMatchObject(reason('blob-hash'));
+      expect(fs.existsSync(out)).toBe(false);
+      // A truncated blob fails the size check.
+      x.blobs.set(cp.blobSha256, stored.subarray(0, stored.length - 1));
+      await expect(
+        x.reader.restoreCheckpointTo(cp.checkpointId, x.trusted, out),
+      ).rejects.toMatchObject(reason('blob-size'));
+      expect(fs.existsSync(out)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

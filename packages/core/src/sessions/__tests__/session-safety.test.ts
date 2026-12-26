@@ -11,8 +11,9 @@
  * @task T5122
  */
 
-import type { Session } from '@cleocode/contracts';
+import type { Session, SessionLoadFilter } from '@cleocode/contracts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { applySessionFilter, countSessionRows } from './session-filter-double.js';
 
 // ---------------------------------------------------------------------------
 // Mocks — mirror the pattern from session-handoff-fix.test.ts
@@ -29,7 +30,10 @@ vi.mock('../../store/data-accessor.js', () => ({
   getAccessor: vi.fn(),
   getTaskAccessor: vi.fn().mockImplementation(() =>
     Promise.resolve({
-      loadSessions: mockLoadSessions,
+      loadSessions: async (filter?: SessionLoadFilter) =>
+        applySessionFilter(await mockLoadSessions(), filter),
+      countSessions: async (filter?: SessionLoadFilter) =>
+        countSessionRows(await mockLoadSessions(), filter),
       upsertSingleSession: mockUpsertSingleSession,
       removeSingleSession: mockRemoveSingleSession,
       getActiveSession: mockGetActiveSession,
@@ -532,7 +536,8 @@ describe('Session Context Safety (T5122)', () => {
 
       expect(result.success).toBe(true);
       expect(result.data!.sessions).toHaveLength(3);
-      expect(result.data!.sessions[0]?.id).toBe('session-011');
+      // T14860: the list is newest first, so offset 10 of 15 starts at the 11th newest.
+      expect(result.data!.sessions[0]?.id).toBe('session-005');
       expect(result.data!.total).toBe(15);
       expect(result.data!.filtered).toBe(15);
       expect(result.data!._meta).toEqual({ truncated: true, total: 15 });
@@ -556,7 +561,8 @@ describe('Session Context Safety (T5122)', () => {
       const result = await sessionList(PROJECT_ROOT, { status: 'ended' });
 
       expect(result.success).toBe(true);
-      expect(result.data!.sessions.map((session) => session.id)).toEqual(['ses-2', 'ses-3']);
+      // T14860: equal startedAt, so newest-first breaks the tie on id, descending.
+      expect(result.data!.sessions.map((session) => session.id)).toEqual(['ses-3', 'ses-2']);
       expect(result.data!.total).toBe(3);
       expect(result.data!.filtered).toBe(2);
       expect(result.data!._meta).toEqual({ truncated: false, total: 2 });

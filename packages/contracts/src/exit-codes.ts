@@ -618,6 +618,25 @@ export const E_CWD_WALKUP_FORBIDDEN = 'E_CWD_WALKUP_FORBIDDEN' as const;
  */
 export const E_LEAD_TOOLS_UNSTRIPPED = 'E_LEAD_TOOLS_UNSTRIPPED' as const;
 
+/** A negotiated host capability is unavailable or unsafe to call. */
+export const E_HOST_CAPABILITY_UNAVAILABLE = 'E_HOST_CAPABILITY_UNAVAILABLE' as const;
+/** A host call needs a feature its manifest does not declare. */
+export const E_HOST_FEATURE_MISSING = 'E_HOST_FEATURE_MISSING' as const;
+/** A host argument or native payload failed schema validation. */
+export const E_HOST_INPUT_INVALID = 'E_HOST_INPUT_INVALID' as const;
+/** The host binary, server, or process is unreachable. */
+export const E_HOST_UNREACHABLE = 'E_HOST_UNREACHABLE' as const;
+/** The host did not answer in time and no mutation was proven. */
+export const E_HOST_TIMEOUT = 'E_HOST_TIMEOUT' as const;
+/** The host returned an unknown or unreadable protocol response. */
+export const E_HOST_PROTOCOL = 'E_HOST_PROTOCOL' as const;
+/** The host understood an operation and reported failure. */
+export const E_HOST_OPERATION_FAILED = 'E_HOST_OPERATION_FAILED' as const;
+/** Spawn admission does not match the start request. */
+export const E_HOST_ADMISSION_MISMATCH = 'E_HOST_ADMISSION_MISMATCH' as const;
+/** A host adapter method threw and core wrapped the fault. */
+export const E_HOST_ADAPTER_FAULT = 'E_HOST_ADAPTER_FAULT' as const;
+
 /**
  * E_WORKER_REPORT_PROOF — a worker's `WorkerReport` was rejected because its
  * proof does not back its conclusion (no proof entry, or an entry with no
@@ -691,3 +710,122 @@ export function getExitCodeName(code: ExitCode): string {
  * because every CLI path already loads this module (gate 39 module budgets).
  */
 export const EXIT_WORKER_REGISTRY_KEY = 'cleo.exitWorkers';
+
+// ---------------------------------------------------------------------------
+// Error recovery contract (T14867): whether retrying the same command can
+// work, and the exact next command to run.
+//
+// Evidence (Mac mini, 2026-12-13): 319 of 511 failed `cleo` calls were retried
+// unchanged within ten minutes. Agents run whatever command an error hands
+// them, so every error output (CLI JSON envelope, human text, dispatch / MCP /
+// HTTP / cleo-rpc responses) carries `retryable` and `fix`.
+//
+// This is the data half: the types and the classification tables. The
+// resolver that applies them is `resolveErrorRecovery` in
+// `@cleocode/core/errors` (contracts is types-only, arch gate 10). Both live in
+// modules every CLI path already loads (gate 39 module budgets).
+//
+// Resolution order:
+//   1. an explicit `retryable` on the error wins;
+//   2. RETRYABLE_BY_CODE_NAME by code name, then
+//      NON_RETRYABLE_CODE_NAME_PREFIXES;
+//   3. RETRYABLE_EXIT_CODES by numeric exit code;
+//   4. otherwise `false`: a blind retry is the failure mode being removed.
+// ---------------------------------------------------------------------------
+
+/**
+ * What a caller knows about a failed operation when it resolves recovery.
+ *
+ * @task T14867
+ */
+export interface ErrorRecoveryInput {
+  /** Stable code name (e.g. `E_NOT_FOUND`, `E_NEXUS_INDEX_STALE`). */
+  readonly codeName?: string;
+  /** The error's `code`: a code name string or a numeric exit code. */
+  readonly code?: string | number;
+  /** Numeric process exit code, when known. */
+  readonly exitCode?: number;
+  /** Explicit retryability set by the code that raised the error; wins. */
+  readonly retryable?: boolean;
+  /** The fix the error carried, if any (a string is trimmed; others ignored). */
+  readonly fix?: unknown;
+}
+
+/**
+ * The recovery block every error output carries.
+ *
+ * @task T14867
+ */
+export interface ErrorRecovery {
+  /** `true` only when repeating the SAME command unchanged can succeed. */
+  readonly retryable: boolean;
+  /** The exact next command (or instruction) to run, or `null` when none is known. */
+  readonly fix: string | null;
+}
+
+/**
+ * Retryability by stable code name. `true` marks transient refusals (a lock,
+ * a busy store, a resource deferral, a rate limit) that the same command can
+ * pass once the condition clears; `false` marks refusals no unchanged retry
+ * can pass.
+ *
+ * @task T14867
+ */
+export const RETRYABLE_BY_CODE_NAME: Readonly<Record<string, boolean>> = {
+  // Transient: the same command can succeed once the condition clears.
+  E_LOCK_TIMEOUT: true,
+  E_STORE_IN_USE: true,
+  E_STORE_RESTORING: true,
+  E_RESOURCE_DEFERRED: true,
+  E_RESOURCE_BACKPRESSURE: true,
+  E_RESOURCE_EXTERNAL_PRESSURE: true,
+  E_GATE_ADMISSION_REFUSED: true,
+  E_CONCURRENT_MODIFICATION: true,
+  E_RATE_LIMIT: true,
+  E_RATE_LIMITED: true,
+  E_RATE_LIMIT_EXCEEDED: true,
+  E_TIMEOUT: true,
+  E_BUSY: true,
+  // Never: the command or the state must change first.
+  E_NEXUS_INDEX_STALE: false,
+  E_UNKNOWN_FLAG: false,
+  E_INVALID_INPUT: false,
+  E_INVALID_OPERATION: false,
+  E_MISSING_PARAMS: false,
+  E_NOT_FOUND: false,
+  E_DB_CORRUPT: false,
+  E_FIELD_NOT_FOUND: false,
+  E_FLAG_REMOVED: false,
+};
+
+/**
+ * Code-name prefixes that are never retryable unchanged (validation refusals:
+ * `E_VALIDATION`, `E_VALIDATION_FAILED`, …).
+ *
+ * @task T14867
+ */
+export const NON_RETRYABLE_CODE_NAME_PREFIXES: readonly string[] = ['E_VALIDATION'];
+
+/**
+ * Numeric exit codes whose class is transient (lock contention, concurrent
+ * writers, machine admission). Every other exit code is not retryable unless
+ * its code name or the error itself says so.
+ *
+ * @task T14867
+ */
+export const RETRYABLE_EXIT_CODES: ReadonlySet<number> = new Set<number>([
+  ExitCode.LOCK_TIMEOUT,
+  ExitCode.CONCURRENT_MODIFICATION,
+  ExitCode.ID_COLLISION,
+  ExitCode.GATE_ADMISSION_REFUSED,
+]);
+
+/**
+ * Runnable default fix by code name, used only when the error carries none.
+ *
+ * @task T14867
+ */
+export const DEFAULT_FIX_BY_CODE_NAME: Readonly<Record<string, string>> = {
+  E_DB_CORRUPT: 'cleo doctor repair-store',
+  E_NEXUS_INDEX_STALE: 'cleo nexus analyze',
+};

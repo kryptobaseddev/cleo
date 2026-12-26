@@ -17,6 +17,7 @@
  */
 
 import type { DoneBlockedDetails } from '@cleocode/contracts';
+import { withQueryCache } from '@cleocode/paths';
 import { dispatchRaw } from '../../dispatch/adapters/cli.js';
 import { withoutOutputPointer } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
@@ -60,7 +61,9 @@ async function runBatchDone(
 ): Promise<void> {
   if (plan) {
     const { planTaskDone } = await import('@cleocode/core/tasks/done-plan.js');
-    const plans = await Promise.all(taskIds.map((id) => planTaskDone(id, options)));
+    const plans = await withQueryCache(() =>
+      Promise.all(taskIds.map((id) => planTaskDone(id, options))),
+    );
     const data = { plans: plans.map((p, i) => ({ taskId: taskIds[i], ...p })) };
     return cliOutput(data, { command: 'done', operation: 'tasks.done.plan' });
   }
@@ -107,8 +110,16 @@ async function fromMergeCommand(args: Record<string, unknown>, projectRoot: stri
   }
   const mergeClose = await import('@cleocode/core/tasks/merge-close.js');
   // A detached lazy sweep (cli/index.ts) must not outlive a hung gh.
-  if (process.env['CLEO_MERGE_SWEEP_CHILD'] === '1')
-    setTimeout(() => process.exit(124), mergeClose.MERGE_SWEEP_CHILD_TIMEOUT_MS).unref();
+  const sweepChild = process.env['CLEO_MERGE_SWEEP_CHILD'] === '1';
+  // T14817: a verdict's one-PR refresh child waits for a running sweep to release the lock.
+  const refreshChild = sweepChild && prNumber !== null;
+  if (sweepChild)
+    setTimeout(
+      () => process.exit(124),
+      refreshChild
+        ? mergeClose.MERGE_REFRESH_CHILD_TIMEOUT_MS
+        : mergeClose.MERGE_SWEEP_CHILD_TIMEOUT_MS,
+    ).unref();
   if (args.receipt === true) {
     const judged =
       prNumber === null
@@ -129,6 +140,7 @@ async function fromMergeCommand(args: Record<string, unknown>, projectRoot: stri
   const result = await mergeClose.sweepMergedClosures(projectRoot, {
     force: true,
     ...(prNumber !== null ? { prNumbers: [prNumber] } : {}),
+    ...(refreshChild ? { waitForLockMs: mergeClose.MERGE_REFRESH_LOCK_WAIT_MS } : {}),
     ...(typeof args.since === 'string' ? { since: args.since } : {}),
     ...(args['dry-run'] === true ? { dryRun: true } : {}),
   });
@@ -154,7 +166,7 @@ export const doneCommand = defineCommand({
     'from-merge': {
       type: 'string',
       description:
-        'Close the tasks a merged PR names (T14101): "<pr>" for one PR, "all" for every PR merged since the last sweep. Reads the body\'s "Closes: T#### AC1,AC2" (complete once merged PRs bind every criterion) and "Refs: T#### AC1" (bind, stay open) lines; needs green required checks on the PR head and evidence.ciSatisfies. Idempotent; refusals are commented on the PR once.',
+        'Close the tasks a merged PR names (T14101): "<pr>" for one PR, "all" for every PR merged since the last sweep. Reads the body\'s "Closes: T#### AC1,AC2" (complete once merged PRs bind every criterion) and "Refs: T#### AC1" (bind, stay open) lines; needs green required checks on the PR head and evidence.ciSatisfies. Idempotent; refusals are commented on the PR once. Re-running automatically reclaims a stale .cleo/merge-sweep.lock from a dead or recycled local holder (foreign/legacy locks expire after the heartbeat window).',
     },
     since: {
       type: 'string',
@@ -320,16 +332,25 @@ export const doneCommand = defineCommand({
       ),
     );
     if (!completed.success) {
+      const { createTaskCommandContext } = await import('@cleocode/core/tasks/command-context.js');
+      const executionRoot =
+        recorded.data.plan?.changeSet?.executionRoot ??
+        recorded.data.plan?.runFrom ??
+        options.projectRoot;
+      const context = createTaskCommandContext(options.projectRoot, executionRoot);
+      const fallback =
+        args.pr === undefined
+          ? `cleo complete ${args.taskId}`
+          : `cleo done ${args.taskId} --pr ${args.pr}`;
+      const command = completed.error?.fix
+        ? context.remedy(completed.error.fix)
+        : context.cleo(fallback);
       const details: Omit<DoneBlockedDetails, 'plan'> = {
         blocker: 'completion-refused',
         cause: completed.error?.code,
         next: {
           // T13648: keep the explicit PR carrier; `cleo complete` has no --pr.
-          command:
-            completed.error?.fix ??
-            (args.pr === undefined
-              ? `cleo complete ${args.taskId}`
-              : `cleo done ${args.taskId} --pr ${args.pr}`),
+          command,
           why: 'Every gate is recorded; completion itself was refused.',
         },
         recordedGates: recorded.data.recordedGates,

@@ -113,7 +113,10 @@ export interface NexusIndexHealth {
   missingFileCount: number;
   /** A bounded sample of them. */
   missingPaths: string[];
-  /** Too far behind HEAD for `nexus.freshness.maxCommitsBehind`, or holding missing files. */
+  /**
+   * Too far behind HEAD for `nexus.freshness.maxCommitsBehind`, older than
+   * `nexus.freshness.maxAgeDays`, or holding missing files.
+   */
   stale: boolean;
   /** Why the index is stale or could not be read; absent when fresh. */
   reason?: string;
@@ -172,7 +175,10 @@ export async function probeNexusIndexHealth(
     );
     const { maxCommitsBehind } = await readNexusStalePolicy(projectRoot);
     const behind = (base.commitsBehindHead ?? 0) > maxCommitsBehind;
+    const maxAgeDays = await readNexusMaxAgeDays(projectRoot);
+    const tooOld = base.ageDays != null && base.ageDays > maxAgeDays;
     const reasons = [
+      ...(tooOld ? [`${base.ageDays} day(s) old (max ${maxAgeDays})`] : []),
       ...(behind
         ? [`${base.commitsBehindHead} commit(s) behind HEAD (max ${maxCommitsBehind})`]
         : []),
@@ -202,6 +208,34 @@ export async function probeNexusIndexHealth(
 
 /** Default for `nexus.freshness.maxCommitsBehind` (T14008, lead decision 2026-10-24). */
 export const DEFAULT_MAX_COMMITS_BEHIND = 50;
+
+/** Default for `nexus.freshness.maxAgeDays` (T15043). */
+export const DEFAULT_MAX_AGE_DAYS = 7;
+
+/**
+ * Read `nexus.freshness.maxAgeDays`: the whole days an index may age before it
+ * is reported stale (T15043). An unset or invalid value yields
+ * {@link DEFAULT_MAX_AGE_DAYS}.
+ *
+ * @param projectRoot - Project whose merged config is read.
+ * @returns The effective threshold in days.
+ * @example
+ * ```ts
+ * const tooOld = (freshness.ageDays ?? 0) > (await readNexusMaxAgeDays(root));
+ * ```
+ */
+export async function readNexusMaxAgeDays(projectRoot: string): Promise<number> {
+  let raw: unknown;
+  try {
+    raw = await getConfigValue('nexus.freshness.maxAgeDays', { projectRoot });
+  } catch {
+    raw = undefined;
+  }
+  const configured = Number(raw);
+  return raw !== undefined && raw !== null && Number.isInteger(configured) && configured >= 0
+    ? configured
+    : DEFAULT_MAX_AGE_DAYS;
+}
 
 /** Env var that accepts a stale answer for any graph query (T14008). */
 export const NEXUS_ALLOW_STALE_ENV = 'CLEO_NEXUS_ALLOW_STALE';

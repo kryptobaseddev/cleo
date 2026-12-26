@@ -43,14 +43,25 @@
  * in issue #1222 and the bare `exit 143` with no output in issue #1237. With
  * `spawn` plus the forwarders below, the child cannot outlive us.
  *
- * Re-exec costs one transient process and roughly 10 ms of extra Node boot
- * (measured 1.33 s vs 1.34 s end-to-end, i.e. inside run-to-run noise), which
- * is the right price for a fail-safe that works on every platform.
+ * Re-exec costs a second node boot: T15058 measured cleo show at p50 1177 ms
+ * through this shim against 1031 ms in one process. It stays as the fail-safe
+ * that works on every platform (Windows, a skipped postinstall, `node
+ * bin/cleo.js`).
+ *
+ * ## The installed launcher (T15072)
+ *
+ * On a POSIX install, postinstall (`./install-launcher.js`) rewrites the
+ * installed copy's first line into a `#!/bin/sh` prelude that sources
+ * `./launcher.sh`: sh starts node once with the cap, so the CLI lands in the
+ * branch below that imports it in-process, and sh reports a heap abort as the
+ * same E_CLI_ABORTED envelope. The prelude's second line is a JS string
+ * statement plus a comment, so this file still runs under node unchanged.
  */
 
 import { spawn } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isWarmCommand } from './warm-commands.js';
 
 /**
  * libuv thread-pool size for the CLI, unless the operator set one (T12348).
@@ -82,12 +93,14 @@ if (!process.env.UV_THREADPOOL_SIZE) {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const cliPath = resolve(__dirname, '../dist/cli/index.js');
 const args = process.argv.slice(2);
+/** `cleo --version`: reads no store, so it runs in this process, never in a child (T14856). */
+const isVersionProbe = args.length === 1 && (args[0] === '--version' || args[0] === '-V');
 
-/** Default V8 old-space cap, in MB. Overridable via `CLEO_MAX_OLD_SPACE_MB`. */
-const DEFAULT_HEAP_CAP_MB = 1536;
-
-const requested = Number.parseInt(process.env.CLEO_MAX_OLD_SPACE_MB ?? '', 10);
-const heapCapMb = Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_HEAP_CAP_MB;
+// T14856: the V8 old-space cap is chosen from the host's RAM in ./heap-cap.js
+// (a quarter of total RAM, 1536-4096 MB, shrinking under pressure but never
+// below the old 1536 MB default). CLEO_MAX_OLD_SPACE_MB is an optional
+// override, never a requirement. It is resolved only on the re-exec path below,
+// so the per-command hook fast path loads nothing extra.
 
 /**
  * Whether this process already runs under SOME deliberate old-space cap.
@@ -115,7 +128,18 @@ function heapCapApplied() {
   return carriesCap((process.env.NODE_OPTIONS ?? '').split(/\s+/));
 }
 
-if (
+// Unsupported commands, a miss or a refusal take the direct path.
+const warmClient =
+  process.env.CLEO_WARM !== '0' && isWarmCommand(args)
+    ? await import('./warm-client.js').catch(() => null)
+    : null;
+const warmExitCode = warmClient ? await warmClient.tryWarmCli(args) : null;
+
+if (warmExitCode !== null) {
+  process.exitCode = warmExitCode;
+} else if (args[0] === 'goal' && args[1] === 'status' && (await goalStatusAnswered())) {
+  // T15623: answered in this process, without the re-exec or the CLI bootstrap.
+} else if (
   args[0] === 'hook' &&
   (args[1] === 'heavy-command' ||
     args[1] === 'ask-enforce' ||
@@ -144,16 +168,47 @@ if (
     process.stderr.write('[cleo hook] project runner unavailable; operation allowed. Run cleo doctor hooks.\n');
     process.exitCode = 0;
   }
-} else if (heapCapApplied()) {
-  // Single-process path: signals reach the CLI directly, no child to orphan.
+} else if (isVersionProbe || process.execArgv.some((a) => a.startsWith('--max-old-space-size='))) {
+  // Our own re-exec child: single process, signals reach the CLI directly.
+  // A `--version` probe also runs here: it reads no store, so it needs no
+  // heap cap and no abort wrapper, and the packed-install smoke guards the
+  // probe against spawning any child process (T14856).
   await import(cliPath);
+} else if (heapCapApplied()) {
+  // T14856: an operator's NODE_OPTIONS cap. Keep their cap (never lower it),
+  // but still run the CLI as a child so a V8 heap abort is reported as the
+  // E_CLI_ABORTED envelope with exit 1 instead of a bare SIGABRT / exit 134.
+  await runCliChild([]);
 } else {
+  const { resolveHeapCapMb } = await import('./heap-cap.js');
+  await runCliChild(['--max-old-space-size=' + resolveHeapCapMb().mb]);
+}
+
+/** Whether the goal-status fast path printed the answer; if not, the full CLI runs (T15623). */
+async function goalStatusAnswered() {
+  try {
+    const entry = await import(resolve(__dirname, '../dist/cli/goal-status-entry.js'));
+    return await entry.runGoalStatusFast(args.slice(2));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run the CLI in a child process and relay its exit. A child SIGABRT becomes
+ * the typed E_CLI_ABORTED envelope (exit 1), never exit 134 (T14856).
+ *
+ * @param {string[]} capArgs - heap-cap flags for the child (empty: inherit NODE_OPTIONS).
+ */
+async function runCliChild(capArgs) {
+  const heapCapMb = capArgs.length
+    ? capArgs[0].split('=')[1]
+    : ((process.env.NODE_OPTIONS ?? '').match(/--max-old-space-size=([0-9]+)/) ?? [])[1] ?? 'configured';
   const child = spawn(
     process.execPath,
-    [`--max-old-space-size=${heapCapMb}`, '--disable-warning=ExperimentalWarning', cliPath, ...args],
+    [...capArgs, '--disable-warning=ExperimentalWarning', cliPath, ...args],
     { stdio: 'inherit', cwd: process.cwd() },
   );
-
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(signal, () => {
       if (!child.killed) child.kill(signal);
@@ -168,11 +223,22 @@ if (
       // the CLI, so the shim is the last place a cause and a remedy can be
       // named. The child's own report, printed just above, says which abort.
       if (signal === 'SIGABRT') {
-        process.stderr.write(
-          `cleo: E_CLI_ABORTED: the CLI process (pid ${child.pid}) aborted. If the output above ` +
-            `reads "Reached heap limit", it exhausted its ${heapCapMb} MB V8 heap cap; re-run ` +
-            `with CLEO_MAX_OLD_SPACE_MB=<MB> set higher (for example ${heapCapMb * 2}).\n`,
+        // T14856: never hand an agent a bare SIGABRT / exit 134. Name the cause
+        // and the next step in the same JSON envelope every other CLEO error
+        // uses, and exit 1 (GENERAL_ERROR) so callers see a normal failure.
+        const message =
+          `the CLI process (pid ${child.pid}) aborted. If the output above reads "Reached heap limit", ` +
+          `it exhausted its ${heapCapMb} MB V8 heap cap (chosen from this machine's RAM).`;
+        const fix =
+          'Run "cleo doctor" to check the project store size; if it reports a bloated store, ' +
+          'run "cleo session archive" to move old session payloads out of the database ' +
+          '(reversible with "cleo session archive-restore <file>"), then retry.';
+        process.stdout.write(
+          `${JSON.stringify({ success: false, error: { code: 1, codeName: 'E_CLI_ABORTED', message, fix, retryable: false } })}\n`,
         );
+        process.stderr.write(`cleo: E_CLI_ABORTED: ${message} ${fix}\n`);
+        process.exit(1);
+        return;
       }
       process.kill(process.pid, signal);
       return;

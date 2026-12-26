@@ -51,7 +51,13 @@ import {
 } from '../pull.js';
 import { pushStream } from '../push.js';
 import { reconcileCopy } from '../reconcile-copy.js';
-import { activeReplica, ensureProjectReplica, reconcileDue, syncOpenPass } from '../replica.js';
+import {
+  activeReplica,
+  ensureProjectReplica,
+  rebindReplica,
+  reconcileDue,
+  syncOpenPass,
+} from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { fieldHlcsOf, readRowMeta } from '../row-meta.js';
 import { sealPending } from '../sealer.js';
@@ -269,6 +275,48 @@ const decode = (plaintext: Uint8Array): LedgerTxn[] =>
   JSON.parse(inflateRawSync(plaintext).toString('utf8')) as LedgerTxn[];
 
 describe('the copy reconcile (T13335, §1.5 N7)', () => {
+  it('replays sealed and live edits after repeated re-enrolment before resuming push', async () => {
+    stream.length = 0;
+    const db = await author();
+    const cp = join(dir, 'cp.db');
+    db.exec(`VACUUM INTO '${cp}'`);
+    const handle = await openDualScopeDbAtPath('project', cp, undefined, {
+      dedicated: true,
+      syncMode: 'off',
+    });
+    try {
+      write(db, addTask('T1'));
+      expect(
+        sealPending(db, { scope: 'project', now: () => ++clock, env: {}, allowUnreleased: true })
+          .refused,
+      ).toBeNull();
+      write(db, addTask('T2'));
+      for (let i = 0; i < 2; i++) {
+        const old = replicaOf(db);
+        rebindReplica(
+          db,
+          { dbPath: storePath('a'), scope: 'project', mode: 'test', registry: reg() },
+          'device-reenrolled',
+        );
+        expect(reconcileDue(db)).toMatchObject({ from: old, to: replicaOf(db) });
+        expect((await push(db)).refusedKind).toBe('reconcile-pending');
+        expect(stream).toHaveLength(0);
+      }
+      reconcileCopy(db, getDualScopeNativeDb(handle), {
+        scope: 'project',
+        stream: STREAM,
+        mergedCursor: START,
+        now: () => ++clock,
+      });
+      expect((await push(db)).refusedKind).toBeNull();
+      expect(stream.every((s) => s.replicaId === replicaOf(db))).toBe(true);
+      const txns = stream.flatMap((s) => decode(s.plaintext));
+      expect(txns.flatMap((t) => t.ops.map((op) => op.u)).sort()).toEqual(['uid-T1', 'uid-T2']);
+    } finally {
+      handle.close();
+    }
+  });
+
   it('a copy rebind discards the inherited cursor and pauses push until it reconciles', async () => {
     const { a, c, old } = await scenario();
     expect(reconcileDue(c)).toMatchObject({ from: old, to: replicaOf(c) });

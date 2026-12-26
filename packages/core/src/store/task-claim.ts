@@ -27,12 +27,50 @@
  * @epic T12497
  */
 
-import type { TaskClaim, TaskClaimedDetails, TaskClaimMode } from '@cleocode/contracts';
+import type { Session, TaskClaim, TaskClaimedDetails, TaskClaimMode } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 
+/**
+ * The audit action marking an orchestrator's take-over of an expired claim as
+ * dispatch-only (T15055): written by `claimSpawnedTask` when the session
+ * that spawns a worker holds its place on the task only through such a
+ * take-over. The review author check reads it (`reviewAuthors`) and leaves the
+ * dispatcher out of the authors while nothing else names it (no other claim
+ * of its own, no commit trailer, not the current holder).
+ */
+export const TASK_CLAIM_DISPATCH_ACTION = 'task_claim_dispatch';
+
+/**
+ * How long after its take-over of an expired claim a session may hand the task to a
+ * spawned worker and still count as dispatch-only (T15055): measured from the
+ * take-over audit row, never from the lease, which renews without a row.
+ */
+export const DISPATCH_TAKEOVER_WINDOW_MS = 10 * 60 * 1000;
+
 /** Default claim lease: 30 minutes, renewed by the holder's activity. */
 export const DEFAULT_TASK_CLAIM_LEASE_MS = 30 * 60 * 1000;
+
+/** Boolean inputs that select one claim lifecycle mode. */
+export interface ClaimModeFlags {
+  /** Renew only the caller's own lease. */
+  renew?: boolean;
+  /**
+   * Take over an expired lease or one left by an ended or orphaned session.
+   * @defaultValue false
+   */
+  takeOver?: boolean;
+  /** Take over even a live lease. */
+  forceClaim?: boolean;
+}
+
+/** Resolve the exact claim mode used by both authorization and dispatch. */
+export function resolveClaimMode(flags: ClaimModeFlags): Exclude<TaskClaimMode, 'release'> {
+  if (flags.renew === true) return 'renew';
+  if (flags.forceClaim === true) return 'force';
+  if (flags.takeOver === true) return 'take-over';
+  return 'acquire';
+}
 
 /**
  * Environment override for the lease length, in whole minutes. Values that
@@ -84,6 +122,8 @@ export interface TaskClaimColumns {
   claimedAt: string | null;
   /** `lease_expires_at`. */
   leaseExpiresAt: string | null;
+  /** `claim_epoch`. */
+  claimEpoch: number | null;
 }
 
 /**
@@ -103,6 +143,7 @@ export function claimFromColumns(row: TaskClaimColumns): TaskClaim | undefined {
     agentId: row.claimedByAgent,
     claimedAt: row.claimedAt ?? '',
     leaseExpiresAt: row.leaseExpiresAt ?? '',
+    epoch: row.claimEpoch ?? 0,
   };
 }
 
@@ -122,6 +163,7 @@ export function claimColumnsOf(claim: TaskClaim | undefined): TaskClaimColumns {
     claimedByAgent: claim?.agentId ?? null,
     claimedAt: claim?.claimedAt ?? null,
     leaseExpiresAt: claim?.leaseExpiresAt ?? null,
+    claimEpoch: claim?.epoch ?? 0,
   };
 }
 
@@ -186,7 +228,10 @@ export const LIVE_CLAIM_SQL = liveClaimSql((name) => name, '?');
  * @param now - SQL for the instant: `?` (bound) or a quoted literal.
  */
 function liveClaimSql(col: (name: string) => string, now: string): string {
-  return `(${col('claimed_by_session')} IS NOT NULL AND ${col('lease_expires_at')} > ${now})`;
+  // The explicit `IS NOT NULL` on the lease keeps the predicate two-valued: a
+  // claim with no recorded expiry is lapsed (isClaimExpired) and reads FALSE,
+  // never NULL, so `NOT(live)` matches it too (T14346).
+  return `(${col('claimed_by_session')} IS NOT NULL AND ${col('lease_expires_at')} IS NOT NULL AND ${col('lease_expires_at')} > ${now})`;
 }
 
 /** See {@link liveClaimSql}: the derived-status CASE over the same parts. */
@@ -214,11 +259,31 @@ export const DERIVED_STATUS_SQL = derivedStatusExpr((name) => name, '?');
  * ```
  */
 export function derivedStatusSqlParts(table: string): readonly [string, string] {
+  return splitAtNow(derivedStatusExpr, table);
+}
+
+/**
+ * {@link LIVE_CLAIM_SQL} with each column qualified by `table`, split at its
+ * one `now` placeholder (T14346), for a query builder's own bound parameter.
+ *
+ * @param table - Table name (or alias) the columns belong to.
+ * @returns The SQL before and after the `now` placeholder.
+ * @example
+ * ```ts
+ * const [before, after] = liveClaimSqlParts('tasks_tasks');
+ * ```
+ */
+export function liveClaimSqlParts(table: string): readonly [string, string] {
+  return splitAtNow(liveClaimSql, table);
+}
+
+/** Build `expr` over `table`'s columns and split it at its `now` placeholder. */
+function splitAtNow(
+  expr: (col: (name: string) => string, now: string) => string,
+  table: string,
+): readonly [string, string] {
   const marker = '\u0000now\u0000';
-  const [before = '', after = ''] = derivedStatusExpr(
-    (name) => `"${table}"."${name}"`,
-    marker,
-  ).split(marker);
+  const [before = '', after = ''] = expr((name) => `"${table}"."${name}"`, marker).split(marker);
   return [before, after];
 }
 
@@ -267,18 +332,21 @@ export function isClaimExpired(claim: TaskClaim, now: string): boolean {
 
 /**
  * Whether a claim write in `mode` by `sessionId` may replace the stored lease.
- * This is the JavaScript mirror of the SQL predicate; the chokepoint uses the
- * SQL form for the write and this form only to explain a refusal.
+ *
+ * @remarks
+ * The store checks this predicate to explain refusals and repeats it in SQL
+ * for the write. Both checks use the same session IDs from the transaction.
  *
  * @param stored - The lease on the row, or `undefined` when unclaimed.
  * @param mode - The claim mode.
  * @param sessionId - The caller's session (`null` when unbound).
  * @param now - ISO-8601 UTC instant for the expiry comparison.
  * @param allowedHolders - Sessions whose lease `acquire` / `take-over` may take
- *   even while live: the spawn hand-off source and the caller's spawn-edge
- *   parent and children (`tasks_sessions.parent_session_id`).
+ *   even while live. Includes spawn hand-offs, trusted spawn relatives
+ *   and, only for explicit takeover, a verified closed holder.
  * @param agentId - The caller's agent (T14269): within one session, a lease
  *   recorded for a different named agent is not the caller's own.
+ * @param expectedEpoch - Claim generation observed by the caller, when supplied.
  * @returns `true` when the write is allowed.
  * @example
  * ```ts
@@ -292,7 +360,10 @@ export function claimAllows(
   now: string,
   allowedHolders: readonly string[] = [],
   agentId: string | null = null,
+  expectedEpoch?: number,
 ): boolean {
+  // @sync-invariant task.claim.stale-epoch a mismatched expected generation is a stale writer
+  if (expectedEpoch !== undefined && (stored?.epoch ?? 0) !== expectedEpoch) return false;
   if (mode === 'force') return true;
   if (mode === 'renew' || mode === 'release') {
     return stored !== undefined && sessionId !== null && stored.sessionId === sessionId;
@@ -332,7 +403,30 @@ export function sameClaimAgent(
 }
 
 /**
+ * Test whether a holder's recorded state permits takeover before lease expiry.
+ *
+ * @remarks
+ * The session-end trigger normally releases claims. A restored claim can
+ * still point to a closed session, while a missing row leaves liveness unknown.
+ *
+ * @param status - Stored session status, or undefined if the row is missing.
+ * @returns True only for a closed session. Silence alone cannot prove death.
+ * @example
+ * ```ts
+ * isClosedClaimHolder('ended'); // true
+ * isClosedClaimHolder(undefined); // false
+ * ```
+ */
+export function isClosedClaimHolder(status: Session['status'] | undefined): boolean {
+  return status === 'ended' || status === 'orphaned';
+}
+
+/**
  * Build the `E_TASK_CLAIMED` refusal.
+ *
+ * @remarks
+ * A lease can still have time left when the session ends. Keep the actual
+ * expiry separate from eligibility for an audited takeover.
  *
  * @param taskId - The claimed task.
  * @param holder - The lease stored on the task.
@@ -342,8 +436,9 @@ export function sameClaimAgent(
  * @param renew - The caller asked to renew its own lease (`cleo claim --renew`,
  *   T14546): the refusal then says the claim is no longer the caller's and
  *   names a hand-off, not an override.
+ * @param session - Holder metadata read inside the claim transaction.
  * @returns A {@link CleoError} with `ExitCode.TASK_CLAIMED` (LAFS
- *   `E_TASK_CLAIMED`) and {@link TaskClaimedDetails} as `details`.
+ *   `E_TASK_CLAIMED`) and `TaskClaimedDetails` as `details`.
  * @example
  * ```ts
  * throw taskClaimedError('T1', holder, { sessionId: 'ses_b', agentId: null }, now);
@@ -354,18 +449,23 @@ export function taskClaimedError(
   holder: TaskClaim,
   requester: { sessionId: string | null; agentId: string | null },
   now: string,
-  verb = 'start',
+  verb = 'claim',
   renew = false,
+  session?: Pick<Session, 'name' | 'status'>,
 ): CleoError {
   const expired = isClaimExpired(holder, now);
-  const override = expired ? '--take-over' : '--force-claim';
+  const takeover = expired || isClosedClaimHolder(session?.status);
   const details: TaskClaimedDetails = {
     field: 'claimedBySession',
     taskId,
-    holder,
+    holder: {
+      ...holder,
+      sessionName: session?.name ?? null,
+      sessionStatus: session?.status ?? null,
+    },
     expired,
     requester,
-    override,
+    override: takeover ? '--take-over' : '--force-claim',
   };
   const who = holder.agentId
     ? `session ${holder.sessionId} (agent ${holder.agentId})`
@@ -386,9 +486,9 @@ export function taskClaimedError(
       },
     );
   }
-  const fix = expired
-    ? `The holder stopped renewing its lease. Take the task over explicitly (audited): cleo ${verb} ${taskId} --take-over`
-    : `Pick another task (cleo next), wait for the lease to expire at ${holder.leaseExpiresAt}, or override the live lease (audited): cleo ${verb} ${taskId} --force-claim`;
+  const fix = takeover
+    ? `${expired ? 'The lease expired' : 'The holder session is ' + session?.status}. Leads and orchestrators can run cleo claim ${taskId} --take-over (audited) and record why.`
+    : `Coordinate with the holder or wait until ${holder.leaseExpiresAt}. Only with an owner decision, run cleo ${verb} ${taskId} --force-claim (audited).`;
   return new CleoError(ExitCode.TASK_CLAIMED, `Task ${taskId} is claimed by ${who}; ${lease}.`, {
     fix,
     details: { ...details },

@@ -231,8 +231,13 @@ export function getNexusRegistryDbPath(capturedGlobalHome?: string): string {
  */
 export async function getNexusRegistryDb(capturedGlobalHome: string): Promise<NodeSQLiteDatabase> {
   const path = getNexusRegistryDbPath(capturedGlobalHome);
-  const binding = await bindGlobalDomainAtPath('nexus-registry', path, (native) =>
-    drizzle({ client: native }),
+  const binding = await bindGlobalDomainAtPath(
+    'nexus-registry',
+    path,
+    (native) => drizzle({ client: native }),
+    // This establish only wraps the handle, so it never needs the lease (T15633):
+    // every project command binds the registry to record its encounter.
+    () => true,
   );
   return binding.db;
 }
@@ -422,6 +427,43 @@ function objectExists(nativeDb: DatabaseSync, type: string, name: string): boole
 }
 
 /**
+ * Create or refresh a trigger: drop and re-create it only when it is missing
+ * or its stored SQL differs, so a steady open runs no DDL (T15073).
+ *
+ * @param nativeDb - The open connection.
+ * @param name - Trigger name.
+ * @param ddl - Its `CREATE TRIGGER` statement.
+ */
+function ensureTrigger(nativeDb: DatabaseSync, name: string, ddl: string): void {
+  const norm = (sql: string) => sql.replace(/\s+/g, ' ').trim();
+  const row = nativeDb
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+    .get(name) as { sql: string | null } | undefined;
+  if (row?.sql && norm(row.sql) === norm(ddl)) return;
+  nativeDb.exec(`DROP TRIGGER IF EXISTS ${name}`);
+  nativeDb.exec(ddl);
+}
+
+/**
+ * Whether every `nexus_nodes` row is already in the FTS5 index (T15476): all three
+ * sync triggers were in place when the store opened, and the row counts agree. The
+ * count reads the `_docsize` shadow table, which holds one row per indexed row.
+ */
+function isNexusFtsInSync(nativeDb: DatabaseSync): boolean {
+  const synced = ['nexus_nodes_fts_ai', 'nexus_nodes_fts_ad', 'nexus_nodes_fts_au'].every((name) =>
+    objectExists(nativeDb, 'trigger', name),
+  );
+  if (!synced || !objectExists(nativeDb, 'table', 'nexus_symbols_fts_docsize')) return false;
+  const row = nativeDb
+    .prepare(
+      `SELECT (SELECT COUNT(*) FROM main.nexus_nodes) =
+              (SELECT COUNT(*) FROM main.nexus_symbols_fts_docsize) AS same`,
+    )
+    .get();
+  return row?.['same'] === 1;
+}
+
+/**
  * Idempotent FTS5 setup for nexus_symbols_fts (T1839).
  *
  * Creates the FTS5 virtual table indexed on label + file_path, installs the
@@ -439,6 +481,8 @@ function objectExists(nativeDb: DatabaseSync, type: string, name: string): boole
 function ensureNexusFts5(nativeDb: DatabaseSync): void {
   // Only run if nexus_nodes exists (it is populated before FTS5 is useful).
   if (!tableExists(nativeDb, 'nexus_nodes')) return;
+  // Read before the triggers below are (re)created.
+  const inSync = isNexusFtsInSync(nativeDb);
 
   // 1. FTS5 virtual table — skip if already present.
   if (!objectExists(nativeDb, 'table', 'nexus_symbols_fts')) {
@@ -453,33 +497,41 @@ function ensureNexusFts5(nativeDb: DatabaseSync): void {
   }
 
   // 2. INSERT trigger.
-  nativeDb.exec(`DROP TRIGGER IF EXISTS nexus_nodes_fts_ai`);
-  nativeDb.exec(`
+  ensureTrigger(
+    nativeDb,
+    'nexus_nodes_fts_ai',
+    `
     CREATE TRIGGER nexus_nodes_fts_ai
     AFTER INSERT ON nexus_nodes
     BEGIN
       INSERT INTO nexus_symbols_fts(rowid, node_id, label, file_path)
       VALUES (new.rowid, new.id, new.label, new.file_path);
     END
-  `);
+  `,
+  );
 
   // 3. DELETE trigger.
   // Note: node:sqlite does not support the FTS5 content-table delete syntax
   // `INSERT INTO fts(fts, rowid, ...) VALUES ('delete', ...)`.
   // Instead, a plain `DELETE FROM nexus_symbols_fts WHERE rowid = old.rowid`
   // removes the row from the FTS5 index reliably across all supported SQLite versions.
-  nativeDb.exec(`DROP TRIGGER IF EXISTS nexus_nodes_fts_ad`);
-  nativeDb.exec(`
+  ensureTrigger(
+    nativeDb,
+    'nexus_nodes_fts_ad',
+    `
     CREATE TRIGGER nexus_nodes_fts_ad
     AFTER DELETE ON nexus_nodes
     BEGIN
       DELETE FROM nexus_symbols_fts WHERE rowid = old.rowid;
     END
-  `);
+  `,
+  );
 
   // 4. UPDATE trigger — delete old entry then insert new one.
-  nativeDb.exec(`DROP TRIGGER IF EXISTS nexus_nodes_fts_au`);
-  nativeDb.exec(`
+  ensureTrigger(
+    nativeDb,
+    'nexus_nodes_fts_au',
+    `
     CREATE TRIGGER nexus_nodes_fts_au
     AFTER UPDATE ON nexus_nodes
     BEGIN
@@ -487,10 +539,13 @@ function ensureNexusFts5(nativeDb: DatabaseSync): void {
       INSERT INTO nexus_symbols_fts(rowid, node_id, label, file_path)
       VALUES (new.rowid, new.id, new.label, new.file_path);
     END
-  `);
+  `,
+  );
 
   // 5. Backfill existing nexus_nodes rows not yet in the FTS5 table.
-  // The NOT IN guard makes this idempotent across repeated calls.
+  // The NOT IN guard makes this idempotent across repeated calls. It scans both
+  // tables (~180 ms on a large graph), so an index already in sync skips it.
+  if (inSync) return;
   nativeDb.exec(`
     INSERT INTO nexus_symbols_fts(rowid, node_id, label, file_path)
     SELECT rowid, id, label, file_path
@@ -527,20 +582,27 @@ function ensureNexusRelationWeights(nativeDb: DatabaseSync): void {
   // Only meaningful once the parent graph table exists.
   if (!tableExists(nativeDb, 'nexus_relations')) return;
 
-  nativeDb.exec(`
-    CREATE TABLE IF NOT EXISTS nexus_relation_weights (
-      relation_id       TEXT PRIMARY KEY NOT NULL,
-      weight            REAL DEFAULT 0.0 NOT NULL,
-      last_accessed_at  TEXT,
-      co_accessed_count INTEGER DEFAULT 0 NOT NULL
-    )
-  `);
-  nativeDb.exec(
-    `CREATE INDEX IF NOT EXISTS idx_nexus_relation_weights_last_accessed ON nexus_relation_weights (last_accessed_at)`,
-  );
-  nativeDb.exec(
-    `CREATE INDEX IF NOT EXISTS idx_nexus_relation_weights_weight ON nexus_relation_weights (weight)`,
-  );
+  // Each create is skipped once its object exists, so a steady open runs no DDL (T15073).
+  if (!tableExists(nativeDb, 'nexus_relation_weights')) {
+    nativeDb.exec(`
+      CREATE TABLE IF NOT EXISTS nexus_relation_weights (
+        relation_id       TEXT PRIMARY KEY NOT NULL,
+        weight            REAL DEFAULT 0.0 NOT NULL,
+        last_accessed_at  TEXT,
+        co_accessed_count INTEGER DEFAULT 0 NOT NULL
+      )
+    `);
+  }
+  if (!objectExists(nativeDb, 'index', 'idx_nexus_relation_weights_last_accessed')) {
+    nativeDb.exec(
+      `CREATE INDEX IF NOT EXISTS idx_nexus_relation_weights_last_accessed ON nexus_relation_weights (last_accessed_at)`,
+    );
+  }
+  if (!objectExists(nativeDb, 'index', 'idx_nexus_relation_weights_weight')) {
+    nativeDb.exec(
+      `CREATE INDEX IF NOT EXISTS idx_nexus_relation_weights_weight ON nexus_relation_weights (weight)`,
+    );
+  }
 
   // Detect the inline plasticity columns the consolidated T11363 `nexus_relations`
   // still carries. When absent, the partition is already complete — nothing to do.

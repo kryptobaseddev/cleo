@@ -529,8 +529,9 @@ async function runPostUpdateDiagnostics(opts?: {
     // memory-bridge.md, and other scaffold items are up to date.
     if (!opts?.skipUpgrade) {
       const result = await runUpgrade({ autoMigrate: false, cantParses });
+      const hasActionErrors = result.actions.some((action) => action.status === 'error');
 
-      if (result.applied > 0 || result.errors.length > 0) {
+      if (result.applied > 0 || result.errors.length > 0 || !result.success || hasActionErrors) {
         // Show structured output of each action taken
         if (result.actions.length > 0) {
           humanInfo('Post-update maintenance:');
@@ -562,6 +563,11 @@ async function runPostUpdateDiagnostics(opts?: {
               : 'Post-update maintenance had errors.',
           },
         );
+        if (!result.success) {
+          humanWarn(
+            '\n⚠ Some post-update maintenance steps failed. Run `cleo upgrade --diagnose`.\n',
+          );
+        }
       } else {
         cliOutput(
           {

@@ -14,12 +14,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkGoalRuntime } from '../../system/health.js';
 import {
@@ -61,6 +63,22 @@ afterEach(() => {
 });
 
 describe('cleo doctor goal_runtime check', () => {
+  it('explains how to provision signing when an orchestrator cannot close a goal', async () => {
+    bin(
+      'cleo-goal',
+      'case "$1" in --version) echo "cleo-goal 0.5.0";; *) echo \'{"schemaVersion":1,"goal":null,"status":"none"}\';; esac',
+    );
+    vi.stubEnv('PATH', dir);
+    vi.stubEnv('CLEO_HOME', dir);
+    vi.stubEnv('CLEO_AGENT_ROLE', 'orchestrator');
+    vi.stubEnv('CLEO_SIGNING_BROKER_SOCKET', undefined);
+    expect(await checkGoalRuntime(dir)).toMatchObject({
+      status: 'warning',
+      message: expect.stringContaining('signing broker'),
+      fix: expect.stringMatching(/cleo orchestrate lead .*CLEO_SIGNING_BROKER_SOCKET/),
+    });
+  });
+
   it('bare doctor never spawns npm; --check-updates does', async () => {
     bin('npm', `: > "${dir}/npm-ran"; echo 0.6.0`);
     bin(
@@ -112,18 +130,44 @@ describe('cleo doctor goal_runtime check', () => {
 });
 
 describe('cleo-goal status --json', () => {
-  it('reads a no-goal status and refuses an unknown schemaVersion', () => {
+  it('reads a no-goal status and refuses an unknown schemaVersion', async () => {
     bin('cleo-goal', 'echo \'{"schemaVersion":1,"goal":null,"runId":null,"status":"none"}\'');
-    expect(readGoalStatus(dir, { PATH: dir })).toMatchObject({
+    expect(await readGoalStatus(dir, { PATH: dir })).toMatchObject({
       success: true,
       data: { status: 'none' },
     });
     bin('cleo-goal', 'echo \'{"schemaVersion":2,"goal":null}\'');
-    const refused = readGoalStatus(dir, { PATH: dir });
+    const refused = await readGoalStatus(dir, { PATH: dir });
     expect(refused.success ? null : refused.error.code).toBe('E_GOAL_RUNTIME_SCHEMA');
+    expect(refused.success ? '' : refused.error.fix).not.toContain('@latest');
   });
 
-  it('passes an unjudged criterion through with null by and detail (T13870)', () => {
+  it('T15665: preserves the last criterion of a complete large spawned status', async () => {
+    const criteria = Array.from({ length: 117 }, (_, i) => ({
+      id: `C${i + 1}`,
+      statement: 'retain '.repeat(90),
+    }));
+    const body = JSON.stringify({ schemaVersion: 1, goal: 'large', status: 'running', criteria });
+    expect(Buffer.byteLength(body)).toBeGreaterThan(71_000);
+    bin('cleo-goal', `printf '%s' '${body}'`);
+    const result = await readGoalStatus(dir, { PATH: dir });
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.data.criteria).toEqual(criteria);
+  });
+
+  it('T15665: diagnoses an incomplete 64 KiB reply without prescribing a global upgrade', async () => {
+    const prefix = '{"schemaVersion":1,"goal":"large","criteria":["'.padEnd(65_536, 'x');
+    bin('cleo-goal', `printf '%s' '${prefix}'`);
+    const result = await readGoalStatus(dir, { PATH: dir });
+    if (result.success) throw new Error('Expected a truncated status to fail');
+    expect(result.error.code).toBe('E_GOAL_RUNTIME_FAILED');
+    expect(result.error.message).toContain('65536 bytes');
+    expect(result.error.message).not.toContain('xxxx');
+    expect(result.error.fix).toContain('--version');
+    expect(result.error.fix).not.toContain('@latest');
+  });
+
+  it('passes an unjudged criterion through with null by and detail (T13870)', async () => {
     const live = {
       schemaVersion: 1,
       goal: 'g',
@@ -141,7 +185,7 @@ describe('cleo-goal status --json', () => {
       ],
     };
     bin('cleo-goal', `echo '${JSON.stringify(live)}'`);
-    const read = readGoalStatus(dir, { PATH: dir });
+    const read = await readGoalStatus(dir, { PATH: dir });
     expect(read.success && read.data.criteria[0]).toEqual(live.criteria[0]);
   });
 
@@ -197,9 +241,11 @@ describe('cleo goal install --harness', () => {
   });
 
   it.each([
-    ['claude', '.claude/settings.local.json'],
-    ['codex', '.codex/hooks.json'],
-  ])('%s: installs only the project Stop dispatcher, nothing user-global', async (harness, file) => {
+    ['claude', 'project', '.claude/settings.local.json'],
+    ['antigravity', 'project', '.agents/hooks.json'],
+    // Codex's hooks are user-global, trusted once per machine (T14999).
+    ['codex', 'home', '.codex/hooks.json'],
+  ] as const)('%s: installs only the Stop dispatcher, in its %s config', async (harness, where, file) => {
     const home = join(dir, 'home');
     const project = join(dir, 'project');
     mkdirSync(home);
@@ -211,22 +257,106 @@ describe('cleo goal install --harness', () => {
     bin('cleo-goal', 'exit 0');
     const result = await installGoalForHarness(project, harness, { PATH: dir });
     expect(result.success && result.data.delivery?.status).toBe('installed');
-    const config = readFileSync(join(project, file), 'utf-8');
+    const config = readFileSync(join(where === 'home' ? home : project, file), 'utf-8');
     expect(config).toContain('cleo hook stop');
     expect(config).not.toContain('PreToolUse');
-    for (const global of ['.claude', '.codex', '.config']) {
+    const others = ['.claude', '.codex', '.config'].filter((global) => !file.startsWith(global));
+    for (const global of where === 'home' ? others : [...others, file.split('/')[0] ?? '']) {
       expect(existsSync(join(home, global))).toBe(false);
     }
   });
 
-  it('fails with the install command when the bin is missing', async () => {
-    const result = await installGoalForHarness(dir, 'opencode', { PATH: dir });
-    expect(result.success ? null : result.error.code).toBe('E_GOAL_RUNTIME_MISSING');
-    expect(result.success ? null : result.error.fix).toBe('npm i -g @cleocode/goal@latest');
+  it('merges the flat Antigravity Stop once and leaves malformed or redirected config alone', async () => {
+    bin('cleo-goal', 'exit 0');
+    const install = () => installGoalForHarness(dir, 'antigravity', { PATH: dir });
+    const config = join(dir, '.agents', 'hooks.json');
+    mkdirSync(join(dir, '.agents'));
+    const user = { type: 'command', command: 'echo ok' };
+    writeFileSync(config, JSON.stringify({ hooks: { Stop: [user] }, custom: 1 }));
+    expect(await install()).toMatchObject({
+      data: { delivery: { provider: 'antigravity', status: 'installed', target: config } },
+    });
+    expect(await install()).toMatchObject({ data: { delivery: { status: 'unchanged' } } });
+    expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({
+      custom: 1,
+      hooks: {
+        Stop: [
+          user,
+          { type: 'command', command: 'cleo hook stop --provider antigravity', timeout: 120 },
+        ],
+      },
+    });
+    for (const bad of ['{', '{"hooks":{"Stop":{}}}']) {
+      writeFileSync(config, bad);
+      expect(await install()).toMatchObject({ error: { code: 'E_GOAL_INSTALL_FAILED' } });
+      expect(readFileSync(config, 'utf8')).toBe(bad);
+    }
+    const elsewhere = join(dir, 'elsewhere');
+    mkdirSync(elsewhere);
+    rmSync(config);
+    symlinkSync(join(elsewhere, 'hooks.json'), config);
+    expect(await install()).toMatchObject({ error: { code: 'E_GOAL_INSTALL_FAILED' } });
+    rmSync(dirname(config), { recursive: true });
+    symlinkSync(elsewhere, dirname(config), 'dir');
+    expect(await install()).toMatchObject({ error: { code: 'E_GOAL_INSTALL_FAILED' } });
+    expect(readdirSync(elsewhere)).toEqual([]);
   });
 
-  it('hermes and kimi name the pilot task', async () => {
-    const result = await installGoalForHarness(dir, 'kimi', { PATH: dir });
+  it('diagnoses a missing bin without assuming a global install is needed', async () => {
+    const result = await installGoalForHarness(dir, 'opencode', { PATH: dir });
+    expect(result.success ? null : result.error.code).toBe('E_GOAL_RUNTIME_MISSING');
+    if (result.success) throw new Error('Expected a missing runtime');
+    expect(result.error.fix).toContain('PATH');
+    expect(result.error.fix).not.toContain('@latest');
+  });
+
+  it('kimi installs only Stop in a project home and returns the launch command', async () => {
+    const home = join(dir, 'home');
+    const project = join(dir, 'project');
+    mkdirSync(home);
+    mkdirSync(project);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('KIMI_CODE_HOME', join(home, 'custom'));
+    bin('cleo-goal', 'exit 0');
+    const install = () => installGoalForHarness(project, 'kimi', { PATH: dir });
+    const target = join(project, '.cleo-kimi', 'config.toml');
+    expect(await install()).toMatchObject({
+      success: true,
+      data: {
+        harness: 'kimi',
+        delivery: { provider: 'kimi', status: 'installed', target },
+        launch: `env KIMI_CODE_HOME=${project}/.cleo-kimi kimi`,
+      },
+    });
+    expect(readFileSync(target, 'utf8')).toBe(
+      '[[hooks]]\nevent = "Stop"\ncommand = "cleo hook stop --provider kimi"\ntimeout = 120\n',
+    );
+    expect(await install()).toMatchObject({ data: { delivery: { status: 'unchanged' } } });
+    expect(readFileSync(join(project, '.cleo-kimi', '.gitignore'), 'utf8')).toBe('*\n');
+    writeFileSync(target, 'custom = true\n');
+    expect(await install()).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_INSTALL_FAILED' },
+    });
+    expect(readFileSync(target, 'utf8')).toBe('custom = true\n');
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it('kimi refuses a redirected home without touching global config', async () => {
+    const home = join(dir, 'home');
+    mkdirSync(home);
+    vi.stubEnv('HOME', home);
+    bin('cleo-goal', 'exit 0');
+    symlinkSync(home, join(dir, '.cleo-kimi'), 'dir');
+    expect(await installGoalForHarness(dir, 'kimi', { PATH: dir })).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_INSTALL_FAILED' },
+    });
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it('hermes names the pilot task', async () => {
+    const result = await installGoalForHarness(dir, 'hermes', { PATH: dir });
     expect(result.success ? null : result.error.code).toBe('E_NOT_IMPLEMENTED');
     expect(result.success ? null : result.error.message).toContain('T13822');
   });

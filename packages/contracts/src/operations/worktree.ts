@@ -693,6 +693,12 @@ export interface DisposeWorktreeOptions {
    */
   defaultBranch?: string;
   /**
+   * Only a remote-tracking ref preserves a commit; a local default branch does not (T14776).
+   * Default: on when the project has an `origin` remote, so work merged only into a never-pushed
+   * local main is kept. A project with no remote keeps the local-integration rule.
+   */
+  requirePushed?: boolean;
+  /**
    * Ignored build output (the built-in output directories and the project's
    * declared `build.outputPaths`, T14627) counts as redundant. The commit proof
    * still applies, so the source that rebuilds it is always preserved.
@@ -728,6 +734,44 @@ export interface DisposeWorktreeOptions {
    * with `dryRun`; any other disposal scans afresh.
    */
   dependentsScan?: WorktreeDependentsScan;
+  /**
+   * The git reads of this checkout's content and commit proofs, made ahead by
+   * a listing that runs them concurrently (T15084). Used only with `dryRun`;
+   * any other disposal reads git afresh.
+   */
+  proofReads?: WorktreeProofReads;
+}
+
+/**
+ * One row of the binding-only worktree read (`cleo worktree list --bindings`,
+ * T15084): which task a checkout belongs to, with no disposal proof, task
+ * store or git history behind it. The same three values {@link WorktreeInfo}
+ * reports for that checkout.
+ *
+ * @task T15084
+ */
+export type WorktreeBinding = Pick<WorktreeInfo, 'path' | 'branch' | 'taskId'>;
+
+/**
+ * The git reads a disposal proof makes for one checkout, read ahead by
+ * `readWorktreeProofReads` so a listing can run them concurrently (T15084).
+ * The proof itself is unchanged: it judges these answers exactly as it judges
+ * its own git calls.
+ *
+ * @task T15084
+ */
+export interface WorktreeProofReads {
+  /** `git status --porcelain -z -uall --ignored=matching` stdout, or `null` when git failed. */
+  status: string | null;
+  /** Whether the checkout's `.pnpm-store` is a real pnpm store directory and nothing else (T14552). */
+  pnpmStore: boolean;
+  /** The commit proof's answer: why the commits are not preserved, or `null` when they are. */
+  unpreservedCommits: string | null;
+  /**
+   * The commit-proof options these reads were made with. A disposal whose own
+   * `defaultBranch` or `requirePushed` differs reads the commits itself.
+   */
+  commitProof: { defaultBranch?: string; requirePushed?: boolean };
 }
 
 /**
@@ -1059,7 +1103,11 @@ export type WorktreeLifecycleAction =
   | 'complete-conflict'
   | 'adopt'
   | 'lock-release'
-  | 'lock-reclaim';
+  | 'lock-reclaim'
+  /** T14776: `--abandon-local` let unclaim or complete leave unsaved work behind. */
+  | 'abandon-local'
+  /** T14776: a retired worker's lock was kept because its worktree holds unsaved work. */
+  | 'lock-kept-unsaved';
 
 /**
  * One append-only entry written to `.cleo/audit/worktree-lifecycle.jsonl` by
@@ -1390,6 +1438,15 @@ export interface MergedCleanupOpts {
   dryRun?: boolean;
   /** Also delete merged task branches on `origin`. Default `true`. */
   remote?: boolean;
+  /**
+   * Before removing a merged worktree, commit its uncommitted work and push
+   * every commit on no remote to rescue/<lane>/<task>; a failed push keeps
+   * it. A rescued (or squash-merged, fully pushed) worktree then counts as
+   * merged. Default false (T14803).
+   */
+  rescue?: boolean;
+  /** Lane name in rescue branches; defaults to the project folder name (T14803). */
+  lane?: string;
 }
 
 /**
@@ -1435,4 +1492,6 @@ export interface MergedCleanupResult {
   bytesReclaimed: number;
   /** Why nothing was considered (the fetch failed, no base branch); absent when it ran. */
   skippedReason?: string;
+  /** Unsaved work pushed to a rescue branch before removal (T14803). */
+  rescued?: { taskId: string; worktreePath: string; branch: string; note?: string }[];
 }

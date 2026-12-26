@@ -28,12 +28,14 @@ import type { NexusFreshnessAssessment, NexusPermissionLevel } from '@cleocode/c
 import { getLogger } from '@cleocode/core/logger';
 import {
   answerFreshness,
+  answerFromNexusIndex,
   discloseNexusFreshness,
   judgeSymbolFiles,
+  type NexusIndexAnswer,
   type NexusStaleRefusal,
   querySymbolFiles,
   readNexusStalePolicy,
-  staleIndexRefusal,
+  startBackgroundNexusRefresh,
   withNexusFreshnessMeta,
 } from '@cleocode/core/nexus/freshness';
 import { resolveNexusQueryProjectId } from '@cleocode/core/nexus/registry.js';
@@ -987,16 +989,14 @@ function withFreshness(
   };
 }
 
-/** The answer found no target: a not-found error, or a lookup with zero matches. */
-function targetMissing(response: DispatchResponse): boolean {
+/** Impact identifies misses with a null target. Other lookups return a match count. */
+function targetMissing(response: DispatchResponse, operation: string): boolean {
   if (!response.success) return response.error?.code === 'E_NOT_FOUND';
   const data = response.data;
-  return (
-    !!data &&
-    typeof data === 'object' &&
-    !Array.isArray(data) &&
-    (data as Record<string, unknown>)['matchCount'] === 0
-  );
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  return operation === 'impact'
+    ? 'targetNodeId' in data && data.targetNodeId === null
+    : 'matchCount' in data && data.matchCount === 0;
 }
 
 /** A graph answer refused because the index is too stale to answer from (T14008). */
@@ -1021,6 +1021,40 @@ function staleRefusalResponse(
       message: refusal.message,
       fix: refusal.fix,
       details: { ...refusal.details },
+    },
+  };
+}
+
+/**
+ * A target still missing from a stale index after the refresh attempt
+ * (T14868): a retryable not-found that names the stale index and the
+ * background refresh, never `E_NEXUS_INDEX_STALE`.
+ */
+function staleNotFoundResponse(
+  operation: string,
+  outcome: Extract<NexusIndexAnswer<DispatchResponse>, { kind: 'missing' }>,
+  startTime: number,
+): DispatchResponse {
+  const { notFound } = outcome;
+  discloseNexusFreshness(`nexus ${operation}`, outcome.assessment.freshness);
+  const missing = errorResult(
+    'query',
+    'nexus',
+    operation,
+    notFound.code,
+    notFound.message,
+    startTime,
+  );
+  return {
+    ...missing,
+    error: {
+      // @sync-invariant none:local-only a read that found no target; nothing is written
+      code: notFound.code,
+      message: notFound.message,
+      fix: notFound.fix,
+      // T14867: the envelope's retryable and the details copy must agree.
+      retryable: notFound.retryable,
+      details: { ...notFound.details, retryable: notFound.retryable },
     },
   };
 }
@@ -1051,28 +1085,46 @@ export class NexusHandler implements DomainHandler {
     // T12316: every answer from the published graph says how current it is.
     if (answersFromGraph(operation)) {
       const graphRoot = getProjectRoot();
-      const assessment = await assessNexusFreshnessForQuery(graphRoot, {
-        refresh: params?.['noRefresh'] !== true,
-      });
-      // T14008: an index too far behind the base branch answers nothing.
-      // (Distinct local names: gate 38 resolves identifiers by name file-wide.)
-      const stalePolicy = await readNexusStalePolicy(graphRoot, {
-        allowStale: params?.['allowStale'] === true,
-      });
-      const tooStale = staleIndexRefusal(assessment.freshness, stalePolicy, {
-        projectRoot: graphRoot,
-      });
-      if (tooStale) return staleRefusalResponse(operation, tooStale, startTime);
-      const graphAnswer = await this.answer(operation, params, startTime);
-      // A symbol missing from a stale index may exist in code it never saw.
-      if (targetMissing(graphAnswer)) {
-        const missingFromStale = staleIndexRefusal(assessment.freshness, stalePolicy, {
-          projectRoot: graphRoot,
-          targetMissing: true,
-        });
-        if (missingFromStale) return staleRefusalResponse(operation, missingFromStale, startTime);
+      // Resolve once before a refresh can run. Both attempts must use the
+      // canonical project, including when the request supplied a legacy alias.
+      if (operation === 'impact') {
+        const requested = params?.projectId;
+        if (requested !== undefined && typeof requested !== 'string') {
+          return errorResult(
+            'query',
+            'nexus',
+            operation,
+            // @sync-invariant none:input-shape a malformed project selector is rejected before a graph read
+            'E_INVALID_INPUT',
+            'projectId must be a string',
+            startTime,
+          );
+        }
+        try {
+          const projectId = await resolveNexusQueryProjectId(graphRoot, requested);
+          params = { ...params, projectId };
+        } catch (error) {
+          return handleErrorResult('query', 'nexus', operation, error, startTime);
+        }
       }
-      return withFreshness(graphAnswer, operation, assessment);
+      // T14868: a stale index is refreshed (inline, else in the background)
+      // and answered with a warning; only `requireFresh` refuses (T14008).
+      const outcome = await answerFromNexusIndex<DispatchResponse>({
+        projectRoot: graphRoot,
+        policy: await readNexusStalePolicy(graphRoot, {
+          allowStale: params?.['allowStale'] === true,
+        }),
+        refresh: params?.['noRefresh'] !== true,
+        requireFresh: params?.['requireFresh'] === true,
+        query: () => this.answer(operation, params, startTime),
+        isMissing: (response) => targetMissing(response, operation),
+        assess: assessNexusFreshnessForQuery,
+        startBackground: startBackgroundNexusRefresh,
+      });
+      if (outcome.kind === 'refused')
+        return staleRefusalResponse(operation, outcome.refusal, startTime);
+      if (outcome.kind === 'missing') return staleNotFoundResponse(operation, outcome, startTime);
+      return withFreshness(outcome.answer, operation, outcome.assessment);
     }
     return this.answer(operation, params, startTime);
   }
@@ -1478,6 +1530,7 @@ async function handleImpact(
     projectId,
     why: params.why === true,
     depth,
+    coverageDetail: params.coverageDetail === true,
   });
   return wrapResult(result, 'query', 'nexus', operation, startTime);
 }

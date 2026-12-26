@@ -38,7 +38,7 @@ export interface ReviewPacket {
   diff: string;
   /** Changed paths left out of `diff` because they carry the author's own account (changesets). */
   withheldPaths: string[];
-  /** sha256 of the head, the criteria and the diff: a verdict names it to prove what was reviewed. */
+  /** sha256 of the head, the merge base, the criteria and the diff: a verdict names it to prove what was reviewed. */
   packetSha256: string;
 }
 
@@ -48,6 +48,37 @@ export interface ReviewAuthors {
   sessionIds: string[];
   /** Agent ids (`CLEO_AGENT_ID`, spawn handles). */
   agentIds: string[];
+  /**
+   * Set when no claim or commit trailer named an author and the identities
+   * above were presumed instead (T14850): the task's `assignee` (`assignee`),
+   * else the session and agent that filed it (`filer`). Absent for a proven author.
+   */
+  fallback?: 'assignee' | 'filer';
+}
+
+/**
+ * A durable review record (T14925): a reviewer's overall verdict on a task, or on one PR of a task,
+ * for one head, with the review it wrote stored as a blob attachment on the task. Recorded by
+ * `cleo review add` so a subagent reviewer's verdict never lives only in a temp file. It is listed
+ * by `cleo review check` and never counts toward a merge: a counted verdict needs `cleo review verdict`.
+ */
+export interface ReviewRecord {
+  /** Record id (uuid). */
+  id: string;
+  /** The task. */
+  taskId: string;
+  /** The PR, when the record is about one PR of the task. */
+  prNumber?: number;
+  /** The commit the reviewer judged. */
+  headSha: string;
+  /** The reviewer's overall verdict. */
+  verdict: 'met' | 'unmet';
+  /** The review file: the path it was read from, and the stored blob attachment holding its bytes. */
+  file: { path: string; sha256: string; size: number; attachmentId: string };
+  /** Who recorded it (the bound CLEO session and its agent). */
+  reviewer: { sessionId: string; agentId: string | null };
+  /** ISO-8601 time it was recorded. */
+  createdAt: string;
 }
 
 /** One reviewer's verdict on one criterion of one task, for one PR head. */
@@ -93,6 +124,30 @@ export interface ReviewVerdict {
   shadow?: true;
   /** ISO-8601 time it was recorded. */
   createdAt: string;
+  /**
+   * Set only on a verdict the check read, never on one stored (T14908): the PR's net diff on the
+   * head being judged equals the diff this verdict reviewed on `carriedFrom.headSha`, so the verdict
+   * carries forward and `headSha` above reads as the head being judged. The stored row still names
+   * the head the reviewer judged.
+   */
+  carriedFrom?: { headSha: string; patchId: string; contentSha256: string };
+}
+
+/**
+ * One verdict that counts on a newer head because the PR's net diff did not change (T14908):
+ * the original head, the head it now counts on and the diff's patch-id.
+ */
+export interface ReviewCarry {
+  /** The criterion alias. */
+  ac: string;
+  /** The stored verdict that carries forward. */
+  verdictId: string;
+  /** The head the reviewer judged. */
+  fromHeadSha: string;
+  /** The head the verdict now counts on. */
+  toHeadSha: string;
+  /** The `git patch-id --stable` of the net diff, equal on both heads. */
+  patchId: string;
 }
 
 /** Why one criterion has no usable verdict on a head. */
@@ -131,6 +186,8 @@ export interface ReviewJudgement {
   met: string[];
   /** Criteria without a `met` verdict on `headSha`, each with why. */
   gaps: ReviewGap[];
+  /** Verdicts judged on `headSha` that were recorded on an older head with the same net diff (T14908). */
+  carried?: ReviewCarry[];
 }
 
 /**
@@ -216,6 +273,11 @@ export interface ReviewDispatchDecision {
   reason: string;
   /** The route, once the diff was read. */
   routing?: ReviewRouting;
+  /**
+   * Verdicts that count on this head because they were recorded on an older head with the same net
+   * diff (T14908): original head, new head and patch-id. Those criteria are not dispatched again.
+   */
+  carried?: ReviewCarry[];
   /** The dispatches recorded (or, on a dry run, that would be), one per task. */
   dispatches?: ReviewDispatch[];
   /** The brief to hand the reviewer agent, for `dispatch`. */
@@ -263,3 +325,73 @@ export interface ReviewDispatchResult {
  * config.json, and a plain config write of it is refused.
  */
 export const REVIEW_WORKERS_COUNTED_KEY = 'review.workers.counted';
+
+/**
+ * The CI state of a linked PR head (T14922): `failure` when a check's deciding run failed,
+ * `pending` when a check has not finished, `success` when every check passed, `none` when the
+ * head has no checks.
+ */
+export type LinkedPrCiState = 'success' | 'failure' | 'pending' | 'none';
+
+/**
+ * One stored snapshot of a PR linked to a task (T14922): an audit row (`pr.link`) appended when
+ * the PR is linked and whenever a refresh from `gh` sees its head, state or CI change.
+ */
+export interface TaskPrLink {
+  /** Row id (uuid). */
+  id: string;
+  /** The task. */
+  taskId: string;
+  /** The PR. */
+  prNumber: number;
+  /** The PR head (`headRefOid`) when read, or null when gh did not report one. */
+  headSha: string | null;
+  /** The PR state gh reported. */
+  state: 'OPEN' | 'CLOSED' | 'MERGED';
+  /** The CI state of `headSha`. */
+  ciState: LinkedPrCiState;
+  /** `link` names the PR; `refresh` records a change a later read from gh saw. */
+  source: 'link' | 'refresh';
+  /** Who recorded it (agent id, else session id, else `unknown`). */
+  by: string;
+  /** ISO-8601 time it was read from gh. */
+  recordedAt: string;
+}
+
+/** A review verdict as a linked PR shows it (T14922). */
+export interface LinkedPrVerdict {
+  /** Verdict id. */
+  id: string;
+  /** The criterion alias. */
+  ac: string;
+  /** The verdict. */
+  verdict: 'met' | 'unmet';
+  /** Who reviewed. */
+  reviewer: { sessionId: string; agentId: string | null };
+  /** The PR head the verdict was recorded on. */
+  headSha: string;
+  /** True when `headSha` is not the PR's current head: the verdict judged code the PR no longer holds. */
+  stale: boolean;
+  /** ISO-8601 time it was recorded. */
+  createdAt: string;
+}
+
+/** A PR linked to a task, as last read from gh, with its review verdicts (T14922). */
+export interface LinkedPr {
+  /** The task. */
+  taskId: string;
+  /** The PR. */
+  prNumber: number;
+  /** The PR head at the last read. */
+  headSha: string | null;
+  /** The PR state at the last read. */
+  state: 'OPEN' | 'CLOSED' | 'MERGED';
+  /** The CI state of `headSha` at the last read. */
+  ciState: LinkedPrCiState;
+  /** When the PR was last read from gh (ISO-8601). */
+  refreshedAt: string;
+  /** The task's counted review verdicts on this PR, oldest first, each bound to its head. */
+  verdicts: LinkedPrVerdict[];
+  /** How many of `verdicts` were recorded on a head other than `headSha`. */
+  staleVerdictCount: number;
+}

@@ -309,9 +309,21 @@ describe('pushStream (S4-2)', () => {
     db.prepare(
       "INSERT INTO _sync_meta (key, value, updated_at) VALUES ('genesis_pending:' || ?, '0', 'x')",
     ).run(STREAM);
-    expect((await pushStream(db, opts(replica, server))).refused).toMatch(/not stored yet/);
+    expect((await pushStream(db, opts(replica, server))).refused).toMatch(
+      /not stored yet: run `cleo sync enable push` again$/,
+    );
+    // T15146: the global stream's refusals name the command for the global store.
+    const global = opts(replica, server, { scope: 'global' as const });
+    expect((await pushStream(db, global)).refused).toMatch(
+      /not stored yet: run `cleo sync enable push --scope global` again$/,
+    );
     db.prepare("DELETE FROM _sync_meta WHERE key LIKE 'genesis_%'").run();
-    expect((await pushStream(db, opts(replica, server))).refused).toMatch(/no genesis cut/);
+    expect((await pushStream(db, opts(replica, server))).refused).toMatch(
+      /no genesis cut on this store: run `cleo sync enable push`$/,
+    );
+    expect((await pushStream(db, global)).refused).toMatch(
+      /no genesis cut on this store: run `cleo sync enable push --scope global`$/,
+    );
     setSyncFlag(db, 'sync.push', false, { schemaRoot: SYNC_SCHEMA });
     expect((await pushStream(db, opts(replica, server))).refused).toBe('sync.push is off');
     expect(server.sent).toHaveLength(0);

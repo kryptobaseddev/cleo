@@ -154,3 +154,33 @@ describe('inject and bootstrap never put a finished task into agent context', ()
 });
 
 // The per-call source scan lives in focus-reader-scan-T12698.test.ts.
+
+describe('readLiveFocus reads the pointed status alone (T15079)', () => {
+  it.each([
+    ['T1', 'done'],
+    ['T5', 'archived'],
+    ['T404', 'missing'],
+    ['T3', null],
+  ])('a pointer at %s reads as %s without loading the task row', async (id, stale) => {
+    const { acc } = await scratchProject();
+    await acc.setMetaValue(LEGACY_FOCUS_STATE_KEY, focusOn(id));
+    const statusOnly = new Proxy(acc, {
+      get(target, key) {
+        if (key === 'loadSingleTask') throw new Error('readLiveFocus loaded the whole task row');
+        const value: unknown = Reflect.get(target, key);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const live = await readLiveFocus(statusOnly, null);
+    expect(live.staleFocus?.status ?? null).toBe(stale);
+    expect(live.currentTask).toBe(stale ? null : id);
+  });
+
+  it('loadTaskStatus returns the derived status, archived included, or null', async () => {
+    const { acc } = await scratchProject();
+    expect(await acc.loadTaskStatus?.('T1')).toBe('done');
+    expect(await acc.loadTaskStatus?.('T5')).toBe('archived');
+    expect(await acc.loadTaskStatus?.('T3')).toBe('pending');
+    expect(await acc.loadTaskStatus?.('T404')).toBeNull();
+  });
+});

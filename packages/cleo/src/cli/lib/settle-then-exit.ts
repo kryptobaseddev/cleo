@@ -9,9 +9,32 @@
  * shutdown deadline and flushes telemetry; it closes nothing, so it is safe
  * where `process.exit` is stubbed.
  *
+ * Inside the warm daemon (T15090) the exit ends only the current request:
+ * `process.exit` there is the daemon's per-request exit, while core's
+ * `exitProcess` would strip the daemon's signal handlers and stop the worker
+ * threads every later request shares.
+ *
  * @module
  * @task T13164
  */
+
+/**
+ * `WARM_DAEMON_FLAG` of `../warm/protocol.ts`, read through its registered
+ * key: this module also runs as bare TypeScript (its test), where a static
+ * import of a sibling `.js` does not resolve. `warm.test.ts` proves the two agree.
+ */
+const WARM_DAEMON_FLAG = Symbol.for('cleocode.cli.warmDaemon');
+
+/**
+ * Whether this process is the warm CLI daemon (T15090). Read here, not from
+ * `../warm/protocol.ts`, so the CLI entry's static graph gains no module for
+ * it (gate 39, T15126).
+ *
+ * @returns `true` inside `bin/warm-daemon.js`.
+ */
+export function isWarmDaemonProcess(): boolean {
+  return Reflect.get(globalThis, WARM_DAEMON_FLAG) === true;
+}
 
 /**
  * Settle the CLI's best-effort writes, then exit with `code`.
@@ -51,8 +74,12 @@ async function settleWithCore(): Promise<number> {
   return settleBeforeExit();
 }
 
-/** Core's bounded exit (T14670), loaded on demand from its leaf module. */
+/**
+ * Core's bounded exit (T14670), loaded on demand from its leaf module. In the
+ * warm daemon, the request's own exit instead (T15090).
+ */
 async function exitWithCore(code: number): Promise<never> {
+  if (isWarmDaemonProcess()) return process.exit(code);
   try {
     const { exitProcess } = await import('@cleocode/core/shutdown-deadline');
     return await exitProcess(code);

@@ -55,6 +55,7 @@ export declare const adminCoreOps: {
   readonly smoke: AdminCoreOperation<'admin.smoke'>;
   readonly 'smoke.provider': AdminCoreOperation<'admin.smoke.provider'>;
   readonly 'hooks.matrix': AdminCoreOperation<'admin.hooks.matrix'>;
+  readonly 'tool-tree': AdminCoreOperation<'admin.tool-tree'>;
   readonly init: AdminCoreOperation<'admin.init'>;
   readonly 'scaffold-hub': AdminCoreOperation<'admin.scaffold-hub'>;
   readonly 'health.mutate': AdminCoreOperation<'admin.health.mutate'>;

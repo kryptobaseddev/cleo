@@ -12,7 +12,11 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { computeProjectHash, getCleoWorktreesRoot, resolveTaskWorktreePath } from '@cleocode/paths';
+import {
+  computeProjectHash,
+  getCleoWorktreesRoots,
+  resolveTaskWorktreePath,
+} from '@cleocode/paths';
 import { isCleoProvisionedWorktree } from '@cleocode/worktree';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawnWorktree } from '../../sentient/worktree-dispatch.js';
@@ -48,7 +52,7 @@ function registered(): string[] {
 }
 
 describe('spawn lifecycle lands on the canonical XDG path (T10874)', () => {
-  it('spawnWorktree (orchestrate spawn) creates the worktree under <cleoHome>/worktrees/<hash>/<taskId>', async () => {
+  it('spawnWorktree (orchestrate spawn) creates the worktree under a canonical worktree base (Worktrees.noindex, T14803)', async () => {
     const result = await spawnWorktree(root, {
       taskId: 'T10874A',
       skipInstall: true,
@@ -56,7 +60,9 @@ describe('spawn lifecycle lands on the canonical XDG path (T10874)', () => {
     });
     const canonical = resolveTaskWorktreePath(computeProjectHash(root), 'T10874A');
     expect(result.path).toBe(canonical);
-    expect(canonical.startsWith(getCleoWorktreesRoot())).toBe(true);
+    // T14803: new worktrees live under the marked Worktrees.noindex base; the legacy
+    // <cleoHome>/worktrees root still counts for ones that already exist.
+    expect(getCleoWorktreesRoots().some((base) => canonical.startsWith(base))).toBe(true);
     expect(registered()).toContain(realpathSync(canonical));
     expect(isCleoProvisionedWorktree(root, 'T10874A', canonical)).toBe(true);
   });

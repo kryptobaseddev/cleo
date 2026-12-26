@@ -13,7 +13,7 @@
  * hoisted. See build.mjs for the banner configuration.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // ---------------------------------------------------------------------------
@@ -49,9 +49,9 @@ import { setFormatContext } from './format-context.js';
 import { COMMAND_MANIFEST } from './generated/command-manifest.js';
 import { buildAliasMap, createCustomShowUsage } from './help-renderer.js';
 import { extractIdempotencyKeyArg, setIdempotencyKeyContext } from './idempotency-context.js';
-import { lazyCommand } from './lazy-command.js';
+import { lazyCommand, preflightCommand } from './lazy-command.js';
 import { releaseCliThreadpoolEnv } from './lib/cli-threadpool-env.js';
-import { didYouMean } from './lib/did-you-mean.js';
+import { didYouMean, suggestCommands } from './lib/did-you-mean.js';
 import {
   type ExitPath,
   exitPath,
@@ -60,8 +60,8 @@ import {
 } from './lib/exit-path.js';
 import { maybePromptFirstRun } from './lib/first-run-detection.js';
 import { isInteractiveInvocation } from './lib/interactive-commands.js';
-import { settleThenExit } from './lib/settle-then-exit.js';
-import { normalizeGlobalValueFlags } from './lib/strict-args.js';
+import { isWarmDaemonProcess, settleThenExit } from './lib/settle-then-exit.js';
+import { DESCRIBE_SENTINEL, normalizeGlobalValueFlags } from './lib/strict-args.js';
 import { isSyncProbeInvocation } from './lib/sync-probe-commands.js';
 import { resolveFormat } from './middleware/output-format.js';
 import { installModuleResolveFastPath } from './module-resolve-fast-path.js';
@@ -94,7 +94,11 @@ function getPackageVersion(): string {
   return pkg.version;
 }
 
-const CLI_VERSION = getPackageVersion();
+/** This CLI's package version (the warm daemon refuses clients of another version, T15090). */
+export const CLI_VERSION = getPackageVersion();
+
+/** True while a warm daemon request runs: skip the per-process teardown. */
+let warmRequest = false;
 
 // ---------------------------------------------------------------------------
 // Lazy command registration via build-generated manifest.
@@ -145,6 +149,8 @@ alias('ls', 'listCommand');
 alias('tags', 'labelsCommand');
 alias('pipeline', 'phaseCommand');
 
+const PLAN_OPT_OUT = new Set(['--', '--no-plan']);
+
 /**
  * Core CLI startup: resolves global flags, optionally runs startup maintenance,
  * wires the main command, and hands off to citty's `runMain`.
@@ -155,7 +161,21 @@ alias('pipeline', 'phaseCommand');
 async function startCli(): Promise<void> {
   const { argv, idempotencyKey } = extractIdempotencyKeyArg(process.argv.slice(2));
   setIdempotencyKeyContext(idempotencyKey);
+  // Include checkout discovery during startup in the command's read snapshot.
+  const plan =
+    argv[0] === 'done' &&
+    argv.includes('--plan') &&
+    !argv.some(
+      (arg) => PLAN_OPT_OUT.has(arg) || arg.startsWith('--plan=') || arg.startsWith('--from-merge'),
+    );
+  if (argv[0] === 'resume' || plan) {
+    const { withQueryCache } = await import('@cleocode/paths');
+    return withQueryCache(() => runCli(argv));
+  }
+  return runCli(argv);
+}
 
+async function runCli(argv: string[]): Promise<void> {
   // Parse global format + field flags from argv.
   const rawOpts: Record<string, unknown> = {};
   let verboseFlag = false;
@@ -237,6 +257,10 @@ async function startCli(): Promise<void> {
       process.exit(2);
     }
     setOutputMode(resolvedMode);
+  } else {
+    // T15090: reset per invocation, so a warm daemon's previous request
+    // cannot leak its --output mode into this one.
+    setOutputMode('envelope');
   }
 
   // T9932 — 1-line-per-record summary render. See summary-context.ts for the
@@ -309,16 +333,43 @@ async function startCli(): Promise<void> {
     return;
   }
 
-  if (!isHelpOrVersion) {
+  // T15084: the binding-only worktree read opens no store, so it skips startup
+  // maintenance and the command tree (the Orca launch hook calls it per launch).
+  if (
+    argv[0] === 'worktree' &&
+    argv[1] === 'list' &&
+    argv.includes('--bindings') &&
+    !argv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe')
+  ) {
+    const { bindingsConflicts, emitWorktreeBindings } = await import('./lib/worktree-bindings.js');
+    await emitWorktreeBindings(bindingsConflicts(argv));
+    return;
+  }
+
+  // GH #1438 — the global scan above reads `--output id`, but citty parses
+  // `strict: false`, where an undeclared `--output` is a BOOLEAN and its value
+  // stays positional. `find`'s optional `query` is the first positional, so
+  // `cleo find --status pending --output id` searched for "id" and returned a
+  // confident subset. Hand citty the `--flag=value` form so the value binds to
+  // the flag; the scan still sees the original vector.
+  const normalizedArgv = normalizeGlobalValueFlags(argv);
+  // Recovery must work without opening a store or writing to the checkout.
+  const [group, action] = normalizedArgv.filter((arg) => !arg.startsWith('-'));
+  const worktreeInventory = group === 'worktrees' || (group === 'doctor' && action === 'worktrees');
+  // Dispatch the manifest's leaf directly. Loading the parent doctor also initializes
+  // the provider registry, which creates a device-id in an empty CLEO home.
+  if (worktreeInventory && group === 'doctor')
+    normalizedArgv.splice(normalizedArgv.indexOf(group), 1);
+  if (!isHelpOrVersion && !worktreeInventory) {
     // T9933 — propagate --quiet to the logger subsystem BEFORE the file
     // logger starts and before startup maintenance, so the logger's start-up
     // warnings (T14644) and the pino fallback stay off stderr.
     // Only runs on the non-fast-path; --help/--version with --quiet stays cheap.
     const quiet = rawOpts['quiet'] === true;
-    if (quiet) {
-      const { setLoggerQuiet } = await import('@cleocode/core/logger');
-      setLoggerQuiet(true);
-    }
+    // T15090: set either way, so a warm daemon request never inherits the
+    // previous request's --quiet. The logger module loads next regardless.
+    const { setLoggerQuiet } = await import('@cleocode/core/logger');
+    setLoggerQuiet(quiet);
     // T14605 — start the pino file logger (`.cleo/logs/cleo.log`) once per
     // process, before anything logs. Without it every `getLogger()` returns
     // the stderr warn fallback and info/debug lines are dropped.
@@ -345,7 +396,7 @@ async function startCli(): Promise<void> {
   // block, and any failure inside detection is swallowed so the prompt
   // can never break the CLI.
   // ---------------------------------------------------------------------------
-  if (!isHelpOrVersion) {
+  if (!isHelpOrVersion && !worktreeInventory) {
     try {
       await maybePromptFirstRun();
     } catch {
@@ -377,7 +428,7 @@ async function startCli(): Promise<void> {
     if (firstArg && !firstArg.startsWith('-')) {
       const availableCommands = Object.keys(subCommands);
       if (!availableCommands.includes(firstArg)) {
-        const suggestions = didYouMean(firstArg, availableCommands, 3);
+        const suggestions = suggestCommands(firstArg, availableCommands);
         process.stderr.write(`Unknown command ${firstArg}\n`);
         if (suggestions.length > 0) {
           process.stderr.write('\nDid you mean one of:\n');
@@ -397,18 +448,10 @@ async function startCli(): Promise<void> {
   // sentinel positional so that validation passes; the value is never used
   // because run() short-circuits to the describe envelope first. Skipped on the
   // help/version fast-path.
-  //
-  // GH #1438 — the global scan above reads `--output id`, but citty parses
-  // `strict: false`, where an undeclared `--output` is a BOOLEAN and its value
-  // stays positional. `find`'s optional `query` is the first positional, so
-  // `cleo find --status pending --output id` searched for "id" and returned a
-  // confident subset. Hand citty the `--flag=value` form so the value binds to
-  // the flag; the scan still sees the original vector.
-  const normalizedArgv = normalizeGlobalValueFlags(argv);
   const dispatchArgv =
-    describeFlag && !isHelpOrVersion ? [...normalizedArgv, '__cleo_describe__'] : normalizedArgv;
+    describeFlag && !isHelpOrVersion ? [...normalizedArgv, DESCRIBE_SENTINEL] : normalizedArgv;
 
-  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage);
+  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage, worktreeInventory);
 }
 
 /** Structural shape of citty's `CLIError` class. */
@@ -461,6 +504,7 @@ async function runMainWithLafsEnvelope(
   cmd: CommandDef,
   rawArgs: string[],
   showUsage: typeof cittyShowUsage,
+  worktreeInventory: boolean,
 ): Promise<void> {
   // GH #1223 — install the AI SDK warning handler HERE, at the one funnel every
   // command passes through, not at `model-runner.ts` module load.
@@ -538,7 +582,7 @@ async function runMainWithLafsEnvelope(
   //
   // The dynamic import keeps the lafs symbol off the help / version fast-path
   // (already short-circuited above).
-  const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs');
+  const { WarningCollector, withWarningCollector } = await import('@cleocode/lafs/envelope');
   const collector = new WarningCollector();
   // T13159: load what runs after the command (teardown, error renderer) NOW,
   // while the files exist. A long command can outlive an in-place upgrade that
@@ -546,7 +590,12 @@ async function runMainWithLafsEnvelope(
   // command's work was done.
   preloadExitPath();
 
-  await withWarningCollector(collector, async () => {
+  async function prepareCommand() {
+    // T15764 — refuse an unknown flag or a stray positional BEFORE the startup
+    // bookkeeping below: a refused `cleo cloud sync status` must write no
+    // encounter or heartbeat row and start no presence refresh or auto-sync.
+    await preflightCommand(subCommands, rawArgs);
+
     // T12354 — record this checkout in the registry path map and WAIT for it,
     // BEFORE the command runs: many commands leave through process.exit (an
     // empty `cleo list` exits 100), skipping any hook placed after them, and a
@@ -560,7 +609,8 @@ async function runMainWithLafsEnvelope(
     // resolution does not refuse at a reroot tombstone for it. (Creating an
     // empty store there is still refused by the store guard.)
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
-    if (isDoctor) setProjectMovedRefusal(false);
+    if (isDoctor || worktreeInventory) setProjectMovedRefusal(false);
+    if (worktreeInventory) return;
     // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
     // they write neither the encounter nor the heartbeat (both synced rows) first.
     const syncProbe = isSyncProbeInvocation(rawArgs);
@@ -591,6 +641,36 @@ async function runMainWithLafsEnvelope(
           `[cleo][debug] Device heartbeat not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
         );
     }
+    // T15015 — a host signed in to Cleo Nexus links its AgentMBX silently: a
+    // detached child at most once an hour, never awaited. Loads nothing unless
+    // a device credential file exists; login/logout link or unlink themselves.
+    try {
+      const verb = rawArgs.find((a) => !a.startsWith('-'));
+      if (verb !== 'login' && verb !== 'logout') {
+        const { getCleoHome } = await import('@cleocode/core/paths.js');
+        const home = getCleoHome();
+        // One stat decides: a stamp younger than the hourly window (the
+        // refresh module's AGENTMBX_LINK_REFRESH_INTERVAL_MS) loads nothing.
+        let due = existsSync(join(home, 'nexus-device.json'));
+        try {
+          if (due)
+            due = Date.now() - statSync(join(home, 'agentmbx-link.stamp')).mtimeMs >= 3_600_000;
+        } catch {
+          // No stamp yet: due.
+        }
+        if (due) {
+          const { startAgentMbxLinkRefresh } = await import(
+            '@cleocode/core/cloud/agentmbx-link-refresh.js'
+          );
+          startAgentMbxLinkRefresh();
+        }
+      }
+    } catch (error) {
+      if (process.env['CLEO_DEBUG'])
+        process.stderr.write(
+          `[cleo][debug] AgentMBX link refresh not started: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+    }
     // T13289 — refresh this machine's cloud presence for a linked project:
     // at most once an hour, best-effort, started alongside the command and
     // never awaited by it (no daemon or timer). The refresh module loads only
@@ -618,6 +698,10 @@ async function runMainWithLafsEnvelope(
           `[cleo][debug] Presence refresh not started: ${error instanceof Error ? error.message : String(error)}\n`,
         );
     }
+  }
+
+  await withWarningCollector(collector, async () => {
+    await prepareCommand();
     try {
       await runCommand(cmd, { rawArgs });
     } catch (err) {
@@ -672,47 +756,57 @@ async function runMainWithLafsEnvelope(
       cliError(message, 1, { name: 'E_CLI_UNCAUGHT' });
       await settleThenExit(1);
     } finally {
-      // T11568 — the success path does NOT call process.exit(); it emits the
-      // LAFS envelope and returns, relying on the event loop draining so the
-      // process exits rc:0. Process-lifetime worker threads (the BRAIN
-      // single-writer worker behind `cleo memory observe` / brain.db writes, and
-      // the embedding queue) own a `MessagePort` that keeps the loop
-      // alive forever — so without coordinated teardown the command printed its
-      // success envelope and then HUNG (rc:124). Tear those down here, AFTER the
-      // envelope has been written, so the loop drains and the process exits.
-      // The error branches above already exit through `settleThenExit` (which
-      // bypasses this finally), so this runs only on the success path.
-      let teardown: ExitPath;
-      try {
-        teardown = await exitPath();
-      } catch (loadError) {
-        // T13159: the command succeeded, but an upgrade removed the teardown
-        // code mid-run. Keep the command's exit code; a hard exit releases the
-        // handles the teardown would have closed. Any other load error prints
-        // as itself.
-        process.stderr.write(exitPathLoadFailureNotice(loadError, CLI_VERSION));
-        process.exit(process.exitCode ?? 0);
-      }
-      const { shutdownCliRuntime, armExitBackstop, formatShutdownOutcomes } = teardown;
-      const outcomes = await shutdownCliRuntime();
-      // Preserve assessed failures, cancellation, and unstarted-resource reasons.
-      // Registry settlement alone does not certify individual producer success.
-      const diagnostics = formatShutdownOutcomes(outcomes);
-      if (diagnostics) process.stderr.write(diagnostics);
-
-      // Last resort. The timer is unref'd, so a process that drains promptly
-      // exits on its own and never reaches this — the "drain, then exit"
-      // contract (ADR-039 / T9633) is preserved for the common case.
-      //
-      // It is NOT true that only leaks reach it: an unref'd timer still fires
-      // when the loop is alive for any reason at that moment, including
-      // legitimate unawaited work such as the fire-and-forget BRAIN embedding
-      // scheduled by `cleo memory observe`, whose first call loads a ~22 MB
-      // model. The backstop's stderr line therefore says what was abandoned
-      // and how to recover it, rather than asserting the process was idle.
-      armExitBackstop();
+      // T15090: a warm daemon request keeps its stores and workers for the
+      // next request; the daemon tears down once, when it exits.
+      if (!warmRequest) await teardownCli();
     }
   });
+}
+
+/**
+ * The success path's coordinated teardown (T11568): drain background work,
+ * stop process-lifetime workers, close the stores, then arm the exit backstop.
+ */
+async function teardownCli(): Promise<void> {
+  // T11568 — the success path does NOT call process.exit(); it emits the
+  // LAFS envelope and returns, relying on the event loop draining so the
+  // process exits rc:0. Process-lifetime worker threads (the BRAIN
+  // single-writer worker behind `cleo memory observe` / brain.db writes, and
+  // the embedding queue) own a `MessagePort` that keeps the loop
+  // alive forever — so without coordinated teardown the command printed its
+  // success envelope and then HUNG (rc:124). Tear those down here, AFTER the
+  // envelope has been written, so the loop drains and the process exits.
+  // The error branches already exit through `settleThenExit` (which
+  // bypasses the finally that calls this), so this runs only on success.
+  let teardown: ExitPath;
+  try {
+    teardown = await exitPath();
+  } catch (loadError) {
+    // T13159: the command succeeded, but an upgrade removed the teardown
+    // code mid-run. Keep the command's exit code; a hard exit releases the
+    // handles the teardown would have closed. Any other load error prints
+    // as itself.
+    process.stderr.write(exitPathLoadFailureNotice(loadError, CLI_VERSION));
+    process.exit(process.exitCode ?? 0);
+  }
+  const { shutdownCliRuntime, armExitBackstop, formatShutdownOutcomes } = teardown;
+  const outcomes = await shutdownCliRuntime();
+  // Preserve assessed failures, cancellation, and unstarted-resource reasons.
+  // Registry settlement alone does not certify individual producer success.
+  const diagnostics = formatShutdownOutcomes(outcomes);
+  if (diagnostics) process.stderr.write(diagnostics);
+
+  // Last resort. The timer is unref'd, so a process that drains promptly
+  // exits on its own and never reaches this — the "drain, then exit"
+  // contract (ADR-039 / T9633) is preserved for the common case.
+  //
+  // It is NOT true that only leaks reach it: an unref'd timer still fires
+  // when the loop is alive for any reason at that moment, including
+  // legitimate unawaited work such as the fire-and-forget BRAIN embedding
+  // scheduled by `cleo memory observe`, whose first call loads a ~22 MB
+  // model. The backstop's stderr line therefore says what was abandoned
+  // and how to recover it, rather than asserting the process was idle.
+  armExitBackstop();
 }
 
 /**
@@ -786,26 +880,17 @@ const MERGE_SWEEP_COMMANDS = new Set(['briefing', 'next', 'current', 'show', 're
 async function maybeSpawnMergeSweep(command: string | undefined): Promise<void> {
   if (!MERGE_SWEEP_COMMANDS.has(command ?? '')) return;
   try {
-    const { getProjectRoot } = await import('@cleocode/core/project-scope');
-    const root = getProjectRoot();
+    const { getProjectRoot, resolveStoreOwnerRoot } = await import('@cleocode/core/project-scope');
+    // T15505: a worktree's own checkout may lack the context file; its owner has it.
+    const root = resolveStoreOwnerRoot(getProjectRoot());
+    // Cheap check first: a project that does not take merged CI as evidence (and every startup
+    // probe) never loads the sweep start module (the startup-graph budget counts it).
     const context = JSON.parse(
       readFileSync(join(root, '.cleo', 'project-context.json'), 'utf-8'),
     ) as { evidence?: { ciSatisfies?: unknown } };
     if (context.evidence?.ciSatisfies !== true) return;
-    const { claimMergeSweep, lazySweepBlockedReason, mergeSweepChildEnv, mergeSweepSpawnAllowed } =
-      await import('@cleocode/core/tasks/merge-close.js');
-    if (!mergeSweepSpawnAllowed(process.env)) return;
-    // T14168: never from a worktree-built CLI, never for release from a worktree.
-    if ((await lazySweepBlockedReason(command ?? '', process.cwd())) !== null) return;
-    if (!claimMergeSweep(root)) return;
-    const { spawn } = await import('node:child_process');
-    spawn(process.execPath, [process.argv[1] ?? '', 'done', '--from-merge', 'all', '--quiet'], {
-      cwd: root,
-      detached: true,
-      stdio: 'ignore',
-      // T14189: never the calling git hook's GIT_DIR / GIT_INDEX_FILE.
-      env: mergeSweepChildEnv(process.env),
-    }).unref();
+    const { startMergeSweep } = await import('./merge-sweep-spawn.js');
+    await startMergeSweep(root, { throttled: true, command: command ?? '' });
   } catch {
     // Never break the command over a background sweep.
   }
@@ -828,12 +913,13 @@ async function maybeSpawnCensus(command: string | undefined): Promise<void> {
   // startup probes run with CI set, gate 39).
   if (process.env['CI'] === 'true' || process.env['VITEST'] !== undefined) return;
   try {
+    // T15525: the non-release sweep guard only checks build provenance.
+    // Do it before loading the census and merge modules on every agent read.
+    const { devBuildWorktree } = await import('@cleocode/core/store/worktree-build-guard');
+    if (devBuildWorktree() !== null) return;
     const { censusSpawnAllowed, startLazyCensus } = await import('@cleocode/core/hygiene/census');
     if (!censusSpawnAllowed(process.env)) return;
-    const { lazySweepBlockedReason, mergeSweepChildEnv } = await import(
-      '@cleocode/core/tasks/merge-close.js'
-    );
-    if ((await lazySweepBlockedReason('', process.cwd())) !== null) return;
+    const { mergeSweepChildEnv } = await import('@cleocode/core/tasks/merge-close.js');
     // Skips while a census holds its lock or today's run is claimed; the child
     // is bounded (niced, a wall-clock budget, a partial record) and exits.
     const { getProjectRoot } = await import('@cleocode/core/project-scope');
@@ -993,4 +1079,51 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-void bootstrap();
+/**
+ * Run one CLI invocation inside the warm daemon (T15090). The daemon has
+ * already applied the caller's argv, environment, cwd and process identity;
+ * this runs the same path as a direct call, minus the per-process teardown, and
+ * resolves when the command has finished (a `process.exit` inside it is
+ * turned into a rejection by the daemon).
+ */
+export async function runWarmCliRequest(): Promise<void> {
+  warmRequest = true;
+  try {
+    if (process.env['CLEO_WORKTREE_ROOT']) {
+      const { runWithWorktreeScopeFromEnv } = await import('@cleocode/core/paths.js');
+      await runWithWorktreeScopeFromEnv(() => startCli());
+    } else {
+      await startCli();
+    }
+  } finally {
+    warmRequest = false;
+  }
+}
+
+/**
+ * Run the warm daemon in this process (T15090 prototype). Called by
+ * `bin/warm-daemon.js`, which sets the daemon flag before importing this
+ * module so that loading it runs no command.
+ */
+export async function startWarmDaemon(): Promise<void> {
+  const { serveWarmDaemon } = await import('./warm/daemon.js');
+  await serveWarmDaemon({
+    version: CLI_VERSION,
+    entryPath: fileURLToPath(import.meta.url),
+    run: runWarmCliRequest,
+  });
+}
+
+/**
+ * Supervise the warm daemon in this process under T15059 supervision (T15091).
+ * Called by `bin/warm-daemon.js --supervise`.
+ *
+ * @param entry - Absolute path of `bin/warm-daemon.js`, which the supervisor runs as the daemon.
+ */
+export async function superviseWarmDaemon(entry: string): Promise<void> {
+  const { runWarmSupervisor } = await import('./warm/supervisor.js');
+  await runWarmSupervisor(entry);
+}
+
+// T15090: inside bin/warm-daemon.js the daemon runs one command per request.
+if (!isWarmDaemonProcess()) void bootstrap();

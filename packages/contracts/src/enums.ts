@@ -80,6 +80,21 @@ export const TASK_SEVERITIES = ['P0', 'P1', 'P2', 'P3'] as const;
 export const TASK_SIZES = ['small', 'medium', 'large'] as const;
 
 /**
+ * Who or what an open task is waiting on (T14921), matching the DB CHECK
+ * constraint on `tasks.waiting_on`. A lane-owned task names its wait here
+ * instead of in its title, so `cleo resume` can group the board by it:
+ *
+ * - `owner`: an owner answer, decision or approval
+ * - `person`: another person (not the owner)
+ * - `pr`: a pull request to be reviewed or merged
+ * - `lab`: an outside lab or vendor
+ * - `ci`: a CI run
+ *
+ * @task T14921
+ */
+export const TASK_WAITING_ON = ['owner', 'person', 'pr', 'lab', 'ci'] as const;
+
+/**
  * Truth-grade archive reason values enforced by a SQLite CHECK
  * constraint on `tasks.archive_reason` (see migration
  * `20260424000000_t1408-archive-reason-enum`).
@@ -115,6 +130,18 @@ export const ARCHIVE_REASONS = [
   'cancelled',
   'completed-unverified',
 ] as const;
+
+/**
+ * The single tombstone value within {@link ARCHIVE_REASONS}.
+ *
+ * Writing this value from non-migration code paths MUST throw
+ * `ArchiveReasonTombstoneError` (`./tasks/archive.ts`). The value exists in the enum so the
+ * DB CHECK constraint accepts rows backfilled by the migration ingest, but
+ * application code (CLI, archive bulk path, single-task archive) must
+ * derive a more specific reason (`verified`, `reconciled`, `cancelled`,
+ * etc.) before writing.
+ */
+export const ARCHIVE_REASON_TOMBSTONE = 'completed-unverified' as const;
 
 /**
  * Task relation types matching the DB CHECK constraint on

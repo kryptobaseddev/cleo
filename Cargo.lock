@@ -305,6 +305,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "cleo-store"
+version = "2026.5.105"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "cleo-supervisor"
 version = "2026.5.105"
 dependencies = [
@@ -320,6 +332,18 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows-sys",
+]
+
+[[package]]
+name = "cleo-warm-client"
+version = "2026.5.105"
+dependencies = [
+ "cleo-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]
@@ -2325,6 +2349,7 @@ checksum = "ddd74a9687298c6858e9b88ec8935ec45d22e8fd5e6394fa1bd4e99a87789c76"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

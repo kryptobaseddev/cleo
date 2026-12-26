@@ -3,12 +3,13 @@
  *
  * Handles CLEO installation into Codex CLI environments:
  * - Ensures AGENTS.md has CLEO @-references via CAAMP
- * - Installs the heavy-command `PreToolUse` hook in the project's
- *   `.codex/hooks.json` (T12983)
+ * - Installs the heavy-command `PreToolUse` hook and the Stop dispatcher in
+ *   Codex's user-global `$CODEX_HOME/hooks.json` (T12983, T14999)
  *
  * @task T162
  * @task T9019
  * @task T12983
+ * @task T14999
  * @epic T134
  */
 
@@ -25,10 +26,12 @@ import { ensureProjectInstructionFile } from '../shared/project-instruction-file
  * Manages CLEO's integration with Codex CLI by:
  * 1. Ensuring AGENTS.md contains @-references to CLEO instruction files
  *    (delegated to CAAMP's canonical {@link ensureProviderInstructionFile}).
- * 2. Installing the heavy-command `PreToolUse` hook (matcher `Bash`) in the
- *    project's `.codex/hooks.json`, when `options.heavyCommandHook` is set.
- *    Codex asks the user to review and trust a new project hook (`/hooks`)
- *    before it runs it.
+ * 2. Installing the heavy-command `PreToolUse` hook (matcher `Bash`) and the
+ *    Stop dispatcher in Codex's user-global `$CODEX_HOME/hooks.json`, when
+ *    `options.heavyCommandHook` is set, and moving CLEO's hooks out of the
+ *    project's `.codex/hooks.json`. Codex keys hook trust by the declaring
+ *    file's path, so the user trusts them once per machine (`/hooks`), not
+ *    once per checkout (T14999).
  *
  * @remarks
  * Installation is idempotent — running install multiple times on the same

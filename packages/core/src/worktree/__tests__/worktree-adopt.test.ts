@@ -40,6 +40,11 @@ vi.mock('../audit.js', () => ({
   WORKTREE_LIFECYCLE_AUDIT_FILE: '.cleo/audit/worktree-lifecycle.jsonl',
 }));
 
+const { recordBranchBinding } = vi.hoisted(() => ({
+  recordBranchBinding: vi.fn((..._args: unknown[]) => ({ recorded: true, previous: null })),
+}));
+vi.mock('@cleocode/worktree/branch-binding.js', () => ({ recordBranchBinding }));
+
 // ---------------------------------------------------------------------------
 // Import SUT after mocks
 // ---------------------------------------------------------------------------
@@ -284,6 +289,34 @@ describe('adoptWorktree', () => {
     if (!result.success) return;
     expect(result.data.branch).toBe(sha);
     expect(result.data.taskId).toBeNull();
+  });
+
+  it('binds a task branch, never a detached HEAD sha (T14995 AC8)', async () => {
+    recordBranchBinding.mockClear();
+    const { worktreeDir } = createFakeLinkedWorktree(tmpDir, { branch: 'task/T77-x' });
+    await adoptWorktree({
+      worktreePath: worktreeDir,
+      projectRoot: tmpDir,
+      sentinelIndexPath: join(tmpDir, 'worktrees.json'),
+    });
+    expect(recordBranchBinding).toHaveBeenCalledTimes(1);
+    expect(recordBranchBinding.mock.calls[0]).toEqual(
+      expect.arrayContaining(['task/T77-x', 'T77']),
+    );
+    const detached = join(tmpDir, 'detached2');
+    const admin = join(tmpDir, 'detached2-admin');
+    mkdirSync(detached);
+    mkdirSync(admin);
+    writeFileSync(join(detached, '.git'), `gitdir: ${admin}\n`);
+    writeFileSync(join(admin, 'HEAD'), `${'b'.repeat(40)}\n`);
+    const result = await adoptWorktree({
+      worktreePath: detached,
+      projectRoot: tmpDir,
+      taskId: 'T78',
+      sentinelIndexPath: join(tmpDir, 'worktrees.json'),
+    });
+    expect(result.success).toBe(true);
+    expect(recordBranchBinding).toHaveBeenCalledTimes(1);
   });
 });
 

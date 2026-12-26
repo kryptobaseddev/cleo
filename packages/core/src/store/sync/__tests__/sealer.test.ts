@@ -432,6 +432,48 @@ describe('sealPending', () => {
     const r = seal(db, 1);
     expect(r).toMatchObject({ txns: 1, captures: 3 }); // the whole frame, not 1 capture
   });
+
+  it('a batch of large images stops at the image bound, on a group boundary (T15548)', async () => {
+    const db = await store();
+    const big = 'x'.repeat(3 * 1024 * 1024);
+    const setBig = (id: string) =>
+      db.prepare('UPDATE tasks_tasks SET description = ? WHERE id = ?').run(big, id);
+    framed(db, () => {
+      for (const id of ['T1', 'T2', 'T3', 'T4']) addTask(db, id);
+    });
+    seal(db);
+    // The first frame alone passes the bound: it still seals whole.
+    framed(db, () => {
+      for (const id of ['T1', 'T2', 'T3', 'T4']) setBig(id);
+    });
+    framed(db, () => addTask(db, 'T5'));
+    expect(seal(db)).toMatchObject({ txns: 1, captures: 4 });
+    expect(seal(db)).toMatchObject({ txns: 1, captures: 1 });
+    expect(liveCaptures(db)).toBe(0);
+  });
+
+  it('parsing the batch does not use up the sealing time, so a backlog drains in few passes (T15548)', async () => {
+    const db = await store();
+    for (let i = 1; i <= 60; i++) framed(db, () => addTask(db, `T${i}`));
+    // A clock that moves only when JSON is parsed: 10 ms each, so parsing the
+    // 60-capture batch alone takes longer than the 200 ms sealing time.
+    let ms = 0;
+    const parse = JSON.parse;
+    vi.spyOn(performance, 'now').mockImplementation(() => ms);
+    vi.spyOn(JSON, 'parse').mockImplementation((...args) => {
+      ms += 10;
+      return parse(...args);
+    });
+    let passes = 0;
+    try {
+      while (seal(db).captures > 0) passes += 1;
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(liveCaptures(db)).toBe(0);
+    expect(txns(db)).toHaveLength(60);
+    expect(passes).toBeLessThan(15); // one group per pass before the fix
+  });
 });
 
 describe('#1779 review fixes (T13029–T13033)', () => {
@@ -553,6 +595,113 @@ describe('#1779 review fixes (T13029–T13033)', () => {
     const u = opsOf(db, 'tasks_tasks').find((o) => o.o === 'U');
     // The U belongs to the row as it was when written: its old uid and birth_fp.
     expect(u).toMatchObject({ u: 'uid-T1', bfp: 'fp-T1', a: { title: 'x' } });
+  });
+
+  it('where a batch is cut never changes a sealed op: same stream, same bytes, every minted op with bfp (T15548)', async () => {
+    const db = await store();
+    const set = (sql: string) => framed(db, () => db.exec(sql));
+    // S rows are sealed first, so row meta knows them; P rows predate the
+    // journal, so no meta and no I capture records their birth_fp.
+    framed(db, () => {
+      for (const id of ['S1', 'S2', 'S3']) addTask(db, id);
+    });
+    seal(db);
+    db.exec('BEGIN IMMEDIATE');
+    capture(db);
+    for (const id of ['P1', 'P2', 'P3', 'BIG']) addTask(db, id);
+    uncapture(db);
+    db.exec('COMMIT');
+
+    for (const id of ['S1', 'S2', 'S3', 'P1', 'P2', 'P3']) {
+      set(`UPDATE tasks_tasks SET title = 'x' WHERE id = '${id}'`);
+    }
+    // More than 8 MB of images, then more than 5,000 captures.
+    for (const c of ['a', 'b', 'c']) {
+      const big = c.repeat(3 * 1024 * 1024);
+      framed(db, () =>
+        db.prepare("UPDATE tasks_tasks SET description = ? WHERE id = 'BIG'").run(big),
+      );
+    }
+    db.exec(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5100)
+       INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp)
+       SELECT 'F' || i, 'filler', 'task', 'pending', 'medium', 'uid-F' || i, 'fp-F' || i FROM n`,
+    );
+    // Past both cuts: a delete, a re-key and a new birth_fp on the same uid.
+    for (const p of ['S', 'P']) {
+      set(`DELETE FROM tasks_tasks WHERE id = '${p}1'`);
+      db.exec('BEGIN IMMEDIATE');
+      rekeyRowUid(db, 'tasks_tasks', `uid-${p}2`, {
+        loserBirthFp: `fp-${p}2`,
+        winnerBirthFp: `fp-${p}0`,
+      });
+      db.exec('COMMIT');
+      set(`UPDATE tasks_tasks SET title = 'y' WHERE id = '${p}2'`);
+      set(`UPDATE tasks_tasks SET birth_fp = 'fp-${p}3-new' WHERE id = '${p}3'`);
+    }
+
+    /** Seal a copy of the stream to the end; the whole journal it leaves. */
+    const sealCopy = (name: string, opts: Partial<Parameters<typeof sealPending>[1]>) => {
+      const path = join(dir, `${name}.db`);
+      db.exec(`VACUUM INTO '${path}'`);
+      const copy = new DatabaseSync(path);
+      try {
+        let passes = 0;
+        for (;;) {
+          const r = sealPending(copy, {
+            scope: 'project',
+            replica: REPLICA,
+            now: () => T0,
+            env: {},
+            allowUnreleased: true,
+            maxMs: Number.POSITIVE_INFINITY,
+            ...opts,
+          });
+          expect(r.pending).toEqual([]);
+          if (r.captures === 0) break;
+          passes += 1;
+        }
+        expect(liveCaptures(copy)).toBe(0);
+        const rows = (sql: string) => copy.prepare(sql).all();
+        return {
+          passes,
+          ops: rows('SELECT * FROM _sync_op ORDER BY txn, idx'),
+          rest: [
+            rows('SELECT * FROM _sync_txn ORDER BY local_seq'),
+            rows('SELECT * FROM _sync_row_meta ORDER BY tbl, uid'),
+            rows('SELECT * FROM _sync_ledger ORDER BY tbl'),
+          ],
+        };
+      } finally {
+        copy.close();
+      }
+    };
+    const whole = { budget: 1_000_000, imageChars: Number.POSITIVE_INFINITY };
+    const uncut = sealCopy('uncut', whole);
+    expect(uncut.passes).toBe(1);
+    const sealedOps = uncut.ops.map((r) => JSON.parse(String(r['body'])) as SealedOp);
+    const cuts = {
+      images: { ...whole, imageChars: undefined },
+      count: { ...whole, budget: undefined },
+      both: {},
+    };
+    for (const [name, opts] of Object.entries(cuts)) {
+      const r = sealCopy(name, opts);
+      expect(r.passes, name).toBeGreaterThan(1);
+      const without = r.ops
+        .map((o) => JSON.parse(String(o['body'])) as SealedOp)
+        .filter((o) => o.t === 'tasks_tasks' && o.o !== 'K' && !o.bfp);
+      expect(without, `${name}: minted ops without bfp`).toEqual([]);
+      // Not toEqual on the rows: a mismatch would print megabytes.
+      const differs = r.ops.flatMap((o, i) =>
+        JSON.stringify(o) === JSON.stringify(uncut.ops[i])
+          ? []
+          : [{ got: { ...JSON.parse(String(o['body'])), a: 0, b: 0 }, want: sealedOps[i]?.bfp }],
+      );
+      expect(differs, name).toEqual([]);
+      expect(r.ops.length, name).toBe(uncut.ops.length);
+      expect(JSON.stringify(r.rest) === JSON.stringify(uncut.rest), `${name}: journal`).toBe(true);
+    }
   });
 
   it('chash hashes the wire image: the same row under another display id hashes alike (T13031)', async () => {
@@ -753,12 +902,12 @@ describe('#1779 round 2 (T13035–T13037)', () => {
     expect(r.pending[0]?.reason).toMatch(/rebase frames wait/);
   });
 
-  it('a persisted sync.seal is refused while the flag is unreleased (T13037)', async () => {
+  it('a persisted sync.seal seals without the opt-in once released (T13549)', async () => {
     const db = await store();
     framed(db, () => addTask(db, 'T1'));
     const r = sealPending(db, { scope: 'project', replica: REPLICA, env: {} });
-    expect(r.refused).toMatch(/unreleased/);
-    expect(liveCaptures(db)).toBeGreaterThan(0);
+    expect(r.refused).toBeNull();
+    expect(r.txns).toBeGreaterThan(0);
   });
 
   it('the local column a stored ref uid comes from (ac_id) neither travels nor hashes (T13037)', async () => {
@@ -782,7 +931,7 @@ describe('#1779 round 2 (T13035–T13037)', () => {
     expect(rowChash(db, 'project', def, 'uid-H1')).toBe(before);
   });
 
-  it('doctor reports the backlog head, quarantined tables and a persisted unreleased flag (T13036)', async () => {
+  it('doctor reports the backlog head and quarantined tables (T13036)', async () => {
     const db = await store();
     framed(db, () => addTask(db, 'T1', null)); // waits for the fill
     db.prepare(
@@ -796,7 +945,7 @@ describe('#1779 round 2 (T13035–T13037)', () => {
     const row = syncSealerDoctorCheck(join(dir, 'project'));
     expect(row.status).toBe('warning');
     expect(row.message).toMatch(/not_a_sync_table \(1\)/);
-    expect(row.message).toMatch(/sync\.seal/);
+    expect(row.message).not.toMatch(/unreleased/);
     expect(row.message).toMatch(/2 capture\(s\) waiting, head seq/);
   });
 });

@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { type ProjectResumeAnchors, parseProjectResumeAnchors } from '../index.js';
 import {
   formatPortableProjectId,
   formatProjectManifest,
@@ -71,7 +72,7 @@ describe('portable project id', () => {
       'not json',
     ];
     for (const body of bad) expect(parseProjectManifest(body)).toMatchObject({ status: 'invalid' });
-    // Unknown extra keys are ignored.
+    // Unknown extra keys do not alter portable identity validity.
     expect(
       parseProjectManifest('{"schemaVersion":1,"id":"c78d09c3a8ee","name":"x","extra":true}'),
     ).toMatchObject({ status: 'valid' });
@@ -108,5 +109,115 @@ describe('portable project id', () => {
     writeFileSync(join(root, '.cleo', 'project.json'), '{');
     expect(readPortableProjectId(root)).toMatchObject({ status: 'invalid', file: 'project.json' });
     expect(readProjectManifest(root)).toMatchObject({ status: 'invalid' });
+  });
+});
+
+describe('project resume anchors', () => {
+  const projectId = 'c78d09c3a8ee';
+  const document = { kind: 'document', slug: 'project-index', sha256: 'a'.repeat(64) } as const;
+  const anchors = (id: string = projectId): ProjectResumeAnchors => ({
+    schemaVersion: 1,
+    projectId: id,
+    rootTaskIds: ['T4009'],
+    index: document,
+    continuation: { kind: 'task', id: 'T4010' },
+    source: { kind: 'decision', id: 'D946' },
+  });
+  const manifest = (declaration: unknown) =>
+    formatProjectManifest({
+      schemaVersion: 1,
+      id: projectId,
+      name: 'Acme',
+      future: { keep: true },
+      resumeAnchors: declaration,
+    });
+
+  it.each([
+    projectId,
+    '550e8400-e29b-41d4-a716-446655440000',
+  ])('round-trips explicit provenance for project identity %s', (id) => {
+    const value = anchors(id);
+    const raw = formatProjectManifest({ schemaVersion: 1, id, name: 'Acme', resumeAnchors: value });
+    expect(parseProjectResumeAnchors(raw, id)).toEqual({ status: 'valid', anchors: value });
+    expect(value.source).toEqual({ kind: 'decision', id: 'D946' });
+    const parsed = parseProjectManifest(raw);
+    expect(parsed.status).toBe('valid');
+    if (parsed.status !== 'valid') throw new Error('identity was lost');
+    expect(formatProjectManifest(parsed.manifest)).toBe(raw);
+  });
+
+  it('reports a missing declaration without manufacturing a root or source', () => {
+    const raw = formatProjectManifest({ schemaVersion: 1, id: projectId, name: 'Acme' });
+    expect(parseProjectResumeAnchors(raw, projectId)).toEqual({ status: 'absent' });
+    expect(parseProjectManifest(raw)).toMatchObject({
+      status: 'valid',
+      manifest: { id: projectId },
+    });
+  });
+
+  it.each([
+    null,
+    [],
+    { ...anchors(), source: { kind: 'owner', id: 'lead' } },
+    { ...anchors(), rootTaskIds: [] },
+    { ...anchors(), rootTaskIds: ['T4009', 'T4009'] },
+    { ...anchors(), rootTaskIds: ['../foreign'] },
+    { ...anchors(), rootTaskIds: ['not-a-task'] },
+    { ...anchors(), rootTaskIds: ['T123.1'] },
+    { ...anchors(), index: { kind: 'task', id: 'T4010' } },
+    { ...anchors(), continuation: { kind: 'decision', id: 'D946' } },
+    { ...anchors(), source: { ...document, sha256: 'not-a-hash' } },
+    { ...anchors(), source: { kind: 'task', id: projectId } },
+  ])('reports malformed optional metadata without invalidating identity: %j', (value) => {
+    const raw = manifest(value);
+    expect(parseProjectResumeAnchors(raw, projectId)).toMatchObject({ status: 'malformed' });
+    const parsed = parseProjectManifest(raw);
+    expect(parsed).toMatchObject({ status: 'valid', manifest: { id: projectId } });
+    if (parsed.status !== 'valid') throw new Error('optional metadata invalidated identity');
+    expect(formatProjectManifest(parsed.manifest)).toBe(raw);
+  });
+
+  it('reports unsupported optional versions and retains their opaque bytes as JSON', () => {
+    const raw = manifest({ schemaVersion: 2, futureProtocol: ['keep', 'opaque'] });
+    expect(parseProjectResumeAnchors(raw, projectId)).toMatchObject({ status: 'unsupported' });
+    const parsed = parseProjectManifest(raw);
+    expect(parsed.status).toBe('valid');
+    if (parsed.status !== 'valid') throw new Error('optional version invalidated identity');
+    expect(formatProjectManifest(parsed.manifest)).toBe(raw);
+  });
+
+  it('distinguishes a foreign manifest and a foreign declaration from missing anchors', () => {
+    expect(parseProjectResumeAnchors(manifest(anchors('foreign-id')), projectId)).toMatchObject({
+      status: 'foreign',
+    });
+    expect(parseProjectResumeAnchors(manifest(anchors()), 'foreign-id')).toMatchObject({
+      status: 'foreign',
+    });
+  });
+
+  it('bounds roots and block size instead of silently truncating a declaration', () => {
+    expect(
+      parseProjectResumeAnchors(
+        manifest({ ...anchors(), rootTaskIds: Array.from({ length: 9 }, (_, i) => `T${i}`) }),
+        projectId,
+      ),
+    ).toMatchObject({ status: 'malformed' });
+    expect(
+      parseProjectResumeAnchors(
+        manifest({ schemaVersion: 2, future: 'x'.repeat(4096) }),
+        projectId,
+      ),
+    ).toMatchObject({ status: 'malformed' });
+  });
+
+  it('preserves unrelated unknown extensions across the identity formatter', () => {
+    const raw = manifest(anchors());
+    const parsed = parseProjectManifest(raw);
+    if (parsed.status !== 'valid') throw new Error('identity is not valid');
+    expect(parsed.manifest['future']).toEqual({ keep: true });
+    expect(parseProjectResumeAnchors(formatProjectManifest(parsed.manifest), projectId)).toEqual({
+      status: 'valid',
+      anchors: anchors(),
+    });
   });
 });

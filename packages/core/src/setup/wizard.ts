@@ -49,6 +49,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getCleoPlatformPaths } from '@cleocode/paths';
 import { setConfigValue } from '../config.js';
+import { ensureGlobalConfigMigrated } from '../llm/global-config-migration.js';
 
 /**
  * Base class for errors that are fatal to the entire wizard run.
@@ -527,6 +528,8 @@ export class WizardRunner {
    * @returns Aggregate run result with per-section summary lines.
    */
   async run(io: WizardIO, options: WizardOptions = {}): Promise<WizardRunResult> {
+    // Explicit write path (T15338): migrate any legacy global config before sections inspect/write.
+    ensureGlobalConfigMigrated();
     const sectionsRun: WizardSection[] = [];
     const summary: string[] = [];
     const total = this.sectionList.length;
@@ -598,6 +601,8 @@ export class WizardRunner {
       );
     }
     io.info(`\n── ${runner.title} (${runner.section}) ──`);
+    // Explicit write path (T15338): migrate any legacy global config before running the section.
+    ensureGlobalConfigMigrated();
     return this.invokeSection(runner, io, options);
   }
 

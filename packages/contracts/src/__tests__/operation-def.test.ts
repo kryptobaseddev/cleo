@@ -64,10 +64,14 @@ type _OperationDefShape = {
   description: string;
   tier: Tier;
   idempotent: boolean;
+  // T14871 — the handler honours `idempotencyKey` itself (tasks.add).
+  handlesIdempotencyKey?: boolean;
   sessionRequired: boolean;
   requiredParams: string[];
   params?: ParamDef[];
   mcpExposed?: boolean;
+  // Unified MCP Hub Phase 1.6 (R5) — approval-gated MCP tools need a confirm ticket.
+  mcpApprovalRequired?: boolean;
   // T11921 — opt-in streaming marker for the gateway HTTP/SSE transport.
   streaming?: boolean;
   // T11692 (DHQ-033 / DHQ-057) — optional schema-first input/output contracts.

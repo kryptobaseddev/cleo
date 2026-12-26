@@ -19,7 +19,12 @@
  * @epic T12322
  */
 
-import type { NexusFirstRunResult, NexusLoginResult, NexusNamedProject } from '@cleocode/contracts';
+import type {
+  NexusAgentMbxLinkResult,
+  NexusFirstRunResult,
+  NexusLoginResult,
+  NexusNamedProject,
+} from '@cleocode/contracts';
 import { isHumanOutput } from '../renderers/index.js';
 import {
   emitNexusResult,
@@ -197,9 +202,101 @@ export function nexusFirstRunSummary(login: NexusLoginResult, r: NexusFirstRunRe
 }
 
 /**
- * `cleo login nexus`: sign in, run the guided first run, print its warnings
- * and next command to stderr, and emit the result (a first-run problem never
- * fails the sign-in; a sign-in failure exits non-zero through `failNexus`).
+ * Link this host's AgentMBX to the account just signed in (T14917): a Nexus
+ * device assertion handed to `agentmbx login --from-cleo` on stdin, then the
+ * Nexus host enrolment and `agentmbx nexus link` (T15015). Runs only with
+ * device credentials. Never throws and never fails the sign-in.
+ *
+ * @param login - The sign-in result.
+ * @returns What the link did, or `null` without device credentials.
+ */
+export async function runAgentMbxLinkCli(
+  login: NexusLoginResult,
+): Promise<NexusAgentMbxLinkResult | null> {
+  if (!login.device) return null;
+  try {
+    const { ensureAgentMbxLinked } = await import(
+      /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-agentmbx-link.js'
+    );
+    process.stderr.write('Linking AgentMBX to this account...\n');
+    return await ensureAgentMbxLinked({ apiUrl: login.apiUrl });
+  } catch (err) {
+    return {
+      state: 'failed',
+      reason: err instanceof Error ? err.message : String(err),
+      hostId: null,
+    };
+  }
+}
+
+/**
+ * The stderr warnings for every AgentMBX link step that was skipped or failed,
+ * each with its repair (T15015: a skipped step is never silent).
+ *
+ * @param r - The link result, or `null` when nothing was tried.
+ * @returns One line per step, each ending in a newline; empty when all linked.
+ */
+export function agentMbxLinkWarnings(r: NexusAgentMbxLinkResult | null): string[] {
+  if (r === null) return [];
+  const repair = r.fix ? `; repair: ${terminalSafe(r.fix)}` : '';
+  const lines: string[] = [];
+  if (r.state !== 'linked' && r.reason) {
+    const what = r.state === 'failed' ? 'AgentMBX is not linked' : 'AgentMBX link skipped';
+    const code = r.state === 'failed' ? 'W_AGENTMBX_LINK' : 'W_AGENTMBX_LINK_SKIPPED';
+    lines.push(`warning: ${what}: ${terminalSafe(r.reason)} (${code})${repair}\n`);
+  }
+  const p = r.presence;
+  if (p && p.state !== 'linked' && p.reason) {
+    lines.push(
+      `warning: AgentMBX presence is not published to Cleo Nexus: ${terminalSafe(p.reason)} (W_AGENTMBX_PRESENCE)${repair}\n`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * `cleo doctor --fix` for the AgentMBX link (T15015): when a signed-in host's
+ * AgentMBX is not linked, link it (account, then Nexus presence) and print
+ * the outcome or each remaining warning with its repair on stderr, so the one
+ * stdout envelope stays the doctor's. Does nothing when there is nothing to
+ * link. Never throws.
+ */
+export async function runAgentMbxDoctorFix(): Promise<void> {
+  try {
+    const { readAgentMbxLinkStatus } = await import(
+      /* webpackIgnore: true */ '@cleocode/core/cloud/agentmbx-link-status.js'
+    );
+    const status = await readAgentMbxLinkStatus();
+    if (status?.warning == null) return;
+    const { ensureAgentMbxLinked } = await import(
+      /* webpackIgnore: true */ '@cleocode/core/cloud/nexus-agentmbx-link.js'
+    );
+    process.stderr.write('Linking AgentMBX to this account...\n');
+    const lines = agentMbxLinkWarnings(await ensureAgentMbxLinked({ apiUrl: status.apiUrl }));
+    if (lines.length === 0)
+      process.stderr.write('AgentMBX is linked to this Cleo Nexus account.\n');
+    for (const line of lines) process.stderr.write(line);
+  } catch (err) {
+    process.stderr.write(
+      `warning: AgentMBX link not attempted: ${terminalSafe(err instanceof Error ? err.message : String(err))} (W_AGENTMBX_LINK)\n`,
+    );
+  }
+}
+
+/** The AgentMBX sentence of the human summary; `''` when nothing was tried. */
+export function agentMbxLinkSummary(r: NexusAgentMbxLinkResult | null): string {
+  if (r === null) return '';
+  if (r.state === 'linked') {
+    return ` AgentMBX is linked to the same account${r.hostId ? ` (host ${terminalSafe(r.hostId)})` : ''}.`;
+  }
+  return r.state === 'failed' ? ' AgentMBX is not linked (see warnings).' : '';
+}
+
+/**
+ * `cleo login nexus`: sign in, run the guided first run, link AgentMBX to the
+ * same account, print their warnings and next command to stderr, and emit the
+ * result (a first-run or AgentMBX problem never fails the sign-in; a sign-in
+ * failure exits non-zero through `failNexus`).
  *
  * @param args - Parsed citty args.
  * @param operation - LAFS operation id (`login.run`, `auth.login`, `llm.login`).
@@ -217,16 +314,18 @@ export async function runNexusLoginCommand(
     failNexus(err, operation);
   }
   const firstRun = await runNexusFirstRunCli(args, login);
+  const agentmbx = await runAgentMbxLinkCli(login);
   for (const w of firstRun.warnings)
     process.stderr.write(`warning: ${terminalSafe(w.message)} (${w.code})\n`);
+  for (const line of agentMbxLinkWarnings(agentmbx)) process.stderr.write(line);
   if (!isHumanOutput()) {
     if (firstRun.nextCommand) process.stderr.write(`next: ${terminalSafe(firstRun.nextCommand)}\n`);
     for (const c of firstRun.choices)
       process.stderr.write(`choice: ${terminalSafe(c.command)}  (${terminalSafe(c.effect)})\n`);
   }
   emitNexusResult(
-    { ...login, firstRun },
-    nexusFirstRunSummary(login, firstRun),
+    { ...login, firstRun, ...(agentmbx ? { agentmbx } : {}) },
+    nexusFirstRunSummary(login, firstRun) + agentMbxLinkSummary(agentmbx),
     'login',
     operation,
   );

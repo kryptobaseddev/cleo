@@ -45,6 +45,24 @@ on every entry except those declared `event: pull_request`, which only gate the
 final PR head (`requiredChecks`, `packages/core/src/release/cut.ts`). An entry
 with no `event` keeps its earlier behaviour, so `cut` still judges it.
 
+Every changeset the cut releases must arrive through a merged pull request
+(D11209). The new changesets are the top-level `.changeset/*.md` files (README
+excluded) that the selected commit's tree adds over the previous tag's tree, so a
+changeset that already existed at the previous tag is never new, even when it
+was modified since (T14966). For each one, `cut` takes the newest first-parent
+commit in `<previous tag>..<sha>` whose diff against its first parent adds the
+file (`git log --first-parent --diff-merges=first-parent --diff-filter=A`). That
+is the pull request's merge or squash commit, so a changeset added inside a merge
+commit is found too, and GitHub's `commits/<sha>/pulls` must show a merged pull
+request for it. A changeset with no such commit, or whose commit shows no merged
+pull request, refuses the cut with `E_RELEASE_UNMERGED_CHANGESET` naming its
+path; an empty sha never reaches `gh` (`changesetAddCommit`,
+`packages/core/src/release/cut.ts`). The cut reads each new changeset as it is at
+the selected commit (`git show <sha>:<path>`) into a directory from CLEO's
+scratch API (`allocateScratch`, owner `release/cut`), parses it there and
+releases the directory when done, so a crashed cut leaves nothing the scratch
+sweep cannot remove (T15068).
+
 ### Stable `open` smoke gate (T14250)
 
 The fallback `open` path also enforces the smoke gate for versions without a

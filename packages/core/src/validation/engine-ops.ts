@@ -62,10 +62,15 @@ import {
   validateAtom,
 } from '../tasks/evidence.js';
 import { type EvidenceTree, resolveEvidenceTree } from '../tasks/evidence-tree.js';
-import { appendForceBypassLine, appendGateAuditLine } from '../tasks/gate-audit.js';
+import {
+  appendForceBypassLine,
+  appendGateAuditLine,
+  appendSignedGateAuditLine,
+} from '../tasks/gate-audit.js';
 import { describeGateNotes } from '../tasks/gate-notes.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
 import {
+  ciProofFor,
   createTaskGateReceipt,
   GATE_ADMISSION_REFUSED_PREFIX,
   GATE_CACHE_INVALID_PREFIX,
@@ -84,33 +89,6 @@ import {
   hasCallsiteCoverageLabel,
   hasEngineMigrationLabel,
 } from '../verification/evidence-atoms.js';
-import {
-  checkArchitectureDecisionManifest,
-  validateArchitectureDecisionTask,
-} from './protocols/architecture-decision.js';
-import {
-  checkArtifactPublishManifest,
-  validateArtifactPublishTask,
-} from './protocols/artifact-publish.js';
-import { checkConsensusManifest, validateConsensusTask } from './protocols/consensus.js';
-import { checkContributionManifest, validateContributionTask } from './protocols/contribution.js';
-import {
-  checkDecompositionManifest,
-  validateDecompositionTask,
-} from './protocols/decomposition.js';
-import {
-  checkImplementationManifest,
-  validateImplementationTask,
-} from './protocols/implementation.js';
-import { checkProvenanceManifest, validateProvenanceTask } from './protocols/provenance.js';
-import { checkReleaseManifest, validateReleaseTask } from './protocols/release.js';
-import { checkResearchManifest, validateResearchTask } from './protocols/research.js';
-import {
-  checkSpecificationManifest,
-  validateSpecificationTask,
-} from './protocols/specification.js';
-import { checkTestingManifest, validateTestingTask } from './protocols/testing.js';
-import { checkValidationManifest, validateValidationTask } from './protocols/validation.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -385,11 +363,24 @@ export interface GateVerifyParams {
    * skipped.
    */
   preview?: boolean;
+  /**
+   * When true, refuse unattested gate writes (missing signing broker AND no
+   * verified T15381 owner approval/override). Missing agent env NEVER counts
+   * as owner authority (T15383).
+   */
+  requireAttestation?: boolean;
 }
 
 export interface GateVerifyResult {
   /** Coverage assessed when evidence is recorded, independent of gate success. */
   knowledgeCoverage?: KnowledgeCoverage;
+  /**
+   * Cryptographic attestation class recorded for this write (T15383):
+   * - `'broker-attested'`: signed by an authenticated per-session signing broker.
+   * - `'owner-approved'`: authorized via T15381 owner approval or owner-marked TTY override.
+   * - `'unattested'`: no signing broker and no T15381 owner proof (missing env NEVER implies owner).
+   */
+  attestation?: 'broker-attested' | 'owner-approved' | 'unattested';
   taskId: string;
   title?: string;
   status?: string;
@@ -398,6 +389,8 @@ export interface GateVerifyResult {
   verificationStatus: 'passed' | 'pending';
   passed: boolean;
   round: number;
+  /** Approved closure waivers on the task (T14812); absent when it has none. */
+  closedByWaiver?: NonNullable<TaskVerification['closedByWaiver']>;
   requiredGates: VerificationGate[];
   missingGates: VerificationGate[];
   action?: 'view' | 'set_gate' | 'set_all' | 'reset' | 'preview';
@@ -641,6 +634,9 @@ export async function validateGateVerify(
         requiredGates: configGates,
         missingGates: missing,
         action: 'view',
+        ...(verification.closedByWaiver?.length
+          ? { closedByWaiver: verification.closedByWaiver }
+          : {}),
         ...gateNotesField(verification),
       });
     }
@@ -681,22 +677,30 @@ export async function validateGateVerify(
     // session on the owner's own terminal — may override; an agent without a
     // CLEO_AGENT_ROLE is fenced like a worker. Refusals are audited.
     const authority = isWriteRequiringEvidence
-      ? await resolveOwnerOverride(projectRoot, { surface: 'cleo verify', taskId, sessionId })
+      ? await resolveOwnerOverride(projectRoot, {
+          surface: 'cleo verify',
+          taskId,
+          sessionId,
+          // T14928: an owner approval is redeemed per task and single gate only.
+          ...(gate && !all && !multiTargets ? { gate } : {}),
+        })
       : { requested: false as const };
     if (authority.requested && !authority.allowed) {
       // @sync-invariant none:local-only a non-owner override is refused before any write; only the local audit log is appended
       return engineError(authority.code, authority.message, { fix: `cleo done ${taskId} --plan` });
     }
     const override = authority.requested
-      ? { override: true, reason: authority.reason }
-      : { override: false, reason: 'unspecified' };
+      ? { override: true, reason: authority.reason, approvalId: authority.approvalId }
+      : { override: false, reason: 'unspecified', approvalId: undefined };
 
     // T1501 / P0-5 — per-session CLEO_OWNER_OVERRIDE cap.
     // Enforce before the write proceeds so the error surfaces early.
     let sessionOverrideOrdinal: number | undefined;
     // T1504 — track worktree-context exemption so it can be logged in the bypass record.
     let isWorktreeCtx = false;
-    if (override.override && isWriteRequiringEvidence) {
+    // T14928: a redeemed owner approval is bounded by its signed task and gate
+    // list, not by the per-session override cap.
+    if (override.override && !override.approvalId && isWriteRequiringEvidence) {
       const command = (process.argv.slice(1).join(' ') || 'cleo').slice(0, 512);
 
       // T9505 — Resolve the cap sessionId: prefer the explicit sessionId from params,
@@ -854,7 +858,13 @@ export async function validateGateVerify(
             ...(params.preview ? { readOnly: true } : {}),
           });
           if (!check.ok) {
-            return engineError(check.codeName, check.reason, { fix: `cleo done ${taskId} --plan` });
+            return engineError(check.codeName, check.reason, {
+              fix: `cleo done ${taskId} --plan`,
+              // T14831: carry the structured required-check statuses to cleo complete.
+              ...('checksStatus' in check && check.checksStatus
+                ? { details: { checksStatus: check.checksStatus } }
+                : {}),
+            });
           }
           atoms.push(check.atom);
         }
@@ -969,6 +979,10 @@ export async function validateGateVerify(
             if (!check.ok) {
               return engineError(check.codeName, check.reason, {
                 fix: `cleo done ${taskId} --plan`,
+                // T14831: carry the structured required-check statuses to cleo complete.
+                ...('checksStatus' in check && check.checksStatus
+                  ? { details: { checksStatus: check.checksStatus } }
+                  : {}),
               });
             }
             overrideAtoms.push(check.atom);
@@ -1180,13 +1194,24 @@ export async function validateGateVerify(
             : [],
         ),
       );
+      // T14484: an advisory gate never holds the write, and neither does a test
+      // gate the merge sweep proved by the merge commit's green CI.
+      const owed = (index: number): boolean => {
+        const item = originalAcceptance[index];
+        return (
+          item === undefined ||
+          typeof item === 'string' ||
+          (!item.advisory && ciProofFor(taskId, item, index) === undefined)
+        );
+      };
       const linkedRefusals = (prefix: string) =>
         results
           .filter(
             (result) =>
               result.errorMessage?.startsWith(prefix) &&
               result.binding !== undefined &&
-              linked.has(result.binding.criterionId),
+              linked.has(result.binding.criterionId) &&
+              owed(result.index),
           )
           .map((result) => result.errorMessage!.replace('<taskId>', taskId));
       const notCached = linkedRefusals(GATE_NOT_CACHED_PREFIX);
@@ -1232,6 +1257,8 @@ export async function validateGateVerify(
         (item, index) =>
           typeof item === 'string' ||
           item.advisory ||
+          // T14484: the merge commit's green CI ran this typed test gate.
+          ciProofFor(taskId, item, index) !== undefined ||
           verification.gateResults?.some(
             (result) =>
               result.index === index &&
@@ -1314,6 +1341,109 @@ export async function validateGateVerify(
         }
       });
 
+    // T15383: fail closed BEFORE persisting any gate mutation when an agent
+    // write (or any attestation-required write) cannot reach an authenticated
+    // signing broker. Missing agent env (`env -u CLEO_AGENT_ROLE -u
+    // CLEO_SIGNING_BROKER_SOCKET`) NEVER proves owner identity: without a
+    // broker or verified T15381 owner approval/override it is recorded as
+    // `'unattested'` (never signed with `.cleo/keys/cleo-identity.json`, never
+    // counted as an agent attestation, and refused whenever attestation is
+    // required).
+    let activeAuditBroker: import('../identity/signing-broker.js').SigningBrokerClient | null =
+      null;
+    let isAgentAuditWrite = false;
+    let auditAttestation: 'broker-attested' | 'owner-approved' | 'unattested' = 'unattested';
+    const explicitBrokerSocket = Boolean(process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim());
+    const requireAttestation =
+      params.requireAttestation === true || process.env['CLEO_REQUIRE_ATTESTATION'] === '1';
+    const isVerifiedOwnerApproval = Boolean(
+      override.override && authority.requested && authority.allowed,
+    );
+    if (action && action !== 'view') {
+      const { isAgentRoleForbidden } = await import('../security/owner-override-auth.js');
+      const { resolveBrokerClientFromEnv, SigningBrokerError } = await import(
+        '../identity/signing-broker.js'
+      );
+      isAgentAuditWrite = Boolean(process.env['CLEO_AGENT_ROLE']?.trim()) || isAgentRoleForbidden();
+      activeAuditBroker = resolveBrokerClientFromEnv(process.env, {
+        allowDefaultSocket: true,
+      });
+      if (activeAuditBroker !== null) {
+        try {
+          await activeAuditBroker.whoami();
+          auditAttestation = 'broker-attested';
+        } catch (err) {
+          if (
+            isAgentAuditWrite ||
+            explicitBrokerSocket ||
+            (requireAttestation && !isVerifiedOwnerApproval)
+          ) {
+            const code = err instanceof SigningBrokerError ? err.code : 'E_SIGNING_BROKER_REQUIRED';
+            const message = err instanceof Error ? err.message : String(err);
+            // @sync-invariant none:local-only fail-closed broker authentication check for gate verification
+            return engineError(code, message, {
+              exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+              fix: 'Ensure the signing broker is running and this agent root process is registered before writing verification gates.',
+            });
+          }
+          // Caller has no agent env, no explicit socket, and isn't registered
+          // on an unrelated default broker: fall through to unattested / owner-approved.
+          activeAuditBroker = null;
+        }
+      }
+      if (activeAuditBroker === null) {
+        if (isAgentAuditWrite) {
+          // @sync-invariant none:local-only fail-closed broker check for agent gate verification
+          return engineError(
+            'E_SIGNING_BROKER_REQUIRED',
+            'E_SIGNING_BROKER_REQUIRED: agent gate verification requires an active signing broker; refusing to record an unsigned gate audit.',
+            {
+              exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+              fix: 'Start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) and export CLEO_SIGNING_BROKER_SOCKET for this agent process tree.',
+            },
+          );
+        }
+        if (isVerifiedOwnerApproval) {
+          auditAttestation = 'owner-approved';
+        } else {
+          auditAttestation = 'unattested';
+          if (requireAttestation) {
+            // @sync-invariant none:local-only fail-closed attestation check when caller has neither broker nor T15381 owner proof
+            return engineError(
+              'E_SIGNING_BROKER_REQUIRED',
+              'E_SIGNING_BROKER_REQUIRED: unattested gate verification refused; missing agent env is unattested (never owner) and never falls back to .cleo/keys/cleo-identity.json.',
+              {
+                exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+                fix: 'Authenticate through the signing broker (CLEO_SIGNING_BROKER_SOCKET) or the T15381 owner-approval path (CLEO_OWNER_APPROVAL / owner-marked TTY override).',
+              },
+            );
+          }
+        }
+      }
+      // T15383: record the visible per-gate attestation status directly on
+      // `task.verification.attestation` so `cleo show --full` surfaces
+      // `unattested` / `broker-attested` / `owner-approved` alongside the
+      // audit log (and never counts an unattested write as a signed agent act).
+      if (action === 'reset') {
+        delete verification.attestation;
+      } else {
+        const attestedGates: VerificationGate[] = multiTargets
+          ? [...multiTargets]
+          : all
+            ? [...configGates]
+            : gate && VALID_GATES.includes(gate as VerificationGate)
+              ? [gate as VerificationGate]
+              : [];
+        if (attestedGates.length > 0) {
+          const nextAttestation = { ...(verification.attestation ?? {}) };
+          for (const g of attestedGates) {
+            nextAttestation[g] = auditAttestation;
+          }
+          verification.attestation = nextAttestation;
+        }
+      }
+    }
+
     if (typedExecution) {
       await worktreeScope.run(
         captureProjectScope(projectRoot, {
@@ -1350,15 +1480,24 @@ export async function validateGateVerify(
         sessionId,
         passed: verification.passed,
         override: override.override,
+        attestation: auditAttestation,
       };
 
-      try {
-        // T12625: a multi-gate write logs one line per gate with that gate's
-        // own atoms, the shape every single-gate write already has.
+      const writeGateAudit = async (entry: Parameters<typeof appendGateAuditLine>[1]) => {
+        if (activeAuditBroker !== null) {
+          await appendSignedGateAuditLine(projectRoot, entry, activeAuditBroker);
+        } else {
+          await appendGateAuditLine(projectRoot, entry);
+        }
+      };
+
+      // T15383: for agent writes, signed gate audit persistence fails closed
+      // (never silently swallowed into an unsigned fallback).
+      const writeAllGateAudits = async () => {
         if (multiTargets) {
           for (const g of multiTargets) {
             for (const attempt of perGateAtoms.get(g) ?? []) {
-              await appendGateAuditLine(projectRoot, {
+              await writeGateAudit({
                 ...auditRecord,
                 gate: g,
                 action: 'set',
@@ -1366,7 +1505,30 @@ export async function validateGateVerify(
               });
             }
           }
-        } else await appendGateAuditLine(projectRoot, auditRecord);
+        } else {
+          await writeGateAudit(auditRecord);
+        }
+      };
+
+      if (isAgentAuditWrite || explicitBrokerSocket || requireAttestation) {
+        try {
+          await writeAllGateAudits();
+        } catch (err) {
+          const { SigningBrokerError } = await import('../identity/signing-broker.js');
+          const code = err instanceof SigningBrokerError ? err.code : 'E_SIGNING_BROKER_REQUIRED';
+          const message = err instanceof Error ? err.message : String(err);
+          // @sync-invariant none:local-only fail-closed signed gate audit enforcement
+          return engineError(code, message, {
+            exitCode: ExitCode.NEXUS_PERMISSION_DENIED,
+            fix: 'Ensure the signing broker is running and reachable for this agent process tree.',
+          });
+        }
+      }
+
+      try {
+        if (!(isAgentAuditWrite || explicitBrokerSocket || requireAttestation)) {
+          await writeAllGateAudits();
+        }
         if (override.override && action !== 'reset') {
           // T1501: include sessionOverrideOrdinal in the force-bypass record.
           // T1504: include workTreeContext when the override was exempt from the cap counter.
@@ -1378,6 +1540,16 @@ export async function validateGateVerify(
             ...(sessionOverrideOrdinal !== undefined ? { sessionOverrideOrdinal } : {}),
             ...(isWorktreeCtx ? { workTreeContext: true } : {}),
           });
+          // T14928: the approval's redemption is audited once its gate is written.
+          if (override.approvalId && gate) {
+            const { recordOwnerApprovalRedemption } = await import('../security/owner-approval.js');
+            recordOwnerApprovalRedemption(projectRoot, {
+              id: override.approvalId,
+              taskId,
+              gate,
+              sessionId: authority.requested && authority.allowed ? authority.sessionId : null,
+            });
+          }
         } else if ((sharedEvidenceAcknowledged || sharedAtomWarned) && action !== 'reset') {
           // T1502: log shared-evidence state even on non-override writes.
           await appendForceBypassLine(projectRoot, {
@@ -1434,6 +1606,7 @@ export async function validateGateVerify(
       requiredGates: configGates,
       missingGates: missing,
       action,
+      ...(action !== 'view' ? { attestation: auditAttestation } : {}),
     };
 
     if (action === 'set_gate') {
@@ -1534,6 +1707,9 @@ export async function validateProtocolConsensus(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkConsensusManifest, validateConsensusTask } = await import(
+      './protocols/consensus.js'
+    );
     const { mode, strict, votingMatrixFile } = params;
 
     if (mode === 'task') {
@@ -1566,6 +1742,9 @@ export async function validateProtocolContribution(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkContributionManifest, validateContributionTask } = await import(
+      './protocols/contribution.js'
+    );
     const { mode, strict } = params;
 
     if (mode === 'task') {
@@ -1595,6 +1774,9 @@ export async function validateProtocolDecomposition(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkDecompositionManifest, validateDecompositionTask } = await import(
+      './protocols/decomposition.js'
+    );
     const { mode, strict, epicId } = params;
 
     if (mode === 'task') {
@@ -1624,6 +1806,9 @@ export async function validateProtocolImplementation(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkImplementationManifest, validateImplementationTask } = await import(
+      './protocols/implementation.js'
+    );
     const { mode, strict } = params;
 
     if (mode === 'task') {
@@ -1653,6 +1838,9 @@ export async function validateProtocolSpecification(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkSpecificationManifest, validateSpecificationTask } = await import(
+      './protocols/specification.js'
+    );
     const { mode, strict, specFile } = params;
 
     if (mode === 'task') {
@@ -1682,6 +1870,7 @@ export async function validateProtocolResearch(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkResearchManifest, validateResearchTask } = await import('./protocols/research.js');
     const { mode, strict, hasCodeChanges } = params;
     if (mode === 'task') {
       if (!params.taskId) {
@@ -1709,6 +1898,9 @@ export async function validateProtocolArchitectureDecision(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkArchitectureDecisionManifest, validateArchitectureDecisionTask } = await import(
+      './protocols/architecture-decision.js'
+    );
     const { mode, strict, adrContent, status, hitlReviewed, downstreamFlagged, persistedInDb } =
       params;
     const adrOpts = { strict, adrContent, status, hitlReviewed, downstreamFlagged, persistedInDb };
@@ -1738,6 +1930,9 @@ export async function validateProtocolValidation(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkValidationManifest, validateValidationTask } = await import(
+      './protocols/validation.js'
+    );
     const { mode, strict, specMatchConfirmed, testSuitePassed, protocolComplianceChecked } = params;
     const validationOpts = {
       strict,
@@ -1771,6 +1966,7 @@ export async function validateProtocolTesting(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkTestingManifest, validateTestingTask } = await import('./protocols/testing.js');
     const {
       mode,
       strict,
@@ -1832,6 +2028,7 @@ export async function validateProtocolRelease(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkReleaseManifest, validateReleaseTask } = await import('./protocols/release.js');
     const { mode, strict, version, hasChangelog } = params;
     const releaseOpts = { strict, version, hasChangelog };
     if (mode === 'task') {
@@ -1860,6 +2057,9 @@ export async function validateProtocolArtifactPublish(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkArtifactPublishManifest, validateArtifactPublishTask } = await import(
+      './protocols/artifact-publish.js'
+    );
     const { mode, strict, artifactType, buildPassed } = params;
     const artifactOpts = { strict, artifactType, buildPassed };
     if (mode === 'task') {
@@ -1888,6 +2088,9 @@ export async function validateProtocolProvenance(
   params: ProtocolValidationParams,
 ): Promise<EngineResult> {
   try {
+    const { checkProvenanceManifest, validateProvenanceTask } = await import(
+      './protocols/provenance.js'
+    );
     const { mode, strict, hasAttestation, hasSbom } = params;
     const provenanceOpts = { strict, hasAttestation, hasSbom };
     if (mode === 'task') {

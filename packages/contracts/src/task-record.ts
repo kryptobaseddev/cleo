@@ -81,6 +81,17 @@ export interface TaskRecord extends RecordProjectionDisclosure {
   /** Canonical text criteria and typed gates, preserved in full record projections. */
   acceptance?: AcceptanceItem[];
   notes?: string[];
+  /** Explicit tasks.show projection. The original notes remain available in full. */
+  notePage?: {
+    items: string[];
+    total: number;
+    nextBeforeNote: number | null;
+    /** Records after this page and the next contiguous tasks.show read, oldest first. */
+    newer?: {
+      count: number;
+      params: { taskId: string; recentNotes: number; beforeNote: number };
+    };
+  };
   labels?: string[];
   size?: string | null;
   epicLifecycle?: string | null;
@@ -123,6 +134,12 @@ export interface TaskRecord extends RecordProjectionDisclosure {
    * @task T944
    */
   severity?: string | null;
+  /** Who or what the task is waiting on (T14921): owner | person | pr | lab | ci. */
+  waitingOn?: string | null;
+  /** The party or condition that ends the wait (T14997). */
+  waitingFor?: string | null;
+  /** When to look at the wait again, ISO-8601 (T14997). */
+  waitingUntil?: string | null;
   /**
    * The agent work lease held on this task (T12502); absent when unclaimed.
    * Surfaced so `cleo show` reads back what `cleo claim` wrote (T14165).

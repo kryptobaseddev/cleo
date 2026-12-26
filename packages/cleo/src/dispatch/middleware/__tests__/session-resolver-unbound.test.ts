@@ -9,6 +9,8 @@
  * @task T12500
  */
 
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '@cleocode/core/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createSessionResolver } from '../session-resolver.js';
@@ -67,6 +69,52 @@ describe('createSessionResolver — unbound mutations (T12500)', () => {
 
     expect(hook).not.toHaveBeenCalled();
     expect(next).toHaveBeenCalledTimes(3);
+  });
+
+  it('binds the request to an implicitly started session and skips the warning (T14996)', async () => {
+    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    const warn = vi.fn(async () => undefined);
+    const next = vi.fn(async () => ok);
+    const req = makeRequest('mutate', 'tasks');
+    const resolver = createSessionResolver(
+      async () => null,
+      warn,
+      async () => 'ses_implicit',
+    );
+
+    await expect(resolver(req, next)).resolves.toBe(ok);
+    expect(req.sessionId).toBe('ses_implicit');
+    expect(warn).not.toHaveBeenCalled();
+
+    // No session started (or the start threw): the call stays unbound and is warned about.
+    const unbound = makeRequest('mutate', 'tasks');
+    await createSessionResolver(
+      async () => null,
+      warn,
+      async () => {
+        throw new Error('no store');
+      },
+    )(unbound, next);
+    expect(unbound.sessionId).toBeUndefined();
+    expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it('T15777: refuses an ambiguous restart without dispatching an unbound mutation', async () => {
+    const next = vi.fn(async () => ok);
+    const details = { field: 'sessionId', candidates: ['ses_one', 'ses_two'] };
+    const fix = 'cleo session resume <id>';
+    const resolver = createSessionResolver(
+      async () => null,
+      vi.fn(),
+      async () => {
+        throw new CleoError(ExitCode.SESSION_AMBIGUOUS, 'Several sessions match', { details, fix });
+      },
+    );
+    expect(await resolver(makeRequest('mutate', 'tasks'), next)).toMatchObject({
+      success: false,
+      error: { code: 'E_SESSION_AMBIGUOUS', details, fix },
+    });
+    expect(next).not.toHaveBeenCalled();
   });
 
   it('never fails the command when the hook throws', async () => {

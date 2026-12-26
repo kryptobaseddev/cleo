@@ -33,6 +33,7 @@ import type {
   SyncAPI,
   TasksAPI,
 } from '@cleocode/contracts';
+import { memoryFetchIdsSchema } from '@cleocode/contracts/operations/memory.js';
 // Admin
 import { exportTasks } from './admin/export.js';
 import { importTasks } from './admin/import.js';
@@ -278,7 +279,7 @@ export class Cleo {
     return {
       start: (p) => startSession(root, { name: p.name, scope: p.scope, startTask: p.startTask }),
       end: (p) => endSession(root, { note: p?.note }),
-      status: () => sessionStatus(root, {}),
+      status: (params) => sessionStatus(root, params),
       resume: (id) => resumeSession(root, { sessionId: id }),
       list: (p) => listSessions(root, { status: p?.status, limit: p?.limit }),
       find: (p) =>
@@ -318,8 +319,20 @@ export class Cleo {
     const root = this.projectRoot;
     return {
       observe: (p) => observeBrain(root, { text: p.text, title: p.title, type: p.type }),
-      find: (p) => searchBrainCompact(root, { query: p.query, limit: p.limit, tables: p.tables }),
-      fetch: (p) => fetchBrainEntries(root, { ids: p.ids }),
+      find: (p) =>
+        searchBrainCompact(root, {
+          query: p.query,
+          limit: p.limit,
+          tables: p.tables,
+          includePartial: p.includePartial,
+          includeHistory: p.includeHistory,
+          dateStart: p.dateStart,
+          dateEnd: p.dateEnd,
+          since: p.since,
+          peerId: p.peerId,
+          includeGlobal: p.includeGlobal,
+        }),
+      fetch: async (p) => fetchBrainEntries(root, { ids: memoryFetchIdsSchema.parse(p?.ids) }),
       timeline: (p) =>
         timelineBrain(root, {
           anchor: p.anchor,

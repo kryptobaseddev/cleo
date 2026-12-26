@@ -794,6 +794,20 @@ export async function verifyPackedProviderProcess(app, input, expected) {
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
+/**
+ * T15072: on a POSIX install, postinstall rewrites the installed cleo
+ * bin/cleo.js's first line into a two-line `#!/bin/sh` launcher prelude
+ * (packages/cleo/bin/install-launcher.js). Put the packed shebang back so the
+ * rest of the file is still verified byte for byte.
+ */
+function withoutLauncherPrelude(pkgName, path, bytes) {
+  if (pkgName !== '@cleocode/cleo' || path !== 'bin/cleo.js') return bytes;
+  const lines = bytes.toString('utf8').split('\n');
+  if ((lines[0] !== '#!/bin/sh' && lines[0] !== '#!/bin/dash') || !lines[1]?.startsWith('":" //;'))
+    return bytes;
+  return Buffer.from(['#!/usr/bin/env node', ...lines.slice(2)].join('\n'), 'utf8');
+}
+
 const STUDIO_GUARD =
   "import childProcess from 'node:child_process';\nimport net from 'node:net';\nimport { appendFileSync } from 'node:fs';\nimport { syncBuiltinESMExports } from 'node:module';\nconst port = Number(process.env.CLEO_TEST_STUDIO_PORT);\nconst entry = process.env.CLEO_TEST_STUDIO_ENTRY;\nconst receipt = process.env.CLEO_TEST_RUNTIME_RECEIPT;\nfunction record(action, details) { appendFileSync(receipt, JSON.stringify({pid:process.pid,action,details})+'\\n'); }\nfunction deny(action, details) { record('denied:'+action, details); throw new Error('Runtime fixture denied '+action); }\nconst spawn = childProcess.spawn;\nchildProcess.spawn = function(command, args, options) {\n if (command !== 'node' || args?.length !== 1 || args[0] !== entry) return deny('spawn', {command,args});\n const child = spawn.call(this,command,args,options); record('studio-child',{pid:child.pid,entry}); return child;\n};\nfor (const name of ['exec','execSync','execFile','execFileSync','spawnSync','fork']) childProcess[name] = (...args) => deny(name, String(args[0]));\nconst listen = net.Server.prototype.listen;\nnet.Server.prototype.listen = function(...args) {\n const opt = typeof args[0] === 'object' ? args[0] : {port:args[0],host:args[1]};\n if (Number(opt.port) !== port || opt.host !== '127.0.0.1') return deny('listen',opt);\n record('listen',{port,host:opt.host}); return listen.apply(this,args);\n};\nconst connect = net.Socket.prototype.connect;\nnet.Socket.prototype.connect = function(...args) {\n const first = Array.isArray(args[0]) ? args[0][0] : args[0];\n const opt = typeof first === 'object' ? first : {port:first,host:args[1]};\n if (Number(opt.port) !== port || opt.host !== '127.0.0.1') return deny('connect',opt);\n return connect.apply(this,args);\n};\nconst fetch = globalThis.fetch;\nglobalThis.fetch = function(input, init) {\n const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);\n if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || Number(url.port) !== port) return deny('fetch',url.href);\n return fetch(input,init);\n};\nsyncBuiltinESMExports();\n";
 const MODEL_GUARD =
@@ -1238,6 +1252,41 @@ export async function verifyPackedRuntime(app, root, env, options = {}) {
   return JSON.parse(processResult.stdout);
 }
 
+const MODEL_PROBE_MS = 240_000;
+
+/**
+ * Retry one timed-out ONNX download without repeating installation or extending
+ * either deadline. Other failures, including native inference errors, propagate.
+ * @param {(timeout: number) => string} probe - Installed embedding probe.
+ * @param {number} deadlineAt - Absolute deadline of the enclosing runtime worker.
+ * @returns {Promise<string>} The real probe's stdout.
+ */
+export async function runPackedEmbedding(probe, deadlineAt) {
+  const start = Date.now();
+  const end = Math.min(deadlineAt, start + MODEL_PROBE_MS);
+  if (end <= start) throw new Error('Packed embedding deadline expired');
+  try {
+    return await probe(end - start);
+  } catch (error) {
+    const backoff = PACKED_INSTALL_BACKOFF_MS[0];
+    if (
+      error?.signal ||
+      !/^Error: Gateway timeout error occurred while trying to load file: "https:\/\/huggingface\.co\/[^"\s]+\/resolve\/[^"\s]+\.onnx"\.$/m.test(
+        error?.stderr ?? '',
+      ) ||
+      end - Date.now() <= backoff
+    )
+      throw error;
+    process.stderr.write(
+      `packed-install-smoke: model download gateway timeout, retrying once in ${backoff} ms\n`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, backoff));
+    const remaining = end - Date.now();
+    if (remaining <= 0) throw error;
+    return probe(remaining);
+  }
+}
+
 /** Keep deliberate Studio descendants alive until the entire observed scope ends. */
 async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
   const scope = observePackedScope();
@@ -1482,10 +1531,14 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
     }
     if (!cpus.length || cpus.some((cpu) => !Number.isInteger(cpu)))
       throw new Error('Could not establish bounded CPU affinity.');
-    const output = runWithinScope(
-      'taskset',
-      ['-c', cpus.join(','), process.execPath, '--input-type=module', '-e', EMBEDDING_PROBE],
-      { cwd: app, env: modelEnv, timeout: 240_000 },
+    const output = await runPackedEmbedding(
+      (timeout) =>
+        runWithinScope(
+          'taskset',
+          ['-c', cpus.join(','), process.execPath, '--input-type=module', '-e', EMBEDDING_PROBE],
+          { cwd: app, env: modelEnv, timeout },
+        ),
+      deadlineAt,
     );
     const result = JSON.parse(output);
     if (
@@ -1502,7 +1555,7 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
       throw new Error('Native embedding modules escaped installed package identity.');
     writeFileSync(
       join(root, 'embedding.json'),
-      JSON.stringify({ ...result, cpuAffinity: cpus, deadlineMs: 240_000 }, null, 2),
+      JSON.stringify({ ...result, cpuAffinity: cpus, deadlineMs: MODEL_PROBE_MS }, null, 2),
     );
     writeFileSync(
       join(root, 'model-manifest.json'),
@@ -1687,7 +1740,7 @@ async function main({
         const installedFile = join(installedRoot, file.path);
         if (!realpathSync(installedFile).startsWith(installedRoot + '/'))
           throw new Error(`Installed file escapes package: ${file.path}`);
-        const bytes = readFileSync(installedFile);
+        const bytes = withoutLauncherPrelude(pkg.name, file.path, readFileSync(installedFile));
         if (bytes.length !== file.bytes || sha256(bytes) !== file.sha256)
           throw new Error(`Installed content differs: ${pkg.name}/${file.path}`);
       }
@@ -1761,6 +1814,42 @@ syncBuiltinESMExports();
     writeFileSync(join(root, 'version.txt'), version + '\n');
     assertPackedVersion(version, expected);
     manifest.coverage.cliVersion = 'verified';
+    // Exercise the installed flag parser and dispatch without contacting the host's Orca.
+    const workers = JSON.parse(
+      await runInstalled(process.execPath, [binary, 'session', 'board', '--workers'], {
+        cwd: env.CLEO_ROOT,
+        env: { ...env, ORCA_CLI_COMMAND: join(root, 'absent-orca') },
+        timeout: 30_000,
+        systemdControl,
+      }),
+    );
+    if (
+      !workers.success ||
+      workers.data?.source !== 'orca' ||
+      workers.data.coverage !== 'unavailable'
+    )
+      throw new Error('Installed cleo session board --workers did not report unavailable Orca.');
+    manifest.coverage.workerBoard = 'verified-installed-flag';
+    if (process.platform !== 'win32') {
+      // T15072: postinstall must have installed the single-process launcher, and
+      // an exec of the bin (how users run cleo, through its shebang) must work.
+      const installedBin = readFileSync(realpathSync(binary), 'utf8').split('\n');
+      if (
+        (installedBin[0] !== '#!/bin/sh' && installedBin[0] !== '#!/bin/dash') ||
+        !installedBin[1]?.startsWith('":" //;')
+      )
+        throw new Error('Installed CLI is missing the single-process launcher (T15072).');
+      const execVersion = (
+        await runInstalled(binary, ['--version'], {
+          cwd: env.CLEO_ROOT,
+          env,
+          timeout: 30_000,
+          systemdControl,
+        })
+      ).trim();
+      assertPackedVersion(execVersion, expected);
+      manifest.coverage.cliLauncher = 'verified-installed-exec';
+    }
     if (installOnly) {
       // T14629: the native optional dependencies may be skipped on this platform;
       // record which ones the install kept so a skip is visible, never silent.

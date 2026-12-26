@@ -30,7 +30,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { WorktreeLockRecord } from '@cleocode/contracts';
 import { BRANCH_LOCK_ERROR_CODES, ExitCode } from '@cleocode/contracts';
-import { resolveWorktreeTaskLockPath } from '@cleocode/paths';
+import { resolveNoindexWorktreeRoot, resolveWorktreeTaskLockPath } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computeProjectHash, resolveTaskWorktreePath } from '../paths.js';
 import { createWorktree } from '../worktree-create.js';
@@ -423,7 +423,10 @@ describe('createWorktree — per-task lock (T12506)', () => {
     git(['add', 'pnpm-lock.yaml'], projectRoot);
     git(['commit', '-m', 'lockfile'], projectRoot);
     const projectHash = computeProjectHash(projectRoot);
-    const worktreePath = resolveTaskWorktreePath(projectHash, 'T7011');
+    // T14803: the path createWorktree will use. Before the first spawn the project's
+    // Worktrees.noindex root does not exist yet, so the hash-only lookup still names
+    // the legacy root; the project-root lookup names the root createWorktree creates.
+    const worktreePath = join(resolveNoindexWorktreeRoot(projectRoot), 'T7011');
     const respawn = () =>
       createWorktree(projectRoot, {
         taskId: 'T7011',
@@ -468,7 +471,10 @@ describe('createWorktree — per-task lock (T12506)', () => {
     git(['add', 'pnpm-lock.yaml'], projectRoot);
     git(['commit', '-m', 'lockfile'], projectRoot);
     const projectHash = computeProjectHash(projectRoot);
-    const worktreePath = resolveTaskWorktreePath(projectHash, 'T7014');
+    // T14803: the path createWorktree will use. Before the first spawn the project's
+    // Worktrees.noindex root does not exist yet, so the hash-only lookup still names
+    // the legacy root; the project-root lookup names the root createWorktree creates.
+    const worktreePath = join(resolveNoindexWorktreeRoot(projectRoot), 'T7014');
     const holder = { sessionId: 'ses_same', agentId: 'agent-same' };
 
     // Between the ownership check and the removal, the same caller re-enters

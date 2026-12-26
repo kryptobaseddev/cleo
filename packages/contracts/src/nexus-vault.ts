@@ -223,8 +223,10 @@ export interface CloudSyncPushEnableResult {
    * `joined`: this store holds the stream's journal checkpoint another device cut, and now pushes its
    * own writes and pulls the stream's after it, with no genesis of its own (T13312). A store that
    * never synced with the stream joins too, keeping its own rows (see `merged`, T13466).
+   * `kept-off`: an automatic enable (login, cloud restore) left a store the operator turned off
+   * with `cleo sync disable` off and warned `W_SYNC_DISABLED_KEPT` (T14911).
    */
-  status: 'enabled' | 'resumed' | 'already' | 'joined';
+  status: 'enabled' | 'resumed' | 'already' | 'joined' | 'kept-off';
   /**
    * A merge join (T13466): stream rows adopted here, this store's own rows emitted as its first
    * transactions, and stream rows not placed (an unresolved reference). `overwritten` lists fields of
@@ -339,6 +341,20 @@ export interface CloudRestoreResult {
     reason: 'vault-restore' | 'file-identity' | 'foreign-device' | null;
   } | null;
   warnings: CloudWarning[];
+  /**
+   * The step that makes a project restored into another directory usable: the
+   * restored project is only a project from inside that directory (T14901).
+   * Absent when the store is global or already is the current directory.
+   */
+  next?: CloudRestoreNext;
+}
+
+/** The `cd` step after `cleo cloud restore --into <dir>` (T14901). */
+export interface CloudRestoreNext {
+  /** The directory to run the next `cleo` command from. */
+  cd: string;
+  /** The same step as a shell command, with the path quoted when it needs it. */
+  command: string;
 }
 
 /**

@@ -9,7 +9,8 @@
  * @task T14101
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -20,27 +21,32 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { hostname, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   AcceptanceGate,
   AcceptanceGateResult,
   EvidenceAtom,
   GhPrViewPayload,
+  MergeSweepReclaimedLock,
   MergeSweepResult,
   ReviewVerdict,
+  Session,
   TaskVerification,
+  WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readProjectInfoAtDirectorySync } from '../../project-scope.js';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readProjectInfoAtDirectorySync, worktreeScope } from '../../project-scope.js';
 import { CURRENT_HEAD_STAND_IN_OPEN, defaultFlakeFixProof } from '../../release/ci-evidence.js';
 import { getActiveSessionInfo } from '../../sessions/session-enforcement.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createOperationExecutionContext } from '../../store/background-ops.js';
+import { withLockSync } from '../../store/lock.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../add.js';
+import { createTaskCommandContext } from '../command-context.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import { previewTaskGates } from '../gate-preview.js';
 import { type GateCacheEntry, gateInputsHash } from '../gate-result-cache.js';
@@ -52,6 +58,7 @@ import {
   runTaskGates,
 } from '../gate-runner.js';
 import {
+  acquireHeartbeatLock,
   acquireMergeSweepLock,
   claimMergeSweep,
   defaultMergeCloseDeps,
@@ -59,7 +66,10 @@ import {
   ghEnv,
   judgeMergedPr,
   lockHolds,
+  looseMergeDirectives,
   MERGE_CLOSE_AUDIT_ACTION,
+  MERGE_CLOSE_REFRESH_LOG,
+  MERGE_LIFECYCLE_AUDIT_ACTION,
   MERGE_SWEEP_INTERVAL_MS,
   MERGE_SWEEP_LOCK_STALE_MS,
   MERGE_SWEEP_MAX_PAGES,
@@ -71,12 +81,15 @@ import {
   mergeSweepSpawnAllowed,
   newestStatus,
   parseMergeDirectives,
+  refreshMergeCloseStatus,
+  rewriteMergeDirectives,
   stealStaleLock,
   sweepMergedClosures,
   sweepRegisteredProjects,
 } from '../merge-close.js';
 import { reqAdd } from '../req.js';
 import { REVIEW_VERDICT_ACTION } from '../review-verdict.js';
+import { proveTypedGatesByCi, readTestResultsArtifacts } from '../typed-gate-ci.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -243,7 +256,9 @@ describe('merge-tree typed-gate cache (T14596)', () => {
       ).rejects.toMatchObject({
         message:
           'Typed requirement MIGRATE-1 input inventory predates test-file capture; re-run verification to migrate the stored pass',
-        fix: `cd '${root}' && cleo verify ${id} --gate testsPassed --evidence 'tool:test' --run-typed`,
+        fix: createTaskCommandContext(root, root).cleo(
+          `cleo verify ${id} --gate testsPassed --evidence 'tool:test' --run-typed`,
+        ),
       });
     } finally {
       execution.close();
@@ -589,7 +604,7 @@ describe('merge-tree typed-gate cache (T14596)', () => {
     ) {
       expect(sweep.closed).toEqual([]);
       // The command's shell behaviour is proven in merged-gate-checkout-deps.test.ts.
-      const command = mergedGateVerifyCommand(id, root, merge, 'MERGE-1');
+      const command = mergedGateVerifyCommand(id, root, root, merge, 'MERGE-1');
       expect(waitingOn(sweep).split(' Run `').at(-1)).toBe(`${command}\`.`);
       if (source === 'legacy-schema')
         expect(waitingOn(sweep)).toContain('re-run verification to migrate');
@@ -665,6 +680,7 @@ function fakeDeps(
       runId: number;
       status: string;
       conclusion: string | null;
+      url?: string;
     } | null,
     canRerun: true,
     /** What gh targets and the store's own remote (T14711). */
@@ -767,6 +783,46 @@ describe('PR body lines (T14101)', () => {
     expect(errors).toHaveLength(3);
     expect(errors[0]).toMatch(/Closes: T#### AC1,AC2/);
     expect(errors[2]).toMatch(/T3 is named on more than one/);
+  });
+});
+
+describe('malformed lines name the exact rewrite (T14774, Vida lessons 2026-12-10)', () => {
+  it('keeps the strict grammar but says what to write for each Vida form', () => {
+    const bare = parseMergeDirectives('Closes: T2660');
+    expect(bare.directives).toEqual([]);
+    expect(bare.errors[0]).toMatch(/rewrite as: Closes: T2660 AC…/);
+    const multi = parseMergeDirectives('Closes: T2593, T2594');
+    expect(multi.errors[0]).toMatch(/rewrite as: Closes: T2593 AC… \| Closes: T2594 AC…/);
+    const prose = parseMergeDirectives('Refs: T2663, T2664 (supersedes #1165, #1166)');
+    expect(prose.errors[0]).toMatch(/Refs: T2663 AC… \| Refs: T2664 AC…/);
+    const twice = parseMergeDirectives('Closes: T2609 AC1,AC2,AC3,AC4\nRefs: T2609 AC5');
+    expect(twice.directives).toHaveLength(1);
+    expect(twice.errors[0]).toMatch(/rewrite as: Closes: T2609 AC1,AC2,AC3,AC4,AC5/);
+  });
+
+  it('reads every CLEO item loosely and folds a task named twice', () => {
+    expect(
+      looseMergeDirectives('Refs: T1 AC1\nCloses: T1 AC2\nCloses: T2, T3 AC1 (note)\nCloses #9'),
+    ).toEqual([
+      { kind: 'closes', taskId: 'T1', acs: ['AC1', 'AC2'] },
+      { kind: 'closes', taskId: 'T2', acs: [] },
+      { kind: 'closes', taskId: 'T3', acs: ['AC1'] },
+    ]);
+  });
+
+  it('expands a bare id to the task criteria from the store', async () => {
+    const id = await seedTask(['first criterion', 'second criterion']);
+    expect(await rewriteMergeDirectives(root, `Closes: ${id}, T999999 (supersedes #1)`)).toEqual([
+      `Closes: ${id} AC1,AC2`,
+      'Closes: T999999 AC…',
+    ]);
+  });
+
+  it('the sweep reports the exact rewrite when a merged PR closes nothing', async () => {
+    const id = await seedTask(['first criterion']);
+    const { deps } = fakeDeps([pr(41, `Closes: ${id}`)]);
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.prs[0]?.closesNothing).toMatch(new RegExp(`Exact rewrite: Closes: ${id} AC1`));
   });
 });
 
@@ -930,6 +986,9 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(asked).not.toContain('repos/{owner}/{repo}/pulls/1/files?per_page=100&page=1');
     // An unreadable listing is null, never an empty proof.
     expect(await proof.listMergedPrsAt(['0'.repeat(40)], root)).toBeNull();
+    // T14966: an empty sha never reaches gh (`commits//pulls` is an HTTP 422).
+    expect(await proof.listMergedPrsAt([''], root)).toEqual([]);
+    expect(asked).not.toContain('repos/{owner}/{repo}/commits//pulls');
     const fix = prs?.[0];
     if (!fix) throw new Error('no PR');
     // No verdicts yet: not verdict-backed.
@@ -1057,6 +1116,47 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(calls.record).toHaveLength(1);
     expect(calls.complete).toHaveLength(1);
     expect(await mergeRows(id)).toHaveLength(1);
+  });
+
+  it('a Refs: binding of a PR does not hide the Closes: line its body is edited to (T14820)', async () => {
+    const id = await seedTask(['first criterion', 'second criterion']);
+    const merged = pr(30, `Refs: ${id} AC1,AC2`);
+    const { deps, calls } = fakeDeps([merged]);
+    const first = await sweepMergedClosures(root, { force: true }, deps);
+    expect(first.bound).toEqual([id]);
+    expect(calls.complete).toHaveLength(0);
+    merged.body = `Closes: ${id} AC1,AC2`;
+    const second = await sweepMergedClosures(root, { force: true }, deps);
+    expect(second.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
+  });
+
+  it('a Refs:-only PR answers already with how to close, and a Refs: rerun binds nothing twice (T14820)', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls } = fakeDeps([pr(31, `Refs: ${id} AC1`)]);
+    await sweepMergedClosures(root, { force: true }, deps);
+    const again = await sweepMergedClosures(root, { force: true }, deps);
+    const outcome = again.prs[0]?.outcomes[0];
+    expect(outcome?.action).toBe('already');
+    expect(outcome?.reason).toMatch(/Refs: lines bind and never close/);
+    expect(outcome?.reason).toContain(`cleo done ${id} --satisfies AC1`);
+    expect(calls.complete).toHaveLength(0);
+    expect(await mergeRows(id)).toHaveLength(1);
+  });
+
+  it('a Closes: line that waits for verdicts is judged again and closes once they are recorded (T14820)', async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(32, `Closes: ${id} AC1`);
+    const { deps, calls } = fakeDeps([merged]);
+    let verdicts: ReviewVerdict[] = [];
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const first = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(first.prs[0]?.outcomes[0]?.action).toBe('waiting');
+    expect(await mergeRows(id)).toHaveLength(0);
+    verdicts = [verdict(id, 32, 'AC1', merged.headRefOid, 'met')];
+    const second = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(second.closed).toEqual([id]);
+    expect(calls.complete).toEqual([id]);
   });
 
   it('a dry run reports the closure and writes, completes and comments nothing', async () => {
@@ -1308,6 +1408,67 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(cleanedFor).toEqual([[on.id]]);
   });
 
+  it("stops a closed task's worker through endTaskWorkers, never for a Refs: PR (T14805)", async () => {
+    const endedFor: string[][] = [];
+    const endTaskWorkers = async (_root: string, taskIds: string[]) => {
+      endedFor.push(taskIds);
+      return [4242];
+    };
+    const closedId = await seedTask(['only criterion']);
+    const closedRun = fakeDeps([pr(24, `Closes: ${closedId} AC1`)]);
+    const closed = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...closedRun.deps, endTaskWorkers },
+    );
+    expect(endedFor).toEqual([[closedId]]);
+    expect(closed.hooks?.workersEnded).toEqual([4242]);
+
+    const boundId = await seedTask(['first', 'second']);
+    const boundRun = fakeDeps([pr(25, `Refs: ${boundId} AC1`)]);
+    const bound = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...boundRun.deps, endTaskWorkers },
+    );
+    expect(bound.bound).toEqual([boundId]);
+    expect(endedFor).toEqual([[closedId]]);
+    expect(bound.hooks?.workersEnded).toBeUndefined();
+  });
+
+  it("stops the closed task's worker before it cleans up its worktree (T14805 follow-up)", async () => {
+    const order: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(26, 'Closes: ' + id + ' AC1')]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        endTaskWorkers: async (_root, taskIds) => {
+          order.push('stop:' + taskIds.join(','));
+          return [4343];
+        },
+        canCleanup: () => true,
+        cleanupMerged: async (_root, taskIds) => {
+          order.push('cleanup:' + taskIds.join(','));
+          return {
+            dryRun: false,
+            base: 'origin/main',
+            worktrees: [],
+            localBranches: [],
+            remoteBranches: [],
+            nestedCopies: [],
+            bytesReclaimed: 0,
+          };
+        },
+      },
+    );
+    expect(order).toEqual(['stop:' + id, 'cleanup:' + id]);
+    expect(result.hooks?.workersEnded).toEqual([4343]);
+    expect(result.hooks?.cleanup).toHaveLength(1);
+  });
+
   it('never cleans up after a Refs: PR: its task is still in progress (T14142)', async () => {
     const id = await seedTask(['first', 'second']);
     let called = false;
@@ -1327,6 +1488,260 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(result.bound).toEqual([id]);
     expect(called).toBe(false);
     expect(result.hooks?.cleanup).toBeUndefined();
+  });
+
+  it('ends the worker session of each task a merged PR closed, never for a Refs: PR (T14803)', async () => {
+    const endedFor: string[][] = [];
+    const closedId = await seedTask(['only criterion']);
+    const boundId = await seedTask(['first', 'second']);
+    const { deps } = fakeDeps([
+      pr(24, 'Closes: ' + closedId + ' AC1'),
+      pr(25, 'Refs: ' + boundId + ' AC1'),
+    ]);
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        endTaskSessions: async (_root, taskIds) => {
+          endedFor.push(taskIds);
+          return taskIds.map((t) => 'ses-' + t);
+        },
+      },
+    );
+    expect(endedFor).toEqual([[closedId]]);
+  });
+
+  /** Retirement deps that log each call with its dry-run flag (T15063). */
+  function retiring(deps: MergeCloseDeps, calls: string[]): MergeCloseDeps {
+    return {
+      ...deps,
+      endTaskWorkers: async (_root, taskIds, dryRun) => {
+        calls.push('stop:' + taskIds.join(',') + ':' + String(dryRun === true));
+        return [5151];
+      },
+      endTaskSessions: async (_root, taskIds, dryRun) => {
+        calls.push('end:' + taskIds.join(',') + ':' + String(dryRun === true));
+        return taskIds.map((t) => 'ses-' + t);
+      },
+      canCleanup: () => true,
+      cleanupMerged: async (_root, taskIds, dryRun) => {
+        calls.push('cleanup:' + taskIds.join(',') + ':' + String(dryRun === true));
+        return {
+          dryRun: dryRun === true,
+          base: 'origin/main',
+          worktrees: taskIds.map((t) => ({
+            target: '/wt/' + t,
+            taskId: t,
+            removed: true,
+            reason: 'clean and merged into origin/main',
+            bytes: 1,
+          })),
+          localBranches: [],
+          remoteBranches: [],
+          nestedCopies: [],
+          bytesReclaimed: taskIds.length,
+        };
+      },
+    };
+  }
+
+  const lifecycleRows = (taskId: string) =>
+    env.accessor.queryAuditLog({ taskIds: [taskId], actions: [MERGE_LIFECYCLE_AUDIT_ACTION] });
+
+  it('plans under dry run, then retires a closed task once with a merge_lifecycle receipt (T15063)', async () => {
+    const calls: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(27, 'Closes: ' + id + ' AC1')]);
+    const sweepDeps = retiring(deps, calls);
+    const receipt = (dryRun: boolean) => ({
+      prNumber: 27,
+      taskId: id,
+      dryRun,
+      workersSignalled: [5151],
+      sessionsEnded: ['ses-' + id],
+      worktree: { path: '/wt/' + id, removed: true, reason: 'clean and merged into origin/main' },
+    });
+
+    const dry = await sweepMergedClosures(root, { force: true, dryRun: true }, sweepDeps);
+    expect(dry.closed).toEqual([id]);
+    expect(dry.hooks?.lifecycle).toEqual([receipt(true)]);
+    expect(dry.hooks?.workersEnded).toBeUndefined();
+    expect(dry.hooks?.cleanup).toBeUndefined();
+    expect(calls).toEqual([
+      'stop:' + id + ':true',
+      'end:' + id + ':true',
+      'cleanup:' + id + ':true',
+    ]);
+    expect(await lifecycleRows(id)).toHaveLength(0);
+
+    calls.length = 0;
+    const applied = await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(applied.closed).toEqual([id]);
+    expect(applied.hooks?.lifecycle).toEqual([receipt(false)]);
+    expect(applied.hooks?.workersEnded).toEqual([5151]);
+    expect(applied.hooks?.cleanup).toHaveLength(1);
+    // The worker stops before its session ends, and both before its worktree goes.
+    expect(calls).toEqual([
+      'stop:' + id + ':false',
+      'end:' + id + ':false',
+      'cleanup:' + id + ':false',
+    ]);
+    const rows = await lifecycleRows(id);
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]?.detailsJson ?? '{}')).toMatchObject({
+      ...receipt(false),
+      mergeSha: pr(27, '').mergeCommitSha,
+    });
+
+    calls.length = 0;
+    const again = await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(again.prs[0]?.outcomes[0]?.action).toBe('already');
+    expect(calls).toEqual([]);
+    expect(again.hooks?.lifecycle).toBeUndefined();
+  });
+
+  it('retires a task finished by hand after its Refs: PR merged, once (T15063)', async () => {
+    const calls: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(28, 'Refs: ' + id + ' AC1')]);
+    const sweepDeps = retiring(deps, calls);
+    const bound = await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(bound.bound).toEqual([id]);
+    expect(calls).toEqual([]);
+
+    await env.accessor.updateTaskFields(id, { status: 'done', pipelineStage: 'contribution' });
+    const caught = await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(caught.hooks?.lifecycle?.map((r) => r.taskId)).toEqual([id]);
+    expect(calls).toEqual([
+      'stop:' + id + ':false',
+      'end:' + id + ':false',
+      'cleanup:' + id + ':false',
+    ]);
+    expect(await lifecycleRows(id)).toHaveLength(1);
+
+    calls.length = 0;
+    await sweepMergedClosures(root, { force: true }, sweepDeps);
+    expect(calls).toEqual([]);
+  });
+
+  it('shares one link scan across a dry sweep and never across sweeps or writes (T15532)', async () => {
+    const a = await seedTask(['first criterion']);
+    const b = await seedTask(['second criterion']);
+    const { deps } = fakeDeps([pr(27, 'Closes: ' + a + ' AC1'), pr(28, 'Closes: ' + b + ' AC1')]);
+    const seen: Array<WorktreeDependentsScan | undefined> = [];
+    const hooks = retiring(deps, []);
+    const sweep: MergeCloseDeps = {
+      ...hooks,
+      cleanupMerged: async (store, ids, dryRun, scan) => {
+        seen.push(scan);
+        if (!hooks.cleanupMerged) throw new Error('missing cleanup hook');
+        return hooks.cleanupMerged(store, ids, dryRun);
+      },
+    };
+    for (const dryRun of [true, true, false]) {
+      const result = await sweepMergedClosures(root, { force: true, dryRun }, sweep);
+      expect(result.hooks?.lifecycle?.map((r) => r.taskId)).toEqual([a, b]);
+    }
+    expect(seen).toHaveLength(6);
+    expect(seen[0]).toBeDefined();
+    expect(seen[0]).toBe(seen[1]);
+    expect(seen[2]).toBeDefined();
+    expect(seen[2]).toBe(seen[3]);
+    expect(seen[2]).not.toBe(seen[0]);
+    expect(seen.slice(4)).toEqual([undefined, undefined]);
+  });
+
+  it('stores no receipt while a step fails or the worktree is kept, and retries it (T15063 review)', async () => {
+    const calls: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(30, 'Closes: ' + id + ' AC1')]);
+    const base = retiring(deps, calls);
+    let attempt = 0;
+    const flaky: MergeCloseDeps = {
+      ...base,
+      endTaskSessions: async (root_, taskIds, dryRun) => {
+        attempt++;
+        if (attempt === 1) throw new Error('session store busy');
+        return (base.endTaskSessions as NonNullable<MergeCloseDeps['endTaskSessions']>)(
+          root_,
+          taskIds,
+          dryRun,
+        );
+      },
+      cleanupMerged: async (root_, taskIds, dryRun) => {
+        const result = await (base.cleanupMerged as NonNullable<MergeCloseDeps['cleanupMerged']>)(
+          root_,
+          taskIds,
+          dryRun,
+        );
+        // The second attempt keeps the worktree; only the third removes it.
+        return attempt === 2
+          ? {
+              ...result,
+              worktrees: result.worktrees.map((w) => ({
+                ...w,
+                removed: false,
+                reason: 'task lock held',
+              })),
+            }
+          : result;
+      },
+    };
+    const first = await sweepMergedClosures(root, { force: true }, flaky);
+    expect(first.closed).toEqual([id]);
+    expect(first.hooks?.lifecycle?.[0]?.pending).toEqual(['session end: session store busy']);
+    expect(await lifecycleRows(id)).toHaveLength(0);
+
+    const second = await sweepMergedClosures(root, { force: true }, flaky);
+    expect(second.hooks?.lifecycle?.[0]?.pending).toEqual(['worktree kept: task lock held']);
+    expect(await lifecycleRows(id)).toHaveLength(0);
+
+    const third = await sweepMergedClosures(root, { force: true }, flaky);
+    expect(third.hooks?.lifecycle?.[0]?.pending).toBeUndefined();
+    expect(await lifecycleRows(id)).toHaveLength(1);
+
+    calls.length = 0;
+    await sweepMergedClosures(root, { force: true }, flaky);
+    expect(calls).toEqual([]);
+  });
+
+  it('records a failed worker stop as pending and stores no receipt (T15063 review)', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(31, 'Closes: ' + id + ' AC1')]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...retiring(deps, []),
+        endTaskWorkers: async () => {
+          throw new Error('ps failed');
+        },
+      },
+    );
+    expect(result.hooks?.lifecycle?.[0]).toMatchObject({
+      workersSignalled: [],
+      pending: ['worker stop: ps failed'],
+    });
+    expect(await lifecycleRows(id)).toHaveLength(0);
+  });
+
+  it('records why worktree cleanup did not run, and still ends the worker and sessions (T15063)', async () => {
+    const calls: string[] = [];
+    const id = await seedTask(['only criterion']);
+    const { deps } = fakeDeps([pr(29, 'Closes: ' + id + ' AC1')]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...retiring(deps, calls), canCleanup: () => false },
+    );
+    expect(calls).toEqual(['stop:' + id + ':false', 'end:' + id + ':false']);
+    expect(result.hooks?.lifecycle?.[0]).toMatchObject({
+      taskId: id,
+      sessionsEnded: ['ses-' + id],
+      cleanupSkipped: expect.stringContaining('cleanup is off'),
+    });
+    expect(result.hooks?.lifecycle?.[0]?.worktree).toBeUndefined();
   });
 });
 
@@ -1432,6 +1847,43 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     }
   });
 
+  it('a verdict carried from an older head shows in the sweep outcome with both heads and the patch-id (T14908)', async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(36, `Closes: ${id} AC1`);
+    const head = merged.headRefOid ?? '';
+    const old = 'e'.repeat(40);
+    const carried = {
+      ...verdict(id, 36, 'AC1', head, 'met'),
+      carriedFrom: { headSha: old, patchId: 'p'.repeat(40), contentSha256: 'c'.repeat(64) },
+    };
+    const { deps } = fakeDeps([merged]);
+    const asked: Array<{ record?: boolean } | undefined> = [];
+    const result = await sweepMergedClosures(
+      root,
+      { force: true, dryRun: true },
+      {
+        ...deps,
+        reviewVerdicts: async (_s, _t, _p, _h, opts) => {
+          asked.push(opts);
+          return [carried];
+        },
+      },
+    );
+    // A dry run reads carries without writing their audit rows.
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((o) => o?.record === false)).toBe(true);
+    const outcome = result.prs.flatMap((p) => p.outcomes).find((o) => o.taskId === id);
+    expect(outcome?.carried).toEqual([
+      {
+        ac: 'AC1',
+        verdictId: carried.id,
+        fromHeadSha: old,
+        toHeadSha: head,
+        patchId: 'p'.repeat(40),
+      },
+    ]);
+  });
+
   it("a verdict by the task's own author does not count", async () => {
     const id = await seedTask(['only criterion']);
     const merged = pr(34, `Closes: ${id} AC1`);
@@ -1471,9 +1923,14 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     const id = await seedTask(['only criterion']);
     const merged = pr(35, `Closes: ${id} AC1`);
     const head = merged.headRefOid ?? '';
+    // T14825: a later met from the SAME reviewer now supersedes their own unmet, so review
+    // shopping is the case where the later met comes from a different reviewer.
     const verdicts = [
       verdict(id, 35, 'AC1', head, 'unmet', '2026-10-28T08:00:00Z'),
-      verdict(id, 35, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+      {
+        ...verdict(id, 35, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+        reviewer: { sessionId: 'ses_other_reviewer', agentId: 'other-reviewer' },
+      },
     ];
     const { deps, calls } = fakeDeps([merged]);
     const result = await sweepMergedClosures(
@@ -1486,6 +1943,23 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(calls.record).toHaveLength(0);
   });
 
+  it("the same reviewer's later met supersedes their own unmet and closes (T14825)", async () => {
+    const id = await seedTask(['only criterion']);
+    const merged = pr(36, `Closes: ${id} AC1`);
+    const head = merged.headRefOid ?? '';
+    const verdicts = [
+      verdict(id, 36, 'AC1', head, 'unmet', '2026-10-28T08:00:00Z'),
+      verdict(id, 36, 'AC1', head, 'met', '2026-10-28T09:00:00Z'),
+    ];
+    const { deps } = fakeDeps([merged]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...deps, reviewVerdicts: async () => verdicts },
+    );
+    expect(result.closed).toEqual([id]);
+  });
+
   it('without the review module nothing closes', async () => {
     const id = await seedTask(['only criterion']);
     const { deps } = fakeDeps([pr(32, `Closes: ${id} AC1`)]);
@@ -1495,7 +1969,86 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     expect(waitingOn(result)).toMatch(/AC1: no verdict on head/);
   });
 
-  it('checks open PRs before merge: a red status names the gap, green once verified, posted once each', async () => {
+  it('a one-PR refresh posts the status of that open PR only and binds nothing (T14817)', async () => {
+    const id = await seedTask(['only criterion']);
+    const other = await seedTask(['only criterion']);
+    const mine = { ...pr(34, `Closes: ${id} AC1`, []), mergedAt: '' };
+    const theirs = { ...pr(35, `Closes: ${other} AC1`, []), mergedAt: '' };
+    const { deps, calls } = fakeDeps([], [], [mine, theirs]);
+    const sweep = {
+      ...deps,
+      viewPr: async (_root: string, n: number) =>
+        [mine, theirs].find((p) => p.number === n) ?? null,
+      reviewVerdicts: async () => [],
+    };
+    const result = await sweepMergedClosures(root, { prNumbers: [34] }, sweep);
+    expect(result.openChecks?.map((c) => c.prNumber)).toEqual([34]);
+    expect(calls.statuses.map((c) => c.sha)).toEqual([mine.headRefOid]);
+    expect(calls.statuses[0]?.state).toBe('pending');
+    expect(await mergeRows(id)).toHaveLength(0);
+    expect(calls.complete).toHaveLength(0);
+  });
+
+  it('a refresh that finds the sweep lock held waits for it instead of being dropped (T14817)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(36, `Closes: ${id} AC1`, []), mergedAt: '' };
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    const base = { ...deps, viewPr: async () => open, reviewVerdicts: async () => [] };
+    const dropped = await sweepMergedClosures(root, { prNumbers: [36] }, base);
+    expect(dropped.skippedReason).toMatch(/another merge sweep is running/);
+    expect(calls.statuses).toHaveLength(0);
+    let slept = 0;
+    const waiting = {
+      ...base,
+      sleep: async () => {
+        slept++;
+        if (slept === 2) release?.();
+      },
+    };
+    const refreshed = await sweepMergedClosures(
+      root,
+      { prNumbers: [36], waitForLockMs: 60_000 },
+      waiting,
+    );
+    expect(slept).toBe(2);
+    expect(refreshed.swept).toBe(true);
+    expect(calls.statuses).toHaveLength(1);
+  });
+
+  it('a refresh gives up after its wait when the lock never frees (T14817)', async () => {
+    const release = acquireMergeSweepLock(root);
+    const { deps } = fakeDeps([], [], []);
+    let slept = 0;
+    const result = await sweepMergedClosures(
+      root,
+      { prNumbers: [37], waitForLockMs: 6_000 },
+      { ...deps, sleep: async () => void slept++ },
+    );
+    expect(slept).toBe(3);
+    expect(result.skippedReason).toMatch(/another merge sweep is running/);
+    release?.();
+  });
+
+  it('the status says when it was judged; a stale-head verdict leaves it pending; a re-judge posts nothing new (T14817)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(38, `Closes: ${id} AC1`, []), mergedAt: '' };
+    const { deps, calls, world } = fakeDeps([], [], [open]);
+    world.now = Date.parse('2026-12-10T16:45:30Z');
+    const stale = [verdict(id, 38, 'AC1', 'f'.repeat(40), 'met')];
+    const sweep = { ...deps, reviewVerdicts: async () => stale };
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses).toHaveLength(1);
+    expect(calls.statuses[0]?.state).toBe('pending');
+    expect(calls.statuses[0]?.description).toMatch(/ \(judged 2026-12-10 16:45Z\)$/);
+    expect(calls.statuses[0]?.description.length).toBeLessThanOrEqual(140);
+    world.now += 60 * 60_000;
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses).toHaveLength(1);
+  });
+
+  it('checks open PRs before merge: a pending status names the gap, green once verified, posted once each', async () => {
     const id = await seedTask(['first criterion', 'second criterion']);
     const open = { ...pr(33, `Closes: ${id} AC1,AC2`, []), mergedAt: '' };
     const head = open.headRefOid ?? '';
@@ -1503,13 +2056,145 @@ describe('satisfies comes only from an independent verdict on the merged head (T
     const { deps, calls } = fakeDeps([], [], [open]);
     const sweep = { ...deps, reviewVerdicts: async () => verdicts };
     const first = await sweepMergedClosures(root, { force: true }, sweep);
-    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 33, state: 'failure' });
+    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 33, state: 'pending' });
     expect(calls.statuses[0]?.description).toMatch(/AC2: no verdict on head/);
     await sweepMergedClosures(root, { force: true }, sweep);
     expect(calls.statuses).toHaveLength(1);
     verdicts = [...verdicts, verdict(id, 33, 'AC2', head, 'met')];
     await sweepMergedClosures(root, { force: true }, sweep);
-    expect(calls.statuses.map((c) => c.state)).toEqual(['failure', 'success']);
+    expect(calls.statuses.map((c) => c.state)).toEqual(['pending', 'success']);
+  });
+
+  it('posts pending while no verdict exists and failure only once a criterion is reviewed unmet (T15041)', async () => {
+    const id = await seedTask(['first criterion', 'second criterion']);
+    const open = { ...pr(41, `Closes: ${id} AC1,AC2`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    let verdicts: ReviewVerdict[] = [];
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const none = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(none.openChecks?.[0]).toMatchObject({ prNumber: 41, state: 'pending' });
+    expect(calls.statuses.at(-1)?.state).toBe('pending');
+    expect(calls.statuses.at(-1)?.description).toMatch(/AC1: no verdict on head.*AC2: no verdict/);
+    // one criterion unmet, the other still unreviewed: a real red, and the unmet reason comes first
+    verdicts = [verdict(id, 41, 'AC1', head, 'unmet')];
+    const unmet = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(unmet.openChecks?.[0]).toMatchObject({ state: 'failure' });
+    expect(calls.statuses.at(-1)?.description).toMatch(/^\S+ AC1: reviewed unmet on head/);
+    expect(calls.statuses.map((c) => c.state)).toEqual(['pending', 'failure']);
+  });
+
+  it('refuses a Closes: line naming an epic or an already-closed task before merge (T14995 AC6)', async () => {
+    const closed = await seedTask(['only criterion']);
+    await env.accessor.updateTaskFields(closed, { status: 'done', pipelineStage: 'contribution' });
+    const epic = await seedTask(['only criterion']);
+    await env.accessor.updateTaskFields(epic, { type: 'epic' });
+    const onClosed = { ...pr(39, `Closes: ${closed} AC1`, []), mergedAt: '' };
+    const onEpic = { ...pr(40, `Closes: ${epic} AC1`, []), mergedAt: '' };
+    const verdicts = [
+      verdict(closed, 39, 'AC1', onClosed.headRefOid ?? '', 'met'),
+      verdict(epic, 40, 'AC1', onEpic.headRefOid ?? '', 'met'),
+    ];
+    const { deps, calls } = fakeDeps([], [], [onClosed, onEpic]);
+    const result = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        reviewVerdicts: async (_r, taskId) => verdicts.filter((v) => v.taskId === taskId),
+      },
+    );
+    expect(result.openChecks?.map((c) => [c.prNumber, c.state])).toEqual([
+      [39, 'failure'],
+      [40, 'failure'],
+    ]);
+    const said = calls.statuses.map((s) => s.description).join(' | ');
+    expect(said).toMatch(new RegExp(`${closed} is already done`));
+    expect(said).toMatch(new RegExp(`${epic} is an epic`));
+  });
+
+  it('the pre-merge status waits for a reviewer the PR names; a withdrawal releases it (T14806 AC2)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(35, `Closes: ${id} AC1\nReviewer: AxiomDev`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    let verdicts: ReviewVerdict[] = [verdict(id, 35, 'AC1', head, 'met')];
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, reviewVerdicts: async () => verdicts };
+    const first = await sweepMergedClosures(root, { force: true }, sweep);
+    expect(first.openChecks?.[0]).toMatchObject({ prNumber: 35, state: 'pending' });
+    expect(calls.statuses.at(-1)?.description).toMatch(/waiting for named reviewer axiomdev/);
+    // the named agent's own met verdict on the head releases it ("AxiomDev" matches axiom-dev)
+    verdicts = [
+      ...verdicts,
+      {
+        ...verdict(id, 35, 'AC1', head, 'met'),
+        id: 'v2',
+        reviewer: { sessionId: 's2', agentId: 'axiom-dev' },
+      },
+    ];
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+    // a withdrawal wins over the body line
+    verdicts = [verdict(id, 35, 'AC1', head, 'met')];
+    const { recordReviewRequest } = await import('../review-request.js');
+    await recordReviewRequest(root, {
+      taskId: id,
+      prNumber: 35,
+      reviewer: 'axiom-dev',
+      withdraw: true,
+      reason: 'reassigned',
+    });
+    await sweepMergedClosures(root, { force: true }, sweep);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+  });
+
+  it('never goes green when stored reviewers cannot be read, or the line cannot be parsed, or the reviewer is the author (T14806 review)', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = { ...pr(36, `Closes: ${id} AC1\nReviewer: axiom-dev`, []), mergedAt: '' };
+    const head = open.headRefOid ?? '';
+    const met = [
+      verdict(id, 36, 'AC1', head, 'met'),
+      {
+        ...verdict(id, 36, 'AC1', head, 'met'),
+        id: 'v-axiom',
+        reviewer: { sessionId: 's2', agentId: 'axiom-dev' },
+      },
+    ];
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const base = { ...deps, reviewVerdicts: async () => met };
+    // a failing read of the stored reviewers holds the PR even though the body names a met reviewer
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...base,
+        reviewerState: async () => {
+          throw new Error('audit log locked');
+        },
+      },
+    );
+    expect(calls.statuses.at(-1)?.state).toBe('failure');
+    expect(calls.statuses.at(-1)?.description).toMatch(/could not be read.*audit log locked/);
+    // readable again: the named reviewer's met verdict releases it
+    await sweepMergedClosures(root, { force: true }, base);
+    expect(calls.statuses.at(-1)?.state).toBe('success');
+    // the named reviewer is an author: held even with their met verdict
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...base, authorAgents: async () => ['axiomdev'] },
+    );
+    expect(calls.statuses.at(-1)?.state).toBe('failure');
+    expect(calls.statuses.at(-1)?.description).toMatch(/is an author of this change/);
+    // an unparseable Reviewer line holds
+    const odd = { ...open, body: `Closes: ${id} AC1\nReviewer = axiom-dev` };
+    const oddDeps = fakeDeps([], [], [odd]);
+    await sweepMergedClosures(
+      root,
+      { force: true },
+      { ...oddDeps.deps, reviewVerdicts: async () => met },
+    );
+    expect(oddDeps.calls.statuses.at(-1)?.description).toMatch(/unparseable reviewer line/);
   });
 
   it('re-posts a cached status that another store overwrote on GitHub (T14722)', async () => {
@@ -1589,6 +2274,9 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
       `cleo verify ${id} --gate testsPassed --evidence tool:test-affected`,
     );
     expect(result.refused[0]?.reason).toContain(`cleo complete ${id}`);
+    expect(result.refused[0]?.reason).toContain(
+      `cd ${root} && CLEO_PROJECT_ROOT=${root} CLEO_EVIDENCE_GIT_ROOT=${root}`,
+    );
     expect(result.refused[0]?.reason).not.toMatch(/--plan/);
     expect([result.waiting, result.reran]).toEqual([0, 0]);
     expect(calls.reruns).toEqual([]);
@@ -1640,6 +2328,74 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
     });
     expect([result.waiting, result.reran]).toEqual([1, 0]);
     expect(calls.reruns).toEqual([]);
+  });
+});
+
+describe("a task closes only after the merge commit's own main CI finished green (T14874)", () => {
+  const RUN = 'https://github.com/owner/self/actions/runs/';
+
+  it.each([
+    ['queued', null],
+    ['in_progress', null],
+  ])('a %s merge-commit run waits, names the run url and closes nothing', async (status) => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(60, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #60's merge commit is not green: CI: pending";
+    world.mergeRun = { runId: 600, status, conclusion: null, url: `${RUN}600` };
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(result.prs[0]?.outcomes[0]).toMatchObject({ action: 'waiting' });
+    expect(waitingOn(result)).toContain(`${RUN}600`);
+    expect([result.closed, result.refused, calls.complete]).toEqual([[], [], []]);
+  });
+
+  it('a cancelled merge-commit run waits with its run url, unrerun where reruns are off', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(61, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #61's merge commit is not green: CI: cancelled";
+    world.mergeRun = { runId: 610, status: 'completed', conclusion: 'cancelled', url: `${RUN}610` };
+    world.canRerun = false;
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(waitingOn(result)).toContain(`${RUN}610`);
+    expect([result.closed, calls.complete, calls.reruns]).toEqual([[], [], []]);
+  });
+
+  it('a missing merge-commit run waits and closes nothing', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(62, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #62's merge commit is not green: CI: not found";
+    world.mergeRun = null;
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    expect(waitingOn(result)).toMatch(/no CI run on merge commit .* yet/);
+    expect([result.closed, calls.complete]).toEqual([[], []]);
+  });
+
+  it('a failed merge-commit run refuses with its run url and the fix', async () => {
+    const id = await seedTask(['only criterion']);
+    const { deps, calls, world } = fakeDeps([pr(63, `Closes: ${id} AC1`)]);
+    world.recordRefusal = "Required CI on PR #63's merge commit is not green: CI: failure";
+    world.mergeRun = { runId: 630, status: 'completed', conclusion: 'failure', url: `${RUN}630` };
+    const result = await sweepMergedClosures(root, { force: true }, deps);
+    const reason = result.refused[0]?.reason ?? '';
+    expect(reason).toContain(`${RUN}630`);
+    expect(reason).toContain(`cleo complete ${id}`);
+    expect([result.closed, calls.complete]).toEqual([[], []]);
+    expect(calls.comments[0]?.body).toContain(`${RUN}630`);
+  });
+
+  it('the default reader asks gh for the run url', async () => {
+    vi.mocked(execFileSync).mockImplementationOnce(() =>
+      JSON.stringify([
+        { databaseId: 640, status: 'in_progress', conclusion: null, url: `${RUN}640` },
+      ]),
+    );
+    expect(await defaultMergeCloseDeps.mergeCiRun(root, 'a'.repeat(40), 'ci.yml')).toEqual({
+      runId: 640,
+      status: 'in_progress',
+      conclusion: null,
+      url: `${RUN}640`,
+    });
+    const args = vi.mocked(execFileSync).mock.calls.at(-1)?.[1] ?? [];
+    expect(args).toContain('databaseId,status,conclusion,url');
   });
 });
 
@@ -2116,6 +2872,170 @@ describe('review fixes (#2555 review at a36298391)', () => {
 describe('re-review fixes (#2555 at d95a2597c)', () => {
   const lockPath = (): string => join(root, '.cleo', 'merge-sweep.lock');
 
+  const scopedIt = it.runIf(process.platform === 'linux' || process.platform === 'darwin');
+
+  function sweepToken(pid: number): string {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      return readFileSync(lockPath(), 'utf8').replace(/^\d+:/, pid + ':');
+    } finally {
+      release?.();
+    }
+  }
+
+  it('T15300: legacy tokens have no host or PID namespace and retain heartbeat grace', () => {
+    const legacy = '912348:1234:0.123';
+    writeFileSync(lockPath(), legacy);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(legacy);
+  });
+
+  it.runIf(process.platform === 'darwin')(
+    'T15300: Macs with the same hostname but different boots cannot reclaim each other’s lock',
+    () => {
+      const token = sweepToken(912348);
+      const boot = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 1024,
+      }).trim();
+      const scope = (uuid: string) =>
+        createHash('sha256')
+          .update(JSON.stringify(['darwin', hostname(), uuid]))
+          .digest('hex');
+      expect(token.endsWith(':v1:' + scope(boot))).toBe(true);
+      const otherBoot = '00000000-0000-4000-8000-000000000000';
+      const foreign = token.replace(scope(boot), scope(otherBoot));
+      writeFileSync(lockPath(), foreign);
+      const probe = vi.fn(() => 'gone' as const);
+      expect(
+        acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe),
+      ).toBeNull();
+      expect(probe).not.toHaveBeenCalled();
+      expect(readFileSync(lockPath(), 'utf8')).toBe(foreign);
+    },
+  );
+
+  scopedIt('T15300: a different host or PID namespace cannot be probed locally', () => {
+    const local = sweepToken(912348);
+    expect(local).toMatch(/:v1:[a-f0-9]{64}$/);
+    const foreign = local.slice(0, -1) + (local.endsWith('a') ? 'b' : 'a');
+    writeFileSync(lockPath(), foreign);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(foreign);
+  });
+
+  it('T15300: a second stealer cannot move the lock during another takeover', () => {
+    const held = sweepToken(912348);
+    writeFileSync(lockPath(), held);
+    withLockSync(lockPath() + '.takeover', () => {
+      expect(stealStaleLock(lockPath(), held)).toBe(false);
+      expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+    });
+    expect(stealStaleLock(lockPath(), held)).toBe(true);
+  });
+
+  scopedIt(
+    'T15300: recovers a fresh lock held by an exited process before the next refresh',
+    () => {
+      const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(child.status).toBe(0);
+      writeFileSync(lockPath(), sweepToken(child.pid));
+      const release = acquireMergeSweepLock(root);
+      try {
+        expect(release).not.toBeNull();
+        expect(acquireMergeSweepLock(root)).toBeNull();
+      } finally {
+        release?.();
+      }
+    },
+  );
+
+  scopedIt('T15300: protects a live sweep even when its heartbeat is late', () => {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      const held = readFileSync(lockPath(), 'utf8');
+      const contender = acquireMergeSweepLock(
+        root,
+        () => Date.now() + 2 * MERGE_SWEEP_LOCK_STALE_MS,
+      );
+      try {
+        expect(contender).toBeNull();
+        expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+      } finally {
+        contender?.();
+      }
+    } finally {
+      release?.();
+    }
+  });
+
+  it('T15300: a partially written fresh token cannot establish an exited holder', () => {
+    writeFileSync(lockPath(), '1234567:');
+    expect(acquireMergeSweepLock(root)).toBeNull();
+  });
+
+  scopedIt('T15300: an out-of-range PID cannot be treated as an exited process', () => {
+    const held = sweepToken(0x80000000);
+    writeFileSync(lockPath(), held);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
+
+  it('T15300: a heartbeat renewed before takeover preserves the lock', () => {
+    const held = 'legacy';
+    writeFileSync(lockPath(), held);
+    const old = (Date.now() - MERGE_SWEEP_LOCK_STALE_MS - 60_000) / 1000;
+    utimesSync(lockPath(), old, old);
+    const now = vi
+      .fn(() => {
+        const renewed = new Date();
+        utimesSync(lockPath(), renewed, renewed);
+        return renewed.getTime();
+      })
+      .mockImplementationOnce(Date.now);
+    expect(acquireMergeSweepLock(root, now)).toBeNull();
+    expect(now).toHaveBeenCalledTimes(2);
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
+
+  scopedIt.each(['EPERM', 'EIO'])(
+    'T15300: a system probe reporting %s does not release a sweep',
+    (code) => {
+      const held = sweepToken(912348);
+      writeFileSync(lockPath(), held);
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error(code), { code });
+      });
+      try {
+        expect(
+          acquireMergeSweepLock(root, () => Date.now() + 2 * MERGE_SWEEP_LOCK_STALE_MS),
+        ).toBeNull();
+        expect(kill).toHaveBeenCalledWith(912348, 0);
+        expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+      } finally {
+        kill.mockRestore();
+      }
+    },
+  );
+
+  scopedIt('T15300: an inconclusive liveness check cannot displace the current sweep', () => {
+    const held = sweepToken(process.pid);
+    writeFileSync(lockPath(), held);
+    const probe = vi.fn(() => 'unknown' as const);
+    expect(acquireHeartbeatLock(lockPath(), 0, Date.now, probe)).toBeNull();
+    expect(probe).toHaveBeenCalledWith(process.pid);
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
+
   it('a stale lock is stolen; a fresh one is not', () => {
     writeFileSync(lockPath(), 'old-token');
     const old = (Date.now() - MERGE_SWEEP_LOCK_STALE_MS - 60_000) / 1000;
@@ -2401,7 +3321,7 @@ describe('a sweep from the wrong CLEO root posts nothing (T14711)', () => {
     let verdicts: ReviewVerdict[] = [];
     const sweep = { ...deps, reviewVerdicts: async () => verdicts };
     const failing = await sweepMergedClosures(root, { force: true }, sweep);
-    expect(failing.openChecks?.[0]).toMatchObject({ state: 'failure', unmapped: ['T3684'] });
+    expect(failing.openChecks?.[0]).toMatchObject({ state: 'pending', unmapped: ['T3684'] });
     expect(calls.statuses.at(-1)?.description).toMatch(/AC1: no verdict on head.*mapping error/);
     verdicts = [verdict(id, 57, 'AC1', head, 'met')];
     await sweepMergedClosures(root, { force: true }, sweep);
@@ -2447,5 +3367,698 @@ describe('a sweep from the wrong CLEO root posts nothing (T14711)', () => {
     expect(newestStatus(`\n${lines}\n`)).toEqual({ state: 'failure', description: 'newest' });
     expect(newestStatus('')).toBeNull();
     expect(newestStatus('{"description":"no state"}')).toBeNull();
+  });
+});
+
+describe('a cleo/merge-close refresh never skips silently (T14878)', () => {
+  /** The refresh log's lines. */
+  const refreshLog = (): Array<{ at: string; pr: number; command: string; reason: string }> => {
+    const path = join(root, '.cleo', 'logs', MERGE_CLOSE_REFRESH_LOG);
+    if (!existsSync(path)) return [];
+    return readFileSync(path, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { at: string; pr: number; command: string; reason: string });
+  };
+  const openPr = (n: number, body: string): MergedPrRecord => ({
+    ...pr(n, body, []),
+    mergedAt: '',
+  });
+
+  it('a forced refresh posts even when the posted-status cache matches', async () => {
+    const id = await seedTask(['only criterion']);
+    const open = openPr(40, `Closes: ${id} AC1`);
+    const { deps, calls } = fakeDeps([], [], [open]);
+    const sweep = { ...deps, viewPr: async () => open, reviewVerdicts: async () => [] };
+    await sweepMergedClosures(root, { prNumbers: [40] }, sweep);
+    await sweepMergedClosures(root, { prNumbers: [40] }, sweep);
+    expect(calls.statuses).toHaveLength(1);
+    const forced = await refreshMergeCloseStatus(root, 40, {}, sweep);
+    expect(calls.statuses).toHaveLength(2);
+    expect(calls.statuses[1]).toMatchObject({ sha: open.headRefOid, state: 'pending' });
+    expect(forced).toMatchObject({
+      refreshed: true,
+      openCheck: { prNumber: 40, state: 'pending', headSha: open.headRefOid },
+    });
+    // --dry-run judges and posts nothing.
+    const dry = await refreshMergeCloseStatus(root, 40, { dryRun: true }, sweep);
+    expect(dry).toMatchObject({ refreshed: true, dryRun: true, openCheck: { prNumber: 40 } });
+    expect(calls.statuses).toHaveLength(2);
+    expect(refreshLog()).toEqual([]);
+  });
+
+  it('each skipped refresh writes a log line with its reason and is returned with a fix', async () => {
+    const id = await seedTask(['only criterion']);
+    const cases: Array<{
+      n: number;
+      tweak: (d: MergeCloseDeps) => MergeCloseDeps;
+      reason: RegExp;
+    }> = [
+      {
+        n: 41,
+        tweak: (d) => ({ ...d, ghAvailable: async () => false }),
+        reason: /gh is not available/,
+      },
+      {
+        n: 42,
+        tweak: (d) => ({ ...d, viewPr: async () => null }),
+        reason: /gh could not read the PR/,
+      },
+      {
+        n: 43,
+        tweak: (d) => ({
+          ...d,
+          viewPr: async () => openPr(43, 'no lines'),
+          listOpenPrs: async () => [openPr(43, 'no lines')],
+        }),
+        reason: /no Closes:\/Refs: lines/,
+      },
+      {
+        n: 44,
+        tweak: (d) => {
+          const headless = { ...openPr(44, `Closes: ${id} AC1`), headRefOid: null };
+          return { ...d, viewPr: async () => headless, listOpenPrs: async () => [headless] };
+        },
+        reason: /no head sha/,
+      },
+      {
+        n: 45,
+        tweak: (d) => ({
+          ...d,
+          viewPr: async () => openPr(45, `Closes: ${id} AC1`),
+          listOpenPrs: async () => null,
+        }),
+        reason: /could not list open PRs/,
+      },
+      {
+        n: 46,
+        tweak: (d) => {
+          const open = openPr(46, `Closes: ${id} AC1`);
+          return {
+            ...d,
+            viewPr: async () => open,
+            listOpenPrs: async () => [open],
+            setStatus: async () => false,
+          };
+        },
+        reason: /could not post the cleo\/merge-close status/,
+      },
+    ];
+    for (const c of cases) {
+      const { deps } = fakeDeps([], [], []);
+      const result = await refreshMergeCloseStatus(
+        root,
+        c.n,
+        {},
+        c.tweak({ ...deps, reviewVerdicts: async () => [] }),
+      );
+      expect(result.refreshed, `PR ${c.n}`).toBe(false);
+      if (!result.refreshed) {
+        expect(result.reason).toMatch(c.reason);
+        expect(result.fix).toMatch(new RegExp(`cleo merge-close --pr ${c.n}$`));
+      }
+      const line = refreshLog().at(-1);
+      expect(line, `PR ${c.n}`).toMatchObject({ pr: c.n, command: 'cleo merge-close' });
+      expect(line?.reason).toMatch(c.reason);
+      expect(Number.isNaN(Date.parse(line?.at ?? ''))).toBe(false);
+    }
+    expect(refreshLog()).toHaveLength(cases.length);
+  });
+
+  it("a verdict's refresh child (done --from-merge N) logs its skip too", async () => {
+    const { deps } = fakeDeps([], [], []);
+    await sweepMergedClosures(
+      root,
+      { force: true, prNumbers: [47] },
+      { ...deps, viewPr: async () => null },
+    );
+    expect(refreshLog()).toEqual([
+      expect.objectContaining({
+        pr: 47,
+        command: 'cleo done --from-merge',
+        reason: 'gh could not read the PR',
+      }),
+    ]);
+  });
+});
+
+describe('default retirement deps (T15063 review)', () => {
+  /** An active session row focused on `taskId`. */
+  function focused(id: string, taskId: string, spawnedBy?: string): Session {
+    const at = new Date().toISOString();
+    return {
+      id,
+      name: id,
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId, setAt: at },
+      startedAt: at,
+      lastActivity: at,
+      ...(spawnedBy
+        ? { spawnedBySessionId: spawnedBy, agentHandle: 'agent-' + taskId.toLowerCase() }
+        : {}),
+    };
+  }
+
+  it('ends only proven spawned worker sessions: never a lead, a human or the caller', async () => {
+    const id = await seedTask(['only criterion']);
+    const { setSessionSpawnedBy } = await import('../../store/session-store.js');
+    await env.accessor.upsertSingleSession(focused('ses_owner', id));
+    // Only the spawn writes the spawned-by edge; the row upsert does not.
+    for (const [sid, by] of [
+      ['ses_lead', 'ses_root'],
+      ['ses_worker', 'ses_lead'],
+      ['ses_caller', 'ses_root'],
+    ] as const) {
+      await env.accessor.upsertSingleSession(focused(sid, id, by));
+      expect(await setSessionSpawnedBy(sid, by, root)).toBe(true);
+    }
+    const prior = process.env['CLEO_SESSION_ID'];
+    process.env['CLEO_SESSION_ID'] = 'ses_caller';
+    try {
+      const endTaskSessions = defaultMergeCloseDeps.endTaskSessions as NonNullable<
+        MergeCloseDeps['endTaskSessions']
+      >;
+      expect(await endTaskSessions(root, [id], true)).toEqual(['ses_worker']);
+      const status = async (sid: string) =>
+        (await env.accessor.loadSessions({ id: sid }))[0]?.status;
+      expect(await status('ses_worker')).toBe('active');
+
+      expect(await endTaskSessions(root, [id], false)).toEqual(['ses_worker']);
+      expect(await status('ses_worker')).toBe('ended');
+      for (const kept of ['ses_owner', 'ses_lead', 'ses_caller'])
+        expect(await status(kept)).toBe('active');
+    } finally {
+      if (prior === undefined) delete process.env['CLEO_SESSION_ID'];
+      else process.env['CLEO_SESSION_ID'] = prior;
+    }
+  });
+
+  it('passes dryRun through to the worker stop and the worktree cleanup', async () => {
+    const finish = await import('../../orchestrate/worker-finish.js');
+    const stop = vi.spyOn(finish, 'endTaskWorker').mockResolvedValue({
+      leasesReleased: 0,
+      dequeued: false,
+      workersEnded: [],
+      signalled: [77],
+      leftRunning: [],
+    });
+    const cleanupModule = await import('../../worktree/merged-cleanup.js');
+    const cleanup = vi.spyOn(cleanupModule, 'cleanupMergedWork').mockResolvedValue({
+      dryRun: true,
+      base: 'origin/main',
+      worktrees: [],
+      localBranches: [],
+      remoteBranches: [],
+      nestedCopies: [],
+      bytesReclaimed: 0,
+    });
+    try {
+      const endTaskWorkers = defaultMergeCloseDeps.endTaskWorkers as NonNullable<
+        MergeCloseDeps['endTaskWorkers']
+      >;
+      const cleanupMerged = defaultMergeCloseDeps.cleanupMerged as NonNullable<
+        MergeCloseDeps['cleanupMerged']
+      >;
+      expect(await endTaskWorkers(root, ['T1'], true)).toEqual([77]);
+      expect(stop).toHaveBeenCalledWith('T1', root, {}, { dryRun: true });
+      await cleanupMerged(root, ['T1'], true);
+      expect(cleanup).toHaveBeenCalledWith(
+        expect.objectContaining({ projectRoot: root, taskIds: ['T1'], dryRun: true, rescue: true }),
+      );
+      await cleanupMerged(root, ['T1'], false);
+      expect(cleanup).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          projectRoot: root,
+          taskIds: ['T1'],
+          dryRun: false,
+          rescue: true,
+        }),
+        { mergeApply: true },
+      );
+      stop.mockRejectedValueOnce(new Error('ps failed'));
+      await expect(endTaskWorkers(root, ['T1'], false)).rejects.toThrow('ps failed');
+    } finally {
+      stop.mockRestore();
+      cleanup.mockRestore();
+    }
+  });
+});
+
+describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting (T14616, T14840)', () => {
+  const lockPath = (): string => join(root, '.cleo', 'merge-sweep.lock');
+  const scopedIt = it.runIf(process.platform === 'linux' || process.platform === 'darwin');
+  let childBundleDir: string | null = null;
+  let childBundlePath: string | null = null;
+
+  /**
+   * Build a standalone child ESM script that imports `acquireMergeSweepLock`
+   * from `merge-close.ts` (same `esbuild` pattern as `logger.test.ts`). Cached
+   * once for this describe block so child-process tests stay fast.
+   */
+  async function getLockChildBundle(): Promise<string> {
+    if (childBundlePath && existsSync(childBundlePath)) return childBundlePath;
+    childBundleDir = mkdtempSync(join(tmpdir(), 'cleo-lock-child-'));
+    const here = dirname(fileURLToPath(import.meta.url));
+    const outfile = join(childBundleDir, 'lock-child.mjs');
+    const { build } = await import('esbuild');
+    await build({
+      stdin: {
+        contents: [
+          `import { acquireMergeSweepLock } from ${JSON.stringify(resolve(here, '../merge-close.ts'))};`,
+          'const mode = process.argv[2];',
+          'const storeRoot = process.argv[3];',
+          'const extra = process.argv[4];',
+          'if (mode === "race") {',
+          '  const startAt = Number(extra);',
+          '  while (Date.now() < startAt) { /* align concurrent racers */ }',
+          '  let reclaimed = null;',
+          '  const release = acquireMergeSweepLock(storeRoot, Date.now, (info) => { reclaimed = info; });',
+          '  if (release) {',
+          '    process.stdout.write(JSON.stringify({ won: true, pid: process.pid, reclaimed }) + "\\n");',
+          '    setTimeout(() => { release(); process.exit(0); }, 250);',
+          '  } else {',
+          '    process.stdout.write(JSON.stringify({ won: false, pid: process.pid }) + "\\n");',
+          '    process.exit(0);',
+          '  }',
+          '} else if (mode === "exit-124") {',
+          '  const release = acquireMergeSweepLock(storeRoot);',
+          '  if (!release) process.exit(2);',
+          '  process.exit(124);',
+          '} else if (mode === "uncaught") {',
+          '  const release = acquireMergeSweepLock(storeRoot);',
+          '  if (!release) process.exit(2);',
+          '  setTimeout(() => { throw new Error("t14616-uncaught-boom"); }, 10);',
+          '} else if (mode === "signal") {',
+          '  const release = acquireMergeSweepLock(storeRoot);',
+          '  if (!release) process.exit(2);',
+          '  process.stdout.write("LOCKED\\n");',
+          '  setTimeout(() => { release(); process.exit(3); }, 10_000);',
+          '}',
+        ].join('\n'),
+        resolveDir: here,
+        loader: 'ts',
+      },
+      alias: {
+        '@cleocode/paths': resolve(here, '../../../../paths/src/index.ts'),
+        '@cleocode/contracts/exit-codes.js': resolve(
+          here,
+          '../../../../contracts/src/exit-codes.ts',
+        ),
+      },
+      plugins: [
+        {
+          name: 'unused-merge-close-deps',
+          setup(pluginBuild) {
+            // Only the lock helpers run in the child; stub every dynamic import
+            // and the unused static sweep imports so the bundle stays tiny.
+            pluginBuild.onResolve({ filter: /.*/ }, (args) => {
+              if (
+                args.kind === 'dynamic-import' ||
+                /^\.\/command-context\.js$|^\.\.\/(git\/work-tree|project-scope)\.js$/.test(
+                  args.path,
+                )
+              ) {
+                return { path: args.path, namespace: 'stub' };
+              }
+              return undefined;
+            });
+            pluginBuild.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+              contents:
+                'export const createTaskCommandContext = () => { throw new Error("unused"); };' +
+                'export const discoveryEnv = () => ({});' +
+                'export const captureProjectScope = () => ({});' +
+                'export const worktreeScope = () => ({});' +
+                'export const _resolveMainRepoFromGitlink = () => null;' +
+                'export const isGitLinkedCheckout = () => false;' +
+                'export const retiredWorktreeRoot = () => null;' +
+                'export const withoutWorktreeScope = (env) => env;',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      outfile,
+      banner: {
+        js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);",
+      },
+      logLevel: 'silent',
+    });
+    childBundlePath = outfile;
+    return outfile;
+  }
+
+  afterAll(() => {
+    if (childBundleDir) {
+      rmSync(childBundleDir, { recursive: true, force: true });
+      childBundleDir = null;
+      childBundlePath = null;
+    }
+  });
+
+  function captureLiveToken(): string {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      return readFileSync(lockPath(), 'utf-8');
+    } finally {
+      release?.();
+    }
+  }
+
+  scopedIt(
+    'records owner pid, host and process start time, reclaims a dead holder immediately and reports reclaimedLock in the sweep result',
+    async () => {
+      const ownToken = captureLiveToken();
+      expect(ownToken).toContain(`${process.pid}:`);
+      expect(ownToken).toContain(`:host=${encodeURIComponent(hostname())}`);
+      expect(ownToken).toMatch(/:start=[^:\s]+:v1:[a-f0-9]{64}$/);
+
+      const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(dead.status).toBe(0);
+      const deadToken = ownToken.replace(/^\d+:/, `${dead.pid}:`);
+      writeFileSync(lockPath(), deadToken);
+
+      const { deps } = fakeDeps([]);
+      const result = await sweepMergedClosures(root, { force: true }, deps);
+      expect(result.swept).toBe(true);
+      expect(result.reclaimedLock).toEqual({
+        pid: dead.pid,
+        host: hostname(),
+        reason: 'pid-dead',
+        ageMs: expect.any(Number),
+      });
+      expect(existsSync(lockPath())).toBe(false);
+    },
+  );
+
+  scopedIt(
+    'reclaims a lock whose PID was reused with a mismatched process start time and reports pid-reused',
+    async () => {
+      const ownToken = captureLiveToken();
+      const mismatchedStart = encodeURIComponent('Thu Jan 01 00:00:00 1970');
+      const reusedToken = ownToken.replace(/:start=[^:\s]+:/, `:start=${mismatchedStart}:`);
+      expect(reusedToken).not.toBe(ownToken);
+      writeFileSync(lockPath(), reusedToken);
+
+      const { deps } = fakeDeps([]);
+      const result = await sweepMergedClosures(root, { force: true }, deps);
+      expect(result.swept).toBe(true);
+      expect(result.reclaimedLock).toEqual({
+        pid: process.pid,
+        host: hostname(),
+        reason: 'pid-reused',
+        ageMs: expect.any(Number),
+      });
+    },
+  );
+
+  scopedIt(
+    'respects a live holder with matching start time and reports holder pid and lock age in skippedReason (T14840)',
+    async () => {
+      const t0 = Date.now() - 42_000;
+      const release = acquireMergeSweepLock(root, () => t0);
+      expect(release).not.toBeNull();
+      try {
+        const { deps } = fakeDeps([]);
+        const blocked = await sweepMergedClosures(
+          root,
+          { force: true },
+          { ...deps, now: () => t0 + 42_000 },
+        );
+        expect(blocked.swept).toBe(false);
+        expect(blocked.reclaimedLock).toBeUndefined();
+        expect(blocked.skippedReason).toMatch(/another merge sweep is running/);
+        expect(blocked.skippedReason).toContain(`pid ${process.pid}`);
+        expect(blocked.skippedReason).toContain(`lock age 42s`);
+
+        // Still protected even when the start-time probe cannot answer (inconclusive).
+        expect(
+          acquireMergeSweepLock(root, () => t0 + 2 * MERGE_SWEEP_LOCK_STALE_MS, undefined, {
+            readStartTime: () => null,
+          }),
+        ).toBeNull();
+      } finally {
+        release?.();
+      }
+    },
+  );
+
+  scopedIt(
+    'keeps the heartbeat backstop for foreign-host locks and reports stale-heartbeat once expired',
+    async () => {
+      const ownToken = captureLiveToken();
+      const foreignScope = ownToken.slice(-64);
+      const flippedScope = foreignScope.slice(0, -1) + (foreignScope.endsWith('a') ? 'b' : 'a');
+      const t0 = Date.now() - MERGE_SWEEP_LOCK_STALE_MS - 10_000;
+      const foreignToken = `424242:${t0}:0.5:host=remote-box.local:v1:${flippedScope}`;
+      writeFileSync(lockPath(), foreignToken);
+
+      // Fresh mtime: foreign host lock is NOT reclaimed even if pid is dead locally.
+      const { deps } = fakeDeps([]);
+      const blocked = await sweepMergedClosures(root, { force: true }, deps);
+      expect(blocked.swept).toBe(false);
+      expect(blocked.skippedReason).toContain('pid 424242 on remote-box.local');
+      expect(blocked.skippedReason).toMatch(/lock age \d+s/);
+
+      // Expired mtime: reclaimed via heartbeat backstop and reported.
+      const oldSec = t0 / 1000;
+      utimesSync(lockPath(), oldSec, oldSec);
+      const reclaimed = await sweepMergedClosures(root, { force: true }, deps);
+      expect(reclaimed.swept).toBe(true);
+      expect(reclaimed.reclaimedLock).toEqual({
+        pid: 424242,
+        host: 'remote-box.local',
+        reason: 'stale-heartbeat',
+        ageMs: expect.any(Number),
+      });
+    },
+  );
+
+  scopedIt(
+    'two concurrent racing reclaimers on a dead lock produce exactly one winner',
+    async () => {
+      const bundle = await getLockChildBundle();
+      const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(dead.status).toBe(0);
+      const deadToken = captureLiveToken().replace(/^\d+:/, `${dead.pid}:`);
+      writeFileSync(lockPath(), deadToken);
+
+      const startAt = String(Date.now() + 250);
+      const runRacer = () =>
+        new Promise<{
+          code: number | null;
+          stdout: string;
+          stderr: string;
+        }>((resolveRun) => {
+          const child = spawn(process.execPath, [bundle, 'race', root, startAt], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (c: Buffer) => {
+            stdout += c.toString();
+          });
+          child.stderr.on('data', (c: Buffer) => {
+            stderr += c.toString();
+          });
+          child.on('exit', (code) => resolveRun({ code, stdout, stderr }));
+        });
+
+      const results = await Promise.all([runRacer(), runRacer()]);
+      for (const r of results) {
+        expect(r.code, r.stderr).toBe(0);
+      }
+      const parsed = results.map(
+        (r) =>
+          JSON.parse(r.stdout.trim()) as {
+            won: boolean;
+            pid: number;
+            reclaimed?: MergeSweepReclaimedLock | null;
+          },
+      );
+      const winners = parsed.filter((p) => p.won);
+      const losers = parsed.filter((p) => !p.won);
+      expect(winners).toHaveLength(1);
+      expect(losers).toHaveLength(1);
+      expect(winners[0]?.reclaimed?.reason).toBe('pid-dead');
+      expect(winners[0]?.reclaimed?.pid).toBe(dead.pid);
+      expect(existsSync(lockPath())).toBe(false);
+    },
+    30_000,
+  );
+
+  it('releases the lock when sweepMergedClosures throws and leaves no leftover process listeners', async () => {
+    const before = {
+      exit: process.listenerCount('exit'),
+      uncaught: process.listenerCount('uncaughtExceptionMonitor'),
+      sigint: process.listenerCount('SIGINT'),
+      sigterm: process.listenerCount('SIGTERM'),
+      sighup: process.listenerCount('SIGHUP'),
+    };
+    const { deps } = fakeDeps([]);
+    await expect(
+      sweepMergedClosures(
+        root,
+        { force: true },
+        {
+          ...deps,
+          listMergedPrs: async () => {
+            expect(existsSync(lockPath())).toBe(true);
+            throw new Error('sweep exploded');
+          },
+        },
+      ),
+    ).rejects.toThrow('sweep exploded');
+    expect(existsSync(lockPath())).toBe(false);
+    expect(process.listenerCount('exit')).toBe(before.exit);
+    expect(process.listenerCount('uncaughtExceptionMonitor')).toBe(before.uncaught);
+    expect(process.listenerCount('SIGINT')).toBe(before.sigint);
+    expect(process.listenerCount('SIGTERM')).toBe(before.sigterm);
+    expect(process.listenerCount('SIGHUP')).toBe(before.sighup);
+  });
+
+  it('releases the lock on direct process.exit (e.g. sweep child timeout 124) and on uncaught exception', async () => {
+    const bundle = await getLockChildBundle();
+    const exitRes = spawnSync(process.execPath, [bundle, 'exit-124', root], { encoding: 'utf-8' });
+    expect(exitRes.status, exitRes.stderr).toBe(124);
+    expect(existsSync(lockPath())).toBe(false);
+
+    const uncaughtRes = spawnSync(process.execPath, [bundle, 'uncaught', root], {
+      encoding: 'utf-8',
+    });
+    expect(uncaughtRes.status).not.toBe(0);
+    expect(uncaughtRes.stderr).toContain('t14616-uncaught-boom');
+    expect(existsSync(lockPath())).toBe(false);
+  }, 30_000);
+
+  it.each([
+    'SIGINT',
+    'SIGTERM',
+    'SIGHUP',
+  ] as const)('releases the lock before terminating on %s (T14840)', async (signal) => {
+    const bundle = await getLockChildBundle();
+    const child = spawn(process.execPath, [bundle, 'signal', root], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (c: Buffer) => {
+      stderr += c.toString();
+    });
+    const exited = new Promise<{ code: number | null; sig: NodeJS.Signals | null }>((res) => {
+      child.on('exit', (code, sig) => res({ code, sig }));
+    });
+    await new Promise<void>((res, rej) => {
+      child.stdout.on('data', (c: Buffer) => {
+        if (c.toString().includes('LOCKED')) res();
+      });
+      child.on('error', rej);
+    });
+    expect(existsSync(lockPath())).toBe(true);
+    child.kill(signal);
+    const outcome = await exited;
+    expect(outcome.sig, stderr).toBe(signal);
+    expect(existsSync(lockPath())).toBe(false);
+  }, 30_000);
+});
+
+describe('the sweep proves a typed test gate from a merged CI results artifact (T14484)', () => {
+  async function fixture(download: 'ok' | 'fails') {
+    writeFileSync(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({
+        evidence: { ciSatisfies: true, ciChecks: { jobs: { tests: ['Unit Tests*'] } } },
+      }),
+    );
+    const id = await seedTask(['merged code ships']);
+    await reqAdd(
+      root,
+      id,
+      {
+        kind: 'test',
+        command: 'pnpm',
+        args: ['exec', 'vitest', 'run', 'packages/x/src/a.test.ts'],
+        expect: 'exit0',
+        req: 'CI-1',
+        description: 'the merged test file',
+      },
+      env.accessor,
+    );
+    const merged = pr(60, `Closes: ${id} AC1,AC2`);
+    const sha = merged.mergeCommitSha!;
+    // The artifact exactly as a unit shard uploads it: `gh run download` puts each in its own directory.
+    const artifacts = join(root, 'artifacts');
+    const shard = join(artifacts, 'test-timings-ubuntu-latest-24.16.0-1');
+    mkdirSync(shard, { recursive: true });
+    writeFileSync(
+      join(shard, 'test-timings.json'),
+      JSON.stringify({
+        files: { 'packages/x/src/a.test.ts': 120 },
+        results: { 'packages/x/src/a.test.ts': { status: 'passed', passed: 3, failed: 0 } },
+      }),
+    );
+    const { deps, calls } = fakeDeps([merged]);
+    const seen: Array<ReadonlyMap<string, string> | undefined> = [];
+    const swept = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        typedGateCiProof: (storeRoot, repoRoot, task, mergeSha) =>
+          proveTypedGatesByCi(task, storeRoot, repoRoot, mergeSha, {
+            fetchChecks: async () => ({
+              ok: true,
+              checks: [
+                {
+                  id: 1,
+                  name: 'Unit Tests (ubuntu-latest, shard 1)',
+                  source: 'check-run',
+                  status: 'completed',
+                  conclusion: 'success',
+                  headSha: sha,
+                  runId: 9,
+                },
+              ],
+            }),
+            fetchTestResults: async () =>
+              download === 'ok'
+                ? { ok: true, artifacts: readTestResultsArtifacts(artifacts) }
+                : { ok: false, reason: 'HTTP 410: artifact expired' },
+          }),
+        record: async (...args) => {
+          const proven = worktreeScope.getStore()?.typedGateCiProven;
+          seen.push(proven);
+          return proven?.size
+            ? deps.record(...args)
+            : { ok: false, reason: 'typed gate CI-1 not run' };
+        },
+      },
+    );
+    return { id, swept, calls, seen };
+  }
+
+  it('closes the task with the proof from the artifact in the sweep scope', async () => {
+    const { id, swept, calls, seen } = await fixture('ok');
+    expect(seen.map((p) => (p ? [...p] : null))).toEqual([
+      [
+        [
+          `${id}#CI-1`,
+          'packages/x/src/a.test.ts: 3 passing in "Unit Tests (ubuntu-latest, shard 1)" on merge6000000',
+        ],
+      ],
+    ]);
+    expect(calls.complete).toEqual([id]);
+    expect(swept.prs[0]?.outcomes[0]?.action).toBe('closed');
+  });
+
+  it('waits, naming the failed download, when the artifact cannot be read', async () => {
+    const { swept, calls } = await fixture('fails');
+    expect(calls.complete).toEqual([]);
+    expect(waitingOn(swept)).toBe(
+      "typed gate CI-1 not run (typed gates not proven by CI: downloading run 9's test results failed (HTTP 410: artifact expired))",
+    );
   });
 });

@@ -11,8 +11,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BlobAttachment } from '@cleocode/contracts';
 import type { SearchBrainCompactResult } from '@cleocode/contracts/memory/search.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAttachmentStore } from '../../store/attachment-store.js';
+import { writeBlobStoreBytesSync } from '../../store/blob-keep.js';
 import { closeDb } from '../../store/sqlite.js';
 import { createDocsReadModel } from '../docs-read-model.js';
 import { buildDocsFetchResult } from '../fetch-result.js';
@@ -61,6 +62,38 @@ describe('T14110 — doc lineage', () => {
       type: 'plan',
     });
   }
+
+  it('resolves an exact slug even without indexable words and follows its replacement', async () => {
+    await seed('a-b', '# Checkpoint', 'T101');
+    const { memoryFind } = await import('../../memory/engine-compat.js');
+    const params = { query: 'a-b', tables: ['docs'], compact: true, limit: 1 };
+    expect(await memoryFind(params, projectRoot)).toMatchObject({
+      success: true,
+      data: { results: [{ id: 'a-b', _next: { fetch: 'cleo docs fetch a-b' } }] },
+    });
+    await seed('current-checkpoint', '# Current', 'T101');
+    await supersedeDoc(projectRoot, { oldSlug: 'a-b', newSlug: 'current-checkpoint' });
+    const hits = await findCurrentDocs(projectRoot, 'a-b', 1);
+    expect(hits).toMatchObject([{ id: 'current-checkpoint', replaces: 'a-b' }]);
+    expect(hits[0]).not.toHaveProperty('partial');
+    const { searchAllProjectDocs } = await import('../docs-ops.js');
+    const result = await searchAllProjectDocs('a-b', { projectRoot, limit: 1 });
+    expect(result.hits).toMatchObject([{ slug: 'current-checkpoint', snippet: '# Current' }]);
+  });
+
+  it('finds restored text without the legacy attachment tree', async () => {
+    await seed('x-y', '# Restored content', 'T102');
+    const dir = join(projectRoot, '.cleo');
+    const [row] = await createAttachmentStore().listAllInProject(projectRoot);
+    if (!row) throw new Error('Missing seeded document');
+    writeBlobStoreBytesSync(dir, row.metadata.sha256, Buffer.from('# Restored content'));
+    rmSync(join(dir, 'attachments', 'keep'), { recursive: true, force: true });
+    rmSync(join(dir, 'attachments', 'sha256'), { recursive: true, force: true });
+    const { searchAllProjectDocs } = await import('../docs-ops.js');
+    const search = await searchAllProjectDocs('x-y', { projectRoot, limit: 1 });
+    expect(search.hits).toMatchObject([{ slug: 'x-y', snippet: '# Restored content' }]);
+    expect(await findCurrentDocs(projectRoot, 'x-y', 1)).toMatchObject([{ id: 'x-y' }]);
+  });
 
   it('follows a supersession chain to the current doc and lists the tasks served', async () => {
     await seed('plan-draft', '# Draft\n\nfor T100\n', 'T100');
@@ -128,6 +161,56 @@ describe('T14110 — doc lineage', () => {
     await attachCurrentDocs(projectRoot, 'guides for T300', result);
     expect(result.results[0]?.docs).toEqual(['guide']);
     expect(result.taskDocs).toEqual([{ taskId: 'T300', docs: ['guide'] }]);
+  });
+
+  it('compact memory skips named-task attachments even when no records match', async ({
+    onTestFinished,
+  }) => {
+    await seed('guide', '# Guide\n', 'T300');
+    const { memoryFind } = await import('../../memory/engine-compat.js');
+    const attach = vi.spyOn(await import('../lineage.js'), 'attachCurrentDocs');
+    onTestFinished(() => attach.mockRestore());
+    const params = { query: 'T300', tables: ['observations'] };
+    const compact = await memoryFind({ ...params, compact: true }, projectRoot);
+    expect(compact.success).toBe(true);
+    expect(compact.data).not.toHaveProperty('taskDocs');
+    expect(attach).not.toHaveBeenCalled();
+    const full = await memoryFind(params, projectRoot);
+    expect(full.data).toMatchObject({ taskDocs: [{ taskId: 'T300', docs: ['guide'] }] });
+    expect(attach).toHaveBeenCalledOnce();
+  });
+
+  it('compact memory keeps ranked docs and decision fetch commands without reading attachments', async ({
+    onTestFinished,
+  }) => {
+    await seed('guide', '# Quasar retention\n', 'T300');
+    const { storeDecision } = await import('../../memory/decisions.js');
+    const decision = await storeDecision(projectRoot, {
+      type: 'technical',
+      decision: 'Quasar retention rules',
+      rationale: 'Keep the guide available.',
+      confidence: 'high',
+      confirmationState: 'accepted',
+    });
+    const { linkDecisionToAdr } = await import('../../store/decision-adr-links.js');
+    await linkDecisionToAdr(projectRoot, { decisionId: decision.id, adrSlug: 'guide' });
+    const { memoryFind } = await import('../../memory/engine-compat.js');
+    const attach = vi.spyOn(await import('../lineage.js'), 'attachCurrentDocs');
+    onTestFinished(() => attach.mockRestore());
+    const params = { query: 'quasar', tables: ['decisions', 'docs'] };
+    const compact = await memoryFind({ ...params, compact: true }, projectRoot);
+    expect(compact.success).toBe(true);
+    const hits = (compact.data as SearchBrainCompactResult).results;
+    expect(hits).toContainEqual(expect.objectContaining({ type: 'doc', id: 'guide' }));
+    const hit = hits.find((row) => row.id === decision.id);
+    expect(hit?._next?.fetch).toContain(decision.id);
+    expect(hit).not.toHaveProperty('docs');
+    expect(attach).not.toHaveBeenCalled();
+    const full = await memoryFind(params, projectRoot);
+    const enriched = (full.data as SearchBrainCompactResult).results;
+    expect(enriched.map((row) => row.id)).toEqual(hits.map((row) => row.id));
+    expect(enriched.find((row) => row.id === decision.id)?.docs).toEqual(['guide']);
+    expect(attach).toHaveBeenCalledOnce();
   });
 
   it('memory find --docs returns current docs only, a superseded match surfacing its current doc (T14152)', async () => {

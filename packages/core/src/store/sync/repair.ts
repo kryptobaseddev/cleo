@@ -40,14 +40,20 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
-import { rowIdentitySpec, UID_COLUMN } from '../row-identity-registry.js';
+import { rowIdentitySpec, syncedRowsWhere, UID_COLUMN } from '../row-identity-registry.js';
 import { AT_MS_SQL, type CaptureTableDef, captureTableDef, repairImageSql } from './capture.js';
 import { withImmediateTransaction } from './clock-store.js';
 import { encodeHlc, MAX_PHYS } from './hlc.js';
 import { activeReplica } from './replica.js';
-import { upsertRowMeta } from './row-meta.js';
-import { GENESIS_CUT_KEY_PREFIX, hasTable } from './schema.js';
-import { type SealerRowView, sealerRowView, sealPending, sealPreconditions } from './sealer.js';
+import { readRowMetaFull, restoreRowMeta, upsertRowMeta } from './row-meta.js';
+import { hasTable, streamStarted } from './schema.js';
+import {
+  journaledRowImage,
+  type SealerRowView,
+  sealerRowView,
+  sealPending,
+  sealPreconditions,
+} from './sealer.js';
 import { decodeEnc, type WireValue } from './sealer-values.js';
 import { suspectTables } from './structural.js';
 import { canonicalStoreTimestamp, timestampColumns } from './timestamps.js';
@@ -55,6 +61,50 @@ import { CAPTURE_TRIGGER_PREFIX } from './trigger-classes.js';
 
 /** `_sync_meta` key prefix of a table whose row meta covers every live row. */
 export const BASELINE_KEY_PREFIX = 'baseline:';
+
+/**
+ * `cleo doctor sync-journal --repair` for a scope's store (T15146): the
+ * global store needs `--scope global`, or it would repair the project store.
+ *
+ * @param scope - The store's scope.
+ */
+export function syncJournalRepairCommand(scope: TableScope): string {
+  return `cleo doctor sync-journal --repair${scope === 'global' ? ' --scope global' : ''}`;
+}
+
+/**
+ * `cleo doctor sync-triggers --repair` for a scope's store (T15146).
+ *
+ * @param scope - The store's scope.
+ */
+export function syncTriggersRepairCommand(scope: TableScope): string {
+  return `cleo doctor sync-triggers --repair${scope === 'global' ? ' --scope global' : ''}`;
+}
+
+/**
+ * `cleo sync enable push` for a scope's store (T15146): without
+ * `--scope global` it would act on the project store.
+ *
+ * @param scope - The store's scope.
+ */
+export function syncEnablePushCommand(scope: TableScope): string {
+  return `cleo sync enable push${scope === 'global' ? ' --scope global' : ''}`;
+}
+
+/**
+ * What to do about rows without uid or birth_fp (T15146). No command runs the
+ * identity fill by itself: it runs whenever the store opens, so the advice
+ * names a command that opens the store, and `cleo doctor row-identity` for a
+ * project store whose rows stay unidentified.
+ *
+ * @param scope - The store's scope.
+ */
+export function identityFillAdvice(scope: TableScope): string {
+  const open = `the identity fill runs when the store opens: run \`${syncJournalRepairCommand(scope)}\`, which opens it`;
+  return scope === 'project'
+    ? `${open}; if rows stay unidentified, run \`cleo doctor row-identity\``
+    : open;
+}
 
 /** How many uids a report lists per kind (the counts are always complete). */
 export const REPAIR_SAMPLE_SIZE = 20;
@@ -139,6 +189,20 @@ export interface RepairOptions {
 
 const q = (id: string): string => `"${id.replaceAll('"', '""')}"`;
 
+/**
+ * A `WHERE` over `x` keeping the rows of `table` that sync (T15056): a row its
+ * identity spec keeps local (`localWhenNull`, `localUnlessFirst`) has no uid
+ * by design and is never captured, so the repair neither diffs it nor counts
+ * it as unidentified. Empty for a table with no local rule.
+ */
+function syncedRowsFilter(scope: TableScope, table: string): string {
+  const spec = rowIdentitySpec(scope, table);
+  const synced = spec ? syncedRowsWhere(spec) : null;
+  return synced === null
+    ? ''
+    : ` WHERE x.rowid IN (SELECT rowid FROM main.${q(table)} WHERE ${synced})`;
+}
+
 const empty = (refused: string | null, dryRun: boolean): RepairReport => ({
   refused,
   dryRun,
@@ -171,31 +235,7 @@ function captureTriggersPresent(db: DatabaseSync, table: string): boolean {
   );
 }
 
-/**
- * Whether this store's stream has started (T13217): a genesis cut was
- * recorded (a `_sync_meta` key starting with {@link GENESIS_CUT_KEY_PREFIX},
- * §2.11 §10), a sealed transaction was carried by a segment or folded into a
- * checkpoint (`state` `segmented` or `folded`; `inherited` is another
- * replica's and does not count), or undo is on (it turns on with the genesis
- * cut, C1). After that, a checkpoint may already have left the device, so a
- * row without meta can no longer be assumed to be in it.
- *
- * The `undo_enabled` clause never decides the repair diff, which refuses to
- * run while undo is on; it is there for other callers of this function.
- */
-export function streamStarted(db: DatabaseSync): boolean {
-  const meta = db
-    .prepare(
-      "SELECT 1 FROM _sync_meta WHERE substr(key, 1, length(?)) = ? OR key = 'undo_enabled' LIMIT 1",
-    )
-    .get(GENESIS_CUT_KEY_PREFIX, GENESIS_CUT_KEY_PREFIX);
-  if (meta !== undefined) return true;
-  return (
-    hasTable(db, '_sync_txn') &&
-    db.prepare("SELECT 1 FROM _sync_txn WHERE state IN ('segmented', 'folded') LIMIT 1").get() !==
-      undefined
-  );
-}
+export { streamStarted } from './schema.js';
 
 /**
  * Diff one table against its row meta, every row. Read-only.
@@ -227,7 +267,7 @@ export function planRepair(
   if (!def) return plan('not in the sync set');
   if (!def.identity.includes(UID_COLUMN)) return plan('table has no uid column');
   if (!captureTriggersPresent(db, table)) {
-    return plan('capture triggers missing: run cleo doctor sync-triggers --repair first');
+    return plan(`capture triggers missing: run ${syncTriggersRepairCommand(scope)} first`);
   }
   if (waiting(db, table) > 0) return plan('captures still waiting to seal');
   const baselined = metaValue(db, `${BASELINE_KEY_PREFIX}${table}`) !== undefined;
@@ -250,7 +290,7 @@ export function planRepair(
   const live = new Set<string>();
   const rows = db
     .prepare(
-      `SELECT x.${q(UID_COLUMN)} AS uid, ${repairImageSql(def, 'x').rk} AS rk FROM ${q(table)} x`,
+      `SELECT x.${q(UID_COLUMN)} AS uid, ${repairImageSql(def, 'x').rk} AS rk FROM ${q(table)} x${syncedRowsFilter(scope, table)}`,
     )
     .iterate() as Iterable<{ uid: string | null; rk: string }>;
   for (const r of rows) {
@@ -312,7 +352,8 @@ export function keyValues(rk: string): Array<string | number | bigint | Uint8Arr
  * @returns The frame, or null when the plan emits nothing.
  */
 function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPlan): string | null {
-  if (plan.inserts.length + plan.updates.length + plan.deletes.length === 0) return null;
+  const deletes = plan.deletes.filter((uid) => !forgetUnjournaledOrphan(db, def.table, uid));
+  if (plan.inserts.length + plan.updates.length + deletes.length === 0) return null;
   const frame = randomUUID();
   const first = (
     db.prepare('SELECT coalesce(max(seq), 0) + 1 AS n FROM main._sync_capture').get() as {
@@ -335,7 +376,8 @@ function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPl
   const ins = fromLive('I', img.insert);
   const upd = fromLive('U', img.update);
   // An orphan has no live row, so no local key: its rk only has to be unique
-  // per row, and its image is empty (the sealer reads a natural key from meta).
+  // per row, and its image is empty (the sealer reads a natural key from meta
+  // and the before-image from the journal, T15089).
   const del = db.prepare(
     `INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms, frame, kind) ` +
       `VALUES (?, 'D', ?, ?, '{}', ${AT_MS_SQL}, ?, 'repair')`,
@@ -348,11 +390,35 @@ function writeRepairFrame(db: DatabaseSync, def: CaptureTableDef, plan: RepairPl
   for (const r of plan.inserts) {
     if (ins.run(def.table, r.rk, r.uid, frame, ...keyValues(r.rk)).changes === 1) undo('I');
   }
-  for (const uid of plan.deletes) {
+  for (const uid of deletes) {
     del.run(def.table, JSON.stringify(['<orphan>', uid]), uid, frame);
     undo('D');
   }
   return frame;
+}
+
+/**
+ * Forget an orphan (a meta row whose row is gone without a capture) that this
+ * replica's journal holds no image of (T15089): its meta becomes a tombstone
+ * and the ledger stops counting it, with no op. A D would reach every peer
+ * with an empty before-image; without one, peers keep the row (nothing is
+ * lost) and this replica no longer counts it. In the caller's transaction.
+ *
+ * @param db - The store, inside a transaction.
+ * @param table - The orphan's table.
+ * @param uid - The orphan's uid.
+ * @returns True when the orphan was forgotten (no image), false when it has
+ *   one and is journaled as a D.
+ */
+export function forgetUnjournaledOrphan(db: DatabaseSync, table: string, uid: string): boolean {
+  if (journaledRowImage(db, table, uid) !== null) return false;
+  const meta = readRowMetaFull(db, table, uid);
+  if (meta) restoreRowMeta(db, table, uid, { ...meta, deleted: 1 });
+  const ledger = db.prepare('SELECT live FROM _sync_ledger WHERE tbl = ?').get(table) as
+    | { live: number }
+    | undefined;
+  if (ledger) setLedger(db, table, ledger.live - 1);
+  return true;
 }
 
 /**
@@ -544,7 +610,7 @@ export function baselineRowMeta(
     const rows: RepairRow[] = [];
     for (const r of db
       .prepare(
-        `SELECT x.${q(UID_COLUMN)} AS uid, ${repairImageSql(def, 'x').rk} AS rk FROM ${q(table)} x`,
+        `SELECT x.${q(UID_COLUMN)} AS uid, ${repairImageSql(def, 'x').rk} AS rk FROM ${q(table)} x${syncedRowsFilter(scope, table)}`,
       )
       .iterate() as Iterable<{ uid: string | null; rk: string }>) {
       const uid = r.uid ?? view.naturalUid(def, r.rk);
@@ -605,7 +671,7 @@ function verifyAndClear(
     const plan = planRepair(db, scope, table, view);
     if (plan.skipped) return plan.skipped;
     if (plan.unidentified > 0) {
-      return `${plan.unidentified} row(s) without uid: run the identity fill first`;
+      return `${plan.unidentified} row(s) without uid: ${identityFillAdvice(scope)}`;
     }
     const left = plan.inserts.length + plan.updates.length + plan.deletes.length;
     if (left > 0) return `the rescan still finds ${left} row(s) to repair`;

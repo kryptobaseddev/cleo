@@ -26,7 +26,7 @@
  * |-----------------------------------|-----------|---------------|
  * | dist/.js runtime                  | ~16.3 MB  | ~5.2 MB       |
  * | dist/.d.ts type declarations      |  ~7.5 MB  | ~2.1 MB       |
- * | dist/.js.map source maps          |  ~9.2 MB  | ~2.6 MB       |
+ * | dist/.js.map source maps          |  not emitted since T15004  |
  * | dist/.d.ts.map declaration maps   |  not emitted since T14339  |
  * | migrations + schemas + templates  |  ~1.9 MB  | ~0.4 MB       |
  * | cleo-supervisor binary (est.)     |  ~8-12 MB | ~7-10 MB      |
@@ -36,9 +36,9 @@
  * | **Total with Studio**             |           | **~21-27 MB** |
  *
  * 30 MB gives ~3-9 MB headroom above the Studio-inclusive estimate.
- * Source maps (.js.map, ~2.6 MB packed) are the next trim lever (T14339 already
- * dropped the .d.ts.map declaration maps, which pointed at unpublished src/)
- * if a future change pushes past 30 MB. Do NOT trim selfimprove scenario
+ * Source maps are no longer shipped: T14339 dropped the .d.ts.map declaration
+ * maps and T15004 the .js.map source maps, both of which pointed at unpublished
+ * src/. Do NOT trim selfimprove scenario
  * fixtures (dist/selfimprove/scenarios/) — they are loaded at runtime (DHQ-078).
  *
  * Usage:
@@ -65,7 +65,7 @@ const PKG_ROOT = join(__dirname, '..');
  * - Measured v2026.6.14 baseline (code-only, no binaries): 7.8 MB packed.
  * - With compiled Rust binaries (supervisor + worktree-napi): ~18-22 MB packed.
  * - T11979 will add Studio assets (~3-5 MB packed); 30 MB gives ~3-9 MB headroom.
- * - Source maps are the first trim lever if this limit needs revisiting.
+ * - Source maps are no longer emitted (T14339 .d.ts.map, T15004 .js.map).
  */
 export const MAX_CORE_TARBALL_MB = 30;
 

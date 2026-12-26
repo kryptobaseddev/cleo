@@ -16,13 +16,16 @@
 
 import type {
   Session,
+  SessionCountFilter,
   SessionLoadFilter,
   Task,
   TaskClaim,
+  TaskClaimGeneration,
   TaskClaimRequest,
   TaskInsertIdentity,
   TaskRowIdentity,
   TaskStatus,
+  TaskText,
 } from '@cleocode/contracts';
 import { getLogger } from '../logger.js';
 import type {
@@ -138,6 +141,11 @@ export class SafetyDataAccessor implements DataAccessor {
     return this.inner.loadSessions(filter);
   }
 
+  async countSessions(filter?: SessionCountFilter): Promise<number> {
+    this.logVerbose('Counting sessions (pass-through)');
+    return this.inner.countSessions(filter);
+  }
+
   // ---- Write operations (with safety) ----
 
   async saveSessions(data: Session[]): Promise<void> {
@@ -203,6 +211,19 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async loadSingleTask(taskId: string): Promise<Task | null> {
     return this.inner.loadSingleTask(taskId);
+  }
+
+  async findTaskByIdempotencyKey(key: string): Promise<Task | null> {
+    return (await this.inner.findTaskByIdempotencyKey?.(key)) ?? null;
+  }
+
+  async loadTaskStatus(taskId: string): Promise<TaskStatus | null> {
+    if (this.inner.loadTaskStatus) return this.inner.loadTaskStatus(taskId);
+    return (await this.inner.loadSingleTask(taskId))?.status ?? null;
+  }
+
+  async loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>> {
+    return this.inner.loadTaskText(taskIds);
   }
 
   // ---- Relations (pass-through to inner, T5168) ----
@@ -392,7 +413,7 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean },
+    release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
   ): Promise<boolean> {
     return this.inner.unclaimTask(taskId, release);
   }

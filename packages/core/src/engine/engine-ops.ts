@@ -50,6 +50,8 @@ import type {
   SkillStatsRequest,
   SkillStatsResponse,
 } from '@cleocode/contracts';
+import type { HostNegotiation } from '@cleocode/contracts/host-plugin/manifest.js';
+import { formatHostNegotiation, negotiateBundledHost } from '../adapters/host-report.js';
 import { AdapterManager } from '../adapters/index.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { type HookEvent, isProviderHookEvent } from '../hooks/types.js';
@@ -1403,6 +1405,36 @@ export function toolsAdapterShow(
       initialized: !!adapter,
       active: manager.getActiveId() === id,
     });
+  } catch (error) {
+    return engineError('E_INTERNAL', error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * Return the negotiated capabilities and readable report for one bundled host.
+ *
+ * @remarks The report distinguishes declared support from observed evidence;
+ * unprobed capabilities remain unverified.
+ * @param projectRoot - Canonical checkout used for host detection.
+ * @param id - Stable host identifier from the host-plugin specification.
+ * @returns The structured negotiation report and its human-readable rendering.
+ * @example
+ * ```typescript
+ * const result = toolsAdapterCapabilities('/repo', 'opencode');
+ * ```
+ */
+export function toolsAdapterCapabilities(
+  projectRoot: string,
+  id: string,
+): EngineResult<{ report: HostNegotiation; text: string }> {
+  try {
+    const report = negotiateBundledHost(id, undefined, projectRoot);
+    if (!report) {
+      return engineError('E_NOT_FOUND', `Host not found: ${id}`, {
+        fix: 'Run cleo adapter list to inspect runtime adapters, or choose a host from the host-plugin specification',
+      });
+    }
+    return engineSuccess({ report, text: formatHostNegotiation(report) });
   } catch (error) {
     return engineError('E_INTERNAL', error instanceof Error ? error.message : String(error));
   }

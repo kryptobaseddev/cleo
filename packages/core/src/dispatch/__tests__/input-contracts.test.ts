@@ -140,10 +140,13 @@ it('covers every accepted add field at the canonical mapper boundary', () => {
     kind: 'bug',
     scope: 'unit',
     severity: 'P1',
+    waitingOn: 'pr',
     forceDuplicate: true,
     // T12298 (arrived via PR #1499): `--auto-decompose` is an accepted add
     // field, so this ratchet requires an explicit sample for it.
     autoDecompose: true,
+    // T14871: the retry key is an accepted add field too.
+    idempotencyKey: 'retry-key-sample',
   };
   const contract = INPUT_CONTRACTS['tasks.add'];
   if (!contract) throw new Error('tasks.add missing');
@@ -162,6 +165,11 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     priority: 'critical',
     phase: 'verification',
     notes: 'Evidence note',
+    checkpointPr: 501,
+    confirmDirection: 'a3'.repeat(32),
+    checkpointTask: 'T500',
+    checkpointBlockers: ['Await review', 'Keep release on hold'],
+    retireHandoff: true,
     labels: ['first'],
     addLabels: ['second'],
     removeLabels: ['third'],
@@ -179,6 +187,9 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     kind: 'bug',
     scope: 'unit',
     severity: 'P2',
+    waitingOn: 'ci',
+    waitingFor: '#501 merged',
+    waitingUntil: '2026-12-17T09:00:00.000Z',
     reason: 'Approved correction',
     dependsWaiver: 'Independent repair',
     blockedBy: 'Awaiting service',
@@ -188,6 +199,7 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     addRelates: [{ taskId: 'T031', type: 'blocks', reason: 'Precondition' }],
     removeRelates: ['T032'],
     expectedUpdatedAt: '2026-09-27T00:00:00.000Z',
+    expectedEpoch: 7,
   };
   const contract = INPUT_CONTRACTS['tasks.update'];
   if (!contract) throw new Error('tasks.update missing');

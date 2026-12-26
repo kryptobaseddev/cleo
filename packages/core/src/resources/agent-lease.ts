@@ -12,17 +12,21 @@
  * @task T14133
  */
 
+import { randomUUID } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 // The leaf resolver, not core's paths module: this module is loaded by the
 // store's session writers, so it must add nothing to the CLI's read paths
 // (gate 39) and needs no dynamic import (which deadlocked `cleo session end`).
@@ -42,6 +46,19 @@ export interface AgentSessionLease {
   readonly takenAtMs: number;
   /** When it lapses unless renewed (epoch ms). */
   readonly expiresAtMs: number;
+  /**
+   * T14805: the worker's process, once known: set at spawn when CLEO started it
+   * (spawn-execute), or by the worker's first heartbeat on a packet spawn. A finished
+   * task's cleanup signals only this process (or its own group), and only while its
+   * start time still matches `procStartedAtMs` (a reused pid is left alone).
+   */
+  readonly pid?: number | null;
+  /** The worker's own process group (set only when the worker leads it). */
+  readonly pgid?: number | null;
+  /** When the worker process started (epoch ms). */
+  readonly procStartedAtMs?: number | null;
+  /** True once a heartbeat looked for the worker process, found or not (probe once). */
+  readonly procProbed?: boolean;
 }
 
 /**
@@ -162,11 +179,53 @@ export function liveAgentLeases(nowMs: number = Date.now()): AgentSessionLease[]
  * @param lease - The lease.
  */
 export function writeAgentLease(lease: AgentSessionLease): void {
+  withLeaseLock(lease.id, () => writeLeaseFile(lease));
+}
+
+/** Lease locks are held for one read-modify-write, so a short wait and takeover will do. */
+const LEASE_LOCK_OPTS = { waitMs: 2_000, staleMs: 5_000 } as const;
+
+/** Run `fn` holding the lease's lock file (`<id>.json.lock`, not read as a lease). */
+function withLeaseLock<T>(id: string, fn: () => T): T {
+  mkdirSync(agentLeaseDir(), { recursive: true });
+  return withFileLock(`${leasePath(id)}.lock`, fn, LEASE_LOCK_OPTS);
+}
+
+function writeLeaseFile(lease: AgentSessionLease): void {
   mkdirSync(agentLeaseDir(), { recursive: true });
   // Tmp then rename: a reader never sees a torn lease.
   const tmp = `${leasePath(lease.id)}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(lease)}\n`);
   renameSync(tmp, leasePath(lease.id));
+}
+
+/**
+ * Change a lease under its lock (T14805): re-read it, let `change` return the new lease
+ * (or null to leave it), write it. A heartbeat, the process probe and a spawn finishing
+ * can all touch one lease; each sees the others' fields instead of overwriting them
+ * from a stale copy. A lease that is gone is not recreated.
+ *
+ * @param id - The lease id.
+ * @param change - Builds the new lease from the current one.
+ * @returns The lease as written, or null when it is gone or unchanged.
+ */
+export function updateAgentLease(
+  id: string,
+  change: (current: AgentSessionLease) => AgentSessionLease | null,
+): AgentSessionLease | null {
+  return withLeaseLock(id, () => {
+    let current: unknown;
+    try {
+      current = JSON.parse(readFileSync(leasePath(id), 'utf8'));
+    } catch {
+      return null;
+    }
+    if (!isLease(current)) return null;
+    const next = change(current);
+    if (next === null) return null;
+    writeLeaseFile(next);
+    return next;
+  });
 }
 
 /**
@@ -220,8 +279,121 @@ export function renewAgentLeasesForSession(sessionId: string, expiresAtMs: numbe
   for (const lease of liveAgentLeases()) {
     const capped = Math.min(expiresAtMs, lease.takenAtMs + AGENT_LEASE_MAX_LIFETIME_MS);
     if (lease.sessionId !== sessionId || lease.expiresAtMs >= capped) continue;
-    writeAgentLease({ ...lease, expiresAtMs: capped });
-    renewed++;
+    const next = updateAgentLease(lease.id, (cur) =>
+      cur.expiresAtMs >= capped ? null : { ...cur, expiresAtMs: capped },
+    );
+    if (next !== null) renewed++;
   }
   return renewed;
+}
+
+/** A worker process to record on its task's leases (T14805). */
+export interface AgentLeaseProcess {
+  readonly pid: number | null;
+  readonly pgid: number | null;
+  readonly procStartedAtMs: number | null;
+}
+
+/**
+ * Record the worker process on a lease (T14805). Best-effort: a lease that lapsed or
+ * was released meanwhile is left alone.
+ *
+ * @param id - The lease id.
+ * @param proc - The worker process, or null when a probe found none.
+ * @returns True when the lease was updated.
+ */
+export function setAgentLeaseProcess(id: string, proc: AgentLeaseProcess | null): boolean {
+  return updateAgentLease(id, (cur) => ({ ...cur, ...(proc ?? {}), procProbed: true })) !== null;
+}
+
+// ---- The file lock (T14805) ----
+// Kept in this module, not its own file: the lease store loads on every read path, and a
+// separate module would add one to the CLI's startup graph (gate 39).
+// Takeover of a stale lock is exclusive: only the process holding the sibling
+// <lock>.takeover guard (created with O_EXCL) removes it, after looking at its age again.
+
+/** How long to wait for a lock, and how old a lock must be to count as abandoned. */
+export interface FileLockOptions {
+  readonly waitMs: number;
+  readonly staleMs: number;
+}
+
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+function sleepMs(ms: number): void {
+  Atomics.wait(sleepCell, 0, 0, ms);
+}
+
+function ageMs(path: string): number | null {
+  try {
+    return Date.now() - statSync(path).mtimeMs;
+  } catch {
+    return null; // gone
+  }
+}
+
+/** Remove an abandoned lock, if this process wins the takeover guard and it is still stale. */
+function takeOverStale(lock: string, staleMs: number): void {
+  const guard = lock + '.takeover';
+  try {
+    closeSync(openSync(guard, 'wx'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    const guardAge = ageMs(guard);
+    if (guardAge !== null && guardAge > staleMs) rmSync(guard, { force: true });
+    return;
+  }
+  try {
+    const age = ageMs(lock);
+    if (age !== null && age > staleMs) rmSync(lock, { force: true });
+  } finally {
+    rmSync(guard, { force: true });
+  }
+}
+
+/**
+ * Run `fn` holding the lock file `lock`. Throws (code `E_LOCK_TIMEOUT`) when the lock
+ * cannot be had within `opts.waitMs`; callers fail open.
+ *
+ * @param lock - The lock file path.
+ * @param fn - The read-modify-write step.
+ * @param opts - The wait and staleness limits.
+ */
+export function withFileLock<T>(lock: string, fn: () => T, opts: FileLockOptions): T {
+  mkdirSync(dirname(lock), { recursive: true });
+  const token = process.pid + ':' + randomUUID();
+  const deadline = Date.now() + opts.waitMs;
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx');
+      try {
+        writeSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const age = ageMs(lock);
+      if (age === null) continue; // released between the open and the stat
+      if (age > opts.staleMs) {
+        takeOverStale(lock, opts.staleMs);
+        continue;
+      }
+      if (Date.now() > deadline) {
+        const timeout = new Error('lock busy for ' + opts.waitMs + 'ms: ' + lock);
+        (timeout as NodeJS.ErrnoException).code = 'E_LOCK_TIMEOUT';
+        throw timeout;
+      }
+      sleepMs(10 + Math.floor(Math.random() * 15));
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (readFileSync(lock, 'utf8') === token) rmSync(lock, { force: true });
+    } catch {
+      // already gone (taken over as stale)
+    }
+  }
 }

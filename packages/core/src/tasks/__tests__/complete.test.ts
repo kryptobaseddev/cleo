@@ -1383,13 +1383,19 @@ describe('completeTask', () => {
       const spike = { id: 'T001', kind: 'spike' as const };
       git('init', '-q', '-b', 'main');
       await commitFile('README.md', 'root');
-      // No origin default branch: nothing can be searched.
+      // Local-only repo (zero remotes): searches local main cleanly (T15353).
+      expect(await taskEvidenceKindReport(spike, env.tempDir)).toEqual({
+        kind: 'research',
+      });
+      // Repo with an origin remote but no origin default branch ref: fails closed (T15353 AC3).
+      git('remote', 'add', 'origin', 'https://github.com/o/r.git');
+      resetTaskOwnWorkCache();
       expect(await taskEvidenceKindReport(spike, env.tempDir)).toEqual({
         kind: 'code',
         reason: expect.stringMatching(/no origin default branch/),
       });
       git('update-ref', 'refs/remotes/origin/main', 'HEAD');
-      git('remote', 'add', 'origin', 'https://github.com/o/r.git');
+      resetTaskOwnWorkCache();
       const failed = { listMergedPrHeads: async () => null };
       expect(await taskEvidenceKindReport(spike, env.tempDir, [], undefined, failed)).toEqual({
         kind: 'code',

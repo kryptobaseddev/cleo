@@ -11,7 +11,8 @@
  *
  * - **Text docs carry `content`** (decoded UTF-8) directly in the envelope —
  *   no base64 round-trip for the overwhelmingly common markdown case.
- *   Binary docs keep `bytesBase64` (≤ 1 MB inline cap).
+ *   Binary docs keep `bytesBase64` from hash-verified raw bytes (≤ 1 MB
+ *   source-byte inline cap), never a decoded/re-encoded text body.
  * - **`refCount` is the real value** from the read model
  *   (`attachments.ref_count`; 0 for manifest-only blobs).
  * - **`path` always resolves against the blob store**
@@ -99,12 +100,12 @@ export function docsStoragePath(doc: ResolvedDoc, cleoDir: string): string | und
 
 /**
  * Build the canonical `docs.fetch` result from a resolved doc and its
- * decoded body. Used by both the dispatch `docs.fetch` handler and the
- * `docs view --json` renderer, so the envelope shape can never drift
+ * text body, reading binary bytes by their content address. Used by both the
+ * dispatch `docs.fetch` handler and the `docs view --json` renderer, so the envelope shape can never drift
  * between the two again.
  *
  * @param opts.doc - The resolved doc record (metadata source of truth).
- * @param opts.content - The decoded UTF-8 body from `fetchContent`.
+ * @param opts.content - The decoded UTF-8 body for text docs; ignored for binary docs.
  * @param opts.projectRoot - Project root (resolves `.cleo` for the path).
  * @param opts.attachmentBackend - Current backend, echoed into the envelope.
  * @returns The typed {@link DocsFetchResult}.
@@ -132,9 +133,21 @@ export async function buildDocsFetchResult(opts: {
 }): Promise<DocsFetchResult> {
   const { doc, content, projectRoot, attachmentBackend, linkedDecisions } = opts;
   const cleoDir = resolveCleoDir(projectRoot);
-  const contentBytes = Buffer.from(content, 'utf-8');
-  const inline = contentBytes.length <= MAX_INLINE_BYTES;
   const text = isTextMime(doc.mimeType);
+  let contentBytes: Buffer;
+  if (text) {
+    contentBytes = Buffer.from(content, 'utf-8');
+  } else {
+    // The read model's UTF-8 string may already contain replacement characters.
+    const { blobReadBySha } = await import('../store/blob-ops.js');
+    const bytes = await blobReadBySha(doc.sha256, projectRoot);
+    if (bytes === null) {
+      // @sync-invariant none:local-only unavailable local blob bytes are refused without writing any synced row
+      throw new Error(`Document bytes unavailable for SHA-256 ${doc.sha256}`);
+    }
+    contentBytes = Buffer.from(bytes);
+  }
+  const inline = contentBytes.length <= MAX_INLINE_BYTES;
 
   const contentField = inline && text ? content : undefined;
   const bytesBase64 = inline && !text ? contentBytes.toString('base64') : undefined;
@@ -162,7 +175,7 @@ export async function buildDocsFetchResult(opts: {
       sha256: doc.sha256,
       kind: 'blob',
       mime: doc.mimeType ?? 'text/plain',
-      size: doc.sizeBytes,
+      size: text ? doc.sizeBytes : contentBytes.length,
       description: doc.summary ?? undefined,
       createdAt: doc.createdAt,
       refCount: doc.refCount,

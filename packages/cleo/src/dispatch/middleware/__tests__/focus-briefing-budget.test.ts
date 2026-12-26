@@ -23,6 +23,7 @@ import type { KnowledgeDoctorResult, KnowledgeRepairReceipt } from '@cleocode/co
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '@cleocode/core/doctor/knowledge';
 import { computeBriefing } from '@cleocode/core/sessions/briefing';
 import { describe, expect, it, vi } from 'vitest';
+import { getFieldContext, setFieldContext } from '../../../cli/field-context.js';
 import { BUDGET_EXCEEDED_CODE } from '../../lib/budget.js';
 import { BRIEFING_TOKEN_CEILING, FOCUS_TOKEN_CEILING } from '../../lib/budget-ceilings.js';
 import type { DispatchRequest, DispatchResponse, DispatchResponseMeta } from '../../types.js';
@@ -104,6 +105,30 @@ function overBudgetFocusData(): Record<string, unknown> {
 }
 
 describe('focus ≤1500 + briefing budgets enforced via live chokepoint (T11352)', () => {
+  it('selects briefing pointers before the token budget can drop their sections (T15343)', async () => {
+    const saved = getFieldContext();
+    const data = {
+      knowledgeCoverage: { reasons: ['x'.repeat(50_000)] },
+      resume: { ready: ['T12'] },
+      lastSession: null,
+    };
+    try {
+      for (const key of Object.keys(data)) {
+        setFieldContext({ ...saved, field: '/data/' + key });
+        const result = await createBudgetEnforcement()(
+          req('session', 'briefing.show'),
+          async () => ({
+            success: true,
+            data,
+            meta: meta('session', 'briefing.show'),
+          }),
+        );
+        expect(result.data).toEqual(data);
+      }
+    } finally {
+      setFieldContext(saved);
+    }
+  });
   it('keeps sourced current guidance, corrections, and tasks in a default briefing with hundreds of stale files', async () => {
     const report: KnowledgeDoctorResult = {
       health: {

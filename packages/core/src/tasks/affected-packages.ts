@@ -29,13 +29,13 @@
  * @task T12635
  */
 
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, matchesGlob, relative } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import { boundedExecOptions } from '@cleocode/paths';
-import { originDefaultMergeBase } from '../git/base-ref.js';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
+import { defaultBranchMergeBase, originDefaultMergeBase } from '../git/base-ref.js';
 import { pushWarning } from '../output.js';
 import { isCiDocumentPath, readCiSatisfies } from '../release/ci-evidence.js';
 import { LIGHT_FOOTPRINT_BYTES } from '../resources/admission-ledger.js';
@@ -407,7 +407,7 @@ export function typecheckOnlyPackages(
   changed: readonly string[],
   workspace: readonly WorkspacePackage[],
 ): Set<string> {
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   const declared = mergeBase
     ? declaredEvidencePatterns(root, mergeBase, 'typecheckOnlyDependents')
     : [];
@@ -791,7 +791,7 @@ export function buildAffectedTestCommand(
 
 function git(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -839,8 +839,8 @@ function untrackedChangePaths(root: string): string[] | null {
   });
 }
 
-// T14007: one home for origin's default branch (git/base-ref.ts); re-exported for callers.
-export { originDefaultMergeBase };
+// T14007, T15353: one home for default-branch merge-base (git/base-ref.ts); re-exported for callers.
+export { defaultBranchMergeBase, originDefaultMergeBase };
 
 /**
  * Files CLEO itself writes into a project for its harness hooks (T12983,
@@ -904,7 +904,7 @@ export function evidenceProjectContext(
   root: string,
 ): Record<string, unknown> | null {
   const working = readRawProjectContext(storeRoot);
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   if (!mergeBase) return working;
   const raw = git(root, ['show', `${mergeBase}:./.cleo/project-context.json`]);
   if (raw === null) {
@@ -1012,7 +1012,7 @@ export const MAX_UNTRACKED_SET_ASIDE = 500;
  * @task T14125
  */
 export function scopedChangedPaths(root: string): ScopedChangedPaths | null {
-  const mergeBase = originDefaultMergeBase(root);
+  const mergeBase = defaultBranchMergeBase(root);
   if (!mergeBase) return null;
   // A git failure is not an empty diff (T12657): no answer, so no scoped run.
   const committed = git(root, ['diff', '--name-only', '--no-renames', mergeBase, 'HEAD']);
@@ -1114,16 +1114,24 @@ export type AffectedTestRun =
  * no template, no origin default branch, a workspace-wide change, an empty
  * set, or unresolvable test projects each refuse the scope.
  *
+ * When the root's diff is empty and `opts.mergedChange` is given, the set is
+ * the task's merged change instead (T14916): the files `cleo complete` judges
+ * a merged change by, so a checkout at origin's default branch can still run
+ * the affected packages of a change that already landed.
+ *
  * @param storeRoot - CLEO store root (project context).
  * @param root - Execution root whose diff defines the set.
- * @param opts - `wait`: queue for the `test` slot (`cleo done`); `--plan` does not.
+ * @param opts - `wait`: queue for the `test` slot (`cleo done`); `--plan` does
+ *   not. `mergedChange`: the task's merged change files, or null when the
+ *   change has not merged (`mergedChangeFiles` in affected-scope.ts).
  * @returns The command and its receipt fields, or the refusal reason.
  * @task T12635
+ * @task T14916
  */
 export async function planAffectedTestRun(
   storeRoot: string,
   root: string,
-  opts: { wait?: boolean } = {},
+  opts: { wait?: boolean; mergedChange?: () => Promise<readonly string[] | null> } = {},
 ): Promise<AffectedTestRun> {
   const testing = (
     evidenceProjectContext(storeRoot, root) as {
@@ -1156,7 +1164,12 @@ export async function planAffectedTestRun(
     };
   }
   const scoped = scopedChangedPaths(root);
-  const changed = scoped?.paths ?? null;
+  let changed: readonly string[] | null = scoped?.paths ?? null;
+  // T14916: nothing differs from origin because the change already merged.
+  if (changed?.length === 0 && opts.mergedChange) {
+    const merged = await opts.mergedChange();
+    if (merged && merged.length > 0) changed = merged;
+  }
   if (changed === null) {
     return {
       ok: false,

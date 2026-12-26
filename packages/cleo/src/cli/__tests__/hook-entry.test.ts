@@ -236,6 +236,35 @@ describe('heavyCommandHook', () => {
       ...env,
     },
   });
+  // The temp dir is a CLEO project: Codex's user-global hook acts only inside one (T14999).
+  beforeEach(() => {
+    mkdirSync(join(dir, '.cleo'), { recursive: true });
+  });
+
+  it('Codex: does nothing outside a CLEO project, since its hook is user-global (T14999)', async () => {
+    const plain = mkdtempSync(join(tmpdir(), 'cleo-hook-plain-'));
+    try {
+      const stdin = (cwd: string) =>
+        JSON.stringify({
+          tool_name: 'Bash',
+          tool_input: { command: 'pnpm test' },
+          cwd,
+          permission_mode: 'bypassPermissions',
+        });
+      const env = {
+        PATH: pathWithCleo,
+        HOME: join(dir, 'home'),
+        CODEX_HOME: join(dir, 'codex-home'),
+      };
+      expect(await heavyCommandHook('codex', stdin(plain), { cwd: plain, env })).toBe('');
+      const inside = JSON.parse(await heavyCommandHook('codex', stdin(dir), { cwd: dir, env }));
+      expect(inside.hookSpecificOutput.updatedInput.command).toMatch(/^cleo run --wait/);
+      // Claude Code's hook is project-level, so its behaviour is unchanged.
+      expect(await heavyCommandHook('claude-code', stdin(plain), { cwd: plain, env })).not.toBe('');
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  });
 
   it('rewrites a heavy command through cleo run with the class and wait', async () => {
     const out = JSON.parse(
@@ -278,8 +307,34 @@ describe('heavyCommandHook', () => {
     ).toBe('');
   });
 
+  it('keeps subagent identity on qualified cleo paths with heavy commands off', async () => {
+    const command = 'pnpm test && /opt/homebrew/bin/cleo review verdict 7';
+    const stdin = JSON.stringify({ ...JSON.parse(payload(command)), agent_id: 'reviewer-design' });
+    const output = JSON.parse(
+      await heavyCommandHook('claude-code', stdin, io({ CLEO_HEAVY_COMMAND_HOOK: 'off' })),
+    );
+    expect(output.hookSpecificOutput.updatedInput.command).toBe(
+      `export CLEO_AGENT_ID='reviewer-design'; ${command}`,
+    );
+    const quoted = '"/my tools/cleo" claim T1';
+    writeFileSync(
+      join(dir, '.cleo', 'config.json'),
+      JSON.stringify({ resources: { heavyCommandHook: 'off' } }),
+    );
+    const configured = JSON.parse(
+      await heavyCommandHook(
+        'claude-code',
+        JSON.stringify({ ...JSON.parse(payload(quoted)), agent_id: 'a1' }),
+        io(),
+      ),
+    );
+    expect(configured.hookSpecificOutput.updatedInput.command).toBe(
+      `export CLEO_AGENT_ID='a1'; ${quoted}`,
+    );
+  });
+
   it('honours resources.heavyCommandHook in the project config', async () => {
-    mkdirSync(join(dir, '.cleo'));
+    mkdirSync(join(dir, '.cleo'), { recursive: true });
     writeFileSync(
       join(dir, '.cleo', 'config.json'),
       JSON.stringify({ resources: { heavyCommandHook: 'off' } }),

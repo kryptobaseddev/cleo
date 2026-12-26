@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.17.0
+version: 3.29.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.17.0
+  version: 3.29.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-06
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -107,10 +107,36 @@ subject `initial: cleo init` (the empty commit `cleo init` makes so HEAD resolve
 only on a parentless first commit (T13582); a later commit with that subject, or any
 longer or different subject, still needs a task ID. A template change adds the
 previously shipped hash to `legacy-hashes.json` so installed copies refresh.
+A push to `rescue/*` skips the task-ID check (T14803: rescue commits are WIP); its project hooks
+still run, bounded by `CLEO_RESCUE_HOOK_TIMEOUT` seconds (default 30). A timeout lets the rescue through with
+the `NOT gated by project hooks` warning; an explicit project verdict (exit 1) still blocks. The merge-cleanup
+rescue pushes tracked changes only and keeps a worktree that holds an untracked, non-ignored file.
 commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSION_ID` /
 `CLEO_AGENT_ID` (replacing them on an amend; T14718): a PR's commit trailers name its
 authors for `cleo review verdict`, alongside the task's claimants. Commit with your own
 session exported, or the delivering session must `cleo claim` the task.
+
+A branch is bound to its task when it is created (T14995): `createWorktree`,
+`cleo worktree adopt` (never a detached HEAD) and `post-checkout` (on `git checkout -b` of a
+branch naming a task: the first word-bounded `T####` under any prefix, `docs/T1-x` too) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
+`CLEO_SESSION_ID`); a branch made by plain `git branch` is bound by commit-msg on its first
+commit. An existing binding is never overwritten and git carries it across `git branch -m`.
+commit-msg writes the current binding as a `Cleo-Task:` trailer on every commit git runs
+it for, merges, reverts and fixups included (a revert or fixup that already has one keeps it).
+Commits git makes without the hook (`git revert --no-edit`, `--no-verify`, some cherry-picks)
+are attributed at read time from the branch binding (`derived-attribution`), never unbound.
+`cleo doctor bindings` reports drift (renamed or reused branches, counted from both the
+trailer and the subject; retargeted PRs; `Closes:` on an epic or closed task; unbound
+branches, PRs and worktrees; worktree directories naming another task; tasks with several
+open PRs; an open-PR list cut at its limit). It matches a PR to a local branch only when the
+head is in this repository, never a fork's same-name ref. A branch with no task id whose PR
+names one is bound from the PR at read time; `cleo doctor bindings --apply` records it and
+the other unambiguous bindings compare-and-set (a binding changed since the plan is skipped
+as stale), each with an undo that restores the prior value only while the repair stands.
+Each write is a conditional git call under git's config lock (`--unset --fixed-value` of the
+expected value, `--add` of the new one), read back and withdrawn if it lost a race.
+The pre-merge `cleo/merge-close` status fails a `Closes:` line naming an epic or an
+already-closed task.
 
 The managed pre-commit refuses CLEO runtime state staged at ANY path (T14189):
 `cleo.db`/`brain.db`/`tasks.db` and their WAL sidecars by name, a `project-info.json`
@@ -307,7 +333,10 @@ git status --porcelain
 
 ### G2: Testing (Smart Scope)
 
-**NOT always full test suite.** CI runs full tests on push.
+On main pushes, CLEO runs the full Linux unit suite on the Node floor and
+type-checks both the floor and Node 26. Nightly CI and release preparation
+run the Node 26 shards. Reusing a verified main run skips only the floor
+shards in release preflight (T15792).
 
 | Change Type | Test Scope | Command |
 |-------------|------------|---------|
@@ -394,16 +423,50 @@ A reviewer that is not the author records a verdict per AC on the PR head
 green `CI`; the merge sweep closes the task and records its evidence. No step
 follows the merge.
 
-`cleo merge train` does the merging (dry run by default; `--execute` acts). It
-merges an open PR only on the exact head that was reviewed (pinned with
+For mailbox context, `cleo resume --board` reads up to ten in-flight task IDs in
+one project-scoped AgentMBX search. Each resume checks the current lease. A mailbox
+warning means coverage is incomplete. Check the installed AgentMBX version and
+the active identity before concluding that no mail exists. Read the referenced
+message before acting on its subject. Legacy AgentMBX text searches cannot
+verify project scope and produce a warning. Mailbox results are never cached.
+
+Check `mergeQueue.listing` before counting PRs. A `live` result comes from GitHub
+and `cached` reuses a snapshot for up to 30 seconds. If `mergeQueue.available` is false, use any listed heads for navigation
+only. Check `mergeQueue.reason` before retrying. An unavailable or disabled
+listing leaves the number of open PRs unknown. If `possiblyTruncated` is
+true, check the remaining PRs on GitHub before planning merge order. For
+cached task links, use `cleo review links` and verify heads independently.
+
+`cleo resume --board` matches open PRs to local branches by same-repository head ref.
+It reads Git, GitHub, mailbox intent and orphan reconciliation concurrently,
+each with its own deadline. PR snapshots can be up to 30 seconds old. Each Git
+probe gets its own deadline, and failed Git probes collapse into one summary
+warning. Check `warnings` and use `cleo merge train` for a fresh check before
+relying on the reviewed head. Local commits may still be unpushed. The Git
+inventory flags mismatched Closes lines separately from Refs.
+
+Use `cleo session board --lead --prs` to recheck saved PR instructions.
+A saved action starts as `unknown`. An issue number stays unknown while
+other PRs in the same query can still be verified. If the head list is
+incomplete or unavailable, fetch it again before acting. A live PR status
+does not authorize a merge. The merge train still stops on GitHub API errors.
+
+`cleo merge train` previews up to three PRs concurrently and returns decisions
+in PR number order. Detailed resume uses the same preview. It can read migration
+files from the exact local commit for a same-repository PR. Branch tips and
+unavailable files still come from GitHub.
+
+`cleo merge train --execute` handles one PR at a time and checks the lock
+before each PR. It merges only the exact head that was reviewed (pinned with
 `--match-head-commit`), when the required checks are green on that sha in each
 run's latest attempt, the review check passes and `done --from-merge --dry-run`
 says nothing waits, is refused or is unmapped (a task id this store does not hold). An infra-only red (runner shutdown, cancel)
 gets its failed jobs rerun, at most 3 times per head; a real red is reported
 once and never rerun. The review is judged first: a head whose review check
 has gaps gets at most one infra rerun, and each decision states the review
-state (`review: ready` or `gaps: ...`) before the rerun decision. Nothing merges while main's latest push run is red except
+state (`review: ready` or `gaps: ...`) before the rerun decision. Main is judged by its push-event required checks (a required job that skips on a push run, such as `PR checks`, is not red), and the verdict names the commit it judged; while the newest main commit's runs are still running the train reports main pending, never an older run's verdict. Nothing merges while main is red except
 a PR labelled `main-fix`; `Merge-After: #<n>` holds a PR until PR n merged.
+A PR body line `Reviewer: <agent-id>` names who must review it: the train and the pre-merge `cleo/merge-close` status hold the PR until that agent has a `met` verdict on the current head, and another agent's verdict does not release it (a push makes the verdict stale, unless it only merged main in and the PR's net diff is unchanged: then the verdict carries forward to the new head, shown under `carried` and audited once as `review.carry-forward`; a dry run of the train writes no such row, T14908). Names match without case or separators, so `AxiomDev` is `axiom-dev`. The train stores a body-named reviewer the first time it sees the PR, even a draft or one with CI pending, so editing the body later does not drop them. To name a reviewer up front, run `cleo review request <pr> --task T#### --reviewer <agent>`. `--withdraw --reason "..."` releases one, is audited, and wins over a body line naming the same agent. The line is read as a plain line, a heading, bold, a whole line in backticks, inside an HTML comment, a checklist item (`- [ ] Reviewer: ...`), a `| Reviewer | <agent> |` table row, or with a fullwidth colon; a trailing note after the name is ignored. The train stores a body-named reviewer on its first execute run (a dry run writes nothing) and only when the body names a task (`Closes:` or `Refs:`); without a task it reads the body line each run. The reviewer may not be an author of the change (a claim holder, a `Cleo-Agent:` commit trailer or the task assignee, compared by agent name because all agents share one gh login): `cleo review request` refuses one, and a body line naming one holds the PR. A line that starts with `Reviewer` but cannot be read (`| Reviewer: x | y |`, `Reviewer = x`) holds the PR as an unparseable reviewer line; an HTML-escaped colon (`Reviewer&#58;`) is read as a colon. The `cleo/merge-close` status holds too when the stored reviewers cannot be read, and goes green only when they can.
 Once the merge commit has a completed push run, the train runs the merge sweep
 for the PR. One train runs per repository, and a train that stops says so.
 
@@ -416,6 +479,10 @@ Commits never bump versions or tag. Each user-facing change carries a
 cleo release cut v2026.MM.N --dry-run   # green sha, notes, packages, task report
 cleo release cut v2026.MM.N             # tags; release.yml builds and publishes
 ```
+
+The full macOS unit suite checks main every six hours and on demand in
+`macos-main.yml`. Release preparation dispatches the native prebuild on the
+release branch independently of that schedule.
 
 ---
 
@@ -490,7 +557,7 @@ cleo add "Title" --parent T001 --description "..."
 
 # Session management
 cleo session status          # Current session
-cleo session end --note "Completed X, Y, Z"
+cleo update T001 --note "Completed X, Y; next Z"   # intent cleo resume shows; session end is optional
 ```
 
 ---
@@ -608,6 +675,16 @@ CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-comma
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
 (SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
+Codex's PreToolUse and Stop hooks live in the user-global `$CODEX_HOME/hooks.json` (default
+`~/.codex/hooks.json`, T14999): Codex keys hook trust by the declaring file's path, so a project
+`.codex/hooks.json` was asked about again in every new worktree. They act only inside a CLEO project
+(a `.cleo/` at or above the cwd). `cleo init`/`cleo upgrade` never write that user-global file
+(T13409): they report Codex `needs-consent` until `cleo doctor heavy-command-hook --fix` installs it.
+`cleo doctor heavy-command-hook` reports CLEO hooks left in a
+project or worktree `.codex/hooks.json`; `--dry-run` lists the global write and those files, `--fix`
+makes both. Edits are surgical and never move a user hook (Codex keys trust by
+`<path>:<event>:<group>:<handler>`): CLEO's groups go after the user's, and a CLEO hook before a user
+hook is left for the user to remove. Tracked files stay. Trusting the hooks in Codex `/hooks` stays the owner's step.
 
 Project business rules live in tracked `.cleo/hooks.json`; generated provider entries
 are delivery outputs. hooks-v1 was promoted in v2026.10.17 and is released in source
@@ -632,20 +709,32 @@ Launcher faults allow locally regardless of checker error policy. File inputs an
 provider records use bounded regular-file reads; FIFOs are rejected. Unsupported
 provider bindings remain unsupported in delivery summaries, including mixed bindings.
 
-The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claude-code|codex`
+The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claude-code|codex|kimi|antigravity`
 (T13796), in order goal tick → ask-enforce. Stop fires at every turn end, so it NEVER ends the CLEO
 session (T13913): ending there deleted the terminal binding every turn. Claude Code's `SessionEnd`
 hook (`cleo hook session-end`, always installed) runs `cleo session end --quiet` detached, waited for
-at most 20 s; Codex has no session-end event, so its sessions end explicitly. The goal runtime goes first, only when
-`.opencode/goals/` exists (`CLEO_GOAL_TICK_COMMAND`, default `ocg tick`, Stop JSON on stdin,
-JSON-only stdout, at most 60 s, its process group SIGKILLed at the deadline): a block is
-re-serialised as exactly `{decision, reason}` (reason capped) and skips the rest. Otherwise
-ask-enforce (T13420) answers. Every step fails open (missing, failing or timed-out tick;
-ask-enforce error); `CLEO_GOAL_TICK=off` skips the tick; `CLEO_ASK_ENFORCE=off` or heavy-command
+at most 20 s. When that end is refused or not confirmed it exits 2 and warns `E_SESSION_NOT_ENDED` with the failed step
+and its fix, which Claude Code shows the user (T15648). Codex has no session-end event, so its sessions end explicitly. The goal runtime goes first, only when
+`.cleo/goals/`, `.opencode/goals/` or `.cleo/goal-store.json` exists at or above the Stop directory, inside the project and
+below the home directory (`~/.cleo` is never a project). The tick runs in the directory that holds the store. It reads Stop JSON on stdin and writes JSON on stdout.
+`CLEO_GOAL_TICK_COMMAND` overrides `cleo-goal tick` (alias `ocg tick`). The dispatcher sets
+`CLEO_HOOK_PROVIDER` and `CLEO_GOAL_TICK_DEADLINE_MS` (epoch ms) on the child. At the deadline
+(`CLEO_GOAL_TICK_TIMEOUT_MS`, default 30 s, maximum 60 s), it sends the group SIGTERM and
+allows 250 ms for cleanup before SIGKILL. Two consecutive interruptions can block a session.
+The third warns and falls through to ask-enforce, as do missing and failed ticks.
+For Kimi, run `cleo goal install --harness kimi` and use the receipt's launch command.
+It selects a separate project `KIMI_CODE_HOME` with its own login and history. Kimi allows
+one continuation. Check `cleo goal status` for goals that need another prompt.
+For Antigravity, `cleo goal install --harness antigravity` adds a project Stop command to
+`.agents/hooks.json`. Live continuation still needs confirmation. If open-goal refuses
+independent verification, a lead or orchestrator can delegate the goal with
+`cleo goal start <slug> --session <id>` using an active Claude Code or Codex harness
+session bound to this project. Keep the verifier criteria intact.
+`CLEO_GOAL_TICK=off` skips the tick. `CLEO_ASK_ENFORCE=off` or heavy-command
 mode `off` (`CLEO_HEAVY_COMMAND_HOOK` / `resources.heavyCommandHook`, read at run time) skips the
 ask check, as they removed its separate hook before.
-Sync folds the separate ask-enforce and old session-end Stop entries into it in place; Codex's
-rides the heavy-command mode, Claude Code's always stays. `cleo doctor heavy-command-hook`
+Sync folds the separate ask-enforce and old session-end Stop entries into it in place; both
+stay whatever the mode (Codex's is user-global and reads the mode at run time). `cleo doctor heavy-command-hook`
 reports the hook `outdated` when the Stop, SessionEnd or SubagentStart entry is missing or was
 written by another build (a binary updated without a re-sync, T13960); `--fix` re-syncs them.
 `cleo self-update` re-syncs only the project it runs in.

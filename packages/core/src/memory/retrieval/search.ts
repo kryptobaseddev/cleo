@@ -19,10 +19,12 @@ import type {
 } from '@cleocode/contracts';
 import { memoryFindHitNext } from '../../mvi-helpers.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
+import { ISO_UTC_SQL_FORMAT, isoBound, toIsoUtc } from '../brain-dates.js';
 import { hybridSearch, recallEligibleDate, searchBrain } from '../brain-search.js';
 import { searchSimilar } from '../brain-similarity.js';
 import {
   autoRowExclusionClause,
+  EXCLUDE_SESSION_GRADES,
   isCurrentMemoryEntry,
   memoryEligibilityClause,
 } from '../eligibility.js';
@@ -45,6 +47,9 @@ export type { BudgetedEntry, BudgetedResult, BudgetedRetrievalOptions } from '@c
  *
  * @param projectRoot - Project root directory
  * @param params - Search parameters
+ * @param telemetry - Defer logging when a caller will rank these hits with other sources.
+ * @param decisionEvidence - Fill remaining slots with decision observations, pool
+ * them for a caller's cross-source ranking, or omit them for formal-only lists.
  * @returns Compact search results with token estimate
  * @remarks Explicit project ownership and the inherited operation lifetime are
  * captured before asynchronous reads. The optional retrieval-log write is
@@ -72,9 +77,67 @@ export type { BudgetedEntry, BudgetedResult, BudgetedRetrievalOptions } from '@c
 export async function searchBrainCompact(
   projectRoot: string,
   params: SearchBrainCompactParams,
+  telemetry: 'immediate' | 'defer' = 'immediate',
+  decisionEvidence: 'fill' | 'pool' | 'omit' = 'fill',
 ): Promise<SearchBrainCompactResult> {
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
-  return worktreeScope.run(scope, () => searchBrainCompactScoped(scope.worktreeRoot, params));
+  return worktreeScope.run(scope, async () => {
+    const result = await searchBrainCompactScoped(scope.worktreeRoot, params);
+    applyPartialMatchPolicy(result, params.includePartial);
+    // T15461: never turn observations into formal decisions. A mixed search
+    // already reads observations. Recency is a chronological table scan.
+    const remaining =
+      (params.limit ?? 10) - (decisionEvidence === 'pool' ? 0 : result.results.length);
+    if (
+      decisionEvidence !== 'omit' &&
+      remaining > 0 &&
+      params.tables?.includes('decisions') &&
+      !params.tables.includes('observations') &&
+      params.agent === undefined &&
+      params.mode !== 'recency' &&
+      params.query.trim()
+    ) {
+      const { getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      const db = getBrainNativeDb(scope.worktreeRoot);
+      if (db) {
+        const { findDecisionObservations } = await import('../global-brain.js');
+        const observations = findDecisionObservations(db, { ...params, limit: remaining });
+        result.results.push(...observations);
+        result.total += observations.length;
+        result.tokensEstimated += observations.length * 50;
+      }
+    }
+    if (telemetry === 'immediate' && params.mode !== 'recency' && result.results.length) {
+      await scheduleRetrievalTelemetry(
+        scope.worktreeRoot,
+        params.query,
+        result.results.map((hit) => hit.id),
+        result.results.some((hit) => hit.rrfScore !== undefined) ? 'find-rrf' : 'find',
+        result.results.length * 50,
+      );
+    }
+    return result;
+  });
+}
+
+/** Count eligible fallback hits after source filtering, before retrieval telemetry. */
+export function applyPartialMatchPolicy(
+  result: SearchBrainCompactResult,
+  includePartial = false,
+): void {
+  const count = result.results.filter((hit) => hit.partial).length;
+  if (!count) return;
+  result.partialMatches = {
+    atLeast: count,
+    included: includePartial === true,
+    flag: '--include-partial',
+    parameter: 'includePartial',
+  };
+  if (includePartial !== true) {
+    result.results = result.results.filter((hit) => !hit.partial);
+    result.total = result.results.length;
+    result.tokensEstimated = result.total * 50;
+  }
 }
 
 async function searchBrainCompactScoped(
@@ -92,6 +155,7 @@ async function searchBrainCompactScoped(
   )
     return result;
   const historical = await searchBrain(projectRoot, params.query, {
+    questionFallback: params.includePartial,
     tables: ['decisions'],
     limit: Math.max(params.limit ?? 10, 10),
     includeHistory: true,
@@ -100,7 +164,11 @@ async function searchBrainCompactScoped(
   });
   const { getBrainAccessor } = await import('../../store/memory-accessor.js');
   const accessor = await getBrainAccessor(projectRoot);
+  const partial = historical.partialTypes?.includes('decision') === true;
   for (const match of historical.decisions) {
+    // FTS and LIKE already read the native row. Only a linked decision can
+    // lead to a successor. Keep the full lookup if the column is absent.
+    if ('superseded_by' in match && match.superseded_by === null) continue;
     let decision = await accessor.getDecision(match.id);
     const seen = new Set<string>();
     while (decision?.supersededBy && !seen.has(decision.id) && seen.size < 32) {
@@ -114,17 +182,22 @@ async function searchBrainCompactScoped(
       !(params.includeGlobal !== false && decision.peerId === 'global')
     )
       continue;
-    const date = decision.createdAt ?? '';
+    const date = toIsoUtc(decision.createdAt ?? '');
+    const histSince = isoBound(params.since);
+    const histStart = isoBound(params.dateStart);
+    const histEnd = isoBound(params.dateEnd);
     if (
-      (params.since && date < params.since) ||
-      (params.dateStart && date < params.dateStart) ||
-      (params.dateEnd && date > params.dateEnd)
+      (histSince && date < histSince) ||
+      (histStart && date < histStart) ||
+      (histEnd && date > histEnd)
     )
       continue;
     const existing = result.results.find(
       (hit) => hit.id === decision.id && hit.type === 'decision',
     );
     if (existing) {
+      if (partial && !existing.partial) continue;
+      if (!partial) delete existing.partial;
       existing.matchedHistoricalIds = [...(existing.matchedHistoricalIds ?? []), match.id];
     } else {
       result.results.unshift({
@@ -132,11 +205,13 @@ async function searchBrainCompactScoped(
         type: 'decision',
         title: decision.decision.slice(0, 80),
         date,
+        ...(partial ? { partial: true as const } : {}),
         matchedHistoricalIds: [match.id],
         _next: memoryFindHitNext(decision.id),
       });
     }
   }
+  if (partial) result.results.sort((a, b) => Number(!!a.partial) - Number(!!b.partial));
   result.results = result.results.slice(0, params.limit ?? 10);
   result.total = result.results.length;
   result.tokensEstimated = result.total * 50;
@@ -151,16 +226,20 @@ async function searchBrainCompactCurrent(
     query,
     limit,
     tables,
-    dateStart,
-    dateEnd,
+    dateStart: rawDateStart,
+    dateEnd: rawDateEnd,
     agent,
     useRRF = true,
     peerId,
     includeGlobal,
     mode,
-    since,
+    since: rawSince,
     includeHistory = false,
   } = params;
+  // T14900: stored dates print as ISO-8601 UTC, so the bounds compare as ISO too.
+  const dateStart = isoBound(rawDateStart);
+  const dateEnd = isoBound(rawDateEnd);
+  const since = isoBound(rawSince);
 
   if (!query?.trim()) {
     return { results: [], total: 0, tokensEstimated: 0 };
@@ -197,22 +276,30 @@ async function searchBrainCompactCurrent(
               ? 'pattern'
               : 'title';
       const dateColumn = table === 'patterns' ? 'extracted_at' : 'created_at';
-      const filters: string[] = [];
+      const filters: string[] = table === 'learnings' ? [EXCLUDE_SESSION_GRADES] : [];
       const values: string[] = [];
+      if (peerId) {
+        filters.push(
+          includeGlobal === false ? 'peer_id = ?' : "(peer_id = ? OR peer_id = 'global')",
+        );
+        values.push(peerId);
+      }
+      // A column holds SQLite-form (local) and ISO (synced) rows; compare them in one form.
+      const isoColumn = `COALESCE(strftime('${ISO_UTC_SQL_FORMAT}', ${dateColumn}), ${dateColumn})`;
       for (const lower of [since, dateStart]) {
         if (lower) {
-          filters.push(`${dateColumn} >= ?`);
+          filters.push(`${isoColumn} >= ?`);
           values.push(lower);
         }
       }
       if (dateEnd) {
-        filters.push(`${dateColumn} <= ?`);
+        filters.push(`${isoColumn} <= ?`);
         values.push(dateEnd);
       }
-      const dates = filters.length ? ` AND ${filters.join(' AND ')}` : '';
+      const constraints = filters.length ? ` AND ${filters.join(' AND ')}` : '';
       const rows = nativeDb
         .prepare(
-          `SELECT id, ${titleColumn} AS title, ${dateColumn} AS created_at FROM main.brain_${table} WHERE 1=1${memoryEligibilityClause(table, undefined, includeHistory)}${autoRowExclusionClause(table)}${dates} ORDER BY ${dateColumn} DESC LIMIT ?`,
+          `SELECT id, ${titleColumn} AS title, ${dateColumn} AS created_at FROM main.brain_${table} WHERE 1=1${memoryEligibilityClause(table, undefined, includeHistory)}${autoRowExclusionClause(table)}${constraints} ORDER BY ${dateColumn} DESC LIMIT ?`,
         )
         .all(...values, effectiveLimit * 2);
       for (const row of rows) {
@@ -234,7 +321,7 @@ async function searchBrainCompactCurrent(
                   ? 'learning'
                   : 'observation',
           title: row.title.slice(0, 80),
-          date: row.created_at,
+          date: toIsoUtc(row.created_at),
           relevance: 0,
         });
       }
@@ -260,6 +347,7 @@ async function searchBrainCompactCurrent(
     // source, plus vector and graph hits. hybridSearch applies quality, peer,
     // lifecycle and auto-row gating to every source and returns row dates.
     const rrfResults = await hybridSearch(query, projectRoot, {
+      questionFallback: params.includePartial,
       limit: effectiveLimit * 2,
       tables,
       peerId,
@@ -292,9 +380,10 @@ async function searchBrainCompactCurrent(
         const relevance = rrfRange > 0 ? (r.score - minRrf) / rrfRange : r.score;
         return {
           id: r.id,
+          ...(r.partial ? { partial: true as const } : {}),
           type: r.type as 'decision' | 'pattern' | 'learning' | 'observation',
           title: r.title.slice(0, 80),
-          date: r.date ?? '',
+          date: toIsoUtc(r.date ?? ''),
           relevance,
           rrfScore,
           bm25Score,
@@ -321,17 +410,6 @@ async function searchBrainCompactCurrent(
       hit._next = memoryFindHitNext(hit.id);
     }
 
-    if (results.length > 0) {
-      const returnedIds = results.map((r) => r.id);
-      await scheduleRetrievalTelemetry(
-        projectRoot,
-        query,
-        returnedIds,
-        'find-rrf',
-        results.length * 50,
-      );
-    }
-
     return { results, total: results.length, tokensEstimated: results.length * 50 };
   }
 
@@ -341,6 +419,7 @@ async function searchBrainCompactCurrent(
     : tables;
 
   const searchResult = await searchBrain(projectRoot, query, {
+    questionFallback: params.includePartial,
     limit: effectiveLimit,
     tables: effectiveTables,
     peerId,
@@ -358,9 +437,10 @@ async function searchBrainCompactCurrent(
   // One list across tables, ranked by BM25 order, recency and source (T13948).
   let results: BrainCompactHit[] = rankFtsAcrossTables(searchResult).map((hit) => ({
     id: hit.id,
+    ...(searchResult.partialTypes?.some((t) => t === hit.type) ? { partial: true as const } : {}),
     type: hit.type as BrainCompactHit['type'],
     title: hit.title.slice(0, 80),
-    date: hit.date,
+    date: toIsoUtc(hit.date),
   }));
 
   // Apply date filters client-side if provided (T1900: since also applied here)
@@ -368,17 +448,12 @@ async function searchBrainCompactCurrent(
   if (dateStart) results = results.filter((r) => r.date >= dateStart);
   if (dateEnd) results = results.filter((r) => r.date <= dateEnd);
 
+  if (searchResult.partialTypes) results.sort((a, b) => Number(!!a.partial) - Number(!!b.partial));
   results = results.slice(0, effectiveLimit);
 
   // Enrich each hit with _next progressive disclosure directives
   for (const hit of results) {
     hit._next = memoryFindHitNext(hit.id);
-  }
-
-  // Retrieval logging (non-blocking); the returned rows are never written.
-  if (results.length > 0) {
-    const returnedIds = results.map((r) => r.id);
-    await scheduleRetrievalTelemetry(projectRoot, query, returnedIds, 'find', results.length * 50);
   }
 
   return {

@@ -64,6 +64,8 @@ const SUBPATH_DIRS = [
   'sagas',
   'sessions',
   'setup',
+  // T15313 (D11298) — CLEO Launchpad onboarding engine exposed via @cleocode/core/onboarding.
+  'onboarding',
   'status',
   'nexus',
   'lifecycle',
@@ -104,6 +106,9 @@ const SUBPATH_DIRS = [
   // T13793 — goal/v1 protocol ops (`cleo goal draft`/`close`), loaded through
   // @cleocode/core/goal/*.js.
   'goal',
+  // T15383 — per-agent signing identities, signing broker, OS keychain store,
+  // and key-file permission enforcement (`@cleocode/core/identity`).
+  'identity',
 ];
 
 
@@ -381,15 +386,12 @@ const coreBuildOptions = {
   target: 'node24',
   format: 'esm',
   outdir: 'packages/core/dist',
-  // Linked sourcemap (`*.js.map`) without inlined original source. Stack traces
-  // still resolve to original `.ts` file:line via Node `--enable-source-maps`,
-  // but the published tarball drops from ~633 MB of inlined source to ~50 MB
-  // of position-only mappings. Source preview in debuggers is unavailable;
-  // users with the source checked out can still step through. Empirically this
-  // cuts unpacked tarball size by ~85% with zero loss of stack-trace fidelity.
-  sourcemap: 'linked',
-  sourcesContent: false,
-  sourceRoot: '', // T9184
+  // No `*.js.map` (T15004). The maps pointed at ../src/*.ts, which the
+  // published `files` list does not ship, and nothing runs core with
+  // `--enable-source-maps`; tests run from source through vitest. They were
+  // about 14 MB of the dist tree. packages/core/tsconfig.json sets
+  // `sourceMap: false` for the tsc emits (Wave 7 playbooks `tsc -b`) too.
+  sourcemap: false,
   plugins: [
     workspacePlugin('bundle-core-deps', {
       '@cleocode/contracts': resolve(__dirname, 'packages/contracts/src/index.ts'),
@@ -560,6 +562,20 @@ const cleoBuildOptions = {
         'packages/animations/src/render/index.ts',
       ),
     }),
+  ],
+};
+
+/**
+ * The `cleo goal status` entry `bin/cleo.js` imports (T15623), bundled in its
+ * own pass: as an entry of {@link cleoBuildOptions} it would move code it shares
+ * with `cli/index.js` into extra chunks that every command loads (gate 39).
+ *
+ * @type {esbuild.BuildOptions}
+ */
+const goalStatusBuildOptions = {
+  ...cleoBuildOptions,
+  entryPoints: [
+    { in: 'packages/cleo/src/cli/goal-status-entry.ts', out: 'cli/goal-status-entry' },
   ],
 };
 
@@ -964,7 +980,6 @@ async function build() {
   console.log('\n[build] Wave 5: core (esbuild + tsc declarations)');
   assertDepsReady('packages/core/dist/');
   await buildEntriesInBatches(coreBuildOptions, CORE_ESBUILD_BATCH);
-  await sanitizeSourcemaps('packages/core/dist'); // T9184
   console.log('  -> packages/core/dist/index.js');
   // esbuild doesn't emit .d.ts — run tsc for declarations only.
   // Remove stale tsBuildInfo to force fresh declaration emit (composite: true).
@@ -1157,7 +1172,6 @@ async function build() {
       metafile: true,
       plugins: [inlineOnlyUtilsPlugin()],
     });
-    await sanitizeSourcemaps('packages/core/dist'); // T9184
     const strays = wave75InlinedStrays(wave75.metafile);
     if (strays.length > 0) {
       console.error(
@@ -1259,6 +1273,7 @@ async function build() {
   console.log('\n[build] Wave 8: cleo (esbuild)');
   assertDepsReady('packages/cleo/dist/');
   await esbuild.build(cleoBuildOptions);
+  await esbuild.build(goalStatusBuildOptions);
   await sanitizeSourcemaps('packages/cleo/dist'); // T9184
   // Make CLI entry executable (shebang only works with +x)
   await chmod('packages/cleo/dist/cli/index.js', 0o755);
@@ -1285,8 +1300,10 @@ async function build() {
 }
 
 if (isWatch) {
-  const ctx = await esbuild.context(cleoBuildOptions);
-  await ctx.watch();
+  for (const options of [cleoBuildOptions, goalStatusBuildOptions]) {
+    const ctx = await esbuild.context(options);
+    await ctx.watch();
+  }
   console.log('Watching for changes...');
 } else {
   await build();

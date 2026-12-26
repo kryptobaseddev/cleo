@@ -14,6 +14,7 @@
  */
 
 import type { MergedCleanupResult } from './operations/worktree.js';
+import type { ReviewCarry } from './review-verdict.js';
 
 /** One `Closes:` / `Refs:` line of a PR body. */
 export interface MergeDirective {
@@ -72,6 +73,11 @@ export interface MergeTaskOutcome {
    * failing tests a later PR proved flaky and fixed, naming that PR (T14696).
    */
   reason?: string;
+  /**
+   * Every verdict on the PR's head that was recorded on an older head with the same net diff
+   * (T14908), in the order recorded: criterion, original head, new head and patch-id.
+   */
+  carried?: ReviewCarry[];
 }
 
 /** The sweep's result for one merged PR. */
@@ -221,8 +227,18 @@ export interface MergeSweepOptions {
   force?: boolean;
   /** Only PRs merged at or after this ISO time (default: the last sweep's high-water mark). */
   since?: string;
-  /** Only these PRs (implies `force`). */
+  /** Only these PRs (implies `force`). An open PR gets its `cleo/merge-close` status refreshed; a merged one is applied. */
   prNumbers?: number[];
+  /**
+   * When another sweep holds the lock, retry for up to this many ms instead of giving up (T14817).
+   * A recorded verdict's refresh sets it, so the refresh is never dropped.
+   */
+  waitForLockMs?: number;
+  /**
+   * Post the open PR's `cleo/merge-close` status even when the posted-status cache says it is
+   * current (`cleo merge-close --pr N`, T14878). Under `dryRun` the PR is judged, nothing posted.
+   */
+  forceStatus?: boolean;
 }
 
 /** What the sweep did with open `macos-regression` issues (T14104). */
@@ -258,6 +274,57 @@ export interface MergeSweepHooks {
    * per applied PR (T14142). Off unless `CLEO_MERGE_SWEEP_CLEANUP=1`.
    */
   cleanup?: MergedCleanupResult[];
+  /**
+   * Worker process groups (or pids) signalled for the tasks a merged PR closed
+   * (T14805): the same per-task worker stop `cleo complete` runs.
+   */
+  workersEnded?: number[];
+  /**
+   * One receipt per task a merged PR retired (T15063): its worker stopped, its
+   * worker sessions ended and its worktree disposed. Under `dryRun` the plan,
+   * with nothing signalled, ended or removed.
+   */
+  lifecycle?: MergeLifecycleReceipt[];
+}
+
+/**
+ * What the merge sweep did when a merged PR finished a task (T15063): the end
+ * of the task's worker, sessions and worktree. Stored as a `merge_lifecycle`
+ * audit row per (PR, task) once every step completed (never under `dryRun`); a
+ * stored receipt is never redone.
+ */
+export interface MergeLifecycleReceipt {
+  /** The merged PR. */
+  prNumber: number;
+  /** The task it finished. */
+  taskId: string;
+  /** True when this is a plan: nothing was signalled, ended or removed. */
+  dryRun: boolean;
+  /** Worker process groups (or pids) signalled, each proven the task's own worker. */
+  workersSignalled: number[];
+  /** Spawned worker sessions of the task that were ended (never a lead's, a human's or the caller's). */
+  sessionsEnded: string[];
+  /** The task's worktree: removed (via `disposeWorktree`), or kept and why. Absent when none was found. */
+  worktree?: { path: string; removed: boolean; reason: string };
+  /** Why worktree cleanup did not run (opted out, CI, or it failed). */
+  cleanupSkipped?: string;
+  /**
+   * Steps that failed, or a worktree that was kept (T15063). No receipt is
+   * stored for such a task; the next sweep that reads the PR retries it.
+   */
+  pending?: string[];
+}
+
+/** Details of a stale merge-sweep lock reclaimed when starting a sweep (T14616). */
+export interface MergeSweepReclaimedLock {
+  /** Previous holder PID recorded in the lock, or `null` when unrecognized. */
+  pid: number | null;
+  /** Previous holder host recorded in the lock, or `null` when absent. */
+  host: string | null;
+  /** Why the previous lock was reclaimed. */
+  reason: 'pid-dead' | 'pid-reused' | 'stale-heartbeat';
+  /** Age of the reclaimed lock in milliseconds at reclaim time. */
+  ageMs: number;
 }
 
 /** Result of `sweepMergedClosures` / `cleo done --from-merge`. */
@@ -266,6 +333,12 @@ export interface MergeSweepResult {
   swept: boolean;
   /** Why it did not run. */
   skippedReason?: string;
+  /**
+   * Stale merge-sweep lock reclaimed when this sweep acquired `.cleo/merge-sweep.lock`
+   * (T14616): dead holder PID, recycled PID (mismatched process start time), or expired
+   * heartbeat backstop. Omitted when the lock was uncontested.
+   */
+  reclaimedLock?: MergeSweepReclaimedLock;
   /** Whether this was a dry run. */
   dryRun: boolean;
   /** Each merged PR considered, oldest merge first. */
@@ -297,12 +370,45 @@ export interface MergeSweepResult {
      * `unmapped`: no named task is in this store, so no verdict was posted;
      * a status this store posted earlier on the PR is superseded by a
      * neutral `pending` one, never left standing (T14711).
+     * `pending`: a named criterion or reviewer still waits for a verdict on
+     * this head; `failure` is reserved for a refused or unmet criterion, so a
+     * merge watcher can treat it as a real red (T15041).
      */
-    state: 'success' | 'failure' | 'unmapped';
+    state: 'success' | 'failure' | 'pending' | 'unmapped';
     description: string;
     /** Named task ids this store does not hold: a mapping note, never a failure (T14711). */
     unmapped?: string[];
   }>;
   /** The upkeep run in the same sweep, when any ran. */
   hooks?: MergeSweepHooks;
+  /**
+   * Targeted PRs whose `cleo/merge-close` refresh was skipped or failed, with why (T14878).
+   * Each is also a line of the project's `.cleo/logs/merge-close-refresh.jsonl` (not under `dryRun`).
+   */
+  refreshSkips?: Array<{ prNumber: number; reason: string }>;
 }
+
+/** What `cleo merge-close --pr N` refreshed, or why nothing was (T14878). */
+export type MergeCloseRefreshResult =
+  | {
+      /** The open PR's status was judged (and, unless `dryRun`, posted on its head). */
+      refreshed: true;
+      prNumber: number;
+      /** Whether this was a dry run (judged, nothing posted). */
+      dryRun: boolean;
+      /** The open PR's check: state, description and head. */
+      openCheck?: NonNullable<MergeSweepResult['openChecks']>[number];
+      /** The merged PR's applied outcome. */
+      merged?: MergePrOutcome;
+      /** Stale merge-sweep lock reclaimed before this refresh ran, if any (T14616). */
+      reclaimedLock?: MergeSweepReclaimedLock;
+    }
+  | {
+      /** Nothing was refreshed. */
+      refreshed: false;
+      prNumber: number;
+      /** Why. */
+      reason: string;
+      /** The command or step that fixes it. */
+      fix: string;
+    };

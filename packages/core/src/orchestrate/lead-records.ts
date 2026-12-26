@@ -24,7 +24,16 @@
  * @epic T14351
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { LeadMode } from '@cleocode/contracts';
@@ -33,8 +42,14 @@ import {
   orcaLeadTerminalSchema,
 } from '@cleocode/contracts/orca-execution.js';
 import { type ProcessLiveness, probeProcess } from '@cleocode/worktree';
+import { withLockSync } from '../store/lock.js';
 import { endSession, getSession } from '../store/session-store.js';
-import { type AgentMbxClient, createAgentMbxClient } from './agentmbx.js';
+import {
+  type AgentMbxClient,
+  createAgentMbxClient,
+  isMbxReleaseProof,
+  type MbxReleaseProof,
+} from './agentmbx.js';
 import { leadRecordsDir } from './lead-records-dir.js';
 
 /** One process of a lead, identified by pid AND start time (pids are reused). */
@@ -44,6 +59,31 @@ export interface LeadProcess {
   readonly pid: number;
   /** `ps -o lstart` at record time; `null` when it could not be read. */
   readonly startedAt: string | null;
+}
+
+/** The reaper records the attempt before dispatch. A lost response cannot authorize another release. */
+interface MailboxAttempt {
+  proof: MbxReleaseProof;
+  receiptId?: string;
+  confirmed?: true;
+}
+
+function parseAttempt(value: unknown): MailboxAttempt | null {
+  if (!value || typeof value !== 'object') return null;
+  const proof: unknown = Reflect.get(value, 'proof');
+  const id: unknown = Reflect.get(value, 'receiptId');
+  const confirmed: unknown = Reflect.get(value, 'confirmed');
+  if (
+    !isMbxReleaseProof(proof) ||
+    (id !== undefined && typeof id !== 'string') ||
+    (confirmed !== undefined && confirmed !== true)
+  )
+    return null;
+  return {
+    proof,
+    ...(id && typeof id === 'string' ? { receiptId: id } : {}),
+    ...(confirmed === true && { confirmed: true }),
+  };
 }
 
 /** One running lead. */
@@ -64,10 +104,20 @@ export interface LeadRecord {
   readonly providerCli: string;
   /** Intended epic mailbox; dispatch verifies the provider holds it before use. */
   readonly mailbox: string | null;
+  /** Issuing lease pinned at live verification. Never infer it from a dead lead. */
+  readonly mailboxProof?: MbxReleaseProof | null;
+  /** Missing before the first attempt. A malformed attempt blocks further release. */
+  readonly mailboxAttempt?: MailboxAttempt | null;
   /** A detached lead's private temp directory, or `null`. */
   readonly tempDir: string | null;
   /** ISO start time. */
   readonly startedAt: string;
+  /** Signing broker Unix socket path owned by this lead (T15383). */
+  readonly brokerSocketPath?: string | null;
+  /** OS PID of the signing broker hosting this lead's keys (T15383). */
+  readonly brokerPid?: number | null;
+  /** Canonical OS start time of `brokerPid` verified before any SIGTERM (T15383). */
+  readonly brokerStartTime?: string | null;
 }
 
 /** Task ids are plain words; anything else never reaches a file name. */
@@ -90,6 +140,7 @@ function parseRecord(text: string): LeadRecord | null {
       const v = get(key);
       return typeof v === 'string' ? v : null;
     };
+    const savedProof = get('mailboxProof');
     const rawProcesses = get('processes');
     const epicId = str('epicId');
     const cleoSessionId = str('cleoSessionId');
@@ -119,8 +170,21 @@ function parseRecord(text: string): LeadRecord | null {
       providerSessionId,
       providerCli: str('providerCli') ?? 'claude',
       mailbox: str('mailbox'),
+      ...(savedProof !== undefined && {
+        mailboxProof: isMbxReleaseProof(savedProof) ? savedProof : null,
+      }),
+      ...(get('mailboxAttempt') !== undefined && {
+        mailboxAttempt: parseAttempt(get('mailboxAttempt')),
+      }),
       tempDir: str('tempDir'),
       startedAt: str('startedAt') ?? '',
+      ...(typeof get('brokerSocketPath') === 'string'
+        ? { brokerSocketPath: get('brokerSocketPath') as string }
+        : {}),
+      ...(typeof get('brokerPid') === 'number' ? { brokerPid: get('brokerPid') as number } : {}),
+      ...(typeof get('brokerStartTime') === 'string'
+        ? { brokerStartTime: get('brokerStartTime') as string }
+        : {}),
     };
   } catch {
     return null;
@@ -136,8 +200,91 @@ function parseRecord(text: string): LeadRecord | null {
  */
 export function writeLeadRecord(projectRoot: string, record: LeadRecord): void {
   const file = recordPath(projectRoot, record.epicId);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+  withLockSync(file, () => {
+    // A child may have verified its lease while the launcher was saving its PID or temp directory.
+    const current = readLeadRecord(projectRoot, record.epicId);
+    writeRecordFile(
+      file,
+      current && sameLead(current, record) && current.mailboxProof !== undefined
+        ? { ...record, mailboxProof: current.mailboxProof, mailboxAttempt: current.mailboxAttempt }
+        : record,
+    );
+  });
+}
+
+function writeRecordFile(file: string, record: LeadRecord): void {
+  const staged = file + '.' + randomUUID() + '.tmp';
+  try {
+    writeFileSync(staged, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(staged, file);
+  } finally {
+    rmSync(staged, { force: true });
+  }
+}
+
+function sameLead(a: LeadRecord, b: LeadRecord): boolean {
+  return (
+    a.cleoSessionId === b.cleoSessionId &&
+    a.providerSessionId === b.providerSessionId &&
+    a.providerCli === b.providerCli &&
+    a.mailbox === b.mailbox &&
+    a.startedAt === b.startedAt
+  );
+}
+
+function sameClaim(a: MbxReleaseProof | null | undefined, b: MbxReleaseProof): boolean {
+  return a?.generation === b.generation && a.seatEpoch === b.seatEpoch;
+}
+
+/** Pin the verified live holder once. Cleanup must never adopt a replacement's claim.
+ * @internal
+ */
+export async function rememberLeadMailbox(
+  record: LeadRecord,
+  root: string,
+  client: AgentMbxClient,
+): Promise<boolean> {
+  if (!record.mailbox) return false;
+  const holder = await client.holder(record.mailbox, root, 'release');
+  if (
+    !holder.ok ||
+    holder.value?.cli !== record.providerCli ||
+    holder.value.session !== record.providerSessionId
+  )
+    return false;
+  const proof = holder.value.releaseProof;
+  if (!isMbxReleaseProof(proof)) return false;
+  const file = recordPath(root, record.epicId);
+  return withLockSync(file, () => {
+    const current = readLeadRecord(root, record.epicId);
+    if (!current || !sameLead(current, record) || current.mailboxAttempt !== undefined)
+      return false;
+    if (current.mailboxProof !== undefined) return sameClaim(current.mailboxProof, proof);
+    writeRecordFile(file, { ...current, mailboxProof: proof });
+    return true;
+  });
+}
+
+/** Compare under the same file lock as lead admission and reject concurrent reapers. */
+function saveAttempt(
+  root: string,
+  record: LeadRecord,
+  expected: MailboxAttempt | undefined,
+  next: MailboxAttempt,
+): boolean {
+  const file = recordPath(root, record.epicId);
+  return withLockSync(file, () => {
+    const current = readLeadRecord(root, record.epicId);
+    if (
+      !current ||
+      !sameLead(current, record) ||
+      !sameClaim(current.mailboxProof ?? expected?.proof, next.proof) ||
+      JSON.stringify(current.mailboxAttempt) !== JSON.stringify(expected)
+    )
+      return false;
+    writeRecordFile(file, { ...current, mailboxAttempt: next });
+    return true;
+  });
 }
 
 /**
@@ -154,14 +301,28 @@ export function readLeadRecord(projectRoot: string, epicId: string): LeadRecord 
 }
 
 /**
- * Delete an epic's lead record.
- *
- * @param projectRoot - Project root.
- * @param epicId - Epic id.
- * @task T14363
+ * Delete an epic's lead record only if it still belongs to the original writer.
+ * @returns False when a replacement or unreadable record must be preserved.
  */
-export function removeLeadRecord(projectRoot: string, epicId: string): void {
-  rmSync(recordPath(projectRoot, epicId), { force: true });
+export function removeLeadRecord(
+  projectRoot: string,
+  epicId: string,
+  expected?: LeadRecord,
+): boolean {
+  const file = recordPath(projectRoot, epicId);
+  return withLockSync(file, () => {
+    if (expected && existsSync(file)) {
+      const current = readLeadRecord(projectRoot, epicId);
+      if (
+        current?.cleoSessionId !== expected.cleoSessionId ||
+        current.providerSessionId !== expected.providerSessionId ||
+        current.providerCli !== expected.providerCli
+      )
+        return false;
+    }
+    rmSync(file, { force: true });
+    return true;
+  });
 }
 
 /**
@@ -230,7 +391,10 @@ export interface ReapedLead {
   readonly pids: readonly number[];
   /** The lead's CLEO session. */
   readonly cleoSessionId: string;
+  /** True only for a confirmed release of this provider session's lease. */
   readonly mailboxReleased: boolean;
+  /** Why the recorded mailbox could not be safely released. */
+  readonly mailboxWarning?: string;
   /** The reaper ended the lead's session (it was still open). */
   readonly sessionEnded: boolean;
   /** The session had already ended (the lead's `SessionEnd` hook ran); left as it was (T14513). */
@@ -248,8 +412,23 @@ export interface ReapDeps {
   readonly epicId?: string;
   /** Session reader. @defaultValue `getSession` (session store) */
   readonly readSession?: typeof getSession;
-  /** Session ender. @defaultValue `endSession` (session store) */
+  /** Session ender. @defaultValue `endLeadSession` */
   readonly endSession?: typeof endSession;
+}
+
+/** Make the runner and reaper's released assignments visible in a cold briefing. */
+export async function endLeadSession(id: string, note: string, root: string) {
+  const ended = await endSession(id, note, root);
+  if (
+    ended?.stats?.claimsAtEnd?.taskIds.length &&
+    !ended.handoffJson &&
+    ended.stats.claimsAtEnd.endedAt === ended.endedAt
+  ) {
+    const { computeHandoff, persistHandoff } = await import('../sessions/handoff.js');
+    const handoff = await computeHandoff(root, { sessionId: id });
+    await persistHandoff(root, id, handoff);
+  }
+  return ended;
 }
 
 /** Proof that a dead lead's session no longer holds its epic claim, or why there is none. */
@@ -259,7 +438,7 @@ async function settleLeadSession(
   deps: ReapDeps,
 ): Promise<{ alreadyEnded: boolean; ended: boolean; keptReason: string | null }> {
   const read = deps.readSession ?? getSession;
-  const end = deps.endSession ?? endSession;
+  const end = deps.endSession ?? endLeadSession;
   let session: Awaited<ReturnType<typeof getSession>>;
   try {
     session = await read(record.cleoSessionId, projectRoot);
@@ -290,6 +469,79 @@ async function settleLeadSession(
   } catch (err) {
     return { alreadyEnded: false, ended: false, keptReason: `session end failed: ${String(err)}` };
   }
+}
+
+/** Release only the lease held by this lead. A retry may find it already free. */
+export async function releaseLeadMailbox(
+  record: LeadRecord,
+  projectRoot: string,
+  client: AgentMbxClient,
+): Promise<Pick<ReapedLead, 'mailboxReleased' | 'mailboxWarning'>> {
+  if (!record.mailbox) return { mailboxReleased: false };
+  const holder = await client.holder(record.mailbox, projectRoot, 'release');
+  if (!holder.ok) return { mailboxReleased: false, mailboxWarning: holder.warning };
+  const keep = (mailboxWarning: string) => ({ mailboxReleased: false, mailboxWarning });
+  const session = { cli: record.providerCli, session: record.providerSessionId };
+  const prior = record.mailboxAttempt;
+  let retryId: string | undefined;
+  if (prior === null) return keep('The saved mailbox release proof is unreadable.');
+  if (
+    holder.value &&
+    (holder.value.cli !== session.cli || holder.value.session !== session.session)
+  )
+    return keep(`Another provider session holds ${record.mailbox}.`);
+  if (prior) {
+    if (prior.confirmed)
+      return holder.value
+        ? keep('A mailbox is held after the confirmed release.')
+        : { mailboxReleased: true };
+    if (!prior.receiptId) return keep('Mailbox release is unconfirmed and has no receipt id.');
+    const found = await client.releaseReceipt(
+      prior.receiptId,
+      session,
+      record.mailbox,
+      prior.proof,
+    );
+    if (!found.ok) return keep(found.warning);
+    if (found.value === 'pending') return keep('Mailbox release is pending.');
+    if (found.value === 'proven') {
+      if (holder.value) return keep('A mailbox is held after the confirmed release.');
+      if (!saveAttempt(projectRoot, record, prior, { ...prior, confirmed: true }))
+        return keep('Lead record changed during mailbox cleanup.');
+      return { mailboxReleased: true };
+    }
+    if (!holder.value) return keep('The mailbox is free without a confirmed release receipt.');
+    if (found.value === 'missing' && prior.proof.callerRequestId) retryId = prior.receiptId;
+  }
+  if (!holder.value) return { mailboxReleased: false };
+  const proof = holder.value.releaseProof;
+  if (
+    !isMbxReleaseProof(proof) ||
+    !sameClaim(record.mailboxProof === undefined ? prior?.proof : record.mailboxProof, proof) ||
+    (prior && !sameClaim(prior.proof, proof))
+  )
+    return keep('The original mailbox generation and seat epoch could not be confirmed.');
+  const changed = 'Lead record changed during mailbox cleanup.';
+  const requestId = retryId ?? (proof.callerRequestId ? randomUUID() : undefined);
+  const attempt = { proof, ...(requestId && { receiptId: requestId }) };
+  if (!saveAttempt(projectRoot, record, prior, attempt)) return keep(changed);
+  const release = await client.release(
+    session,
+    record.mailbox,
+    proof.seatEpoch,
+    proof.generation,
+    requestId,
+  );
+  const result: MailboxAttempt = release.ok
+    ? { proof, confirmed: true }
+    : {
+        proof,
+        ...(requestId
+          ? { receiptId: requestId }
+          : release.receiptId && { receiptId: release.receiptId }),
+      };
+  if (!saveAttempt(projectRoot, record, attempt, result)) return keep(changed);
+  return release.ok ? { mailboxReleased: true } : keep(release.warning);
 }
 
 /**
@@ -330,22 +582,69 @@ export async function reapDeadLeads(
       continue;
     }
     const client = deps.mbxClient ?? createAgentMbxClient();
-    const release = record.mailbox
-      ? await client.release({ cli: record.providerCli, session: record.providerSessionId })
-      : null;
+    const mailbox = await releaseLeadMailbox(record, projectRoot, client);
+    let keptReason = mailbox.mailboxWarning ?? null;
     let tempDirRemoved = false;
     if (record.tempDir && isSpawnTempDir(record.tempDir)) {
       rmSync(record.tempDir, { recursive: true, force: true });
       tempDirRemoved = true;
     }
-    removeLeadRecord(projectRoot, record.epicId);
+    // T15383: stop any leftover detached signing broker owned by this dead lead
+    // ONLY after proving `brokerPid` still matches its recorded `brokerStartTime`
+    // (never send SIGTERM to an unverified or recycled PID).
+    if (
+      record.brokerPid &&
+      record.brokerPid > 0 &&
+      record.brokerPid !== process.pid &&
+      typeof record.brokerStartTime === 'string' &&
+      record.brokerStartTime.trim().length > 0
+    ) {
+      let currentStart: string | null = null;
+      if (deps.probe) {
+        const probed = deps.probe(record.brokerPid);
+        currentStart = probed.alive ? probed.startedAt : null;
+      } else {
+        const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
+        currentStart = await readProcessStartTimeForBroker(record.brokerPid);
+      }
+      if (currentStart !== null && currentStart === record.brokerStartTime) {
+        try {
+          process.kill(record.brokerPid, 'SIGTERM');
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+    if (record.brokerSocketPath && existsSync(record.brokerSocketPath)) {
+      try {
+        const brokerDir = dirname(record.brokerSocketPath);
+        const dirBase = basename(brokerDir);
+        const dirStats = lstatSync(brokerDir);
+        const uid = process.getuid?.();
+        if (
+          !dirStats.isSymbolicLink() &&
+          dirStats.isDirectory() &&
+          (process.platform === 'win32' || uid === undefined || dirStats.uid === uid) &&
+          (dirBase.startsWith('cleo-sb-') ||
+            dirBase.startsWith('sb-') ||
+            dirBase.startsWith('signing-broker-'))
+        ) {
+          rmSync(brokerDir, { recursive: true, force: true });
+        }
+      } catch {
+        // Best-effort cleanup of dead broker socket dir.
+      }
+    }
+    if (!keptReason && !removeLeadRecord(projectRoot, record.epicId, record)) {
+      keptReason = 'Lead record changed during cleanup.';
+    }
     reaped.push({
       epicId: record.epicId,
-      recordRemoved: true,
-      keptReason: null,
+      recordRemoved: keptReason === null,
+      keptReason,
       pids: record.processes.map((p) => p.pid),
       cleoSessionId: record.cleoSessionId,
-      mailboxReleased: release?.ok === true,
+      ...mailbox,
       sessionEnded: session.ended,
       sessionAlreadyEnded: session.alreadyEnded,
       tempDirRemoved,

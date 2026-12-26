@@ -625,6 +625,12 @@ export interface DocsAddParams {
    * characters); the reason is recorded in `.cleo/audit/docs-new-because.jsonl`.
    */
   newBecause?: string;
+  /**
+   * When the slug breaks the doc naming rule, use the rule's suggested slug
+   * instead of refusing with `E_DOC_NAME_RULE` (T14929). The swap is reported
+   * as a `W_DOC_SLUG_SUGGESTED` warning.
+   */
+  applySuggested?: boolean;
 }
 
 /** Canonical attachment and owner whose optional projections may be prepared. */
@@ -1415,6 +1421,52 @@ export interface DocsRotResult {
   readonly flagged: readonly DocsRotCoverageHit[];
   /** Wall time of the scan in milliseconds. */
   readonly durationMs: number;
+  /** One-line human summary. */
+  readonly summary: string;
+}
+
+/**
+ * What a citation names (T15039): a task, a task's runbook (a procedure the
+ * text says lives in that task), a doc slug, or a repository path.
+ *
+ * @task T15039
+ */
+export type DocsCitationKind = 'task' | 'runbook' | 'doc' | 'path';
+
+/**
+ * One citation that names something that is not there (T15039).
+ *
+ * @task T15039
+ */
+export interface DocsCitationFinding {
+  /** 1-based line of the text the citation is on. */
+  readonly line: number;
+  /** What the citation names. */
+  readonly kind: DocsCitationKind;
+  /** The cited task id, slug or path. */
+  readonly cited: string;
+  /** The cited text, as written. */
+  readonly text: string;
+  /** Why it does not stand. */
+  readonly reason: string;
+  /** The command that resolves it. */
+  readonly fix: string;
+}
+
+/**
+ * Result of `cleo docs citations` (T15039): every citation in a text that
+ * names a task, doc or path that does not exist, or a procedure in a task
+ * that carries no runbook.
+ *
+ * @task T15039
+ */
+export interface DocsCitationsResult {
+  /** What was checked: a file path, `doc:<slug>`, or `inline`. */
+  readonly source: string;
+  /** Distinct citations checked, by kind. */
+  readonly checked: Readonly<Record<DocsCitationKind, number>>;
+  /** Citations that do not stand, in text order. */
+  readonly findings: readonly DocsCitationFinding[];
   /** One-line human summary. */
   readonly summary: string;
 }

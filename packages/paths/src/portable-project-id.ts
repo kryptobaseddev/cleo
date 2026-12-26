@@ -89,6 +89,8 @@ export type TrackedIdentityFile = typeof PROJECT_MANIFEST_FILE | typeof PORTABLE
  * @public
  */
 export interface ProjectManifest {
+  /** Opaque JSON extensions are retained, never interpreted as identity or authority. */
+  readonly [key: string]: unknown;
   /** Manifest format version; always {@link PROJECT_MANIFEST_SCHEMA_VERSION}. */
   readonly schemaVersion: typeof PROJECT_MANIFEST_SCHEMA_VERSION;
   /** Write-once portable project id. */
@@ -96,6 +98,37 @@ export interface ProjectManifest {
   /** Display name; renamed only through `cleo project rename`. */
   readonly name: string;
 }
+
+/** An explicit project-local source reference; documents bind their exact content. */
+export type ProjectResumeReference =
+  | { readonly kind: 'task'; readonly id: string }
+  | { readonly kind: 'decision'; readonly id: string }
+  | { readonly kind: 'document'; readonly slug: string; readonly sha256: string };
+
+/**
+ * Optional, authored `resumeAnchors` in the portable manifest (T15142).
+ * References are declarations, not proof of existence, acceptance or owner authority.
+ */
+export interface ProjectResumeAnchors {
+  /** Version of this optional block, independent of the identity schema. */
+  readonly schemaVersion: 1;
+  /** Project owning every reference; must agree with the manifest and caller. */
+  readonly projectId: string;
+  /** One to eight explicit root identifiers; later consumers resolve them in this project. */
+  readonly rootTaskIds: readonly string[];
+  /** Canonical index document, pinned to its content. */
+  readonly index?: Extract<ProjectResumeReference, { kind: 'document' }>;
+  /** Explicit next task or document, without choosing the newest session or document. */
+  readonly continuation?: Exclude<ProjectResumeReference, { kind: 'decision' }>;
+  /** Recorded source; this does not infer a source's authority or an actor's role. */
+  readonly source: ProjectResumeReference;
+}
+
+/** Optional-anchor diagnostics are independent of portable identity validity. */
+export type ProjectResumeAnchorsRead =
+  | { readonly status: 'valid'; readonly anchors: ProjectResumeAnchors }
+  | { readonly status: 'absent' }
+  | { readonly status: 'malformed' | 'unsupported' | 'foreign'; readonly reason: string };
 
 /**
  * Outcome of reading `.cleo/project.json`. As with the id file, `invalid` is a
@@ -256,6 +289,7 @@ export function projectManifestPath(projectRoot: string): string {
 /**
  * Render the exact bytes CLEO writes for a manifest: stable key order, two-space
  * indent, trailing newline, so a rename diff touches one line.
+ * Opaque extensions follow identity keys; formatting never promotes their authority.
  *
  * @param manifest - A manifest with a valid id and name.
  * @returns The file body.
@@ -264,10 +298,12 @@ export function projectManifestPath(projectRoot: string): string {
  * @task T12716
  */
 export function formatProjectManifest(manifest: ProjectManifest): string {
+  const { schemaVersion, id, name, ...extensions } = manifest;
   const ordered: ProjectManifest = {
-    schemaVersion: manifest.schemaVersion,
-    id: manifest.id,
-    name: manifest.name,
+    schemaVersion,
+    id,
+    name,
+    ...extensions,
   };
   return `${JSON.stringify(ordered, null, 2)}\n`;
 }
@@ -279,7 +315,8 @@ export function formatProjectManifest(manifest: ProjectManifest): string {
  * {@link PROJECT_MANIFEST_SCHEMA_VERSION} (a newer format is `invalid`, so an
  * old build never guesses at it), `id` must pass
  * {@link isValidPortableProjectId}, and `name` must pass
- * {@link isValidProjectDisplayName}. Unknown extra keys are ignored.
+ * {@link isValidProjectDisplayName}. Extra keys round-trip as opaque JSON;
+ * optional resume anchors are assessed separately by {@link parseProjectResumeAnchors}.
  *
  * @param content - Raw file content.
  * @returns `valid` with the manifest, or `invalid` with a reason.
@@ -317,8 +354,133 @@ export function parseProjectManifest(content: string): ProjectManifestRead {
   }
   return {
     status: 'valid',
-    manifest: { schemaVersion: PROJECT_MANIFEST_SCHEMA_VERSION, id, name },
+    manifest: { ...record, schemaVersion: PROJECT_MANIFEST_SCHEMA_VERSION, id, name },
   };
+}
+
+/** A JSON record, without interpreting any extension's contents. */
+function isResumeRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Known versions never silently accept misspelled or authority-shaped fields. */
+function onlyResumeKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return Object.keys(value).every((key) => keys.includes(key));
+}
+
+/** Task wire grammar matches contracts/task-id.ts while this package remains a leaf. */
+function isResumeTaskId(value: unknown): value is string {
+  return typeof value === 'string' && /^T[0-9]{1,7}$/.test(value);
+}
+
+/** References are bounded portable tokens; existence and authority require native consumers. */
+function isResumeReference(value: unknown): value is ProjectResumeReference {
+  if (!isResumeRecord(value)) return false;
+  if (value['kind'] === 'task' || value['kind'] === 'decision') {
+    return (
+      onlyResumeKeys(value, ['kind', 'id']) &&
+      typeof value['id'] === 'string' &&
+      (value['kind'] === 'task'
+        ? isResumeTaskId(value['id'])
+        : isValidPortableProjectId(value['id']))
+    );
+  }
+  return (
+    value['kind'] === 'document' &&
+    onlyResumeKeys(value, ['kind', 'slug', 'sha256']) &&
+    typeof value['slug'] === 'string' &&
+    value['slug'].length <= 64 &&
+    /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value['slug']) &&
+    typeof value['sha256'] === 'string' &&
+    /^[a-f0-9]{64}$/.test(value['sha256'])
+  );
+}
+
+/** Validate only the bounded v1 declaration; no project store or cache is consulted. */
+function isResumeAnchors(
+  value: Record<string, unknown>,
+): value is Record<string, unknown> & ProjectResumeAnchors {
+  const roots = value['rootTaskIds'];
+  return (
+    onlyResumeKeys(value, [
+      'schemaVersion',
+      'projectId',
+      'rootTaskIds',
+      'index',
+      'continuation',
+      'source',
+    ]) &&
+    value['schemaVersion'] === 1 &&
+    typeof value['projectId'] === 'string' &&
+    isValidPortableProjectId(value['projectId']) &&
+    Array.isArray(roots) &&
+    roots.length >= 1 &&
+    roots.length <= 8 &&
+    roots.every(isResumeTaskId) &&
+    new Set(roots).size === roots.length &&
+    (!Object.hasOwn(value, 'index') ||
+      (isResumeReference(value['index']) && value['index'].kind === 'document')) &&
+    (!Object.hasOwn(value, 'continuation') ||
+      (isResumeReference(value['continuation']) && value['continuation'].kind !== 'decision')) &&
+    isResumeReference(value['source'])
+  );
+}
+
+/**
+ * Assess optional project resume anchors without invalidating a valid identity.
+ *
+ * The v1 block is limited to 4 KiB and eight roots. A valid result means only
+ * bounded syntax and matching project identity: native consumers must resolve
+ * references and their authority. Unknown or invalid blocks remain in the raw
+ * manifest and survive identity parsing/formatting.
+ *
+ * @param content - Raw portable manifest JSON.
+ * @param expectedProjectId - Explicit owning project identity, never a path hash.
+ * @returns Valid, absent, malformed, unsupported or foreign declaration diagnostics.
+ * @task T15142
+ */
+export function parseProjectResumeAnchors(
+  content: string,
+  expectedProjectId: string,
+): ProjectResumeAnchorsRead {
+  if (typeof expectedProjectId !== 'string' || !isValidPortableProjectId(expectedProjectId)) {
+    return {
+      status: 'malformed',
+      reason: 'An explicit valid expected project identity is required.',
+    };
+  }
+  const parsed = parseProjectManifest(content);
+  if (parsed.status !== 'valid') {
+    return { status: 'malformed', reason: 'The portable project manifest is not valid.' };
+  }
+  if (parsed.manifest.id !== expectedProjectId) {
+    return { status: 'foreign', reason: 'The manifest belongs to a different project.' };
+  }
+  if (!Object.hasOwn(parsed.manifest, 'resumeAnchors')) return { status: 'absent' };
+  const value = parsed.manifest['resumeAnchors'];
+  if (!isResumeRecord(value) || Buffer.byteLength(JSON.stringify(value), 'utf8') > 4096) {
+    return {
+      status: 'malformed',
+      reason: 'Resume anchors must be an object of at most 4096 bytes.',
+    };
+  }
+  const version = value['schemaVersion'];
+  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) {
+    return { status: 'malformed', reason: 'Resume anchors need a positive integer schemaVersion.' };
+  }
+  if (version !== 1) {
+    return { status: 'unsupported', reason: 'This build supports resume anchor schemaVersion 1.' };
+  }
+  if (!isResumeAnchors(value)) {
+    return {
+      status: 'malformed',
+      reason: 'Resume anchors have invalid or unrecognized v1 fields.',
+    };
+  }
+  if (value.projectId !== expectedProjectId) {
+    return { status: 'foreign', reason: 'The resume declaration belongs to a different project.' };
+  }
+  return { status: 'valid', anchors: value };
 }
 
 /**

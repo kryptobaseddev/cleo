@@ -28,8 +28,9 @@
  * @task T12965
  */
 
-import type { AcRow, Task, VerificationGate } from '@cleocode/contracts';
+import type { AcRow, LocalAncestryMode, Task, VerificationGate } from '@cleocode/contracts';
 import type { EngineResult } from '../engine-result.js';
+import { resolveDefaultBranchRef } from '../git/base-ref.js';
 import { readCiSatisfies, TARGETED_RUN_COVERAGE } from '../release/ci-evidence.js';
 import type { GateVerifyParams, GateVerifyResult } from '../validation/engine-ops.js';
 import {
@@ -40,7 +41,7 @@ import {
   taskChangeMergeState,
   testsPassedSupersededReason,
 } from './affected-scope.js';
-import { isLandedOnOriginDefault, resolveChangeSetRoot } from './change-set.js';
+import { isLandedOnDefaultBranch, resolveChangeSetRoot } from './change-set.js';
 import { captureTreeHash } from './tool-cache.js';
 
 /** Gates merged CI can attest (D11149). */
@@ -94,6 +95,13 @@ export type MergedCiOutcome =
       kind: 'ci-red';
       /** Why the CI does not hold. */
       reason: string;
+      /**
+       * T14831: true when every required-check evaluation behind the refusal
+       * (the PR head's, and the merge commit's when consulted) found no
+       * required check at all. Structured, from the validators; never read
+       * from the reason text. A pr-unverified waiver may stand in only then.
+       */
+      requiredChecksMissing?: boolean;
     }
   | {
       /** Nothing recorded; the ordinary gate checks decide. */
@@ -109,6 +117,11 @@ export type MergedCiOutcome =
        * importers (T14163); `cleo complete` records it on the gate.
        */
       testsPassedStandIn?: { mergeCommit: string; importers: string[] };
+      /**
+       * Local-ancestry completion mode resolved in a remote-less repository
+       * without a remote merge-status lookup (T15353).
+       */
+      localAncestry?: LocalAncestryMode;
     };
 
 /**
@@ -245,18 +258,50 @@ async function mergedCiOutcome(
           root: () => resolveChangeSetRoot(storeRoot, task.id).root,
         })
       : null;
+  const resolveLocalAncestry = (): LocalAncestryMode | undefined => {
+    if (merge !== undefined) return merge.localAncestry;
+    const hasPrEvidence = (task.verification?.evidence?.implemented?.atoms ?? []).some(
+      (a) => a.kind === 'pr',
+    );
+    if (hasPrEvidence || deps.merge?.derived?.source === 'pr') return undefined;
+    const at = deps.merge?.executionRoot ?? resolveChangeSetRoot(storeRoot, task.id).root;
+    const resolved = resolveDefaultBranchRef(at);
+    return resolved !== null && resolved.mode === 'local'
+      ? { mode: 'local-ancestry', defaultBranch: resolved.ref, reason: resolved.reason }
+      : undefined;
+  };
   const needs = ciGates.filter(
     (g) =>
       task.verification?.gates?.[g] !== true ||
       (g === 'testsPassed' && testsPassedReason !== null) ||
       (g === 'qaPassed' && qaPassedReason !== null),
   );
-  if (needs.length === 0) return { kind: 'skipped', testsPassedReason: null, qaPassedReason: null };
+  if (needs.length === 0) {
+    const localAncestry = resolveLocalAncestry();
+    return {
+      kind: 'skipped',
+      testsPassedReason: null,
+      qaPassedReason: null,
+      ...(localAncestry ? { localAncestry } : {}),
+    };
+  }
   if (!(deps.ciSatisfies ?? readCiSatisfies)(storeRoot)) {
-    return { kind: 'skipped', testsPassedReason, qaPassedReason };
+    const localAncestry = resolveLocalAncestry();
+    return {
+      kind: 'skipped',
+      testsPassedReason,
+      qaPassedReason,
+      ...(localAncestry ? { localAncestry } : {}),
+    };
   }
 
-  const { state, prRef, changeSet, landing, unproven, lookupFailed } = await mergeInfo();
+  const { state, prRef, changeSet, landing, unproven, lookupFailed, localAncestry } =
+    await mergeInfo();
+  // T15353: a local-only repository has no remotes, PRs, or CI — never emit a
+  // merged-CI refusal; return the local gate reasons and local-ancestry metadata.
+  if (localAncestry !== undefined) {
+    return { kind: 'skipped', testsPassedReason, qaPassedReason, localAncestry };
+  }
   // T13623: merged CI concluded without proving the change. A targeted
   // test-run recorded on the default branch after the merge, covering the
   // change, stands in for testsPassed; the refusal says why one did not.
@@ -266,6 +311,8 @@ async function mergedCiOutcome(
   const target = landing ?? changeSet ?? null;
   const afterRedCi = async (refusal: MergedCiOutcome): Promise<MergedCiOutcome> => {
     if (refusal.kind !== 'ci-red') return refusal;
+    const missingFlag =
+      refusal.requiredChecksMissing === true ? { requiredChecksMissing: true as const } : {};
     let why = 'no testsPassed is on record';
     const qaNeed = qaPassedReason ?? 'a qa-run of this tree';
     if (needs.includes('testsPassed') && task.verification?.gates?.testsPassed === true) {
@@ -274,7 +321,7 @@ async function mergedCiOutcome(
         task.verification?.evidence?.testsPassed?.atoms ?? [],
         target,
         await (deps.currentTree ?? defaultCurrentTree)(storeRoot, task.id),
-        deps.landed ?? isLandedOnOriginDefault,
+        deps.landed ?? isLandedOnDefaultBranch,
         'testsPassed',
         manifestScopedChange,
       );
@@ -292,6 +339,7 @@ async function mergedCiOutcome(
     const fallback = prRef === null ? 'The merged-CI fallback' : `The ci:${prRef} fallback`;
     return {
       kind: 'ci-red',
+      ...missingFlag,
       reason:
         `${why}. ${fallback} also does not hold: ${refusal.reason.replace(/^ci:\S+ does not hold: /, '')}. ` +
         'A targeted test-run recorded on the default branch after the merge stands in for ' +
@@ -355,8 +403,20 @@ async function mergedCiOutcome(
   if (written.success) return { kind: 'recorded', pr: prRef, gates: needs };
   const code = written.error?.code ?? 'E_INTERNAL';
   const message = written.error?.message ?? 'unknown error';
-  if (code === 'E_EVIDENCE_TESTS_FAILED')
-    return afterRedCi(ciRefusal(`ci:${prRef} does not hold: ${message}`));
+  if (code === 'E_EVIDENCE_TESTS_FAILED') {
+    const refusal = ciRefusal(`ci:${prRef} does not hold: ${message}`);
+    // T14831: structured statuses from the pr/ci validators, carried in the
+    // gate error's details. Missing only when every part is 'missing'.
+    const statuses = (written.error?.details as { checksStatus?: unknown } | undefined)
+      ?.checksStatus;
+    const requiredChecksMissing =
+      Array.isArray(statuses) && statuses.length > 0 && statuses.every((st) => st === 'missing');
+    return afterRedCi(
+      refusal.kind === 'ci-red' && requiredChecksMissing
+        ? { ...refusal, requiredChecksMissing: true }
+        : refusal,
+    );
+  }
   // T13516: complete's write is cache-only (T13515), so a typed-gate cache
   // refusal means the gates were never run here, not that the user passed
   // --no-run: name the command that runs them.

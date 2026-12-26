@@ -82,6 +82,27 @@ describe('subagentStartHook (T13667)', () => {
 
       const out = JSON.parse(await subagentStartHook('{}', harness, root));
       expect(out.hookSpecificOutput.additionalContext).toContain('(ct-lean, ultra)');
+      // The identity lifecycle is independent of the lean level and matcher.
+      const inherited = {
+        ...harness,
+        CLEO_SESSION_ID: sessionId,
+        CLEO_LEAN_LEVEL: 'off',
+        CLEO_LEAN_SUBAGENT_MATCHER: '^other$',
+      };
+      const start = () =>
+        subagentStartHook('{"agent_type":"Explore","agent_id":"reviewer-ui"}', inherited, root);
+      const context = JSON.parse(await start()).hookSpecificOutput.additionalContext;
+      expect(context).toContain("CLEO_AGENT_ID='reviewer-ui'");
+      const { resolveBoundSession } = await import('@cleocode/core/store/session-store.js');
+      const child = await resolveBoundSession(root, { ...inherited, CLEO_AGENT_ID: 'reviewer-ui' });
+      expect(child?.session).toMatchObject({
+        parentSessionId: sessionId,
+        agentHandle: 'reviewer-ui',
+      });
+      expect(context).toContain(`CLEO_SESSION_ID='${child?.session.id}'`);
+      expect(JSON.parse(await start()).hookSpecificOutput.additionalContext).toBe(context);
+      expect((await resolveBoundSession(root, harness))?.session.id).toBe(sessionId);
+      expect(await subagentStartHook('{"agent_id":"bad; exit 1"}', inherited, root)).toBe('');
       // A different harness session is not bound, so it gets the default level.
       const other = JSON.parse(
         await subagentStartHook('{}', { CLAUDE_CODE_SESSION_ID: 'cc-other' }, root),

@@ -35,7 +35,13 @@ vi.mock('../../store/sqlite.js', async (importOriginal) => ({
 import { computeProjectHash, resolveWorktreeRootForHash } from '@cleocode/paths';
 import { acquireWorktreeTaskLock, destroyWorktree } from '@cleocode/worktree';
 import { worktreeProcessUse } from '../in-use-probe.js';
-import { listWorktrees } from '../list.js';
+import {
+  getLastCommitTimestampMs,
+  headIsMergedWork,
+  listWorktrees,
+  readCommitTimestamps,
+  readFirstParentLine,
+} from '../list.js';
 import { pruneOrphanedWorktreesByStatus } from '../prune.js';
 import { taskIdFromWorktreeDir } from '../sentinel-index.js';
 
@@ -308,5 +314,47 @@ describe('worktree classification uses each worktree own HEAD (T14236)', () => {
     expect(taskIdFromWorktreeDir('/x/worktrees/abc/T14236')).toBe('T14236');
     expect(taskIdFromWorktreeDir('/x/worktrees/abc/T7-slug/')).toBe('T7');
     expect(taskIdFromWorktreeDir('/x/worktrees/abc/release-23')).toBeNull();
+  });
+});
+
+describe('batched commit-time and merge reads (T15016)', () => {
+  it('answer exactly what one git log -1 and one merge-base per worktree did', () => {
+    const wts = join(base, 'wts');
+    const side = join(wts, 'T5');
+    git(repo, ['worktree', 'add', '-q', '-b', 'task/T5', side, 'main']);
+    commit(side, 'side.txt');
+    const merged = join(wts, 'T6');
+    git(repo, ['worktree', 'add', '-q', '-b', 'task/T6', merged, 'main']);
+    commit(merged, 'merged.txt');
+    git(repo, [
+      '-c',
+      'user.name=T',
+      '-c',
+      'user.email=t@e.x',
+      'merge',
+      '-q',
+      '--no-ff',
+      '-m',
+      'm',
+      'task/T6',
+    ]);
+    const heads = [
+      git(side, ['rev-parse', 'HEAD']),
+      git(merged, ['rev-parse', 'HEAD']),
+      git(repo, ['rev-parse', 'HEAD']),
+      git(repo, ['rev-parse', 'HEAD~1']),
+    ];
+
+    const times = readCommitTimestamps(heads, repo);
+    for (const h of heads) expect(times.get(h)).toBe(getLastCommitTimestampMs(h, repo));
+    const mainLine = readFirstParentLine(repo, 'main');
+    const reachable = readFirstParentLine(repo, 'main', false);
+    const batched = heads.map((h) => headIsMergedWork(h, repo, 'main', mainLine, reachable));
+    expect(batched).toEqual(heads.map((h) => headIsMergedWork(h, repo, 'main', mainLine)));
+    expect(batched).toEqual([false, true, false, false]);
+
+    // One unreadable commit fails the batched read; every readable head is still answered.
+    const fallback = readCommitTimestamps([...heads, 'f'.repeat(40)], repo);
+    expect([...fallback.keys()].sort()).toEqual([...heads].sort());
   });
 });

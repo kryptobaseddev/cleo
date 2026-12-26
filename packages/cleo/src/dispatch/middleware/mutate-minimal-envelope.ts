@@ -66,8 +66,13 @@ const BASE_DATA_FIELDS = new Set([
   'status',
   'completedAt',
   'changes',
+  // T15639: `cleo update` says what happened to a saved lead handoff.
+  'handoff',
   'dryRun',
   'duplicate',
+  // T14871: how a retried `tasks.add` matched its existing task.
+  'idempotent',
+  'duplicateOf',
   'acceptanceCriteriaIds',
   'autoCompleted',
   // T12660: `cleo complete` reports a cleared focus pointer + next ready task.

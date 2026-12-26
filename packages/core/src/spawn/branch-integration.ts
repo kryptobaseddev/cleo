@@ -34,6 +34,7 @@ import {
   WORKTREE_LIFECYCLE_AUDIT_FILE,
 } from '@cleocode/worktree';
 import { shellQuoteAlways } from '../lib/shell-quote.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { pruneWorktree, resolveAgentWorktreeRoot } from './branch-lock.js';
 
 // ---------------------------------------------------------------------------
@@ -861,7 +862,7 @@ export function completeAgentWorktreeIntegration(
       worktreeKept: mergeResult.worktreeKept ?? null,
       branchDeleted: mergeResult.branchDeleted,
       error: mergeResult.error ?? null,
-      agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+      agent: resolveAuditActor(),
     });
     appendFileSync(logPath, entry + '\n', 'utf-8');
     auditLogEntry = logPath;

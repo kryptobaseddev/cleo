@@ -23,7 +23,8 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import type { LafsEnvelope, LafsError, LafsSuccess } from '@cleocode/contracts';
 import type { CliEnvelope, CliEnvelopeError, CliMeta, LAFSPage, Warning } from '@cleocode/lafs';
-import { getCurrentWarningCollector, validateEnvelope } from '@cleocode/lafs';
+import { getCurrentWarningCollector } from '@cleocode/lafs/envelope';
+import { validateEnvelope } from '@cleocode/lafs/validateEnvelope';
 import { CleoError } from './errors.js';
 // Imported AFTER context-alert deliberately: that module already pulls in
 // `../paths.js`, so this adds no new edge — but placing it EARLIER changes
@@ -303,6 +304,7 @@ export function formatSuccess<T>(
  * @task T4672
  * @task T338
  * @task T11420
+ * @task T14867 — always carries `error.retryable` and `error.fix`
  * @epic T4663
  */
 export function formatError(error: CleoError, operation?: string): string {
@@ -315,9 +317,11 @@ export function formatError(error: CleoError, operation?: string): string {
   if ('category' in lafsError && lafsError.category) {
     (errorObj as Record<string, unknown>)['category'] = lafsError.category;
   }
-  if ('retryable' in lafsError) {
-    (errorObj as Record<string, unknown>)['retryable'] = lafsError.retryable;
-  }
+  // T14867: every error envelope says whether an unchanged retry can work and
+  // the exact next command (`null` when none is known), like cliError.
+  const recovery = error.recovery();
+  errorObj['retryable'] = recovery.retryable;
+  errorObj['fix'] = recovery.fix;
   if ('agentAction' in lafsError && lafsError.agentAction) {
     (errorObj as Record<string, unknown>)['agentAction'] = lafsError.agentAction;
   }

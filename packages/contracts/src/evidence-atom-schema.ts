@@ -69,6 +69,7 @@ export const EVIDENCE_ATOM_KINDS = [
   'loc-drop',
   'callsite-coverage',
   'satisfies',
+  'waiver',
 ] as const satisfies ReadonlyArray<EvidenceAtom['kind']>;
 
 /** Parser-level prefixes — {@link EVIDENCE_ATOM_KINDS} + `state` modifier. */
@@ -277,6 +278,11 @@ export const ciAtomSchema = z.object({
  * a file the agent supplies. It links an acceptance criterion that needs a heavy
  * or repeated run; it does not satisfy `testsPassed` on its own.
  *
+ * T14927: for a workflow-only change (every changed path a
+ * `.github/workflows/*.yml` file), the run may instead be a green `push` run
+ * of a changed workflow on the default branch, and push runs of every changed
+ * workflow satisfy `testsPassed` (core judges this with the task context).
+ *
  * Format: `ci-run:<positive integer run id>` (e.g. `ci-run:40812345678`).
  *
  * @task T14149
@@ -455,6 +461,21 @@ export const satisfiesAtomSchema = z.object({
     .optional(),
 });
 
+/**
+ * `waiver:<id>` atom (T14812): an approved closure waiver recorded by
+ * `cleo verify <id> --waive <gate> --approved-by <name> --reason "<text>"`.
+ * It is listed on the closed task and counts toward NO gate: no entry of
+ * {@link GATE_EVIDENCE_REQUIREMENTS} names it, so it can never stand in for
+ * `implemented` or any other gate.
+ *
+ * @task T14812
+ */
+export const waiverAtomSchema = z.object({
+  kind: z.literal('waiver'),
+  /** Waiver id, `W-` then 8-64 lowercase letters, digits or dashes. */
+  id: z.string().regex(/^W-[a-z0-9-]{8,64}$/, 'waiver atom id must look like W-<id>'),
+});
+
 // ---------------------------------------------------------------------------
 // Discriminated union
 // ---------------------------------------------------------------------------
@@ -477,7 +498,9 @@ export const satisfiesAtomSchema = z.object({
  *   - `note`               — free-form note (T832)
  *   - `decision`           — brain_decisions row reference (T1875)
  *   - `pr`                 — merged-PR retroactive proof (T9764 / T9838)
- *   - `ci-run`             — a green repeat-run.yml run of one test file (T14149)
+ *   - `ci-run`             — a green repeat-run.yml run of one test file (T14149),
+ *                            or a green default-branch push run of a changed
+ *                            workflow (T14927)
  *   - `deploy`             — probed deployment of a commit (T14083)
  *   - `loc-drop`           — engine-migration LOC reduction (T1604)
  *   - `callsite-coverage`  — exported-symbol production callsite (T1605)
@@ -503,6 +526,7 @@ export const EvidenceAtomSchema = z.discriminatedUnion('kind', [
   locDropAtomSchema,
   callsiteCoverageAtomSchema,
   satisfiesAtomSchema,
+  waiverAtomSchema,
 ]);
 
 /**
@@ -591,7 +615,9 @@ export const GATE_EVIDENCE_REQUIREMENTS: Readonly<
       ['pr', 'note'],
     ],
   },
-  testsPassed: { oneOf: [['test-run'], ['tool'], ['ci']] },
+  // T14927: `ci-run` stands alone only as push runs of a workflow-only change;
+  // core refuses a repeat-run on its own with the task context.
+  testsPassed: { oneOf: [['test-run'], ['tool'], ['ci'], ['ci-run']] },
   qaPassed: { oneOf: [['tool'], ['ci'], ['qa-run']] },
   documented: { oneOf: [['files'], ['url']] },
   securityPassed: { oneOf: [['tool'], ['note']] },
@@ -701,6 +727,7 @@ export function formatGateRequirement(
  * @task T9949
  */
 const ATOM_EXAMPLES: Readonly<Record<EvidenceAtomKind, string>> = Object.freeze({
+  waiver: 'waiver:W-0123456789ab',
   commit: 'commit:<sha>',
   files: 'files:path/a.ts,path/b.ts',
   'test-run': 'test-run:/tmp/vitest-out.json',
@@ -1122,6 +1149,10 @@ export function parseEvidenceString(raw: string): EvidenceAtom[] {
           );
         }
         atoms.push({ kind: 'callsite-coverage', symbolName, relativeSourcePath });
+        break;
+      }
+      case 'waiver': {
+        atoms.push(waiverAtomSchema.parse({ kind: 'waiver', id: payload }));
         break;
       }
       case 'satisfies': {

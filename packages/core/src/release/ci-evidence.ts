@@ -65,13 +65,14 @@
  * @task T12634
  */
 
-import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
 import type { CiChecksConfig, CiJobRequirements } from '@cleocode/contracts/project-context.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { similarityScore } from '../docs/slug-similarity.js';
+import { resolveDefaultBranch } from '../git/base-ref.js';
 import { isGitWorkTree } from '../git/work-tree.js';
 import type { ViewComponentPr } from '../tasks/component-pr.js';
 import {
@@ -81,12 +82,22 @@ import {
   linkedPrChange,
   reviewedDirectiveLinkage,
 } from '../tasks/evidence.js';
+import type { ReviewDeps } from '../tasks/review-verdict.js';
+import {
+  isScopeDocsPath,
+  type ResolveCiScopeManifestDeps,
+  readCiScopeGateDetailed,
+  resolveCiScopeManifest,
+  scopeManifestMatchesPin,
+} from './ci-scope-manifest.js';
 import { ghQueryTimeoutMs, isGhCliAvailable } from './github-pr.js';
 import {
   describeRequiredWorkflowsSource,
   type FetchGhBranchProtection,
+  originRepoSlug,
   type PrAtomResolution,
   type RequiredCheckPinSpec,
+  type RequiredChecksStatus,
   readRequiredCheckPins,
   requiredWorkflowFile,
   resolvePrEvidenceAtom,
@@ -261,6 +272,8 @@ export type CiAtomResolution =
         | 'E_EVIDENCE_GIT_ROOT'
         | 'E_EVIDENCE_CONTENT_MISMATCH'
         | 'E_EVIDENCE_CI_VACUOUS';
+      /** T14831: each refused required-check evaluation's status (see pr-evidence). */
+      checksStatus?: RequiredChecksStatus[];
     };
 
 /** Injectable I/O for {@link resolveCiEvidenceAtom}. */
@@ -290,8 +303,10 @@ export interface ResolveCiEvidenceOptions {
   /** First parent of a commit, or null; defaults to `git rev-parse <sha>^1`. */
   firstParentOf?: (sha: string, cwd: string) => string | null;
   /**
-   * Whether a commit has landed on origin's default branch; defaults to
-   * `origin/HEAD` (else origin/main, origin/master) and `merge-base --is-ancestor`.
+   * Whether a commit has landed on the default branch; defaults to
+   * `origin/HEAD` (else `origin/main`, `origin/master`) when remotes exist, or
+   * the local default branch in a remote-less repository (T15353), plus
+   * `merge-base --is-ancestor`.
    */
   onDefaultBranch?: (sha: string, cwd: string) => { ref: string | null; landed: boolean };
   /**
@@ -301,8 +316,16 @@ export interface ResolveCiEvidenceOptions {
   componentPrNumber?: number;
   /** Component PR reader; defaults to `gh pr view`. */
   viewComponentPr?: ViewComponentPr;
-  /** Persist nothing: no PR-result or branch-protection cache writes (the `--plan` preview). */
+  /**
+   * Read-only cache flag: persist nothing (the `--plan` preview).
+   */
   readOnly?: boolean;
+  /**
+   * Injectable scope-manifest fetchers for `evidence.ciScopeGate` (D11295,
+   * T15241). Shared with {@link resolvePrEvidenceAtom} so `pr:` and `ci:`
+   * consume the same verified scope result.
+   */
+  scopeManifestDeps?: ResolveCiScopeManifestDeps;
   /**
    * First-parent commits of `ref` after `mergeSha`, oldest first, already
    * bounded to {@link CI_DESCENDANT_MAX_CANDIDATES} within
@@ -559,8 +582,15 @@ export function jobNameMatches(re: RegExp, name: string): boolean {
   return expression > 0 && re.test(name.slice(0, expression).trimEnd());
 }
 
-/** Judge the newest workflow run before choosing exact names or matrix variants. */
-function matchingJobRuns(glob: string, checks: readonly CommitCheck[]): CommitCheck[] {
+/**
+ * The job runs of the newest workflow run that a configured job glob names:
+ * the newest run is judged before exact names or matrix variants are chosen.
+ *
+ * @param glob - A job name or `*` glob from `evidence.ciChecks.jobs`.
+ * @param checks - Every check reported for the commit.
+ * @returns The matching check runs.
+ */
+export function matchingJobRuns(glob: string, checks: readonly CommitCheck[]): CommitCheck[] {
   const latestRuns = new Map<string, number>();
   for (const check of checks) {
     const runId = check.source === 'workflow-run' ? check.id : check.runId;
@@ -2111,12 +2141,15 @@ const PR_FILES_MAX_PAGES = 30;
  *
  * @param storeRoot - Project root holding the task store.
  * @param gh - One read-only `gh api` GET, null on failure; defaults to `gh api`.
+ * @param opts - `readOnly`: a carried verdict is read without writing its audit row (T14908);
+ *   `review`: the GitHub and git access the carry uses (tests inject one).
  * @returns The lookups.
  * @task T14696
  */
 export function defaultFlakeFixProof(
   storeRoot: string,
   gh: (path: string, cwd: string) => unknown = ghApi,
+  opts: { readOnly?: boolean; review?: ReviewDeps } = {},
 ): FlakeFixProofDeps {
   /** Every changed path of a PR, or null when a page cannot be read. */
   const changedFiles = (prNumber: number, cwd: string): string[] | null => {
@@ -2137,6 +2170,8 @@ export function defaultFlakeFixProof(
     async listMergedPrsAt(shas, cwd) {
       const prs: LaterMergedPr[] = [];
       for (const sha of shas) {
+        // T14966: an empty or partial sha is no PR's merge commit; never send it to gh.
+        if (!/^[0-9a-f]{40}$/.test(sha)) continue;
         const pulls = gh(`repos/{owner}/{repo}/commits/${sha}/pulls`, cwd);
         if (!Array.isArray(pulls)) return null;
         for (const p of pulls as Array<Record<string, unknown>>) {
@@ -2159,11 +2194,22 @@ export function defaultFlakeFixProof(
     },
     async verdictBackedTask(taskId, pr, acs) {
       const { unverifiedCriteria } = await import('../tasks/merge-close.js');
-      const { currentAcTexts, reviewVerdictsFor } = await import('../tasks/review-verdict.js');
+      const { currentAcTexts, defaultReviewDeps, reviewVerdictsCarriedTo } = await import(
+        '../tasks/review-verdict.js'
+      );
       const { getTaskAccessor } = await import('../store/data-accessor.js');
       const task = await (await getTaskAccessor(storeRoot)).loadSingleTask(taskId);
       if (!task) return null;
-      const verdicts = await reviewVerdictsFor(storeRoot, taskId, pr.number);
+      // T14908: a verdict on an older head counts when the PR's net diff is unchanged; a
+      // read-only validation writes no audit row for the carry.
+      const verdicts = await reviewVerdictsCarriedTo(
+        storeRoot,
+        taskId,
+        pr.number,
+        pr.headSha,
+        opts.review ?? defaultReviewDeps,
+        { record: opts.readOnly !== true },
+      );
       const gaps = await unverifiedCriteria(
         verdicts,
         acs,
@@ -2784,6 +2830,14 @@ function judgeStandIn(
   ref: string,
   rerun: readonly string[] = [],
 ): { ok: true } | { ok: false; reason: string } | Undecided {
+  let neverStarted = false;
+  // T14893: every required name and gate job is scanned before an undecided
+  // verdict is returned, so a cancelled check listed first never hides a
+  // failed or pending one listed later. `unproven` collects what decided
+  // nothing; `allSuperseded` stays true only while each of those was
+  // cancelled or skipped (never missing or not found).
+  const unproven: string[] = [];
+  let allSuperseded = true;
   for (const name of names) {
     const pinned = checks.filter((c) => c.name === name && pinMatches(c, pins[name]));
     const verdict = judgeOnSha(pinned, sha, 'push');
@@ -2795,11 +2849,12 @@ function judgeStandIn(
       };
     }
     if (verdict.verdict === 'missing' || SUPERSEDED_VERDICTS.has(verdict.verdict)) {
-      return {
-        undecided: `${name}: ${verdict.verdict === 'missing' ? 'no push run' : verdict.verdict} on ${sha.slice(0, 12)}`,
-        filterSkipped: false,
-        neverRan: verdict.verdict === 'missing',
-      };
+      unproven.push(
+        `${name}: ${verdict.verdict === 'missing' ? 'no push run' : verdict.verdict} on ${sha.slice(0, 12)}`,
+      );
+      if (!SUPERSEDED_VERDICTS.has(verdict.verdict)) allSuperseded = false;
+      if (verdict.verdict === 'missing') neverStarted = true;
+      continue;
     }
     return {
       ok: false,
@@ -2821,10 +2876,16 @@ function judgeStandIn(
     const decisive = onSha.reasons.find((r) => !JOB_NOT_RUN.test(r));
     if (decisive) return { ok: false, reason: `${decisive} (later ${ref} commit)` };
     notRun.push(...onSha.reasons);
+    // Only a gate job that was itself cancelled or skipped is superseded; a
+    // job not found never ran, so it may still start (T14893).
+    if (!onSha.reasons.every((r) => /: (cancelled|skipped) on [0-9a-f]{12}$/.test(r))) {
+      allSuperseded = false;
+    }
   }
   // T14693: a job the infrastructure ended on the merge commit decided
   // nothing, so the stand-in must have run that same job to success itself; a
   // filter-skipped job there never re-ran what may have hung on the PR.
+  const rerunUndecided: string[] = [];
   const scope = pinnedScope(names, pins);
   for (const name of rerun) {
     const runs = latestRuns(checks, sha, scope).filter(
@@ -2838,20 +2899,32 @@ function judgeStandIn(
     }
     if (runs.length === 0 || !runs.every((c) => c.conclusion === 'success')) {
       const seen = runs.find((c) => c.conclusion !== 'success')?.conclusion ?? 'no push run';
-      return {
-        undecided: `${name}, which the infrastructure ended on the merge commit, did not run to success (${seen} on ${sha.slice(0, 12)})`,
-        filterSkipped: false,
-        neverRan: false,
-      };
+      rerunUndecided.push(
+        `${name}, which the infrastructure ended on the merge commit, did not run to success (${seen} on ${sha.slice(0, 12)})`,
+      );
+      if (seen !== 'cancelled' && seen !== 'skipped') allSuperseded = false;
     }
   }
-  if (notRun.length === 0) return { ok: true };
+  if (unproven.length === 0 && rerunUndecided.length === 0 && notRun.length === 0) {
+    return { ok: true };
+  }
+  if (unproven.length > 0 || rerunUndecided.length > 0) {
+    const parts = [...unproven, ...rerunUndecided];
+    if (notRun.length > 0) parts.push(`the gates' jobs did not run (${notRun.join('; ')})`);
+    return {
+      undecided: parts.join('; '),
+      filterSkipped: false,
+      neverRan: neverStarted,
+      superseded: allSuperseded,
+    };
+  }
   return {
     undecided: `its required checks are green but the gates' jobs did not run (${notRun.join('; ')})`,
     // A push run's change filter diffs against the previous head, so a job it
     // skipped is CI's own verdict that this commit changed nothing it tests.
     filterSkipped: notRun.every((r) => r.endsWith(`: skipped on ${sha.slice(0, 12)}`)),
     neverRan: false,
+    superseded: allSuperseded,
   };
 }
 
@@ -2869,6 +2942,12 @@ interface Undecided {
   filterSkipped: boolean;
   /** A required check has no push run yet: it may still start. */
   neverRan: boolean;
+  /**
+   * T14893: every required check and gate job that decided nothing was
+   * cancelled or skipped (a later merge superseded it); none is missing,
+   * not found, failed or pending.
+   */
+  superseded: boolean;
 }
 
 /** Inputs of {@link findGreenCurrentHead}. */
@@ -2979,6 +3058,11 @@ export async function findGreenCurrentHead(
       const testInput = moved.find((p) => !isCiDocumentPath(p));
       // Every commit stepped past had its gates' jobs skipped by CI's own
       // change filter, so nothing it changed is a test input (T14177).
+      // T14893: a commit stepped past whose run was cancelled or skipped (a
+      // later merge superseded it) decided nothing and cannot go red, so an
+      // earlier green descendant still stands in even when the commits after
+      // it changed test inputs. A commit whose run has not started or is
+      // pending still blocks, as before.
       if (testInput && blocking) {
         const range = `${sha.slice(0, 12)}..${head.slice(0, 12)} changes ${testInput}, so an earlier run does not test HEAD${headSkipped(head, headWhy)}`;
         return {
@@ -3007,7 +3091,10 @@ export async function findGreenCurrentHead(
       return { ok: true, sha, checks: fetched.checks, range: `${merge}..${sha}`, head };
     }
     if (sha === head) headWhy = verdict;
-    if (!verdict.filterSkipped) blocking ??= { sha, why: verdict };
+    // T14893: a superseded commit (every undecided check or job cancelled or
+    // skipped) does not block an earlier green descendant. Any other
+    // undecided commit stepped past blocks, whichever one it is.
+    if (!verdict.filterSkipped && !verdict.superseded) blocking ??= { sha, why: verdict };
     sha = input.firstParentOf(sha, cwd);
   }
   return {
@@ -3124,7 +3211,7 @@ export function missingPrHunk(
 ): string | null {
   const read = (args: readonly string[]): string | null => {
     try {
-      return execFileSync(
+      return execQuerySync(
         'git',
         args,
         boundedExecOptions({
@@ -3206,26 +3293,16 @@ function defaultIsAncestor(ancestor: string, descendant: string, cwd: string): b
 }
 
 function defaultOnDefaultBranch(sha: string, cwd: string): { ref: string | null; landed: boolean } {
+  // T15353: a local-only repository (zero remotes) checks ancestry on its local
+  // default branch without calling `gh`. Repos with any remote keep the forge
+  // check and never silently fall back to local.
+  const resolved = resolveDefaultBranch(cwd);
+  if (resolved.kind === 'local' && !resolved.unborn) {
+    return { ref: resolved.ref, landed: defaultIsAncestor(sha, resolved.ref, cwd) };
+  }
   // The forge is authoritative; a local origin/HEAD can be stale or unset.
   const fromGh = ghDefaultBranch(cwd);
-  const symbolic = fromGh
-    ? null
-    : gitRead(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
-  let ref = fromGh
-    ? `origin/${fromGh}`
-    : symbolic
-      ? symbolic.replace(/^refs\/remotes\//, '')
-      : null;
-  if (ref === null) {
-    for (const candidate of ['origin/main', 'origin/master']) {
-      if (
-        gitRead(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/${candidate}`]) !== null
-      ) {
-        ref = candidate;
-        break;
-      }
-    }
-  }
+  const ref = fromGh ? `origin/${fromGh}` : resolved.kind === 'origin' ? resolved.ref : null;
   if (ref === null) return { ref: null, landed: false };
   return { ref, landed: defaultIsAncestor(sha, ref, cwd) };
 }
@@ -3241,7 +3318,7 @@ function defaultOnDefaultBranch(sha: string, cwd: string): { ref: string | null;
 export function ghDefaultBranch(cwd: string): string | null {
   if (!isGhCliAvailable()) return null;
   try {
-    const name = execFileSync(
+    const name = execQuerySync(
       'gh',
       ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'],
       boundedExecOptions({
@@ -3315,7 +3392,7 @@ export function defaultFirstParentOf(sha: string, cwd: string): string | null {
 
 function gitRead(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -3333,7 +3410,7 @@ function gitRead(cwd: string, args: readonly string[]): string | null {
 function ghApi(path: string, cwd: string): unknown {
   try {
     return JSON.parse(
-      execFileSync(
+      execQuerySync(
         'gh',
         ['api', path],
         boundedExecOptions({
@@ -3432,7 +3509,7 @@ export async function defaultFetchJobLog(jobId: number, cwd: string): Promise<st
       '--allow-escape-sequences',
       `repos/{owner}/{repo}/actions/jobs/${jobId}/logs`,
     ];
-    return execFileSync(
+    return execQuerySync(
       'gh',
       args,
       boundedExecOptions({
@@ -3844,12 +3921,35 @@ export async function resolveCiEvidenceAtom(
     };
   }
 
-  const projectContext = opts.projectContext ?? null;
+  const projectContext = opts.projectContext ?? readProjectContextFile(roots.storeRoot);
   const readOnly = opts.readOnly === true;
+  const scopeGateSpec = readCiScopeGateDetailed(projectContext);
+  if (scopeGateSpec.configured && !scopeGateSpec.ok) {
+    // @sync-invariant none:input-shape malformed ciScopeGate config is refused before any write
+    return {
+      ok: false,
+      codeName: 'E_EVIDENCE_INSUFFICIENT',
+      reason: `ci:${prNumber} cannot evaluate evidence.ciScopeGate: ${scopeGateSpec.reason}`,
+    };
+  }
+  const scopeGateConfig =
+    scopeGateSpec.configured && scopeGateSpec.ok ? scopeGateSpec.config : null;
   const pr = await (
-    opts.resolvePr ?? ((n, r) => resolvePrEvidenceAtom(n, r, { projectContext, readOnly }))
+    opts.resolvePr ??
+    ((n, r) =>
+      resolvePrEvidenceAtom(n, r, {
+        projectContext,
+        readOnly,
+        ...(opts.scopeManifestDeps ? { scopeManifestDeps: opts.scopeManifestDeps } : {}),
+      }))
   )(prNumber, roots);
-  if (!pr.ok) return { ok: false, reason: pr.reason, codeName: pr.codeName };
+  if (!pr.ok)
+    return {
+      ok: false,
+      reason: pr.reason,
+      codeName: pr.codeName,
+      ...(pr.checksStatus ? { checksStatus: pr.checksStatus } : {}),
+    };
   // T12634: the same task linkage `pr:` enforces — never any merged PR for any
   // task. T12671: through the component PR when the atom names one.
   const linked = await linkedPrChange(
@@ -3880,6 +3980,9 @@ export async function resolveCiEvidenceAtom(
       pr.headRefOid,
       roots.storeRoot,
       context.task.id,
+      undefined,
+      // T14908: a read-only resolution writes no carry audit row.
+      { record: !readOnly },
     ));
   const unlinked = checkPrTaskLinkage(linked.prNumber, linked.pr, context, pr.mergedAt, reviewed);
   if (unlinked) {
@@ -3993,11 +4096,12 @@ export async function resolveCiEvidenceAtom(
   // stands on main after review. Its PR runs are never consulted.
   const eventChecks = required.workflows.some((name) => pins[name]?.event !== undefined);
   const pinnedWorkflows = [
-    ...new Set(
-      (eventChecks ? required.workflows : mapped).flatMap((name) =>
+    ...new Set([
+      ...(eventChecks ? required.workflows : mapped).flatMap((name) =>
         pins[name]?.workflow ? [pins[name]!.workflow!] : [],
       ),
-    ),
+      ...(scopeGateConfig ? [scopeGateConfig.workflow] : []),
+    ]),
   ];
   const editedWorkflows = pr.changedPaths.filter((path) =>
     pinnedWorkflows.some((workflow) => {
@@ -4065,6 +4169,7 @@ export async function resolveCiEvidenceAtom(
     const jobs = ciChecks.jobs?.[g.key];
     return jobs && !Array.isArray(jobs) ? [`evidence.ciChecks.jobs.${g.key}`] : [];
   });
+  let headChecksUnreadable = false;
   if (
     !mainOnly &&
     head &&
@@ -4073,9 +4178,50 @@ export async function resolveCiEvidenceAtom(
   ) {
     const onHead = await fetchChecks(head, cwd);
     if (onHead.ok) checks = [...checks, ...onHead.checks];
+    else headChecksUnreadable = true;
   }
 
-  const docsOnlyDiff = pr.changedPaths.length > 0 && pr.changedPaths.every(isCiDocumentPath);
+  // D11295 (T15241): reuse the verified scope manifest already resolved by pr:
+  // ONLY when its pin fingerprint still matches every pin field (`name`, `app`,
+  // `workflow`, `artifact`, `codeRoots`, `allowBackfill`) of the current
+  // `evidence.ciScopeGate` config; otherwise re-verify so tightened pins cannot
+  // be bypassed by a stale cached or injected N/A receipt (AC4).
+  let scopeManifest: CiScopeManifestRef | undefined =
+    scopeGateConfig !== null &&
+    pr.scopeManifest !== undefined &&
+    scopeManifestMatchesPin(pr.scopeManifest, scopeGateConfig)
+      ? pr.scopeManifest
+      : undefined;
+  if (scopeGateConfig && !scopeManifest) {
+    const scopeRes = await resolveCiScopeManifest(
+      {
+        config: scopeGateConfig,
+        executionRoot: cwd,
+        repository: originRepoSlug(cwd),
+        prNumber,
+        ...(head ? { headSha: head } : {}),
+        mergeCommitSha: pr.mergeCommitSha,
+        changedPaths: pr.changedPaths,
+        ...(pr.changedFilesError !== undefined ? { changedFilesError: pr.changedFilesError } : {}),
+        mainOnly,
+      },
+      opts.scopeManifestDeps,
+    );
+    if (scopeRes.ok) {
+      scopeManifest = scopeRes.ref;
+    } else if (scopeRes.status !== 'missing') {
+      // @sync-invariant none:input-shape failed/untrusted/unreadable/classifier-error scope gate fails closed before write
+      return {
+        ok: false,
+        codeName: 'E_EVIDENCE_TESTS_FAILED',
+        reason: `ci:${prNumber} scope gate "${scopeGateConfig.name}" failed verification: ${scopeRes.reason}`,
+      };
+    }
+  }
+
+  const docsOnlyDiff =
+    pr.changedPaths.length > 0 &&
+    pr.changedPaths.every((p) => isScopeDocsPath(p, scopeGateConfig?.codeRoots));
   const jobSpecs = docsOnlyDiff ? [] : gateJobSpecs(gateLists, ciChecks.jobs, pins);
   const pushUnmet =
     !docsOnlyDiff &&
@@ -4094,6 +4240,66 @@ export async function resolveCiEvidenceAtom(
     ...(head && !mainOnly ? { prHeadSha: head } : {}),
     pins,
   });
+
+  // D11295 (T15241): explicit `not-applicable` verdict from the verified
+  // pinned scope gate for docs-only diffs outside every code root (never for
+  // code, mixed, code-root, workflow-editing, or failed/cancelled/pending/unreadable runs).
+  if (
+    !judgedChecks.ok &&
+    !headChecksUnreadable &&
+    scopeGateConfig &&
+    scopeManifest &&
+    scopeManifest.classification === 'docs-only' &&
+    !mainOnly &&
+    docsOnlyDiff &&
+    gateLists.every((g) => scopeManifest.gateVerdicts[g.gate] === 'not-applicable')
+  ) {
+    const observedBadRequired = checks.some((c) => {
+      const qualified = c.workflowName && c.name ? `${c.workflowName} / ${c.name}` : undefined;
+      const matchedReq = judgedRequired.find(
+        (req) =>
+          (req === c.name ||
+            req === c.workflowName ||
+            (qualified !== undefined && req === qualified)) &&
+          pinMatch(c, pins[req]) !== 'mismatch',
+      );
+      if (!matchedReq) return false;
+      if (c.headSha !== pr.mergeCommitSha && c.headSha !== head) return false;
+      if (c.status.toLowerCase() !== 'completed') return true;
+      const conc = (c.conclusion ?? '').toLowerCase();
+      return conc !== 'success' && conc !== 'skipped' && conc !== 'neutral';
+    });
+    if (!observedBadRequired) {
+      const gateChecks: { testsPassed?: string[]; qaPassed?: string[] } = {};
+      for (const g of gateLists) gateChecks[g.gate] = [scopeGateConfig.name];
+      return {
+        ok: true,
+        atom: {
+          kind: 'ci',
+          prNumber,
+          mergeCommitSha: pr.mergeCommitSha,
+          checks: [
+            {
+              name: scopeGateConfig.name,
+              conclusion: 'not-applicable',
+              sha: pr.mergeCommitSha,
+              app: scopeManifest.app,
+              workflow: scopeManifest.workflow,
+              event: scopeManifest.event,
+            },
+          ],
+          ...(mergeTree !== null ? { testedTree: mergeTree } : {}),
+          scopeManifest,
+          requiredSource: required.source.tier,
+          taskId: context.task.id,
+          gateChecks,
+          ...(opts.componentPrNumber !== undefined
+            ? { componentPrNumber: opts.componentPrNumber }
+            : {}),
+        },
+      };
+    }
+  }
   // T12742: a merge-commit push run cancelled by a concurrency group (merges
   // landing back to back) may be stood in for by the first decisive green push
   // run on a later default-branch commit — only when the PR head's own
@@ -4139,7 +4345,8 @@ export async function resolveCiEvidenceAtom(
       firstParentOf: opts.firstParentOf ?? defaultFirstParentOf,
       fetchJobLog: opts.fetchJobLog ?? defaultFetchJobLog,
       fetchJobAnnotations: opts.fetchJobAnnotations ?? defaultFetchJobAnnotations,
-      flakeFixProof: opts.flakeFixProof ?? defaultFlakeFixProof(roots.storeRoot),
+      flakeFixProof:
+        opts.flakeFixProof ?? defaultFlakeFixProof(roots.storeRoot, ghApi, { readOnly }),
       nextMainCommitAt: opts.nextMainCommitAt ?? defaultNextMainCommitAt,
     });
     if (found.ok) {
@@ -4544,6 +4751,7 @@ export async function resolveCiEvidenceAtom(
       ...(currentHead ? { currentHead: true } : {}),
       ...(mainOnly ? { mainOnly: true } : {}),
       ...(Object.keys(filterSkipped).length > 0 ? { filterSkippedJobs: filterSkipped } : {}),
+      ...(scopeManifest !== undefined ? { scopeManifest } : {}),
       requiredSource: required.source.tier,
       taskId: context.task.id,
       gateChecks,

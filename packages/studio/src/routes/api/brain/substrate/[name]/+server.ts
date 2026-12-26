@@ -4,7 +4,7 @@
  * GET /api/brain/substrate/:name
  *   → { nodes: BrainNode[], edges: BrainEdge[], counts, truncated }
  *
- * `:name` must be one of: brain | nexus | tasks | conduit | signaldock
+ * `:name` must be one of: brain | nexus | tasks | conduit | agent-registry
  *
  * Query params:
  *   limit      — max nodes to return (default 500, max 2000)
@@ -32,7 +32,7 @@ export const GET: RequestHandler = ({ locals, params, url }) => {
   if (!VALID_SUBSTRATES.has(name)) {
     return json(
       {
-        error: `Unknown substrate: "${name}". Valid values: brain, nexus, tasks, conduit, signaldock`,
+        error: `Unknown substrate: "${name}". Valid values: brain, nexus, tasks, conduit, agent-registry`,
       },
       { status: 400 },
     );

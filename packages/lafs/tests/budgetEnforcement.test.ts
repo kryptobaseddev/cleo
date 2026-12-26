@@ -186,6 +186,54 @@ describe("TokenEstimator", () => {
       expect(estimateTokensJSON('{"test":true}')).toBeGreaterThan(0);
     });
   });
+  describe("grapheme counting (T15071)", () => {
+    // With charsPerToken 1 a string costs graphemes + 2 (quotes), so the
+    // estimate exposes the grapheme count directly.
+    const exact = new TokenEstimator({ charsPerToken: 1 });
+    const reference = (s: string): number =>
+      Array.from(new Intl.Segmenter("en", { granularity: "grapheme" }).segment(s)).length;
+
+    const ascii = [
+      "",
+      "hello",
+      "T15071 briefing {\"a\": [1, 2]}",
+      "line one\r\nline two\r\n",
+      "\r\r\n\n\t\u0000",
+    ];
+    const nonAscii = [
+      "caf\u00e9",
+      "e\u0301 combining",
+      "👋 hello",
+      "👨‍👩‍👧‍👦 family",
+      "🇺🇸🇯🇵 flags",
+      "👍🏽 skin tone",
+      "日本語のテキスト",
+      "中文字符和English混合\r\n",
+      "한국어 텍스트",
+    ];
+
+    it("counts ASCII strings, including CR LF, like Intl.Segmenter", () => {
+      for (const s of ascii) {
+        expect(exact.estimate(s)).toBe(reference(s) + 2);
+      }
+    });
+
+    it("counts emoji, combining marks and CJK like Intl.Segmenter", () => {
+      for (const s of nonAscii) {
+        expect(exact.estimate(s)).toBe(reference(s) + 2);
+      }
+    });
+
+    it("counts object keys and JSON strings with the same graphemes", () => {
+      for (const s of [...ascii, ...nonAscii]) {
+        // { + key + : + value(1 for null) + }
+        expect(exact.estimate({ [s]: null })).toBe(1 + reference(s) + 2 + 1 + 1 + 1);
+        const g = reference(s);
+        expect(exact.estimateJSON(s)).toBe(g + Math.ceil(g * 0.1));
+      }
+    });
+  });
+
 });
 
 describe("Budget Enforcement", () => {

@@ -4,6 +4,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProviderVerificationInvocation } from '@cleocode/contracts/capabilities';
+import * as safeSignal from '@cleocode/core/resources/safe-signal';
 import * as spawning from '@cleocode/core/resources/spawn-wrapper';
 import { _forceSystemdRunAvailable } from '@cleocode/core/resources/spawn-wrapper';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,6 +19,7 @@ vi.mock('node:fs', async (importOriginal) => {
   return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
 });
 vi.mock('@cleocode/core/resources/spawn-wrapper', { spy: true });
+vi.mock('@cleocode/core/resources/safe-signal', { spy: true });
 
 let root: string;
 beforeEach(async () => {
@@ -174,6 +176,38 @@ describe.skipIf(process.platform === 'win32')('bounded external provider observa
     expect(result.childClosed).toBe(true);
   });
 
+  it('kills its child group through the shared guard, with a real child pid (T14907)', async () => {
+    const kill = vi.spyOn(safeSignal, 'killProcessGroup');
+    const input = await invocation('setInterval(()=>{},1000);');
+    input.deadlineAt = Date.now() + 150;
+    const result = await runProviderVerification(input);
+    expect(result.outcome).toBe('deadline');
+    expect(kill).toHaveBeenCalledWith(expect.any(Number), 'SIGKILL');
+    const pid = kill.mock.calls[0]?.[0] as number;
+    expect(pid).toBeGreaterThan(1);
+    expect(pid).not.toBe(process.pid);
+  });
+
+  it('reports a refused group kill as a diagnostic instead of signalling (T14907)', async () => {
+    const kill = vi.spyOn(safeSignal, 'killProcessGroup').mockReturnValueOnce(false);
+    const input = await invocation('setInterval(()=>{},1000);');
+    input.deadlineAt = Date.now() + 150;
+    const pending = runProviderVerification(input);
+    let childPid: number | undefined;
+    try {
+      const result = await pending;
+      childPid = kill.mock.calls[0]?.[0];
+      expect(result.diagnostics.join(' ')).toContain('Cleanup signal refused');
+    } finally {
+      // The refused kill left the child running; end it by exact pid.
+      if (childPid && childPid > 1) {
+        try {
+          process.kill(-childPid, 'SIGKILL');
+        } catch {}
+      }
+    }
+  });
+
   it('cancels an actually running child and preserves uncertain mutation outcome', async () => {
     const marker = join(root, 'started');
     const input = await invocation(
@@ -255,19 +289,26 @@ describe.skipIf(process.platform === 'win32')('bounded external provider observa
         expect(result.outcome).toBe('deadline');
         expect(result.childClosed).toBe(true);
         expect(result.certification).toBe('unverified');
-        try {
-          const status = await readFile(`/proc/${pid}/stat`, 'utf8');
-          expect(status.slice(status.lastIndexOf(')') + 2).split(' ')[0]).toBe('Z');
-        } catch (error) {
-          // ENOENT: the descendant is already gone. ESRCH: it was reaped between
-          // opening /proc/<pid>/stat and reading it (T12738). Both mean "not running".
-          if (
-            !(error instanceof Error) ||
-            !('code' in error) ||
-            (error.code !== 'ENOENT' && error.code !== 'ESRCH')
-          )
-            throw error;
-        }
+        await vi.waitFor(
+          async () => {
+            try {
+              const status = await readFile(`/proc/${pid}/stat`, 'utf8');
+              // Linux closes fds in exit_files() before setting EXIT_ZOMBIE in
+              // exit_notify(), so poll briefly past the transient R/D/X exit state (#3306).
+              expect(status.slice(status.lastIndexOf(')') + 2).split(' ')[0]).toBe('Z');
+            } catch (error) {
+              // ENOENT: the descendant is already gone. ESRCH: it was reaped between
+              // opening /proc/<pid>/stat and reading it (T12738). Both mean "not running".
+              if (
+                !(error instanceof Error) ||
+                !('code' in error) ||
+                (error.code !== 'ENOENT' && error.code !== 'ESRCH')
+              )
+                throw error;
+            }
+          },
+          { timeout: 1000, interval: 10 },
+        );
       } finally {
         try {
           process.kill(pid, 'SIGKILL');

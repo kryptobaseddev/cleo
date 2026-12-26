@@ -56,6 +56,10 @@ describe('lint-pr-task-lines (T14143)', () => {
       '> - Closes: T7 AC1,AC1,ac2',
       'closes : t9 ac4',
       'nothing here',
+      // T14774: Vida forms carry the same exact rewrite in both parsers.
+      'Closes: T2593, T2594',
+      'Refs: T2663, T2664, T2659 (supersedes the old plan)',
+      'Closes: T2609 AC1\nRefs: T2609 AC2',
     ];
     for (const body of bodies) expect(parseTaskLines(body)).toEqual(parseMergeDirectives(body));
   });

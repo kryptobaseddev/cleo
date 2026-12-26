@@ -5,7 +5,7 @@
  *
  * Release never waits on GitHub macOS runners (the free plan runs five macOS
  * jobs at once, and the release preflight spent ~75 min queued on them).
- * macOS unit tests run nightly and on demand in macos-main.yml; this command
+ * macOS unit tests run every six hours and on demand in macos-main.yml. This command
  * is the release-time check that the built CLI opens, migrates and writes a
  * real store, the failure v2026.10.10 shipped (orphan view + RENAME). Each
  * durability phase runs it before its stable cut (T14250): a non-zero exit
@@ -30,7 +30,8 @@
  *    start a test suite.
  * 4. Runs {@link SMOKE_STEPS} with the built CLI, keeping each step's stdout,
  *    stderr and exit code, and writes `results.json` (commands, stores, CLI
- *    version, result) + `SHA256SUMS`. `--record <taskId>` attaches
+ *    version, result) + `SHA256SUMS`, then removes the sandbox: a cleanup failure is
+ *    recorded as `cleanupError` and loses nothing. `--record <taskId>` attaches
  *    `results.json` to that task with the INSTALLED cleo.
  *
  * Exit 0 only when every step passes. No vitest suite runs here.
@@ -55,12 +56,12 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, loadavg, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { isMain } from './lib/is-main.mjs';
-import { sandboxEnvironment } from './lib/sandbox-env.mjs';
+import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -74,7 +75,8 @@ const STORE_FAILURE =
 /**
  * A smoke step. `argv` may name `{var}` placeholders filled from earlier
  * steps' `save` pointers (dot paths into the stdout envelope); `check`
- * returns a failure message or null; `okExits` defaults to `[0]`.
+ * returns a failure message or null; `okExits` defaults to `[0]`. A step that
+ * succeeds but takes longer than `budgetMs` fails, with its real time recorded.
  *
  * @typedef {{
  *   argv: string[],
@@ -82,6 +84,7 @@ const STORE_FAILURE =
  *   check?: (envelope: {data?: object}) => string|null,
  *   okExits?: number[],
  *   timeoutMs?: number,
+ *   budgetMs?: number,
  * }} SmokeStep
  */
 
@@ -95,7 +98,11 @@ const STORE_FAILURE =
  */
 export const SMOKE_STEPS = Object.freeze([
   { argv: ['--version'], save: { cliVersion: 'data.version' } },
-  { argv: ['session', 'status'] },
+  // The first store open snapshots the copy, seals its backlog and migrates it.
+  // The budget is the regression check of T15691 (196 s before it, 14 s after),
+  // with room for a loaded Mac; the longer timeout only lets a slow open
+  // finish, so the receipt shows its time and the load it ran under.
+  { argv: ['session', 'status'], timeoutMs: 180_000, budgetMs: 60_000 },
   { argv: ['briefing'] },
   { argv: ['current'] },
   { argv: ['next'] },
@@ -339,7 +346,8 @@ function parseEnvelope(stdout) {
  * stderr under `out`.
  *
  * @param {{cli: string, env: NodeJS.ProcessEnv, cwd: string, out: string, steps?: readonly SmokeStep[]}} opts
- * @returns {{vars: Record<string, string>, results: Array<{argv: string[], exit: number|string, ok: boolean, error: string|null, ms: number}>}}
+ * @returns {{vars: Record<string, string>, results: Array<{argv: string[], exit: number|string, ok: boolean, error: string|null, ms: number, load?: number}>}}
+ *   `load` is the one-minute load average when the step started.
  */
 export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
   mkdirSync(out, { recursive: true });
@@ -360,6 +368,7 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
       console.error(`FAIL cleo ${argv.join(' ')} (no ${unbound.join(', ')})`);
       continue;
     }
+    const load = Number(loadavg()[0].toFixed(1));
     const started = Date.now();
     const r = spawnSync(process.execPath, [cli, ...argv], {
       cwd,
@@ -371,14 +380,21 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
     const stem = String(i + 1).padStart(2, '0');
     writeFileSync(join(out, `${stem}.stdout`), r.stdout ?? '');
     writeFileSync(join(out, `${stem}.stderr`), r.stderr ?? '');
+    const ms = Date.now() - started;
     const exit = r.status ?? (r.signal ? `signal ${r.signal}` : 'error');
     const envelope = parseEnvelope(r.stdout ?? '');
     let error = null;
-    if (!(step.okExits ?? [0]).includes(exit)) error = `exit ${exit}`;
+    // A signal handler can turn the timeout's SIGTERM into an ordinary exit code (T15548).
+    if (r.error?.code === 'ETIMEDOUT') {
+      error = `timed out after ${(step.timeoutMs ?? 120_000) / 1000}s, exit ${exit}`;
+    } else if (!(step.okExits ?? [0]).includes(exit)) error = `exit ${exit}`;
     else if (STORE_FAILURE.test(r.stderr ?? '')) error = (r.stderr.match(STORE_FAILURE) ?? [])[0];
     else if (envelope?.success === false)
       error = envelope.error?.message ?? 'envelope success:false';
     else if (step.check) error = step.check(envelope ?? {});
+    if (error === null && ms > (step.budgetMs ?? Number.POSITIVE_INFINITY)) {
+      error = `took ${(ms / 1000).toFixed(1)}s, over its ${step.budgetMs / 1000}s budget`;
+    }
     if (error === null && envelope) {
       for (const [name, path] of Object.entries(step.save ?? {})) {
         const value = pick(envelope, path);
@@ -391,7 +407,8 @@ export function runSteps({ cli, env, cwd, out, steps = SMOKE_STEPS }) {
       exit,
       ok: error === null,
       error,
-      ms: Date.now() - started,
+      ms,
+      load,
     });
     console.error(
       `${error === null ? 'ok  ' : 'FAIL'} cleo ${argv.join(' ')}${error ? ` (${error})` : ''}`,
@@ -405,52 +422,14 @@ function sha256(file) {
 }
 
 /**
- * Copy each project's stores into its own sandbox, run the steps with `cli`,
- * and write `results.json` + `SHA256SUMS` to `out`. Needs no build, platform
- * or git state, so the scripts tests drive it with fixture stores.
+ * Write `results.json` + `SHA256SUMS` for the runs so far. The receipt passes
+ * only once every project ran and every step passed.
  *
- * @param {{cli: string, projects: string[], globalDb: string, out: string, sha?: string}} opts
- * @returns {{passed: boolean, receipt: object}}
+ * @param {{runs: object[], expected: number, globalDb: string, out: string, sha: string|null}} opts
+ * @returns {object} The receipt.
  */
-export function smokeStores({ cli, projects, globalDb, out, sha = null }) {
-  mkdirSync(out, { recursive: true });
-  const runs = [];
-  for (const projectDir of projects) {
-    const sandbox = mkdtempSync(join(tmpdir(), 'cleo-mac-smoke-'));
-    try {
-      const env = sandboxEnvironment(sandbox);
-      // The copies may need a migration from this build; only sandbox stores are opened (T12687).
-      env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS = '1';
-      const projectCleo = join(projectDir, '.cleo');
-      let run;
-      try {
-        copyProjectState(projectCleo, join(env.CLEO_ROOT, '.cleo'));
-        snapshotStore(globalDb, join(env.CLEO_HOME, 'cleo.db'));
-        run = runSteps({ cli, env, cwd: env.CLEO_ROOT, out: join(out, basename(projectDir)) });
-      } catch (err) {
-        run = {
-          vars: {},
-          results: [
-            { argv: ['copy', projectCleo], exit: 'error', ok: false, error: String(err), ms: 0 },
-          ],
-        };
-      }
-      runs.push({
-        project: projectDir,
-        store: join(projectCleo, 'cleo.db'),
-        storeBytes: existsSync(join(projectCleo, 'cleo.db'))
-          ? statSync(join(projectCleo, 'cleo.db')).size
-          : null,
-        cliVersion: run.vars.cliVersion ?? null,
-        passed: run.results.every((r) => r.ok),
-        commands: run.results,
-      });
-    } finally {
-      // The store copies are gigabytes; the evidence directory keeps the results.
-      rmSync(sandbox, { recursive: true, force: true });
-    }
-  }
-  const passed = runs.length > 0 && runs.every((r) => r.passed);
+function writeReceipt({ runs, expected, globalDb, out, sha }) {
+  const passed = runs.length > 0 && runs.length === expected && runs.every((r) => r.passed);
   const receipt = {
     sha,
     cliVersion: runs.find((r) => r.cliVersion)?.cliVersion ?? null,
@@ -475,7 +454,81 @@ export function smokeStores({ cli, projects, globalDb, out, sha = null }) {
     join(out, 'SHA256SUMS'),
     files.map((f) => `${sha256(join(out, f))}  ${f}\n`).join(''),
   );
-  return { passed, receipt };
+  return receipt;
+}
+
+/**
+ * Remove a sandbox once no process uses it. A failure is returned, never
+ * thrown: the step results stand without the cleanup (T15548).
+ *
+ * @param {string} sandbox - Sandbox directory.
+ * @returns {string|null} Why the sandbox is still there, or null.
+ */
+function removeSandbox(sandbox) {
+  try {
+    if (!waitForSandboxProcesses(sandbox)) return 'a process still uses the sandbox';
+    rmSync(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    return null;
+  } catch (err) {
+    return String(err);
+  }
+}
+
+/**
+ * Copy each project's stores into its own sandbox, run the steps with `cli`,
+ * and write the evidence to `out` before each sandbox is removed. Needs no
+ * build, platform or git state, so the scripts tests drive it with fixture
+ * stores.
+ *
+ * @param {{cli: string, projects: string[], globalDb: string, out: string, sha?: string, remove?: (sandbox: string) => string|null}} opts
+ *   `remove` is a test seam for {@link removeSandbox}.
+ * @returns {{passed: boolean, receipt: object}}
+ */
+export function smokeStores({ cli, projects, globalDb, out, sha = null, remove = removeSandbox }) {
+  mkdirSync(out, { recursive: true });
+  const runs = [];
+  const record = () => writeReceipt({ runs, expected: projects.length, globalDb, out, sha });
+  let receipt = record();
+  for (const projectDir of projects) {
+    const sandbox = mkdtempSync(join(tmpdir(), 'cleo-mac-smoke-'));
+    const projectCleo = join(projectDir, '.cleo');
+    let run;
+    try {
+      const env = sandboxEnvironment(sandbox);
+      // The copies may need a migration from this build; only sandbox stores are opened (T12687).
+      env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS = '1';
+      copyProjectState(projectCleo, join(env.CLEO_ROOT, '.cleo'));
+      snapshotStore(globalDb, join(env.CLEO_HOME, 'cleo.db'));
+      run = runSteps({ cli, env, cwd: env.CLEO_ROOT, out: join(out, basename(projectDir)) });
+    } catch (err) {
+      run = {
+        vars: {},
+        results: [
+          { argv: ['copy', projectCleo], exit: 'error', ok: false, error: String(err), ms: 0 },
+        ],
+      };
+    }
+    const entry = {
+      project: projectDir,
+      store: join(projectCleo, 'cleo.db'),
+      storeBytes: existsSync(join(projectCleo, 'cleo.db'))
+        ? statSync(join(projectCleo, 'cleo.db')).size
+        : null,
+      cliVersion: run.vars.cliVersion ?? null,
+      passed: run.results.every((r) => r.ok),
+      cleanupError: null,
+      commands: run.results,
+    };
+    runs.push(entry);
+    receipt = record();
+    // The store copies are gigabytes; the evidence directory keeps the results.
+    entry.cleanupError = remove(sandbox);
+    if (entry.cleanupError !== null) {
+      console.error(`WARN could not remove ${sandbox}: ${entry.cleanupError}`);
+      receipt = record();
+    }
+  }
+  return { passed: receipt.passed, receipt };
 }
 
 /**

@@ -38,6 +38,9 @@ describe('first cleo add on an empty project (T14186)', () => {
     await expect(attempt).rejects.toBeInstanceOf(CleoError);
     const error = await attempt.catch((err: CleoError) => err);
     expect(error.message).toContain(ROOT_SAGA_COMMAND);
-    expect(error.fix).toContain(ROOT_SAGA_COMMAND);
+    // T14867: the saga command carries placeholders only the caller can fill,
+    // so it is named in the message and never handed back as a runnable fix.
+    expect(error.fix).toBeUndefined();
+    expect(error.recovery()).toEqual({ retryable: false, fix: null });
   });
 });

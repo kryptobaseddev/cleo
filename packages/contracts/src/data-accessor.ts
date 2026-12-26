@@ -25,6 +25,7 @@ import type {
   TaskSize,
   TaskStatus,
   TaskType,
+  TaskWaitingOn,
 } from './task.js';
 
 /**
@@ -108,10 +109,21 @@ export interface TaskQueryFilters {
    * briefing never reads, so a capped open-task read stays small per row.
    */
   summary?: boolean;
+  /**
+   * Text columns a {@link summary} read keeps anyway (T15079): a search that
+   * matches on `description` or `notes` reads only the text it scores.
+   */
+  summaryKeep?: readonly ('description' | 'notes')[];
   limit?: number;
   offset?: number;
   orderBy?: 'position' | 'createdAt' | 'updatedAt' | 'priority';
 }
+
+/** The free text of a task that a summary row leaves out (T15079). */
+export type TaskText = Pick<
+  Task,
+  'description' | 'notes' | 'acceptance' | 'files' | 'verification'
+>;
 
 /** Result from queryTasks() with pagination support. */
 export interface QueryTasksResult {
@@ -160,6 +172,9 @@ export interface TaskFieldUpdates {
   cancellationReason?: string | null;
   cancellationKind?: CancellationKind | null;
   replacedBy?: string | null;
+  waitingOn?: TaskWaitingOn | null;
+  waitingFor?: string | null;
+  waitingUntil?: string | null;
   verificationJson?: string | null;
   createdBy?: string | null;
   modifiedBy?: string | null;
@@ -179,6 +194,8 @@ export interface TaskFieldUpdates {
   claimedAt?: string | null;
   /** ISO-8601 UTC instant the lease lapses unless renewed (T12502). */
   leaseExpiresAt?: string | null;
+  /** Monotonic claim generation, incremented on acquire, take-over and force. */
+  claimEpoch?: number;
 }
 
 /**
@@ -336,6 +353,8 @@ export interface TaskAuditLogRow {
 export interface TaskWriteGuard {
   /** Version the caller read; the write fails with `E_CONFLICT` if the row moved on. */
   expectedUpdatedAt?: string;
+  /** Retained claim generation the caller read; a mismatch fails with `E_TASK_CLAIMED`. */
+  expectedEpoch?: number;
   /**
    * The task as the caller read it. Used only to build the conflict summary:
    * on `E_CONFLICT`, the fields whose stored value differs from this snapshot
@@ -364,7 +383,7 @@ export interface TaskWriteGuard {
  *   caller's session, or held by `handoffFrom` (an orchestrator handing the
  *   task to the agent it spawns). An expired lease still blocks: taking it is
  *   explicit.
- * - `take-over`: `acquire`, or the stored lease has expired. Audited.
+ * - `take-over`: `acquire`, or the lease expired or its holder ended or was orphaned. Audited.
  * - `force`: unconditional, even over a live lease. Audited.
  * - `renew`: only the holder session may extend its lease.
  * - `release`: only the holder session may clear its lease.
@@ -389,6 +408,22 @@ export interface TaskClaimGuard {
    * different named agent is not the caller's own.
    */
   agentId?: string | null;
+  /** Reject the write when the stored claim generation differs. */
+  expectedEpoch?: number;
+}
+
+/**
+ * The claim lease a caller read (T14996): its holder and expiry. A renewal or
+ * a new claim changes the expiry, so a release that names it clears only the
+ * lease it judged.
+ */
+export interface TaskClaimGeneration {
+  /** The holder session that was read. */
+  sessionId: string;
+  /** The lease expiry that was read (ISO-8601 UTC). */
+  leaseExpiresAt: string;
+  /** The claim generation that was read, when epochs are supported. */
+  epoch?: number;
 }
 
 /**
@@ -407,6 +442,10 @@ export interface TaskClaimRequest {
   now?: string;
   /** A session whose live lease `acquire` may take over (spawn hand-off). */
   handoffFrom?: string | null;
+  /** Reject the claim when its stored generation differs. */
+  expectedEpoch?: number;
+  /** Optional progress note appended atomically with the claim renewal. */
+  note?: string;
 }
 
 /**
@@ -420,13 +459,16 @@ export interface TaskClaimedDetails {
   field: 'claimedBySession';
   /** The claimed task. */
   taskId: string;
-  /** The lease currently stored on the task. */
-  holder: TaskClaim;
+  /** The lease and its holder's session metadata, null when unavailable. */
+  holder: TaskClaim & {
+    sessionName: string | null;
+    sessionStatus: SessionStatus | null;
+  };
   /** `true` when the holder's lease has lapsed (take it with `--take-over`). */
   expired: boolean;
   /** The refused caller. */
   requester: { sessionId: string | null; agentId: string | null };
-  /** The flag that would override: `--take-over` (expired) or `--force-claim` (live). */
+  /** Expired leases and ended or orphaned holders allow an audited takeover. */
   override: '--take-over' | '--force-claim';
 }
 
@@ -511,6 +553,12 @@ export interface TaskInsertIdentity {
   readonly uid?: string | null;
   /** The birth fingerprint that goes with `uid`. */
   readonly birthFp?: string | null;
+  /**
+   * The caller's retry key for a new task (`cleo add --idempotency-key`),
+   * stored in the same INSERT as the row so a retry after a crash or timeout
+   * finds it (T14871). Unique per project store.
+   */
+  readonly idempotencyKey?: string;
 }
 
 /** A task's row identity (T12341): `uid` and `birthFp`, NULL until filled. */
@@ -703,7 +751,30 @@ export interface SessionLoadFilter {
    * values and rows removed between pages never make a page skip a row.
    */
   newestEnded?: { limit: number; before?: { endedAt: string; id: string } };
+  /** Only sessions NOT in this lifecycle status (T14860: session list --active=false). */
+  excludeStatus?: SessionStatus;
+  /**
+   * Order by startedAt then id, newest first, skip offset rows and return at
+   * most limit rows (T14860); without a limit, every matching row in that order. The ordering and the window run in SQL, so a
+   * list of the newest sessions never materialises the whole table.
+   */
+  newestStarted?: { limit?: number; offset?: number };
+  /**
+   * With newestStarted or newestEnded: leave the debrief and handoff blobs out of each row
+   * (read back as null), so a list of thousands of sessions stays small (T14888).
+   */
+  lean?: boolean;
 }
+
+/**
+ * Filter for {@link DataAccessor.countSessions}: the row-narrowing fields of
+ * {@link SessionLoadFilter}. Ordering and limits never apply to a count;
+ * `newestEnded.before` counts every ended row past that boundary (T15642).
+ */
+export type SessionCountFilter = Pick<
+  SessionLoadFilter,
+  'id' | 'status' | 'excludeStatus' | 'scopeType' | 'withHandoff' | 'newestEnded'
+>;
 
 // Re-export AcRow at the module level for both transaction + outer accessor use.
 
@@ -737,6 +808,12 @@ export interface DataAccessor {
    * {@link SessionLoadFilter} so the store applies it in SQL.
    */
   loadSessions(filter?: SessionLoadFilter): Promise<Session[]>;
+
+  /**
+   * Count the sessions matching filter in SQL, without reading any row
+   * (T14860). Counts every row when no filter is given.
+   */
+  countSessions(filter?: SessionCountFilter): Promise<number>;
 
   /** Save all sessions to the store atomically. */
   saveSessions(sessions: Session[]): Promise<void>;
@@ -780,6 +857,12 @@ export interface DataAccessor {
 
   /** Load a single task by ID with its dependencies and relations. Returns null if not found. */
   loadSingleTask(taskId: string): Promise<Task | null>;
+
+  /**
+   * The task created with this idempotency key (archived included), or null
+   * (T14871). An indexed lookup on the unique `idempotency_key` column.
+   */
+  findTaskByIdempotencyKey?(key: string): Promise<Task | null>;
 
   /** Insert a row into the task_relations table (T5168). */
   addRelation(
@@ -878,6 +961,18 @@ export interface DataAccessor {
   /** Load multiple tasks by ID in a single batch query. */
   loadTasks(taskIds: string[]): Promise<Task[]>;
 
+  /**
+   * The derived status of one task (archived included), or null when it does
+   * not exist (T15079): one column, for a reader that needs only the status.
+   */
+  loadTaskStatus?(taskId: string): Promise<TaskStatus | null>;
+
+  /**
+   * The free text of these tasks, the columns a {@link TaskQueryFilters.summary}
+   * row leaves out, keyed by id; an id with no task has no entry (T15079).
+   */
+  loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>>;
+
   // ---- Targeted write methods (Phase 2 modernization) ----
 
   /**
@@ -964,14 +1059,23 @@ export interface DataAccessor {
    * session's lease is cleared; with `force` any lease is cleared.
    *
    * @param taskId - ID of the task to release.
-   * @param release - The releasing session and whether to force.
-   * @returns `true` when a lease was cleared, `false` when there was none to clear.
+   * @param release - The releasing session, whether to force, and optionally the
+   *   lease generation it read: the lease is cleared only while it is that one.
+   * @returns `true` when a lease was cleared, `false` when there was none to
+   *   clear (or, with `expect`, the lease was renewed or replaced since).
    * @throws {Error} When the task is not found.
    * @throws CleoError `E_TASK_CLAIMED` when another session holds the lease and `force` is not set.
    */
   unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean },
+    release: {
+      sessionId: string | null;
+      force?: boolean;
+      expect?: TaskClaimGeneration;
+      reserveFor?: string;
+      reserveUntil?: string;
+      note?: string;
+    },
   ): Promise<boolean>;
 
   /**

@@ -895,3 +895,100 @@ describe('first update on two devices adopts one doc uid (T13586)', () => {
     expect(uids[1]).toBe(uids[0]);
   });
 });
+
+/**
+ * The #2325 review probes (F3 · T13835, F2 · T13836) through the production
+ * `updateDocBySlug` path with a declared stale base — what `cleo docs update
+ * --base-version-uid` sends. Before the three-way section plan, sections were
+ * paired by position: F3 dropped the whole `## Beta` section and F2 dropped
+ * the second `## Notes` body, each with 0 conflicts recorded.
+ */
+describe('stale-base section conservation (#2325 review F2/F3)', () => {
+  /** Seed `v1`, land writer A's `docA` on it, then writer B's stale `docB`; both declare v1. */
+  async function staleBaseRun(v1: string, docA: string, docB: string) {
+    const root = await mkdtemp(join(tmpdir(), 'cleo-docs-concurrency-probe-'));
+    process.env['CLEO_DIR'] = join(root, '.cleo');
+    closeDb();
+    try {
+      const db = await getDb(root);
+      const v0 = '# Plan\n\nv0 body';
+      const sha0 = createHash('sha256').update(v0, 'utf-8').digest('hex');
+      await db
+        .insert(attachments)
+        .values({
+          id: 'legacy-plan',
+          sha256: sha0,
+          attachmentJson: JSON.stringify({ kind: 'blob', sha256: sha0 }),
+          createdAt: new Date().toISOString(),
+          refCount: 0,
+          slug: SLUG,
+          lifecycleStatus: 'draft',
+          docVersion: 1,
+        })
+        .run();
+      expect((await updateDocBySlug(root, { slug: SLUG, content: v1 })).ok).toBe(true);
+      const docUid = (await resolveConduitDocUid(root, SLUG)) as string;
+      const baseVersionUid = (await getConduitDocHead(root, docUid))?.headVersionUid ?? '';
+      const a = await updateDocBySlug(root, {
+        slug: SLUG,
+        content: docA,
+        attachedBy: 'agent-a',
+        baseVersionUid,
+      });
+      expect(a.ok).toBe(true);
+      const b = await updateDocBySlug(root, {
+        slug: SLUG,
+        content: docB,
+        attachedBy: 'agent-b',
+        baseVersionUid,
+      });
+      if (!b.ok) throw new Error(`stale writer B failed: ${JSON.stringify(b)}`);
+      const { getCleoDirAbsolute } = await import('../../paths.js');
+      const blobText = async (versionUid: string): Promise<string> => {
+        const version = await getConduitAttachmentVersion(root, versionUid);
+        return readFileSync(
+          join(getCleoDirAbsolute(root), 'attachments', 'sha256', version?.storageKey ?? ''),
+          'utf-8',
+        );
+      };
+      const head = await getConduitDocHead(root, docUid);
+      const conflicts = b.result.sectionConflicts ?? [];
+      return {
+        headText: await blobText(head?.headVersionUid ?? ''),
+        conflictIds: conflicts.map((c) => c.sectionId),
+        incomingText: conflicts[0] ? await blobText(conflicts[0].incomingVersionUid) : null,
+      };
+    } finally {
+      closeDb();
+      delete process.env['CLEO_DIR'];
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it('F3 (T13835): A inserts a section and lands; stale B edits another section; both survive', async () => {
+    const inserted = '## Inserted\n\ninserted by A';
+    const docA = joinSections([S0_TEXT, S1_BASE, inserted, S2_TEXT]);
+    const docB = joinSections([S0_TEXT, S1_BASE, `${S2_TEXT}${TAIL_B}`]);
+    const out = await staleBaseRun(BASE_DOC, docA, docB);
+    expect(out.conflictIds).toEqual([]);
+    expect(out.headText).toBe(joinSections([S0_TEXT, S1_BASE, inserted, `${S2_TEXT}${TAIL_B}`]));
+  });
+
+  it('F2 (T13836): A inserts a duplicate heading at the top; stale B appends to the second; no Notes section is lost', async () => {
+    const v1 = joinSections([S0_TEXT, '## Notes\n\nfirst', '## Notes\n\nsecond']);
+    const docA = joinSections([
+      S0_TEXT,
+      '## Notes\n\ntop',
+      '## Notes\n\nfirst',
+      '## Notes\n\nsecond',
+    ]);
+    const docB = joinSections([S0_TEXT, '## Notes\n\nfirst', `## Notes\n\nsecond${TAIL_B}`]);
+    const out = await staleBaseRun(v1, docA, docB);
+    // Every Notes section is kept and B's line never lands under the wrong
+    // one: the re-numbered family is a named conflict, and B's edit survives
+    // verbatim in its own version row.
+    expect(out.headText).toBe(docA);
+    expect(out.conflictIds).toEqual(['h-notes']);
+    expect(out.incomingText).toBe(docB);
+  });
+});

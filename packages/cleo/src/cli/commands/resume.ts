@@ -1,0 +1,240 @@
+/**
+ * `cleo resume` leads with the typed lead handoff when the project has one
+ * (T15646). Otherwise, or with `--board`, it prints the whole project board in
+ * one call (T14919). A fresh agent
+ * that knows only the project path gets every open task grouped by state
+ * class (active, paused, waiting-on-owner, blocked, ready, proposed) with its
+ * last evidence, branch or PR head, blocking dependency and waiting-on flag;
+ * whole-store counts and epic rollups; the merge queue with heads, review and
+ * CI state; owner questions; background jobs to restart; agents to respawn;
+ * and the `cleo orchestrate spawn` commands that continue the work. Before it
+ * reads, it closes orphaned sessions with a derived continuation, continues
+ * the caller's crashed session (same harness and worktree) and releases
+ * claims of agents offline past the threshold (T14996).
+ *
+ * Thin glue over `@cleocode/core/sessions/resume-board.js`.
+ *
+ * @task T14919
+ */
+
+import type { ResumeStateClass } from '@cleocode/contracts';
+import { allowsCompactProjection } from '../field-context.js';
+import { defineCommand } from '../lib/define-cli-command.js';
+import { negatedFlag } from '../lib/negated-flag.js';
+import { cliError, cliOutput } from '../renderers/index.js';
+
+/**
+ * The board's operation id (T14994). `cleo resume` calls core directly and
+ * dispatches nothing; `session.resume` is `cleo session resume <id>`.
+ */
+export const RESUME_BOARD_OPERATION = 'resume.board';
+
+const STATES: readonly ResumeStateClass[] = [
+  'active',
+  'paused',
+  'waiting-on-owner',
+  'blocked',
+  'ready',
+  'proposed',
+];
+
+/** `cleo resume` root command. */
+export const resumeCommand = defineCommand({
+  meta: {
+    name: 'resume',
+    description:
+      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. " +
+      'Otherwise, or with --board, the whole project board: every open task by state, merge queue, owner questions, jobs and agents to respawn',
+  },
+  args: {
+    board: {
+      type: 'boolean',
+      description:
+        'Print the whole project board even when a typed lead handoff exists. Implied by --state, --limit, --cursor, --git-cursor, --no-git-page, --compact and --jobs.',
+    },
+    compact: {
+      type: 'boolean',
+      description:
+        'Share repeated handoff notes, blockers and latest intent using $ref JSON Pointers relative to this board. Omit for inline values. Incompatible with jobs.',
+    },
+    jobs: {
+      type: 'boolean',
+      description:
+        'Inspect unowned, orphaned and stale jobs only. Read-only, 1 to 50 per page (default 50). Continue with --cursor from data.coverage.nextCursor.',
+    },
+    state: {
+      type: 'string',
+      description: `Only one state class: ${STATES.join(', ')}`,
+    },
+    limit: {
+      type: 'string',
+      description: 'Tasks and Git rows per page, 1 to 500 (default 50)',
+    },
+    cursor: {
+      type: 'string',
+      description:
+        'Use data.tasks.coverage.nextCursor for tasks or data.epics.coverage.nextCursor for a read-only page of epic rollups only. With --jobs use data.coverage.nextCursor. Use --git-cursor for Git rows.',
+    },
+    'git-cursor': {
+      type: 'string',
+      description: 'Page Git rows independently with data.git.coverage.nextCursor',
+    },
+    'no-git-page': {
+      type: 'boolean',
+      description:
+        'Skip the separate Git page and checkout status probes. Keep task branch evidence.',
+    },
+    'no-prs': {
+      type: 'boolean',
+      description: 'Skip the GitHub merge-queue read (offline)',
+    },
+    'no-mbx': {
+      type: 'boolean',
+      description: 'Skip the AgentMBX thread read for task intent (T14997)',
+    },
+  },
+  async run({ args }) {
+    const state = args.state as string | undefined;
+    const limit = args.limit === undefined ? undefined : Number(args.limit);
+    const cursor = args.cursor as string | undefined;
+    const gitCursor = args['git-cursor'] as string | undefined;
+    const skipGitPage = negatedFlag(args, 'git-page');
+    if (args.jobs && args['git-page'] === true) {
+      cliError('--git-page cannot be used with --jobs', 6, {
+        name: 'E_VALIDATION',
+        fix: 'cleo resume --jobs',
+      });
+      process.exitCode = 6;
+      return;
+    }
+    if (skipGitPage && gitCursor !== undefined) {
+      cliError('--git-cursor cannot be used with --no-git-page', 6, {
+        name: 'E_VALIDATION',
+        fix: 'Omit --no-git-page to continue the Git page.',
+      });
+      process.exitCode = 6;
+      return;
+    }
+    const { getProjectRoot } = await import('@cleocode/core/paths.js');
+    const { computeFittedResumeBoard, readResumeEpicPage, readResumeJobs, ResumeCursorStaleError } =
+      await import('@cleocode/core/sessions/resume-board.js');
+    if (args.jobs && args.compact) {
+      cliError('--compact cannot be used with --jobs', 6, {
+        name: 'E_VALIDATION',
+        fix: 'cleo resume --jobs',
+      });
+      process.exitCode = 6;
+      return;
+    }
+    if (args.jobs) {
+      const page = await readResumeJobs(getProjectRoot(), {
+        state: state as ResumeStateClass | undefined,
+        limit,
+        cursor,
+        gitCursor,
+        prs: args.prs === true,
+        mbx: args.mbx === true,
+      });
+      if ('error' in page) {
+        cliError(page.error, 6, { name: 'E_VALIDATION', fix: 'cleo resume --jobs --limit 10' });
+        process.exitCode = 6;
+        return;
+      }
+      cliOutput(page, { command: 'resume', operation: RESUME_BOARD_OPERATION });
+      return;
+    }
+    const badNumber =
+      limit !== undefined && !(Number.isInteger(limit) && limit >= 1 && limit <= 500);
+    if ((state !== undefined && !STATES.includes(state as ResumeStateClass)) || badNumber) {
+      cliError(
+        `--state must be one of ${STATES.join(', ')}; --limit a whole number from 1 to 500`,
+        6,
+        { name: 'E_VALIDATION', fix: `cleo resume --state ready --limit 20` },
+      );
+      process.exitCode = 6;
+      return;
+    }
+    if (cursor?.startsWith('epics.')) {
+      const page = await readResumeEpicPage(getProjectRoot(), {
+        cursor,
+        state,
+        gitCursor,
+        prs: args.prs === true,
+        mbx: args.mbx === true,
+        gitPage: args['git-page'] === true,
+      });
+      if (!page.success) {
+        cliError(page.error.message, 6, { name: page.error.code, fix: page.error.fix });
+        process.exitCode = 6;
+        return;
+      }
+      cliOutput(page.data, { command: 'resume', operation: RESUME_BOARD_OPERATION });
+      return;
+    }
+    // A bare `cleo resume` leads with the typed handoff (T15646), read-only while another live
+    // session holds the lead seat. Any board option asks for the board.
+    const wantsBoard =
+      args.board === true ||
+      args.compact === true ||
+      args['git-page'] === true ||
+      skipGitPage ||
+      [state, limit, cursor, gitCursor].some((option) => option !== undefined);
+    if (!wantsBoard) {
+      const { computeLeadContinuity } = await import('@cleocode/core/sessions/resume-board.js');
+      const view = await computeLeadContinuity(getProjectRoot(), {
+        prs: !negatedFlag(args, 'prs'),
+        mbx: !negatedFlag(args, 'mbx'),
+        reconcile: true,
+      });
+      if (view) {
+        cliOutput(view, { command: 'resume', operation: RESUME_BOARD_OPERATION });
+        return;
+      }
+    }
+    // This root command calls core directly, bypassing dispatch middleware, so it fits
+    // its own ceiling. Never import dispatch/lib here: sharing those modules with the
+    // dispatcher splits them into chunks every dispatched command loads (gate 39).
+    // Truncate mode withholds trailing sections and names them; task rows are never
+    // withheld, so a page that cannot fit is served smaller, with its own nextCursor.
+    // Recovery and source reads happen once; smaller pages use the same snapshot.
+    const result = await computeFittedResumeBoard(getProjectRoot(), {
+      ...(state !== undefined ? { state: state as ResumeStateClass } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
+      ...(gitCursor !== undefined ? { gitCursor } : {}),
+      ...(skipGitPage ? { gitPage: false } : {}),
+      prs: !negatedFlag(args, 'prs'),
+      mbx: !negatedFlag(args, 'mbx'),
+      reconcile: true,
+    }).catch((error: unknown) => {
+      if (!(error instanceof ResumeCursorStaleError)) throw error;
+      cliError(error.message, 6, { name: error.code, fix: error.restartFix(!!args.compact) });
+      process.exitCode = 6;
+    });
+    if (!result) return;
+    const served = result.board.tasks?.coverage.limit;
+    if (!result.withinBudget) {
+      cliError('Even a one-row resume page exceeds its token budget', 6, {
+        name: 'E_MVI_BUDGET_EXCEEDED',
+        fix: 'cleo resume --state ready --limit 1 --no-prs',
+      });
+      process.exitCode = 6;
+      return;
+    }
+    const compact = args.compact && allowsCompactProjection();
+    const { board, ...budget } = compact
+      ? (await import('@cleocode/core/dispatch/mvi-projection')).compactResumeBoard(result)
+      : result;
+    cliOutput(board, {
+      command: 'resume',
+      operation: RESUME_BOARD_OPERATION,
+      extensions: {
+        _budgetEnforcement: {
+          ...budget,
+          mode: 'truncate',
+          ...(served !== (limit ?? 50) ? { pageLimit: { requested: limit ?? 50, served } } : {}),
+        },
+      },
+    });
+  },
+});

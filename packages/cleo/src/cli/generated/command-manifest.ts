@@ -32,7 +32,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'adapterCommand',
     name: 'adapter',
-    description: 'Provider adapter management: list, show, detect, health, activate, dispose',
+    description: 'Provider adapter management and host capability reports',
     load: async () => (await import('../commands/adapter.js')).adapterCommand as CommandDef,
   },
   {
@@ -75,6 +75,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/agent.js')).agentCommand as CommandDef,
   },
   {
+    exportName: 'agentsCommand',
+    name: 'agents',
+    description:
+      'The Cleo Nexus hub agent directory: login, list, search, status, ping [--wake], heartbeat. Run `cleo agents login` once for the harness token; addresses may be short <agent>@<handle>.',
+    load: async () => (await import('../commands/agents.js')).agentsCommand as CommandDef,
+  },
+  {
     exportName: 'analyzeCommand',
     name: 'analyze',
     description: 'Task triage with leverage scoring and bottleneck detection',
@@ -92,6 +99,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     name: 'archive',
     description: 'Archive completed tasks',
     load: async () => (await import('../commands/archive.js')).archiveCommand as CommandDef,
+  },
+  {
+    exportName: 'askCommand',
+    name: 'ask',
+    description:
+      'Park a task on an owner question and continue with other work (ask <taskId> --request), ',
+    load: async () => (await import('../commands/ask.js')).askCommand as CommandDef,
   },
   {
     exportName: 'attentionCommand',
@@ -199,13 +213,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'claimCommand',
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
   {
     exportName: 'unclaimCommand',
     name: 'unclaim',
-    description: "Release your session's claim lease on a task (--force-claim: another session's)",
+    description:
+      "Release your session's claim lease on a task (--force-claim: another session's; --unowned: every claim whose agent is offline)",
     load: async () => (await import('../commands/claim.js')).unclaimCommand as CommandDef,
   },
   {
@@ -219,7 +234,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'cloudCommand',
     name: 'cloud',
     description:
-      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>].',
+      'Cleo Nexus with the device credential: status (one-call verification), whoami, devices, projects [show], activity; the encrypted vault: push, pull, restore, verify, vault, lease release; the local sync conflict log: conflicts [resolve <id>]; listen: serve remote cleo_* calls from Cleo Nexus on this host over AgentMBX; rotate: rotate the device credential of this machine; fleet: the AgentMBX fleet view of every device and agent.',
     load: async () => (await import('../commands/cloud.js')).cloudCommand as CommandDef,
   },
   {
@@ -250,7 +265,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'configCommand',
     name: 'config',
     description:
-      'CleoConfig SSoT registry surface (show, get, set, validate, drift-check) + legacy presets/list',
+      'CleoConfig SSoT registry surface (show, get, set, migrate, validate, drift-check) + legacy presets/list',
     load: async () => (await import('../commands/config.js')).configCommand as CommandDef,
   },
   {
@@ -321,6 +336,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/decomposition.js')).decompositionCommand as CommandDef,
   },
   {
+    exportName: 'dedupeCommand',
+    name: 'dedupe',
+    description:
+      'List every task whose title or description names a pull request: cleo dedupe --pr <n>',
+    load: async () => (await import('../commands/dedupe.js')).dedupeCommand as CommandDef,
+  },
+  {
     exportName: 'deleteCommand',
     name: 'delete',
     description: 'Delete a task (soft delete to archive)',
@@ -386,6 +408,22 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () =>
       (await import('../commands/doctor-acceptance-drift.js'))
         .doctorAcceptanceDriftCommand as CommandDef,
+  },
+  {
+    exportName: 'doctorAgentMbxCommand',
+    name: 'agentmbx',
+    description:
+      "Report the host's AgentMBX install against CLEO's tested range, with agentmbx doctor --json embedded as reported (read-only).",
+    load: async () =>
+      (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
+  },
+  {
+    exportName: 'doctorBindingsCommand',
+    name: 'bindings',
+    description:
+      'Check every branch, worktree and open PR against the task it is bound to: unbound, renamed, ',
+    load: async () =>
+      (await import('../commands/doctor-bindings.js')).doctorBindingsCommand as CommandDef,
   },
   {
     exportName: 'doctorCredentialsCommand',
@@ -607,6 +645,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/doctor-split-brain.js')).doctorSplitBrainCommand as CommandDef,
   },
   {
+    exportName: 'doctorSpotlightCommand',
+    name: 'spotlight',
+    description:
+      'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths with mds CPU/RSS and exact read-only remedies.',
+    load: async () =>
+      (await import('../commands/doctor-spotlight.js')).doctorSpotlightCommand as CommandDef,
+  },
+  {
     exportName: 'doctorSupersededStoreCommand',
     name: 'superseded-store',
     description:
@@ -619,7 +665,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'doctorSyncJournalCommand',
     name: 'sync-journal',
     description:
-      "Plan the repair diff of the project store's suspect tables (rows written uncaptured). ",
+      "Plan the repair diff of the project (or --scope global) store's suspect tables (rows written uncaptured). ",
     load: async () =>
       (await import('../commands/doctor-sync-journal.js')).doctorSyncJournalCommand as CommandDef,
   },
@@ -627,7 +673,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'doctorSyncTriggersCommand',
     name: 'sync-triggers',
     description:
-      "Check the project store's triggers: the suspension table, owned guard triggers, capture ",
+      "Check the project (or --scope global) store's triggers: the suspension table, owned guard triggers, capture ",
     load: async () =>
       (await import('../commands/doctor-sync-triggers.js')).doctorSyncTriggersCommand as CommandDef,
   },
@@ -664,6 +710,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/doctor-type-matrix.js')).doctorTypeMatrixCommand as CommandDef,
   },
   {
+    exportName: 'doctorWorkersCommand',
+    name: 'workers',
+    description:
+      'List every dispatched worker in flight at the last unclean stop with task, last reported SHA, last heartbeat, provider failure kind, and outcome (read-only).',
+    load: async () =>
+      (await import('../commands/doctor-workers.js')).doctorWorkersCommand as CommandDef,
+  },
+  {
     exportName: 'doctorWorktreeStoresCommand',
     name: 'worktree-stores',
     description:
@@ -671,6 +725,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () =>
       (await import('../commands/doctor-worktree-stores.js'))
         .doctorWorktreeStoresCommand as CommandDef,
+  },
+  {
+    exportName: 'doctorWorktreesCommand',
+    name: 'worktrees',
+    description:
+      'List dirty and untracked files, local-only commits, merges, rebases and missing upstreams by worktree and task. Uses local remote-tracking refs without fetching.',
+    load: async () =>
+      (await import('../commands/doctor-worktrees.js')).doctorWorktreesCommand as CommandDef,
   },
   {
     exportName: 'doctorCommand',
@@ -690,12 +752,6 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     name: 'dynamic',
     description: 'STUB — auto-generated commands (T4897)',
     load: async () => (await import('../commands/dynamic.js')).dynamicCommand as CommandDef,
-  },
-  {
-    exportName: 'orchestratorCommand',
-    name: 'orchestrator',
-    description: 'Orchestration observability: stream worker event logs',
-    load: async () => (await import('../commands/event.js')).orchestratorCommand as CommandDef,
   },
   {
     exportName: 'eventCommand',
@@ -764,7 +820,8 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
   {
     exportName: 'gcCommand',
     name: 'gc',
-    description: 'Transcript garbage collection: manual trigger and status',
+    description:
+      'Garbage collection: --report (read-only disk/RAM/stale report), run, status, worktrees, temp',
     load: async () => (await import('../commands/gc.js')).gcCommand as CommandDef,
   },
   {
@@ -778,7 +835,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'goalCommand',
     name: 'goal',
     description:
-      'Goal protocol verbs for the goal runtime (CLEO Goal): draft a goal/v1 contract from task ACs, close a run from its outcome, install the runtime for a harness, show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal or show status.',
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
   {
@@ -918,7 +975,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'loginCommand',
     name: 'login',
     description:
-      'Log in to a Cleo Nexus account (cleo login nexus: device code, --api-url, --no-browser) or to an LLM provider, binding a usable profile in one step. The picker lists the Cleo Nexus account first, then the providers. Without a terminal and no target, cleo login signs in to Cleo Nexus (an agent needs no extra word); the picker and every prompt need stdin and stderr on a terminal; with stdin on a terminal but stderr redirected (cleo login 2>log) a person may be there who cannot see the question, so the run links nothing and only prints the next commands. After a Cleo Nexus sign-in inside an unlinked CLEO project it links the project and backs it up: a terminal is asked, --yes or a non-interactive run (an agent) does it, a restore over this copy is never done unasked, and CI only prints the next command; outside a project it lists your projects with the cleo cloud restore command for each. For a provider it picks an auth method (browser OAuth or API key), selects a model, binds it, and validates the binding. cleo auth login and cleo llm login resolve to this same flow. Prompts/URLs go to stderr; the result is a human line on a terminal or a JSON envelope when piped / --json.',
+      'Log in to a Cleo Nexus account (cleo login nexus: device code, --api-url, --no-browser) or to an LLM provider, binding a usable profile in one step. The picker lists the Cleo Nexus account first, then the providers. Without a terminal and no target, cleo login signs in to Cleo Nexus (an agent needs no extra word); the picker and every prompt need stdin and stderr on a terminal; with stdin on a terminal but stderr redirected (cleo login 2>log) a person may be there who cannot see the question, so the run links nothing and only prints the next commands. After a Cleo Nexus sign-in inside an unlinked CLEO project it links the project and backs it up: a terminal is asked, --yes or a non-interactive run (an agent) does it, a restore over this copy is never done unasked, and CI only prints the next command; outside a project it lists your projects with the cleo cloud restore command for each. A Cleo Nexus sign-in also links AgentMBX to the same account (a short-lived Nexus assertion handed to agentmbx login --from-cleo on stdin; a failure there only warns). For a provider it picks an auth method (browser OAuth or API key), selects a model, binds it, and validates the binding. cleo auth login and cleo llm login resolve to this same flow. Prompts/URLs go to stderr; the result is a human line on a terminal or a JSON envelope when piped / --json.',
     load: async () => (await import('../commands/login.js')).loginCommand as CommandDef,
   },
   {
@@ -951,8 +1008,15 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'memoryCommand',
     name: 'memory',
     description:
-      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions)',
+      'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions; usage-report for explicit application)',
     load: async () => (await import('../commands/memory.js')).memoryCommand as CommandDef,
+  },
+  {
+    exportName: 'mergeCloseCommand',
+    name: 'merge-close',
+    description:
+      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR, and automatically reclaims a dead or recycled local .cleo/merge-sweep.lock (foreign/legacy locks expire after the heartbeat window); exits non-zero with the reason when nothing was refreshed",
+    load: async () => (await import('../commands/merge-close.js')).mergeCloseCommand as CommandDef,
   },
   {
     exportName: 'mergeCommand',
@@ -988,9 +1052,23 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/nexus.js')).nexusCommand as CommandDef,
   },
   {
+    exportName: 'noteCommand',
+    name: 'note',
+    description:
+      'Append a note to a task: cleo note <taskId> "<text>". Alias of cleo update <taskId> --note "<text>"; read notes with cleo show <taskId> --full or cleo focus <taskId>.',
+    load: async () => (await import('../commands/note.js')).noteCommand as CommandDef,
+  },
+  {
+    exportName: 'officeCommand',
+    name: 'office',
+    description: 'Show who owns what: offices at every scope (read-only)',
+    load: async () => (await import('../commands/office.js')).officeCommand as CommandDef,
+  },
+  {
     exportName: 'opsCommand',
     name: 'ops',
-    description: 'Show available operations filtered to disclosure tier',
+    description:
+      'Show available operations filtered to disclosure tier; --tree returns the whole CLI, operation and MCP tool tree as JSON',
     load: async () => (await import('../commands/ops.js')).opsCommand as CommandDef,
   },
   {
@@ -998,6 +1076,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     name: 'orchestrate',
     description: 'Multi-agent orchestration commands',
     load: async () => (await import('../commands/orchestrate.js')).orchestrateCommand as CommandDef,
+  },
+  {
+    exportName: 'systemOrchestratorCommand',
+    name: 'orchestrator',
+    description:
+      'The system-tier Cleo orchestrator above every project: status (any directory), register, and tail (worker event logs).',
+    load: async () =>
+      (await import('../commands/orchestrator.js')).systemOrchestratorCommand as CommandDef,
   },
   {
     exportName: 'otelCommand',
@@ -1139,6 +1225,13 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/restore.js')).restoreCommand as CommandDef,
   },
   {
+    exportName: 'resumeCommand',
+    name: 'resume',
+    description:
+      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
+    load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
+  },
+  {
     exportName: 'revertCommand',
     name: 'revert',
     description: 'Owner kill-switch: squash-revert all sentient merge commits from a receipt ID',
@@ -1148,7 +1241,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'reviewCommand',
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | check | dispatch)',
+      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {
@@ -1162,7 +1255,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'runCommand',
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>',
+      'Run a command under the machine-wide resource budget with cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Use cleo run --class server -- <command...> for supervised servers and cleo run status for memory and queue positions.',
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },
   {

@@ -193,7 +193,7 @@ describe('T994 — trackMemoryUsage per-task memory usage capture', () => {
     const { trackMemoryUsage } = await import('../quality-feedback.js');
 
     await expect(
-      trackMemoryUsage(tempDir2, 'T994', true, 'T994', 'success'),
+      trackMemoryUsage(tempDir2, 'O-T994-complete', true, 'T994', 'success'),
     ).resolves.toBeUndefined();
 
     const nativeDb = getBrainNativeDb(tempDir2);
@@ -209,6 +209,7 @@ describe('T994 — trackMemoryUsage per-task memory usage capture', () => {
     expect(rows[0].used).toBe(1);
     expect(rows[0].outcome).toBe('success');
     expect(rows[0].task_id).toBe('T994');
+    expect(rows[0].entry_id).toBe('O-T994-complete');
   });
 
   it('T994-6: trackMemoryUsage inserts a row with outcome=verified (simulating cleo verify)', async () => {
@@ -218,7 +219,7 @@ describe('T994 — trackMemoryUsage per-task memory usage capture', () => {
     const { trackMemoryUsage } = await import('../quality-feedback.js');
 
     await expect(
-      trackMemoryUsage(tempDir2, 'T994-verify', true, 'T994', 'verified'),
+      trackMemoryUsage(tempDir2, 'O-T994-verify', true, 'T994', 'verified'),
     ).resolves.toBeUndefined();
 
     const nativeDb = getBrainNativeDb(tempDir2);
@@ -226,7 +227,7 @@ describe('T994 — trackMemoryUsage per-task memory usage capture', () => {
 
     const rows = nativeDb!
       .prepare(
-        "SELECT entry_id, task_id, used, outcome FROM brain_usage_log WHERE entry_id = 'T994-verify'",
+        "SELECT entry_id, task_id, used, outcome FROM brain_usage_log WHERE entry_id = 'O-T994-verify'",
       )
       .all() as Array<{ entry_id: string; task_id: string; used: number; outcome: string }>;
 

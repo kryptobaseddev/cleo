@@ -1,11 +1,39 @@
+/** Isolated file persistence for project resume anchors (T15142). */
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  formatProjectManifest,
+  type ProjectResumeAnchors,
+  readPortableProjectId,
+} from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateProjectHash } from '../nexus/hash.js';
 import { worktreeScope } from '../paths.js';
-import { getProjectInfo, getProjectInfoSync, updateProjectName } from '../project-info.js';
+import {
+  getProjectInfo,
+  getProjectInfoSync,
+  readProjectResumeAnchors,
+  updateProjectName,
+  writeProjectManifestName,
+  writeProjectResumeAnchors,
+} from '../project-info.js';
+import { withLockSync } from '../store/lock.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readFileSync: vi.fn(actual.readFileSync),
+    writeFileSync: vi.fn(actual.writeFileSync),
+    renameSync: vi.fn(actual.renameSync),
+  };
+});
+
+const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
 
 // Explicit cwd identifies each fixture; retain only the global sandbox bindings.
 // A fixture with a projectId resolves as a project, and getCleoDirAbsolute then
@@ -327,5 +355,244 @@ describe('updateProjectName (cleo upgrade --name)', () => {
     expect(data['name']).toBe('old');
     expect(data).not.toHaveProperty('projectName');
     expect(data['projectId']).toBe('c78d09c3a8ee');
+  });
+});
+
+describe('project resume anchors', () => {
+  const projectId = 'c78d09c3a8ee';
+  let root: string;
+  let file: string;
+  const declaration = (id: string = projectId): ProjectResumeAnchors => ({
+    schemaVersion: 1,
+    projectId: id,
+    rootTaskIds: ['T4009'],
+    index: { kind: 'document', slug: 'project-index', sha256: 'b'.repeat(64) },
+    continuation: { kind: 'task', id: 'T4010' },
+    source: { kind: 'decision', id: 'D946' },
+  });
+  const bytes = () => actualFs.readFileSync(file, 'utf8');
+  const seed = (id: string = projectId) => {
+    actualFs.writeFileSync(
+      file,
+      formatProjectManifest({ schemaVersion: 1, id, name: 'Current Name', future: { keep: true } }),
+      { mode: 0o600 },
+    );
+  };
+  const temporaryFiles = () =>
+    actualFs.readdirSync(join(root, '.cleo')).filter((p) => p.includes('.tmp-'));
+
+  beforeEach(() => {
+    vi.mocked(fs.readFileSync).mockReset().mockImplementation(actualFs.readFileSync);
+    vi.mocked(fs.writeFileSync).mockReset().mockImplementation(actualFs.writeFileSync);
+    vi.mocked(fs.renameSync).mockReset().mockImplementation(actualFs.renameSync);
+    root = actualFs.mkdtempSync(join(tmpdir(), 'cleo-project-anchors-'));
+    actualFs.mkdirSync(join(root, '.cleo'));
+    file = join(root, '.cleo', 'project.json');
+    seed();
+  });
+  afterEach(() => {
+    actualFs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    projectId,
+    '550e8400-e29b-41d4-a716-446655440000',
+  ])('returns committed source provenance for portable project %s', (id) => {
+    seed(id);
+    const receipt = writeProjectResumeAnchors(root, id, declaration(id));
+    expect(receipt).toEqual({
+      projectRoot: root,
+      expectedProjectId: id,
+      projectId: id,
+      file,
+      sha256: createHash('sha256').update(bytes()).digest('hex'),
+      declaration: { status: 'valid', anchors: declaration(id) },
+    });
+    expect(JSON.parse(bytes())).toMatchObject({
+      id,
+      name: 'Current Name',
+      future: { keep: true },
+      resumeAnchors: declaration(id),
+    });
+    expect(readProjectResumeAnchors(root, id)).toEqual(receipt);
+    expect(actualFs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  it('reads absent and malformed optional metadata without inventing authority or directories', () => {
+    expect(readProjectResumeAnchors(root, projectId).declaration).toEqual({ status: 'absent' });
+    actualFs.writeFileSync(
+      file,
+      formatProjectManifest({
+        schemaVersion: 1,
+        id: projectId,
+        name: 'Current Name',
+        resumeAnchors: null,
+      }),
+    );
+    expect(readProjectResumeAnchors(root, projectId).declaration).toMatchObject({
+      status: 'malformed',
+    });
+    expect(readPortableProjectId(root)).toMatchObject({ status: 'valid', projectId });
+    const missing = join(root, 'missing');
+    expect(readProjectResumeAnchors(missing, projectId)).toMatchObject({
+      projectId: null,
+      sha256: null,
+      declaration: { status: 'absent' },
+    });
+    expect(() => writeProjectResumeAnchors(missing, projectId, declaration())).toThrow(
+      'does not exist',
+    );
+    expect(actualFs.existsSync(missing)).toBe(false);
+  });
+
+  it('supports explicit replacement and clear while retaining current name and unknown extensions', () => {
+    writeProjectResumeAnchors(root, projectId, declaration());
+    writeProjectManifestName(root, 'Renamed Project');
+    const replacement: ProjectResumeAnchors = { ...declaration(), rootTaskIds: ['T5000'] };
+    expect(writeProjectResumeAnchors(root, projectId, replacement).declaration).toEqual({
+      status: 'valid',
+      anchors: replacement,
+    });
+    const receipt = writeProjectResumeAnchors(root, projectId, null);
+    expect(receipt.declaration).toEqual({ status: 'absent' });
+    expect(JSON.parse(bytes())).toEqual({
+      schemaVersion: 1,
+      id: projectId,
+      name: 'Renamed Project',
+      future: { keep: true },
+    });
+    expect(receipt.sha256).toBe(createHash('sha256').update(bytes()).digest('hex'));
+  });
+
+  it('refuses foreign, stale or invalid explicit context without changing prior bytes', () => {
+    const previous = bytes();
+    expect(() => writeProjectResumeAnchors(root, 'foreign-id', declaration())).toThrow();
+    expect(() => writeProjectResumeAnchors(root, '../bad-id', declaration())).toThrow();
+    expect(() => writeProjectResumeAnchors('relative-root', projectId, declaration())).toThrow();
+    expect(bytes()).toBe(previous);
+    seed('changed-project-id');
+    const current = bytes();
+    expect(readProjectResumeAnchors(root, projectId).declaration).toMatchObject({
+      status: 'foreign',
+    });
+    expect(() => writeProjectResumeAnchors(root, projectId, null)).toThrow('foreign or stale');
+    expect(bytes()).toBe(current);
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  it('rejects malformed, foreign and omitted input instead of implicitly clearing or writing it', () => {
+    writeProjectResumeAnchors(root, projectId, declaration());
+    const previous = bytes();
+    expect(() => writeProjectResumeAnchors(root, projectId, declaration('foreign-id'))).toThrow();
+    expect(() =>
+      writeProjectResumeAnchors(root, projectId, { ...declaration(), rootTaskIds: [] }),
+    ).toThrow();
+    expect(() =>
+      writeProjectResumeAnchors(root, projectId, { ...declaration(), rootTaskIds: ['not-a-task'] }),
+    ).toThrow();
+    // @ts-expect-error - untyped callers must explicitly use null to clear.
+    expect(() => writeProjectResumeAnchors(root, projectId, undefined)).toThrow();
+    const omittedBySerializer = { ...declaration(), toJSON: () => undefined };
+    expect(() => writeProjectResumeAnchors(root, projectId, omittedBySerializer)).toThrow(
+      'only explicit null clears',
+    );
+    expect(bytes()).toBe(previous);
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  it('reports the public numeric validation class independently of the implementation enum', () => {
+    const previous = bytes();
+    let failure: Error | undefined;
+    try {
+      writeProjectResumeAnchors(root, '../invalid-id', declaration());
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      failure = error;
+    }
+    expect(failure).toMatchObject({ name: 'CleoError', code: 6 });
+    expect(bytes()).toBe(previous);
+  });
+
+  it('serializes declaration changes and existing rename through the same real file lock', () => {
+    const previous = bytes();
+    withLockSync(file, () => {
+      expect(() => writeProjectResumeAnchors(root, projectId, declaration())).toThrow(
+        'cannot lock',
+      );
+      expect(() => writeProjectManifestName(root, 'Concurrent Rename')).toThrow('cannot lock');
+      expect(() => readProjectResumeAnchors(root, projectId)).toThrow('cannot lock');
+    });
+    expect(bytes()).toBe(previous);
+    writeProjectResumeAnchors(root, projectId, declaration());
+    writeProjectManifestName(root, 'After Lock');
+    expect(readProjectResumeAnchors(root, projectId).declaration).toEqual({
+      status: 'valid',
+      anchors: declaration(),
+    });
+    expect(JSON.parse(bytes()).name).toBe('After Lock');
+  });
+
+  it('retains unsupported and malformed blocks through rename, without activating them', () => {
+    for (const resumeAnchors of [null, { schemaVersion: 2, future: 'retain' }]) {
+      actualFs.writeFileSync(
+        file,
+        formatProjectManifest({
+          schemaVersion: 1,
+          id: projectId,
+          name: 'Before',
+          resumeAnchors,
+          future: { keep: true },
+        }),
+      );
+      const before = readProjectResumeAnchors(root, projectId).declaration;
+      writeProjectManifestName(root, 'After');
+      expect(JSON.parse(bytes())).toMatchObject({ resumeAnchors, future: { keep: true } });
+      expect(readProjectResumeAnchors(root, projectId).declaration).toEqual(before);
+      expect(readPortableProjectId(root)).toMatchObject({
+        status: 'valid',
+        projectId,
+        name: 'After',
+      });
+    }
+  });
+
+  it('keeps prior bytes and cleans temporary files after an injected write failure', () => {
+    const previous = bytes();
+    vi.mocked(fs.writeFileSync).mockImplementationOnce(() => {
+      throw new Error('injected write failure');
+    });
+    expect(() => writeProjectResumeAnchors(root, projectId, declaration())).toThrow(
+      'injected write failure',
+    );
+    expect(bytes()).toBe(previous);
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  it('keeps prior bytes and returns no receipt after an injected rename failure', () => {
+    const previous = bytes();
+    vi.mocked(fs.renameSync).mockImplementationOnce(() => {
+      throw new Error('injected rename failure');
+    });
+    expect(() => writeProjectResumeAnchors(root, projectId, declaration())).toThrow(
+      'injected rename failure',
+    );
+    expect(bytes()).toBe(previous);
+    expect(temporaryFiles()).toEqual([]);
+  });
+
+  it('restores prior bytes if committed readback fails, instead of fabricating a receipt', () => {
+    const previous = bytes();
+    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
+      actualFs.renameSync(from, to);
+      vi.mocked(fs.readFileSync).mockImplementationOnce(() => {
+        throw new Error('injected readback failure');
+      });
+    });
+    expect(() => writeProjectResumeAnchors(root, projectId, declaration())).toThrow(
+      'injected readback failure',
+    );
+    expect(bytes()).toBe(previous);
+    expect(temporaryFiles()).toEqual([]);
   });
 });

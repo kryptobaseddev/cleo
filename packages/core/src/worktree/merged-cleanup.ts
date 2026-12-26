@@ -33,11 +33,12 @@ import type {
   MergedCleanupItem,
   MergedCleanupOpts,
   MergedCleanupResult,
+  WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import {
   boundedExecOptions,
   computeProjectHash,
-  resolveWorktreeRootForHash,
+  resolveWorktreeRootsForHash,
 } from '@cleocode/paths';
 import {
   disposeWorktree,
@@ -230,6 +231,10 @@ function findNestedRepos(root: string): string[] {
 export async function cleanupMergedWork(
   opts: MergedCleanupOpts,
   deps: {
+    /** One merge sweep's read-only lifecycle preview. Never used for a removal. */
+    mergePreview?: WorktreeDependentsScan;
+    /** A merge sweep applies cleanup only for the tasks on its lifecycle receipts. */
+    mergeApply?: boolean;
     openPrHeads?: (projectRoot: string) => Set<string> | null;
     /** Called after every branch is proven and before any is deleted (tests move a tip here). */
     afterProof?: () => void;
@@ -239,6 +244,11 @@ export async function cleanupMergedWork(
 ): Promise<MergedCleanupResult> {
   const root = opts.projectRoot;
   const dryRun = opts.dryRun !== false;
+  // Limit discovery for merge receipts. Keep the full registry for branch and
+  // dependency checks. Standalone cleanup still reports unrelated kept copies.
+  const preview = dryRun ? deps.mergePreview : undefined;
+  const namedSweep = dryRun ? preview !== undefined : deps.mergeApply;
+  const sweepIds = namedSweep && opts.taskIds !== undefined ? new Set(opts.taskIds) : null;
   const remote = opts.remote !== false;
   const defaultBranch = (
     git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']) ?? 'origin/main'
@@ -264,7 +274,8 @@ export async function cleanupMergedWork(
     git(root, ['merge-base', '--is-ancestor', sha, base]) !== null;
   const inScope = await scopeFor(root, opts.taskIds);
   const projectHash = computeProjectHash(root);
-  const worktreeRoot = resolveWorktreeRootForHash(projectHash);
+  // T14803: worktrees in the ~/Worktrees.noindex root and in the legacy root.
+  const worktreeRoots = resolveWorktreeRootsForHash(projectHash);
   const actor = resolveWorktreeAuditActor();
   // One comparison budget for the run's nested copies (T14146); a repository
   // copy never drops `node_modules` or build output.
@@ -275,7 +286,7 @@ export async function cleanupMergedWork(
     list.push({ target, taskId, removed: false, reason, bytes: 0 });
 
   // Read before any worktree removal: removing a worktree also drops its branch.
-  const localRefs = lines(
+  let localRefs = lines(
     git(root, ['for-each-ref', '--format=%(refname:short)%09%(objectname)', 'refs/heads/task']),
   );
 
@@ -288,9 +299,14 @@ export async function cleanupMergedWork(
   }
   const removedPaths = new Set<string>();
   // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
-  const canonicalTaskWorktrees = registered.filter(
-    (wt) => dirname(wt.path) === worktreeRoot && /^T\d+$/.test(basename(wt.path)),
-  );
+  const canonicalTaskWorktrees = registered.filter((wt) => {
+    const id = basename(wt.path);
+    return (
+      (sweepIds === null || sweepIds.has(id)) &&
+      worktreeRoots.includes(dirname(wt.path)) &&
+      /^T\d+$/.test(id)
+    );
+  });
   const reports = await ingestedWorkerReports(
     root,
     canonicalTaskWorktrees.map((wt) => wt.path),
@@ -306,12 +322,53 @@ export async function cleanupMergedWork(
       keep(result.worktrees, wt.path, taskId, 'task lock held');
       continue;
     }
+    // T14803: rescue unsaved work first; afterwards every commit is on a
+    // remote, so a squash-merged or rescued worktree counts as merged.
+    let onRemote = false;
+    if (opts.rescue === true && worktreeRoots.some((r) => insideRoot(wt.path, r))) {
+      try {
+        // Lazy: the rescue path is only needed when a sweep runs with rescue on, and a
+        // static import would add modules to every CLI command that loads this file.
+        const { rescueUnsavedWork } = await import('./rescue.js');
+        const rescue = rescueUnsavedWork({
+          worktreePath: wt.path,
+          taskId,
+          lane: opts.lane ?? basename(root),
+          dryRun,
+        });
+        if (rescue.status === 'would-rescue') {
+          keep(result.worktrees, wt.path, taskId, 'would rescue to ' + rescue.branch + ' first');
+          continue;
+        }
+        if (rescue.branch)
+          result.rescued = [
+            ...(result.rescued ?? []),
+            {
+              taskId,
+              worktreePath: wt.path,
+              branch: rescue.branch,
+              ...(rescue.hookNote ? { note: rescue.hookNote } : {}),
+            },
+          ];
+        onRemote = true;
+      } catch (err) {
+        keep(
+          result.worktrees,
+          wt.path,
+          taskId,
+          ((err as { code?: unknown } | null)?.code === 'E_RESCUE_UNTRACKED'
+            ? 'kept, untracked files: '
+            : 'rescue failed, kept: ') + (err instanceof Error ? err.message : String(err)),
+        );
+        continue;
+      }
+    }
     const tip = git(wt.path, ['rev-parse', 'HEAD']);
-    if (tip === null || !merged(tip)) {
+    if (tip === null || (!merged(tip) && !onRemote)) {
       keep(result.worktrees, wt.path, taskId, `unmerged: not in ${base}`);
       continue;
     }
-    if (!insideRoot(wt.path, worktreeRoot)) {
+    if (!worktreeRoots.some((root) => insideRoot(wt.path, root))) {
       keep(result.worktrees, wt.path, taskId, 'not a real directory inside the worktree root');
       continue;
     }
@@ -328,6 +385,7 @@ export async function cleanupMergedWork(
         // A merged, clean worktree may drop rebuildable output.
         exemptRegenerable: true,
         ingestedReportDigests: reports(wt.path),
+        dependentsScan: preview,
         inUse: worktreeInUseProbe(readWorktreeTaskLock, root, taskId),
         dryRun,
         probe,
@@ -391,6 +449,15 @@ export async function cleanupMergedWork(
     result.bytesReclaimed += bytes;
   }
 
+  // T14803: a rescue commit moved its branch; prove the branch at its new tip.
+  if (result.rescued && result.rescued.length > 0) {
+    localRefs = localRefs.map((line) => {
+      const [branch = ''] = line.split('\t');
+      const tip = git(root, ['rev-parse', '--verify', '-q', 'refs/heads/' + branch]);
+      return tip ? branch + '\t' + tip.trim() : line;
+    });
+  }
+
   // ── Local task branches (a removed worktree, dry run included, frees its branch) ──
   const checkedOut = new Set(
     registered.filter((w) => !removedPaths.has(w.path)).map((w) => w.branch),
@@ -404,7 +471,12 @@ export async function cleanupMergedWork(
       keep(result.localBranches, branch, taskId, 'checked out in a worktree');
       continue;
     }
-    if (!merged(sha)) {
+    // T14803: with rescue on, a branch whose commits are all on a remote
+    // (squash-merged, or rescued) is safe to delete locally.
+    const pushed =
+      opts.rescue === true &&
+      git(root, ['rev-list', '--count', sha, '--not', '--remotes'])?.trim() === '0';
+    if (!merged(sha) && !pushed) {
       keep(result.localBranches, branch, taskId, `unmerged: not in ${base}`);
       continue;
     }
@@ -491,9 +563,16 @@ export async function cleanupMergedWork(
   const projectRoots = new Set(lines(git(root, ['rev-list', '--max-parents=0', base])));
   let worktreeDirs: string[] = [];
   try {
-    worktreeDirs = readdirSync(worktreeRoot)
-      .map((n) => join(worktreeRoot, n))
-      .filter((d) => insideRoot(d, worktreeRoot));
+    worktreeDirs = worktreeRoots.flatMap((worktreeRoot) => {
+      try {
+        return readdirSync(worktreeRoot)
+          .filter((name) => sweepIds === null || sweepIds.has(name))
+          .map((n) => join(worktreeRoot, n))
+          .filter((d) => insideRoot(d, worktreeRoot));
+      } catch {
+        return [];
+      }
+    });
   } catch {
     worktreeDirs = [];
   }
@@ -515,7 +594,7 @@ export async function cleanupMergedWork(
         keep(result.nestedCopies, nested, null, 'a linked worktree, not a copy');
         continue;
       }
-      if (!insideRoot(nested, worktreeRoot)) {
+      if (!worktreeRoots.some((r) => insideRoot(nested, r))) {
         keep(result.nestedCopies, nested, null, 'not a real directory inside the worktree root');
         continue;
       }
@@ -540,7 +619,7 @@ export async function cleanupMergedWork(
       if (!dryRun) {
         deps.beforeRemove?.(nested);
         const late = copyContent(nested);
-        if (late !== null || !insideRoot(nested, worktreeRoot)) {
+        if (late !== null || !worktreeRoots.some((r) => insideRoot(nested, r))) {
           keep(result.nestedCopies, nested, null, `changed during cleanup: ${late ?? 'moved'}`);
           continue;
         }

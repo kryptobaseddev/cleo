@@ -2,7 +2,8 @@
  * `cleo doctor sync-journal`: the repair diff of every suspect table (journal spec
  * §4.4; S3d, T12987).
  *
- * Read-only by default: it opens the project `cleo.db` as a snapshot and
+ * Read-only by default: it opens the project (or, with `scope: 'global'`,
+ * the global, T15146) `cleo.db` as a snapshot and
  * plans the repair of each `suspect:` table (the I, U and D ops it would
  * emit, the rows it would baseline, held and unidentified rows), writing
  * nothing. `--repair` opens the store like any command and runs
@@ -15,6 +16,8 @@
  */
 
 import { existsSync } from 'node:fs';
+import type { DatabaseSync } from 'node:sqlite';
+import type { TableScope } from '@cleocode/contracts';
 import {
   getDualScopeNativeDb,
   openDualScopeDb,
@@ -39,23 +42,26 @@ export interface SyncRepairResult {
 }
 
 /**
- * Plan (default) or run (`repair`) the repair diff of the project store's
- * suspect tables.
+ * Plan (default) or run (`repair`) the repair diff of the project (default)
+ * or global store's suspect tables.
  *
- * @param projectRoot - The project root.
- * @param options - `repair: true` writes; otherwise read-only.
+ * @param projectRoot - The project root (unused for the global scope).
+ * @param options - `repair: true` writes; otherwise read-only. `scope` picks the store.
  */
 export async function runSyncRepair(
-  projectRoot: string,
+  projectRoot: string | undefined,
   options: {
     readonly repair?: boolean;
+    /** Which store: `project` (default) or `global` (T15146). */
+    readonly scope?: TableScope;
     readonly nowMs?: number;
     /** The undo budget in bytes; defaults to `UNDO_BUDGET_BYTES`. */
     readonly undoBudgetBytes?: number;
   } = {},
 ): Promise<SyncRepairResult> {
   const nowMs = options.nowMs ?? Date.now();
-  const dbPath = resolveDualScopeDbPath('project', projectRoot);
+  const scope = options.scope ?? 'project';
+  const dbPath = resolveDualScopeDbPath(scope, projectRoot);
   const dryRun = options.repair !== true;
   const none: RepairReport = { refused: null, dryRun, tables: [], sealed: { txns: 0, ops: 0 } };
   if (!existsSync(dbPath)) {
@@ -79,15 +85,15 @@ export async function runSyncRepair(
   if (dryRun) {
     const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
     try {
-      report = repairSuspectTables(snap.db, { scope: 'project', dryRun: true });
+      report = repairSuspectTables(snap.db, { scope, dryRun: true });
       holds = holdsReport(snap.db, nowMs);
       undo = undoBudget(snap.db, options.undoBudgetBytes);
     } finally {
       snap.close();
     }
   } else {
-    const db = getDualScopeNativeDb(await openDualScopeDb('project', projectRoot));
-    report = repairSuspectTables(db, { scope: 'project' });
+    const db = await openLive(scope, projectRoot);
+    report = repairSuspectTables(db, { scope });
     holds = holdsReport(db, nowMs);
     undo = undoBudget(db, options.undoBudgetBytes);
   }
@@ -99,6 +105,15 @@ export async function runSyncRepair(
     holds,
     undo,
   };
+}
+
+/** The store opened like any command (pending migrations applied). */
+async function openLive(scope: TableScope, projectRoot: string | undefined): Promise<DatabaseSync> {
+  return getDualScopeNativeDb(
+    scope === 'global'
+      ? await openDualScopeDb('global', projectRoot)
+      : await openDualScopeDb('project', projectRoot),
+  );
 }
 
 /** No store, no holds. */

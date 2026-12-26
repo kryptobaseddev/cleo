@@ -48,18 +48,18 @@ import type {
   WorktreeSource,
   WorktreeStatusCategory,
 } from '@cleocode/contracts';
-import {
-  adoptWorktree,
-  destroyWorktree,
-  forceUnlockWorktree,
-  getLogger,
-  getProjectRoot,
-  listWorktrees,
-  preserveWorkerReports,
-  pruneOrphanedWorktreesByStatus,
-  recoverPartialWorktree,
-  worktreeProcessUse,
-} from '@cleocode/core/internal';
+// T15074: per-module subpaths, never the `@cleocode/core/internal` barrel,
+// which loads ~2k modules (the LLM SDKs among them) into every worktree verb.
+import { getLogger } from '@cleocode/core/logger';
+import { getProjectRoot } from '@cleocode/core/project-scope';
+import { forceUnlockWorktree } from '@cleocode/core/worktree/force-unlock';
+import { worktreeProcessUse } from '@cleocode/core/worktree/in-use-probe';
+import { listWorktrees } from '@cleocode/core/worktree/list';
+import { preserveWorkerReports } from '@cleocode/core/worktree/preserve-reports';
+import { pruneOrphanedWorktreesByStatus } from '@cleocode/core/worktree/prune';
+import { publishTaskBranchOp } from '@cleocode/core/worktree/publish';
+import { adoptWorktree } from '@cleocode/core/worktree/worktree-adopt';
+import { destroyWorktree, recoverPartialWorktree } from '@cleocode/worktree';
 import type { DispatchResponse, DomainHandler } from '../types.js';
 import { errorResult, handleErrorResult, unsupportedOp, wrapResult } from './_base.js';
 
@@ -379,6 +379,51 @@ export class WorktreeHandler implements DomainHandler {
             startTime,
           );
         }
+        case 'sweepMerged': {
+          const { cleanupMergedWork } = await import('@cleocode/core/internal');
+          const result = await cleanupMergedWork({
+            projectRoot: getProjectRoot(),
+            dryRun: params?.['dryRun'] === true,
+            rescue: true,
+            ...(params?.['remote'] === false ? { remote: false } : {}),
+            ...(typeof params?.['lane'] === 'string' && params['lane'].length > 0
+              ? { lane: params['lane'] as string }
+              : {}),
+          });
+          return wrapResult(
+            { success: true, data: result } as Parameters<typeof wrapResult>[0],
+            'mutate',
+            'worktree',
+            operation,
+            startTime,
+          );
+        }
+        case 'publish': {
+          const result = await publishTaskBranchOp({
+            worktreePath:
+              typeof params?.['path'] === 'string' && params['path'].length > 0
+                ? (params['path'] as string)
+                : process.cwd(),
+            ...(typeof params?.['taskId'] === 'string' && params['taskId'].length > 0
+              ? { taskId: params['taskId'] as string }
+              : {}),
+            ...(typeof params?.['base'] === 'string' && params['base'].length > 0
+              ? { base: params['base'] as string }
+              : {}),
+            ...(typeof params?.['title'] === 'string' && params['title'].length > 0
+              ? { title: params['title'] as string }
+              : {}),
+            noPr: params?.['noPr'] === true,
+            dryRun: params?.['dryRun'] === true,
+          });
+          return wrapResult(
+            result as Parameters<typeof wrapResult>[0],
+            'mutate',
+            'worktree',
+            operation,
+            startTime,
+          );
+        }
         default:
           return unsupportedOp('mutate', 'worktree', operation, startTime);
       }
@@ -397,7 +442,15 @@ export class WorktreeHandler implements DomainHandler {
   getSupportedOperations(): { query: string[]; mutate: string[] } {
     return {
       query: ['list'],
-      mutate: ['adopt', 'destroy', 'prune', 'forceUnlock', 'preserveReports'],
+      mutate: [
+        'adopt',
+        'destroy',
+        'prune',
+        'forceUnlock',
+        'preserveReports',
+        'publish',
+        'sweepMerged',
+      ],
     };
   }
 }

@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import { MEMORY_SAFE_TEST_DEFAULTS } from '../../vitest.memory-safe.js';
+import { cleoWorkspaceSubpathAliases } from '../../vitest-workspace-resolver.js';
 
 export default defineConfig({
   test: {
@@ -8,6 +9,8 @@ export default defineConfig({
     // which `extends: true` does not cover.
     ...MEMORY_SAFE_TEST_DEFAULTS,
     extends: true,
+    // Exercise the current gateway against workspace sources in fresh worktrees.
+    alias: cleoWorkspaceSubpathAliases(),
     name: '@cleocode/runtime',
     globals: true,
     environment: 'node',

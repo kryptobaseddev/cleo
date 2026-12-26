@@ -8,7 +8,8 @@
  * @epic T4663
  */
 
-import { type FlagInput, type FlagResolution, resolveOutputFormat } from '@cleocode/lafs';
+import type { FlagInput, FlagResolution } from '@cleocode/lafs';
+import { resolveOutputFormat } from '@cleocode/lafs/flagSemantics';
 
 export type { FlagResolution };
 

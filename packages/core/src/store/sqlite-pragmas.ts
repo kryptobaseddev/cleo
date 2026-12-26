@@ -238,8 +238,25 @@ export function applyPerfPragmas(db: DatabaseSync, options: PerfPragmaOptions = 
     if (value === null) {
       continue; // toggle disabled this pragma for this handle
     }
+    // WAL persists in the file: setting it again is a write that needs a lock (T15080).
+    if (name === 'journal_mode' && readJournalMode(db) === value.toLowerCase()) {
+      continue;
+    }
     db.exec(`PRAGMA ${name} = ${value}`);
   }
+}
+
+/**
+ * Read a handle's journal mode, lower-cased (`wal`, `delete`, `memory`, ...).
+ * A read, so callers can skip `PRAGMA journal_mode = WAL` on a store that is
+ * already WAL (T15080).
+ *
+ * @param db - Open `node:sqlite` `DatabaseSync` handle.
+ * @returns The current journal mode, or `''` when SQLite returned none.
+ */
+export function readJournalMode(db: DatabaseSync): string {
+  const row = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: unknown } | undefined;
+  return typeof row?.journal_mode === 'string' ? row.journal_mode.toLowerCase() : '';
 }
 
 interface ResolvedToggles {

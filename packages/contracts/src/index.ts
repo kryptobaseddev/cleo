@@ -183,6 +183,19 @@ export type {
   BrainSubstrate,
   BrainSubstrateResult,
 } from './brain-graph.js';
+// === Branch / worktree / PR task bindings (T14995) ===
+export type {
+  BindingAuditResult,
+  BindingBranch,
+  BindingFinding,
+  BindingFindingKind,
+  BindingFindingSeverity,
+  BindingPrRole,
+  BindingRepair,
+  BindingTaskPrs,
+  BindingTaskSource,
+  BindingWorktree,
+} from './branch-binding.js';
 export type {
   AbsolutePathRules,
   AbsolutePathValidationResult,
@@ -381,10 +394,12 @@ export type {
   DataAccessor,
   DataAccessorAgentInstance,
   QueryTasksResult,
+  SessionCountFilter,
   SessionLoadFilter,
   TaskAuditLogQuery,
   TaskAuditLogRow,
   TaskClaimedDetails,
+  TaskClaimGeneration,
   TaskClaimGuard,
   TaskClaimMode,
   TaskClaimRequest,
@@ -395,6 +410,7 @@ export type {
   TaskPopulation,
   TaskQueryFilters,
   TaskRowIdentity,
+  TaskText,
   TaskWriteGuard,
   TransactionAccessor,
 } from './data-accessor.js';
@@ -592,6 +608,7 @@ export type {
   ChangeSetPrCandidate,
   ChangeSetRootSource,
   ChangeSetSource,
+  DefaultBranchMode,
   DoneBlockedDetails,
   DoneNextStep,
   DonePlan,
@@ -605,6 +622,7 @@ export type {
   DonePlanTypedGate,
   DoneRecordResult,
   DoneToolResult,
+  LocalAncestryMode,
   OwedTestFile,
   OwedTestPackage,
   TaskChangeSet,
@@ -633,6 +651,7 @@ export {
   TASK_SCOPES,
   TASK_SEVERITIES,
   TASK_SIZES,
+  TASK_WAITING_ON,
 } from './enums.js';
 export type { ChangesetYamlInvalidDetails, SagaInvariantErrorCode } from './errors.js';
 // === Error Utilities ===
@@ -719,7 +738,10 @@ export {
   validateSpecCheckRecordSchema,
 } from './evidence-record-schema.js';
 // === Exit Codes ===
+// T14867: error recovery (retryable + fix on every error output).
+export type { ErrorRecovery, ErrorRecoveryInput } from './exit-codes.js';
 export {
+  DEFAULT_FIX_BY_CODE_NAME,
   // T10509 / Saga T10377 — AC-coverage gate at cleo complete (IVTR closure)
   E_AC_COVERAGE_INCOMPLETE,
   // T10105 / Saga T10099 — fail-loud changeset parse
@@ -753,6 +775,9 @@ export {
   isNoChangeCode,
   isRecoverableCode,
   isSuccessCode,
+  NON_RETRYABLE_CODE_NAME_PREFIXES,
+  RETRYABLE_BY_CODE_NAME,
+  RETRYABLE_EXIT_CODES,
 } from './exit-codes.js';
 export type {
   AdminAPI,
@@ -813,18 +838,23 @@ export type {
   GoalAmendClass,
   GoalAssumption,
   GoalAutonomy,
+  GoalAutonomyLevel,
+  GoalAutonomyLevelPolicy,
   GoalBudget,
   GoalCheck,
   GoalCheckEvidence,
   GoalCheckExpect,
   GoalCheckKind,
   GoalCleoGate,
+  GoalCleoLinks,
   GoalCommandCheck,
   GoalCommandEvidence,
   GoalContainsCheck,
   GoalContract,
+  GoalContractIssue,
   GoalCriterion,
   GoalCriterionOutcome,
+  GoalDelegableAct,
   GoalDiffCheck,
   GoalDraftEntry,
   GoalFileCheck,
@@ -842,8 +872,19 @@ export type {
   GoalVerifierCheck,
   GoalVerifierEvidence,
   GoalVerifierQuote,
+  GoalWorkstream,
 } from './goal-contract.js';
-export { GOAL_CONTRACT_SCHEMA, GOAL_HOST_CHECK_KINDS } from './goal-contract.js';
+export {
+  GOAL_AMEND_CLASSES,
+  GOAL_AUTONOMY_LEVEL_POLICY,
+  GOAL_AUTONOMY_LEVELS,
+  GOAL_CHECK_KINDS,
+  GOAL_CLEO_GATES,
+  GOAL_CONTRACT_SCHEMA,
+  GOAL_DELEGABLE_ACTS,
+  GOAL_HOST_CHECK_KINDS,
+  GOAL_PRIORITIES,
+} from './goal-contract.js';
 // === CLEO Goal runtime bin wire shapes (T13819 / T13820 / T13821) ===
 export type {
   GoalRuntimeBudgetPart,
@@ -852,7 +893,13 @@ export type {
   GoalRuntimeInstall,
   GoalRuntimePluginEntry,
   GoalRuntimeRunStatus,
+  GoalRuntimeStart,
   GoalRuntimeStatus,
+  GoalStartDelegationKind,
+  GoalStartProvenance,
+  GoalStartRecord,
+  GoalStartRefusalRecord,
+  GoalStartRole,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
@@ -886,8 +933,10 @@ export type {
   InferredProvenance,
   KnowledgeGraph,
   NexusAnswerFreshness,
+  NexusBackgroundRefresh,
   NexusNodeInsertRow,
   NexusRelationInsertRow,
+  NexusStaleAnswer,
   ProcessNode,
   SymbolIndex,
 } from './graph.js';
@@ -898,6 +947,8 @@ export {
 } from './graph.js';
 // === Heavy-command provider hook (T12983 / Epic T12978) ===
 export type {
+  CodexGlobalHookPlan,
+  CodexProjectHookMigration,
   HeavyCommandHookMode,
   HeavyCommandHookProvider,
   HeavyCommandPlan,
@@ -972,6 +1023,7 @@ export type {
   KnowledgeRepairState,
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
+  KnowledgeWithheldRepair,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
@@ -1266,6 +1318,7 @@ export type {
 export { BRAIN_OBSERVATION_SOURCE_TYPES } from './memory/observe.js';
 export type {
   BrainCompactHit,
+  MemoryFindTruncation,
   MemoryScope,
   SearchBrainCompactParams,
   SearchBrainCompactResult,
@@ -1283,11 +1336,14 @@ export type {
   MergeAttributionResolution,
   MergeAttributionRunPin,
   MergeAttributionVerdict,
+  MergeCloseRefreshResult,
   MergeDirective,
+  MergeLifecycleReceipt,
   MergePrOutcome,
   MergeReceipt,
   MergeSweepHooks,
   MergeSweepOptions,
+  MergeSweepReclaimedLock,
   MergeSweepReconcile,
   MergeSweepResult,
   MergeTaskOutcome,
@@ -1380,6 +1436,25 @@ export type {
   WikiStateFile,
   WikiSymbolRow,
 } from './nexus-wiki-ops.js';
+// === Office record (T15167 · who owns what at every scope) ===
+export type {
+  OfficeDuty,
+  OfficeDutySample,
+  OfficeDutyVerdict,
+  OfficeEvent,
+  OfficeEventKind,
+  OfficeListResult,
+  OfficeOffer,
+  OfficePendingDesignation,
+  OfficeRecord,
+  OfficeReminder,
+  OfficeScope,
+  OfficeScopeKind,
+  OfficeSeatBackend,
+  OfficeShowResult,
+  OfficeState,
+} from './office.js';
+export { OFFICE_SCOPE_KINDS } from './office.js';
 // === Operation-aware LAFS envelope validation (T10610) ===
 export type {
   OperationEnvelopeName,
@@ -1449,6 +1524,8 @@ export type {
   AdminStatsParams,
   AdminTokenMutateParams,
   AdminTokenQueryParams,
+  AdminToolTreeParams,
+  AdminToolTreeResult,
   AdminVersionParams,
 } from './operations/admin.js';
 // Dialectic Evaluator operation types (T1087 Wave 3)
@@ -1840,10 +1917,12 @@ export type {
   OrchestrateReportEntry,
   OrchestrateReportGroup,
   OrchestrateReportParams,
+  WorkerMcpReport,
   WorkerProof,
   WorkerReport,
 } from './operations/orchestrate.js';
 export {
+  DEFAULT_WORKER_MCP_SERVERS,
   E_LEAD_NO_OWNER_CHANNEL,
   LEAD_ASK_TOOL,
   LEAD_CLEO_GLOBAL_FLAGS,
@@ -1854,6 +1933,7 @@ export {
   LEAD_RUNNER_MCP_SERVER,
   LEAD_RUNNER_TOOL,
   LEAD_RUNNER_TOOL_NAME,
+  WORKER_MCP_LABEL_PREFIX,
 } from './operations/orchestrate.js';
 // === Operation Output Contracts (T11692 / DHQ-057 — per-op result shape SSoT) ===
 // OUTPUT-side mirror of the input contracts. Surfaces the LAFS envelope `data`
@@ -1920,16 +2000,21 @@ export type {
   BriefingFieldRule,
   ContractViolation,
   DecisionRecord,
+  SessionBackgroundJob,
+  SessionBackgroundJobStatus,
   SessionBriefingShowParams,
   SessionBriefingShowResult,
   SessionContextDriftParams,
   SessionContextDriftResult,
   SessionDecisionLogParams,
   SessionDecisionLogResult,
+  SessionEndMailbox,
   SessionEndParams,
+  SessionEndRearmJob,
   SessionEndResult,
   SessionEndStaleExclusion,
   SessionEndStaleResult,
+  SessionEndStep,
   SessionFindParams,
   SessionFindResult,
   SessionGcParams,
@@ -1962,6 +2047,9 @@ export type {
   DepGraphIssue,
   DepsTreeEdge,
   DepsTreeNode,
+  TaskAddIdempotentMatch,
+  TaskAddWindowMatch,
+  TaskRunbook,
   TaskShowAcRowEntry,
   TaskShowAttachmentEntry,
   TaskShowRelationsEntry,
@@ -1980,6 +2068,8 @@ export type {
   TasksCancelResult,
   TasksClaimParams,
   TasksClaimResult,
+  TasksClaimShowParams,
+  TasksClaimShowResult,
   TasksCompleteQueryParams,
   TasksCompleteQueryResult,
   TasksComplexityEstimateParams,
@@ -2086,7 +2176,12 @@ export {
 // Re-exported at top level so CLI dispatch can import without the `ops.` namespace hop.
 export type {
   CheckOps,
+  CheckReviewCheckParams,
+  CheckReviewCheckResult,
+  CheckReviewPacketParams,
+  CheckReviewVerdictParams,
   ComplianceMetrics,
+  ReviewRefreshReceipt,
   ValidateArchiveStatsParams,
   ValidateArchiveStatsResult,
   ValidateCanonDocsParams,
@@ -2175,6 +2270,7 @@ export type {
   PruneWorktreesOptions,
   PruneWorktreesResult,
   WorktreeArchiveReceipt,
+  WorktreeBinding,
   WorktreeDependentsScan,
   WorktreeDisposalBlockers,
   WorktreeHook,
@@ -2192,6 +2288,7 @@ export type {
   WorktreeLockRecord,
   WorktreeLockSessionProbe,
   WorktreeLockSessionState,
+  WorktreeProofReads,
   WorktreeScannedCheckout,
   WorktreeSource,
   WorktreeStatusCategory,
@@ -2278,6 +2375,7 @@ export { PS_STABLE_ENV } from './process-probe.js';
 export type {
   CiChecksConfig,
   CiJobRequirements,
+  CiScopeGateConfig,
   EcosystemHint,
   EvidenceRepositoryDeclaration,
   FileNamingConvention,
@@ -2332,6 +2430,25 @@ export type {
 export type { AdapterPathProvider } from './provider-paths.js';
 // === Release Channel ===
 export type { ChannelValidationResult, ReleaseChannel } from './release/channel.js';
+// === Release CI Scope Manifest (D11295, T15241) ===
+export type {
+  CiScopeClassification,
+  CiScopeGateVerdict,
+  CiScopeGateVerdicts,
+  CiScopeManifest,
+  CiScopeManifestRef,
+  CiScopeTriggerEvent,
+} from './release/ci-scope-manifest.js';
+export {
+  CI_SCOPE_MANIFEST_DEFAULT_ARTIFACT,
+  CI_SCOPE_MANIFEST_FILENAME,
+  CI_SCOPE_MANIFEST_SCHEMA_VERSION,
+  ciScopeClassificationSchema,
+  ciScopeGateVerdictSchema,
+  ciScopeGateVerdictsSchema,
+  ciScopeManifestSchema,
+  ciScopeTriggerEventSchema,
+} from './release/ci-scope-manifest.js';
 // === Release Evidence Atoms (T9764 + T9838) ===
 export type {
   GhPrViewPayload,
@@ -2495,6 +2612,52 @@ export type {
   TaskRefPriority,
   TaskSummary,
 } from './results.js';
+export type {
+  ImplicitSessionStart,
+  LeadDirective,
+  OrphanCloseReason,
+  ProjectHandoff,
+  ProjectHandoffWorkstream,
+  ResumeBackgroundJob,
+  ResumeBoard,
+  ResumeBranch,
+  ResumeBudgetFit,
+  ResumeClaim,
+  ResumeCoverage,
+  ResumeDirectives,
+  ResumeEpicRollup,
+  ResumeEvidence,
+  ResumeFailedClose,
+  ResumeGitBranch,
+  ResumeGitState,
+  ResumeIntent,
+  ResumeIntentEntry,
+  ResumeIntentSource,
+  ResumeKeptSession,
+  ResumeMergeGap,
+  ResumeMergeOrder,
+  ResumeMergeQueue,
+  ResumeMergeStep,
+  ResumeMigrationEdit,
+  ResumeMigrationSlot,
+  ResumeMigrationTip,
+  ResumeOrphanSession,
+  ResumeOwnerItem,
+  ResumePr,
+  ResumePrMigration,
+  ResumeRecovery,
+  ResumeRespawn,
+  ResumeSectionCap,
+  ResumeSessionNote,
+  ResumeStateClass,
+  ResumeStateCounts,
+  ResumeSummary,
+  ResumeTask,
+  ResumeTaskDecision,
+  ResumeWait,
+  ResumeWaitingOnGroups,
+  SessionContinuation,
+} from './resume.js';
 // === Row Identity Types (T12341 — uid merge keys) ===
 export type {
   RowIdentityKind,
@@ -2740,6 +2903,8 @@ export type {
 export type {
   AcceptanceItem,
   CancelledTask,
+  ClosureWaiver,
+  ClosureWaiverGate,
   CompletedTask,
   CriterionEvidenceLink,
   EpicLifecycle,
@@ -2774,12 +2939,18 @@ export type {
   TaskSize,
   TaskType,
   TaskVerification,
+  TaskWaitingOn,
   TaskWorkState,
   VerificationAgent,
   VerificationFailure,
   VerificationGate,
 } from './task.js';
-export { isTestFixtureOrigin, TASK_ORIGIN_CANONICAL } from './task.js';
+export {
+  CLOSURE_WAIVER_GATES,
+  CLOSURE_WAIVER_MIN_REASON,
+  isTestFixtureOrigin,
+  TASK_ORIGIN_CANONICAL,
+} from './task.js';
 // === Task Evidence Types (T801) ===
 export type {
   CommandOutputEvidence,
@@ -2974,6 +3145,12 @@ export type {
   Transport,
   TransportConnectConfig,
 } from './transport.js';
+export type {
+  UnownedClaim,
+  UnownedClaimRelease,
+  UnownedClaimSkip,
+  UnownedClaimsReport,
+} from './unowned-claims.js';
 // === Validator Role Contracts (T10510 / Saga T10377 SG-IVTR-AC-BINDING) ===
 // Canonical AgentRole enum + per-AC ValidatorFinding + ValidatorAttestation /
 // ValidatorRejection envelopes + ValidatorVerdict discriminated union. Consumed
@@ -3147,7 +3324,17 @@ export {
   type CollectionKey,
   DEFAULT_IDENTITY_FIELD,
 } from './collection-keys.js';
-
+// === Crash-worker recovery inventory (T15780) ===
+export type {
+  CrashWorkerGitState,
+  CrashWorkerRow,
+  CrashWorkersReport,
+  CrashWorkersSummary,
+  CrashWorkersUncleanStop,
+  ProviderFailureKind,
+  UncleanStopSource,
+  WorkerFlightOutcome,
+} from './crash-workers.js';
 // === Typed-decision contracts (T12489 · epic T12486) ===
 export type {
   ChoiceDecisionAnswer,
@@ -3220,7 +3407,6 @@ export type {
   DecisionSiteTextClass,
 } from './decide-sites.js';
 export { DECISION_RUNGS, DECISION_SITE_MODES } from './decide-sites.js';
-
 export type {
   NexusAccountErrorCode,
   NexusAccountMe,
@@ -3229,9 +3415,12 @@ export type {
   NexusAccountSetupStep,
   NexusAccountStatus,
   NexusAccountUser,
+  NexusAgentMbxLinkResult,
+  NexusAgentMbxPresenceResult,
   NexusDeviceEndOutcome,
   NexusDeviceLogoutResult,
   NexusDeviceLogoutRow,
+  NexusDeviceRotateResult,
   NexusLoginDevice,
   NexusLoginResult,
   NexusLogoutResult,
@@ -3251,6 +3440,9 @@ export {
 } from './nexus-account.js';
 export type {
   CloudDevicesResult,
+  CloudFleetAgent,
+  CloudFleetHost,
+  CloudFleetResult,
   CloudPaging,
   CloudProjectShowResult,
   CloudProjectsResult,
@@ -3348,6 +3540,7 @@ export {
   type CloudJournalTableOps,
   type CloudLeaseReleaseResult,
   type CloudPushResult,
+  type CloudRestoreNext,
   type CloudRestoreResult,
   type CloudSyncPushEnableResult,
   type CloudSyncResult,
@@ -3372,10 +3565,86 @@ export {
   nexusStreamHeadSchema,
   nexusUserKeysSchema,
 } from './nexus-vault.js';
+// === CLEO Launchpad onboarding state machine and run record (D11298, T15313) ===
+export {
+  isOnboardingState,
+  isOnboardingTerminalState,
+  ONBOARDING_AVENUES,
+  ONBOARDING_ENTITLEMENT_STATUSES,
+  ONBOARDING_EVENT_TYPES,
+  ONBOARDING_OFFER_PREFERENCES,
+  ONBOARDING_PLAN_DISPOSITIONS,
+  ONBOARDING_RUN_SCHEMA_VERSION,
+  ONBOARDING_STAGE_STATUSES,
+  ONBOARDING_STATE_TO_STAGE,
+  ONBOARDING_STATES,
+  ONBOARDING_SYNC_CHOICES,
+  ONBOARDING_TERMINAL_STATES,
+  ONBOARDING_VISUAL_STAGE_META,
+  ONBOARDING_VISUAL_STAGES,
+  type OnboardingAvenue,
+  type OnboardingBackupReceipt,
+  type OnboardingDetectReport,
+  type OnboardingEntitlementState,
+  type OnboardingEntitlementStatus,
+  type OnboardingErrorRecord,
+  type OnboardingEvent,
+  type OnboardingEventType,
+  type OnboardingIndexRecord,
+  type OnboardingMigrationReceipt,
+  type OnboardingOfferPreference,
+  type OnboardingPlan,
+  type OnboardingPlanDisposition,
+  type OnboardingPlanStep,
+  type OnboardingProjectRef,
+  type OnboardingProviderProbe,
+  type OnboardingRunRecord,
+  type OnboardingStageProgressCounter,
+  type OnboardingStageStatus,
+  type OnboardingState,
+  type OnboardingSyncChoice,
+  type OnboardingSyncChoiceState,
+  type OnboardingSyncVerificationReceipt,
+  type OnboardingTerminalState,
+  type OnboardingTraceEntry,
+  type OnboardingUpdateProbe,
+  type OnboardingVisualStageId,
+  type OnboardingVisualStageProgress,
+  onboardingAvenueSchema,
+  onboardingBackupReceiptSchema,
+  onboardingDetectReportSchema,
+  onboardingEntitlementStateSchema,
+  onboardingEntitlementStatusSchema,
+  onboardingErrorRecordSchema,
+  onboardingEventTypeSchema,
+  onboardingIndexRecordSchema,
+  onboardingMigrationReceiptSchema,
+  onboardingOfferPreferenceSchema,
+  onboardingPlanDispositionSchema,
+  onboardingPlanSchema,
+  onboardingPlanStepSchema,
+  onboardingProjectRefSchema,
+  onboardingProviderProbeSchema,
+  onboardingRunRecordSchema,
+  onboardingStageProgressCounterSchema,
+  onboardingStageStatusSchema,
+  onboardingStateSchema,
+  onboardingSyncChoiceSchema,
+  onboardingSyncChoiceStateSchema,
+  onboardingSyncVerificationReceiptSchema,
+  onboardingTraceEntrySchema,
+  onboardingUpdateProbeSchema,
+  onboardingVisualStageIdSchema,
+  onboardingVisualStageProgressSchema,
+} from './onboarding.js';
 // === Independent per-AC PR review (T14122) ===
 export type {
+  LinkedPr,
+  LinkedPrCiState,
+  LinkedPrVerdict,
   ReviewAnswer,
   ReviewAuthors,
+  ReviewCarry,
   ReviewDispatch,
   ReviewDispatchDecision,
   ReviewDispatchResult,
@@ -3383,12 +3652,33 @@ export type {
   ReviewJudgement,
   ReviewPacket,
   ReviewPacketCriterion,
+  ReviewRecord,
   ReviewRoute,
   ReviewRouteReason,
   ReviewRouting,
   ReviewShadowComparison,
   ReviewVerdict,
+  TaskPrLink,
 } from './review-verdict.js';
+// === Per-agent signing identities & signing broker (T15383) ===
+// Type-only re-export keeps the contracts barrel's runtime module count unchanged (gate 39);
+// runtime constants are imported from `@cleocode/contracts/signing-identity.js` (gate 40).
+export type {
+  ProcessNodeInfo,
+  ProvisionedSessionIdentity,
+  RegisterSessionIdentityInput,
+  SessionIdentityLookup,
+  SessionPublicIdentity,
+  SessionSignatureEnvelope,
+  SignatureAttributionFailureReason,
+  SignatureAttributionResult,
+  SigningAgentRole,
+  SigningBrokerErrorCode,
+  SigningBrokerRequest,
+  SigningBrokerResponse,
+  SigningMode,
+  SocketPeerCredentials,
+} from './signing-identity.js';
 // === Sync schema version, shared by the change journal and the cloud vault (T13034) ===
 export { SYNC_SCHEMA_VERSION } from './sync-schema.js';
 export { isStorableTaskId, isTaskId, TASK_ID_REGEX, type TaskId } from './task-id.js';

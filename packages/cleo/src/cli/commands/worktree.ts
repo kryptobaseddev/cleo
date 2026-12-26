@@ -8,9 +8,10 @@
  * isolation:worktree bridge (T9804 / Saga T9800).
  *
  * Commands:
- *   cleo worktree list [--status <category>] [--json] [--days <n>]
+ *   cleo worktree list [--status <category>] [--json] [--days <n>] [--bindings]
  *     — list every worktree attached to the current project with status
  *       classification. Includes adopted sentinel-index entries (T9804).
+ *       `--bindings`: path, branch and task only, no classification (T15084).
  *
  *   cleo worktree adopt <path> [--source <source>] [--task-id <id>] [--json]
  *     — register an externally-created worktree (e.g. Claude Code Agent
@@ -30,6 +31,12 @@
  *     — store each worktree's `temp/cleo-worker-report.txt` on its task
  *       (T14694); never deletes.
  *
+ *   cleo worktree publish [taskId] [--path <dir>] [--base <branch>] [--no-pr] [--dry-run]
+ *     — push the task branch and open its draft PR (T14775).
+ *
+ *   cleo worktree sweep-merged [--dry-run] [--lane <name>] [--no-remote]
+ *       Daily: rescue unsaved work, remove merged worktrees and branches (T14803).
+ *
  * Dispatch equivalents:
  *   query({ domain: 'worktree', operation: 'list', params: { statusFilter?, staleDays? } })
  *   mutate({ domain: 'worktree', operation: 'adopt', params: { worktreePath, source?, taskId?, actor? } })
@@ -45,9 +52,12 @@
 
 import readline from 'node:readline';
 import type { WorktreeInfo } from '@cleocode/contracts';
-import { getProjectRoot, listWorktrees } from '@cleocode/core/internal';
+// T15074: subpaths, never the `@cleocode/core/internal` barrel (the LLM stack).
+import { getProjectRoot } from '@cleocode/core/project-scope';
+import { listWorktrees } from '@cleocode/core/worktree/list';
 import { defineCommand, showUsage } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /** Recognised `--status` filter values. */
@@ -71,6 +81,7 @@ const VALID_STATUS_VALUES = ['active', 'redundant', 'keep', 'unknown'] as const;
  * cleo worktree list --status keep,unknown
  * cleo worktree list --json
  * cleo worktree list --days 14 --status redundant
+ * cleo worktree list --bindings --json
  * ```
  */
 const listCommand = defineCommand({
@@ -91,8 +102,22 @@ const listCommand = defineCommand({
       type: 'string',
       description: 'Staleness threshold in days for the isStale classifier (default: 7).',
     },
+    bindings: {
+      type: 'boolean',
+      description:
+        'Only path, branch and task of each worktree: no classification, no task store (T15084).',
+      default: false,
+    },
   },
   async run({ args }) {
+    if (args['bindings'] === true) {
+      const { emitWorktreeBindings } = await import('../lib/worktree-bindings.js');
+      await emitWorktreeBindings([
+        ...(args['status'] !== undefined ? ['--status'] : []),
+        ...(args['days'] !== undefined ? ['--days'] : []),
+      ]);
+      return;
+    }
     const statusFilter =
       typeof args['status'] === 'string' && args['status'].length > 0 ? args['status'] : undefined;
     const staleDaysRaw = typeof args['days'] === 'string' ? args['days'] : undefined;
@@ -483,6 +508,112 @@ const preserveReportsCommand = defineCommand({
   },
 });
 
+/**
+ * ` cleo worktree publish` — push the task branch and open its draft PR at
+ * the first commit. Fast-forward only, no prompt, gh's credential helper per
+ * command, a timeout, and a PR lookup before every create retry (T14775).
+ *
+ * @example
+ * ```sh
+ * cleo worktree publish            # inside the task worktree
+ * cleo worktree publish T1234 --path ../wt/T1234 --dry-run
+ * ```
+ *
+ * @task T14775
+ */
+const publishCommand = defineCommand({
+  meta: {
+    name: 'publish',
+    description:
+      'Push the task branch (never main, never force) and open a draft PR if none is open; reports unpushed commits.',
+  },
+  args: {
+    taskId: {
+      type: 'positional',
+      description: 'Task id (default: from the task/T#### branch)',
+      required: false,
+    },
+    path: { type: 'string', description: 'Task worktree (default: current directory)' },
+    base: { type: 'string', description: 'PR base branch (default: origin default branch)' },
+    title: { type: 'string', description: 'PR title' },
+    'no-pr': { type: 'boolean', description: 'Push only; open no PR', default: false },
+    'dry-run': {
+      type: 'boolean',
+      description: 'Report what would happen without pushing',
+      default: false,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'publish',
+      {
+        ...(typeof args.taskId === 'string' && args.taskId.length > 0
+          ? { taskId: args.taskId }
+          : {}),
+        ...(typeof args.path === 'string' && args.path.length > 0 ? { path: args.path } : {}),
+        ...(typeof args.base === 'string' && args.base.length > 0 ? { base: args.base } : {}),
+        ...(typeof args.title === 'string' && args.title.length > 0 ? { title: args.title } : {}),
+        noPr: negatedFlag(args, 'pr'),
+        dryRun: args['dry-run'] === true,
+      },
+      { command: 'worktree-publish', operation: 'worktree.publish' },
+    );
+  },
+});
+
+/**
+ * `cleo worktree sweep-merged` — the daily sweep (T14803): for every worktree
+ * whose task merged, rescue unsaved work to `rescue/<lane>/<task>`, then
+ * remove the worktree and delete the merged local branch. A failed rescue
+ * push keeps the worktree.
+ *
+ * @example
+ * ```sh
+ * cleo worktree sweep-merged --dry-run
+ * cleo worktree sweep-merged
+ * ```
+ *
+ * @task T14803
+ */
+const sweepMergedCommand = defineCommand({
+  meta: {
+    name: 'sweep-merged',
+    description:
+      'Rescue unsaved work to rescue/<lane>/<task>, then remove worktrees and local branches whose task merged. Run daily.',
+  },
+  args: {
+    'dry-run': {
+      type: 'boolean',
+      description: 'List what would be rescued and removed.',
+      default: false,
+    },
+    lane: {
+      type: 'string',
+      description: 'Lane name for rescue branches (default: project folder name).',
+    },
+    remote: {
+      type: 'boolean',
+      description: 'Also delete merged task branches on origin (--no-remote to skip).',
+      default: true,
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'mutate',
+      'worktree',
+      'sweepMerged',
+      {
+        dryRun: args['dry-run'] === true,
+        ...(negatedFlag(args, 'remote') ? { remote: false } : {}),
+        ...(typeof args.lane === 'string' && args.lane.length > 0 ? { lane: args.lane } : {}),
+      },
+      { command: 'worktree-sweep-merged', operation: 'worktree.sweepMerged' },
+    );
+  },
+});
+
 /** Recognised `--source` values for the adopt subcommand. */
 const VALID_ADOPT_SOURCES = ['claude-agent', 'manual', 'adopted'] as const;
 
@@ -601,6 +732,8 @@ export const worktreeCommand = defineCommand({
     destroy: destroyCommand,
     'force-unlock': forceUnlockCommand,
     'preserve-reports': preserveReportsCommand,
+    publish: publishCommand,
+    'sweep-merged': sweepMergedCommand,
   },
   // Early-return when a subcommand was matched; citty still invokes the
   // parent run() after the subcommand finishes which would otherwise

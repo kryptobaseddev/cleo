@@ -32,10 +32,16 @@ import {
   recordFieldLeaves,
 } from '../../field-leave.js';
 import { setSyncFlag } from '../../flags.js';
-import { type InboxSegment, inboxCounts, stagedTxns, stageTxns } from '../../inbox.js';
+import {
+  type InboxSegment,
+  inboxCounts,
+  stagedTxns,
+  stagedWindows,
+  stageTxns,
+} from '../../inbox.js';
 import { readRowMeta } from '../../row-meta.js';
 import { sealPending } from '../../sealer.js';
-import { applyStagedTxns } from '../applier.js';
+import { applyStagedTxns, WRITER_TURN_MS } from '../applier.js';
 import { syncSetChildKeys } from '../fk.js';
 import { ON_REMOTE_PARENT_DELETE } from '../parent-delete.js';
 
@@ -179,6 +185,100 @@ const statuses = (db: DatabaseSync) =>
       .prepare('SELECT seq, txn_idx, status FROM _sync_inbox ORDER BY seq, txn_idx')
       .all() as Array<{ seq: number; txn_idx: number; status: string }>
   ).map((r) => `${r.seq}.${r.txn_idx}:${r.status}`);
+
+describe('a bounded apply (T15192)', () => {
+  it('starts no page past its budget, leaves the rest staged, and the next apply finishes them', async () => {
+    const db = await store();
+    stage(
+      db,
+      segment(R1, [
+        txn('R1:1', [insert('b1', h(1))]),
+        txn('R1:2', [insert('b2', h(2))]),
+        txn('R1:3', [insert('b3', h(3))]),
+      ]),
+    );
+    let t = T0 + 60_000;
+    const r = applyStagedTxns(db, {
+      scope: 'project',
+      stream: STREAM,
+      replica: LOCAL,
+      now: () => (t += 1),
+      seal: () => seal(db),
+      pageOps: 1,
+      budgetMs: 0,
+    });
+    expect(r).toMatchObject({ applied: 1, deferred: 2 });
+    expect(statuses(db)).toEqual(['1.0:applied', '1.1:staged', '1.2:staged']);
+    expect(apply(db)).toMatchObject({ applied: 2, deferred: 0 });
+    expect(task(db, 'b3')?.title).toBe('title b3');
+  });
+
+  it('skips irrelevant inbox bodies but still finds escaped table names', async () => {
+    const db = await store();
+    stage(db, segment(R1, [txn('R1:1', [insert('task', h(1))])]));
+    expect(stagedWindows(db, STREAM, new Set(['accounts']))).toHaveLength(0);
+    const tables = new Set(['tasks_tasks']);
+    expect(stagedWindows(db, STREAM, tables)[0]?.read()).toHaveLength(1);
+    db.prepare('UPDATE _sync_inbox SET txn_json = replace(txn_json, ?, ?)').run(
+      'tasks_tasks',
+      'tasks_\\u0074asks',
+    );
+    expect(stagedWindows(db, STREAM, tables)[0]?.read()[0]?.txn.ops[0]?.t).toBe('tasks_tasks');
+  });
+
+  it('passes a full window of pending writes and keeps their holds across windows', async () => {
+    const db = await store();
+    const pending = Array.from({ length: 256 }, (_, i) =>
+      txn(`R1:${i + 1}`, [
+        insert('held', h(i + 1)),
+        update('missing', h(i + 1), { title: 'waiting' }),
+      ]),
+    );
+    stage(db, segment(R1, pending));
+    stage(
+      db,
+      segment(R1, [
+        txn('R1:257', [insert('held', h(257))]),
+        txn('R1:258', [insert('independent', h(258))]),
+      ]),
+    );
+    expect(apply(db)).toMatchObject({ applied: 1, pending: 257, deferred: 0 });
+    expect(task(db, 'independent')?.title).toBe('title independent');
+  });
+
+  it('gives writers a turn once frames held the lock 100 ms in all, short frames included', async () => {
+    const run = async (tick: number) => {
+      const db = await store();
+      const ids = Array.from({ length: 12 }, (_, i) => `w${i + 1}`);
+      stage(
+        db,
+        segment(
+          R1,
+          ids.map((id, i) => txn(`R1:${i + 1}`, [insert(id, h(i + 1))])),
+        ),
+      );
+      const turns: number[] = [];
+      let t = T0 + 60_000;
+      const r = applyStagedTxns(db, {
+        scope: 'project',
+        stream: STREAM,
+        replica: LOCAL,
+        now: () => (t += tick),
+        seal: () => seal(db),
+        pageOps: 1,
+        writerTurn: (ms) => turns.push(ms),
+      });
+      expect(r).toMatchObject({ applied: 12, deferred: 0 });
+      return turns;
+    };
+    // No time passes: no frame holds the lock, so no turn.
+    expect(await run(0)).toEqual([]);
+    // Each frame is far below 100 ms, but together they pass it: writers get turns.
+    const turns = await run(5);
+    expect(turns.length).toBeGreaterThan(0);
+    expect(turns.every((ms) => ms === WRITER_TURN_MS)).toBe(true);
+  });
+});
 
 describe('applyStagedTxns: insert, update, delete (§3.2)', () => {
   it('applies each, sets row meta from the stream, and the sealer echoes nothing', async () => {

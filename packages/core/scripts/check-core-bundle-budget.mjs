@@ -50,8 +50,8 @@ const DIST_DIR = join(PKG_ROOT, 'dist');
 // ---------------------------------------------------------------------------
 
 /**
- * Uncompressed `dist/` tree budget, in MB. The published tarball is gzipped and
- * strips inlined sourcemap content, so the packed size is far below this; this
+ * Uncompressed `dist/` tree budget, in MB. The published tarball is gzipped, so
+ * the packed size is far below this; this
  * generous ceiling catches a runaway-bundle regression (e.g. a heavy npm dep
  * accidentally inlined) without false-failing on normal growth.
  *
@@ -120,8 +120,31 @@ const DIST_DIR = join(PKG_ROOT, 'dist');
  * in the monorepo tsserver follows the project references to the sources.
  * They were about 2.8 MB of the tree (2.80 MB of a 45.87 MB local dist), so
  * the tree should measure about 43.3 MB, under this restored 46 MB cap.
+ *
+ * Raised 46 MB -> 47 MB (T14910, 2026-12-14). Main went red at 82413f270: 46.02 MB
+ * against the cap (45.97 MB, 5136 files at the last green main, 5141a67dc). The three
+ * checks above were re-run before raising:
+ *   - No runaway dep and no dev-only asset: the growth is #3140 (T14885), which adds
+ *     the generated UTS #39 confusables table (tasks/confusables.generated.js, 55 KB,
+ *     one data string; its map is 345 bytes) and the review-verdict.js logic that reads
+ *     it: 3 new files, about 50 KB. The test fixture is not emitted (0 test files in dist).
+ *   - No undeclared bare @cleocode/* import (the gate's Pass B still reports none).
+ *   - Packed size is enforced separately at tag time by check-core-tarball-size.mjs (not re-measured here).
+ * The tree is 22.5 MB .js, 13.8 MB .js.map and 11.9 MB .d.ts. The next real shrink is
+ * the .js.map files: they point at ../src/*.ts, which the package files list does not
+ * ship, so they resolve nothing for an npm consumer (the same reason T14339 dropped the
+ * declaration maps). That changes stack traces in the monorepo, so it is a separate task.
+ *
+ * Lowered 47 MB -> 41 MB (T15004, owner decision D11269: shrink, never raise). Core no
+ * longer emits .js.map files: esbuild `sourcemap: false` in build.mjs (Waves 5 and 7.5)
+ * and `sourceMap: false` in packages/core/tsconfig.json (the Wave 7 `tsc -b` re-emit).
+ * They pointed at ../src/*.ts, which the published `files` list does not ship, and no
+ * consumer read them: nothing runs core with `--enable-source-maps`, vitest runs the
+ * sources, and no script or test opens a core .js.map. Main measured 46.90 MB (5211
+ * files) at df36ca4a3 before the change, about 14 MB of it .js.map, so the tree
+ * should measure about 33 MB; the usual 8 MB of headroom is kept.
  */
-export const MAX_CORE_DIST_MB = 46;
+export const MAX_CORE_DIST_MB = 41;
 
 /** The uncompressed dist budget expressed in bytes. */
 export const MAX_CORE_DIST_BYTES = MAX_CORE_DIST_MB * 1024 * 1024;

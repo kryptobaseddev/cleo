@@ -8,13 +8,111 @@
  */
 
 import type { ProblemDetails } from '@cleocode/contracts';
-import { ExitCode, getExitCodeName, isRecoverableCode } from '@cleocode/contracts/exit-codes.js';
+import {
+  DEFAULT_FIX_BY_CODE_NAME,
+  type ErrorRecovery,
+  type ErrorRecoveryInput,
+  ExitCode,
+  getExitCodeName,
+  isRecoverableCode,
+  NON_RETRYABLE_CODE_NAME_PREFIXES,
+  RETRYABLE_BY_CODE_NAME,
+  RETRYABLE_EXIT_CODES,
+} from '@cleocode/contracts/exit-codes.js';
+import type { DispatchResponse } from '@cleocode/contracts/gateway';
 import type { LAFSError, LAFSErrorCategory } from '@cleocode/lafs';
 import { getErrorDefinition } from './error-catalog.js';
 
 // Re-export ProblemDetails from contracts so existing importers from
 // '@cleocode/core' keep resolving without change (T1685 W1 migration).
 export type { ProblemDetails } from '@cleocode/contracts';
+
+// ---------------------------------------------------------------------------
+// Error recovery (T14867): the one resolver every error surface calls (CLI
+// envelope, human text, Dispatcher, MCP, CleoError), so the same error says
+// the same thing everywhere. It lives in this module, not its own file,
+// because every CLI path already loads it (gate 39 module budgets).
+// ---------------------------------------------------------------------------
+/** The code name an input names, from `codeName` or a string `code`. */
+function codeNameOf(input: ErrorRecoveryInput): string | undefined {
+  if (input.codeName) return input.codeName;
+  return typeof input.code === 'string' && input.code.length > 0 ? input.code : undefined;
+}
+
+/** The numeric exit code an input names, from `exitCode` or a numeric `code`. */
+function exitCodeOf(input: ErrorRecoveryInput): number | undefined {
+  if (typeof input.exitCode === 'number') return input.exitCode;
+  return typeof input.code === 'number' ? input.code : undefined;
+}
+
+/** Retryability from the code-name table, or `undefined` when it has no entry. */
+function retryableByName(name: string | undefined): boolean | undefined {
+  if (name === undefined) return undefined;
+  const entry = RETRYABLE_BY_CODE_NAME[name];
+  if (entry !== undefined) return entry;
+  return NON_RETRYABLE_CODE_NAME_PREFIXES.some((prefix) => name.startsWith(prefix))
+    ? false
+    : undefined;
+}
+
+/**
+ * Resolve whether retrying the same command can work and the exact next
+ * command for one error.
+ *
+ * An explicit `retryable` wins; then the code-name table; then the exit-code
+ * class; otherwise `false`. The fix is the error's own fix (trimmed) or, when
+ * it carries none, the runnable default for its code name, else `null`.
+ *
+ * @param input - What is known about the error.
+ * @returns The recovery block to stamp on the error output.
+ *
+ * @example
+ * ```ts
+ * resolveErrorRecovery({ codeName: 'E_STORE_IN_USE', exitCode: 7 });
+ * // → { retryable: true, fix: null }
+ * resolveErrorRecovery({ codeName: 'E_NEXUS_INDEX_STALE' });
+ * // → { retryable: false, fix: 'cleo nexus analyze' }
+ * ```
+ *
+ * @task T14867
+ */
+export function resolveErrorRecovery(input: ErrorRecoveryInput): ErrorRecovery {
+  const name = codeNameOf(input);
+  const exitCode = exitCodeOf(input);
+  const retryable =
+    typeof input.retryable === 'boolean'
+      ? input.retryable
+      : (retryableByName(name) ??
+        (exitCode !== undefined ? RETRYABLE_EXIT_CODES.has(exitCode) : false));
+  const given = typeof input.fix === 'string' ? input.fix.trim() : '';
+  const fallback = name !== undefined ? DEFAULT_FIX_BY_CODE_NAME[name] : undefined;
+  return { retryable, fix: given.length > 0 ? given : (fallback ?? null) };
+}
+
+/**
+ * Stamp `error.retryable` and `error.fix` (`null` when none is known) on a
+ * failed dispatch response (MCP / HTTP / cleo-rpc / CLI all read it), resolved
+ * by {@link resolveErrorRecovery}; a successful
+ * response is returned unchanged. Idempotent: an explicit `retryable` or `fix`
+ * already on the error wins.
+ *
+ * @param response - A dispatch response.
+ * @returns The same response, its error carrying the recovery block.
+ *
+ * @task T14867
+ */
+export function withErrorRecovery(response: DispatchResponse): DispatchResponse {
+  if (response.success || !response.error) return response;
+  const error = response.error;
+  const recovery = resolveErrorRecovery({
+    code: error.code,
+    exitCode: error.exitCode,
+    retryable: error.retryable,
+    fix: error.fix,
+  });
+  response.error = { ...error, retryable: recovery.retryable, fix: recovery.fix };
+  return response;
+}
 
 /**
  * Map numeric exit codes to LAFS error category.
@@ -140,7 +238,8 @@ export class CleoError extends Error {
       code: exitCodeToLafsCode(this.code),
       message: this.message,
       category: exitCodeToCategory(this.code),
-      retryable: isRecoverableCode(this.code),
+      // T14867: the same verdict every other error surface carries.
+      retryable: this.recovery().retryable,
       retryAfterMs: null,
       details: {
         exitCode: this.code,
@@ -177,15 +276,28 @@ export class CleoError extends Error {
     };
   }
 
-  /** Structured JSON representation for LAFS output (backward compatible). */
+  /**
+   * Whether retrying the same command can work and the exact next command,
+   * resolved by the shared recovery table (T14867).
+   */
+  recovery(): { retryable: boolean; fix: string | null } {
+    return resolveErrorRecovery({ codeName: this.codeName, exitCode: this.code, fix: this.fix });
+  }
+
+  /**
+   * Structured JSON representation for LAFS output (backward compatible).
+   * Always carries `retryable` and `fix` (`null` when none, T14867).
+   */
   toJSON(): Record<string, unknown> {
+    const recovery = this.recovery();
     return {
       success: false,
       error: {
         code: this.code,
         name: getExitCodeName(this.code),
         message: this.message,
-        ...(this.fix && { fix: this.fix }),
+        retryable: recovery.retryable,
+        fix: recovery.fix,
         ...(this.alternatives && { alternatives: this.alternatives }),
         ...(this.details && { details: this.details }),
       },

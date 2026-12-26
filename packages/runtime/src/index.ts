@@ -14,7 +14,7 @@ const { resolveTransport } = conduit;
 
 import type { AgentPollerConfig } from './services/agent-poller.js';
 import { AgentPoller } from './services/agent-poller.js';
-import { HeartbeatService } from './services/heartbeat.js';
+import type { HeartbeatService } from './services/heartbeat.js';
 import { KeyRotationService } from './services/key-rotation.js';
 import { SseConnectionService } from './services/sse-connection.js';
 
@@ -42,7 +42,7 @@ export interface RuntimeConfig {
   groupConversationIds?: string[];
   /** Max messages per group conversation poll. Default: 15. */
   groupPollLimit?: number;
-  /** Heartbeat interval in milliseconds. Default: 30000. Set to 0 to disable. */
+  /** @deprecated Ignored: the Conduit heartbeat was retired; presence is an AgentMBX identity lease. */
   heartbeatIntervalMs?: number;
   /** Max key age in milliseconds before rotation. Default: 30 days. Set to 0 to disable. */
   maxKeyAgeMs?: number;
@@ -61,7 +61,7 @@ export interface RuntimeConfig {
 export interface RuntimeHandle {
   /** The AgentPoller instance. */
   poller: AgentPoller;
-  /** The HeartbeatService instance (null if disabled or the base URL is a retired SignalDock host). */
+  /** Always null: the Conduit heartbeat was retired. Kept so the handle shape is unchanged. */
   heartbeat: HeartbeatService | null;
   /** The KeyRotationService instance (null if disabled or the base URL is a retired SignalDock host). */
   keyRotation: KeyRotationService | null;
@@ -124,17 +124,9 @@ export async function createRuntime(
   // rotate keys with, so neither cloud service starts (T13169).
   const cloudRetired = conduit.isRetiredCloudUrl(credential.apiBaseUrl);
 
-  // Heartbeat service (disabled when intervalMs is 0)
-  let heartbeat: HeartbeatService | null = null;
-  if (config?.heartbeatIntervalMs !== 0 && !cloudRetired) {
-    heartbeat = new HeartbeatService({
-      agentId: credential.agentId,
-      apiKey: credential.apiKey,
-      apiBaseUrl: credential.apiBaseUrl,
-      intervalMs: config?.heartbeatIntervalMs,
-    });
-    heartbeat.start();
-  }
+  // The Conduit heartbeat is retired (presence is an AgentMBX identity lease), so no
+  // heartbeat service starts and heartbeatIntervalMs is ignored.
+  const heartbeat: HeartbeatService | null = null;
 
   // Key rotation service (disabled when maxKeyAgeMs is 0)
   let keyRotation: KeyRotationService | null = null;
@@ -171,7 +163,6 @@ export async function createRuntime(
     agentId: credential.agentId,
     stop: () => {
       poller.stop();
-      heartbeat?.stop();
       keyRotation?.stop();
       void sseConnection?.stop();
       void transport.disconnect();

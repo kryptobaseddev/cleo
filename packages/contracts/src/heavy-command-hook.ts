@@ -179,9 +179,11 @@ export type HeavyHookDeliveryStatus =
   | 'failed';
 
 /** One provider's result from syncing the hook into a project. */
-export interface HeavyHookDeliveryOutcome {
+export interface HeavyHookDeliveryOutcome<
+  Provider extends HeavyCommandHookProvider | 'antigravity' = HeavyCommandHookProvider,
+> {
   /** The harness. */
-  readonly provider: HeavyCommandHookProvider;
+  readonly provider: Provider;
   /** What the sync did. */
   readonly status: HeavyHookDeliveryStatus;
   /** The config file (or plugin file) the hook lives in, absolute. */
@@ -264,6 +266,45 @@ export interface HeavyHookCliProbe {
   readonly remedy?: string;
 }
 
+/**
+ * One project `.codex/hooks.json` still holding CLEO's Codex hooks from before
+ * they moved to the user-global `$CODEX_HOME/hooks.json` (T14999), and what
+ * the migration does to it.
+ */
+export interface CodexProjectHookMigration {
+  /** The file, absolute (the project's, or a linked worktree's). */
+  readonly path: string;
+  /** How many of CLEO's hook objects it holds. */
+  readonly entries: number;
+  /**
+   * - `delete-file` — it holds nothing but CLEO's hooks, so CLEO created it: deleted.
+   * - `remove-entries` — only CLEO's hook objects go; the user's entries stay.
+   * - `keep-tracked` — git tracks it (the team's file): left for a team change.
+   * - `keep-user-order` — a CLEO hook sits before a user hook; removing it
+   *   would move the user's hook, and Codex keys trust by
+   *   `<path>:<event>:<group>:<handler>`, so it is left for the user to remove.
+   */
+  readonly action: 'delete-file' | 'remove-entries' | 'keep-tracked' | 'keep-user-order';
+}
+
+/**
+ * What CLEO would write to the user-global Codex `$CODEX_HOME/hooks.json`
+ * (T14999), as `cleo doctor heavy-command-hook --dry-run` lists it.
+ */
+export interface CodexGlobalHookPlan {
+  /** The file, absolute. */
+  readonly path: string;
+  /**
+   * - `install` — CLEO's hooks are appended after the user's.
+   * - `update` — a stale CLEO hook is replaced in place, or a trailing duplicate removed.
+   * - `unchanged` — nothing to write.
+   * - `blocked` / `unreadable` — the path is not a directory, or the file is not valid JSON.
+   */
+  readonly action: 'install' | 'update' | 'unchanged' | 'blocked' | 'unreadable';
+  /** CLEO hook objects left in place because a user hook follows them. */
+  readonly held: number;
+}
+
 /** Options for the project-level delivery functions (all injectable for tests). */
 export interface HeavyHookDeliveryOptions {
   /** Environment for provider detection (`PATH`, `HOME`, `CODEX_HOME`, …). Default `process.env`. */
@@ -276,6 +317,15 @@ export interface HeavyHookDeliveryOptions {
    * to skip their git spawns (`cleo doctor` keeps them).
    */
   readonly gitChecks?: boolean;
+  /**
+   * Delivery only: write the user-global Codex `$CODEX_HOME/hooks.json`
+   * (T14999). Only an explicit owner command passes `true`
+   * (`cleo doctor heavy-command-hook --fix`); `cleo init` and `cleo upgrade`
+   * never write user-global files (T13409), so without it Codex gets
+   * `needs-consent` until the global hooks are installed, and its project files
+   * stay in place. Default `false`.
+   */
+  readonly userGlobal?: boolean;
 }
 
 /**
@@ -317,4 +367,27 @@ export interface HeavyHookDeliveryApi {
     projectDir: string,
     provider: 'claude-code' | 'codex',
   ) => Promise<HeavyHookDeliveryOutcome>;
+  /** Install the Stop hook in a project-only KIMI_CODE_HOME. Older adapters target global Kimi config. */
+  readonly syncProjectKimiStop?: (projectDir: string) => HeavyHookDeliveryOutcome;
+  /** Install a flat Stop handler in the project's .agents/hooks.json. */
+  readonly syncProjectAntigravityStop?: (
+    projectDir: string,
+  ) => Promise<HeavyHookDeliveryOutcome<'antigravity'>>;
+  /**
+   * Read-only: the project `.codex/hooks.json` files (the project and its
+   * linked worktrees) that still hold CLEO's Codex hooks, and what the
+   * migration to the user-global file does to each (T14999). Optional: an
+   * older adapters build lacks it. Never throws.
+   */
+  readonly planCodexProjectHookMigration?: (
+    projectDir: string,
+  ) => readonly CodexProjectHookMigration[];
+  /**
+   * Read-only: what `cleo doctor heavy-command-hook --fix` would write to the
+   * user-global Codex `$CODEX_HOME/hooks.json` (T14999). Optional: an older
+   * adapters build lacks it. Never throws.
+   */
+  readonly planCodexGlobalHooks?: (
+    env?: Readonly<Record<string, string | undefined>>,
+  ) => Promise<CodexGlobalHookPlan>;
 }

@@ -67,6 +67,13 @@ export interface OperationDef {
   tier: Tier;
   /** Whether the operation is safe to retry. */
   idempotent: boolean;
+  /**
+   * The handler itself honours an `idempotencyKey` param (T14871), persisting
+   * it with the write, so the dispatch idempotency middleware passes the key
+   * through instead of refusing it with `E_IDEMPOTENCY_UNSUPPORTED`. Only
+   * meaningful when {@link OperationDef.idempotent} is false.
+   */
+  handlesIdempotencyKey?: boolean;
   /** Whether this operation requires an active session. */
   sessionRequired: boolean;
   /** List of parameter keys that MUST be present in the request. */
@@ -94,6 +101,21 @@ export interface OperationDef {
    * @task T11448
    */
   mcpExposed?: boolean;
+
+  /**
+   * Whether an MCP caller must present an arg-bound confirm ticket before this
+   * operation runs (approval-gated "A" tools, e.g. `tasks.delete`).
+   *
+   * Only meaningful with {@link OperationDef.mcpExposed}. Stdio MCP neither
+   * lists nor executes these ops. The remote `cleo-rpc` handler refuses the call
+   * unless the caller carries a signed confirm ticket bound to the op, the
+   * args hash, caller, org, project and expiry (consumed once), on top of
+   * `cleo:write` and an owner-certified caller or mutation grant.
+   * Absent / `false` means no confirm ticket is needed.
+   *
+   * @see Unified MCP Hub architecture v1.3, section 5.1 and rule R5
+   */
+  mcpApprovalRequired?: boolean;
 
   /**
    * Whether this operation is a **streaming** operation served over the gateway

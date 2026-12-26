@@ -133,3 +133,22 @@ export function takePidLock(lockPath: string, options: PidLockOptions = {}): num
 export function releasePidLock(lockPath: string, pid: number = process.pid): void {
   if (readPid(lockPath) === pid) rmSync(lockPath, { force: true });
 }
+
+/**
+ * The live holder of a pid lock, without taking it (T14868).
+ *
+ * @param lockPath - The lock file.
+ * @param options - Liveness seam.
+ * @returns The holder's pid, or `null` when the lock is free or its holder is dead.
+ * @example
+ * ```ts
+ * if (pidLockHolder(lockPath) === null) startWork();
+ * ```
+ */
+export function pidLockHolder(
+  lockPath: string,
+  options: Pick<PidLockOptions, 'isAlive'> = {},
+): number | null {
+  const holder = readPid(lockPath);
+  return holder !== null && (options.isAlive ?? probeAlive)(holder) ? holder : null;
+}

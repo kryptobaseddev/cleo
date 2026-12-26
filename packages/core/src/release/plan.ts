@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import type {
   ChangesetEntry,
+  CheckResult,
   EngineResult,
   EvidenceAtom,
   ReleaseGate,
@@ -223,6 +224,15 @@ export interface ReleasePlanResult {
    * @task T12359
    */
   taskGates: ReleasePlanTaskGateState[];
+  /**
+   * Deployed environments compared to `origin/main` (T14877 AC1): the same
+   * `deploy_drift` check `cleo doctor` reports, so the release/deploy surface
+   * shows each recorded deployed SHA, how many commits behind main it is, and
+   * the deploy command. Unknown is reported as `unknown`, never as current.
+   *
+   * @task T14877
+   */
+  deployDrift: CheckResult;
   /** Non-fatal preflight warnings (e.g. unresolved tools). */
   preflightWarnings: string[];
   /** Per-gate verification status summary. */
@@ -2176,6 +2186,8 @@ export async function releasePlan(
     requiredGates: gatePolicy.requiredGates,
     taskGates,
     preflightWarnings: preflightSummary.preflightWarnings ?? [],
+    // T14877 AC1: read-only; never fetches, never fails the plan.
+    deployDrift: await deployDriftForPlan(projectRoot),
     gateSummary,
     changesetEntryCount: aggregated.entryCount,
     changelogWritten,
@@ -2215,3 +2227,23 @@ export const __test__ = {
   writePlanFile,
 };
 // T11011: migrated
+
+/**
+ * The `deploy_drift` check for `cleo release plan` (T14877 AC1). Loaded lazily
+ * and never throws: a failure to assess is reported as `unknown`.
+ */
+async function deployDriftForPlan(projectRoot: string): Promise<CheckResult> {
+  try {
+    const { checkDeployDrift } = await import('./deploy-drift.js');
+    return checkDeployDrift(projectRoot);
+  } catch (err) {
+    return {
+      id: 'deploy_drift',
+      category: 'release',
+      status: 'warning',
+      message: `deployed SHAs unknown: ${err instanceof Error ? err.message : String(err)}`,
+      details: { environments: [] },
+      fix: 'cleo doctor',
+    };
+  }
+}

@@ -11,7 +11,8 @@
  */
 
 /**
- * Legacy tasks whose id a live task with a different creation instant holds.
+ * Legacy tasks whose id a live task with a different creation instant holds,
+ * other than older copies of that live task.
  * Run on the live store with the legacy file attached as `legacy`.
  *
  * Columns:
@@ -34,7 +35,16 @@
  * hand-edited receipt cannot aim a legacy id at an unrelated same-instant
  * task of another type), and its id leaves the candidate pool.
  *
- * A different title alone is the same task edited since the cutover.
+ * A different title alone is the same task edited since the cutover. The
+ * same title with a legacy creation time AT OR AFTER the live one is an older
+ * copy of the live task (T15013), when both creation times parse (otherwise
+ * the row stays `undecided`, reported and never copied): a copy is never
+ * older than its original,
+ * while a reused id belongs to a live task created after the legacy one, so
+ * a generic title shared by a reused id stays a collision. Live wins for the
+ * copy, which is never recovered under a new id. On 2026-12-17 a bare-strands
+ * run recovered 117 such copies of cleocode's own tasks (bulk re-stamped
+ * later than their live rows) as new tasks.
  */
 export const TASK_ID_COLLISIONS_SQL = taskIdCollisionsSql('legacy.tasks');
 
@@ -60,7 +70,11 @@ export function taskIdCollisionsSql(legacyTasks: string): string {
                 THEN 'undecided' ELSE 'collision' END AS decision
       FROM ${legacyTasks} s
       JOIN main.tasks_tasks t ON t.id = s.id
-     WHERE CASE WHEN julianday(s.created_at) IS NULL OR julianday(t.created_at) IS NULL
+     WHERE NOT (t.title IS s.title
+                AND julianday(s.created_at) IS NOT NULL
+                AND julianday(t.created_at) IS NOT NULL
+                AND julianday(s.created_at) >= julianday(t.created_at))
+       AND CASE WHEN julianday(s.created_at) IS NULL OR julianday(t.created_at) IS NULL
                 THEN t.created_at IS NOT s.created_at
                 ELSE julianday(t.created_at) <> julianday(s.created_at) END
   ),

@@ -3,10 +3,11 @@
  *
  * Wraps all memory writes with three ordered checks:
  *   A. Content-hash deduplication (always runs — fast, no embedding needed)
+ *   C. Confidence threshold enforcement (before similarity outcomes)
  *   B. Similarity candidate discovery (runs when embedding is available; skipped for trusted sources)
- *   C. Confidence threshold enforcement (always runs)
  *
- * Trusted sources (manual, owner) bypass Check B but still run A and C.
+ * Explicit comparison trust bypasses Check B but still runs A and C.
+ * Capture source labels alone never grant trust or stored owner verification.
  *
  * Design goals:
  * - Failed required checks reject storage rather than authorize unverified writes
@@ -51,7 +52,7 @@ export interface MemoryCandidate {
   tier: BrainMemoryTier;
   /**
    * Confidence 0.0–1.0.
-   * Below MINIMUM_CONFIDENCE (0.40) sends entry to pending queue.
+   * Below MINIMUM_CONFIDENCE (0.40) returns pending without persisting an entry.
    */
   confidence: number;
   /** Source pipeline that produced this candidate. */
@@ -60,12 +61,14 @@ export interface MemoryCandidate {
   sourceSessionId?: string;
   /**
    * Source reliability level for the memory entry.
-   * Manual/owner sources skip similarity check (trusted bypass).
+   * Owner/task-outcome confidence retains the comparison bypass unless trusted is false.
+   * This does not establish stored owner verification.
    */
   sourceConfidence?: BrainSourceConfidence;
   /**
-   * When true, skip Checks A-B (similarity/contradiction) — only Check C applies.
-   * Automatically set for 'manual' source and 'owner'/'task-outcome' sourceConfidence.
+   * When true, skip Check B (similarity/contradiction); A0, A and C still apply.
+   * When false, run normal comparison even for owner/task-outcome sourceConfidence.
+   * The capture source label does not set this flag.
    */
   trusted?: boolean;
   /**
@@ -291,12 +294,11 @@ async function hashDedupCheck(
  * Determine whether the candidate is from a trusted source that bypasses
  * the similarity/contradiction checks (Checks B).
  *
- * Trusted: explicit candidate.trusted flag, source='manual', or
- * sourceConfidence='owner' or 'task-outcome'.
+ * Explicit false wins over the supported owner/task-outcome comparison bypass.
  */
 function isTrustedSource(candidate: MemoryCandidate): boolean {
+  if (candidate.trusted === false) return false;
   if (candidate.trusted === true) return true;
-  if (candidate.source === 'manual') return true;
   if (candidate.sourceConfidence === 'owner' || candidate.sourceConfidence === 'task-outcome') {
     return true;
   }
@@ -332,8 +334,8 @@ export async function checkHashDedup(
  * Checks (in order):
  *   A0. Title-prefix blocklist (T993) — rejects known-noise titles before any DB work
  *   A. Content-hash deduplication (required; unavailable reads reject verification)
+ *   C. Confidence threshold >= 0.40 (before similarity outcomes)
  *   B. Similarity and contradiction candidates (skipped for trusted sources)
- *   C. Confidence threshold >= 0.40 (always)
  *
  * The gate NEVER stores the entry itself — it only decides whether the caller
  * should store, merge into an existing entry, queue as pending, or reject.
@@ -398,6 +400,17 @@ export async function verifyCandidate(
       }
 
       // -----------------------------------------------------------------------
+      // Check C: Confidence threshold, before any similarity result can admit a new entry.
+      // -----------------------------------------------------------------------
+      if (candidate.confidence < MINIMUM_CONFIDENCE) {
+        return {
+          action: 'pending',
+          id: null,
+          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}`,
+        };
+      }
+
+      // -----------------------------------------------------------------------
       // Check B: Cosine similarity + contradiction (skip for trusted sources)
       // -----------------------------------------------------------------------
       const trusted = isTrustedSource(candidate);
@@ -446,17 +459,6 @@ export async function verifyCandidate(
           scope.execution?.assertActive();
           // Embedding/similarity check failed — degrade to hash-only (already passed above)
         }
-      }
-
-      // -----------------------------------------------------------------------
-      // Check C: Confidence threshold
-      // -----------------------------------------------------------------------
-      if (candidate.confidence < MINIMUM_CONFIDENCE) {
-        return {
-          action: 'pending',
-          id: null,
-          reason: `confidence ${candidate.confidence.toFixed(2)} below minimum ${MINIMUM_CONFIDENCE}`,
-        };
       }
 
       // All checks passed — caller may store only within the original lifetime.
@@ -515,12 +517,21 @@ export async function verifyBatch(
  *
  * @param projectRoot - Project root for brain.db access
  * @param candidate - Verified candidate to store
- * @returns ID of the newly created entry
+ * @returns ID of the new entry or the actual normalized duplicate
  */
 export async function storeVerifiedCandidate(
   projectRoot: string,
   candidate: MemoryCandidate,
 ): Promise<string> {
+  return (await writeVerifiedCandidate(projectRoot, candidate)).id;
+}
+
+// Keep the public ID-only contract. Legacy entries can lack a hash, so the
+// typed writer can still find a normalized duplicate after gate admission.
+async function writeVerifiedCandidate(
+  projectRoot: string,
+  candidate: MemoryCandidate,
+): Promise<{ id: string; stored: boolean; gateReason?: string }> {
   const title = candidate.title ?? candidate.text.slice(0, 120);
 
   switch (candidate.memoryType) {
@@ -534,7 +545,7 @@ export async function storeVerifiedCandidate(
         actionable: candidate.source === 'task-completion',
         _skipGate: true,
       });
-      return row.id;
+      return row;
     }
 
     case 'episodic': {
@@ -547,7 +558,7 @@ export async function storeVerifiedCandidate(
         sourceType: candidate.source === 'manual' ? 'manual' : 'agent',
         _skipGate: true,
       });
-      return result.id;
+      return { id: result.id, stored: true };
     }
 
     case 'procedural': {
@@ -559,7 +570,7 @@ export async function storeVerifiedCandidate(
         context: title,
         _skipGate: true,
       });
-      return row.id;
+      return row;
     }
 
     default: {
@@ -573,7 +584,7 @@ export async function storeVerifiedCandidate(
         sourceType: candidate.source === 'manual' ? 'manual' : 'agent',
         _skipGate: true,
       });
-      return result.id;
+      return { id: result.id, stored: true };
     }
   }
 }
@@ -581,8 +592,8 @@ export async function storeVerifiedCandidate(
 /**
  * Full gate-and-store pipeline for a single candidate.
  *
- * Runs verifyCandidate then calls storeVerifiedCandidate when action='stored'.
- * For 'merged', increments the existing entry's citation_count (already done inside verifyCandidate).
+ * Runs verifyCandidate then checks the final storage outcome when action='stored'.
+ * Exact hash matches record a citation in verifyCandidate. Normalized matches use the typed writer.
  * For 'pending' and 'rejected', returns the GateResult with no storage.
  *
  * Similarity findings remain review candidates and never create supersession edges.
@@ -611,9 +622,11 @@ export async function verifyAndStore(
 
     try {
       scope.execution?.assertActive();
-      const newId = await storeVerifiedCandidate(scope.worktreeRoot, candidate);
-
-      return { ...gateResult, id: newId };
+      const row = await writeVerifiedCandidate(scope.worktreeRoot, candidate);
+      if (!row.stored) {
+        return { action: 'merged', id: row.id, reason: row.gateReason ?? 'normalized-duplicate' };
+      }
+      return { ...gateResult, id: row.id };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return {

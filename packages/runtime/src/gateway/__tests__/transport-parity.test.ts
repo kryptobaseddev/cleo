@@ -522,15 +522,25 @@ describe('R3-T9 cross-transport parity — golden fixtures × {CLI, MCP, RPC, HT
 // ---------------------------------------------------------------------------
 
 describe('R3-T9 MCP subset coverage', () => {
-  it('exactly the sentient fixtures are mcpExposed (matches the live tool surface)', () => {
+  it('exactly the sentient + Phase 1.6 tasks fixtures are mcpExposed (matches the live tool surface)', () => {
     const exposedKeys = new Set(exposedOperations().map((op) => `${op.domain}:${op.operation}`));
     const fixtureExposed = GOLDEN_FIXTURES.filter((f) =>
       exposedKeys.has(`${f.domain}:${f.operation}`),
     ).map((f) => f.id);
-    // The three sentient fixtures (status, propose.list, propose.enable) are the
-    // mcpExposed subset; the rest (tasks/session/memory) are default-deny.
+    // The three sentient fixtures (status, propose.list, propose.enable) plus the
+    // Phase 1.6 tasks reads (find, list, show) are the mcpExposed subset; the rest
+    // (other tasks ops, session writes) are default-deny; T14879 also exposes session.status.
     expect(fixtureExposed.sort()).toEqual(
-      ['sentient.propose.enable', 'sentient.propose.list', 'sentient.status'].sort(),
+      [
+        'sentient.propose.enable',
+        'sentient.propose.list',
+        'sentient.status',
+        'session.status',
+        'tasks.find',
+        'tasks.list',
+        'tasks.show',
+        'tasks.show.not-found',
+      ].sort(),
     );
   });
 });

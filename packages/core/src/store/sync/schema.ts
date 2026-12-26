@@ -22,6 +22,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
+import { schemaObjectExists } from '../sqlite-native.js';
 
 /** The migrations sub-directory that holds the sync schema. */
 export const SYNC_SCHEMA_SET = 'sync-journal';
@@ -70,10 +71,7 @@ const sha256 = (text: string): string => createHash('sha256').update(text).diges
 
 /** Whether a table exists in the `main` schema. Read-only. */
 export function hasTable(db: DatabaseSync, table: string): boolean {
-  return (
-    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(table) !==
-    undefined
-  );
+  return schemaObjectExists(db, 'table', table);
 }
 
 // The audit-scrub marker read lives here, not in audit-scrub.ts: the store open
@@ -211,6 +209,20 @@ function pending(folders: readonly SyncSchemaFolder[], applied: Map<string, stri
 }
 
 /**
+ * Whether {@link ensureSyncSchema} would apply a folder to this store.
+ * Read-only.
+ *
+ * @param db - The store.
+ * @param root - Schema folder override (tests).
+ * @returns True when at least one folder is still to apply.
+ * @throws {SyncSchemaHashDriftError} When an applied folder's SQL changed.
+ * @task T15633
+ */
+export function syncSchemaPending(db: DatabaseSync, root?: string): boolean {
+  return pending(syncSchemaFolders(root), appliedSyncSchemaHashes(db)).length > 0;
+}
+
+/**
  * Apply every sync schema folder this store has not applied yet, in one
  * transaction (a savepoint when the caller already holds one).
  *
@@ -242,10 +254,7 @@ export function ensureSyncSchema(
       // vault bundle restored without `_sync_meta`) re-runs it: its ADD COLUMNs
       // must not fail on the columns it already has.
       db.exec(rerunnableSql(db, f.sql));
-      db.prepare(
-        'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
-          'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-      ).run(`${APPLIED_PREFIX}${f.name}`, f.hash, stamp);
+      putSyncMeta(db, `${APPLIED_PREFIX}${f.name}`, f.hash, stamp);
     }
     db.exec(nested ? 'RELEASE sync_schema' : 'COMMIT');
     return todo.map((f) => f.name);
@@ -253,6 +262,23 @@ export function ensureSyncSchema(
     db.exec(nested ? 'ROLLBACK TO sync_schema; RELEASE sync_schema' : 'ROLLBACK');
     throw err;
   }
+}
+
+/**
+ * The one sanctioned `_sync_meta` upsert of this module (Gate 28): the sync
+ * layer's own bookkeeping keys (an applied schema folder, a `covered:` or
+ * `suspect:` marker) are written here so no other file needs a raw write.
+ *
+ * @param db - The store; `_sync_meta` must exist.
+ * @param key - The bookkeeping key.
+ * @param value - Its value.
+ * @param at - The `updated_at` stamp (an ISO timestamp).
+ */
+export function putSyncMeta(db: DatabaseSync, key: string, value: string, at: string): void {
+  db.prepare(
+    'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+  ).run(key, value, at);
 }
 
 /** `ALTER TABLE <t> ADD [COLUMN] <c> …;`: the one non-idempotent statement a folder may hold. */
@@ -294,4 +320,30 @@ export function healSyncSchema(
     if (applied.has(f.name)) db.exec(rerunnableSql(db, f.sql));
   }
   return true;
+}
+
+/**
+ * Whether this store's stream has started (T13217): a genesis cut was
+ * recorded (a `_sync_meta` key starting with {@link GENESIS_CUT_KEY_PREFIX},
+ * §2.11 §10), a sealed transaction was carried by a segment or folded into a
+ * checkpoint (`state` `segmented` or `folded`; `inherited` is another
+ * replica's and does not count), or undo is on (it turns on with the genesis
+ * cut, C1). After that, a checkpoint may already have left the device, so a
+ * row without meta can no longer be assumed to be in it.
+ *
+ * The `undo_enabled` clause never decides the repair diff, which refuses to
+ * run while undo is on; it is there for other callers of this function.
+ */
+export function streamStarted(db: DatabaseSync): boolean {
+  const meta = db
+    .prepare(
+      "SELECT 1 FROM _sync_meta WHERE substr(key, 1, length(?)) = ? OR key = 'undo_enabled' LIMIT 1",
+    )
+    .get(GENESIS_CUT_KEY_PREFIX, GENESIS_CUT_KEY_PREFIX);
+  if (meta !== undefined) return true;
+  return (
+    hasTable(db, '_sync_txn') &&
+    db.prepare("SELECT 1 FROM _sync_txn WHERE state IN ('segmented', 'folded') LIMIT 1").get() !==
+      undefined
+  );
 }

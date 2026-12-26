@@ -1,0 +1,16 @@
+{
+  "manifestVersion": 2,
+  "id": "cleo-nexus",
+  "name": "CLEO Nexus MCP",
+  "version": "0.3.1",
+  "description": "Connect Orca agents to the remote CLEO Nexus hub. Requires sign-in.",
+  "repository": "https://github.com/kryptobaseddev/cleo",
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.309" },
+  "execution": "declarative",
+  "contributes": {
+    "mcpServers": [
+      { "name": "cleo-nexus", "url": "https://api.cleocode.dev/mcp" }
+    ]
+  }
+}

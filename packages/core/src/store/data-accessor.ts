@@ -20,6 +20,7 @@ export type {
   QueryTasksResult,
   TaskAuditLogQuery,
   TaskAuditLogRow,
+  TaskClaimGeneration,
   TaskClaimGuard,
   TaskClaimRequest,
   TaskFieldUpdates,

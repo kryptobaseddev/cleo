@@ -23,11 +23,30 @@ const INPUT_SCHEMA: JsonSchema = {
       properties: {
         query: { type: 'string', description: 'Free-text search query.' },
         limit: { type: 'number', description: 'Maximum hits to return.' },
+        includePartial: {
+          type: 'boolean',
+          description:
+            'Include labeled partial lexical matches after complete hits. Defaults to false.',
+        },
         tables: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Restrict to specific BRAIN tables.',
+          description:
+            'A decisions search includes labeled observation evidence after formal records.',
         },
+        includeHistory: {
+          type: 'boolean',
+          description: 'Include superseded and invalidated records.',
+        },
+        peerId: { type: 'string', description: 'Select a peer within this project.' },
+        includeGlobal: {
+          type: 'boolean',
+          description:
+            'Include the shared project peer when filtering by peerId. Does not search owner memory.',
+        },
+        since: { type: 'string', description: 'Inclusive lower time bound (ISO 8601).' },
+        dateStart: { type: 'string', description: 'Inclusive start date (ISO 8601).' },
+        dateEnd: { type: 'string', description: 'Inclusive end date (ISO 8601).' },
         mode: { type: 'string', description: 'Ranking mode: hybrid | lexical | recency.' },
       },
       required: ['query'],
@@ -43,7 +62,8 @@ const OUTPUT_SCHEMA: JsonSchema = {
       type: 'object',
       properties: {
         results: { type: 'array', description: 'Compact BRAIN hits.' },
-        total: { type: 'number', description: 'Total matches before limit.' },
+        total: { type: 'number', description: 'Number of returned matches.' },
+        partialMatches: { type: 'object', description: 'Coverage and opt-in for partial hits.' },
         tokensEstimated: { type: 'number', description: 'Approximate token cost.' },
       },
     },

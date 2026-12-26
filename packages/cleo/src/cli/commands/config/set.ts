@@ -19,7 +19,11 @@
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { parseConfigValue, setConfigValue } from '@cleocode/core/config';
-import { type ValidateScope, validateConfig } from '@cleocode/core/config/registry';
+import {
+  isProjectResumeAnchorsKey,
+  type ValidateScope,
+  validateConfig,
+} from '@cleocode/core/config/registry';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { defineCommand } from '../../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../../renderers/index.js';
@@ -144,7 +148,11 @@ export const configSetCommand = defineCommand({
       written = await setConfigValue(key, coerced, projectRoot, {
         global: scope === 'global',
       });
-      validate = await validateConfig(scope as ValidateScope, projectRoot);
+      // T15144: the reserved key commits to .cleo/project.json; validate that
+      // written target, never the unrelated runtime config.json.
+      validate = isProjectResumeAnchorsKey(key)
+        ? validateManifestReceipt(written.value)
+        : await validateConfig(scope as ValidateScope, projectRoot);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       cliError(`config set failed: ${message}`, ExitCode.GENERAL_ERROR, {
@@ -171,6 +179,31 @@ export const configSetCommand = defineCommand({
     }
   },
 });
+
+/**
+ * Validate a resume-anchor writer receipt: a committed manifest hash and a
+ * valid or explicitly absent declaration read back from that file (T15144).
+ *
+ * @internal
+ */
+function validateManifestReceipt(receipt: unknown): { ok: boolean; issues: string[] } {
+  const committed =
+    typeof receipt === 'object' &&
+    receipt !== null &&
+    'sha256' in receipt &&
+    typeof receipt.sha256 === 'string' &&
+    'declaration' in receipt &&
+    typeof receipt.declaration === 'object' &&
+    receipt.declaration !== null &&
+    'status' in receipt.declaration &&
+    (receipt.declaration.status === 'valid' || receipt.declaration.status === 'absent');
+  return committed
+    ? { ok: true, issues: [] }
+    : {
+        ok: false,
+        issues: ['The project manifest readback is not a valid committed declaration.'],
+      };
+}
 
 /**
  * Parse the `--scope` flag for write operations. Only `global` and `project`

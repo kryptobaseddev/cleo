@@ -15,6 +15,7 @@ import type {
   TaskStatus,
   TasksUpdateQueryParams,
   TaskType,
+  TaskWaitingOn,
 } from '@cleocode/contracts';
 // safeAppendLog replaced by tx.appendLog inside transaction (T023)
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -25,6 +26,9 @@ import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
+import type { OwnerCaller } from '../security/override-cap-setting.js';
+import { isHandoffNote, newestLeadHandoff } from '../sessions/handoff-note.js';
+import type { PreparedLeadCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -55,6 +59,13 @@ import {
 } from './epic-enforcement.js';
 import { childTypeForParentType } from './hierarchy.js';
 import { exceedsMaxDepth, resolveHierarchyPolicy } from './hierarchy-policy.js';
+import {
+  agentTitleWarning,
+  assertWaitTrigger,
+  parseWaitingFor,
+  parseWaitingOn,
+  parseWaitingUntil,
+} from './lane-title.js';
 import { validatePipelineTransition } from './pipeline-stage.js';
 import { rankingAuditEntry, rankingSnapshot, resolveRankingActor } from './ranking-audit.js';
 import { prepareSignedSeverityAttestation } from './severity-attestation.js';
@@ -79,6 +90,11 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'addDepends',
   'removeDepends',
   'notes',
+  'checkpointPr',
+  'confirmDirection',
+  'checkpointTask',
+  'checkpointBlockers',
+  'retireHandoff',
   'acceptance',
   'files',
   'addFiles',
@@ -91,6 +107,9 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'kind',
   'scope',
   'severity',
+  'waitingOn',
+  'waitingFor',
+  'waitingUntil',
   'relates',
   'addRelates',
   'removeRelates',
@@ -116,7 +135,17 @@ export interface UpdateTaskOptions {
   depends?: string[];
   addDepends?: string[];
   removeDepends?: string[];
-  notes?: string;
+  notes?: TasksUpdateQueryParams['notes'];
+  /** Save the note as a lead action, bound to a current linked PR receipt. */
+  checkpointPr?: number;
+  /** Pin the exact ambiguous checkpoint before confirming its PR for review. */
+  confirmDirection?: TasksUpdateQueryParams['confirmDirection'];
+  /** Bind to a distinct unclaimed task on the same project board. */
+  checkpointTask?: string;
+  /** Holds to retain without changing the task's blocked status. */
+  checkpointBlockers?: string[];
+  /** Retire the saved lead handoff. A plain note never does. */
+  retireHandoff?: boolean;
   acceptance?: string[];
   files?: string[];
   /** Add files incrementally without replacing the full array. @task T9242 */
@@ -151,6 +180,17 @@ export interface UpdateTaskOptions {
    */
   severity?: TaskSeverity | null;
   /**
+   * Optional T15381 owner caller credentials for brokerless human owner
+   * severity attestation (T15383).
+   */
+  ownerCaller?: OwnerCaller;
+  /** What the task waits on (T14921); `null` clears it. */
+  waitingOn?: TaskWaitingOn | null;
+  /** The party or condition that ends the wait (T14997); `null` clears it. */
+  waitingFor?: string | null;
+  /** When to look at the wait again, ISO-8601 (T14997); `null` clears it. */
+  waitingUntil?: string | null;
+  /**
    * Operator-supplied justification required to override the
    * acceptance-criteria immutability guard once a task has entered the
    * implementation pipeline stage. When supplied, the override is recorded
@@ -183,6 +223,10 @@ export interface UpdateTaskOptions {
    * operations below are atomic either way. @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject the update when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+  /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
+  forceClaim?: boolean;
 }
 
 /**
@@ -205,6 +249,9 @@ const SCALAR_FIELDS_BY_CHANGE: Readonly<Record<string, ReadonlyArray<keyof Task>
   kind: ['kind'],
   scope: ['scope'],
   severity: ['severity'],
+  waitingOn: ['waitingOn', 'waitingFor', 'waitingUntil'],
+  waitingFor: ['waitingFor'],
+  waitingUntil: ['waitingUntil'],
   pipelineStage: ['pipelineStage'],
   parentId: ['parentId', 'type'],
 };
@@ -237,7 +284,7 @@ function withRemoved(values: string[] | undefined, removed: string[]): string[] 
 function applyCollectionOps(
   target: Task,
   options: UpdateTaskOptions,
-  note: string | undefined,
+  notes: readonly string[],
 ): void {
   if (options.labels !== undefined) target.labels = [...options.labels];
   if (options.addLabels?.length) target.labels = withAdded(target.labels, options.addLabels);
@@ -276,7 +323,7 @@ function applyCollectionOps(
     target.relates = (target.relates ?? []).filter((r) => !toRemove.has(r.taskId));
   }
 
-  if (note !== undefined) target.notes = [...(target.notes ?? []), note];
+  if (notes.length) target.notes = [...(target.notes ?? []), ...notes];
 }
 
 /**
@@ -289,13 +336,13 @@ function rebaseTaskUpdate(
   staged: Task,
   changes: readonly string[],
   options: UpdateTaskOptions,
-  note: string | undefined,
+  notes: readonly string[],
 ): Task {
   const next: Task = { ...current };
   for (const change of new Set(changes)) {
     for (const field of SCALAR_FIELDS_BY_CHANGE[change] ?? []) copyTaskField(next, staged, field);
   }
-  applyCollectionOps(next, options, note);
+  applyCollectionOps(next, options, notes);
   return next;
 }
 
@@ -303,6 +350,8 @@ function rebaseTaskUpdate(
 export interface UpdateTaskResult {
   task: Task;
   changes: string[];
+  /** What this update did to the task's saved lead handoff. Absent when it has none. */
+  handoff?: 'saved' | 'kept' | 'replaced' | 'retired';
 }
 
 /**
@@ -316,6 +365,50 @@ export async function updateTask(
 ): Promise<UpdateTaskResult> {
   if (options.acceptance !== undefined) {
     options = { ...options, acceptance: normalizeAcceptance(options.acceptance) };
+  }
+  const checkpoint =
+    options.checkpointPr !== undefined ||
+    options.confirmDirection !== undefined ||
+    options.checkpointTask !== undefined ||
+    options.checkpointBlockers !== undefined;
+  const notes = Array.isArray(options.notes)
+    ? [...options.notes]
+    : options.notes === undefined
+      ? []
+      : [options.notes];
+  // The checkpoint validator names the eligible roots and the offending field.
+  if (
+    !checkpoint &&
+    options.notes !== undefined &&
+    (!notes.length || notes.some((note) => typeof note !== 'string' || !note.trim()))
+  ) {
+    // @sync-invariant none:input-shape Refuse the complete batch before changing the task.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'Provide one or more nonblank notes.');
+  }
+  if (options.confirmDirection !== undefined) {
+    if (
+      !options.checkpointPr ||
+      options.checkpointTask !== undefined ||
+      options.notes !== undefined
+    ) {
+      // @sync-invariant none:input-shape A confirmation only selects a PR for review.
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        'Use --confirm-direction with --checkpoint-pr alone.',
+        {
+          fix: 'Review the direction and run the command from cleo resume.',
+        },
+      );
+    }
+    notes.push(`Review PR #${options.checkpointPr} against the saved direction and all holds.`);
+  }
+  if (checkpoint && notes.length !== 1) {
+    // @sync-invariant none:input-shape Each checkpoint binds exactly one action.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'A checkpoint requires exactly one note.');
+  }
+  if (checkpoint && options.status !== undefined) {
+    // @sync-invariant none:input-shape A checkpoint is independent of task and claim transitions.
+    throw new CleoError(ExitCode.VALIDATION_ERROR, 'Save a checkpoint separately from --status.');
   }
   // T14268 (owner decision D11230): `active` is a live claim lease, never a
   // stored status, so `--status active` means `cleo start`. Every refusal
@@ -336,7 +429,6 @@ export async function updateTask(
     const current = await acc.loadSingleTask(options.taskId);
     // @sync-invariant none:input-shape an unknown task id is refused before anything is written
     if (!current) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
-    await assertTaskStartable(acc, options.taskId);
     const claimant = await resolveClaimant(cwd);
     const { claimAllows, claimClockNow, taskClaimedError } = await import('../store/task-claim.js');
     const now = claimClockNow();
@@ -347,12 +439,20 @@ export async function updateTask(
       // @sync-invariant none:input-shape another holder's live lease is refused before anything is written
       throw taskClaimedError(options.taskId, held, claimant, now, 'start');
     }
-    const written = others ? await updateTask(rest, cwd, acc) : null;
-    await startTask(options.taskId, cwd, acc);
+    const written = await acc.transaction(async () => {
+      const result = others ? await updateTask(rest, cwd, acc) : null;
+      await assertTaskStartable(acc, options.taskId);
+      await startTask(options.taskId, cwd, acc);
+      return result;
+    });
     const task = await acc.loadSingleTask(options.taskId);
     // @sync-invariant none:input-shape the task was read a moment earlier in this call; a vanished row is a not-found, not a rule
     if (!task) throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`);
-    return { task, changes: [...(written?.changes ?? []), 'status'] };
+    return {
+      task,
+      changes: [...(written?.changes ?? []), 'status'],
+      ...(written?.handoff && { handoff: written.handoff }),
+    };
   }
   const acc = accessor ?? (await getTaskAccessor(cwd));
   const task = await acc.loadSingleTask(options.taskId);
@@ -363,6 +463,82 @@ export async function updateTask(
   }
 
   await requireActiveSession('tasks.update', cwd);
+
+  let durableCheckpoint: PreparedLeadCheckpoint | null = null;
+  // Only an explicit flag replaces or retires a saved lead handoff (T15639).
+  let handoff: UpdateTaskResult['handoff'];
+  const history = task.notes ?? [];
+  if (!checkpoint && !options.retireHandoff && notes.some(isHandoffNote)) {
+    // @sync-invariant none:input-shape A plain note never replaces or retires a handoff.
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      'A plain note cannot save or retire a lead handoff.',
+      {
+        fix: 'Use --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff to retire it.',
+      },
+    );
+  }
+  if (
+    checkpoint ||
+    options.retireHandoff ||
+    (notes.length > 0 && history.some((note) => note.includes('"leadHandoff"')))
+  ) {
+    const saved = newestLeadHandoff(options.taskId, history);
+    if (options.retireHandoff) {
+      if (checkpoint || !saved) {
+        // @sync-invariant none:input-shape Retire exactly one saved handoff, never while saving another.
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          checkpoint
+            ? 'Retire a handoff or save one, never both.'
+            : `${options.taskId} has no saved handoff to retire.`,
+          {
+            fix: checkpoint
+              ? 'Drop --retire-handoff. A new checkpoint replaces the saved one.'
+              : 'Use --note alone to add a note.',
+          },
+        );
+      }
+      options = {
+        ...options,
+        expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
+      };
+      notes.splice(
+        0,
+        notes.length,
+        JSON.stringify({ leadHandoff: null, note: notes.join('\n') || undefined }),
+      );
+      handoff = 'retired';
+    } else if (checkpoint) {
+      handoff = saved ? 'replaced' : 'saved';
+    } else if (saved) handoff = 'kept';
+  }
+
+  if (checkpoint) {
+    const { prepareLeadCheckpoint } = await import('../sessions/resume-board.js');
+    const action = await prepareLeadCheckpoint(resolveOrCwd(cwd), { ...options, notes: notes[0] });
+    if (!action) {
+      // @sync-invariant none:input-shape Missing checkpoint evidence must not fall back to a plain note.
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        'Cannot bind the checkpoint to one current open PR link or task.',
+        {
+          fix: 'On the continuation, use --note <action> without --status. Supply --checkpoint-pr <number> after cleo review link, or --checkpoint-task <id> for an unrelated open, unclaimed task with no PRs in flight.',
+        },
+      );
+    }
+    notes[0] = action;
+    const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+    const prepared = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
+    if (prepared === 'unverified') {
+      const { markUnverified } = await import('../sessions/resume-lead.js');
+      notes[0] = markUnverified(action);
+    } else durableCheckpoint = prepared;
+    options = {
+      ...options,
+      expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
+    };
+  }
 
   // The row this command read, before staging mutates `task` — the baseline
   // for the changed-field summary on E_CONFLICT. @task T12503
@@ -386,7 +562,11 @@ export async function updateTask(
     // The complete flow owns its own write transaction and checks the guard
     // inside it. @task T12503
     const result = await completeTask(
-      { taskId: options.taskId, expectedUpdatedAt: options.expectedUpdatedAt },
+      {
+        taskId: options.taskId,
+        expectedUpdatedAt: options.expectedUpdatedAt,
+        expectedEpoch: options.expectedEpoch,
+      },
       cwd,
       accessor,
     );
@@ -552,19 +732,13 @@ export async function updateTask(
   if (options.addDepends?.length) changes.push('depends');
   if (options.removeDepends?.length) changes.push('depends');
 
-  const timestampedNote =
-    options.notes === undefined
-      ? undefined
-      : `${new Date()
-          .toISOString()
-          .replace('T', ' ')
-          .replace(/\.\d+Z$/, ' UTC')}: ${options.notes}`;
-
-  applyCollectionOps(task, options, timestampedNote);
+  const stamp = now.replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+  const timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
+  applyCollectionOps(task, options, timestampedNotes);
 
   validateDependencyWaiver(options.priority, options.dependsWaiver, task.depends ?? []);
 
-  if (timestampedNote !== undefined) changes.push('notes');
+  if (timestampedNotes.length) changes.push('notes');
 
   if (options.acceptance !== undefined) {
     task.acceptance = options.acceptance;
@@ -608,6 +782,30 @@ export async function updateTask(
     // null clears it (T12693); an explicit null is what the store persists.
     task.severity = options.severity;
     changes.push('severity');
+  }
+
+  // T14921: what the task waits on; null clears it.
+  if (options.waitingOn !== undefined) {
+    task.waitingOn = options.waitingOn;
+    changes.push('waitingOn');
+    // T14997: a cleared or changed wait drops its old trigger; a trigger given
+    // in the same call is applied below.
+    if (options.waitingOn !== (baseline.waitingOn ?? null)) {
+      task.waitingFor = null;
+      task.waitingUntil = null;
+    }
+  }
+  // T14997: the trigger that ends the wait; only a task that waits may carry one.
+  if (options.waitingFor !== undefined || options.waitingUntil !== undefined) {
+    assertWaitTrigger(task.waitingOn ?? null, options.waitingFor, options.waitingUntil);
+    if (options.waitingFor !== undefined) {
+      task.waitingFor = options.waitingFor;
+      changes.push('waitingFor');
+    }
+    if (options.waitingUntil !== undefined) {
+      task.waitingUntil = options.waitingUntil;
+      changes.push('waitingUntil');
+    }
   }
 
   // T9327: relates mutations (applied by applyCollectionOps above)
@@ -774,7 +972,27 @@ export async function updateTask(
       });
     }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
-    written = rebaseTaskUpdate(current, task, changes, options, timestampedNote);
+    if (options.expectedEpoch !== undefined) {
+      const claim = current.claim
+        ? {
+            sessionId: await (await import('../store/session-store.js')).resolveBoundSessionId(cwd),
+            mode: options.forceClaim === true ? ('force' as const) : ('release' as const),
+            now: new Date().toISOString(),
+            expectedEpoch: options.expectedEpoch,
+          }
+        : undefined;
+      // @sync-side-effect task.claim.stale-epoch the update is refused when the retained generation differs
+      await tx.updateTaskFields(
+        options.taskId,
+        {},
+        {
+          expectedEpoch: options.expectedEpoch,
+          ...(claim ? { claim } : {}),
+          keepVersion: true,
+        },
+      );
+    }
+    written = rebaseTaskUpdate(current, task, changes, options, timestampedNotes);
     written.updatedAt = nextTaskVersion(current, now);
     // T13474: the resulting labels hold at most one known gate profile, and a
     // profile is never added over recorded code evidence.
@@ -819,10 +1037,15 @@ export async function updateTask(
               taskId: written.id,
               ...(written.parentId ? { epic: written.parentId } : {}),
             },
-            { cwd },
+            { cwd, ...(options.ownerCaller ? { ownerCaller: options.ownerCaller } : {}) },
           );
 
     await tx.upsertSingleTask(written);
+
+    if (durableCheckpoint) {
+      const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+      await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint);
+    }
 
     // T13474: every gate profile change is audited in the same write.
     if (gateProfileOf(current) !== gateProfileOf(written)) {
@@ -979,7 +1202,14 @@ export async function updateTask(
     });
   }
 
-  return { task: written, changes };
+  // T14921: a title that names the agent lane hides the work; warn, never refuse.
+  if (options.title !== undefined) {
+    const agentTitle = await agentTitleWarning(options.title);
+    // @sync-invariant none:input-shape advisory warning after the write, never a rejection
+    if (agentTitle) pushWarning({ code: 'W_AGENT_NAME_IN_TITLE', message: agentTitle });
+  }
+
+  return { task: written, changes, ...(handoff && { handoff }) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,16 +1232,20 @@ export async function updateTask(
  * ```
  */
 export function toTaskUpdateOptions(params: TasksUpdateQueryParams): UpdateTaskOptions {
-  const { parent, ...fields } = params;
+  const { parent, confirmDirection, ...fields } = params;
   return {
     ...fields,
     parentId: parent,
+    ...(confirmDirection !== undefined && { confirmDirection }),
     status: params.status as TaskStatus | undefined,
     priority: params.priority as TaskPriority | undefined,
     size: params.size as TaskSize | undefined,
     kind: params.kind as TaskKind | undefined,
     scope: params.scope as TaskScope | undefined,
     severity: params.severity as TaskSeverity | undefined,
+    waitingOn: parseWaitingOn(params.waitingOn, true),
+    waitingFor: parseWaitingFor(params.waitingFor),
+    waitingUntil: parseWaitingUntil(params.waitingUntil),
   };
 }
 
@@ -1030,7 +1264,9 @@ export async function taskUpdate(
   projectRoot: string,
   taskId: string,
   updates: Omit<TasksUpdateQueryParams, 'taskId'>,
-): Promise<EngineResult<{ task: TaskRecord; changes?: string[] }>> {
+): Promise<
+  EngineResult<{ task: TaskRecord; changes?: string[]; handoff?: UpdateTaskResult['handoff'] }>
+> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
     const result = await updateTask(
@@ -1038,7 +1274,11 @@ export async function taskUpdate(
       projectRoot,
       accessor,
     );
-    return engineSuccess({ task: taskToRecord(result.task), changes: result.changes });
+    return engineSuccess({
+      task: taskToRecord(result.task),
+      changes: result.changes,
+      ...(result.handoff && { handoff: result.handoff }),
+    });
   } catch (err: unknown) {
     // T9940 (generalizing T9838-D): surface real CleoError LAFS codes via
     // the shared `cleoErrorToEngineResult` helper. Non-CleoErrors (DB

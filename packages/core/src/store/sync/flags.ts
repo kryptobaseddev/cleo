@@ -49,15 +49,10 @@ const ALL_OFF: SyncFlagState = Object.freeze(
 
 /**
  * Flags whose slices are not finished: turning one on is refused unless a
- * test opts in (`allowUnreleased`). `sync.seal` stays here until S3b–S3d land
- * (T13032); remove a flag when its slice ships.
+ * test opts in (`allowUnreleased`). Empty since T13549 released sync.seal,
+ * push, pull and strict; a future unfinished flag goes here until it ships.
  */
-export const UNRELEASED_FLAGS: ReadonlySet<SyncFlag> = new Set([
-  'sync.seal',
-  'sync.push',
-  'sync.pull',
-  'sync.strict',
-]);
+export const UNRELEASED_FLAGS: ReadonlySet<SyncFlag> = new Set<SyncFlag>([]);
 
 /** The environment kill switch for a flag: `sync.push` → `CLEO_SYNC_PUSH`. */
 export function killSwitchVar(flag: SyncFlag): string {
@@ -683,7 +678,7 @@ export function setSyncFlag(
     // @sync-invariant none:local-only a local operator cannot turn on an unfinished journal slice; a per-store setting, not synced rows
     throw Object.assign(
       new Error(
-        `E_SYNC_FLAG_UNRELEASED: ${flag} cannot be enabled until its slices land (T12343: S3b–S3d for sync.seal)`,
+        `E_SYNC_FLAG_UNRELEASED: ${flag} cannot be enabled while it is listed in UNRELEASED_FLAGS (T12343)`,
       ),
       { code: 'E_SYNC_FLAG_UNRELEASED' },
     );

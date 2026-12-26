@@ -51,7 +51,7 @@
  * @see docs store `sqlite-schema-columns-data` (per-column affinity SSoT)
  */
 
-import { CHANGESET_KINDS } from '@cleocode/contracts/changesets.js';
+import { CHANGESET_KINDS } from '@cleocode/contracts/changeset-kinds.js';
 import { sql } from 'drizzle-orm';
 import {
   index,

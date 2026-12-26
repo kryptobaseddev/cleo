@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/monorepo",
-  "version": "2026.12.2",
+  "version": "2026.12.19",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.30.0",
@@ -30,7 +30,10 @@
     "lint:format-error": "node scripts/lint-format-error-misuse.mjs",
     "lint:json-stream": "node scripts/lint-json-stream-hygiene.mjs",
     "lint:raw-cr": "node scripts/lint-no-raw-cr-writes.mjs",
+    "bench:agentmbx": "node scripts/bench/agentmbx-transport.mjs",
     "bench:nexus": "BENCH_FIXTURE_PATH=packages/nexus/src/__tests__/fixtures node scripts/bench/nexus-vs-gitnexus.mjs",
+    "bench:scorecard": "node scripts/bench/scorecard.mjs",
+    "bench:scorecard:compare": "node scripts/bench/scorecard.mjs compare",
     "bench:startup": "node scripts/bench/startup-latency.mjs",
     "bench:startup:update-baseline": "BENCH_UPDATE_BASELINE=1 node scripts/bench/startup-latency.mjs",
     "docs:check": "forge-ts check",
@@ -98,6 +101,10 @@
       "tree-sitter-typescript"
     ],
     "overrides": {
+      "@cleocode/goal>@cleocode/core": "-",
+      "@cleocode/goal>@opentui/solid": "-",
+      "@cleocode/goal>solid-js": "-",
+      "@cleocode/goal>yaml": "-",
       "path-to-regexp": ">=8.4.2",
       "brace-expansion": ">=2.0.3",
       "picomatch": ">=4.0.4",

@@ -19,6 +19,12 @@ import { isCurrentMemoryEntry } from './eligibility.js';
 // Types
 // ============================================================================
 
+/**
+ * The `unavailable` reason when this process's SQLite library cannot load
+ * extensions, so sqlite-vec never loads (T15378).
+ */
+export const SQLITE_WITHOUT_EXTENSIONS_REASON = 'SQLite built without extension loading';
+
 export interface SimilarityResult {
   id: string;
   distance: number;
@@ -94,16 +100,16 @@ export async function searchSimilarWithStatus(
   limit?: number,
 ): Promise<SimilaritySearch> {
   if (!query?.trim()) return { results: [] };
+  // T15378: the most basic missing piece comes first; no provider can fix it.
+  const { sqliteExtensionLoadingUnsupported } = await import('../store/dual-scope-db.js');
+  if (sqliteExtensionLoadingUnsupported()) {
+    return { results: [], unavailable: SQLITE_WITHOUT_EXTENSIONS_REASON };
+  }
   if (!isEmbeddingAvailable()) return { results: [], unavailable: 'no embedding provider' };
 
   const maxResults = limit ?? 10;
 
-  // Embed the query text; only vectors of the same model are comparable (T13740).
   const model = getEmbeddingProvider()?.model;
-  const queryVector = await embedText(query);
-  if (!queryVector || !model) {
-    return { results: [], unavailable: 'the embedding provider returned no vector' };
-  }
 
   // Ensure brain.db is initialized
   const { getBrainDb, getBrainNativeDb, isBrainVecLoaded } = await import(
@@ -115,7 +121,30 @@ export async function searchSimilarWithStatus(
 
   // Require sqlite-vec for KNN queries
   if (!isBrainVecLoaded(projectRoot)) {
-    return { results: [], unavailable: 'sqlite-vec extension not loaded' };
+    return {
+      results: [],
+      unavailable: sqliteExtensionLoadingUnsupported()
+        ? SQLITE_WITHOUT_EXTENSIONS_REASON
+        : 'sqlite-vec extension not loaded',
+    };
+  }
+
+  // An empty table cannot match, so do not load the embedding model for it (T15476).
+  try {
+    if (!nativeDb.prepare('SELECT 1 FROM brain_embeddings LIMIT 1').get()) {
+      return { results: [], unavailable: `no embeddings stored for model ${model}` };
+    }
+  } catch (err) {
+    return {
+      results: [],
+      unavailable: `vector query failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  // Embed the query text; only vectors of the same model are comparable (T13740).
+  const queryVector = await embedText(query);
+  if (!queryVector || !model) {
+    return { results: [], unavailable: 'the embedding provider returned no vector' };
   }
 
   // Run KNN query against vec0 table

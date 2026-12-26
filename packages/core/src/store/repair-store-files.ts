@@ -6,22 +6,20 @@ import {
   constants,
   copyFileSync,
   existsSync,
-  mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
   renameSync,
-  rmSync,
   statSync,
   writeSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { StoreRepairFile } from '@cleocode/contracts/db-recovery.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { macProbeWarnings } from '../worktree/in-use-probe.js';
 import { isLocked } from './lock.js';
 import {
@@ -188,7 +186,7 @@ async function checkRepairLeases(target: string, diagnostics: string[]): Promise
   if (await isLocked(target))
     // @sync-invariant none:local-only an existing CLEO writer excludes local store replacement
     throw new StoreHolder([], 'Another CLEO writer holds the store lock');
-  const scratch = mkdtempSync(join(tmpdir(), 'cleo-repair-lease-'));
+  const scratch = allocateScratch({ owner: 'store/repair-store-files', purpose: 'lease-copy' });
   let held: ReturnType<typeof foreignWriterLeases> = [];
   try {
     const copy = join(scratch, 'lease.db');
@@ -201,7 +199,7 @@ async function checkRepairLeases(target: string, diagnostics: string[]): Promise
       if (!diagnostics.includes(message)) diagnostics.push(message);
     }
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    releaseScratch(scratch);
   }
   if (held.length)
     // @sync-invariant none:local-only live CLEO lease holders exclude local store replacement

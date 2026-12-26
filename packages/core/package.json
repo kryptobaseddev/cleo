@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/core",
-  "version": "2026.12.2",
+  "version": "2026.12.19",
   "description": "CLEO core business logic kernel — tasks, sessions, memory, orchestration, lifecycle, with bundled SQLite store",
   "type": "module",
   "main": "./dist/index.js",
@@ -76,6 +76,21 @@
       "import": "./dist/status/index.js",
       "require": "./dist/status/index.js"
     },
+    "./identity": {
+      "types": "./dist/identity/index.d.ts",
+      "import": "./dist/identity/index.js",
+      "require": "./dist/identity/index.js"
+    },
+    "./identity/*": {
+      "types": "./dist/identity/*.d.ts",
+      "import": "./dist/identity/*.js",
+      "require": "./dist/identity/*.js"
+    },
+    "./identity/*.js": {
+      "types": "./dist/identity/*.d.ts",
+      "import": "./dist/identity/*.js",
+      "require": "./dist/identity/*.js"
+    },
     "./nexus": {
       "types": "./dist/nexus/index.d.ts",
       "import": "./dist/nexus/index.js",
@@ -110,6 +125,21 @@
       "types": "./dist/setup/*.d.ts",
       "import": "./dist/setup/*.js",
       "require": "./dist/setup/*.js"
+    },
+    "./onboarding": {
+      "types": "./dist/onboarding/index.d.ts",
+      "import": "./dist/onboarding/index.js",
+      "require": "./dist/onboarding/index.js"
+    },
+    "./onboarding/*": {
+      "types": "./dist/onboarding/*.d.ts",
+      "import": "./dist/onboarding/*.js",
+      "require": "./dist/onboarding/*.js"
+    },
+    "./onboarding/*.js": {
+      "types": "./dist/onboarding/*.d.ts",
+      "import": "./dist/onboarding/*.js",
+      "require": "./dist/onboarding/*.js"
     },
     "./config/registry": {
       "types": "./dist/config/registry.d.ts",
@@ -371,6 +401,11 @@
       "import": "./dist/tasks/*.js",
       "require": "./dist/tasks/*.js"
     },
+    "./goal": {
+      "types": "./dist/goal/api.d.ts",
+      "import": "./dist/goal/api.js",
+      "require": "./dist/goal/api.js"
+    },
     "./goal/*.js": {
       "types": "./dist/goal/*.d.ts",
       "import": "./dist/goal/*.js",
@@ -531,6 +566,7 @@
     "STABILITY.md"
   ],
   "devDependencies": {
+    "@cleocode/goal": "^0.14.5",
     "@cleocode/utils": "workspace:*",
     "@hey-api/openapi-ts": "0.98.2",
     "@types/node-cron": "^3.0.11",

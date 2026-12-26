@@ -954,6 +954,42 @@ export interface LeadMcpReport {
 }
 
 /**
+ * Task label prefix that asks for an extra MCP server in the task's worker:
+ * a task labelled `mcp:playwright` gets the user's `playwright` server on top
+ * of {@link DEFAULT_WORKER_MCP_SERVERS} (T15065).
+ *
+ * @task T15065
+ */
+export const WORKER_MCP_LABEL_PREFIX = 'mcp:';
+
+/**
+ * MCP servers every spawned worker loads: the AgentMBX mailbox only. Each
+ * other configured server would start one more process per worker (T15065).
+ *
+ * @task T15065
+ */
+export const DEFAULT_WORKER_MCP_SERVERS: readonly string[] = [LEAD_MAILBOX_MCP_SERVER];
+
+/**
+ * The MCP servers a worker spawn loaded under its profile (T15065).
+ *
+ * @task T15065
+ */
+export interface WorkerMcpReport {
+  /** Requested server names the worker loads. */
+  readonly servers: readonly string[];
+  /** Requested server names the user has not configured (or that were refused); not loaded. */
+  readonly missing: readonly string[];
+  /**
+   * `false` when the profile could not be applied and the worker loads every
+   * configured server instead: a worker never starts without its mailbox.
+   */
+  readonly applied: boolean;
+  /** Why the profile was not applied (with `applied: false`). */
+  readonly warning?: string;
+}
+
+/**
  * Tool policy applied to a lead spawn under the lead/worker split.
  *
  * @task T14356
@@ -1059,7 +1095,8 @@ export const LEAD_CLEO_GLOBAL_FLAGS: Readonly<Record<string, LeadFlagArity>> = {
  *
  * Each rule names a leaf command with no subcommands (checked against the
  * CLI command manifest), so neither a flag nor a flag value can select a
- * different subcommand; `briefing` is absent because it has one (`inject`).
+ * different subcommand; bare `briefing` is absent because it has one, and
+ * only that leaf (`briefing inject`, which prints one section) is allowed.
  * `gh` positionals must be numbers, so a URL cannot reach another repo. `orchestrate` lists only its
  * read/plan/dispatch sub-verbs: never `worktree-complete` (merges),
  * `approve`/`reject` (owner gate), `lead-runner`, `prune`, `ivtr`,
@@ -1114,6 +1151,8 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
         '--lead-mbx': 'value',
         '--base': 'value',
         '--include-deps': 'boolean',
+        '--override': 'boolean',
+        '--override-reason': 'value',
         '--resume': 'boolean',
       },
     },
@@ -1131,7 +1170,13 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
     {
       verb: ['orchestrate', 'spawn-execute'],
       positionals: 1,
-      flags: { '--base': 'value', '--adapter': 'value' },
+      flags: {
+        '--base': 'value',
+        '--lead-mbx': 'value',
+        '--adapter': 'value',
+        '--override': 'boolean',
+        '--override-reason': 'value',
+      },
     },
     { verb: ['orchestrate', 'fanout'], positionals: 1, flags: { '--tasks': 'value' } },
     { verb: ['orchestrate', 'pending'] },
@@ -1224,6 +1269,11 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
     },
     { verb: ['memory', 'fetch'], positionals: 50 },
     { verb: ['session', 'status'] },
+    {
+      verb: ['briefing', 'inject'],
+      flags: { '--section': 'value' },
+      requireFlags: ['--section'],
+    },
     {
       verb: ['decide', 'ask'],
       flags: {

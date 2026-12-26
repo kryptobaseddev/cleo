@@ -140,9 +140,13 @@ export const SANCTIONED = new Set([
   'packages/core/src/store/docs-accessor-impl.ts',
   'packages/core/src/store/memory-accessor.ts',
   'packages/core/src/store/role-accessors-impl.ts',
+  'packages/core/src/store/rpc-grant-usage.ts',
   'packages/core/src/store/safety-data-accessor.ts',
   'packages/core/src/store/service-connections-accessor.ts',
   'packages/core/src/store/sqlite-data-accessor.ts',
+  // T14981: the durable task/v1 replay and outbound accessors, bound through bindTasksDomain.
+  'packages/core/src/store/task-operation-results.ts',
+  'packages/core/src/store/task-v1-outbox.ts',
   'packages/core/src/store/umbrella-data-accessor.ts',
   // T12535: the atomic twin collapses. They run on the chokepoint handle
   // inside the tasks/brain domain bind (before any accessor exists for that
@@ -360,6 +364,13 @@ export const EXEMPT = {
     _sync_clock: { count: 1, reason: SYNC_BOOKKEEPING },
   },
   'packages/core/src/store/sync/flags.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
+  'packages/core/src/store/sync/disable.ts': {
+    _sync_meta: {
+      count: 1,
+      reason:
+        'operator-disable marker (local-only): records that cleo sync disable turned sync off on THIS store, so login and cloud restore leave it off; the DELETE when cleo sync enable push clears it (the set goes through putSyncMeta) (T14911)',
+    },
+  },
   'packages/core/src/store/sync/audit-scrub.ts': {
     _sync_meta: {
       count: 1,
@@ -380,8 +391,8 @@ export const EXEMPT = {
   'packages/core/src/store/sync/inherit.ts': {
     _sync_capture: { count: 1, reason: SEALER },
     _sync_txn: {
-      count: 2,
-      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278)`,
+      count: 3,
+      reason: `${SEALER}; a rebind also inherits the transactions of segments it never pushed (T13278), and the apply inherits a retired replica's unsequenced transactions (T15148)`,
     },
     _sync_segment: {
       count: 1,
@@ -465,7 +476,7 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/replica.ts': {
     _sync_meta: {
-      count: 4,
+      count: 3,
       reason: `${SYNC_BOOKKEEPING}; a rollback or move rebind records the retirement it owes, sync.retire_due (§1.5, T13337); every open-pass rebind records the copy reconcile it owes, sync.reconcile_due (§1.5 N7, T13335)`,
     },
     _sync_replica: { count: 2, reason: SYNC_BOOKKEEPING },

@@ -65,6 +65,42 @@ describe('listLessons (T13949)', () => {
     expect(lessons[0]).toMatchObject({ rule: 'New rule', why: 'why O-new', scope: 'project' });
   });
 
+  it('keeps project lessons when 50 newer global lessons fill the pool, with perStore (T15050)', async () => {
+    const { _resetDualScopeDbCache } = await import('../../store/dual-scope-db.js');
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    const { observeGlobalBrain } = await import('../global-brain.js');
+    const accessor = await getBrainAccessor(root);
+    await accessor.addObservation({
+      id: 'O-project-rule',
+      type: 'lesson',
+      title: 'Older project rule',
+      narrative: 'why',
+      sourceType: 'manual',
+      createdAt: '2026-01-01 00:00:00',
+    });
+    _resetDualScopeDbCache();
+    process.env['CLEO_HOME'] = join(root, 'home');
+    try {
+      for (let i = 0; i < 50; i++) {
+        await observeGlobalBrain({
+          text: `global incident number ${i} with its own cause`,
+          title: `Global rule ${i}`,
+          type: 'lesson',
+        });
+      }
+      const merged = await listLessons(root, { scope: 'all', limit: 50 });
+      expect(merged.map((lesson) => lesson.id)).not.toContain('O-project-rule');
+      const perStore = await listLessons(root, { scope: 'all', limit: 50, perStore: true });
+      expect(perStore).toHaveLength(51);
+      expect(perStore.filter((lesson) => lesson.scope === 'project').map((l) => l.id)).toEqual([
+        'O-project-rule',
+      ]);
+    } finally {
+      delete process.env['CLEO_HOME'];
+      _resetDualScopeDbCache();
+    }
+  });
+
   it('still lists project lessons when the global brain fails under scope all (T14003)', async () => {
     const { writeFile } = await import('node:fs/promises');
     const { _resetDualScopeDbCache } = await import('../../store/dual-scope-db.js');

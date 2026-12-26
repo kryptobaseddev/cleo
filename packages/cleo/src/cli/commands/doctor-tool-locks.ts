@@ -16,9 +16,8 @@
  *
  * Each `cleo run` holder also shows what it measures against what it is
  * charged, how long it has run and idled, and whether it is overdue or hung
- * (T13563). Its charge is what it holds now: the measured charge it was
- * admitted with (its command's recent peaks plus a margin), or its plan, never
- * above the plan (T14116, T14281).
+ * (T13563). The budget in use includes the burst reserve kept after a live
+ * reduction (T15385).
  *
  * @task T12113 (gh#1222)
  * @task T13133
@@ -29,6 +28,7 @@
 
 import {
   admissionCapacityBytes,
+  admissionCostBytes,
   entryCharge,
   entryVerdict,
   readForeignEntries,
@@ -99,11 +99,14 @@ export const doctorToolLocksCommand = defineCommand({
 
     // Report state AFTER any reap, so what is shown is what is actually in force.
     const now = Date.now();
+    const capacityBytes = admissionCapacityBytes();
+    let usedBytes = 0;
     // T13563: the runner's own record carries the measured tree and the watchdog's verdicts.
     const runs = new Map(listRunJobs().map((j) => [j.pid, j]));
     const entries = runAdmissionEntries(readLedger(), [...runs.values()])
       .filter((e) => requested === null || e.label === `tool:${requested}`)
       .map((e) => {
+        if (e.state === 'admitted') usedBytes += admissionCostBytes(e, capacityBytes);
         const verdict = entryVerdict(e, now);
         const alive = verdict.state === 'alive';
         return {
@@ -162,10 +165,10 @@ export const doctorToolLocksCommand = defineCommand({
 
     cliOutput(
       {
-        capacityBytes: admissionCapacityBytes(),
+        capacityBytes,
         // T13572: the share pressure leaves and the light/heavy budgets it sets.
         budget: readLedgerBudget(),
-        usedBytes: held.reduce((n, e) => n + e.chargedBytes, 0),
+        usedBytes,
         entries,
         heldCount: held.length,
         waitingCount: entries.length - held.length,

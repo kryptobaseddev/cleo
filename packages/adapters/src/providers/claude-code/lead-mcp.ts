@@ -29,17 +29,24 @@ import {
   type Stats,
   statSync,
 } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from 'node:path';
-import type { LeadMcpReport } from '@cleocode/contracts';
+import type { LeadMcpReport, WorkerMcpReport } from '@cleocode/contracts';
 import {
   LEAD_MAILBOX_MCP_SERVER,
   LEAD_RUNNER_MCP_SERVER,
   LEAD_RUNNER_TOOL,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { claudeCodeTrustConfigSchema } from '@cleocode/contracts/provider-paths.js';
+import {
+  isWorkerMcpClaudeSettings,
+  WORKER_MCP_CLAUDE_IGNORE,
+  WORKER_MCP_PROFILE_FILES,
+  workerMcpClaudeSettings,
+} from '@cleocode/paths';
 import { OrcaExecutionError } from '../../orca-execution.js';
+import { SIGNING_UNSET_ENV_KEYS } from '../shared/signing-env.js';
 
 /** One Claude Code MCP server entry, kept verbatim. */
 export type McpServerEntry = Readonly<Record<string, unknown>>;
@@ -579,8 +586,17 @@ export function orcaLeadEnv(
   spawnEnv: Readonly<Record<string, string>>,
   base: NodeJS.ProcessEnv = process.env,
 ): OrcaLeadEnv {
-  const env = { HOME: base.HOME || homedir(), ...spawnEnv };
-  return { env, unset: LEAD_TRUST_ENV_KEYS.filter((key) => !(key in env)) };
+  const safeSpawnEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(spawnEnv)) {
+    // T15383: never export any legacy bearer signing token into an Orca
+    // terminal env; identity is strictly process-tree-bound via the broker
+    // socket address. All legacy token keys stay in `unset`.
+    if (SIGNING_UNSET_ENV_KEYS.includes(key)) continue;
+    safeSpawnEnv[key] = value;
+  }
+  const env = { HOME: base.HOME || homedir(), ...safeSpawnEnv };
+  const unsetKeys = [...LEAD_TRUST_ENV_KEYS, ...SIGNING_UNSET_ENV_KEYS];
+  return { env, unset: unsetKeys.filter((key) => !(key in env)) };
 }
 
 /**
@@ -806,4 +822,166 @@ export async function prepareLeadMcp(
       ...(mbx.kind === 'refused' ? { warning: mbx.reason } : {}),
     },
   };
+}
+
+/** File name of a worker's MCP config inside the spawn's private temp directory (T15065). */
+export const WORKER_MCP_FILE = 'worker-mcp.json';
+
+/** A worker's MCP setup: the `claude` args that load it and the report of what loads. */
+export interface WorkerMcpSetup {
+  /** `--mcp-config <file> --strict-mcp-config`: only the profile's servers start. */
+  readonly args: readonly string[];
+  /** What the worker loads. */
+  readonly report: WorkerMcpReport;
+}
+
+/**
+ * Write a worker's MCP profile (T15065): only the named servers, each taken
+ * from the user-level `mcpServers` of Claude Code's user config, never from
+ * the repository; mbx must pass the same checks as a lead's
+ * ({@link resolveMbxMcpServer}). With `--strict-mcp-config` every other server
+ * (user, project, plugin) stays off, so the worker does not start one process
+ * per configured server. The file (mode 0600: entries may carry env secrets)
+ * lives in the spawn's private temp directory, removed when the worker exits.
+ *
+ * A worker never starts without its mailbox: when the profile names mbx and
+ * no valid user-level mbx entry exists (not configured, refused, or provided
+ * by a plugin, which strict mode would drop), no strict config is passed, the
+ * worker loads every configured server, and the report carries a warning.
+ *
+ * @param dir - The spawn's private temp directory.
+ * @param projectDir - Directory the worker runs in.
+ * @param servers - Server names the worker loads.
+ * @param env - The worker's environment, read for HOME and CLAUDE_CONFIG_DIR.
+ * @returns The args for `claude` and what loads.
+ * @task T15065
+ */
+export async function prepareWorkerMcp(
+  dir: string,
+  projectDir: string,
+  servers: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<WorkerMcpSetup> {
+  const configPath = claudeUserConfigPath(
+    projectDir,
+    resolve(projectDir, env.HOME || env.USERPROFILE || homedir()),
+    env,
+  );
+  const user = readJson(configPath);
+  const userServers =
+    typeof user === 'object' && user !== null && 'mcpServers' in user ? user.mcpServers : undefined;
+  const mcpServers: Record<string, McpServerEntry> = {};
+  const missing: string[] = [];
+  for (const name of servers) {
+    if (name === LEAD_MAILBOX_MCP_SERVER) {
+      const mbx = resolveMbxMcpServer(projectDir, configPath);
+      if (mbx.kind !== 'found') {
+        const why =
+          mbx.kind === 'refused' ? mbx.reason : `no user-level mbx server in ${configPath}`;
+        return {
+          args: [],
+          report: {
+            servers: [],
+            missing: [name],
+            applied: false,
+            warning: `MCP profile not applied, the worker loads every configured server so it keeps its mailbox: ${why}`,
+          },
+        };
+      }
+      mcpServers[name] = mbx.entry;
+      continue;
+    }
+    const entry =
+      typeof userServers === 'object' && userServers !== null
+        ? Object.entries(userServers).find(([key]) => key === name)?.[1]
+        : undefined;
+    if (typeof entry === 'object' && entry !== null) mcpServers[name] = { ...entry };
+    else missing.push(name);
+  }
+  const file = join(dir, WORKER_MCP_FILE);
+  await writeFile(file, JSON.stringify({ mcpServers }), { mode: 0o600 });
+  return {
+    args: ['--mcp-config', file, '--strict-mcp-config'],
+    report: { servers: Object.keys(mcpServers), missing, applied: true },
+  };
+}
+
+/**
+ * Write a Claude Code worker's MCP profile into its worktree (T15081), for a
+ * worker Orca launches: Orca's worker-start carries no `--mcp-config`, so the
+ * profile becomes `allowedMcpServers` in the worktree's
+ * `.claude/settings.local.json`, by server name only (no argv, so no secret
+ * in a server's arguments is copied). Claude Code then starts no other
+ * server: user, project, plugin and claude.ai servers alike. A self-ignoring
+ * `.claude/.gitignore` keeps the file out of git in any project. Each named
+ * server must be in the user-level `mcpServers` of Claude Code's user config.
+ *
+ * The profile is not applied, and nothing is written, when the worktree
+ * already has a `settings.local.json` or `.claude/.gitignore` CLEO did not
+ * write: CLEO never edits or hides a file someone else owns.
+ *
+ * The mailbox is found by its command, never by its name: every user-level
+ * server running the `agentmbx` binary that passes the lead's checks is
+ * always allowed. With none, nothing is written and the worker loads every
+ * configured server, so it never starts without its mailbox.
+ *
+ * @param worktreePath - The worker's worktree, where Claude Code runs.
+ * @param servers - Server names the worker loads.
+ * @param env - Environment read for HOME and CLAUDE_CONFIG_DIR.
+ * @returns What the worker loads.
+ * @task T15081
+ */
+export async function writeClaudeWorktreeMcp(
+  worktreePath: string,
+  servers: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<WorkerMcpReport> {
+  const configPath = claudeUserConfigPath(
+    worktreePath,
+    resolve(worktreePath, env.HOME || env.USERPROFILE || homedir()),
+    env,
+  );
+  const user = readJson(configPath);
+  const userServers =
+    typeof user === 'object' && user !== null && 'mcpServers' in user ? user.mcpServers : undefined;
+  const entries: Array<[string, Record<string, unknown>]> = [];
+  if (typeof userServers === 'object' && userServers !== null) {
+    for (const [name, entry] of Object.entries(userServers)) {
+      if (typeof entry === 'object' && entry !== null) entries.push([name, { ...entry }]);
+    }
+  }
+  const mailboxes = entries
+    .filter(([, entry]) => mbxEntryProblem(entry, worktreePath) === null)
+    .map(([name]) => name);
+  const notApplied = (warning: string): WorkerMcpReport => ({
+    servers: [],
+    missing: [],
+    applied: false,
+    warning: `MCP profile not applied, the worker loads every configured server: ${warning}`,
+  });
+  if (mailboxes.length === 0) {
+    return notApplied(`no user-level agentmbx server in ${configPath}, so it keeps its mailbox`);
+  }
+  const file = join(worktreePath, WORKER_MCP_PROFILE_FILES.claude);
+  const ignore = join(worktreePath, WORKER_MCP_PROFILE_FILES.claudeIgnore);
+  if (existsSync(file) && !isWorkerMcpClaudeSettings(readFileSync(file, 'utf-8'))) {
+    return notApplied(`the worktree has its own ${WORKER_MCP_PROFILE_FILES.claude}`);
+  }
+  if (existsSync(ignore) && readFileSync(ignore, 'utf-8') !== WORKER_MCP_CLAUDE_IGNORE) {
+    return notApplied(
+      `the worktree has its own ${WORKER_MCP_PROFILE_FILES.claudeIgnore}, so the profile could be committed`,
+    );
+  }
+  const loaded = new Set(mailboxes);
+  const missing: string[] = [];
+  for (const name of servers) {
+    if (name === LEAD_MAILBOX_MCP_SERVER) continue;
+    if (entries.some(([key]) => key === name)) loaded.add(name);
+    else missing.push(name);
+  }
+  await mkdir(dirname(file), { recursive: true });
+  // The ignore file first: the profile is never on disk unignored.
+  await writeFile(ignore, WORKER_MCP_CLAUDE_IGNORE);
+  await writeFile(file, workerMcpClaudeSettings([...loaded]));
+  return { servers: [...loaded], missing, applied: true };
 }

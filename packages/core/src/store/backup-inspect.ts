@@ -23,7 +23,6 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
   BackupObservationInspectFailure,
@@ -32,6 +31,7 @@ import type {
   BackupObservationRecord,
   BackupObservationValue,
 } from '@cleocode/contracts/backup-manifest';
+import { allocateScratch, releaseScratch } from '../paths.js';
 import { openCleoDbSnapshot } from './open-cleo-db.js';
 
 // ---------------------------------------------------------------------------
@@ -487,7 +487,7 @@ export async function inspectBackupObservation(
       });
     if (!same(await handle.stat({ bigint: true })))
       inspectionFailure('SOURCE_CHANGED', 'Snapshot changed before opening.');
-    temporary = await fs.promises.mkdtemp(path.join(tmpdir(), 'cleo-observation-inspect-'));
+    temporary = allocateScratch({ owner: 'store/backup-inspect', purpose: 'snapshot-copy' });
     const copy = path.join(temporary, 'snapshot.db');
     const destination = await fs.promises.open(copy, 'wx', 0o600);
     const buffer = Buffer.alloc(1024 ** 2);
@@ -666,7 +666,7 @@ export async function inspectBackupObservation(
       try {
         await handle?.close();
       } finally {
-        if (temporary) await fs.promises.rm(temporary, { recursive: true, force: true });
+        if (temporary) releaseScratch(temporary);
       }
     }
   }

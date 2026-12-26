@@ -1016,6 +1016,82 @@ describe('projectDocUpdateThroughSections (T13355)', () => {
     ).toBe(true);
   });
 
+  it('T13835/T13836: no landed head section is silently lost from the merged text over random concurrent shapes', async () => {
+    // The plan-level property (section-merge.test.ts) through the real write
+    // path: what lands, not what the plan says. Deterministic LCG per iteration.
+    const rng = (seed: number) => () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed / 2147483648;
+    };
+    const mutate = (r: () => number, doc: readonly string[], tag: string): string[] => {
+      const out = [...doc];
+      const ops = ['insert', 'dup', 'delete', 'rename', 'append', 'replace', 'none'] as const;
+      const op = ops[Math.floor(r() * ops.length)];
+      const i = 1 + Math.floor(r() * (out.length - 1));
+      if (op === 'insert') out.splice(i, 0, `## ${tag} New\n\n${tag} body`);
+      if (op === 'dup') out.splice(i, 0, `## Notes\n\n${tag} dup`);
+      const j = 1 + Math.floor(r() * (out.length - 1));
+      const text = out[j] ?? '';
+      const nl = text.indexOf('\n');
+      if (op === 'delete') out.splice(j, 1);
+      if (op === 'rename') out[j] = `## ${tag} Renamed${text.slice(nl)}`;
+      if (op === 'append') out[j] = `${text}\n\n${tag} line.`;
+      if (op === 'replace') out[j] = `${text.slice(0, nl)}\n\n${tag} rewrite`;
+      return out;
+    };
+    const base = ['# Doc', '## Alpha\n\na', '## Notes\n\nn1', '## Beta\n\nb', '## Notes\n\nn2'];
+    const refById = new Map(sectionIds(base).map((id, k) => [id, base[k]]));
+    for (let iter = 0; iter < 150; iter++) {
+      const r = rng(iter + 1);
+      const head = mutate(r, base, 'A');
+      const incoming = mutate(r, base, 'B');
+      const slug = `prop-doc-${iter}`;
+      const at = 1000 + iter * 10;
+      await projectDocUpdateThroughSections(tempDir, {
+        slug,
+        authorAgentId: 'agent-seed',
+        content: base.join('\n'),
+        hlc: hlcAt(at),
+      });
+      await projectDocUpdateThroughSections(tempDir, {
+        slug,
+        authorAgentId: 'agent-a',
+        content: head.join('\n'),
+        hlc: hlcAt(at + 1),
+      });
+      const b = await projectDocUpdateThroughSections(tempDir, {
+        slug,
+        authorAgentId: 'agent-b',
+        content: incoming.join('\n'),
+        baseSections: base,
+        hlc: hlcAt(at + 2),
+      });
+      const merged = splitDocIntoSections(b.mergedText);
+      const conflicted = new Set(b.conflicts.map((c) => c.sectionId));
+      for (const [k, id] of sectionIds(head).entries()) {
+        const text = head[k] ?? '';
+        // Kept (or grown by B's append), named in a conflict, or an unchanged
+        // section B was entitled to edit or delete.
+        const kept =
+          merged.some((m) => m.startsWith(text)) ||
+          conflicted.has(id) ||
+          conflicted.has(id.replace(/~\d+$/, '')) ||
+          refById.get(id) === text;
+        expect(kept, `iteration ${iter}: head section ${id} lost`).toBe(true);
+      }
+      // B's authored lines land, or the write names a conflict.
+      for (const line of incoming
+        .join('\n')
+        .split('\n')
+        .filter((l) => l.startsWith('B '))) {
+        expect(
+          b.mergedText.includes(line) || b.conflicts.length > 0,
+          `iteration ${iter}: B line "${line}" lost`,
+        ).toBe(true);
+      }
+    }
+  }, 120_000);
+
   it('T13842: previewDocUpdateThroughSections returns the merged text the projection lands, and writes nothing', async () => {
     await projectDocUpdateThroughSections(tempDir, {
       slug: 'plan-doc',

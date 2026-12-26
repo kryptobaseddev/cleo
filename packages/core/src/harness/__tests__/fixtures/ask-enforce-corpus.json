@@ -275,6 +275,36 @@
       "text": "Checked whether the reviewer will approve the cap raise; the approval landed at 10d1669."
     },
     {
+      "id": "n34",
+      "expect": "allow",
+      "text": "No decision needed from you; three things moved:"
+    },
+    {
+      "id": "n35",
+      "expect": "allow",
+      "text": "**No   decision needed** from you. The work is continuing."
+    },
+    {
+      "id": "n36",
+      "expect": "allow",
+      "text": "Nothing needs you."
+    },
+    {
+      "id": "p22",
+      "expect": "block",
+      "text": "No decision needed on the first item, but please choose a deployment target."
+    },
+    {
+      "id": "p23",
+      "expect": "block",
+      "text": "No decision needed on rollout. Should I delete the branch?"
+    },
+    {
+      "id": "p24",
+      "expect": "block",
+      "text": "No decision needed on the patch, decision needed on the release."
+    },
+    {
       "id": "p21",
       "expect": "block",
       "text": "Everything is green. OK to proceed with the merge?"

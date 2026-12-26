@@ -12,6 +12,7 @@ import type {
   DisposeWorktreeResult,
   Task,
   TaskStatus,
+  WorkGraphTreeResult,
   WorktreeDisposalBlockers,
 } from '@cleocode/contracts';
 import {
@@ -55,6 +56,7 @@ import { coreTaskTree } from './task-tree.js';
 export {
   taskBatchValidate,
   taskClaim,
+  taskClaimShow,
   taskComplexityEstimate,
   taskDepends,
   taskDepsCycles,
@@ -437,6 +439,40 @@ export async function taskBlockers(
   } catch (err: unknown) {
     return nonCrudEngineError(err, 'Task database not initialized');
   }
+}
+
+/**
+ * Read one page of a project's containment tree for tasks.tree.
+ * @param projectRoot - Owning project directory.
+ * @param input - Untrusted gateway parameters with required rootId.
+ * @returns Descendants only, or an explicit failure for a missing root.
+ * @task T15134
+ */
+export async function taskContainmentTree(
+  projectRoot: string,
+  input: unknown,
+): Promise<EngineResult<WorkGraphTreeResult>> {
+  const { tasksTreeParamsSchema } = await import('@cleocode/contracts/workgraph.js');
+  const params = tasksTreeParamsSchema.strict().safeParse(input);
+  if (!params.success || !params.data.rootId.trim() || params.data.cursor?.trim() === '') {
+    // @sync-invariant none:input-shape reject invalid containment read arguments before accessing the store
+    return engineError(
+      'E_INVALID_INPUT',
+      'tasks.tree requires rootId, optional nonnegative maxDepth, nonempty cursor and limit from 1 to 500',
+    );
+  }
+  const { rootId } = params.data;
+  const accessor = await getTaskAccessor(projectRoot);
+  if (!(await accessor.loadSingleTask(rootId))) {
+    // @sync-invariant none:local-only a missing read root never mutates or broadens the query
+    return engineError('E_NOT_FOUND', `Task ${rootId} not found`);
+  }
+  const { getNativeTasksDb } = await import('../store/sqlite.js');
+  const db = getNativeTasksDb(projectRoot);
+  // @sync-invariant none:local-only the local containment reader requires an open task store
+  if (!db) return engineError('E_DB_ERROR', 'Cannot read the project task store');
+  const { SqliteWorkGraphContainmentQueryService } = await import('../workgraph/containment.js');
+  return engineSuccess(new SqliteWorkGraphContainmentQueryService(db).tree(params.data));
 }
 
 /**

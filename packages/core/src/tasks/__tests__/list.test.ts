@@ -238,7 +238,13 @@ describe('listTasks', () => {
     }));
     await seedTasks(accessor, tasks);
 
-    const page1 = await listTasks({ limit: 3, offset: 0 }, env.tempDir, accessor);
+    const page1 = await listTasks({ limit: 3, offset: 0 }, env.tempDir, {
+      ...accessor,
+      queryTasks(filters) {
+        expect(filters).toMatchObject({ limit: 3, offset: 0 });
+        return accessor.queryTasks(filters);
+      },
+    });
     expect(page1.tasks).toHaveLength(3);
     expect(page1.page.mode).toBe('offset');
     if (page1.page.mode === 'offset') {

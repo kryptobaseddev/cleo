@@ -12,7 +12,12 @@
  * @task T4478
  */
 
-import type { Session, TaskWorkState } from '@cleocode/contracts';
+import type {
+  Session,
+  SessionEndParams,
+  SessionEndResult,
+  TaskWorkState,
+} from '@cleocode/contracts';
 import type { OrchestrateHandoffParams } from '@cleocode/contracts/operations/orchestrate';
 import { type EngineResult, engineError } from '../engine-result.js';
 import { getProjectRoot } from '../paths.js';
@@ -52,7 +57,8 @@ export interface HandoffFailureDetails {
   idempotency: {
     key: string | null;
     policy: 'non-idempotent';
-    safeRetryFrom: 'start' | 'orchestrate.spawn';
+    /** `session.show`: read the session first; its status decides which step to resume. */
+    safeRetryFrom: 'start' | 'session.show' | 'orchestrate.spawn';
     reason: string;
   };
   steps: HandoffState;
@@ -91,7 +97,8 @@ export interface HandoffSessionOps {
   sessionEnd: (
     projectRoot: string,
     note?: string,
-  ) => Promise<EngineResult<{ sessionId: string; ended: boolean; memoryPrompt?: string }>>;
+    params?: Pick<SessionEndParams, 'sessionId' | 'nextAction'>,
+  ) => Promise<EngineResult<SessionEndResult>>;
   /** Inject handoff context into the session record. */
   sessionContextInject: (
     protocolType: string,
@@ -149,7 +156,7 @@ export async function orchestrateHandoff(
   const idempotency = {
     key: params.idempotencyKey ?? null,
     policy: 'non-idempotent' as const,
-    safeRetryFrom: 'start' as 'start' | 'orchestrate.spawn',
+    safeRetryFrom: 'start' as HandoffFailureDetails['idempotency']['safeRetryFrom'],
     reason:
       'session.end and orchestrate.spawn mutate state and may be executed independently on retry',
   };
@@ -211,7 +218,18 @@ export async function orchestrateHandoff(
     );
   }
 
-  activeSessionId = preflight.data.session.id;
+  const session = preflight.data.session;
+  activeSessionId = session.id;
+  const hasInstructions = params.note !== undefined || params.nextAction !== undefined;
+  // End may have moved the only copy into the debrief before this session resumed.
+  const { readDebriefHandoff } = await import('../sessions/handoff.js');
+  if (hasInstructions && (session.handoffJson != null || readDebriefHandoff(session))) {
+    // @sync-invariant session.handoff.append-only a resumed predecessor already has a write-once handoff
+    return engineError('E_ALREADY_EXISTS', 'This session already has a handoff and remains open.', {
+      details: { sessionId: activeSessionId, ended: false, handoffVerified: false },
+      fix: `Save the new instructions on ${params.taskId} and hand off without replacing the existing note or next action.`,
+    });
+  }
 
   const injectResult = sessionOps.sessionContextInject(
     params.protocolType,
@@ -237,12 +255,29 @@ export async function orchestrateHandoff(
   steps.contextInject.status = 'completed';
   steps.contextInject.message = 'Handoff context injected';
 
-  const endResult = await sessionOps.sessionEnd(root, params.note);
+  const endResult = await sessionOps.sessionEnd(root, params.note, {
+    nextAction: params.nextAction,
+  });
   if (!endResult.success) {
+    // A failed readback may follow a committed end. Preserve its recovery
+    // receipt so callers can inspect the session before retrying.
+    const detail = endResult.error.details;
+    if (detail && typeof detail === 'object' && 'ended' in detail && detail.ended === true)
+      return endResult;
     steps.sessionEnd.status = 'failed';
     steps.sessionEnd.message = endResult.error?.message;
     steps.spawn.status = 'skipped';
     steps.spawn.message = 'Blocked by session.end failure';
+    if (detail && typeof detail === 'object' && 'ended' in detail && detail.ended === 'unknown') {
+      // The commit may have landed, so a retry from the start could be refused or end another session.
+      idempotency.safeRetryFrom = 'session.show';
+      // @sync-invariant none:local-only reports an unconfirmed end; the handoff wrote nothing here
+      return engineError(endResult.error.code, endResult.error.message, {
+        // The end's own receipt stays intact; the handoff adds where it stopped.
+        details: { ...detail, activeSessionId, endedSessionId, idempotency, steps },
+        fix: `Run 'cleo session show ${activeSessionId} --include debrief'. If its status is ended, resume at step 3: 'cleo orchestrate spawn ${params.taskId}'. If it is active, rerun the handoff.`,
+      });
+    }
     return failWithStep(
       endResult.error?.code ?? 'E_GENERAL',
       endResult.error?.message ?? 'Failed to end predecessor session',
@@ -267,6 +302,32 @@ export async function orchestrateHandoff(
 
   steps.sessionEnd.status = 'completed';
   steps.sessionEnd.message = `Ended session ${endedSessionId}`;
+
+  if (hasInstructions) {
+    const verified = await confirmHandoff(root, endedSessionId, params).catch(() => false);
+    if (!verified) {
+      steps.spawn.status = 'skipped';
+      steps.spawn.message = 'Blocked by unverified handoff instructions';
+      idempotency.safeRetryFrom = 'orchestrate.spawn';
+      // @sync-invariant none:local-only disclose partial completion without repeating session end
+      return engineError(
+        'E_HANDOFF_UNVERIFIED',
+        'The session ended but the handoff instructions could not be confirmed.',
+        {
+          details: {
+            failedStep: 'session.end',
+            activeSessionId,
+            endedSessionId,
+            ended: true,
+            handoffVerified: false,
+            idempotency,
+            steps,
+          },
+          fix: `Check cleo session show ${endedSessionId} --include debrief. Save missing instructions on ${params.taskId} before retrying only orchestrate.spawn.`,
+        },
+      );
+    }
+  }
 
   const spawnResult = await orchestrateSpawn(
     params.taskId,
@@ -304,4 +365,20 @@ export async function orchestrateHandoff(
       spawn: spawnResult.data,
     },
   };
+}
+
+/** Older session-end implementations record a focus note without writing a readable handoff. */
+async function confirmHandoff(
+  root: string,
+  sessionId: string,
+  { note, nextAction }: OrchestrateHandoffParams,
+): Promise<boolean> {
+  const { computeHandoff, getHandoff, persistHandoff } = await import('../sessions/handoff.js');
+  let saved = await getHandoff(root, sessionId);
+  if (!saved) {
+    const handoff = await computeHandoff(root, { sessionId, note, nextAction });
+    await persistHandoff(root, sessionId, handoff);
+    saved = await getHandoff(root, sessionId);
+  }
+  return saved?.note === (note ?? null) && saved.nextAction === (nextAction ?? null);
 }

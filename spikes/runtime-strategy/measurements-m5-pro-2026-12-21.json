@@ -1,0 +1,1238 @@
+{
+  "schemaVersion": "1.0.0",
+  "task": "T15379",
+  "measuredAt": "2026-12-21T08:30:00Z",
+  "gitCommit": "1cdd0c16a9427f7d41154cd3234256bebc067c77",
+  "hardware": {
+    "platform": "darwin",
+    "release": "27.2.0",
+    "cpu": "Apple M5 Pro",
+    "cores": 18,
+    "ramGiB": 64
+  },
+  "runtimes": {
+    "node24": "v24.21.0",
+    "node26": "v26.12.1",
+    "bun": "1.4.2",
+    "cleoInstalled": "2026.12.14",
+    "rust": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
+    "cargo": "cargo 1.94.0 (85eff7c80 2026-01-15)",
+    "pnpm": "10.30.0",
+    "macos": "macOS 27.2.1 (Build 26B131)"
+  },
+  "fixtures": {
+    "synthetic": {
+      "tasks": 405,
+      "dependencies": 120,
+      "sessions": 25,
+      "observations": 180,
+      "dbSizeBytes": 4823449,
+      "note": "Isolated sandbox fixture initialized via installed @cleocode/cleo@2026.12.14, matching T15341 synthetic scale"
+    },
+    "realStoreSnapshot": {
+      "source": "APFS read-only clone of static backup snapshot tasks-20261221-001333.db (live cleo.db never opened)",
+      "dbSizeGiB": 2.1,
+      "tables": 251,
+      "tasks": 8290,
+      "sessions": 949,
+      "acceptanceCriteria": 39983,
+      "dependencies": 2166,
+      "schemaParseBreakdownMs": {
+        "openMs": 0.181,
+        "firstQuerySchemaParseMs": 24.97,
+        "secondQueryMs": 0.015
+      }
+    }
+  },
+  "localM5Pro": {
+    "floor": {
+      "node24": {
+        "label": "floor:node24",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 33.5,
+          "p95": 38.19,
+          "min": 31.53
+        },
+        "rssMiB": {
+          "p50": 42.23,
+          "p95": 42.45
+        },
+        "stdoutBytes": 0
+      },
+      "node26": {
+        "label": "floor:node26",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 36.77,
+          "p95": 40.16,
+          "min": 33.41
+        },
+        "rssMiB": {
+          "p50": 47.77,
+          "p95": 47.89
+        },
+        "stdoutBytes": 0
+      },
+      "bun14": {
+        "label": "floor:bun14",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 7.62,
+          "p95": 8.18,
+          "min": 6.55
+        },
+        "rssMiB": {
+          "p50": 2.98,
+          "p95": 3
+        },
+        "stdoutBytes": 2155
+      },
+      "cleoWarmOffline": {
+        "label": "floor:cleo-warm --version",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 5.59,
+          "p95": 6.26,
+          "min": 4.95
+        },
+        "rssMiB": {
+          "p50": 2.17,
+          "p95": 2.19
+        },
+        "stdoutBytes": 391
+      }
+    },
+    "cleoColdNode24": {
+      "version": {
+        "label": "node24:cold --version",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 63.38,
+          "p95": 72.26,
+          "min": 58.28
+        },
+        "rssMiB": {
+          "p50": 64.23,
+          "p95": 64.42
+        },
+        "stdoutBytes": 391
+      },
+      "show": {
+        "label": "node24:cold show T003",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 311.82,
+          "p95": 346.69,
+          "min": 290.67
+        },
+        "rssMiB": {
+          "p50": 132.45,
+          "p95": 132.88
+        },
+        "stdoutBytes": 1563
+      },
+      "find": {
+        "label": "node24:cold find planner",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 325.07,
+          "p95": 362.25,
+          "min": 289.51
+        },
+        "rssMiB": {
+          "p50": 139.8,
+          "p95": 147.34
+        },
+        "stdoutBytes": 16451
+      },
+      "list": {
+        "label": "node24:cold list --limit 20",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 300.42,
+          "p95": 315.92,
+          "min": 265.39
+        },
+        "rssMiB": {
+          "p50": 131.84,
+          "p95": 133.69
+        },
+        "stdoutBytes": 10643
+      },
+      "current": {
+        "label": "node24:cold current",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 297.84,
+          "p95": 333.15,
+          "min": 261.87
+        },
+        "rssMiB": {
+          "p50": 131.56,
+          "p95": 131.78
+        },
+        "stdoutBytes": 412
+      },
+      "next": {
+        "label": "node24:cold next",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 443.67,
+          "p95": 506.26,
+          "min": 366.74
+        },
+        "rssMiB": {
+          "p50": 168.38,
+          "p95": 169.06
+        },
+        "stdoutBytes": 513
+      },
+      "resume": {
+        "label": "node24:cold resume --no-prs --no-mbx",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 435.31,
+          "p95": 446.43,
+          "min": 379.21
+        },
+        "rssMiB": {
+          "p50": 165.39,
+          "p95": 176.5
+        },
+        "stdoutBytes": 26015
+      },
+      "briefing": {
+        "label": "node24:cold briefing",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 878.51,
+          "p95": 999.58,
+          "min": 816.57
+        },
+        "rssMiB": {
+          "p50": 206.44,
+          "p95": 209.47
+        },
+        "stdoutBytes": 7585
+      },
+      "memoryFind": {
+        "label": "node24:cold memory find planner",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 503.88,
+          "p95": 578.67,
+          "min": 475.14
+        },
+        "rssMiB": {
+          "p50": 172.8,
+          "p95": 190.33
+        },
+        "stdoutBytes": 3319
+      }
+    },
+    "cleoColdNode26": {
+      "version": {
+        "label": "node26:cold --version",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 66.78,
+          "p95": 74.02,
+          "min": 63.04
+        },
+        "rssMiB": {
+          "p50": 66.73,
+          "p95": 67.02
+        },
+        "stdoutBytes": 391
+      },
+      "show": {
+        "label": "node26:cold show T003",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 319.15,
+          "p95": 371.04,
+          "min": 286.25
+        },
+        "rssMiB": {
+          "p50": 138.03,
+          "p95": 138.73
+        },
+        "stdoutBytes": 1563
+      },
+      "find": {
+        "label": "node26:cold find planner",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 353.01,
+          "p95": 380.41,
+          "min": 331.45
+        },
+        "rssMiB": {
+          "p50": 146.97,
+          "p95": 154.8
+        },
+        "stdoutBytes": 16451
+      },
+      "resume": {
+        "label": "node26:cold resume --no-prs --no-mbx",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 536.92,
+          "p95": 564.23,
+          "min": 484.54
+        },
+        "rssMiB": {
+          "p50": 174.2,
+          "p95": 175.83
+        },
+        "stdoutBytes": 26015
+      },
+      "briefing": {
+        "label": "node26:cold briefing",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 903.05,
+          "p95": 988.76,
+          "min": 871.79
+        },
+        "rssMiB": {
+          "p50": 202.28,
+          "p95": 202.89
+        },
+        "stdoutBytes": 7585
+      }
+    },
+    "cleoColdBun14": {
+      "version": {
+        "label": "bun14:cleo --version",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 35.59,
+          "p95": 40.5,
+          "min": 33.2
+        },
+        "rssMiB": {
+          "p50": 37.17,
+          "p95": 39.16
+        },
+        "stdoutBytes": 391
+      },
+      "show": {
+        "label": "bun14:cleo show T003",
+        "ok": false,
+        "exitCode": 1,
+        "error": "[cleo] Project encounter registration failed: the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.\nnote: on macOS, install a full SQLite (e.g. `brew install sqlite`) and call `require(\"bun:sqlite\").Database.setCustomSQLite(path)` before opening a database.",
+        "wallMs": {
+          "p50": 173.1
+        },
+        "rssMiB": {
+          "p50": 98.2
+        }
+      },
+      "find": {
+        "label": "bun14:cleo find planner",
+        "ok": false,
+        "exitCode": 1,
+        "error": "[cleo] Project encounter registration failed: the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.\nnote: on macOS, install a full SQLite (e.g. `brew install sqlite`) and call `require(\"bun:sqlite\").Database.setCustomSQLite(path)` before opening a database.",
+        "wallMs": {
+          "p50": 141.47
+        },
+        "rssMiB": {
+          "p50": 77.33
+        }
+      },
+      "resume": {
+        "label": "bun14:cleo resume",
+        "ok": false,
+        "exitCode": 1,
+        "error": "[cleo] Project encounter registration failed: the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.\nnote: on macOS, install a full SQLite (e.g. `brew install sqlite`) and call `require(\"bun:sqlite\").Database.setCustomSQLite(path)` before opening a database.",
+        "wallMs": {
+          "p50": 156.27
+        },
+        "rssMiB": {
+          "p50": 89.98
+        }
+      },
+      "briefing": {
+        "label": "bun14:cleo briefing",
+        "ok": false,
+        "exitCode": 1,
+        "error": "[cleo] Project encounter registration failed: the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.\nnote: on macOS, install a full SQLite (e.g. `brew install sqlite`) and call `require(\"bun:sqlite\").Database.setCustomSQLite(path)` before opening a database.",
+        "wallMs": {
+          "p50": 218.19
+        },
+        "rssMiB": {
+          "p50": 105.2
+        }
+      }
+    },
+    "cleoWarmNode24": {
+      "ok": true,
+      "daemonRssMiB": 190.83,
+      "daemonState": {
+        "pid": 88536,
+        "version": "2026.12.14",
+        "startedAt": "2026-12-21T08:27:40.146Z",
+        "served": 55,
+        "rssMb": 191,
+        "lastRequestAt": "2026-12-21T08:27:41.381Z"
+      },
+      "workloads": {
+        "warm:version": {
+          "label": "warm:version",
+          "ok": true,
+          "runs": 9,
+          "wallMs": {
+            "p50": 6.57,
+            "p95": 7.15,
+            "min": 6.1
+          },
+          "rssMiB": {
+            "p50": 2.17,
+            "p95": 2.19
+          },
+          "stdoutBytes": 391
+        },
+        "warm:show": {
+          "label": "warm:show",
+          "ok": true,
+          "runs": 9,
+          "wallMs": {
+            "p50": 15.06,
+            "p95": 18.44,
+            "min": 12.35
+          },
+          "rssMiB": {
+            "p50": 2.33,
+            "p95": 2.38
+          },
+          "stdoutBytes": 1563
+        },
+        "warm:find": {
+          "label": "warm:find",
+          "ok": true,
+          "runs": 9,
+          "wallMs": {
+            "p50": 12.82,
+            "p95": 13.83,
+            "min": 12.05
+          },
+          "rssMiB": {
+            "p50": 2.33,
+            "p95": 2.39
+          },
+          "stdoutBytes": 16451
+        },
+        "warm:list": {
+          "label": "warm:list",
+          "ok": true,
+          "runs": 9,
+          "wallMs": {
+            "p50": 10.75,
+            "p95": 11.66,
+            "min": 10.05
+          },
+          "rssMiB": {
+            "p50": 2.31,
+            "p95": 2.34
+          },
+          "stdoutBytes": 10643
+        },
+        "warm:current": {
+          "label": "warm:current",
+          "ok": true,
+          "runs": 9,
+          "wallMs": {
+            "p50": 11.05,
+            "p95": 11.73,
+            "min": 9.55
+          },
+          "rssMiB": {
+            "p50": 2.3,
+            "p95": 2.34
+          },
+          "stdoutBytes": 412
+        },
+        "warm:next": {
+          "label": "warm:next",
+          "ok": true,
+          "runs": 9,
+          "wallMs": {
+            "p50": 11.11,
+            "p95": 14.46,
+            "min": 10.54
+          },
+          "rssMiB": {
+            "p50": 2.28,
+            "p95": 2.36
+          },
+          "stdoutBytes": 513
+        }
+      }
+    },
+    "mcpBoard": {
+      "node24": {
+        "label": "mcp:session-board (node24)",
+        "ok": true,
+        "coldBootPlusFirstMs": 1941.47,
+        "firstCallMs": 365.78,
+        "warmCallMs": {
+          "p50": 36.35,
+          "p95": 40.18
+        },
+        "serverRssMiB": 435.39
+      },
+      "node26": {
+        "label": "mcp:session-board (node26)",
+        "ok": true,
+        "coldBootPlusFirstMs": 1262.14,
+        "firstCallMs": 219.56,
+        "warmCallMs": {
+          "p50": 28.59,
+          "p95": 30.65
+        },
+        "serverRssMiB": 346.63
+      },
+      "bun14": {
+        "label": "mcp:session-board (bun14)",
+        "ok": false,
+        "coldBootPlusFirstMs": 621.64,
+        "error": "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"meta\\\":{\\\"gateway\\\":\\\"query\\\",\\\"domain\\\":\\\"session\\\",\\\"operation\\\":\\\"board\\\",\\\"timestamp\\\":\\\"2026-12-21T08:27:46.447Z\\\",\\\"duration_ms\\\":12,\\\"source\\\":\\\"mcp\\\",\\\"requestId\\\":\\\"78026efb-74af-4732-b053-c1bb0435ee8c\\\",\\\"sessionId\\\":\\\"ses_20261221082123_6ffdda\\\",\\\"originSessionId\\\":\\\"4e34e1cb-378a-422c-8981-1e7b03da0afe\\\",\\\"executionSessionId\\\":\\\"4e34e1cb-378a-422c-",
+        "stderr": "{\"level\":\"ERROR\",\"time\":1797841666446,\"pid\":91463,\"hostname\":\"Mac-mini.local\",\"subsystem\":\"domain:session\",\"gateway\":\"query\",\"domain\":\"session\",\"operation\":\"board\",\"err\":{\"type\":\"Error\",\"message\":\"the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.\\nnote: on macOS, install a full SQLite (e.g. `brew install sqlite`) and call `require(\\\"bun:sqlite\\\").Database.setCustomSQLite(path)` "
+      }
+    },
+    "spikesSynth": {
+      "node24Show": {
+        "label": "spike:node24 show (synth)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 38.2,
+          "p95": 42.75,
+          "min": 37.22
+        },
+        "rssMiB": {
+          "p50": 49.17,
+          "p95": 49.39
+        },
+        "stdoutBytes": 740
+      },
+      "node26Show": {
+        "label": "spike:node26 show (synth)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 40.4,
+          "p95": 42.31,
+          "min": 38.66
+        },
+        "rssMiB": {
+          "p50": 55.33,
+          "p95": 55.44
+        },
+        "stdoutBytes": 749
+      },
+      "bunNativeShow": {
+        "label": "spike:bun:sqlite show (synth)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 25.58,
+          "p95": 26.53,
+          "min": 24.75
+        },
+        "rssMiB": {
+          "p50": 25.16,
+          "p95": 25.2
+        },
+        "stdoutBytes": 745
+      },
+      "bunNodeCompatShow": {
+        "label": "spike:bun node:sqlite show (synth)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 26.14,
+          "p95": 29.54,
+          "min": 24.05
+        },
+        "rssMiB": {
+          "p50": 25.38,
+          "p95": 25.39
+        },
+        "stdoutBytes": 746
+      },
+      "bunAllowExtProbe": {
+        "label": "spike:bun allowExtension probe",
+        "ok": false,
+        "exitCode": 1,
+        "error": "53 |       close: () => db.close(),\n54 |     };\n55 |   }\n56 |   const { DatabaseSync } = await import('node:sqlite');\n57 |   // db-open-allowed: T15379 runtime benchmark spike on disposable/read-only copy\n58 |   const db = new DatabaseSync(dbPath, { readOnly, allowExtension });\n                  ^\nerror: the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.\nnote: on macOS, install a full SQLite (e.g. `brew install sqlite`) and call `require(\"bun:sqlite\").Database.setCustomSQLite(path)` before opening a database.\n code: \"ERR_LOAD_SQLITE_EXTENSION\"\n\n      at openDb (/Users/keatonh",
+        "wallMs": {
+          "p50": 16.81
+        },
+        "rssMiB": {
+          "p50": 19.75
+        }
+      },
+      "node24Find": {
+        "label": "spike:node24 find (synth)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 40.13,
+          "p95": 44.82,
+          "min": 38.51
+        },
+        "rssMiB": {
+          "p50": 49.45,
+          "p95": 49.72
+        },
+        "stdoutBytes": 2707
+      },
+      "bunNativeFind": {
+        "label": "spike:bun:sqlite find (synth)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 25.32,
+          "p95": 27.27,
+          "min": 24.89
+        },
+        "rssMiB": {
+          "p50": 25.13,
+          "p95": 25.17
+        },
+        "stdoutBytes": 2694
+      }
+    },
+    "spikesReal2GB": {
+      "node24Show": {
+        "label": "spike:node24 show (real 2.1GB)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 65.41,
+          "p95": 66.81,
+          "min": 61.46
+        },
+        "rssMiB": {
+          "p50": 65.44,
+          "p95": 65.63
+        },
+        "stdoutBytes": 3337
+      },
+      "node26Show": {
+        "label": "spike:node26 show (real 2.1GB)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 69.39,
+          "p95": 73.09,
+          "min": 64.1
+        },
+        "rssMiB": {
+          "p50": 71.5,
+          "p95": 71.92
+        },
+        "stdoutBytes": 3346
+      },
+      "bunNativeShow": {
+        "label": "spike:bun:sqlite show (real 2.1GB)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 57.02,
+          "p95": 61.96,
+          "min": 52.69
+        },
+        "rssMiB": {
+          "p50": 41.2,
+          "p95": 41.28
+        },
+        "stdoutBytes": 3332
+      },
+      "bunNodeCompatShow": {
+        "label": "spike:bun node:sqlite show (real 2.1GB)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 54.1,
+          "p95": 56.16,
+          "min": 49.42
+        },
+        "rssMiB": {
+          "p50": 42.08,
+          "p95": 42.3
+        },
+        "stdoutBytes": 3333
+      },
+      "node24Find": {
+        "label": "spike:node24 find (real 2.1GB)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 78.45,
+          "p95": 85.12,
+          "min": 75.24
+        },
+        "rssMiB": {
+          "p50": 66.48,
+          "p95": 66.78
+        },
+        "stdoutBytes": 4177
+      },
+      "bunNativeFind": {
+        "label": "spike:bun:sqlite find (real 2.1GB)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 67.05,
+          "p95": 72.07,
+          "min": 61
+        },
+        "rssMiB": {
+          "p50": 45.23,
+          "p95": 45.38
+        },
+        "stdoutBytes": 4172
+      }
+    },
+    "storeBench": {
+      "node24NodeSqlite": {
+        "driver": "node-v24.21.0-node:sqlite",
+        "allowExtension": true,
+        "sqliteVersion": "3.53.4",
+        "extensionProbe": {
+          "supported": true,
+          "error": "dlopen(__nonexistent_probe__.dylib, 0x000A): tried: '__nonexistent_probe__.dylib' (no such file), '/System/Volumes/Preboot/Cryptexes/OS__nonexistent_probe__.dylib' (no such file), '/usr/lib/__nonexistent_probe__.dylib' (no such file, not in dyld cache), '__nonexistent_probe__.dylib' (no such file)"
+        },
+        "iters": 50,
+        "openMs": {
+          "p50": 2.5529170000000008,
+          "p95": 2.8730410000000006
+        },
+        "readMs": {
+          "p50": 0.0026670000000024174,
+          "p95": 0.008875000000017508
+        },
+        "writeTxnMs": {
+          "p50": 1.1848750000000052,
+          "p95": 1.701166999999998
+        },
+        "processRssMiB": 60.08,
+        "ok": true
+      },
+      "node26NodeSqlite": {
+        "driver": "node-v26.12.1-node:sqlite",
+        "allowExtension": true,
+        "sqliteVersion": "3.54.0",
+        "extensionProbe": {
+          "supported": true,
+          "error": "dlopen(__nonexistent_probe__.dylib, 0x000A): tried: '__nonexistent_probe__.dylib' (no such file), '/System/Volumes/Preboot/Cryptexes/OS__nonexistent_probe__.dylib' (no such file), '/usr/lib/__nonexistent_probe__.dylib' (no such file, not in dyld cache), '__nonexistent_probe__.dylib' (no such file)"
+        },
+        "iters": 50,
+        "openMs": {
+          "p50": 2.6757499999999936,
+          "p95": 3.2822499999999906
+        },
+        "readMs": {
+          "p50": 0.0019169999999917309,
+          "p95": 0.004542000000014923
+        },
+        "writeTxnMs": {
+          "p50": 0.9939589999999896,
+          "p95": 1.3725000000000023
+        },
+        "processRssMiB": 65.94,
+        "ok": true
+      },
+      "bunSqliteNative": {
+        "driver": "bun-1.4.2-bun:sqlite",
+        "allowExtension": false,
+        "sqliteVersion": "3.54.0",
+        "extensionProbe": {
+          "supported": false,
+          "error": "This build of sqlite3 does not support dynamic extension loading"
+        },
+        "iters": 50,
+        "openMs": {
+          "p50": 2.504,
+          "p95": 2.759
+        },
+        "readMs": {
+          "p50": 0.0025,
+          "p95": 0.0102
+        },
+        "writeTxnMs": {
+          "p50": 0.2206,
+          "p95": 2.4093
+        },
+        "processRssMiB": 31.36,
+        "ok": true
+      },
+      "bunNodeSqliteDefault": {
+        "driver": "bun-1.4.2-node:sqlite",
+        "allowExtension": false,
+        "sqliteVersion": "3.54.0",
+        "extensionProbe": {
+          "supported": false,
+          "error": "extension loading is not allowed"
+        },
+        "iters": 50,
+        "openMs": {
+          "p50": 2.4023329999999987,
+          "p95": 2.9072910000000007
+        },
+        "readMs": {
+          "p50": 0.003084000000001197,
+          "p95": 0.008874999999989086
+        },
+        "writeTxnMs": {
+          "p50": 0.5424579999999821,
+          "p95": 1.9361670000000117
+        },
+        "processRssMiB": 39.69,
+        "ok": true
+      },
+      "bunNodeSqliteAllowExt": {
+        "label": "bun14-node:sqlite-allowExt",
+        "ok": false,
+        "exitCode": 1,
+        "error": "53 |       close: () => db.close(),\n54 |     };\n55 |   }\n56 |   const { DatabaseSync } = await import('node:sqlite');\n57 |   // db-open-allowed: T15379 runtime benchmark spike on disposable/read-only copy\n58 |   const db = new DatabaseSync(dbPath, { readOnly, allowExtension });\n                  ^\nerror: the loaded SQLite library was built with SQLITE_OMIT_LOAD_EXTENSION.\nnote: on macOS, install a full SQLite (e.g. `brew install sqlite`) and call `require(\"bun:sqlite\").Database.setCustomSQLite(p"
+      }
+    },
+    "rustSpikes": {
+      "version": {
+        "label": "spike:rust --version",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 6.02,
+          "p95": 6.58,
+          "min": 5.29
+        },
+        "rssMiB": {
+          "p50": 2.13,
+          "p95": 2.13
+        },
+        "stdoutBytes": 162
+      },
+      "showSynth": {
+        "label": "spike:rust show (synth)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 9.8,
+          "p95": 10.44,
+          "min": 9.51
+        },
+        "rssMiB": {
+          "p50": 4.69,
+          "p95": 4.8
+        },
+        "stdoutBytes": 738
+      },
+      "findSynth": {
+        "label": "spike:rust find (synth)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 9.46,
+          "p95": 10.19,
+          "min": 8.73
+        },
+        "rssMiB": {
+          "p50": 4.89,
+          "p95": 4.92
+        },
+        "stdoutBytes": 2676
+      },
+      "showReal2GB": {
+        "label": "spike:rust show (real 2.1GB)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 42.33,
+          "p95": 44.08,
+          "min": 36.85
+        },
+        "rssMiB": {
+          "p50": 21.98,
+          "p95": 22.05
+        },
+        "stdoutBytes": 3325
+      },
+      "findReal2GB": {
+        "label": "spike:rust find (real 2.1GB)",
+        "ok": true,
+        "runs": 9,
+        "wallMs": {
+          "p50": 47.83,
+          "p95": 52.03,
+          "min": 46.83
+        },
+        "rssMiB": {
+          "p50": 23.06,
+          "p95": 23.08
+        },
+        "stdoutBytes": 4145
+      },
+      "storeBench": {
+        "driver": "rust-rusqlite-bundled",
+        "extensionLoadingSupported": true,
+        "iters": 50,
+        "openMs": {
+          "p50": 2.623125,
+          "p95": 3.069458
+        },
+        "readMs": {
+          "p50": 0.0012920000000000002,
+          "p95": 0.002
+        },
+        "sqliteVersion": "3.46.0",
+        "writeTxnMs": {
+          "p50": 1.281083,
+          "p95": 1.6305
+        },
+        "processRssMiB": 6.31,
+        "ok": true
+      }
+    },
+    "napiFfi": {
+      "node24": {
+        "cantLoadMs": 9,
+        "worktreeLoadMs": 6.56,
+        "cantParsePerCallUs": 0.98
+      },
+      "node26": {
+        "cantLoadMs": 3.52,
+        "worktreeLoadMs": 2.54,
+        "cantParsePerCallUs": 0.99
+      },
+      "bun14": {
+        "cantLoadMs": 6.72,
+        "worktreeLoadMs": 1.52,
+        "cantParsePerCallUs": 0.88
+      }
+    },
+    "scopedTestAndBuild": {
+      "bunTestWarningsTs": {
+        "wallS": 0.12,
+        "testsPassed": 12,
+        "testsFailed": 0,
+        "rssMiB": 26.05
+      },
+      "bunTestFirstRunVitestCompat": {
+        "passed": 10,
+        "failed": 1,
+        "error": "TypeError: vi.advanceTimersByTimeAsync is not a function"
+      },
+      "nodeBuiltinTest12": {
+        "wallS": 0.04,
+        "rssMiB": 21.89
+      },
+      "cargoTestLafsCoreCold": {
+        "wallS": 29.1,
+        "rssMiB": 389.56,
+        "note": "33 passed, 4 failed (pre-existing crate test)"
+      },
+      "cargoTestLafsCoreWarm": {
+        "wallS": 0.16,
+        "rssMiB": 77.11
+      },
+      "bunBuildLafsTranspileOnly": {
+        "wallS": 0.01,
+        "outputKb": 77,
+        "rssMiB": 14.78,
+        "typechecked": false
+      },
+      "cargoBuildLafsCoreReleaseCold": {
+        "wallS": 40.47,
+        "rssMiB": 386.19
+      },
+      "cargoBuildLafsCoreReleaseInc": {
+        "wallS": 0.09,
+        "rssMiB": 73.25
+      },
+      "cargoBuildWarmClientReleaseCold": {
+        "wallS": 4.9,
+        "rssMiB": 269.17,
+        "binaryKb": 686
+      },
+      "cargoBuildRustShowSpikeCold": {
+        "wallS": 25,
+        "note": "30 crates incl. bundled libsqlite3-sys"
+      },
+      "cargoBuildRustShowSpikeInc": {
+        "wallS": 5.59,
+        "rssMiB": 282,
+        "binaryMb": 2
+      }
+    }
+  },
+  "ciReferenceRuns": {
+    "scorecardT15341Pr3373": {
+      "runId": 50755445984,
+      "hardware": {
+        "fingerprint": "linux-x64:4c-15gb:ed67f17d",
+        "platform": "linux",
+        "arch": "x64",
+        "cpuModel": "Intel(R) Xeon(R) 6975P-C",
+        "cpuCores": 4,
+        "totalMemoryGb": 15.3,
+        "runner": "Linux-X64-ubuntu26"
+      },
+      "runtime": {
+        "nodeVersion": "v24.16.0",
+        "v8Version": "13.6.233.17-node.49",
+        "platform": "linux",
+        "arch": "x64",
+        "heapCapMb": 1536
+      },
+      "summary": {
+        "workloadCount": 20,
+        "nodeFloorMs": {
+          "p50": 18.5,
+          "p95": 19.9
+        },
+        "totalP50Ms": 5832.5,
+        "totalP95Ms": 5935.2,
+        "geometricMeanP50Ms": 97.28,
+        "geometricMeanP95Ms": 102.46,
+        "totalSpawns": 93,
+        "totalBytes": 176278,
+        "totalO200kTokens": 51392
+      },
+      "workloads": {
+        "bare:version": {
+          "mode": "bare",
+          "p50Ms": 58.7,
+          "p95Ms": 60.2,
+          "spawns": 1,
+          "bytes": 379,
+          "o200kTokens": 152
+        },
+        "bare:show": {
+          "mode": "bare",
+          "p50Ms": 336.1,
+          "p95Ms": 358.2,
+          "spawns": 1,
+          "bytes": 1627,
+          "o200kTokens": 506
+        },
+        "bare:find": {
+          "mode": "bare",
+          "p50Ms": 343.1,
+          "p95Ms": 343.9,
+          "spawns": 1,
+          "bytes": 16567,
+          "o200kTokens": 4922
+        },
+        "bare:list": {
+          "mode": "bare",
+          "p50Ms": 326,
+          "p95Ms": 330.9,
+          "spawns": 1,
+          "bytes": 11056,
+          "o200kTokens": 3313
+        },
+        "bare:current": {
+          "mode": "bare",
+          "p50Ms": 323.1,
+          "p95Ms": 327.6,
+          "spawns": 1,
+          "bytes": 400,
+          "o200kTokens": 150
+        },
+        "bare:next": {
+          "mode": "bare",
+          "p50Ms": 470.4,
+          "p95Ms": 473.8,
+          "spawns": 1,
+          "bytes": 507,
+          "o200kTokens": 183
+        },
+        "bare:resume-default": {
+          "mode": "bare",
+          "p50Ms": 458,
+          "p95Ms": 462.3,
+          "spawns": 7,
+          "bytes": 39885,
+          "o200kTokens": 11166
+        },
+        "bare:resume-paged": {
+          "mode": "bare",
+          "p50Ms": 445.3,
+          "p95Ms": 453.1,
+          "spawns": 7,
+          "bytes": 15170,
+          "o200kTokens": 4648
+        },
+        "bare:briefing": {
+          "mode": "bare",
+          "p50Ms": 710.3,
+          "p95Ms": 713.9,
+          "spawns": 32,
+          "bytes": 8320,
+          "o200kTokens": 2345
+        },
+        "bare:memory-find": {
+          "mode": "bare",
+          "p50Ms": 505.5,
+          "p95Ms": 514.1,
+          "spawns": 1,
+          "bytes": 3502,
+          "o200kTokens": 1211
+        },
+        "bare:docs-fetch": {
+          "mode": "bare",
+          "p50Ms": 555.6,
+          "p95Ms": 566.3,
+          "spawns": 1,
+          "bytes": 4021,
+          "o200kTokens": 1076
+        },
+        "bare:verify-plan": {
+          "mode": "bare",
+          "p50Ms": 609,
+          "p95Ms": 622,
+          "spawns": 27,
+          "bytes": 3952,
+          "o200kTokens": 1159
+        },
+        "bare:orchestrate-status": {
+          "mode": "bare",
+          "p50Ms": 621.3,
+          "p95Ms": 626.6,
+          "spawns": 1,
+          "bytes": 555,
+          "o200kTokens": 208
+        },
+        "warm:version": {
+          "mode": "warm",
+          "p50Ms": 2.3,
+          "p95Ms": 2.4,
+          "spawns": 1,
+          "bytes": 379,
+          "o200kTokens": 150
+        },
+        "warm:show": {
+          "mode": "warm",
+          "p50Ms": 9.1,
+          "p95Ms": 10,
+          "spawns": 1,
+          "bytes": 1627,
+          "o200kTokens": 505
+        },
+        "warm:find": {
+          "mode": "warm",
+          "p50Ms": 8.3,
+          "p95Ms": 9.6,
+          "spawns": 1,
+          "bytes": 16567,
+          "o200kTokens": 4921
+        },
+        "warm:list": {
+          "mode": "warm",
+          "p50Ms": 5.3,
+          "p95Ms": 6,
+          "spawns": 1,
+          "bytes": 11056,
+          "o200kTokens": 3304
+        },
+        "warm:current": {
+          "mode": "warm",
+          "p50Ms": 5.2,
+          "p95Ms": 5.4,
+          "spawns": 1,
+          "bytes": 400,
+          "o200kTokens": 151
+        },
+        "warm:next": {
+          "mode": "warm",
+          "p50Ms": 7.1,
+          "p95Ms": 8.3,
+          "spawns": 1,
+          "bytes": 507,
+          "o200kTokens": 184
+        },
+        "mcp:session-board": {
+          "mode": "mcp",
+          "p50Ms": 32.8,
+          "p95Ms": 40.6,
+          "spawns": 5,
+          "bytes": 39801,
+          "o200kTokens": 11138
+        }
+      }
+    },
+    "mainCiRun50720452726": {
+      "commit": "7f8d0aa03404acbe0e5fee94df497150aab76f83",
+      "buildUbuntuS": 248,
+      "typecheckNode24S": 104,
+      "typecheckNode26S": 93,
+      "repoLintsS": 203,
+      "unitTestsNode24Shards8S": [
+        909,
+        920,
+        1101,
+        769,
+        730,
+        1169,
+        766,
+        1118
+      ],
+      "unitTestsNode26Shards8S": [
+        851,
+        929,
+        960,
+        1010,
+        899,
+        866,
+        1022,
+        1083
+      ]
+    },
+    "releaseRun50663976790": {
+      "tag": "v2026.12.14",
+      "buildVerifyS": 279,
+      "warmPrebuild5TargetsS": {
+        "linuxArm64": 28,
+        "linuxX64": 30,
+        "darwinArm64": 39,
+        "win32X64": 50,
+        "darwinX64": 97
+      },
+      "supervisorPrebuild5TargetsS": {
+        "darwinArm64": 81,
+        "linuxX64": 96,
+        "win32X64": 121,
+        "linuxArm64": 122,
+        "darwinX64": 197
+      },
+      "cantNapiHashHitS": 11,
+      "worktreeNapiHashHitS": 16,
+      "publish19PackagesS": 1294
+    }
+  }
+}

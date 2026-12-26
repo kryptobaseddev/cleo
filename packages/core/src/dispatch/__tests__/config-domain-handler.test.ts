@@ -22,7 +22,9 @@ import { z } from 'zod';
 import { ConfigDomainHandler } from '../config-domain-handler.js';
 
 const SAVED_CLEO_HOME = process.env['CLEO_HOME'];
+const SAVED_CLEO_CONFIG_HOME = process.env['CLEO_CONFIG_HOME'];
 let cleoHomeRoot: string;
+let cleoConfigRoot: string;
 let projectRoot: string;
 const handler = new ConfigDomainHandler();
 
@@ -31,7 +33,7 @@ function uniqueDir(prefix: string): string {
 }
 
 function writeGlobalConfig(obj: unknown): void {
-  writeFileSync(join(cleoHomeRoot, 'config.json'), JSON.stringify(obj));
+  writeFileSync(join(cleoConfigRoot, 'config.json'), JSON.stringify(obj));
 }
 
 function writeProjectConfig(obj: unknown): void {
@@ -44,10 +46,13 @@ function readProjectConfig(): Record<string, unknown> {
 
 beforeEach(() => {
   cleoHomeRoot = uniqueDir('cleo-cfgdomain-home');
+  cleoConfigRoot = uniqueDir('cleo-cfgdomain-config');
   projectRoot = uniqueDir('cleo-cfgdomain-proj');
   mkdirSync(cleoHomeRoot, { recursive: true });
+  mkdirSync(cleoConfigRoot, { recursive: true });
   mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
   process.env['CLEO_HOME'] = cleoHomeRoot;
+  process.env['CLEO_CONFIG_HOME'] = cleoConfigRoot;
 });
 
 afterEach(() => {
@@ -56,7 +61,13 @@ afterEach(() => {
   } else {
     process.env['CLEO_HOME'] = SAVED_CLEO_HOME;
   }
+  if (SAVED_CLEO_CONFIG_HOME === undefined) {
+    delete process.env['CLEO_CONFIG_HOME'];
+  } else {
+    process.env['CLEO_CONFIG_HOME'] = SAVED_CLEO_CONFIG_HOME;
+  }
   rmSync(cleoHomeRoot, { recursive: true, force: true });
+  rmSync(cleoConfigRoot, { recursive: true, force: true });
   rmSync(projectRoot, { recursive: true, force: true });
 });
 

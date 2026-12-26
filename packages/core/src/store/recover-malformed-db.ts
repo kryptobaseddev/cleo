@@ -54,7 +54,6 @@ import type {
   StoreTableHighWater,
 } from '@cleocode/contracts/db-recovery.js';
 import { getCleoHome } from '@cleocode/paths';
-import { z } from 'zod';
 import { inspectStoreRestoreIntent, repairFileHash } from './restore-marker.js';
 import { loadSqliteVecExtension, openNativeDatabase } from './sqlite-native.js';
 
@@ -816,13 +815,33 @@ export const STORE_FRESHNESS_TABLES = [
 ] as const;
 
 const STORE_GENERATION_LIMIT = 256;
-const generationHistorySchema = z.array(z.string().uuid()).min(1).max(STORE_GENERATION_LIMIT);
-const storeGenerationSchema = z
-  .object({
-    current: z.string().uuid(),
-    history: generationHistorySchema,
-  })
-  .refine((g) => g.history.includes(g.current));
+/** A UUID as zod's `z.string().uuid()` accepts it (RFC 9562 variant, versions 1-8, nil, max). */
+const UUID_PATTERN =
+  /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
+
+/**
+ * Validate checkpoint ancestry: a UUID `current` contained in a history of
+ * 1-256 UUIDs. Read on every store open, so it validates without zod.
+ * Returns only the two known fields, as the former zod object did.
+ * Exported for the zod-equivalence test (T15077).
+ *
+ * @param value - A parsed `_store_generation` record.
+ * @returns The generation, or undefined when it is malformed.
+ */
+export function parseStoreGeneration(value: unknown): StoreGeneration | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const { current, history } = value as Record<string, unknown>;
+  if (typeof current !== 'string' || !UUID_PATTERN.test(current)) return undefined;
+  if (
+    !Array.isArray(history) ||
+    history.length < 1 ||
+    history.length > STORE_GENERATION_LIMIT ||
+    !history.every((id): id is string => typeof id === 'string' && UUID_PATTERN.test(id)) ||
+    !history.includes(current)
+  )
+    return undefined;
+  return { current, history };
+}
 
 /** Read checkpoint ancestry without creating a record on a pre-upgrade store. */
 export function readStoreGeneration(
@@ -838,11 +857,11 @@ export function readStoreGeneration(
   if (!row) return;
   try {
     if (typeof row.current === 'string' && typeof row.history === 'string') {
-      const parsed = storeGenerationSchema.safeParse({
+      const parsed = parseStoreGeneration({
         current: row.current,
         history: JSON.parse(row.history),
       });
-      if (parsed.success) return parsed.data;
+      if (parsed) return parsed;
     }
   } catch {
     // JSON decoding and schema validation authorize no ancestry.
@@ -925,7 +944,14 @@ export function advanceStoreGeneration(
   inherited: readonly StoreGeneration[] = [],
 ): string {
   const parents = JSON.stringify([
-    ...new Set(inherited.flatMap((g) => storeGenerationSchema.parse(g).history)),
+    ...new Set(
+      inherited.flatMap((g) => {
+        const valid = parseStoreGeneration(g);
+        // @sync-invariant none:local-only malformed inherited checkpoint metadata cannot establish store ancestry
+        if (!valid) throw new Error('Invalid store generation: cannot join its ancestry');
+        return valid.history;
+      }),
+    ),
   ]).replaceAll("'", "''");
   return writeStoreGeneration(db, target, randomUUID(), `'${parents}'`, 'main');
 }

@@ -17,6 +17,7 @@ import {
   mergeTimings,
   partitionByDuration,
   readTimingsFile,
+  resultsFromVitestReport,
   timingsFromVitestReport,
 } from '../ci-duration-shards.mjs';
 
@@ -102,6 +103,25 @@ describe('timings files', () => {
       'packages/c.test.ts': 20,
     });
     expect(timingsFromVitestReport('not json', ROOT)).toEqual({});
+  });
+
+  it('T14484: reads per-file outcomes from the same vitest JSON report', () => {
+    const raw = JSON.stringify({
+      testResults: [
+        {
+          name: `${ROOT}/packages/a.test.ts`,
+          status: 'passed',
+          assertionResults: [{ status: 'passed' }, { status: 'passed' }, { status: 'skipped' }],
+        },
+        { name: 'packages/b.test.ts', status: 'failed', assertionResults: [{ status: 'failed' }] },
+        { name: 'packages/c.test.ts', status: 'passed' },
+      ],
+    });
+    expect(resultsFromVitestReport(raw, ROOT)).toEqual({
+      'packages/a.test.ts': { status: 'passed', passed: 2, failed: 0, skipped: 1 },
+      'packages/b.test.ts': { status: 'failed', passed: 0, failed: 1, skipped: 0 },
+    });
+    expect(resultsFromVitestReport('not json', ROOT)).toEqual({});
   });
 
   it('merges shards keeping the longest time, and reads an empty or missing file as none', () => {

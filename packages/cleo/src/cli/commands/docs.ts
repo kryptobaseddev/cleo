@@ -27,44 +27,33 @@ import {
   DocKindConfigError,
   type DocKindMetadata,
   DocKindRegistry,
-  ExitCode,
-} from '@cleocode/contracts';
+} from '@cleocode/contracts/docs-taxonomy.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { DocsFetchResult } from '@cleocode/contracts/operations/docs';
 import {
   detectStrayCleoDb,
   getAgentOutputsAbsolute,
   resolveWorktreeFilePath,
   resolveWorktreeRouting,
 } from '@cleocode/core/core-paths';
-import { createDocsReadModel } from '@cleocode/core/docs/docs-read-model';
 import { CleoError } from '@cleocode/core/errors';
 import { pushWarning } from '@cleocode/core/output';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { readJson } from '@cleocode/core/store/json';
-import { describeOperation } from '@cleocode/lafs';
+import { describeOperation } from '@cleocode/lafs/discovery';
 import { defineCommand, showUsage } from 'citty';
-import { dispatchFromCli, dispatchRaw, handleRawError } from '../../dispatch/adapters/cli.js';
+import {
+  dispatchFromCli,
+  dispatchRaw,
+  handleRawError,
+  maybeEmitDescribe,
+} from '../../dispatch/adapters/cli.js';
 import { resolve as resolveOperation } from '../../dispatch/registry.js';
 import { diagnoseDocsAddSources, docsAddMissingFileError } from '../lib/docs-add-args.js';
+import { negatedFlag } from '../lib/negated-flag.js';
 import { getOperationParams, paramsToCittyArgs } from '../lib/registry-args.js';
 import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
 import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
-import { auditCommand } from './docs/audit.js';
-// T13598 — decision_adr_links writer verbs (`link-decision` / `unlink-decision`).
-import { linkDecisionCommand, unlinkDecisionCommand } from './docs/decision-link.js';
-// T10164 — DocProvenanceResponse-typed graph verb (`--root <slug>|<taskId>`).
-import { graphCommand as provenanceGraphCommand } from './docs/graph.js';
-// T13360 — legacy docs migration into the re-keyed store (`migrate`, spec §5).
-import { migrateCommand } from './docs/migrate.js';
-// T14113 — messy docs folder → clean, linked CleoDocs (`modernize`).
-import { modernizeCommand } from './docs/modernize.js';
-// T13363 — per-project adoption metrics (`stats`, read-only).
-import { rotCommand } from './docs/rot.js';
-// T11875 — display-alias assignment verb (`set-alias <slug> <number>`).
-import { setAliasCommand } from './docs/set-alias.js';
-import { statsCommand } from './docs/stats.js';
-// T13446 — docs.triage decision-site batch triage (`triage [--limit N] [--status S] [--record]`).
-import { triageCommand } from './docs/triage.js';
-import { docsViewerSubcommands } from './docs-viewer.js';
 
 const docsOutputFlagHelp =
   '  --json                 Emit the canonical LAFS JSON envelope (also accepted as a global flag)\n' +
@@ -274,6 +263,7 @@ const addCommand = defineCommand({
       '  --slug <kebab>         Human-friendly alias, unique per project (T9636)\n' +
       '  --title <text>         Human-readable title — REQUIRED for --type adr when --slug is omitted (T10360)\n' +
       '  --type <kind>          Taxonomy classification — run `cleo docs schema` for kinds\n' +
+      "  --apply-suggested      Use the naming rule's suggested slug when --slug breaks it (T14929)\n" +
       '  --new-because <why>    Add a doc that resembles an existing one; the reason is\n' +
       '                         recorded in .cleo/audit/docs-new-because.jsonl (T14109)\n' +
       '  --strict               Enforce body-schema (requiredSections) — fail with\n' +
@@ -353,6 +343,12 @@ const addCommand = defineCommand({
       type: 'boolean',
       description:
         'Deprecated (T14109): needs --new-because <reason>, which is what lets a likely duplicate through.',
+    },
+    'apply-suggested': {
+      type: 'boolean',
+      description:
+        'When --slug breaks the doc naming rule (task id, session id, date, format or length), ' +
+        'use the suggested slug from the E_DOC_NAME_RULE refusal instead of refusing (T14929).',
     },
     strict: {
       type: 'boolean',
@@ -513,6 +509,7 @@ const addCommand = defineCommand({
         ...(args.type ? { type: args.type } : {}),
         ...(args.strict === true ? { strict: true } : {}),
         ...(typeof newBecause === 'string' ? { newBecause } : {}),
+        ...(args['apply-suggested'] === true ? { applySuggested: true } : {}),
       },
       { command: 'docs add' },
     );
@@ -660,7 +657,8 @@ const fetchCommand = defineCommand({
     name: 'fetch',
     description:
       'Retrieve attachment metadata and bytes by slug, attachment ID (att_*), or SHA-256 hex. ' +
-      'Files <= 1 MB are returned base64-encoded inline; larger files report the storage path only. ' +
+      'Files <= 1 MB carry decoded text or base64 binary inline; larger files report the storage path only. ' +
+      'Pass --no-content for a metadata-only envelope; it takes precedence over --content/--decoded in either order. ' +
       'Pass --content (alias --decoded) to emit the decoded UTF-8 document body to stdout instead ' +
       'of the LAFS envelope — the agent-friendly shortcut over piping bytesBase64 through base64 -d (T10970). ' +
       'Output flags: --json and --output envelope|id|table|count|silent are accepted consistently.',
@@ -679,7 +677,7 @@ const fetchCommand = defineCommand({
       type: 'boolean',
       description:
         'Emit the decoded UTF-8 document body to stdout instead of the LAFS envelope (text docs only). ' +
-        'Replaces the `--field /data/bytesBase64 | base64 -d` two-step (T10970).',
+        'Use --no-content for metadata only; it takes precedence over --content/--decoded in either order.',
     },
     decoded: {
       type: 'boolean',
@@ -689,7 +687,7 @@ const fetchCommand = defineCommand({
     verbose: {
       type: 'boolean',
       description:
-        'Return the full attachment metadata block instead of the MVI projection. The byte payload is always returned. T9922.',
+        'Return the full attachment metadata block instead of the MVI projection. Body bytes are omitted by --no-content. T9922.',
     },
     full: {
       type: 'boolean',
@@ -697,8 +695,22 @@ const fetchCommand = defineCommand({
     },
     ...docsOutputArgs,
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
     const ref = String(args['attachment-ref']);
+    // Preserve an explicit opt-out even when citty's last positive flag wins.
+    const noContent = negatedFlag(args, 'content') || rawArgs.includes('--no-content');
+
+    if (noContent) {
+      const outputOptions = { command: 'docs fetch', operation: 'docs.fetch' };
+      if (maybeEmitDescribe('query', 'docs', 'fetch', outputOptions)) return;
+      const response = await dispatchRaw('query', 'docs', 'fetch', { attachmentRef: ref });
+      handleRawError(response, outputOptions);
+      const data = { ...(response.data as DocsFetchResult), inlined: false };
+      delete data.content;
+      delete data.bytesBase64;
+      cliOutput(data, { ...outputOptions, responseMeta: response.meta });
+      return;
+    }
 
     // T10970 — decoded-text content mode. Resolve through the canonical
     // DocsReadModel (same surface the envelope path uses) and write the raw
@@ -706,13 +718,19 @@ const fetchCommand = defineCommand({
     // ADR-086 contract, treated like the other raw-payload text modes
     // (`docs export`, `docs llm-output`, `docs view --render markdown`).
     if (args.content === true || args.decoded === true) {
+      const { createDocsReadModel, describeDocRefMiss } = await import(
+        '@cleocode/core/docs/docs-read-model'
+      );
       const model = createDocsReadModel();
       const result = await model.fetchDecoded(ref);
       if (!result.ok) {
         if (result.reason === 'not-found') {
-          cliError(`Doc not found: ${ref}`, ExitCode.NOT_FOUND, {
+          // T14872 — nearest slugs and a fix that keeps --content.
+          const miss = describeDocRefMiss(ref, result, { flags: '--content' });
+          cliError(miss.message, ExitCode.NOT_FOUND, {
             name: 'E_NOT_FOUND',
-            fix: 'List available docs with: cleo docs list',
+            fix: miss.fix,
+            details: miss.details,
           });
         } else {
           cliError(`Content not retrievable: ${ref}`, ExitCode.NOT_FOUND, {
@@ -1311,19 +1329,7 @@ const queryCommand = defineCommand({
   },
 });
 
-// ── cleo docs graph (moved to ./docs/graph.ts in T10164) ─────────────────────
-//
-// The legacy `--for <id>` llmtxt-backed graph was replaced by the T10166
-// DocProvenanceResponse contract per ADR-078 §4. The new `--root <slug>|<taskId>`
-// implementation lives in ./docs/graph.ts and is wired below via
-// `provenanceGraphCommand` so the `subCommands.graph` slot stays unchanged for
-// existing callers.
-
-// ── cleo docs rank ────────────────────────────────────────────────────────────
-
-/**
- * cleo docs rank --for <id> — rank attachments by relevance via semanticConsensus.
- */
+// ── cleo docs update ───────────────────────────────────────────────────────────
 const docsUpdateOperation = resolveOperation('mutate', 'docs', 'update')?.def;
 if (docsUpdateOperation === undefined) {
   throw new Error('docs.update operation is missing from the registry');
@@ -2416,26 +2422,28 @@ export const docsCommand = defineCommand({
     'llm-output': llmOutputCommand,
     merge: mergeCommand,
     // T10164 — DocProvenanceResponse-typed graph (`--root <slug>|<taskId>`).
-    graph: provenanceGraphCommand,
+    graph: async () => (await import('./docs/graph.js')).graphCommand,
     // T11875 — display-alias assignment (`set-alias <slug> <number>`), decoupled from slug.
-    'set-alias': setAliasCommand,
+    'set-alias': async () => (await import('./docs/set-alias.js')).setAliasCommand,
     // T13598 — decision_adr_links writers (ADR ↔ D#### trace).
-    'link-decision': linkDecisionCommand,
-    'unlink-decision': unlinkDecisionCommand,
+    'link-decision': async () => (await import('./docs/decision-link.js')).linkDecisionCommand,
+    'unlink-decision': async () => (await import('./docs/decision-link.js')).unlinkDecisionCommand,
     versions: versionsCommand,
     'publish-pr': publishPrCommand,
     // T11182 — unified docs audit trail
-    audit: auditCommand,
+    audit: async () => (await import('./docs/audit.js')).auditCommand,
     // T13446 — docs.triage batch triage (proposals only; --record persists D#### verdicts)
-    triage: triageCommand,
+    triage: async () => (await import('./docs/triage.js')).triageCommand,
     // T13363 — docs.stats adoption metrics (read-only)
-    stats: statsCommand,
+    stats: async () => (await import('./docs/stats.js')).statsCommand,
     // T14111 — docs.rot stale/duplicate/orphaned report (read-only, git only)
-    rot: rotCommand,
+    rot: async () => (await import('./docs/rot.js')).rotCommand,
+    // T15039 — citation lint: cited tasks, runbooks, docs and paths that are not there
+    citations: async () => (await import('./docs/citations.js')).citationsCommand,
     // T13360 — docs.migrate legacy docs import (harness-bracketed, idempotent)
-    migrate: migrateCommand,
+    migrate: async () => (await import('./docs/migrate.js')).migrateCommand,
     // T14113 — docs.modernize (dry run / apply / rollback)
-    modernize: modernizeCommand,
+    modernize: async () => (await import('./docs/modernize.js')).modernizeCommand,
     // Drift status — agent-facing, kept per cleodocs-rearch-design §6 (T13361 retired gap-check only)
     status: statusCommand,
     // T9645 reingest — retained: the docs-reingest workflow invokes `docs sync --from/--for/--name`
@@ -2444,7 +2452,12 @@ export const docsCommand = defineCommand({
     // T9788 — canonical doc-kind taxonomy discovery surface.
     schema: schemaCommand,
     'list-types': listTypesCommand,
-    ...docsViewerSubcommands,
+    serve: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.serve,
+    open: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.open,
+    stop: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.stop,
+    'viewer-status': async () =>
+      (await import('./docs-viewer.js')).docsViewerSubcommands['viewer-status'],
+    viewer: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.viewer,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

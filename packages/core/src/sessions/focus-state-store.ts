@@ -23,6 +23,7 @@ import type { TaskWorkState } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
+import type { SessionResolveOptions } from '../store/session-store.js';
 
 /**
  * The legacy global focus_state meta key, shared by all agents before T11345.
@@ -85,6 +86,7 @@ export interface FocusStateMetaAccessor {
  * "unbound".
  *
  * @param cwd - Project root for session resolution.
+ * @param options - Set `readOnly` to resolve without recording bindings or crash resumes.
  * @returns The bound session id, or `null` when the caller is unbound.
  * @throws The store error, unless the store lacks the session / binding tables.
  * @example
@@ -93,11 +95,14 @@ export interface FocusStateMetaAccessor {
  * ```
  * @task T12501
  */
-export async function resolveFocusSessionId(cwd?: string): Promise<string | null> {
+export async function resolveFocusSessionId(
+  cwd?: string,
+  options?: SessionResolveOptions,
+): Promise<string | null> {
   // Dynamic: the store module is heavy and this module is imported widely.
   const { resolveBoundSessionId } = await import('../store/session-store.js');
   try {
-    return await resolveBoundSessionId(cwd);
+    return await resolveBoundSessionId(cwd, undefined, options);
   } catch (err) {
     // A store without the session / binding tables cannot bind anyone: the
     // caller is unbound. (An absent store is already `null`, never opened.)
@@ -188,7 +193,7 @@ async function adoptLegacyFocus(
   const legacy = await accessor.getMetaValue<TaskWorkState>(LEGACY_FOCUS_STATE_KEY);
   const pointer = legacy?.currentTask ?? null;
   if (!pointer) return null;
-  if (staleFocusPointer(pointer, (await accessor.loadSingleTask(pointer))?.status)) return null;
+  if (staleFocusPointer(pointer, await pointedTaskStatus(accessor, pointer))) return null;
   const key = focusStateKey(sessionId);
   const adopt = async (
     set: (k: string, v: TaskWorkState) => Promise<void>,
@@ -308,7 +313,8 @@ export async function writeFocusState(
 export function focusUnboundMessage(operation: string, stableTerminal = true): string {
   const why = stableTerminal
     ? 'no session is bound to this terminal'
-    : 'this shell has no stable terminal identity; prefix commands with ' +
+    : 'this shell has no stable terminal identity; run `cleo session start` from a linked ' +
+      'worktree (the worktree then names the session), or prefix commands with ' +
       'CLEO_SESSION_ID=<the id `cleo session start` printed>, or, in a multi-agent host, ' +
       'set CLEO_AGENT_ID per agent';
   return (
@@ -447,6 +453,20 @@ export function staleFocusWarning(
 export interface LiveFocusAccessor extends FocusStateMetaAccessor {
   /** Load one task by id (any status, archived included); null when missing. */
   loadSingleTask(taskId: string): Promise<{ status: string } | null>;
+  /** One task's status alone (T15079); preferred over {@link loadSingleTask} when present. */
+  loadTaskStatus?(taskId: string): Promise<string | null>;
+}
+
+/**
+ * The live status of the pointed task, or undefined when it is missing. Reads
+ * the status column alone when the accessor can (T15079).
+ */
+async function pointedTaskStatus(
+  accessor: LiveFocusAccessor,
+  taskId: string,
+): Promise<string | undefined> {
+  if (accessor.loadTaskStatus) return (await accessor.loadTaskStatus(taskId)) ?? undefined;
+  return (await accessor.loadSingleTask(taskId))?.status;
 }
 
 /** A focus read validated against the pointed task's live status (T12684). */
@@ -474,6 +494,7 @@ export interface LiveFocus {
  * @param known - Tasks the caller already loaded (e.g. the briefing's task
  *   map): a pointer found there skips the extra lookup (T12698). A pointer
  *   absent from it (archived tasks are not listed) is still looked up.
+ * @param options - Disable legacy focus adoption when inspecting a different session.
  * @returns The blob, the live current task, and the stale pointer if any.
  * @task T12684
  */
@@ -481,13 +502,17 @@ export async function readLiveFocus(
   accessor: LiveFocusAccessor,
   sessionId: string | null | undefined,
   known?: ReadonlyMap<string, { status: string }>,
+  options?: { adoptLegacy: boolean },
 ): Promise<LiveFocus> {
-  const state = await readFocusState(accessor, sessionId);
+  const state =
+    options?.adoptLegacy === false
+      ? await accessor.getMetaValue<TaskWorkState>(focusStateKey(sessionId))
+      : await readFocusState(accessor, sessionId);
   const pointer = state?.currentTask ?? null;
   if (!pointer) return { state, currentTask: null, staleFocus: null };
   const staleFocus = staleFocusPointer(
     pointer,
-    (known?.get(pointer) ?? (await accessor.loadSingleTask(pointer)))?.status,
+    known?.get(pointer)?.status ?? (await pointedTaskStatus(accessor, pointer)),
   );
   return { state, currentTask: staleFocus ? null : pointer, staleFocus };
 }

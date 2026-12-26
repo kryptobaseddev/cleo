@@ -58,7 +58,7 @@
  * printed except the matched word.
  *
  * `bin/cleo.js` imports this module directly for `cleo hook …`, skipping the
- * CLI bootstrap; keep its static imports to types and Node built-ins.
+ * CLI bootstrap. Keep all core imports lazy, including in the subagent entry.
  *
  * @task T12983
  * @task T13124
@@ -79,6 +79,11 @@ import type {
   PreToolUseHookOutput,
   ShellToolInput,
 } from '@cleocode/contracts';
+import {
+  AGENT_ID_SHAPE,
+  SUBAGENT_START_PROVIDERS,
+  subagentStartHook,
+} from './subagent-start-entry.js';
 
 /** What {@link runHookCli} reads from and writes to (injectable for tests). */
 export interface HookIo {
@@ -879,11 +884,21 @@ function providerProjectDir(
   return provider === 'claude-code' ? env.CLAUDE_PROJECT_DIR || undefined : undefined;
 }
 
-/** An `agent_id` safe to name in a shell command (Claude Code ids are short tokens). */
-const AGENT_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$/;
+/**
+ * Whether `projectRoot` (from `heavyHookProjectRoot`, which falls back to the
+ * working directory) is a CLEO project: it holds `.cleo/` and is not the home
+ * directory, whose `.cleo/` is CLEO's global home (T14999).
+ *
+ * @param projectRoot - the resolved project root.
+ */
+export function insideCleoProject(projectRoot: string): boolean {
+  if (projectRoot === homedir()) return false;
+  return existsSync(join(projectRoot, '.cleo'));
+}
 
-/** A command line that runs `cleo` as a command word. */
-const NAMES_CLEO = /(^|[\s;&|(])cleo(\s|$)/;
+/** A bare or path-qualified CLEO executable, including shell-quoted paths. */
+const NAMES_CLEO =
+  /(^|[\s;&|(])(?:[^\s;&|()'"]*\/cleo|cleo|'(?:[^'\n]*\/)?cleo'|"(?:[^"\n]*\/)?cleo")(?=[\s;&|)]|$)/;
 
 /** A command line that already names its CLEO identity. */
 const SETS_IDENTITY = /\bCLEO_(AGENT|SESSION)_ID=/;
@@ -1034,9 +1049,10 @@ export async function heavyCommandHook(
   deps: HeavyHookDeps = {},
 ): Promise<string> {
   const envMode = io.env.CLEO_HEAVY_COMMAND_HOOK?.trim().toLowerCase();
-  if (envMode === 'off') return '';
   const input = parseHookInput(stdin);
   if (input?.tool_input === undefined) return '';
+  const agentId = subagentIdentity(provider, input);
+  if (envMode === 'off' && agentId === null) return '';
   const core = await import('@cleocode/core/resources/heavy-command.js');
   const cwd = input.cwd ?? io.cwd;
   const budget = heavyHookWaitBudget(provider, input.tool_input, io.env);
@@ -1044,18 +1060,22 @@ export async function heavyCommandHook(
     cwd,
     ...(budget.waitTimeoutSec === undefined ? {} : { waitTimeoutSec: budget.waitTimeoutSec }),
   });
-  // T14341: a subagent's cleo command may also need its CLEO identity.
-  const agentId = subagentIdentity(provider, input);
   if (plan.action === 'none' && agentId === null) return '';
 
   const projectRoot = providerProjectDir(provider, io.env) ?? core.heavyHookProjectRoot(cwd);
+  // T14999: Codex runs this from its user-global hooks.json in every directory;
+  // outside a CLEO project it leaves the command alone, as no hook did before.
+  if (provider === 'codex' && !insideCleoProject(projectRoot)) return '';
   const mode = core.resolveHeavyHookMode(
     envMode,
     core.isHeavyCommandHookMode(envMode)
       ? undefined
       : await core.configuredHeavyHookMode(projectRoot),
   );
-  if (mode === 'off') return '';
+  if (mode === 'off') {
+    if (agentId === null) return '';
+    plan = { action: 'none' };
+  }
   if (mode === 'warn') {
     plan = demote(
       plan,
@@ -1129,7 +1149,10 @@ export async function heavyCommandHook(
       );
     }
   }
-  let context = heavyHookContext(plan, await core.heavyPressureNotice(), provider);
+  let context =
+    plan.action === 'none'
+      ? ''
+      : heavyHookContext(plan, await core.heavyPressureNotice(), provider);
   if (agentId === null) {
     return renderHeavyHookAnswer(
       provider,
@@ -1224,8 +1247,8 @@ export function claudePreApprovalVerdict(
 
 const USAGE =
   'usage: cleo hook heavy-command [--provider claude-code|codex|kimi|opencode] < hook-input.json\n' +
-  '       cleo hook ask-enforce [--provider claude-code|codex|copilot-cli|gemini-cli|cursor|opencode|kimi] < stop-input.json\n' +
-  '       cleo hook stop [--provider claude-code|codex] < stop-input.json\n' +
+  '       cleo hook ask-enforce [--provider claude-code|codex|copilot-cli|gemini-cli|cursor|opencode|kimi|antigravity] < stop-input.json\n' +
+  '       cleo hook stop [--provider claude-code|codex|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook session-end [--provider claude-code]\n' +
   '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n';
 
@@ -1235,13 +1258,12 @@ const USAGE =
  * with nothing on stdout.
  */
 async function runSubagentStart(rest: readonly string[], io: HookIo): Promise<number> {
-  const entry = await import('./subagent-start-entry.js');
-  if (!entry.SUBAGENT_START_PROVIDERS.some((p) => p === providerArg(rest))) {
+  if (!SUBAGENT_START_PROVIDERS.some((p) => p === providerArg(rest))) {
     io.writeStderr(USAGE);
     return 1;
   }
   try {
-    const answer = await entry.subagentStartHook(await io.readStdin(), io.env, io.cwd);
+    const answer = await subagentStartHook(await io.readStdin(), io.env, io.cwd);
     if (answer !== '') io.writeStdout(answer);
   } catch (err) {
     io.writeStderr(
@@ -1285,7 +1307,7 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
 
 /**
  * `cleo hook stop` (T13796): the one Stop dispatcher in `./stop-dispatch-entry.ts`.
- * Fail-open: an error prints nothing. A Stop never ends the session (T13913).
+ * Fail-open: checkpoint skips are reported on stderr. A Stop never ends the session (T13913).
  */
 async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./stop-dispatch-entry.js');
@@ -1295,10 +1317,36 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
     io.writeStderr(USAGE);
     return 1;
   }
+  if (rest.includes('--refresh-lead-checkpoint')) {
+    const projectRoot = io.env.CLAUDE_PROJECT_DIR || io.cwd;
+    try {
+      const { resolveBoundSession } = await import('@cleocode/core/store/session-store.js');
+      const bound = await resolveBoundSession(projectRoot, io.env);
+      if (!bound) {
+        io.writeStderr('[cleo hook] lead checkpoint refresh skipped: no bound session\n');
+        return 0;
+      }
+      const { refreshLeadCrashCheckpoint } = await import(
+        '@cleocode/core/sessions/lead-checkpoint.js'
+      );
+      const outcome = await refreshLeadCrashCheckpoint(projectRoot, bound.session.id, {
+        external: true,
+      });
+      if (outcome === 'not-lead' || outcome === 'seat-held')
+        io.writeStderr(`[cleo hook] lead checkpoint refresh skipped: ${outcome}\n`);
+    } catch (err) {
+      io.writeStderr(
+        `[cleo hook] lead checkpoint refresh skipped: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+    return 0;
+  }
   const deps = entry.processStopDispatchDeps(provider, io.env);
   try {
     const answer = await entry.stopDispatch(await io.readStdin(), io.env, deps);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
+    // T15563: an overrun in-process tick would hold the hook open; leave once stdout is flushed.
+    if (answer.tickAbandoned) process.stdout.write('', () => process.exit(0)); // stdout-discipline-allowed: flushes the hook answer above, writes nothing // stdout-write-allowed: flushes the hook answer above, writes nothing
   } catch (err) {
     io.writeStderr(
       `[cleo hook] stop dispatch failed: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -1309,7 +1357,8 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
 
 /**
  * `cleo hook session-end` (T13913): the provider's real session-end event
- * ends the CLEO session, bounded and detached. Always exits 0.
+ * ends the CLEO session, bounded and detached. Exits 2 when the end is not
+ * confirmed: Claude Code shows a SessionEnd hook's stderr to the user then.
  */
 async function runSessionEnd(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./stop-dispatch-entry.js');
@@ -1317,8 +1366,7 @@ async function runSessionEnd(rest: readonly string[], io: HookIo): Promise<numbe
     io.writeStderr(USAGE);
     return 1;
   }
-  await entry.sessionEndHook((line) => io.writeStderr(line));
-  return 0;
+  return (await entry.sessionEndHook((line) => io.writeStderr(line))) ? 0 : 2;
 }
 
 /**

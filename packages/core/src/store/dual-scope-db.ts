@@ -103,9 +103,14 @@ import {
   upgradeBrainFtsUpdateTriggers,
 } from './row-identity.js';
 import { rowUidFillEnabled } from './row-identity-flag.js';
+import { withSchemaSnapshot } from './sqlite-native.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
-import { captureOpenPassReadOnly, syncCaptureOpenPass } from './sync/capture.js';
-import { anySyncFlagOn } from './sync/flags.js';
+import {
+  captureOpenPassReadOnly,
+  captureRemintsPending,
+  syncCaptureOpenPass,
+} from './sync/capture.js';
+import { anySyncFlagOn, readSyncFlags } from './sync/flags.js';
 import { prepareRowIdentityUnderCapture } from './sync/identity-fill.js';
 import { syncMigrationHooks } from './sync/migration-hooks.js';
 import { auditScrubPending } from './sync/schema.js';
@@ -115,7 +120,11 @@ import {
   verifyOwnedTriggers,
 } from './sync/trigger-classes.js';
 import { assertWriterVersion } from './sync/writer-version.js';
-import { explainSchemaWriteDenial, installSchemaWriteGuard } from './worktree-build-guard.js';
+import {
+  explainSchemaWriteDenial,
+  installSchemaWriteGuard,
+  storeOutsideTestIsolation,
+} from './worktree-build-guard.js';
 import {
   assertStorePathIsNotWorktreeResident,
   invocationDirectory,
@@ -239,10 +248,11 @@ export interface OpenDualScopeAtPathOptions {
    * trigger is installed, verified or dropped, and the store is never bound
    * or rebound, so nothing it writes is sealed as a new replica's.
    *
-   * Defaults to `off` for a dedicated handle and for any path that is not a
+   * Defaults to `off` for a dedicated handle, for any path that is not a
    * canonical store (`<root>/.cleo/cleo.db`, or `<cleoHome>/cleo.db` for the
-   * global scope), and to `live` otherwise. A cached handle keeps the mode of
-   * the open that created it.
+   * global scope), and for a store outside the test sandbox this process's
+   * CLEO home sits in (T15087), and to `live` otherwise. A cached handle keeps
+   * the mode of the open that created it.
    */
   readonly syncMode?: StoreSyncMode;
 }
@@ -310,6 +320,14 @@ function isCanonicalStorePath(scope: DualScope, normalizedPath: string): boolean
 /**
  * The sync mode of a physical open (T13336): the caller's, else `off` for a
  * dedicated handle or a non-canonical path, else `live`.
+ *
+ * A test process opens any store outside its isolated roots `off`
+ * ({@link storeOutsideTestIsolation}, T15087). Its CLEO home holds its own
+ * device id, so a live open would read the real store as another device's and
+ * rebind it, and the next real open would rebind it back: two new replica ids
+ * per test run, and `cleo sync enable push` refused until `cleo project link`.
+ * The replica module refuses an explicit bind or rebind there with the same
+ * check.
  */
 export function resolveStoreSyncMode(
   scope: DualScope,
@@ -318,7 +336,9 @@ export function resolveStoreSyncMode(
 ): StoreSyncMode {
   if (options?.syncMode) return options.syncMode;
   if (options?.dedicated === true) return 'off';
-  return isCanonicalStorePath(scope, resolve(dbPath)) ? 'live' : 'off';
+  const store = resolve(dbPath);
+  if (!isCanonicalStorePath(scope, store)) return 'off';
+  return storeOutsideTestIsolation(store) ? 'off' : 'live';
 }
 
 // The refusal error lives with the abort records (exodus/abort-events.ts), a
@@ -737,6 +757,78 @@ function getDatabaseSyncCtor(): DatabaseSyncCtor {
   return _DatabaseSyncCtor;
 }
 
+// ── Extension-loading capability fallback (T15378) ───────────────────────────
+
+/** Set once this process's SQLite library refused extension loading at open. */
+let _extensionLoadingUnsupported = false;
+
+/**
+ * Open a chokepoint connection only while no restore is replacing the file
+ * (T13258), then apply its pragmas and install the schema-write guard (T12687)
+ * on it, whichever handle the open produced. Only the constructor calls run
+ * inside {@link openUnlessRestoring}, so no pragma (`journal_mode=WAL` creates
+ * the `-wal`/`-shm` sidecars) and no schema read runs before its re-check. It
+ * asks for extension loading (the brain domain loads `sqlite-vec` on the
+ * shared handle, T11522), unless this process's SQLite library is built with
+ * `SQLITE_OMIT_LOAD_EXTENSION` (Bun's system SQLite on macOS). That refusal
+ * reopens the file plain, once, and is remembered, so every later open is plain
+ * and the brain reports vector search unavailable. Any other construction error
+ * (a corrupt or unreadable file) is rethrown unchanged. A pragma or guard
+ * failure closes the handle (ignoring a close error) and rethrows the failure.
+ */
+function constructNativeDb(path: string): DatabaseSync {
+  const DatabaseSyncCtor = getDatabaseSyncCtor();
+  // Then T11829 bounds per-connection memory and T12687 denies a foreign store's DDL.
+  const nativeDb = openUnlessRestoring(path, () => {
+    if (!_extensionLoadingUnsupported) {
+      try {
+        return new DatabaseSyncCtor(path, { allowExtension: true });
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.includes('SQLITE_OMIT_LOAD_EXTENSION'))
+          throw err;
+        _extensionLoadingUnsupported = true;
+      }
+    }
+    return new DatabaseSyncCtor(path);
+  });
+  try {
+    applyPerfPragmas(nativeDb, memoryBoundedPragmaOverrides());
+    installSchemaWriteGuard(nativeDb);
+  } catch (err) {
+    try {
+      nativeDb.close();
+    } catch {
+      // The pragma or guard failure is the error to report.
+    }
+    throw err;
+  }
+  return nativeDb;
+}
+
+/**
+ * Whether this process's SQLite library refused extension loading at an open
+ * (T15378), so the brain's vector layer (sqlite-vec) is unavailable for every
+ * store this process opens.
+ *
+ * @returns True once an open fell back to a plain handle.
+ */
+export function sqliteExtensionLoadingUnsupported(): boolean {
+  return _extensionLoadingUnsupported;
+}
+
+/**
+ * Test seam (T15378): replace the `node:sqlite` constructor, or pass
+ * `undefined` to restore it; either way the remembered extension refusal is
+ * cleared.
+ *
+ * @param ctor - The constructor to use, or `undefined` for `node:sqlite`'s.
+ * @internal
+ */
+export function _setDatabaseSyncCtorForTest(ctor: DatabaseSyncCtor | undefined): void {
+  _DatabaseSyncCtor = ctor ?? null;
+  _extensionLoadingUnsupported = false;
+}
+
 // ── Existence table for migration reconciliation ──────────────────────────────
 
 /**
@@ -1007,6 +1099,7 @@ async function migrateScopeSchema(
   if (anySyncFlagOn(nativeDb)) {
     const { retireDue, syncOpenPass } = await import('./sync/replica.js');
     const bound = syncOpenPass(nativeDb, { dbPath: sync.dbPath, scope, mode: 'live' });
+    if (bound.status === 'off') return;
     if (bound.status === 'rebound') {
       log.warn(
         {
@@ -1045,20 +1138,22 @@ async function migrateScopeSchema(
  * - no row-identity schema to heal ({@link identityWorkOnOpen}) and no
  *   unscoped brain FTS update trigger;
  * - project: every owned trigger matches its owned DDL ({@link verifyOwnedTriggers});
- * - a live-sync open: the capture step only reads, no audit scrub is pending
- *   and every sync flag is off;
- * - the identity fill has nothing pending ({@link rowIdentityFillPending}).
+ * - a live-sync open: the capture step only reads ({@link captureOpenPassReadOnly}),
+ *   no audit scrub is pending, and every sync flag is off or the replica bind
+ *   only reads (`syncOpenPassSettled`, T15633);
+ * - the identity fill has nothing pending ({@link rowIdentityFillPending})
+ *   and, with capture on, no re-mint is due ({@link captureRemintsPending}).
  *
  * The writer-version check, the per-connection uid triggers and function, and
  * the exodus assessment run in the pass itself on both paths. Any doubt, or a
  * throw, answers false. Read-only.
  */
-function openSchemaAtHead(
+async function openSchemaAtHead(
   scope: DualScope,
   nativeDb: DatabaseSync,
   migrationsFolder: string,
-  syncMode: StoreSyncMode,
-): boolean {
+  sync: { readonly mode: StoreSyncMode; readonly dbPath: string },
+): Promise<boolean> {
   try {
     if (
       !hasTriggerSuspendTable(nativeDb) ||
@@ -1070,18 +1165,75 @@ function openSchemaAtHead(
     if (identityWorkOnOpen(nativeDb, scope)) return false;
     if (unscopedBrainFtsUpdateTriggers(nativeDb).length > 0) return false;
     if (scope === 'project' && verifyOwnedTriggers(nativeDb).length > 0) return false;
-    if (
-      syncMode !== 'off' &&
-      (!captureOpenPassReadOnly(nativeDb) || auditScrubPending(nativeDb) || anySyncFlagOn(nativeDb))
-    )
-      return false;
+    if (sync.mode !== 'off') {
+      if (!captureOpenPassReadOnly(nativeDb, scope) || auditScrubPending(nativeDb)) return false;
+      if (anySyncFlagOn(nativeDb)) {
+        const { syncOpenPassSettled } = await import('./sync/replica.js');
+        if (!syncOpenPassSettled(nativeDb, { dbPath: sync.dbPath, scope, mode: 'live' }))
+          return false;
+      }
+    }
     if (rowUidFillEnabled() && ROW_IDENTITY[scope].length > 0) {
       registerRowUidFunction(nativeDb, scope);
       if (rowIdentityFillPending(nativeDb, scope).length > 0) return false;
+      if (readSyncFlags(nativeDb)['sync.capture'] && captureRemintsPending(nativeDb, scope))
+        return false;
     }
     return true;
   } catch {
     return false;
+  }
+}
+
+/** The store's live schema cookie: any committed schema change moves it. */
+function liveSchemaVersion(nativeDb: DatabaseSync): number {
+  const row = nativeDb.prepare('PRAGMA main.schema_version').get() as { schema_version: number };
+  return row.schema_version;
+}
+
+/** Whether SQLite refused a write (`SQLITE_READONLY`), also when drizzle wrapped the error. */
+function isReadonlyRefusal(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if ('errcode' in err && (Number(err.errcode) & 0xff) === 8) return true;
+  return isReadonlyRefusal(err.cause);
+}
+
+/**
+ * Run the schema pass of an at-head store without the cold-open lease, and
+ * without the ability to write (T15633).
+ *
+ * The at-head answer and the pass share one column snapshot, so another
+ * process can migrate the store in between. The pass then compares live
+ * triggers with stale columns and would replace the new capture triggers.
+ * `query_only` makes SQLite refuse every write of the pass, and the schema
+ * cookie read before the at-head test shows a schema change even when the
+ * pass tried no write. In both cases, or when the pass reports a step it
+ * could not finish, the caller runs the whole pass again under the lease.
+ * The handle is not published yet, so no other caller sees `query_only`.
+ *
+ * @param nativeDb - The unpublished connection.
+ * @param atHead - The at-head test ({@link openSchemaAtHead}).
+ * @param pass - The schema pass; false when a step failed without throwing.
+ * @returns True when the pass ran to its end on an unchanged schema.
+ * @throws The pass's own error, when neither a refused write nor a schema change explains it.
+ * @task T15633
+ */
+async function schemaPassWithoutWriting(
+  nativeDb: DatabaseSync,
+  atHead: () => Promise<boolean>,
+  pass: () => Promise<boolean>,
+): Promise<boolean> {
+  const version = liveSchemaVersion(nativeDb);
+  if (!(await atHead())) return false;
+  nativeDb.exec('PRAGMA query_only = ON');
+  try {
+    return (await pass()) && liveSchemaVersion(nativeDb) === version;
+  } catch (err) {
+    if (isReadonlyRefusal(err)) return false;
+    if (nativeDb.isOpen && liveSchemaVersion(nativeDb) !== version) return false;
+    throw err;
+  } finally {
+    if (nativeDb.isOpen) nativeDb.exec('PRAGMA query_only = OFF');
   }
 }
 
@@ -1145,23 +1297,14 @@ async function openDedicatedDualScopeDb(
   }
 
   execution?.assertActive();
-  const DatabaseSyncCtor = getDatabaseSyncCtor();
-  // T13258: never open a store file a restore is replacing (before and after the open).
-  const nativeDb = openUnlessRestoring(
-    dbPath,
-    () => new DatabaseSyncCtor(dbPath, { allowExtension: true }),
-  );
+  // T13258: constructNativeDb never opens a store file a restore is replacing.
+  const nativeDb = constructNativeDb(dbPath);
 
   // Every operation after construction is wrapped so any exception —
   // pragmas, Drizzle wrapping, migration-folder resolution, lease, or
   // migration — closes the native handle before rethrow.
   try {
-    // T11829: bound per-connection memory for one-shot/CLI opens (full SSoT for daemon).
-    applyPerfPragmas(nativeDb, memoryBoundedPragmaOverrides());
-    // T12687: a worktree build may not change a foreign store's schema — deny
-    // every DDL on this handle before any schema code runs.
-    installSchemaWriteGuard(nativeDb);
-
+    // constructNativeDb applied the pragmas and the T12687 schema-write guard.
     const drizzle = loadNodeSqliteDrizzle();
     // biome-ignore lint/suspicious/noExplicitAny: dual-scope handle is untyped at construction; typed via DualScopeDbHandle<TScope>
     const db = drizzle({ client: nativeDb }) as NodeSQLiteDatabase<any>;
@@ -1457,22 +1600,16 @@ export async function openDualScopeDbAtPath(
       // requires the flag at construction time (it cannot be toggled afterwards
       // via `enableLoadExtension`). Enabling the flag is harmless for every other
       // domain — no extension is loaded automatically, and the cache stays
-      // single-keyed regardless of which domain opens the handle first.
+      // single-keyed regardless of which domain opens the handle first. Where the
+      // SQLite library omits extension loading (Bun's system SQLite on macOS),
+      // the open falls back to a plain handle (T15378, constructNativeDb).
       execution?.assertActive();
-      const DatabaseSyncCtor = getDatabaseSyncCtor();
-      // T13258: never open a store file a restore is replacing (before and after the open).
-      const nativeDb = openUnlessRestoring(
-        normalizedPath,
-        () => new DatabaseSyncCtor(normalizedPath, { allowExtension: true }),
-      );
+      // T13258: constructNativeDb never opens a store file a restore is replacing.
+      const nativeDb = constructNativeDb(normalizedPath);
       openingNative = nativeDb;
 
-      // Apply canonical pragma set (specs/sqlite-pragmas.json SSoT), bounding
-      // per-connection memory for one-shot/CLI opens (full SSoT for daemon) — T11829.
-      applyPerfPragmas(nativeDb, memoryBoundedPragmaOverrides());
-      // T12687: a worktree build may not change a foreign store's schema — deny
-      // every DDL on this handle before any schema code runs.
-      installSchemaWriteGuard(nativeDb);
+      // constructNativeDb applied the canonical pragmas (T11829) and the T12687
+      // schema-write guard, on whichever handle the open produced.
 
       // Create the Drizzle ORM wrapper.
       const drizzle = loadNodeSqliteDrizzle();
@@ -1502,7 +1639,7 @@ export async function openDualScopeDbAtPath(
       // and `runExodusMigrate` CLOSES + re-opens the scope handles, which would
       // close the very handle the lease row lives on mid-section. Releasing first is
       // both correct (exodus is already serialized) and necessary (no close-under-lease).
-      const coldOpen = async (): Promise<DualScopeDbHandle> => {
+      const schemaPass = async (): Promise<boolean> => {
         // Reconcile the migration journal (handles WAL/journal divergence across
         // SQLite version upgrades — same pattern as sqlite.ts / memory-sqlite.ts).
         // T11829: pass the OTHER lineages that share this scope's consolidated cleo.db
@@ -1529,9 +1666,14 @@ export async function openDualScopeDbAtPath(
         if (rowUidFillEnabled() && ROW_IDENTITY[scope].length > 0) {
           const pending = await prepareFillWriters(nativeDb, scope);
           // A derived rewrite: uncaptured, its tables marked suspect (S2).
-          prepareRowIdentityUnderCapture(nativeDb, scope, { pending });
+          // It never throws: a null report is a fill that failed (T15633).
+          return prepareRowIdentityUnderCapture(nativeDb, scope, { pending }).report !== null;
         }
+        return true;
+      };
 
+      // Build the handle and publish it, after the schema pass.
+      const publish = async (): Promise<DualScopeDbHandle> => {
         execution?.assertActive();
         log.debug({ scope, dbPath: normalizedPath }, 'dual-scope cleo.db ready');
 
@@ -1652,10 +1794,37 @@ export async function openDualScopeDbAtPath(
       // scope reads as already at head gets none, so the same pass runs without
       // claiming the lease (its claim is a BEGIN IMMEDIATE that made every open,
       // read commands included, wait behind any other writer). Any doubt, and
-      // every store owing schema work, takes the lease.
-      const handle = openSchemaAtHead(scope, nativeDb, migrationsFolder, syncMode)
-        ? await coldOpen()
-        : await withColdOpenLease(scope, nativeDb, coldOpen, { execution });
+      // every store owing schema work, takes the lease. That pass cannot write
+      // (T15633): when it would, or the schema moved under it, it is abandoned
+      // before the handle is published and the leased pass runs in full.
+      // T15076: the schema pass answers its existence and column questions
+      // from one schema snapshot. The at-head test and the unleased pass share
+      // one; the leased pass takes its own inside the lease, so it never reads
+      // a schema another writer changed while this open waited for it.
+      const handle =
+        (await withSchemaSnapshot(nativeDb, async () =>
+          (await schemaPassWithoutWriting(
+            nativeDb,
+            () =>
+              openSchemaAtHead(scope, nativeDb, migrationsFolder, {
+                mode: syncMode,
+                dbPath: normalizedPath,
+              }),
+            schemaPass,
+          ))
+            ? publish()
+            : undefined,
+        )) ??
+        (await withColdOpenLease(
+          scope,
+          nativeDb,
+          () =>
+            withSchemaSnapshot(nativeDb, async () => {
+              await schemaPass();
+              return publish();
+            }),
+          { execution },
+        ));
 
       // ── Exodus-on-open (E6 · T11553) — runs AFTER the cold-open lease releases ──
       // Data-continuity safety net: on a canonical open where the consolidated

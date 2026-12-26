@@ -65,6 +65,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isMain } from './lib/is-main.mjs';
+import { waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 
@@ -96,10 +97,13 @@ export const FORBIDDEN_STATIC_EXTERNALS = Object.freeze([
 /** Loaded-module URL patterns that mean "a barrel or a heavy subsystem loaded". */
 const CORE_BARREL = /\/core\/dist\/(index|internal)\.js$/;
 const CONTRACTS_BARREL = /\/contracts\/dist\/index\.js$/;
+const RUNTIME_MCP_BARREL = /\/runtime\/dist\/gateway\/mcp\/index\.js$/;
 const STORE_STACK = /\/drizzle-orm\/|^node:sqlite$/;
 const MODEL_SDKS = /\/(@anthropic-ai|openai|@ai-sdk|@aws-sdk|@google|js-tiktoken)\//;
 /** CORE's human-renderer entry point: JSON output (`--version`, agents) never needs it. */
 const CORE_RENDER = /\/core\/dist\/render\/index\.js$/;
+/** zod: the store's read path validates without it (T15077). */
+const ZOD = /\/node_modules\/zod\//;
 /** The operation describer `--describe` loads (its output contracts pull in zod schemas). */
 const DESCRIBE_OPERATION = /\/core\/dist\/dispatch\/describe-operation\.js$/;
 /** The output-contract table a failed `--field` pointer loads for its remedy. */
@@ -108,6 +112,23 @@ const OUTPUT_CONTRACTS = /\/core\/dist\/dispatch\/contracts\/output-contracts\.j
 const DRIZZLE_ESM_DRIVER = /\/drizzle-orm\/node-sqlite\/driver\.js$/;
 /** Any file of drizzle's CommonJS build: the store falls back to it only when require(esm) fails. */
 const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
+/** Read-only commands that need no hook, skill or release registrations (T15800). */
+const CORE_REGISTRATIONS = /\/core\/dist\/registrations\.js$/;
+/** Document reads need neither changeset frontmatter nor CAAMP's skill parsers. */
+const YAML_PARSERS = /\/(yaml|js-yaml|gray-matter)\//;
+const DOC_WRITERS = /\/core\/dist\/docs\/(docs-update|projection)\.js$/;
+const DOC_READ_FORBIDDEN = [
+  CORE_BARREL,
+  CONTRACTS_BARREL,
+  MODEL_SDKS,
+  DRIZZLE_CJS,
+  CORE_REGISTRATIONS,
+  YAML_PARSERS,
+  DOC_WRITERS,
+];
+/** Lead handoff / crash-checkpoint modules plain `update --note` must never load (T15739). */
+const RESUME_LEAD = /\/core\/dist\/sessions\/resume-lead\.js$/;
+const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
 
 /**
  * @typedef {object} Probe
@@ -137,6 +158,11 @@ const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
  *   the session end handoff made (T14680). `pendingTasks` seeds that many open
  *   tasks too: the open population the briefing and handoff read is capped
  *   (T14679, T14682).
+ * @property {number} [seedGateTasks] - Run in a project of its own seeded with that
+ *   many open tasks whose acceptance holds a structured gate of every kind
+ *   (T15077): reading one validates each gate, which must not load zod.
+ * @property {boolean} [seedLeadHandoff] - Run in a project of its own whose continuation
+ *   root holds a typed lead handoff (T15646).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
  */
@@ -178,12 +204,21 @@ const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
  * (~205 MB, was ~270), `nexus status` ~645 (~190 MB, was ~275) and `doctor`
  * ~925 (~210 MB, was ~280).
  * `hook-stop-no-goal` (T13830) runs the installed `cleo` binary's Claude Code
- * Stop hook with no goal workspace: ~260 modules (~85 MB), no store and no
- * CORE barrel in the hook process; its synchronous `cleo session end` child
- * is a separate process and is not counted.
+ * Stop hook with no goal workspace: ~25 modules (T15623; ~260 while every turn
+ * loaded CAAMP and the config for ask-enforce), no store and no CORE barrel.
+ * `goal-status-no-goal` (T15623) runs that binary's `cleo goal status`, which
+ * answers without the CLI bootstrap: ~53 modules, no store (was ~400).
  * `describe` covers
  * the `--describe` path, which loads the operation describer through
  * `require(esm)`. Lower each budget in the PR that lowers its count.
+ *
+ * T15077 took zod and the zod-built contracts schemas off the store path (the
+ * store validates rare payloads through schemas built on first use, and its
+ * hot reads without zod), and imported LAFS from its leaf modules instead of
+ * its barrel: `show` ~400 modules, `find` ~395, `current` ~390 (all were
+ * ~500), `--version` 46 and `--help` 54 (were 64 and 75). `docs fetch`
+ * (~694, was ~900) no longer loads the CAAMP skill library, and with it
+ * gray-matter and two js-yaml copies beside `yaml`.
  *
  * RSS ceilings recalibrated 2026-11-09 (T14348, T14392). The earlier ceilings
  * were read on CI runners that the build just before this gate had driven
@@ -244,14 +279,14 @@ export const PROBES = Object.freeze([
     name: 'version',
     args: ['--version'],
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
-    maxModules: 80,
+    maxModules: 50,
     maxRssMb: 120,
   },
   {
     name: 'help',
     args: ['--help'],
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
-    maxModules: 85,
+    maxModules: 60,
     maxRssMb: 120,
   },
   {
@@ -260,7 +295,7 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     require: [DRIZZLE_ESM_DRIVER],
-    maxModules: 500,
+    maxModules: 400,
     maxRssMb: 200,
   },
   {
@@ -269,7 +304,7 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     require: [DRIZZLE_ESM_DRIVER],
-    maxModules: 500,
+    maxModules: 400,
     maxRssMb: 200,
   },
   {
@@ -280,7 +315,7 @@ export const PROBES = Object.freeze([
     require: [CORE_RENDER, DRIZZLE_ESM_DRIVER],
     // ExitCode.NO_DATA: the throwaway project has no tasks; the renderer still runs.
     expectExit: 100,
-    maxModules: 565,
+    maxModules: 465,
     maxRssMb: 200,
   },
   {
@@ -291,7 +326,7 @@ export const PROBES = Object.freeze([
     require: [OUTPUT_CONTRACTS],
     // ExitCode.NOT_FOUND: E_FIELD_NOT_FOUND, with the contract's valid pointers as the fix.
     expectExit: 4,
-    maxModules: 505,
+    maxModules: 485,
     maxRssMb: 200,
   },
   {
@@ -299,7 +334,7 @@ export const PROBES = Object.freeze([
     args: ['current'],
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 500,
+    maxModules: 400,
     maxRssMb: 200,
   },
   {
@@ -307,7 +342,7 @@ export const PROBES = Object.freeze([
     args: ['session', 'status'],
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 600,
+    maxModules: 400,
     maxRssMb: 240,
   },
   {
@@ -315,15 +350,29 @@ export const PROBES = Object.freeze([
     args: ['briefing'],
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 785,
+    maxModules: 780,
     maxRssMb: 260,
+  },
+  {
+    // T15646: a bare `cleo resume` prints the typed lead handoff to the session a stub
+    // AgentMBX names as the lead. The field read exits non-zero if it falls back to the
+    // board. 514 modules, 148 MB on ubuntu-latest.
+    name: 'resume-lead',
+    args: ['resume', '--no-prs', '--field', '/data/savedNextAction'],
+    env: { CLEO_AGENTMBX_BIN: './agentmbx', CLAUDE_CODE_SESSION_ID: 'probe-lead' },
+    needsProject: true,
+    seedLeadHandoff: true,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 560,
+    maxRssMb: 200,
   },
   {
     name: 'next',
     args: ['next'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 735,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, CORE_REGISTRATIONS],
+    maxModules: 535,
     maxRssMb: 215,
   },
   {
@@ -342,7 +391,24 @@ export const PROBES = Object.freeze([
     session: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 900,
+    maxModules: 860,
+    maxRssMb: 240,
+  },
+  {
+    // T15739: a plain `cleo update --note` (even on a task with typed
+    // leadHandoff history, prose mentioning "leadHandoff", and
+    // CLEO_AGENT_ROLE=lead) must load neither resume-lead / lead-checkpoint
+    // (isHandoffNote and newestLeadHandoff live in leaf sessions/handoff-note.js)
+    // nor the CORE barrel via task-v1-projection.
+    name: 'update-note',
+    args: ['update', 'T600001', '--note', 'probe note mentioning "leadHandoff"'],
+    env: { CLEO_AGENT_ROLE: 'lead' },
+    needsProject: true,
+    seedLeadHandoff: true,
+    ownSession: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS, RESUME_LEAD, LEAD_CHECKPOINT],
+    expectExit: 0,
+    maxModules: 980,
     maxRssMb: 240,
   },
   {
@@ -350,7 +416,7 @@ export const PROBES = Object.freeze([
     args: ['dash'],
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 700,
+    maxModules: 685,
     maxRssMb: 210,
   },
   {
@@ -359,7 +425,7 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 465,
+    maxModules: 445,
     maxRssMb: 170,
   },
   {
@@ -369,7 +435,7 @@ export const PROBES = Object.freeze([
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     require: [DESCRIBE_OPERATION],
     expectExit: 0,
-    maxModules: 465,
+    maxModules: 460,
     maxRssMb: 200,
   },
   {
@@ -380,7 +446,7 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 500,
+    maxModules: 390,
     maxRssMb: 200,
   },
   {
@@ -391,7 +457,7 @@ export const PROBES = Object.freeze([
     env: { CLEO_ROW_UID_FILL: '1' },
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 500,
+    maxModules: 390,
     maxRssMb: 200,
   },
   {
@@ -404,7 +470,40 @@ export const PROBES = Object.freeze([
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
     noMoreModulesThan: 'show-existing',
-    maxModules: 500,
+    maxModules: 390,
+    maxRssMb: 200,
+  },
+  {
+    // T15077: the same reads on a store whose tasks carry structured gates of
+    // every kind. Reading them validated each gate with zod (find on the
+    // cleocode store loaded 457 modules); they now validate without it.
+    name: 'show-gates',
+    args: ['show', 'T700000'],
+    needsProject: true,
+    seedGateTasks: 20,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, ZOD],
+    expectExit: 0,
+    maxModules: 400,
+    maxRssMb: 200,
+  },
+  {
+    name: 'find-gates',
+    args: ['find', 'gate'],
+    needsProject: true,
+    seedGateTasks: 20,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, ZOD],
+    expectExit: 0,
+    maxModules: 400,
+    maxRssMb: 200,
+  },
+  {
+    name: 'current-gates',
+    args: ['current'],
+    needsProject: true,
+    seedGateTasks: 20,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, ZOD],
+    expectExit: 0,
+    maxModules: 400,
     maxRssMb: 200,
   },
   {
@@ -417,12 +516,31 @@ export const PROBES = Object.freeze([
     maxRssMb: 295,
   },
   {
+    // T15740: `cleo complete` on a task with unmet verification gates exits 45
+    // (E_CLEO_GATE_DEPENDENCY) and projects a task/v1 refusal through
+    // `@cleocode/runtime/gateway/mcp/task-v1-emitter`. When
+    // `runtime/gateway/mcp/server.ts` imported `getLogger` from `@cleocode/core`
+    // and `task-v1-projection.ts` imported the whole `@cleocode/runtime/gateway/mcp`
+    // barrel, this path loaded 2,054 modules and ~271-282 MiB RSS (with the CORE
+    // barrel, contracts barrel, and model SDKs). Pin `PATH` empty so a dev machine's
+    // npm-global `agentmbx` cannot inject +107 modules into the measurement.
+    name: 'complete-gate-fail',
+    args: ['complete', 'T001'],
+    needsProject: true,
+    session: true,
+    env: { PATH: '' },
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, RUNTIME_MCP_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 45,
+    maxModules: 900,
+    maxRssMb: 240,
+  },
+  {
     name: 'deps-show',
     args: ['deps', 'show', 'T001'],
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 710,
+    maxModules: 690,
     maxRssMb: 210,
   },
   {
@@ -440,17 +558,40 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 735,
+    maxModules: 730,
     maxRssMb: 215,
   },
   {
     name: 'docs-list',
     args: ['docs', 'list'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    forbid: DOC_READ_FORBIDDEN,
     expectExit: 0,
-    maxModules: 915,
+    maxModules: 525,
     maxRssMb: 260,
+  },
+  {
+    // T15074: the worktree command and dispatch domain imported the
+    // `@cleocode/core/internal` barrel, which loaded 2,361 modules for a
+    // listing, the openai and anthropic SDKs among them. They now import the
+    // defining modules. Budget per T15074 AC2; lower it to the CI reading.
+    name: 'worktree-list',
+    args: ['worktree', 'list', '--json'],
+    needsProject: true,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, CORE_REGISTRATIONS],
+    expectExit: 0,
+    maxModules: 440,
+    maxRssMb: 260,
+  },
+  {
+    // The empty project exercises the read model's missing-slug suggestions.
+    name: 'docs-fetch',
+    args: ['docs', 'fetch', 'no-such-doc'],
+    needsProject: true,
+    forbid: DOC_READ_FORBIDDEN,
+    expectExit: 4,
+    maxModules: 525,
+    maxRssMb: 245,
   },
   {
     name: 'nexus-status',
@@ -458,7 +599,10 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 705,
+    // T14909: +1, resources/safe-signal.js (spawn-wrapper's two group kills go through the one guard
+    // that refuses 0, 1, this process and its own group; the module is 120 lines, node:fs and
+    // node:child_process only).
+    maxModules: 706,
     maxRssMb: 250,
   },
   {
@@ -473,7 +617,19 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     expectExit: 0,
-    maxModules: 290,
+    maxModules: 30,
+    maxRssMb: 120,
+  },
+  {
+    // T15623: `bin/cleo.js` answers a plain `cleo goal status` itself; with no
+    // goal it opens no store, loads no barrel and never parses YAML.
+    name: 'goal-status-no-goal',
+    entry: 'bin',
+    args: ['goal', 'status'],
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    expectExit: 0,
+    maxModules: 60,
     maxRssMb: 120,
   },
   {
@@ -482,7 +638,17 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 1015,
+    // T14751: +2 for the steward watchdog check: memory/maintain-health.js
+    // (it loads neither the maintain pass nor the dream lock) and the unit's
+    // own status, memory/steward-unit.js (T14750), never re-derived.
+    // T14803: +1, worktree/dist/worktree-root.js (the Spotlight / Time Machine exclusion
+    // that makes the default worktree root; doctor loads the worktree package).
+    // T14856: +2 for the store-size check: system/store-size-check.js and
+    // sessions/session-payload-archive.js (its read-only archive planner).
+    // T14909: +1, resources/safe-signal.js (the shared group-kill guard; see nexus-status).
+    // T14876: +2 for the stuck_processes check: doctor/stuck-processes.js and the
+    // ps reader it shares with `cleo doctor system`, doctor/system-health.js.
+    maxModules: 1023,
     maxRssMb: 310,
   },
   {
@@ -496,7 +662,7 @@ export const PROBES = Object.freeze([
     ownSession: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 850,
+    maxModules: 800,
     maxRssMb: 240,
   },
   {
@@ -532,7 +698,7 @@ export const PROBES = Object.freeze([
     },
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 900,
+    maxModules: 780,
     maxRssMb: 300,
   },
   {
@@ -558,7 +724,7 @@ export const PROBES = Object.freeze([
     },
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 850,
+    maxModules: 800,
     maxRssMb: 300,
   },
 ]);
@@ -702,7 +868,7 @@ function runProbe(probe, env) {
  * @param {string} traceOut
  * @returns {NodeJS.ProcessEnv}
  */
-function sandboxEnv(home, traceOut) {
+export function sandboxEnv(home, traceOut) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (key.startsWith('CLEO_') || key.startsWith('CLAUDE_')) delete env[key];
@@ -797,6 +963,17 @@ function seedEndedSessions(sandbox, project, seed) {
   } finally {
     db.close();
   }
+  settleSeededStore(sandbox, project);
+}
+
+/**
+ * One CLI open of a seeded store, so the row-identity fill of the seeded rows
+ * happens before a probe measures (a real store was filled long ago).
+ *
+ * @param {string} sandbox
+ * @param {string} project
+ */
+function settleSeededStore(sandbox, project) {
   const settle = spawnSync(process.execPath, [CLI_ENTRY, 'current'], {
     cwd: project,
     encoding: 'utf8',
@@ -806,6 +983,112 @@ function seedEndedSessions(sandbox, project, seed) {
   if (settle.error || settle.status === null) {
     throw new Error(`settling the seeded store failed: ${settle.error ?? settle.signal}`);
   }
+}
+
+/** One valid acceptance gate of every kind, as a store holds them (T15077). */
+const SEED_GATES = [
+  'free-text criterion',
+  { kind: 'test', description: 'tests pass', command: 'pnpm test', expect: 'pass', req: 'G-01' },
+  { kind: 'file', description: 'readme', path: 'README.md', assertions: [{ type: 'exists' }] },
+  { kind: 'command', description: 'builds', cmd: 'pnpm', args: ['build'], exitCode: 0 },
+  { kind: 'lint', description: 'clean', tool: 'biome', expect: 'clean' },
+  { kind: 'http', description: 'up', url: 'http://localhost:3000/health', status: 200 },
+  { kind: 'manual', description: 'reviewed', prompt: 'Looks right?' },
+];
+
+/**
+ * Seed a sandbox store with open tasks whose acceptance holds {@link SEED_GATES}
+ * (T15077), then settle it.
+ *
+ * @param {string} sandbox
+ * @param {string} project - Sandbox project directory (already initialised).
+ * @param {number} count
+ */
+function seedGateTasks(sandbox, project, count) {
+  const db = new DatabaseSync(join(project, '.cleo', 'cleo.db')); // db-open-allowed: throwaway sandbox store seeded by gate 39
+  try {
+    const insert = db.prepare(
+      `INSERT INTO tasks_tasks (id, title, status, priority, acceptance_json, created_at)
+       VALUES (?, ?, 'pending', 'medium', ?, ?)`,
+    );
+    const acceptance = JSON.stringify(SEED_GATES);
+    db.exec('BEGIN');
+    for (let i = 0; i < count; i++) {
+      const at = new Date(Date.UTC(2026, 2, 1) + i * 1000).toISOString();
+      insert.run(`T${700000 + i}`, `gate seed task ${i}`, acceptance, at);
+    }
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+  settleSeededStore(sandbox, project);
+}
+
+/**
+ * Give a sandbox project a continuation root with a typed lead handoff (T15646),
+ * then settle its store.
+ *
+ * @param {string} sandbox
+ * @param {string} project - Sandbox project directory (already initialised).
+ */
+function seedLeadHandoff(sandbox, project) {
+  const manifestPath = join(project, '.cleo', 'project.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const [root, source] = ['T600001', 'T600002'];
+  manifest.resumeAnchors = {
+    schemaVersion: 1,
+    projectId: manifest.id,
+    rootTaskIds: [root, source],
+    continuation: { kind: 'task', id: root },
+    source: { kind: 'task', id: source },
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  const lead = {
+    key: manifest.id,
+    epoch: 1,
+    state: 'live',
+    evidence: null,
+    head: {
+      agent: 'probe-lead',
+      host: 'probe',
+      kind: 'owner',
+      authority: 'owner',
+      exp: '2099-01-01T00:00:00.000Z',
+    },
+    liveness: {
+      scope: 'native',
+      state: 'active',
+      authoritative: true,
+      heartbeat_age_s: 1,
+      stale_after_s: 600,
+      session: { cli: 'claude', session_id: 'probe-lead' },
+    },
+  };
+  writeFileSync(join(project, 'agentmbx'), `#!/bin/sh\necho '${JSON.stringify(lead)}'\n`, {
+    mode: 0o700,
+  });
+  const head = 'ab'.repeat(20);
+  const leadHandoff = {
+    sourceTaskIds: [root, source],
+    prNumber: 1,
+    revisionSha: head,
+    receiptId: 'receipt-1',
+    blockers: ['Hold the release'],
+    savedNextAction: 'Merge the open PR',
+  };
+  const db = new DatabaseSync(join(project, '.cleo', 'cleo.db')); // db-open-allowed: throwaway sandbox store seeded by gate 39
+  try {
+    const insert = db.prepare(
+      `INSERT INTO tasks_tasks (id, title, status, priority, notes_json, created_at)
+       VALUES (?, ?, 'pending', 'medium', ?, '2026-01-01T00:00:00.000Z')`,
+    );
+    insert.run(root, 'continuation', JSON.stringify([JSON.stringify({ leadHandoff })]));
+    const openPRs = [{ number: 1, head, receiptId: 'receipt-1' }];
+    insert.run(source, 'queue', JSON.stringify([JSON.stringify({ openPRs })]));
+  } finally {
+    db.close();
+  }
+  settleSeededStore(sandbox, project);
 }
 
 /**
@@ -975,35 +1258,77 @@ export function buildPrecondition(build, requireBuild) {
   };
 }
 
-function main() {
+/**
+ * Remove a probe sandbox after its synchronous and detached snapshot children
+ * have exited. Retries cover other descendants that are still exiting; a
+ * remaining cleanup error is a warning so it cannot hide the gate verdicts.
+ *
+ * @param {string} sandbox - Sandbox directory to remove.
+ * @param {typeof rmSync} [remove] - Removal implementation (injectable for tests).
+ * @param {(message: string) => void} [warn] - Warning writer (injectable for tests).
+ * @returns {void}
+ */
+export function cleanupSandbox(sandbox, remove = rmSync, warn = console.warn) {
+  try {
+    // The worker's arguments name the project path even once it is re-parented.
+    waitForSandboxProcesses(sandbox, { naming: 'session-end-snapshot-entry.' });
+    remove(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (error) {
+    warn(`check-cli-startup-graph: WARNING: could not remove sandbox ${sandbox}: ${String(error)}`);
+  }
+}
+
+/**
+ * Run the startup graph gate.
+ *
+ * @param {object} [overrides] - Injectable boundaries for unit tests.
+ * @param {ReturnType<typeof buildPrecondition>} [overrides.precondition] - Build verdict.
+ * @param {ReturnType<typeof walkStaticGraph>} [overrides.graph] - Static import graph.
+ * @param {Probe[]} [overrides.probes] - Runtime probes to execute.
+ * @param {typeof runProbe} [overrides.probeRunner] - Probe runner.
+ * @param {typeof cleanupSandbox} [overrides.cleanup] - Sandbox cleanup.
+ * @param {(code: number) => void} [overrides.exit] - Process exit.
+ * @returns {void}
+ */
+export function main({
+  precondition,
+  graph,
+  probes = PROBES,
+  probeRunner = runProbe,
+  cleanup = cleanupSandbox,
+  exit = process.exit,
+} = {}) {
   const json = process.argv.includes('--json');
   const ci = process.env.CI;
   const requireBuild =
     process.argv.includes('--require-build') || (ci !== undefined && ci !== '' && ci !== 'false');
   const entryExists = existsSync(CLI_ENTRY);
   const newest = newestSource(SOURCE_ROOTS);
-  const precondition = buildPrecondition(
-    {
-      entryExists,
-      entryMtimeMs: entryExists ? statSync(CLI_ENTRY).mtimeMs : 0,
-      isBundle: entryExists && readFileSync(CLI_ENTRY, 'utf8').includes(BUNDLE_MARKER),
-      newest: newest === null ? null : { ...newest, path: newest.path.slice(REPO_ROOT.length + 1) },
-    },
-    requireBuild,
-  );
-  if (precondition.action === 'fail') {
-    console.error(`check-cli-startup-graph: ${precondition.message}`);
-    process.exit(2);
+  const preconditionResult =
+    precondition ??
+    buildPrecondition(
+      {
+        entryExists,
+        entryMtimeMs: entryExists ? statSync(CLI_ENTRY).mtimeMs : 0,
+        isBundle: entryExists && readFileSync(CLI_ENTRY, 'utf8').includes(BUNDLE_MARKER),
+        newest:
+          newest === null ? null : { ...newest, path: newest.path.slice(REPO_ROOT.length + 1) },
+      },
+      requireBuild,
+    );
+  if (preconditionResult.action === 'fail') {
+    console.error(`check-cli-startup-graph: ${preconditionResult.message}`);
+    return exit(2);
   }
-  if (precondition.action === 'skip') {
-    console.error(`check-cli-startup-graph: ${precondition.message}`);
-    process.exit(SKIPPED_EXIT_CODE);
+  if (preconditionResult.action === 'skip') {
+    console.error(`check-cli-startup-graph: ${preconditionResult.message}`);
+    return exit(SKIPPED_EXIT_CODE);
   }
 
   const failures = [];
-  const graph = walkStaticGraph(CLI_ENTRY);
+  const graphResult = graph ?? walkStaticGraph(CLI_ENTRY);
   for (const forbidden of FORBIDDEN_STATIC_EXTERNALS) {
-    if (graph.externals.includes(forbidden)) {
+    if (graphResult.externals.includes(forbidden)) {
       failures.push(`static graph of dist/cli/index.js imports the barrel '${forbidden}'`);
     }
   }
@@ -1013,24 +1338,35 @@ function main() {
   try {
     const tracer = join(sandbox, 'tracer.mjs');
     writeFileSync(tracer, TRACER_SOURCE);
-    const project = PROBES.some((probe) => probe.needsProject) ? initSandboxProject(sandbox) : '';
-    const sessionId = PROBES.some((probe) => probe.session)
+    const project = probes.some((probe) => probe.needsProject) ? initSandboxProject(sandbox) : '';
+    const sessionId = probes.some((probe) => probe.session)
       ? startSandboxSession(sandbox, project)
       : '';
-    for (const probe of PROBES) {
+    let gateProject = '';
+    for (const probe of probes) {
       // T14453: a seeded probe gets a project of its own so its rows cannot
       // change what the other probes measure.
       let probeProject = project;
       if (probe.seedEndedSessions) {
         probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
         seedEndedSessions(sandbox, probeProject, probe.seedEndedSessions);
+      } else if (probe.seedLeadHandoff) {
+        probeProject = initSandboxProject(sandbox, `project-${probe.name}`);
+        seedLeadHandoff(sandbox, probeProject);
+      } else if (probe.seedGateTasks) {
+        // T15077: the gate probes share one seeded project.
+        if (gateProject === '') {
+          gateProject = initSandboxProject(sandbox, 'project-gates');
+          seedGateTasks(sandbox, gateProject, probe.seedGateTasks);
+        }
+        probeProject = gateProject;
       }
       // T13847: a probe that ends its session gets one of its own, started in
       // the project it runs in (T14680: the seeded one for a large-store probe).
       const probeSession = probe.ownSession
         ? startSandboxSession(sandbox, probeProject, `probe-${probe.name}`)
         : sessionId;
-      const result = runProbe(probe, {
+      const result = probeRunner(probe, {
         sandbox,
         tracer,
         project: probeProject,
@@ -1055,11 +1391,15 @@ function main() {
       }
     }
   } finally {
-    rmSync(sandbox, { recursive: true, force: true });
+    cleanup(sandbox);
   }
 
   const summary = {
-    staticGraph: { files: graph.files.length, bytes: graph.bytes, externals: graph.externals },
+    staticGraph: {
+      files: graphResult.files.length,
+      bytes: graphResult.bytes,
+      externals: graphResult.externals,
+    },
     probes: results.map(({ name, exitCode, modules, maxRssMb }) => ({
       name,
       exitCode,
@@ -1075,7 +1415,7 @@ function main() {
         `${summary.staticGraph.externals.length} external specifiers`,
     );
     for (const probe of summary.probes) {
-      const budget = PROBES.find((entry) => entry.name === probe.name);
+      const budget = probes.find((entry) => entry.name === probe.name);
       console.log(
         `  ${probe.name.padEnd(8)} ${String(probe.modules).padStart(5)} modules (budget ${budget?.maxModules}), ` +
           `${probe.maxRssMb} MB peak RSS (ceiling ${budget?.maxRssMb}), exit ${probe.exitCode}`,
@@ -1085,7 +1425,7 @@ function main() {
   if (failures.length > 0) {
     console.error('\ncheck-cli-startup-graph: FAILED');
     for (const failure of failures) console.error(`  ${failure}`);
-    process.exit(1);
+    exit(1);
   }
 }
 

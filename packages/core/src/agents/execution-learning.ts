@@ -22,6 +22,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import type { MemoryDecisionRecorder } from '@cleocode/contracts/operations/memory.js';
 import type { BrainDataAccessor } from '../store/memory-accessor.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { AgentType } from '../store/schema/agent-schema.js';
@@ -152,7 +153,12 @@ export async function recordAgentExecution(
 ): Promise<BrainDecisionRow | null> {
   try {
     const brain = await getBrainAccessor(cwd);
-    return await _recordAgentExecutionWithAccessor(event, brain);
+    const { resolveDecisionRecorder } = await import('../memory/decision-recorder.js');
+    return await _recordAgentExecutionWithAccessor(
+      event,
+      brain,
+      await resolveDecisionRecorder(cwd),
+    );
   } catch {
     // Best-effort — never propagate brain.db write failures to callers
     return null;
@@ -163,11 +169,15 @@ export async function recordAgentExecution(
  * Internal implementation that accepts a pre-constructed accessor.
  * Separated for testability without touching the real file system.
  *
+ * @param event - Execution event to record.
+ * @param brain - Brain accessor to write through.
+ * @param recorder - The recording call (T15597); omitted, both ids are null.
  * @internal
  */
 export async function _recordAgentExecutionWithAccessor(
   event: AgentExecutionEvent,
   brain: BrainDataAccessor,
+  recorder: MemoryDecisionRecorder = { sessionId: null, agentId: null },
 ): Promise<BrainDecisionRow | null> {
   const id = generateDecisionId();
   const outcomeMap: Record<AgentExecutionOutcome, 'success' | 'failure' | 'mixed' | 'pending'> = {
@@ -215,6 +225,8 @@ export async function _recordAgentExecutionWithAccessor(
     updatedAt: null,
     // T1830: tag AGT-* rows as agent dispatch, excluded from default decision-find results
     decisionCategory: 'agent_dispatch',
+    recorderSessionId: recorder.sessionId,
+    recorderAgentId: recorder.agentId,
   });
 
   return row;
@@ -318,19 +330,14 @@ export async function _getAgentPerformanceHistoryWithAccessor(
     existing.total += 1;
 
     const outcome = d.outcome;
-    if (outcome === 'success') {
-      existing.successes += 1;
-      existing.lastOutcome = 'success';
-    } else if (outcome === 'failure') {
-      existing.failures += 1;
-      existing.lastOutcome = 'failure';
-    } else if (outcome === 'mixed') {
-      existing.lastOutcome = 'partial';
-    }
+    if (outcome === 'success') existing.successes += 1;
+    if (outcome === 'failure') existing.failures += 1;
 
-    // Track most-recent timestamp
-    if (!existing.lastSeenAt || (d.createdAt && d.createdAt > existing.lastSeenAt)) {
+    // findDecisions returns the newest row first, including same-second ties.
+    if (existing.total === 1) {
       existing.lastSeenAt = d.createdAt;
+      existing.lastOutcome =
+        outcome === 'mixed' ? 'partial' : outcome === 'pending' ? null : outcome;
     }
 
     buckets.set(key, existing);
@@ -618,7 +625,12 @@ export async function processAgentLifecycleEvent(
     const brain = await getBrainAccessor(cwd);
 
     // 1. Record decision
-    const decision = await _recordAgentExecutionWithAccessor(event, brain);
+    const { resolveDecisionRecorder } = await import('../memory/decision-recorder.js');
+    const decision = await _recordAgentExecutionWithAccessor(
+      event,
+      brain,
+      await resolveDecisionRecorder(cwd),
+    );
     if (decision) result.decisionId = decision.id;
 
     // 2. On failure: record/update failure pattern

@@ -5,6 +5,7 @@
  * @packageDocumentation
  */
 import { z } from 'zod';
+import type { WorkerMcpReport } from './operations/orchestrate.js';
 
 /** Current public Orca launch APIs cannot carry the native lead's enforced guards. */
 export const ORCA_LEAD_LAUNCH_REFUSAL = {
@@ -110,6 +111,8 @@ export const orcaLaunchSchema = z.object({
   model: identifier.optional(),
   effort: identifier.optional(),
   accountId: identifier.optional(),
+  /** Unix socket address of the active signing broker (address only, zero secrets, T15383). */
+  signingBrokerSocket: identifier.optional(),
 });
 
 /** Input from canonical CLEO spawn preparation; Orca does not create its checkout. */
@@ -349,6 +352,16 @@ export interface OrcaRoutingAdapter extends OrcaExecutionAdapter {
   currentRun(projectRoot: string, context: OrcaContext): Promise<string | null>;
   /** Host a provider's prepared guarded argv; unavailable ports must refuse leads. */
   startLead?: OrcaLeadTerminalLauncher;
+  /**
+   * Write a worker's MCP profile into its worktree before worker-start (T15081):
+   * Orca's launch carries no harness flags. Reports what the worker loads;
+   * `applied: false` when the harness has no worktree-level server selection.
+   */
+  prepareWorkerMcp?(
+    harness: OrcaLaunch['harness'],
+    worktreePath: string,
+    servers: readonly string[],
+  ): Promise<WorkerMcpReport>;
 }
 
 /** Provider-prepared lead command; no shell text or account selection is accepted. */
@@ -412,6 +425,8 @@ export interface OrcaCommandResult {
   stderr: string;
   /** Null for a transport failure or timeout; never proof of worker exit. */
   exitCode: number | null;
+  /** True only when the runner stopped the command at its time limit. */
+  timedOut?: boolean;
 }
 
 /** Process boundary; fixtures inject this instead of launching real workers. */
@@ -420,7 +435,76 @@ export type OrcaCommandRunner = (
   args: readonly string[],
   cwd: string,
   input?: string,
+  extraEnv?: Readonly<Record<string, string>>,
+  timeoutMs?: number,
 ) => Promise<OrcaCommandResult>;
+
+// Only opaque identifiers and state labels may enter a passive board. Never
+// project commands, prompts, terminal handles or background wait details.
+const workerLabel = z.string().regex(/^[a-zA-Z0-9_.-]{1,96}$/);
+const activeWorker = z
+  .object({
+    dispatchId: workerLabel,
+    taskId: workerLabel,
+    runId: workerLabel,
+    terminalState: z.literal('active'),
+    workerState: workerLabel,
+    dispatchStatus: workerLabel,
+    projection: z.object({
+      dispatchId: workerLabel,
+      taskId: workerLabel,
+      runId: workerLabel,
+      host: z.object({ kind: workerLabel }),
+      workspace: z.object({ id: identifier, kind: workerLabel }),
+      provider: z.object({ id: workerLabel }),
+      stage: z.object({
+        worker: workerLabel,
+        dispatch: workerLabel,
+        detail: workerLabel.nullish(),
+        activity: workerLabel.nullish(),
+      }),
+      liveness: z.object({ verdict: workerLabel, reason: workerLabel.nullish() }),
+      outcome: workerLabel,
+    }),
+  })
+  .refine(
+    (row) =>
+      row.dispatchId === row.projection.dispatchId &&
+      row.taskId === row.projection.taskId &&
+      row.runId === row.projection.runId &&
+      row.workerState === row.projection.stage.worker &&
+      row.dispatchStatus === row.projection.stage.dispatch,
+  );
+
+/** Sanitized response from a single non-consuming local Orca worker-list. */
+export const orcaActiveWorkerPageSchema = z.object({
+  ok: z.literal(true),
+  _meta: z.object({ runtimeId: workerLabel }),
+  result: z.object({
+    scope: z.object({ source: workerLabel }),
+    page: z.object({
+      total: z.number().int().nonnegative(),
+      hasMore: z.boolean(),
+      nextCursor: z.unknown().transform((value) => value != null),
+    }),
+    workers: z.array(activeWorker.nullable().catch(null)).max(100),
+    warnings: z
+      .array(z.unknown())
+      .nullish()
+      .transform((value) => Boolean(value?.length)),
+  }),
+});
+
+/** Project binding is checked by core against the current workspace and attempt. */
+export type OrcaActiveWorkerPage = z.infer<typeof orcaActiveWorkerPageSchema>;
+
+/** Why the local roster could not be read; `orca-unavailable` means no exit status. */
+export type OrcaActiveWorkerFailure =
+  | 'orca-unavailable'
+  | 'orca-timeout'
+  | 'orca-command-failed'
+  | 'orca-invalid-json'
+  | 'orca-invalid-response';
 
 const effectSchema = z.object({
   kind: z.string(),

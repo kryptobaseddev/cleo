@@ -663,6 +663,7 @@ describe('bounded census reports (T14538)', () => {
     'SIGINT',
     'SIGTERM',
     'deadline',
+    'hard deadline',
   ] as const)('stops a long synthetic build-output scan on %s, reports partial coverage and releases its lock', async (signal) => {
     const machineRoot = join(base, 'synthetic-worktrees');
     const output = join(machineRoot, 'unregistered', 'T999', 'dist');
@@ -680,20 +681,30 @@ describe('bounded census reports (T14538)', () => {
     const marker = join(base, 'scanning');
     const parentWalk = join(base, 'unexpected-parent-walk');
     const preload = join(base, 'slow-fs.mjs');
-    // Model a slow filesystem without making the test depend on disk speed.
+    const timed = signal === 'deadline' || signal === 'hard deadline';
+    const epoch = Date.now();
+    const budget = 4_000;
+    // Freeze the scanner during startup. Only the first file read spends its budget.
     writeFileSync(
       preload,
       `
         import fs from 'node:fs';
         import { syncBuiltinESMExports } from 'node:module';
+        import { mock } from 'node:test';
+        if (${timed} && process.env.CENSUS_TEST_PARENT) {
+          mock.timers.enable({ apis: ['Date'], now: ${epoch} });
+        }
         const original = fs.lstatSync;
         const originalRead = fs.readdirSync;
         const wait = new Int32Array(new SharedArrayBuffer(4));
         fs.lstatSync = function(path, ...args) {
-          if (String(path).startsWith(${JSON.stringify(output)})) {
+          if (String(path).startsWith(${JSON.stringify(output)}) && String(path).endsWith('.js')) {
+            fs.lstatSync = original;
+            syncBuiltinESMExports();
             fs.writeFileSync(${JSON.stringify(`${marker}.tmp`)}, String(process.pid));
             fs.renameSync(${JSON.stringify(`${marker}.tmp`)}, ${JSON.stringify(marker)});
-            Atomics.wait(wait, 0, 0, 10);
+            if (${signal === 'deadline'}) mock.timers.tick(${budget - 1});
+            else Atomics.wait(wait, 0, 0, 10_000);
           }
           return original.call(this, path, ...args);
         };
@@ -707,19 +718,26 @@ describe('bounded census reports (T14538)', () => {
         syncBuiltinESMExports();
       `,
     );
+    // The report clock can reach the soft bound without racing the parent's hard kill.
     const script = `
+        import { mock } from 'node:test';
         const { reportWorktreeCensus } = await import(process.argv[1]);
         const controller = new AbortController();
         process.env.CENSUS_TEST_PARENT = String(process.pid);
+        if (${timed}) mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: ${epoch} });
         for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
           process.on(signal, () => { process.exitCode = code; controller.abort(); });
         }
-        const result = await reportWorktreeCensus({
+        const pending = reportWorktreeCensus({
           machineRoot: ${JSON.stringify(machineRoot)},
           recordDir: ${JSON.stringify(recordDir)},
           projects: [], pnpmStore: null, exemptRegenerable: true,
-          ${signal === 'deadline' ? 'deadline: Date.now() + 4_000,' : ''}
+          ${timed ? `deadline: Date.now() + ${budget},` : ''}
         }, controller.signal, (message) => process.stderr.write(message+'\\n'));
+        if (${timed}) mock.timers.tick(${budget - 1});
+        if (${signal === 'hard deadline'}) process.stdin.once('data', () => mock.timers.tick(1));
+        const result = await pending;
+        process.stderr.write('finished=' + Date.now() + '\\n');
         if ('record' in result && result.record.partial && !process.exitCode) process.exitCode = 124;
         process.stdout.write(JSON.stringify(result)+'\\n');
       `;
@@ -731,7 +749,7 @@ describe('bounded census reports (T14538)', () => {
           ...process.env,
           NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(preload).href}`,
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       },
     );
     const exited = once(child, 'close');
@@ -753,28 +771,29 @@ describe('bounded census reports (T14538)', () => {
         { timeout: 6_000 },
       );
       const stoppedAt = Date.now();
-      if (signal !== 'deadline') expect(child.kill(signal)).toBe(true);
+      if (signal === 'hard deadline') child.stdin.end('expire');
+      if (!timed) expect(child.kill(signal)).toBe(true);
       const [code, killedBy] = await exited;
       expect(killedBy, stderr).toBeNull();
       expect(code, stderr).toBe(signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 124);
-      if (signal !== 'deadline') expect(Date.now() - stoppedAt).toBeLessThan(2_000);
+      // Measure through lock release, excluding delivery of 'close' to a busy test runner.
+      if (!timed)
+        expect(Number(/finished=(\d+)/.exec(stderr)?.[1]) - stoppedAt).toBeLessThan(2_000);
       const result = JSON.parse(stdout) as Awaited<ReturnType<typeof reportWorktreeCensus>>;
       if ('skipped' in result) throw new Error(result.skipped);
       expect(result.record.partial).toBe(true);
-      expect(result.record.partialReason).toMatch(
-        signal === 'deadline' ? /time bound/ : /cancelled/,
-      );
+      expect(result.record.partialReason).toMatch(timed ? /time bound/ : /cancelled/);
       expect(existsSync(join(recordDir, 'census.lock'))).toBe(false);
       expect(readLatestCensus(recordDir)).toEqual(baseline.record);
       expect(censusBriefingLine(recordDir)).toBe(briefing);
       expect(JSON.parse(readFileSync(result.recordPath, 'utf8'))).toEqual(result.record);
+      if (signal === 'hard deadline') expect(result.record.rows).toHaveLength(0);
       if (signal === 'deadline') {
         expect(result.record.rows.length).toBeGreaterThan(0);
         expect(result.record.apparentBytes).toBeGreaterThan(0);
         expect(result.record.apparentBytes).toBeLessThan(baseline.record.apparentBytes);
       }
       expect(existsSync(parentWalk)).toBe(false);
-      // The scanner rewrites the marker; only read it after close, once writes have stopped.
       const scanningPid = Number(readFileSync(marker, 'utf8'));
       expect(scanningPid).toBeGreaterThan(0);
       expect(() => process.kill(scanningPid, 0)).toThrow();

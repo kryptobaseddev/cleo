@@ -19,6 +19,7 @@
 import { wrapLegacyRenderer } from '../legacy-adapter.js';
 import { registerRenderer } from '../registry.js';
 import { renderAuditReconstruct } from './audit-reconstruct.js';
+import { renderAuditUnsaved } from './audit-unsaved.js';
 import { renderPlan } from './plan.js';
 import { renderStats } from './stats.js';
 import { renderTree } from './tree.js';
@@ -35,6 +36,7 @@ registerRenderer('orchestrate', 'generic', wrapLegacyRenderer(renderTree));
 registerRenderer('plan', 'generic', wrapLegacyRenderer(renderPlan));
 registerRenderer('stats', 'generic', wrapLegacyRenderer(renderStats));
 registerRenderer('audit-reconstruct', 'generic', wrapLegacyRenderer(renderAuditReconstruct));
+registerRenderer('audit-unsaved', 'generic', wrapLegacyRenderer(renderAuditUnsaved));
 
 export { renderCompletionBar } from './completion-bar.js';
 export {
@@ -42,4 +44,4 @@ export {
   type RenderWavesOptions,
   renderWaves,
 } from './waves.js';
-export { renderAuditReconstruct, renderPlan, renderStats, renderTree };
+export { renderAuditReconstruct, renderAuditUnsaved, renderPlan, renderStats, renderTree };

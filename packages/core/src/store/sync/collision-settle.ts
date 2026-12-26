@@ -589,12 +589,14 @@ export function remintDisplayKey(
  * @param db - The store.
  * @param staged - Staged transactions in stream order (aliases followed).
  * @param defs - Capture definitions by table.
+ * @param following - Later windows, read only for a collision.
  * @returns `staged`, with folded inserts replaced.
  */
 export function foldDisplayRemints(
   db: DatabaseSync,
   staged: readonly StagedTxn[],
   defs: (table: string) => CaptureTableDef | null,
+  following?: () => Iterable<StagedTxn>,
 ): StagedTxn[] {
   const out = [...staged];
   for (const [i, st] of staged.entries()) {
@@ -608,7 +610,11 @@ export function foldDisplayRemints(
         .get(key) as { uid: string | null } | undefined;
       if (!holder || holder.uid === op.u) continue;
       let renamed: string | null = null;
-      for (const later of staged.slice(i + 1)) {
+      function* candidates() {
+        yield* staged.slice(i + 1);
+        if (following) yield* following();
+      }
+      for (const later of candidates()) {
         if (later.replicaId !== st.replicaId) continue;
         for (const u of later.txn.ops) {
           const v = u.o === 'U' && u.t === op.t && u.u === op.u ? u.a?.[col] : undefined;

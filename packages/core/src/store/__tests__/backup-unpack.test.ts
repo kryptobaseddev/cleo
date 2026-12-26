@@ -18,9 +18,16 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { packBundle } from '../backup-pack.js';
 import { BundleError, cleanupStaging, unpackBundle } from '../backup-unpack.js';
+
+/** Entries of the scratch root, where staging dirs live (T15068). */
+function scratchEntries(): string[] {
+  const root = getCleoScratchRoot();
+  return fs.existsSync(root) ? fs.readdirSync(root) : [];
+}
 
 // ---------------------------------------------------------------------------
 // node:sqlite interop
@@ -270,7 +277,7 @@ describe('T350 backup-unpack', () => {
 
   it('does not leave a staging dir behind when decryption fails', async () => {
     const bundlePath = await createBundle({ encrypt: true, passphrase: 'secret' });
-    const preDirs = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('cleo-unpack-'));
+    const preDirs = scratchEntries().filter((n) => n.startsWith('store-backup-unpack-staging-'));
 
     try {
       await unpackBundle({ bundlePath, passphrase: 'wrong' });
@@ -278,7 +285,7 @@ describe('T350 backup-unpack', () => {
       // expected
     }
 
-    const postDirs = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('cleo-unpack-'));
+    const postDirs = scratchEntries().filter((n) => n.startsWith('store-backup-unpack-staging-'));
     const newDirs = postDirs.filter((d) => !preDirs.includes(d));
     expect(newDirs).toHaveLength(0);
   });

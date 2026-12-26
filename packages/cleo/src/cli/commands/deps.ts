@@ -308,8 +308,47 @@ export const treeCommand = defineCommand({
       description: 'Append transitive blocker chain and leaf blockers below each blocked task',
       default: false,
     },
+    containment: {
+      type: 'boolean',
+      description: 'Read one page of descendants by parent ID only (tasks.tree)',
+    },
+    'max-depth': {
+      type: 'string',
+      description: 'Containment depth from the root (0 returns no descendants)',
+    },
+    limit: { type: 'string', description: 'Containment page size (1–500, default 100)' },
+    cursor: { type: 'string', description: 'Continue a containment page from pageInfo.nextCursor' },
   },
   async run({ args }) {
+    const depth = args['max-depth'];
+    if (
+      args.containment ||
+      depth !== undefined ||
+      args.limit !== undefined ||
+      args.cursor !== undefined
+    ) {
+      if (args.blockers || args.withDeps) {
+        cliError(
+          'Containment pages cannot include --with-deps or --blockers',
+          ExitCode.INVALID_INPUT,
+          { name: 'E_INVALID_INPUT' },
+          { operation: 'tasks.tree' },
+        );
+        process.exitCode = ExitCode.INVALID_INPUT;
+        return;
+      }
+      const params = {
+        rootId: args.rootId,
+        ...(depth !== undefined && { maxDepth: depth.trim() ? Number(depth) : Number.NaN }),
+        ...(args.limit !== undefined && { limit: Number(args.limit) }),
+        ...(args.cursor !== undefined && { cursor: args.cursor }),
+      };
+      await dispatchFromCli('query', 'tasks', 'tree', params, {
+        command: 'tree',
+        operation: 'tasks.tree',
+      });
+      return;
+    }
     const cwd = resolveProjectRoot();
     try {
       const result = await buildGenericTaskTree(cwd, args.rootId, {

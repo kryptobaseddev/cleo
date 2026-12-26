@@ -14,8 +14,8 @@
  *     generated module applies the hook's rewrite
  *   - installer wiring: Claude Code writes the project settings.local.json
  *     and removes an earlier entry from settings.json (never the user's
- *     settings), Codex and opencode install only when a mode is passed, the
- *     home directory is skipped
+ *     settings), Codex (user-global hooks.json, T14999) and opencode install
+ *     only when a mode is passed, the home directory is skipped
  *
  * Every write goes to a temp directory; HOME and CLAUDE_HOME point there too.
  *
@@ -67,6 +67,7 @@ import {
   syncJsonStopDispatchHook,
   syncJsonSubagentStartHook,
   syncOpencodeHeavyCommandPlugin,
+  unexcludeLocalSettingsFromGit,
 } from '../heavy-command-hook-install.js';
 
 let dir: string;
@@ -78,6 +79,7 @@ const ENV_KEYS = [
   'CLAUDE_HOME',
   'CLAUDE_SETTINGS',
   'CLEO_HOME',
+  'CODEX_HOME',
   'PATH',
 ] as const;
 
@@ -94,6 +96,8 @@ beforeEach(() => {
   process.env.USERPROFILE = home;
   process.env.CLAUDE_HOME = join(home, '.claude');
   delete process.env.CLAUDE_SETTINGS;
+  // Codex's hooks are user-global (T14999): never the machine's own CODEX_HOME.
+  delete process.env.CODEX_HOME;
 });
 afterEach(() => {
   for (const key of ENV_KEYS) {
@@ -160,7 +164,7 @@ describe.each(SHELLS)('heavyCommandHookCommand under %s', (shell) => {
       'cat test-notes.md',
       'git commit -m "fix the build and install steps"',
       'grep -rn testing src',
-      'cleo show T1',
+      'echo cleo-notes',
     ]) {
       expect(run(heavyCommandHookCommand('claude-code'), payload(command, 'x')), command).toEqual({
         stdout: '',
@@ -168,6 +172,19 @@ describe.each(SHELLS)('heavyCommandHookCommand under %s', (shell) => {
       });
     }
     expect(calls()).toBe(0);
+  });
+
+  it('forwards Claude Code agent_id and bare or qualified cleo calls to the identity check', () => {
+    fakeCleo('echo x >> "$CALLS"; cat');
+    const line = heavyCommandHookCommand('claude-code');
+    for (const input of [
+      payload('cleo show T1'),
+      payload('/opt/bin/cleo review verdict 42'),
+      JSON.stringify({ agent_id: 'reviewer-1', tool_input: { command: 'ls' } }),
+    ]) {
+      expect(run(line, input)).toEqual({ status: 0, stdout: input + '\n' });
+    }
+    expect(calls()).toBe(3);
   });
 
   it('passes a call naming a tool to cleo hook heavy-command and prints its JSON answer', () => {
@@ -588,6 +605,9 @@ describe('installer wiring', () => {
     expect(text.split(LOCAL_SETTINGS_EXCLUDE_MARKER).length - 1).toBe(1);
     expect(text).toContain('/.claude/settings.local.json');
     await new ClaudeCodeInstallProvider().install({ projectDir: project, heavyCommandHook: 'off' });
+    // Off still has identity hooks, so the local settings stay private.
+    expect(ignored()).toBe(true);
+    expect(unexcludeLocalSettingsFromGit(project)).toBe(true);
     expect(readFileSync(exclude, 'utf-8')).not.toContain(LOCAL_SETTINGS_EXCLUDE_MARKER);
     expect(ignored()).toBe(false);
 
@@ -621,8 +641,8 @@ describe('installer wiring', () => {
     execFileSync('git', ['check-ignore', '-q', 'packages/app/.claude/settings.local.json'], {
       cwd: repo,
     });
-    // `off` in the subdirectory removes only its own block.
-    await new ClaudeCodeInstallProvider().install({ projectDir: sub, heavyCommandHook: 'off' });
+    // Explicit cleanup in the subdirectory removes only its own block.
+    expect(unexcludeLocalSettingsFromGit(sub)).toBe(true);
     expect(lines().filter((l) => l.endsWith('.claude/settings.local.json'))).toEqual([
       '/.claude/settings.local.json',
     ]);
@@ -696,10 +716,12 @@ describe('installer wiring', () => {
       heavyCommandHook: 'rewrite',
     });
     expect([codex.details?.heavyCommandHook, opencode.details?.heavyCommandHook]).toEqual([
-      'installed',
+      'unchanged',
       'installed',
     ]);
-    const hooks = JSON.parse(readFileSync(join(project, '.codex', 'hooks.json'), 'utf-8'));
-    expect(hooks.hooks.PreToolUse).toEqual([heavyCommandHookEntry('codex')]);
+    // Codex's hooks are user-global, and only cleo doctor heavy-command-hook --fix
+    // writes that file (T14999 review): the provider install writes neither file.
+    expect(existsSync(join(project, '.codex', 'hooks.json'))).toBe(false);
+    expect(existsSync(join(process.env.HOME as string, '.codex', 'hooks.json'))).toBe(false);
   });
 });

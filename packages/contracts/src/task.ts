@@ -23,7 +23,9 @@
 
 import type { AcceptanceGate, AcceptanceGateResult } from './acceptance-gate.js';
 import type { AcRow } from './data-accessor.js';
+import type { CiScopeManifestRef } from './release/ci-scope-manifest.js';
 import type { HeavyToolResourcePlan } from './resource-governor.js';
+import type { SigningMode } from './signing-identity.js';
 import type { CancellationKind, TaskStatus } from './status-registry.js';
 
 export type { TaskStatus };
@@ -107,6 +109,9 @@ export type TaskSeverity = 'P0' | 'P1' | 'P2' | 'P3';
 /** Task size (scope, NOT time). */
 export type TaskSize = 'small' | 'medium' | 'large';
 
+/** What an open task is waiting on (T14921); one of `TASK_WAITING_ON`. */
+export type TaskWaitingOn = 'owner' | 'person' | 'pr' | 'lab' | 'ci';
+
 /** Epic lifecycle states. */
 export type EpicLifecycle = 'backlog' | 'planning' | 'active' | 'review' | 'released' | 'archived';
 
@@ -146,6 +151,42 @@ export type VerificationAgent =
   | 'cleanup'
   | 'security'
   | 'docs';
+
+/**
+ * The only blockers a closure waiver may clear (T14812): a PR the evidence
+ * check cannot verify, and criteria with no evidence link. No other gate, and
+ * no project-wide switch, can be waived this way.
+ */
+export const CLOSURE_WAIVER_GATES = ['pr-unverified', 'ac-mapping-needed'] as const;
+
+/** A blocker a closure waiver may clear. */
+export type ClosureWaiverGate = (typeof CLOSURE_WAIVER_GATES)[number];
+
+/** Shortest reason a closure waiver accepts, after trimming. */
+export const CLOSURE_WAIVER_MIN_REASON = 20;
+
+/**
+ * An approved closure waiver (T14812), recorded by
+ * `cleo verify <id> --waive <gate> --approved-by <name> --reason "<text>"`.
+ * The task still closes through `cleo complete`; the record marks it as
+ * closed-by-waiver. It is never evidence that the work was implemented.
+ */
+export interface ClosureWaiver {
+  /** Waiver id, the `waiver:<id>` evidence atom. */
+  id: string;
+  /** The blocker waived. */
+  gate: ClosureWaiverGate;
+  /** Who approved the waiver. */
+  approvedBy: string;
+  /** Why, in the approver's words. */
+  reason: string;
+  /** Who recorded it. */
+  recordedBy: string;
+  /** ISO 8601 time it was recorded. */
+  recordedAt: string;
+  /** The merged PR the waiver was judged against (`cleo verify --waive --pr`, T14820). */
+  prNumber?: number;
+}
 
 /** Verification gate names. */
 export type VerificationGate =
@@ -652,6 +693,11 @@ export type EvidenceAtom =
        * HEAD (T14024): a `note:` listing one is refused by name.
        */
       restoredPaths?: string[];
+      /**
+       * Verified signed-by-run CI scope manifest consumed by `pr:` and `ci:`
+       * (D11295, T15241), persisting its workflow run id and manifest SHA-256.
+       */
+      scopeManifest?: CiScopeManifestRef;
     }
   | {
       /**
@@ -809,6 +855,11 @@ export type EvidenceAtom =
        * touches nothing those jobs test.
        */
       filterSkippedJobs?: { testsPassed?: string[]; qaPassed?: string[] };
+      /**
+       * Verified signed-by-run CI scope manifest consumed alongside `pr:`
+       * (D11295, T15241), persisting its workflow run id and manifest SHA-256.
+       */
+      scopeManifest?: CiScopeManifestRef;
       /** Where the required-check list came from (env, project context, branch protection). */
       requiredSource: string;
     }
@@ -822,21 +873,34 @@ export type EvidenceAtom =
        * linked criterion names. It links criteria; it does not satisfy
        * `testsPassed` on its own.
        *
+       * T14927: with `event: 'push'` it is instead a green push run, on the
+       * default branch, of a workflow the task changed (`test` names that
+       * workflow file and `runs` is 1); for a workflow-only change, push runs
+       * of every changed workflow satisfy `testsPassed`.
+       *
        * @task T14149
+       * @task T14927
        */
       kind: 'ci-run';
       /** GitHub Actions run id. */
       runId: number;
       /** Commit the run tested (the run's `head_sha` on the default branch). */
       headSha: string;
-      /** Repo-relative test file the run repeated. */
+      /** Repo-relative test file the run repeated (a push run: its workflow file). */
       test: string;
-      /** How many consecutive runs passed. */
+      /** How many consecutive runs passed (a push run: 1). */
       runs: number;
       /** Run attempt that was judged (the latest). */
       attempt: number;
       /** Workflow file of the run. */
       workflow: string;
+      /** `push` for a default-branch push run of a changed workflow (T14927); absent for a repeat-run. */
+      event?: 'push';
+      /**
+       * A push run: every path the task's implemented commits or PR changed,
+       * read from git or GitHub at verify time, all workflow files (T14927).
+       */
+      changedPaths?: string[];
       /** Task the atom was verified for. */
       taskId?: string;
     }
@@ -964,20 +1028,33 @@ export interface GateEvidence {
 }
 
 /**
- * A recorded post-merge stand-in (T14163): a manifest-only workspace change
- * (root `package.json` dependency fields and the pnpm lockfile) scoped by the
- * lockfile importers its merge changed.
+ * A recorded stand-in or local-ancestry completion proof written onto
+ * `verification.evidence.testsPassed.standIn` by `cleo complete` so the
+ * reason outlives the command's output (T14163, T15353).
  */
-export interface GateStandIn {
-  /** The stand-in rule that applied. */
-  kind: 'manifest-scoped';
-  /** The merge commit whose lockfile diff was read. */
-  mergeCommit: string;
-  /** Lockfile importers the merge changed; `.` is the root, every package. */
-  importers: string[];
-  /** ISO 8601 time `cleo complete` recorded it. */
-  recordedAt: string;
-}
+export type GateStandIn =
+  | {
+      /** Manifest-only workspace change scoped by its merge's lockfile importers (T14163). */
+      kind: 'manifest-scoped';
+      /** The merge commit whose lockfile diff was read. */
+      mergeCommit: string;
+      /** Lockfile importers the merge changed; `.` is the root, every package. */
+      importers: string[];
+      /** ISO 8601 time `cleo complete` recorded it. */
+      recordedAt: string;
+    }
+  | {
+      /** Local-only repository completed with local default-branch ancestry (T15353). */
+      kind: 'local-ancestry';
+      /** Local default branch used to prove ancestry (e.g. `'main'`). */
+      defaultBranch: string;
+      /** Why {@link defaultBranch} was chosen. */
+      reason: string;
+      /** Local merge or landing commit on {@link defaultBranch}, when landed. */
+      mergeCommit?: string;
+      /** ISO 8601 time `cleo complete` recorded it. */
+      recordedAt: string;
+    };
 
 /** Task verification state. */
 export interface TaskVerification {
@@ -1006,6 +1083,20 @@ export interface TaskVerification {
    * @defaultValue undefined
    */
   initializedAt?: string | null;
+  /**
+   * Approved closure waivers (T14812). A task with any is closed by waiver:
+   * `cleo show` and `cleo verify` list them.
+   */
+  closedByWaiver?: ClosureWaiver[];
+  /**
+   * Per-gate cryptographic attestation class recorded on each gate write
+   * (T15383). Visible in `cleo show <id> --full` under `verification.attestation`.
+   * An `'unattested'` write carries no signature and no session attribution and
+   * is never counted as a signed agent act.
+   */
+  attestation?: Partial<
+    Record<VerificationGate, 'broker-attested' | 'owner-approved' | 'unattested'>
+  >;
 }
 
 /** Task provenance tracking. */
@@ -1082,6 +1173,25 @@ export interface Task {
    * @task T944
    */
   severity?: TaskSeverity | null;
+
+  /**
+   * Who or what the task is waiting on (T14921): owner, person, pr, lab or ci.
+   * `cleo resume` groups the board by it.
+   * @defaultValue undefined
+   */
+  waitingOn?: TaskWaitingOn | null;
+
+  /**
+   * The party or condition that ends the wait (T14997), e.g. `kimi-dev replies`.
+   * @defaultValue undefined
+   */
+  waitingFor?: string | null;
+
+  /**
+   * When to look at the wait again, ISO-8601 (T14997).
+   * @defaultValue undefined
+   */
+  waitingUntil?: string | null;
 
   /** ID of the parent task. `null` for root-level tasks. @defaultValue undefined */
   parentId?: string | null;
@@ -1219,6 +1329,9 @@ export interface Task {
    */
   claim?: TaskClaim;
 
+  /** Last claim generation, retained after release for monotonic re-claims. */
+  claimEpoch?: number;
+
   /**
    * Abort reason when a worker was stopped due to runaway detection (T1658).
    *
@@ -1287,6 +1400,9 @@ export interface TaskCreate {
    * @task T944
    */
   severity?: TaskSeverity | null;
+
+  /** Who or what the task is waiting on (T14921). @defaultValue undefined */
+  waitingOn?: TaskWaitingOn | null;
 
   /** Parent task ID for hierarchy placement. @defaultValue undefined */
   parentId?: string | null;
@@ -1389,6 +1505,16 @@ export interface SignedSeverityAttestation extends SeverityAttestation {
     sig: string;
     /** Hex-encoded signing public key, matching signerPub. */
     pub: string;
+    /** Bound session identifier attributed by the signing broker (T15383). */
+    sessionId?: string;
+    /** Bound agent identifier attributed by the signing broker (T15383). */
+    agentId?: string;
+    /** Bound agent role attributed by the signing broker (T15383). */
+    role?: string;
+    /** Signing mode used by the broker (`raw` for legacy canonical-JSON verification). */
+    mode?: SigningMode;
+    /** ISO-8601 timestamp when the broker produced the signature. */
+    signedAt?: string;
   };
 }
 
@@ -1535,4 +1661,6 @@ export interface TaskClaim {
   claimedAt: string;
   /** ISO-8601 UTC instant the lease lapses unless renewed. */
   leaseExpiresAt: string;
+  /** Monotonic claim generation; zero for claims written before task/v1 epochs. */
+  epoch?: number;
 }

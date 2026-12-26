@@ -25,13 +25,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { BackupManifest, BackupScope } from '@cleocode/contracts';
 import { create as tarCreate } from 'tar';
-import { getCleoHome, getProjectRoot } from '../paths.js';
+import { allocateScratch, getCleoHome, getProjectRoot, releaseScratch } from '../paths.js';
 import { encryptBundle } from './backup-crypto.js';
 import { getGlobalSaltPath } from './global-salt.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
@@ -414,7 +413,7 @@ export async function packBundle(input: PackBundleInput): Promise<PackBundleResu
   }
 
   // ----- 3. Create temp staging directory ---------------------------------
-  const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-pack-'));
+  const stagingDir = allocateScratch({ owner: 'store/backup-pack', purpose: 'staging' });
 
   try {
     // Subdirectories
@@ -747,7 +746,7 @@ export async function packBundle(input: PackBundleInput): Promise<PackBundleResu
   } finally {
     // ----- Cleanup staging dir (always, even on error) -------------------
     try {
-      fs.rmSync(stagingDir, { recursive: true, force: true });
+      releaseScratch(stagingDir);
     } catch {
       // best-effort
     }

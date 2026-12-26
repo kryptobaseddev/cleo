@@ -49,11 +49,13 @@ import {
   type Segment,
   type TableDeltas,
 } from '@cleocode/contracts/cloud';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { drizzle } from 'drizzle-orm/node-sqlite';
 import { create as tarCreate, extract as tarExtract } from 'tar';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decryptGlobal, encryptGlobal } from '../../crypto/credentials.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
+import { getProjectRoot } from '../../project-scope.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -61,6 +63,7 @@ import {
   openDualScopeDbAtPath,
 } from '../../store/dual-scope-db.js';
 import { CleoBlobStore } from '../../store/llmtxt-blob-adapter.js';
+import { acquireLock } from '../../store/lock.js';
 import { runBracketedMigrations } from '../../store/migration-runner.js';
 import { computeManifestHash, exportPortableBundle } from '../../store/portable-bundle.js';
 import { resolveCorePackageMigrationsFolder } from '../../store/resolve-migrations-folder.js';
@@ -88,6 +91,7 @@ import {
   genesisPending,
   readGenesisCut,
 } from '../../store/sync/genesis.js';
+import * as journalPull from '../../store/sync/pull.js';
 import { readStreamCursor } from '../../store/sync/pull.js';
 import {
   activeReplica,
@@ -96,7 +100,8 @@ import {
   storeHwm,
 } from '../../store/sync/replica.js';
 import { readDeviceRegistry } from '../../store/sync/replica-registry.js';
-import { ensureSyncSchema } from '../../store/sync/schema.js';
+import { ensureSyncSchema, putSyncMeta } from '../../store/sync/schema.js';
+import { collapseTwinTables, setFreezeBuildForTests } from '../../store/twin-collapse.js';
 import {
   buildVaultManifest,
   emptyVaultTableHash,
@@ -508,7 +513,7 @@ class FakeNexus {
       });
     }
     try {
-      if (url.origin === BLOB_HOST) return this.blob(method, url, init);
+      if (url.origin === BLOB_HOST) return await this.blob(method, url, init);
       this.calls.push(`${method} ${url.pathname}`);
       const token = (new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, '');
       const device = [...this.devices.values()].find((d) => d.token === token);
@@ -653,12 +658,13 @@ class FakeNexus {
     }
   }
 
-  private blob(method: string, url: URL, init?: RequestInit): Response {
+  private async blob(method: string, url: URL, init?: RequestInit): Promise<Response> {
     const sha = url.pathname.slice(1);
     const b = this.blobs.get(sha);
     if (!b) return new Response('missing', { status: 404 });
     if (method === 'PUT') {
-      b.bytes = Buffer.from(init?.body as Uint8Array);
+      // A snapshot uploads as a stream (T14977); read whatever body shape arrives.
+      b.bytes = Buffer.from(await new Response(init?.body).arrayBuffer());
       return new Response(null, { status: 200 });
     }
     if (!b.bytes) return new Response('missing', { status: 404 });
@@ -1704,7 +1710,7 @@ async function twoMachines(): Promise<{ a: Machine; b: Machine }> {
 }
 
 /** B restores the project onto its machine and attaches its own replica. */
-async function restoreOntoB(b: Machine) {
+async function restoreOntoB(b: Machine, beforeRelink?: () => void) {
   const relinked: string[] = [];
   const result = await on(b, () =>
     restoreNexusVault(
@@ -1714,6 +1720,7 @@ async function restoreOntoB(b: Machine) {
         into: b.root,
         relink: async (root: string) => {
           relinked.push(root);
+          beforeRelink?.();
           link(b);
           return [];
         },
@@ -1856,6 +1863,12 @@ describe('cloud vault restore and verify across two devices', () => {
     expect(vb.devices).toEqual([
       expect.objectContaining({ deviceId: DEVICE_A, deviceName: 'a-laptop', matchesHead: true }),
     ]);
+    // T15068: push, restore and verify released every work dir with its scratch record.
+    const scratchRoot = getCleoScratchRoot();
+    const left = fs.existsSync(scratchRoot)
+      ? fs.readdirSync(scratchRoot).filter((n) => n.startsWith('cloud-nexus-vault-'))
+      : [];
+    expect(left).toEqual([]);
   });
 
   it('a project restore refuses a target holding another project unless --force (T12976)', async () => {
@@ -3262,6 +3275,27 @@ describe('cloud vault global scope', () => {
     expect(va.verdict).toBe('match');
   });
 
+  it('T15423 global push, deep verify and pull leave runner state on its own machine', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    const b = await machine('b', DEVICE_B, REPLICA_B);
+    for (const m of [a, b]) {
+      await seedHome(m, ['p1']);
+      fs.mkdirSync(path.join(m.home, 'run', 'jobs'), { recursive: true });
+    }
+    const job = (m: Machine) => path.join(m.home, 'run', 'jobs', 'active.json');
+    fs.writeFileSync(job(a), 'source runtime');
+    fs.writeFileSync(job(b), 'local runtime');
+    await on(a, () => pushNexusVault(vopts(a, { scope: 'global' })));
+    fs.unlinkSync(job(a));
+    const check = await on(a, () =>
+      verifyNexusVault({ ...vopts(a, { scope: 'global' }), deep: true }),
+    );
+    expect(check.deep?.snapshots[0]?.ok).toBe(true);
+    expect(check.verdict).toBe('match');
+    await on(b, () => restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull', force: true })));
+    expect(fs.readFileSync(job(b), 'utf8')).toBe('local runtime');
+  });
+
   it('CLEO-installed content and the install id stay per machine (T13022)', async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     const b = await machine('b', DEVICE_B, REPLICA_B);
@@ -4009,6 +4043,35 @@ describe('cloud vault round 4 (#1773)', () => {
     expect(read(b, 'project-info.json')).toBe(info);
   });
 
+  it('a project restored with --into resolves as a project from that directory, and not from another one (T14901 AC3)', async () => {
+    const { a, b } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    const { result } = await restoreOntoB(b);
+    expect(result.status).toBe('restored');
+    expect(path.resolve(result.target)).toBe(path.resolve(b.root));
+    const keep = { ...process.env };
+    try {
+      // A fresh process: no CLEO_DIR / CLEO_ROOT pin, only the working directory decides.
+      for (const k of ['CLEO_DIR', 'CLEO_ROOT', 'CLEO_PROJECT_ROOT']) delete process.env[k];
+      expect(path.resolve(getProjectRoot(result.target))).toBe(path.resolve(b.root));
+      expect(path.resolve(getProjectRoot(path.join(result.target, 'sub')))).toBe(
+        path.resolve(b.root),
+      );
+      const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'cleo-t14901-elsewhere-'));
+      try {
+        // The failure the "Next: cd" step exists for: any other directory is not the project.
+        expect(() => getProjectRoot(elsewhere)).toThrow(/Not inside a CLEO project/);
+      } finally {
+        fs.rmSync(elsewhere, { recursive: true, force: true });
+      }
+    } finally {
+      for (const k of ['CLEO_DIR', 'CLEO_ROOT', 'CLEO_PROJECT_ROOT']) {
+        if (keep[k] === undefined) delete process.env[k];
+        else process.env[k] = keep[k];
+      }
+    }
+  });
+
   it('R5PROBE-1: on a machine without git, an edit to a marked file is a local change (T13038)', async () => {
     const { a, b } = await twoMachines();
     write(a, 'adrs/tracked.md', 'v1\n');
@@ -4306,12 +4369,12 @@ describe('cloud vault on a stream the change journal writes (segment/v3, checkpo
     expect(behind.fix).toContain('cleo cloud pull');
     expect(behind.fix).toContain('change journal (`sync.push`)');
     expect(behind.fix).not.toContain('--force');
-    // This build has `sync.push` unreleased, so `cleo sync enable push` refuses here: the remedy
-    // names the upgrade, never the enable step it would refuse (T13851).
-    expect(UNRELEASED_FLAGS.has('sync.push')).toBe(true);
+    // This build ships `sync.push` (T13549), so the remedy names the enable step it can run and
+    // never a self-update that would loop (T13851, T13856).
+    expect(UNRELEASED_FLAGS.has('sync.push')).toBe(false);
     expect(behind.fix).not.toContain('cleo self-update');
-    expect(behind.fix).not.toContain('cleo sync enable push');
-    expect(behind.fix).toContain('no released CLEO can push to it yet');
+    expect(behind.fix).toContain('cleo sync enable push');
+    expect(behind.fix).not.toContain('no released CLEO can push to it yet');
     const refused = await failure(on(a, () => pushNexusVault(vopts(a, { force: true }))));
     expect(refused.code).toBe('E_NEXUS_VAULT_STREAM_UPGRADED');
     expect(refused.message).toContain('checkpoint/v3');
@@ -5006,6 +5069,8 @@ describe('guided first run against the fake server (T13102)', () => {
         consent: 'yes',
         deviceId: DEVICE_B,
         link: sameIdLinkResult(b),
+        // The restore alone; login's sync step (T13549) is covered in nexus-first-run.test.
+        readAutoSync: async () => false,
       }),
     );
     expect(result.state).toBe('restored');
@@ -5101,6 +5166,122 @@ describe("cloud vault restore keeps the store's migration journal (T13104)", () 
   /** Lines the migration reconciler logs when it stamps or patches a migration instead of running it. */
   const stamped = () =>
     logged.lines.filter((l) => /WITHOUT running|partially-applied|partial migration/.test(l.msg));
+
+  it.each([
+    false,
+    true,
+  ])('T15115: restores populated frozen docs with a published receiver %s', async (published) => {
+    setFreezeBuildForTests({ published: false, version: '2026.12.11' });
+    try {
+      const a = await machine('a', DEVICE_A, REPLICA_A);
+      const b = await machine('b', DEVICE_B, REPLICA_B);
+      fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A, [REPLICA_B]: DEVICE_B });
+      await seedMigratedProject(a);
+      const { createProjectManifest } = await import('../../scaffold/project-identity.js');
+      expect(await createProjectManifest(a.root, LOCAL_PROJECT, 'demo')).toBe('written');
+      const projectIdentity = fs.readFileSync(path.join(a.root, '.cleo', 'project.json'), 'utf8');
+      // Fresh schemas omit the old tables. Recreate their union shape to
+      // represent an upgraded store, then run the production collapse below.
+      const fixture = new DatabaseSync(path.join(a.root, '.cleo', 'cleo.db'));
+      try {
+        for (const twin of ['docs_attachments', 'docs_attachment_refs']) {
+          const ddl = fixture
+            .prepare('SELECT sql FROM sqlite_master WHERE name = ?')
+            .get(twin)?.sql;
+          if (typeof ddl !== 'string') throw new Error(`fixture: no ${twin} schema`);
+          fixture.exec(ddl.replaceAll(twin, twin.replace('docs_', '')));
+        }
+      } finally {
+        fixture.close();
+      }
+      exec(
+        a,
+        `
+      INSERT INTO attachments (id, sha256, attachment_json, ref_count)
+        VALUES ('legacy-doc', 'frozen-history', '{}', 1);
+      INSERT INTO attachment_refs (attachment_id, owner_type, owner_id, attached_at)
+        VALUES ('legacy-doc', 'task', 'T15115', '2026-12-18T00:00:00Z');
+      INSERT INTO tasks_tasks (id, title) VALUES ('T15115', 'recover shared work');
+      INSERT INTO brain_observations (id, type, title, narrative)
+        VALUES ('O-recovery', 'discovery', 'durable memory', 'source-linked learning');
+      INSERT INTO brain_decisions (id, type, decision, rationale, confidence)
+        VALUES ('D-recovery', 'technical', 'keep history', 'owner recovery requirement', 'high');
+    `,
+      );
+      const frozen = new DatabaseSync(path.join(a.root, '.cleo', 'cleo.db'));
+      try {
+        collapseTwinTables(frozen, path.join(a.root, '.cleo', 'cleo.db'));
+      } finally {
+        frozen.close();
+      }
+      // Bind the upgraded store normally, including identities for fixture rows.
+      await openStore(a);
+      expect(() => exec(a, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
+        'docs moved to docs_attachments',
+      );
+      link(a);
+      await on(a, () => pushNexusVault(vopts(a)));
+      // Settle the source connection's WAL before fingerprinting the main file.
+      _resetDualScopeDbCache();
+      const tables = [
+        'attachments',
+        'attachment_refs',
+        'docs_attachments',
+        'docs_attachment_refs',
+        'tasks_tasks',
+        'brain_observations',
+        'brain_decisions',
+      ];
+      const rows = tables.map((table) => sql(a, `SELECT * FROM ${table}`));
+      const guards = schemaOf(a);
+      const sourceHash = createHash('sha256')
+        .update(fs.readFileSync(path.join(a.root, '.cleo', 'cleo.db')))
+        .digest('hex');
+      expect(rows[0]).toHaveLength(1);
+      expect(rows[2]).toHaveLength(1);
+
+      setFreezeBuildForTests({ published, version: '2026.12.11' });
+      const { result } = await restoreOntoB(b, () => {
+        expect(fs.readFileSync(path.join(b.root, '.cleo', 'project.json'), 'utf8')).toBe(
+          projectIdentity,
+        );
+        expect(fs.readFileSync(path.join(b.root, '.cleo', 'project-id'), 'utf8')).toBe(
+          `${LOCAL_PROJECT}\n`,
+        );
+        expect(
+          JSON.parse(fs.readFileSync(path.join(b.root, '.cleo', 'project-info.json'), 'utf8')),
+        ).toMatchObject({ projectId: LOCAL_PROJECT });
+      });
+      expect(result.status).toBe('restored');
+      expect(result.verified).toBe(true);
+      for (const m of [a, b]) {
+        for (const [index, table] of tables.entries()) {
+          expect(sql(m, `SELECT * FROM ${table}`), `${m.name}:${table}`).toEqual(rows[index]);
+        }
+        expect(schemaOf(m)).toEqual(guards);
+        expect(() => exec(m, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
+          'docs moved to docs_attachments',
+        );
+      }
+      await openStore(b);
+      expect(tables.map((table) => sql(b, `SELECT * FROM ${table}`))).toEqual(rows);
+      if (!published) expect(schemaOf(b)).toEqual(guards);
+      expect(() => exec(b, "DELETE FROM attachments WHERE id = 'legacy-doc'")).toThrow(
+        'docs moved to docs_attachments',
+      );
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+      expect(
+        createHash('sha256')
+          .update(fs.readFileSync(path.join(a.root, '.cleo', 'cleo.db')))
+          .digest('hex'),
+      ).toBe(sourceHash);
+      expect(fs.readFileSync(path.join(a.root, '.cleo', 'project.json'), 'utf8')).toBe(
+        projectIdentity,
+      );
+    } finally {
+      setFreezeBuildForTests(undefined);
+    }
+  });
 
   it('a new machine gets the source journal and schema, and opens without stamping a migration', async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
@@ -5384,6 +5565,26 @@ describe('cloud project link stores a new project key with its registration (onb
     return mk;
   }
 
+  /** Give the injected binder's fixed id a real binding for the read-only link preflight. */
+  function seedLinkProject(m: Machine, tasks: number): void {
+    seedProject(m, tasks);
+    const device = `host-${m.name}`;
+    fs.writeFileSync(path.join(m.home, 'device-id'), `${device}\n`);
+    const file = path.join(m.root, '.cleo', 'cleo.db');
+    const db = new DatabaseSync(file);
+    try {
+      db.exec('DROP TABLE _sync_replica');
+      ensureSyncSchema(db);
+      db.prepare(
+        `INSERT INTO _sync_replica (replica_id, scope, nonce, device_id, file_ino, bound_at, bound_why)
+         VALUES (?, 'project', 'n', ?, ?, ?, 'genesis')`,
+      ).run(m.replicaId, device, fs.statSync(file, { bigint: true }).ino, NOW);
+      putSyncMeta(db, `sync.binding_home:${m.replicaId}`, fs.realpathSync(m.home), NOW);
+    } finally {
+      db.close();
+    }
+  }
+
   /** `cleo project link` from `m`: its store is bound to `m.replicaId`. */
   function linkOn(m: Machine, extra: Record<string, unknown> = {}) {
     return on(m, () =>
@@ -5408,7 +5609,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     const mk = escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(false);
     expect(linked.initialKeyVersion).toBe(1);
@@ -5439,8 +5640,8 @@ describe('cloud project link stores a new project key with its registration (onb
     const b = await machine('b', DEVICE_B, REPLICA_B);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
-    seedProject(b, 1);
+    seedLinkProject(a, 2);
+    seedLinkProject(b, 1);
     await linkOn(a);
     const stored = fake.projectKeys.get(LOCAL_PROJECT);
     const again = await linkOn(a);
@@ -5459,7 +5660,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     fake.addProject(LOCAL_PROJECT, {});
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(true);
@@ -5492,7 +5693,7 @@ describe('cloud project link stores a new project key with its registration (onb
   ])('%s: link sends the same registration as before and touches no key', async (_name, arrange) => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     arrange();
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(false);
@@ -5507,7 +5708,7 @@ describe('cloud project link stores a new project key with its registration (onb
   it('an account with no escrowed key yet: registered without a key, never minting the account key', async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(false);
     expect(linked.initialKeyVersion).toBeNull();
@@ -5523,7 +5724,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     const mk = escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const winner = wrapProjectKey(mk, randomBytes(32), LOCAL_PROJECT, 1);
     fake.beforeProjectPost = () => {
       fake.beforeProjectPost = null;
@@ -5547,7 +5748,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const d = fake.devices.get(DEVICE_A);
     if (d) d.scopes = ['account:read', 'projects:read', 'projects:write', 'sync:write'];
     const linked = await linkOn(a);
@@ -5563,7 +5764,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     let dropped = false;
     const flaky: FetchLike = async (input, init) => {
       const res = await fake.fetch(input, init);
@@ -5588,7 +5789,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     const mk = escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const winner = wrapProjectKey(mk, randomBytes(32), LOCAL_PROJECT, 1);
     fake.beforeProjectPost = () => {
       fake.beforeProjectPost = null;
@@ -5635,7 +5836,7 @@ describe('cloud project link stores a new project key with its registration (onb
     const a = await machine('a', DEVICE_A, REPLICA_A);
     fake.features = FEATURES;
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const linked = await linkOn(a, arrange(a));
     expect(linked.alreadyLinked).toBe(false);
     expect(linked.initialKeyVersion).toBeNull();
@@ -5650,7 +5851,7 @@ describe('cloud project link stores a new project key with its registration (onb
     fake.features = FEATURES;
     fake.orgRole = 'member';
     escrowed();
-    seedProject(a, 2);
+    seedLinkProject(a, 2);
     const linked = await linkOn(a);
     // The key was sent, the project created, the key not stored, and the registration not retried.
     expect(sentKey(0)).toBeDefined();
@@ -5704,7 +5905,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
    * A machine whose project store is a real cleo.db with capture and seal on, bound and linked.
    * Device A by default; device B attaches to the project A registered.
    */
-  async function journalMachine(device: 'a' | 'b' = 'a'): Promise<{ m: Machine; dbPath: string }> {
+  async function journalMachine(
+    device: 'a' | 'b' = 'a',
+    { bare = false }: { bare?: boolean } = {},
+  ): Promise<{ m: Machine; dbPath: string }> {
     const m =
       device === 'a'
         ? await machine('a', DEVICE_A, REPLICA_A)
@@ -5727,8 +5931,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       db.prepare(
         `INSERT INTO ${ROW_IDENTITY_META_TABLE} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
       ).run(ROW_IDENTITY_RECIPE_KEY, ROW_IDENTITY_RECIPE);
-      setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_JOURNAL });
-      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL, allowUnreleased: true });
+      if (!bare) {
+        setCaptureEnabled(db, 'project', true, { schemaRoot: SYNC_JOURNAL });
+        setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL, allowUnreleased: true });
+      }
       return ensureProjectReplica(db, { dbPath, mode: 'live' }).replicaId;
     });
     m.replicaId = replicaId;
@@ -5760,6 +5966,171 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     return { b, bDb };
   }
 
+  it('released (T13549): login leaves a linked project syncing on A, and a second device that logs in joins', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine('a', { bare: true });
+    const ra = await on(a, () =>
+      runNexusFirstRun({ ...vopts(a), consent: 'unattended', deviceId: DEVICE_A }),
+    );
+    expect(ra.state).toBe('already-linked');
+    const projectSyncWarning = (r: typeof ra) =>
+      r.warnings.filter(
+        (w) => w.code === 'W_NEXUS_FIRST_RUN_SYNC' && /project store/.test(w.message),
+      );
+    expect(projectSyncWarning(ra)).toEqual([]);
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+    await on(a, async () => {
+      const db = await storeOf(aDb);
+      expect(genesisCutOf(db, STREAM)).toBeDefined();
+      expect(isSyncFlagOn(db, 'sync.push', {})).toBe(true);
+      expect(isSyncFlagOn(db, 'sync.pull', {})).toBe(true);
+    });
+    const { m: b, dbPath: bDb } = await journalMachine('b', { bare: true });
+    const rb = await on(b, () =>
+      runNexusFirstRun({ ...vopts(b), consent: 'unattended', deviceId: DEVICE_B }),
+    );
+    expect(rb.state).toBe('already-linked');
+    expect(projectSyncWarning(rb)).toEqual([]);
+    // One stream, one genesis: B joined A's checkpoint instead of cutting its own.
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+    await on(b, async () => {
+      const db = await storeOf(bDb);
+      expect(isSyncFlagOn(db, 'sync.push', {})).toBe(true);
+      expect(isSyncFlagOn(db, 'sync.pull', {})).toBe(true);
+    });
+  });
+
+  it('released (T13549): enable push on a store with no sync flag turns capture, seal, push and pull on with its cut', async () => {
+    const { m, dbPath } = await journalMachine('a', { bare: true });
+    await on(m, async () => {
+      expect(isSyncFlagOn(await storeOf(dbPath), 'sync.capture', {})).toBe(false);
+    });
+    const r = await on(m, () => enableSyncPush(vopts(m)));
+    expect(r.status).toBe('enabled');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisCutOf(db, STREAM)).toBe(r.cut);
+      for (const flag of ['sync.capture', 'sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(true);
+      }
+    });
+  });
+
+  it('T14905: after cleo sync disable, enable push on the cut store turns seal, push and pull back on and says so', async () => {
+    const { m, dbPath } = await journalMachine('a', { bare: true });
+    const first = await on(m, () => enableSyncPush(vopts(m)));
+    expect(first.status).toBe('enabled');
+    await on(m, async () => {
+      const { disableSyncFlags } = await import('../../store/sync/disable.js');
+      const db = await storeOf(dbPath);
+      disableSyncFlags(db);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(false);
+      }
+      expect(isSyncFlagOn(db, 'sync.capture', {})).toBe(true);
+    });
+    const again = await on(m, () => enableSyncPush(vopts(m)));
+    expect(again.status).toBe('already');
+    expect(again.warnings.map((w) => w.code)).toContain('W_SYNC_REENABLED');
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      for (const flag of ['sync.capture', 'sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(true);
+      }
+    });
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+  });
+
+  /** `cleo sync disable` on the machine's project store. */
+  async function operatorDisables(m: Machine): Promise<void> {
+    await on(m, async () => {
+      const { disableSyncStore } = await import('../nexus-sync-switch.js');
+      await disableSyncStore({ scope: 'project', projectRoot: m.root });
+    });
+  }
+
+  it.each([
+    ['a store that never had sync', true],
+    ['a store with capture on, before its first cut', false],
+  ])('T14911: %s disabled by the operator is kept off by an automatic enable; an explicit one turns it on', async (_label, bare) => {
+    const { m, dbPath } = await journalMachine('a', { bare });
+    await operatorDisables(m);
+    const auto = await on(m, () =>
+      enableSyncPush(vopts(m, { allowUnreleased: true, keepDisabled: true })),
+    );
+    expect(auto.status).toBe('kept-off');
+    expect(auto.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(0);
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisCutOf(db, STREAM)).toBeUndefined();
+      for (const flag of ['sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(false);
+      }
+    });
+    const explicit = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    expect(explicit.status).toBe('enabled');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+  });
+
+  it('T14911: a store disabled with a pending cut is kept off: no resumed push, pull stays off', async () => {
+    const { m, dbPath } = await journalMachine();
+    fake.beforeCheckpoint = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      },
+    };
+    await expect(
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))),
+    ).rejects.toThrow();
+    fake.beforeCheckpoint = null;
+    await operatorDisables(m);
+    const auto = await on(m, () =>
+      enableSyncPush(vopts(m, { allowUnreleased: true, keepDisabled: true })),
+    );
+    expect(auto.status).toBe('kept-off');
+    expect(auto.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(0);
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisPending(db, STREAM)).toBe(true);
+      expect(isSyncFlagOn(db, 'sync.pull', {})).toBe(false);
+    });
+    const explicit = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    expect(explicit.status).toBe('resumed');
+  });
+
+  it('T14905 follow-up: login and cloud restore leave a store disabled with cleo sync disable off; explicit enable push turns it back on', async () => {
+    const { m, dbPath } = await journalMachine('a', { bare: true });
+    expect((await on(m, () => enableSyncPush(vopts(m)))).status).toBe('enabled');
+    await on(m, async () => {
+      const { disableSyncStore } = await import('../nexus-sync-switch.js');
+      await disableSyncStore({ scope: 'project', projectRoot: m.root });
+    });
+    const auto = await on(m, () => enableSyncPush(vopts(m, { keepDisabled: true })));
+    expect(auto.status).toBe('kept-off');
+    expect(auto.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+    expect(auto.warnings.map((w) => w.code)).not.toContain('W_SYNC_REENABLED');
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(false);
+      }
+    });
+    const explicit = await on(m, () => enableSyncPush(vopts(m)));
+    expect(explicit.warnings.map((w) => w.code)).toContain('W_SYNC_REENABLED');
+    await on(m, async () => {
+      const db = await storeOf(dbPath);
+      for (const flag of ['sync.seal', 'sync.push', 'sync.pull'] as const) {
+        expect(isSyncFlagOn(db, flag, {})).toBe(true);
+      }
+    });
+    // The explicit enable cleared the marker: a later automatic call is not held back.
+    const after = await on(m, () => enableSyncPush(vopts(m, { keepDisabled: true })));
+    expect(after.warnings.map((w) => w.code)).not.toContain('W_SYNC_DISABLED_KEPT');
+  });
+
   it('cuts the store and pushes a checkpoint/v3 genesis the server accepts; push turns on and the vault steps aside', async () => {
     const { m, dbPath } = await journalMachine();
     const r = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
@@ -5787,9 +6158,11 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect((await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })))).status).toBe(
       'already',
     );
-    const vault = await failure(on(m, () => pushNexusVault(vopts(m))));
-    expect(vault.code).toBe('E_NEXUS_VAULT_STREAM_UPGRADED');
-    expect(s.checkpoints).toHaveLength(1);
+    // With sync.push released and on, a vault push checkpoints the journal, never a vault delta
+    // that would count the store's changes twice (T12999, T13549).
+    const cutBefore = await on(m, async () => genesisCutOf(await storeOf(dbPath), STREAM));
+    await on(m, () => pushNexusVault(vopts(m)));
+    expect(await on(m, async () => genesisCutOf(await storeOf(dbPath), STREAM))).toBe(cutBefore);
     // A store that holds the journal checkpoint but forgot its cut joins it, never with a
     // second genesis (T13312).
     await on(m, async () => {
@@ -5916,8 +6289,11 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(cut).toBeDefined();
     expect(fs.readdirSync(path.join(m.root, '.cleo', 'sync-genesis')).sort()).toHaveLength(2);
     // Cut but not yet checkpointed: the vault must not push this store's changes as a delta either.
+    // With sync.push on, a vault push would checkpoint the journal; the stream has no journal
+    // checkpoint yet, so it is refused and writes nothing (T12999, T13549).
     const vault = await failure(on(m, () => pushNexusVault(vopts(m))));
-    expect(vault.code).toBe('E_NEXUS_VAULT_STREAM_UPGRADED');
+    expect(vault.code).toBe('E_NEXUS_VAULT_REFUSED');
+    expect(vault.message).toContain('is not a journal checkpoint');
     expect(fake.stream(STREAM).checkpoints).toHaveLength(0);
     // A write after the cut: it is not in the saved bundle, and stays for the journal.
     await on(m, async () => {
@@ -6124,6 +6500,46 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(again.streams[0]).toMatchObject({ status: 'synced', sealed: 0, sent: 0, received: 0 });
   });
 
+  it('caps checkpoint apply and refuses to snapshot past deferred transactions (T15193)', async () => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    await on(m, async () => {
+      setSyncFlag(await storeOf(dbPath), 'sync.pull', true, { allowUnreleased: true });
+    });
+    const pull = journalPull.pullStream;
+    const spy = vi.spyOn(journalPull, 'pullStream').mockImplementationOnce(async (db, opts) => {
+      const report = await pull(db, opts);
+      if (!report.apply) throw new Error('expected an apply report');
+      return { ...report, apply: { ...report.apply, deferred: 1 } };
+    });
+    try {
+      const err = await failure(on(m, () => pushNexusVault(vopts(m))));
+      expect(spy.mock.calls[0]?.[1].apply?.budgetMs).toBe(30_000);
+      expect(err.code).toBe('E_NEXUS_SYNC_REFUSED');
+      expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('C-1: a sync while another holds the machine sync lock is refused busy, and runs once it is free (T15192)', async () => {
+    const { m } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const lockFile = path.join(m.home, 'cloud-sync.lock');
+    fs.writeFileSync(lockFile, '', { flag: 'a' });
+    const release = await acquireLock(lockFile, { retries: 0 });
+    try {
+      const busy = await failure(
+        on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(busy.code).toBe('E_NEXUS_VAULT_STORE_BUSY');
+    } finally {
+      await release();
+    }
+    const r = await on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    expect(r.streams).toHaveLength(1);
+  });
+
   it('C-1: an interrupted sync resumes on the next run with nothing sent or applied twice', async () => {
     const { m, dbPath } = await journalMachine();
     await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
@@ -6171,10 +6587,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const { m } = await journalMachine();
     const refused = await failure(on(m, () => cloudSync(vopts(m, { scope: 'project' }))));
     expect(refused.code).toBe('E_SYNC_DISABLED');
-    // This build has sync.push unreleased, where `cleo sync enable push` refuses (T13856).
-    expect(UNRELEASED_FLAGS.has('sync.push')).toBe(true);
-    expect(refused.fix).toBe(syncDisabledRemedy(false));
-    expect(refused.fix).not.toContain('cleo sync enable push');
+    // This build ships sync.push (T13549), where `cleo sync enable push` is the remedy (T13856).
+    expect(UNRELEASED_FLAGS.has('sync.push')).toBe(false);
+    expect(refused.fix).toBe(syncDisabledRemedy(true));
+    expect(refused.fix).toContain('cleo sync enable push');
   });
 
   it('S5-1: a store that synced a vault snapshot from before the journal genesis refuses to pull across it (T13306)', async () => {
@@ -7527,6 +7943,56 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       );
     });
 
+    it('a project restore turns sync on for the project store only, never the global store (T14911)', async () => {
+      await syncingA();
+      const homeBefore = fake.stream(HOME_STREAM).checkpoints.length;
+      const { warnings } = await restoreJoin();
+      expect(warnings.filter((w) => w.message.includes('global store'))).toEqual([]);
+      // Turning the global store on would cut it and push a genesis to the home stream.
+      expect(fake.stream(HOME_STREAM).checkpoints).toHaveLength(homeBefore);
+    });
+
+    it('a store the operator disabled stays off through a cloud restore, and the restore envelope says so (T14911)', async () => {
+      await syncingA();
+      const { b, bDb } = await restoreJoin();
+      await on(b, async () => {
+        const { disableSyncStore } = await import('../nexus-sync-switch.js');
+        await disableSyncStore({ scope: 'project', projectRoot: b.root });
+      });
+      const again = await on(b, () =>
+        restoreNexusVault(
+          vopts(b, {
+            mode: 'restore',
+            projectId: REMOTE_PROJECT,
+            into: b.root,
+            force: true,
+            allowUnreleased: true,
+            relink: async () => {
+              b.replicaId = ensureProjectReplica(await storeOf(bDb), {
+                dbPath: bDb,
+                mode: 'live',
+              }).replicaId;
+              fake.replicas.get(REMOTE_PROJECT)?.set(b.replicaId, DEVICE_B);
+              link(b);
+              return [];
+            },
+          }),
+        ),
+      );
+      expect(again.status).toBe('restored');
+      expect(again.warnings.map((w) => w.code)).toContain('W_SYNC_DISABLED_KEPT');
+      await on(b, async () => {
+        const db = await storeOf(bDb);
+        for (const flag of ['sync.push', 'sync.pull', 'sync.seal'] as const) {
+          expect(isSyncFlagOn(db, flag, {})).toBe(false);
+        }
+      });
+      const refused = await failure(
+        on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(refused.code).toBe('E_SYNC_DISABLED');
+    });
+
     it('CLEO_DISABLE_AUTO_SYNC=1 keeps sync off after the restore', async () => {
       await syncingA();
       vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
@@ -7552,11 +8018,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
   });
 
-  it('refuses without the unreleased opt-in, on a journaled stream, and when the store and link name different replicas', async () => {
+  it('refuses when the store and link name different replicas', async () => {
     const { m } = await journalMachine();
-    expect((await failure(on(m, () => enableSyncPush(vopts(m))))).code).toBe(
-      'E_NEXUS_SYNC_REFUSED',
-    );
     const realReplica = m.replicaId;
     m.replicaId = REPLICA_A;
     fake.addProject(REMOTE_PROJECT, { [REPLICA_A]: DEVICE_A });
@@ -7618,6 +8081,48 @@ describe('the main brain stream through cloud sync (T13370)', () => {
     _resetDeviceIdCacheForTests();
     return on(m, fn);
   };
+
+  it('T15423 journal pull verifies a legacy global snapshot but never places its runner files or databases', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    const b = await machine('b', DEVICE_B, REPLICA_B);
+    await onM(a, async () => {
+      const db = await globalStore(a);
+      setCaptureEnabled(db, 'global', true, { schemaRoot: SYNC_JOURNAL });
+      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL, allowUnreleased: true });
+      await enableSyncPush(vopts(a, { scope: 'global', allowUnreleased: true }));
+    });
+    await onM(b, () => restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull', force: true })));
+    await onM(b, () => enableSyncPush(vopts(b, { scope: 'global', allowUnreleased: true })));
+    for (const m of [a, b]) {
+      fs.mkdirSync(path.join(m.home, 'run'), { recursive: true });
+      fs.writeFileSync(path.join(m.home, 'run', 'job.json'), m === a ? 'remote' : 'local');
+    }
+    const db = new DatabaseSync(path.join(a.home, 'run', 'local.db'));
+    db.exec('CREATE TABLE transient(id TEXT)');
+    db.close();
+    fs.writeFileSync(path.join(a.home, 'durable.txt'), 'tracked');
+    // Only the sending device uses pre-T15423 scan rules.
+    const { GLOBAL_HOME_RULES } = await import('../../store/portable-bundle-scan.js');
+    const { run, ...legacy } = GLOBAL_HOME_RULES.excludedDirs;
+    expect(run).toBeTruthy();
+    const restore = GLOBAL_HOME_RULES.excludedDirs;
+    try {
+      GLOBAL_HOME_RULES.excludedDirs = legacy;
+      await onM(a, () => pushNexusVault(vopts(a, { scope: 'global' })));
+    } finally {
+      GLOBAL_HOME_RULES.excludedDirs = restore;
+    }
+    importHooks.beforeImport = () => {
+      throw new Error('expected journal-only placement');
+    };
+    const result = await onM(b, () =>
+      restoreNexusVault(vopts(b, { scope: 'global', mode: 'pull' })),
+    );
+    expect(result.status).toBe('restored');
+    expect(fs.readFileSync(path.join(b.home, 'durable.txt'), 'utf8')).toBe('tracked');
+    expect(fs.readFileSync(path.join(b.home, 'run', 'job.json'), 'utf8')).toBe('local');
+    expect(fs.existsSync(path.join(b.home, 'run', 'local.db'))).toBe(false);
+  });
 
   it("A cuts home:<user>, B restores and joins, and cloud sync carries each device's brain writes and converges a concurrent edit", async () => {
     const a = await machine('a', DEVICE_A, REPLICA_A);

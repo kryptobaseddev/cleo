@@ -24,6 +24,7 @@
 
 import { copyFileSync, existsSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { releaseCanonicalCleoDirLookup } from '@cleocode/paths';
 import { eq } from 'drizzle-orm';
 // T11280: `drizzle` is loaded LAZILY (see ./drizzle-node-sqlite.ts) rather than
 // via a top-level value import. drizzle-orm/node-sqlite/driver.js statically
@@ -893,11 +894,15 @@ function runMigrations(
   // T11181 — version-ssot columns (owner_version, doc_version)
   // These columns are defined in the attachments schema but may not exist
   // in databases created before the T11181 migration was wired in.
-  for (const column of ATTACHMENTS_VERSION_COLUMNS) {
-    try {
-      nativeDb.exec(`ALTER TABLE attachments ADD COLUMN ${column.name} ${column.ddl}`);
-    } catch {
-      /* column may already exist */
+  // Probed first, so a store that has them runs no DDL (T15073); a store
+  // missing them gets them silently, as before.
+  if (!requiredColumnsPresent(nativeDb, 'attachments', ATTACHMENTS_VERSION_COLUMNS)) {
+    for (const column of ATTACHMENTS_VERSION_COLUMNS) {
+      try {
+        nativeDb.exec(`ALTER TABLE attachments ADD COLUMN ${column.name} ${column.ddl}`);
+      } catch {
+        /* column may already exist */
+      }
     }
   }
 }
@@ -1135,4 +1140,6 @@ export async function closeAllDatabases(): Promise<void> {
   // `cleo.db` handle no domain closer owns. This is the ONLY caller that may
   // tear down the whole runtime.
   resetCleoRuntime();
+  // T15093: the registry lookup's read-only global `cleo.db` handle too.
+  releaseCanonicalCleoDirLookup();
 }

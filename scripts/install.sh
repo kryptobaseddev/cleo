@@ -316,7 +316,15 @@ fi
 # ── First-install wizard hand-off ────────────────────────────────────────────
 if [ "$FIRST_INSTALL" -eq 1 ] && [ "$SKIP_WIZARD" -eq 0 ]; then
   section "First install — starting setup wizard"
-  CONFIG_FILE="$HOME/.config/cleo/config.json"
+  # Align with @cleocode/paths getGlobalConfigPath():
+  # CLEO_CONFIG_HOME override, else macOS ~/Library/Preferences/cleo, else XDG config dir.
+  if [ -n "${CLEO_CONFIG_HOME:-}" ]; then
+    CONFIG_FILE="${CLEO_CONFIG_HOME}/config.json"
+  elif [ "$PLATFORM" = "macos" ]; then
+    CONFIG_FILE="$HOME/Library/Preferences/cleo/config.json"
+  else
+    CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/cleo/config.json"
+  fi
   if [ "$DRY_RUN" -eq 1 ]; then
     dry "Would check: $CONFIG_FILE exists"
     dry "Would run: cleo   (opens TUI / wizard)"

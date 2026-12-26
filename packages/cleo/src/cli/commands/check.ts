@@ -675,7 +675,8 @@ const checkArchCommand = defineCommand({
         id: 'gate-20',
         task: 'T12122',
         script: 'scripts/lint-arch-gate-parity.mjs',
-        description: 'The bundled gate list and the AGENTS.md gate table are the same set',
+        description:
+          'The bundled gate list and the AGENTS-REFERENCE.md gate table are the same set',
       },
       {
         // gh#1283: some tables live in BOTH cleo.db scopes, and nexus ATTACHes
@@ -929,6 +930,15 @@ const checkArchCommand = defineCommand({
         task: 'T14412',
         script: 'scripts/lint-contracts-subpath-resolution.mjs',
         description: 'Every @cleocode/contracts subpath import maps to exactly one source file',
+      },
+      {
+        // T15068: temp dirs made ad hoc in os.tmpdir() leaked by the thousand.
+        // Core's scratch API allocates under the CLEO-owned root with owner,
+        // purpose and expiry; no net-new raw mkdtemp/tmpdir() outside it.
+        id: 'gate-45',
+        task: 'T15068',
+        script: 'scripts/lint-no-raw-tmpdir.mjs',
+        description: 'No raw mkdtemp/tmpdir() outside the CLEO scratch API',
       },
     ] as const;
 

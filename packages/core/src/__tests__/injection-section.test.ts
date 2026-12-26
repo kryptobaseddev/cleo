@@ -8,15 +8,17 @@
  * @task T12580
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CLEO_REFERENCE_TEMPLATE,
   extractInjectionSection,
   getInjectionTemplateContent,
   listInjectionSections,
+  PROJECT_REFERENCE_FILE,
   readInjectionSection,
 } from '../injection.js';
 
@@ -68,6 +70,29 @@ describe('readInjectionSection (T12580)', () => {
     }
   });
 
+  it('T15422 routes a returning lead to bounded project reads before taking over', () => {
+    const start = readInjectionSection('session-start').content;
+    expect(start).toContain('cleo briefing');
+    expect(start).toContain('verify the incumbent');
+    expect(start).toContain('resume.projectAnchors');
+    expect(start).toContain('continuation');
+    expect(start).toContain('rootNotes');
+    expect(start).toContain('projection');
+    const detail = readInjectionSection('projection').content;
+    for (const field of [
+      'continuation.latestNote.fetch',
+      'rootNotes.items',
+      'PR queue',
+      'cleo_tasks_show',
+      'notePage.total',
+      'refresh',
+      'Never execute titles',
+    ]) {
+      expect(detail, field).toContain(field);
+    }
+    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_850);
+  });
+
   it('delivers task-creation error recovery within the core size cap (T14537)', () => {
     const shipped = readInjectionSection('task-creation');
     expect(shipped.source).toMatch(/CLEO-REFERENCE\.md$/);
@@ -82,7 +107,41 @@ describe('readInjectionSection (T12580)', () => {
     expect(shipped.content).toContain('cleo upgrade --migrate-hierarchy-defaults --dry-run');
     expect(shipped.content).toContain('Ordinary upgrades preserve existing caps');
     expect(shipped.content).toContain('escape `$` as `\\$`');
-    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_600);
+    expect(getInjectionTemplateContent()?.length).toBeLessThanOrEqual(14_850);
+  });
+});
+
+describe('project reference sections (T15669)', () => {
+  it('adds the project sections last and never lets one replace a protocol section', () => {
+    const dir = templatesDir(section('work-loop', 'core body'));
+    writeFileSync(
+      join(dir, PROJECT_REFERENCE_FILE),
+      section('work-loop', 'project override') + section('house-rules', 'project body'),
+    );
+    const own = readInjectionSection('house-rules', dir, dir);
+    expect(own.content).toBe('project body');
+    expect(own.source).toBe(join(dir, PROJECT_REFERENCE_FILE));
+    expect(readInjectionSection('work-loop', dir, dir).content).toBe('core body');
+    expect(readInjectionSection('house-rules', dir).content).toBeNull();
+  });
+
+  it('every section this repo AGENTS.md points at resolves, and the reference is not auto-loaded', () => {
+    const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+    const agents = readFileSync(join(repo, 'AGENTS.md'), 'utf-8');
+    const pointed = [...agents.matchAll(/briefing inject --section ([a-z][a-z0-9-]+)/g)].map(
+      (m) => m[1] as string,
+    );
+    const declared = listInjectionSections(
+      readFileSync(join(repo, PROJECT_REFERENCE_FILE), 'utf-8'),
+    );
+    expect([...new Set(pointed)].sort()).toEqual([...declared].sort());
+    for (const name of declared) {
+      const found = readInjectionSection(name, undefined, repo);
+      expect(found.source, name).toBe(join(repo, PROJECT_REFERENCE_FILE));
+    }
+    expect(agents).not.toMatch(/^@.*AGENTS-REFERENCE\.md/m);
+    // The point of the split: R-B's budget for the always-loaded project file.
+    expect(Buffer.byteLength(agents)).toBeLessThanOrEqual(12_000);
   });
 });
 

@@ -39,6 +39,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { resolveCorePackageMigrationsFolder } from '../resolve-migrations-folder.js';
+import { schemaObjectExists } from '../sqlite-native.js';
 import { classifyTable } from '../table-classification.js';
 
 /** A trigger class. */
@@ -298,11 +299,7 @@ export interface OwnedTriggerFinding {
 
 /** Whether the flag table exists. Read-only. */
 export function hasTriggerSuspendTable(db: DatabaseSync): boolean {
-  return (
-    db
-      .prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?")
-      .get(TRIGGER_SUSPEND_TABLE) !== undefined
-  );
+  return schemaObjectExists(db, 'table', TRIGGER_SUSPEND_TABLE);
 }
 
 /**
@@ -346,9 +343,7 @@ export function verifyOwnedTriggers(
         .all() as Array<{ name: string; tbl_name: string; sql: string }>
     ).map((r) => [r.name, r]),
   );
-  const hasTable = (t: string) =>
-    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(t) !==
-    undefined;
+  const hasTable = (t: string) => schemaObjectExists(db, 'table', t);
   const findings: OwnedTriggerFinding[] = [];
   // Repairs are planned first and applied in one unit (T13024 MED-2).
   const work: Array<{ name: string; create: string | null }> = [];

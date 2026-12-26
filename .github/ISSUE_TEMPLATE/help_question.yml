@@ -23,7 +23,7 @@ body:
         Describe what you're trying to do and where you're stuck.
       placeholder: |
         I'm trying to set up CLEO for a new project, but I'm not sure how sessions
-        and scopes work together. When I run `cleo session start`, it asks for a scope...
+        and scopes work together. When I run `cleo session start`, I'm not sure which scope a session belongs to...
     validations:
       required: true
 
@@ -37,7 +37,7 @@ body:
         I've tried:
         1. `cleo help session`
         2. Reading docs/guides/
-        3. Running `cleo session start --name "test"` but got an error about scope
+        3. Running `cleo session start --scope epic:T123` but got an error about the scope
     validations:
       required: true
 

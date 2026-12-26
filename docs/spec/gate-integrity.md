@@ -273,18 +273,33 @@ assert on the string code (`error.codeName`), not the numeric exit.
 
 ---
 
-## 6. Owner Override (`CLEO_OWNER_OVERRIDE=1`)
+## 6. Owner Override (`CLEO_OWNER_OVERRIDE=1`) and Owner Authority Roots (T15381)
+
+The **owner-auth password** (which derives the enrolled Ed25519 key in
+`packages/core/src/security/override-cap-setting.ts`) is the **only owner secret**.
+TTY presence (`isTtyPresent`) and the `CLEO_AGENT_ROLE` fence are same-OS-user guardrails
+against accidental agent use, **not** authority: an agent running inside a pty (such as Orca's)
+passes `isTtyPresent()`, and a shell without `CLEO_AGENT_ROLE` passes the role fence.
+
+Every owner-authority check (overrides, owner approvals, release authorizations, sealed owner
+settings, `goals.owner.*`, delegation) MUST refuse any key that differs from the pubkey in
+tracked `.cleo/owner-settings.json` on the default branch, and MUST refuse any unconfirmed
+password-free reset (`resetFrom`). Both `cleo doctor` and `cleo briefing` MUST report any owner
+key change or unconfirmed reset as `FAIL` until tracked `.cleo/owner-settings.json` on the
+default branch matches and the owner runs `cleo config owner-enroll --confirm`.
 
 The emergency path is `CLEO_OWNER_OVERRIDE=1` (with `CLEO_OWNER_OVERRIDE_REASON=<reason>`) on
-`cleo verify`. It is honoured only for the owner
-(`packages/core/src/security/owner-override-authority.ts:1-30`):
+`cleo verify`. It checks these guardrails plus the owner enrollment root
+(`packages/core/src/security/owner-override-authority.ts`):
 
-1. **Role fence**: refused when `CLEO_AGENT_ROLE` is `worker`, `lead` or `subagent` (at bootstrap
-   or since).
-2. **Owner-marked session**: the bound session was started with
+1. **Role fence (guardrail, not authority)**: refused when `CLEO_AGENT_ROLE` is `worker`, `lead`
+   or `subagent` (at bootstrap or since).
+2. **Owner-marked session (guardrail, not authority)**: the bound session was started with
    `cleo session start --scope global --name <n> --owner` (refused without an interactive
    terminal or with `CLEO_AGENT_ROLE` set).
-3. **Owner's terminal**: the override call itself runs on a TTY.
+3. **TTY check (guardrail, not authority)**: the override call itself runs on a TTY.
+4. **Default-branch owner key root**: when an owner is enrolled (or tracked on the default
+   branch), tampered, unconfirmed, or default-branch-mismatched enrollments are refused.
 
 Every refusal is appended to `.cleo/audit/force-bypass.jsonl`.
 
@@ -326,6 +341,25 @@ if (params.force !== undefined) {
   `--waive-cancelled-children`, `--waive-depends`, `--acknowledge-risk` (`nexusImpact`).
 
 ---
+
+### 7.1 Closure Waivers (T14812)
+
+A task that no evidence can close takes an approved, audited waiver instead of a global switch or a `project-context.json` edit. Only two gates can be waived, one task and one gate at a time:
+
+```
+cleo verify <id> --waive pr-unverified     --approved-by <name> --reason "<20+ characters>"
+cleo verify <id> --waive ac-mapping-needed --approved-by <name> --reason "<20+ characters>"
+cleo complete <id>
+cleo complete <id> --waive-ac <csv> --waive-reason "<text>" --approved-by <name>
+```
+
+- `pr-unverified`: the PR cannot serve as evidence (for example it merged before CI existed).
+- `ac-mapping-needed`: criteria no evidence can link (a cancelled task, a merged head with no recordable verdict). A task cancelled with `cleo cancel <id> --kind abandoned|superseded|duplicate|obsolete` needs nothing more after the waiver.
+- Who approved it, why and when are written to `verification.closedByWaiver`, `.cleo/audit/closure-waiver.jsonl`, the task audit log (`verify.waiver`) and a task note. `cleo verify` and `cleo done --plan` list it.
+- `waiver:<id>` is its own atom kind. No gate counts it, so it never stands in for `implemented`; the task reads closed-by-waiver. Other blockers (dirty tree, red CI, failed typed gates) still stand.
+- A waiver is accepted only for a blocker the task has: `cleo done <id> --plan` must list `pr-unverified` or `ac-mapping-needed`, and the approver must be someone other than the recording agent. A waiver is not a way to skip the gates of a task without that blocker.
+- A `pr-unverified` waiver replaces only the PR evidence. Merged CI is still read (red or unfinished CI refuses), a required gate recorded as failed refuses, a failed typed gate refuses, and a gate with no evidence is covered by the waiver.
+- `--approved-by` on `--waive-ac` is recorded in `ac-waiver.jsonl`.
 
 ## 8. Migration Rules
 

@@ -841,6 +841,81 @@ describe('merged PR (AC1, AC5)', () => {
     );
     expect(cs.blockers.map((b) => b.code)).toEqual(['merge-commit-missing']);
   });
+
+  /** A merge landed on origin by someone else: the local clone has not fetched it. */
+  function mergeOnRemote(repo: string): string {
+    const origin = git(repo, ['remote', 'get-url', 'origin']);
+    const other = join(base, 'other-clone');
+    execFileSync('git', ['clone', '-q', origin, other]);
+    git(other, ['config', 'user.name', 'Test']);
+    git(other, ['config', 'user.email', 'test@example.com']);
+    writeFileSync(join(other, 'a.ts'), 'export const a = 3;\n');
+    git(other, ['commit', '-q', '-am', 'T915: merged through gh pr merge (#42)']);
+    git(other, ['push', '-q', 'origin', 'HEAD:main']);
+    return git(other, ['rev-parse', 'HEAD']);
+  }
+
+  const mergedDeps = (sha: string, extra: Partial<ChangeSetDeps> = {}): ChangeSetDeps => ({
+    listMergedPrs: async () => ({ ok: true, prs: [pr(42, 'T915')] }),
+    ...onMain,
+    resolvePr: async (n) => prResolution(n, sha, ['a.ts']),
+    ...noDocs,
+    env: {},
+    ...extra,
+  });
+
+  it('T14850: a merge commit only on origin is fetched once, and the change set derives with no blocker', async () => {
+    const repo = repoWithOrigin(base, 'repo');
+    const sha = mergeOnRemote(repo);
+    expect(() => git(repo, ['cat-file', '-e', `${sha}^{commit}`])).toThrow();
+    const cs = await deriveTaskChangeSet(
+      { task: task('T915'), storeRoot: repo, cwd: repo },
+      mergedDeps(sha),
+    );
+    expect(cs.blockers).toEqual([]);
+    expect(cs.mergeCommitSha).toBe(sha);
+    expect(cs.files).toEqual(['a.ts']);
+    expect(git(repo, ['cat-file', '-t', sha])).toBe('commit');
+  });
+
+  it('T14850: a commit still absent after the one fetch stays a blocker; the fetch is asked once', async () => {
+    const repo = repoWithOrigin(base, 'repo');
+    const calls: string[] = [];
+    const cs = await deriveTaskChangeSet(
+      { task: task('T915'), storeRoot: repo, cwd: repo },
+      mergedDeps('f'.repeat(40), {
+        fetchOrigin: (root) => {
+          calls.push(root);
+          return true;
+        },
+      }),
+    );
+    expect(calls).toEqual([repo]);
+    expect(cs.blockers.map((b) => b.code)).toEqual(['merge-commit-missing']);
+    expect(cs.blockers[0]?.message).toContain('even after `git fetch origin`');
+  });
+
+  it('T14850: a failed fetch leaves the blocker, and a commit already local never fetches', async () => {
+    const repo = repoWithOrigin(base, 'repo');
+    const failed = await deriveTaskChangeSet(
+      { task: task('T915'), storeRoot: repo, cwd: repo },
+      mergedDeps('f'.repeat(40), { fetchOrigin: () => false }),
+    );
+    expect(failed.blockers.map((b) => b.code)).toEqual(['merge-commit-missing']);
+
+    const head = git(repo, ['rev-parse', 'HEAD']);
+    const calls: string[] = [];
+    await deriveTaskChangeSet(
+      { task: task('T915'), storeRoot: repo, cwd: repo },
+      mergedDeps(head, {
+        fetchOrigin: (root) => {
+          calls.push(root);
+          return true;
+        },
+      }),
+    );
+    expect(calls).toEqual([]);
+  });
 });
 
 describe('stacked and reverted PRs', () => {

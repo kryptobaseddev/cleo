@@ -329,9 +329,14 @@ describe('composeSpawnPayload — full envelope', () => {
   });
 
   it.each([
-    [true, true],
-    [false, false],
-  ])('auto-tier worker (tier 0) with leadWorker.v1=%s names the lead mailbox: %s (T14429)', async (flag, expected) => {
+    { flag: true, explicit: false, expected: true },
+    { flag: false, explicit: false, expected: false },
+    { flag: false, explicit: true, expected: true },
+  ])('auto-tier worker names its lead with leadWorker.v1=$flag and explicit routing=$explicit: $expected', async ({
+    flag,
+    explicit,
+    expected,
+  }) => {
     mkdirSync(join(env.projectRoot, '.cleo'), { recursive: true });
     writeFileSync(
       join(env.projectRoot, '.cleo', 'config.json'),
@@ -349,6 +354,7 @@ describe('composeSpawnPayload — full envelope', () => {
           harnessHint: 'generic',
           projectRoot: env.projectRoot,
           leadMailbox: 'lead-t9000',
+          ...(explicit ? { explicitLeadMailbox: true } : {}),
         },
       );
       expect(payload.tier).toBe(0);
@@ -375,8 +381,12 @@ describe('composeSpawnPayload — full envelope', () => {
       expect(payload.tier).toBe(1);
       expect(payload.role).toBe('lead');
       expect(payload.atomicity.allowed).toBe(true);
-      // Lead + generic harness → full CLEO-INJECTION embed visible in prompt.
+      // A generic harness still needs the owner rule, without worker completion steps.
       expect(payload.prompt).toContain('## CLEO Protocol (embedded — tier 1)');
+      expect(payload.prompt).toContain('**Ask the owner.**');
+      expect(payload.prompt).not.toMatch(
+        /cleo complete|Closing the Task|Quality Gates|Commit atomically/,
+      );
     } finally {
       db.close();
     }

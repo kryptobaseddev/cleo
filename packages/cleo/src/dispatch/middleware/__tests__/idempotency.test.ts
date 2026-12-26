@@ -119,10 +119,11 @@ describe('T12162 — a key on an operation that cannot honour it', () => {
     mockAll.mockReturnValue([]);
   });
 
-  // `mutate/tasks/add` is `idempotent: false` in the operations registry, as are
-  // add-batch, update, docs.add, memory.observe and relates.add — precisely the
+  // `mutate/tasks/update` is `idempotent: false` in the operations registry, as
+  // are add-batch, docs.add, memory.observe and relates.add — precisely the
   // verbs a caller reaches for after a killed write (gh#1229, gh#1244).
-  const NON_IDEMPOTENT = { domain: 'tasks', operation: 'add' } as const;
+  // (tasks.add honours its own key since T14871; see the block below.)
+  const NON_IDEMPOTENT = { domain: 'tasks', operation: 'update' } as const;
 
   it('REFUSES the request instead of silently ignoring the key', async () => {
     const middleware = createIdempotency();
@@ -152,11 +153,11 @@ describe('T12162 — a key on an operation that cannot honour it', () => {
     // A caller that reads only the message must not be left believing the key
     // worked — that belief is what turns an unsafe retry into a confident one.
     expect(result.error?.message).toContain('NOT applied');
-    expect(result.error?.message).toContain('tasks.add');
+    expect(result.error?.message).toContain('tasks.update');
     expect(result.error?.message).toMatch(/cleo (find|show)/);
     expect(result.error?.details).toMatchObject({
       domain: 'tasks',
-      operation: 'add',
+      operation: 'update',
       idempotencySupported: false,
     });
   });
@@ -198,5 +199,33 @@ describe('T12162 — a key on an operation that cannot honour it', () => {
 
     expect(next).toHaveBeenCalledOnce();
     expect(result).toBe(response);
+  });
+});
+
+describe('T14871 — tasks.add honours its own idempotency key', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockAll.mockReturnValue([]);
+  });
+
+  it('passes the key through to the tasks.add handler instead of refusing it', async () => {
+    const middleware = createIdempotency();
+    const response = makeResponse();
+    const next = vi.fn().mockResolvedValue(response);
+    const req = makeRequest({
+      domain: 'tasks',
+      operation: 'add',
+      params: { title: 'Retry-safe task', idempotencyKey: 'retry-123' },
+    });
+
+    const result = await middleware(req, next);
+
+    // The handler runs with the key still in params: core stores it with the row.
+    expect(next).toHaveBeenCalledOnce();
+    expect(req.params?.['idempotencyKey']).toBe('retry-123');
+    expect(result).toBe(response);
+    expect(result.error?.code).not.toBe('E_IDEMPOTENCY_UNSUPPORTED');
+    // No audit-ledger replay: the handler owns the key.
+    expect(mockPrepare).not.toHaveBeenCalled();
   });
 });

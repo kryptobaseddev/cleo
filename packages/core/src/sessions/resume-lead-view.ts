@@ -1,0 +1,552 @@
+/**
+ * Fit the lead's typed handoff into the few KB `cleo resume` prints first.
+ * @task T15646
+ */
+import type {
+  AmbiguousDirection,
+  ResumeHarnessJobs,
+  ResumeLeadHold,
+  ResumeLeadJob,
+  ResumeLeadNote,
+  ResumeLeadOmission,
+  ResumeLeadView,
+} from '@cleocode/contracts/resume.js';
+
+/** Ceiling for the lead view, in UTF-8 bytes of JSON. */
+export const RESUME_LEAD_BYTES = 4096;
+
+/** Ceiling when the action, holds and blockers leave no room under {@link RESUME_LEAD_BYTES}. */
+export const RESUME_LEAD_MAX_BYTES = 8192;
+
+/** A source note before it is cut: its text and the command that prints it whole. */
+export interface LeadNoteSource {
+  at: string | null;
+  text: string;
+  read: string;
+}
+
+/** A hold, with its 1-based position in the task's notes when a task carries it. */
+export type LeadHoldSource = ResumeLeadHold & {
+  noteNumber?: number;
+  /** A standing directive that is not a STOP or HOLD: left out before any hold or blocker is. */
+  rule?: true;
+};
+
+/** Everything the view shows, uncut. */
+export interface LeadViewSource
+  extends Omit<
+    ResumeLeadView,
+    | 'holds'
+    | 'directives'
+    | 'inFlight'
+    | 'harnessJobs'
+    | 'clipped'
+    | 'omitted'
+    | 'partial'
+    | 'budget'
+  > {
+  more: { lead: string; board: string };
+  /** The command that prints the handoff note whole. */
+  handoffRead: string;
+  /** Most important first: the last ones are the first left out. */
+  holds: LeadHoldSource[];
+  directives: (LeadNoteSource & { taskId: string })[];
+  inFlight: (Omit<ResumeLeadView['inFlight'][number], 'note'> & { note?: LeadNoteSource })[];
+  /** Every registered job, most urgent first. */
+  harnessJobs?: ResumeHarnessJobs;
+  /** What the reads behind this view already left out. */
+  omitted: ResumeLeadOmission[];
+}
+
+/** Bytes per directive, bytes per task note, and rows kept per list. */
+type Step = readonly [noteBytes: number, taskBytes: number, rows: number];
+
+/** From roomy to bare. */
+const STEPS: readonly Step[] = [
+  [1600, 240, 20],
+  [1000, 240, 20],
+  [600, 200, 16],
+  [400, 160, 12],
+  [240, 120, 10],
+  [120, 80, 8],
+  [80, 0, 8],
+  [0, 0, 4],
+];
+const BARE: Step = [0, 0, 0];
+
+/** Most task ids spelled out in one `cleo show` command. */
+const SHOW_IDS = 40;
+
+/** UTF-8 bytes of a value as JSON. */
+const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+/** Cut to JSON bytes on a character boundary, never inside a multibyte sequence. */
+function cut(text: string, bytes: number): string {
+  if (size(text) - 2 <= bytes) return text;
+  let end = 0;
+  let used = 0;
+  for (const char of text) {
+    used += size(char) - 2;
+    if (used > bytes) break;
+    end += char.length;
+  }
+  return `${text.slice(0, end)}…`;
+}
+
+/** Page legacy directions that predate the checkpoint write cap, preserving the exact source read. */
+export function pageAmbiguousDirection(
+  direction: AmbiguousDirection,
+  read: string,
+): AmbiguousDirection {
+  const text = cut(direction.text, 1024);
+  return text === direction.text ? direction : { ...direction, text, clipped: true, read };
+}
+
+/** Room beyond {@link RESUME_LEAD_MAX_BYTES} for the `omitted` entry that counts the jobs left out, and nothing else. */
+const JOB_COUNT_BYTES = 96;
+
+/** Bytes of a job's command or hold reason, and of its shorter fields. */
+const JOB_TEXT_BYTES = 240;
+const JOB_FIELD_BYTES = 80;
+
+/** The first line of a text, cut to `bytes` and marked with an ellipsis when anything is missing. */
+function firstLine(text: string, bytes: number): string {
+  const whole = text.trim();
+  const line = whole.split(/[\r\n\u2028\u2029]/, 1)[0] ?? '';
+  const kept = cut(line, bytes);
+  return kept === line && line !== whole ? `${line}…` : kept;
+}
+
+/** A job as one bounded line. A live one needs no command; a `notice` view names only reads. */
+function jobRow(job: ResumeHarnessJobs['items'][number], readOnly: boolean): ResumeLeadJob {
+  const field = (text?: string) => text && firstLine(text, JOB_FIELD_BYTES);
+  const { status, id, needsRearm, holdReason, rearmCommand } = job;
+  const row = {
+    kind: field(job.kind),
+    owner: field(job.owner),
+    target: field(job.target),
+    status,
+  };
+  if (status === 'live') return row;
+  const command = rearmCommand && firstLine(rearmCommand, JOB_TEXT_BYTES);
+  return {
+    ...row,
+    id,
+    host: field(job.host),
+    remoteId: field(job.remoteId),
+    needsRearm,
+    ...(holdReason && { holdReason: firstLine(holdReason, JOB_TEXT_BYTES) }),
+    ...(command &&
+      !readOnly && {
+        rearmCommand: command,
+        ...(command !== rearmCommand.trim() && { rearmBytes: Buffer.byteLength(rearmCommand) }),
+      }),
+  };
+}
+
+function noteOf({ at, text, read }: LeadNoteSource, bytes: number): ResumeLeadNote {
+  const kept = cut(text, bytes);
+  // A task note arrives already cut to one line, marked with the same ellipsis.
+  return { at, text: kept, ...((kept !== text || text.endsWith('…')) && { read }) };
+}
+
+/** Read the newest page covering these 1-based positions. Follow nextBeforeNote for older pages. */
+export function notesRead(taskId: string, numbers: readonly number[]): string {
+  return noteOmission('earlierNotes', taskId, numbers).read;
+}
+
+/** Pin the newest page and name the oldest omitted note, even for sparse holds. */
+export function noteOmission(
+  section: 'holds' | 'retiredHolds' | 'earlierNotes',
+  taskId: string,
+  numbers: readonly number[],
+): ResumeLeadOmission {
+  const first = numbers.reduce((a, b) => Math.min(a, b));
+  const last = numbers.reduce((a, b) => Math.max(a, b));
+  const span = last - first + 1;
+  const size = Math.min(20, span);
+  const warning = [
+    section === 'earlierNotes' && 'May hold standing rules.',
+    span > size && `Follow nextBeforeNote through note ${first}.`,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return {
+    section,
+    count: numbers.length,
+    read: `cleo show ${taskId} --recent-notes ${size} --before-note ${last} --field /data/task/notePage`,
+    ...(warning && { warning }),
+  };
+}
+
+/** Keep the exact note range when the optional field selector crowds out evidence. */
+export function compactNoteRead(item: ResumeLeadOmission): ResumeLeadOmission {
+  return { ...item, read: item.read.replace(/ --field \/data\/task\/notePage$/, '') };
+}
+
+/** One entry per root (or for all sessions), so every hold left out stays reachable. */
+function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
+  const read = 'cleo session directive list';
+  const rules = holds.filter((hold) => hold.rule).length;
+  const standing = holds.filter((hold) => hold.directiveId).length - rules;
+  const groups = new Map<string | undefined, number[]>();
+  for (const { taskId, noteNumber = 0, directiveId } of holds)
+    if (!directiveId) groups.set(taskId, [...(groups.get(taskId) ?? []), noteNumber]);
+  return [
+    ...(standing ? [{ section: 'holds' as const, count: standing, read }] : []),
+    ...(rules ? [{ section: 'directives' as const, count: rules, read }] : []),
+    ...[...groups].map(([taskId, numbers]) =>
+      taskId
+        ? noteOmission('holds', taskId, numbers)
+        : {
+            section: 'holds' as const,
+            count: numbers.length,
+            read: 'cleo session board --lead --cursor holds.first',
+          },
+    ),
+  ];
+}
+
+/** What one attempt at the view keeps. */
+interface Kept {
+  step: Step;
+  heads: number;
+  holds: readonly LeadHoldSource[];
+  /** Print a directive as its id and text, or as its text alone, so that more of them fit. */
+  brief?: 'id' | 'text';
+  blockers: readonly string[];
+  /** Unset until the rest is settled. The jobs left out are then counted. */
+  jobs?: readonly ResumeLeadJob[];
+  action: string;
+  reason?: string;
+  directives: boolean;
+  /** Under pressure a fresh read is cheaper than displacing a hold for a cursor. */
+  compactReads?: boolean;
+  /** Shorten only paged reads, preserving the selected holds and cursor. */
+  compactOmissions?: boolean;
+}
+
+function build(
+  source: LeadViewSource,
+  kept: Kept,
+  includeQueue = false,
+): Omit<ResumeLeadView, 'budget'> {
+  const { step, holds, blockers } = kept;
+  const [noteBytes, taskBytes, rows] = step;
+  const { heads = [], ...prs } = source.prs;
+  const { recovery } = source;
+  const omitted = [...source.omitted, ...heldBack(source.holds.filter((h) => !holds.includes(h)))];
+  const omit = (section: ResumeLeadOmission['section'], count: number, read: string) => {
+    if (count > 0) omitted.push({ section, count, read });
+  };
+  if (prs.savedPrQueue && !includeQueue) {
+    omit('savedPrQueue', prs.savedPrQueue.entries.length, source.handoffRead);
+    delete prs.savedPrQueue;
+  }
+  const unseen = omitted.reduce(
+    (n, row) => n + (row.section === 'holds' ? (row.count ?? 0) : 0),
+    0,
+  );
+  // A saved action never reads as checked while a STOP or HOLD is out of sight (T15642).
+  const reason = [
+    unseen > 0 &&
+      source.status === 'checked' &&
+      `${unseen} STOP or HOLD did not fit. Run omitted[].read before acting.`,
+    kept.reason,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  omit('blockers', source.blockers.length - blockers.length, source.handoffRead);
+  const { harnessJobs } = source;
+  if (harnessJobs && kept.jobs) {
+    const { available, items, cli } = harnessJobs;
+    if (available) omit('jobs', items.length - kept.jobs.length, cli);
+    else omitted.push({ section: 'jobs', count: null, read: cli });
+  }
+  if (!kept.directives) omit('directives', source.directives.length, source.more.lead);
+  const hidden = source.inFlight.slice(rows).map((task) => task.id);
+  omit(
+    'tasks',
+    hidden.length,
+    hidden.length > SHOW_IDS ? `${source.more.board} --limit 500` : `cleo show ${hidden.join(' ')}`,
+  );
+  omit(
+    'prHeads',
+    heads.length - kept.heads,
+    `gh pr list${kept.compactReads ? '' : ' --state open'} --limit ${heads.length} --json number,headRefOid`,
+  );
+  // Each adoption or release is one audit row, and this call wrote the newest ones.
+  const log = (action: string, count: number) => `cleo log --operation ${action} --limit ${count}`;
+  const [adopted, released] = [recovery?.adopted ?? [], recovery?.released ?? []];
+  omit('adoptedClaims', adopted.length - rows, log('task_claim_adopted', adopted.length));
+  omit('releasedClaims', released.length - rows, log('task_claim_force_release', released.length));
+  const partial = omitted.some(
+    ({ section }) => section === 'holds' || section === 'blockers' || section === 'sessionBlockers',
+  );
+  return {
+    ...(source.notice && { notice: source.notice }),
+    ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.historicalContext && {
+      historicalContext: {
+        ...source.historicalContext,
+        text: cut(source.historicalContext.text, noteBytes),
+      },
+    }),
+    ...(source.ambiguousDirection && { ambiguousDirection: source.ambiguousDirection }),
+    ...(source.nextQueue && { nextQueue: source.nextQueue }),
+    // Paging a hold must never turn stale evidence into a check that can be cleared by reading it.
+    status: partial && source.status === 'checked' ? 'partial' : source.status,
+    ...(partial && source.status !== 'checked' && { partial: true as const }),
+    ...(reason && { statusReason: reason }),
+    holds: holds.map(({ noteNumber: _, rule: _rule, ...hold }) => {
+      const { directiveId, text } = hold;
+      if (!kept.brief) return hold;
+      if (!directiveId) {
+        if (!kept.compactReads) return hold;
+        const { at: _at, ...identified } = hold;
+        return kept.brief === 'id' ? identified : { text };
+      }
+      return kept.brief === 'id' ? { directiveId, text } : { text };
+    }),
+    blockers,
+    ...(source.savedNextAction &&
+      kept.action !== source.savedNextAction && { clipped: source.handoffRead }),
+    checkpoint: source.checkpoint,
+    directives: kept.directives
+      ? source.directives.map((d) => ({ taskId: d.taskId, ...noteOf(d, noteBytes) }))
+      : [],
+    inFlight: source.inFlight.slice(0, rows).map(({ note, title, ...row }) => ({
+      ...row,
+      ...(title && { title: cut(title, 72) }),
+      ...(note && taskBytes > 0 && { note: noteOf(note, taskBytes) }),
+    })),
+    ...(source.rootsWithoutNote?.length && { rootsWithoutNote: source.rootsWithoutNote }),
+    prs:
+      kept.heads || (source.prs.heads && !heads.length)
+        ? { ...prs, heads: heads.slice(0, kept.heads) }
+        : prs,
+    incumbent: source.incumbent,
+    transferAuthorized: false,
+    ...(recovery && {
+      recovery: {
+        ...recovery,
+        adopted: adopted.slice(0, rows),
+        released: released.slice(0, rows),
+      },
+    }),
+    workers: source.workers,
+    ...(harnessJobs &&
+      kept.jobs?.length && { harnessJobs: { items: [...kept.jobs], cli: harnessJobs.cli } }),
+    ...(omitted.length > 0 && {
+      omitted: kept.compactReads || kept.compactOmissions ? omitted.map(compactNoteRead) : omitted,
+    }),
+    cursor: kept.compactReads || unseen > 0 ? null : source.cursor,
+    more: source.more,
+  };
+}
+
+/**
+ * Shape and fit the view. The action, then every hold, then every blocker stay
+ * whole while they fit {@link RESUME_LEAD_MAX_BYTES}; many directives first lose their
+ * provenance, never their text. On crowded pages, try all blockers together. Root previews
+ * and optional field selectors give way to PR heads before any selected hold loses its source.
+ * Task notes and list rows give way first. Registered jobs come last, in the room
+ * the rest left under {@link RESUME_LEAD_MAX_BYTES}. They never cut a hold, blocker, directive or
+ * task, but go before PR heads when the head list does not fit whole. Only the count of jobs left
+ * out may pass that ceiling, by at most {@link JOB_COUNT_BYTES}.
+ * A cut note names the read that returns it, and anything left out is counted in `omitted` with the command that lists it.
+ *
+ * @param source - The uncut handoff, holds, directives, tasks and jobs.
+ * @returns The view, never above the ceiling in its `budget`.
+ */
+export function fitLeadView(source: LeadViewSource): ResumeLeadView {
+  const heads = source.prs.heads?.length ?? 0;
+  // Room for the budget object itself.
+  const fits = (kept: Kept, limit: number) => size(build(source, kept)) + 48 <= limit;
+  // The longest prefix of PR heads that fits. All of them need no marker.
+  const headsWithin = (kept: Kept, limitBytes: number): number => {
+    if (fits({ ...kept, heads }, limitBytes)) return heads;
+    let above = heads;
+    let count = 0;
+    while (above - count > 1) {
+      const middle = (count + above) >> 1;
+      if (fits({ ...kept, heads: middle }, limitBytes)) count = middle;
+      else above = middle;
+    }
+    return count;
+  };
+  const done = (
+    kept: Kept,
+    limitBytes: number,
+    count = headsWithin(kept, limitBytes),
+  ): ResumeLeadView => {
+    // Keep every fitted hold. When declared heads match, the ordered
+    // dispositions already carry their revisions. Page the duplicate live
+    // heads before paging dispositions. Never do this on drift or outage.
+    if (source.prs.savedPrQueue) {
+      const matching =
+        count &&
+        source.prs.savedQueue === 'matches' &&
+        source.prs.savedPrQueue.source === 'declared';
+      for (const heads of matching ? [count, 0] : [count]) {
+        const complete = build(source, { ...kept, heads }, true);
+        const bytes = size(complete);
+        if (bytes + 48 <= RESUME_LEAD_MAX_BYTES) {
+          const limit = bytes + 48 <= limitBytes ? limitBytes : RESUME_LEAD_MAX_BYTES;
+          return { ...complete, budget: { bytes, limitBytes: limit } };
+        }
+      }
+    }
+    const view = build(source, { ...kept, heads: count });
+    return { ...view, budget: { bytes: size(view), limitBytes } };
+  };
+  const whole = {
+    heads: 0,
+    holds: source.holds,
+    blockers: source.blockers,
+    action: source.savedNextAction ?? '',
+    reason: source.statusReason,
+    directives: true,
+  };
+  const rows = source.harnessJobs?.items.map((job) => jobRow(job, !!source.notice)) ?? [];
+  // The rest is settled, so jobs take what it left. A PR list that fits whole stays whole.
+  const withJobs = (settled: Kept, limit: number): ResumeLeadView => {
+    if (!source.harnessJobs) return done(settled, limit);
+    if (fits({ ...settled, jobs: rows }, limit)) return done({ ...settled, jobs: rows }, limit);
+    let shown: readonly ResumeLeadJob[] = [];
+    for (const row of rows) {
+      const next = [...shown, row];
+      if (!fits({ ...settled, jobs: next }, RESUME_LEAD_MAX_BYTES)) break;
+      shown = next;
+    }
+    const kept = { ...settled, jobs: shown };
+    const max = RESUME_LEAD_MAX_BYTES;
+    if (fits(kept, max)) return done(kept, max);
+    // The count alone uses the extra room: PR heads stay as they are without it.
+    return done(kept, max + JOB_COUNT_BYTES, headsWithin(settled, max));
+  };
+  for (const limit of source.ambiguousDirection
+    ? [RESUME_LEAD_MAX_BYTES]
+    : [RESUME_LEAD_BYTES, RESUME_LEAD_MAX_BYTES]) {
+    for (const step of [...STEPS, BARE])
+      if (fits({ ...whole, step, heads }, limit)) return withJobs({ ...whole, step, heads }, limit);
+    if (fits({ ...whole, step: BARE }, limit)) return withJobs({ ...whole, step: BARE }, limit);
+  }
+
+  const limit = RESUME_LEAD_MAX_BYTES;
+  // Give up the recheck cursor and field projections before a queue read
+  // can force a STOP onto another page. Keep every exact note selector.
+  const compactReads = !!source.prs.savedPrQueue || !!source.ambiguousDirection;
+  const guarded = { ...whole, step: BARE, compactReads, directives: false };
+  if (fits(guarded, limit)) return withJobs(guarded, limit);
+
+  // Many holds: where each came from gives way before any text does.
+  for (const brief of ['id', 'text'] as const)
+    if (fits({ ...whole, step: BARE, brief }, limit))
+      return withJobs({ ...whole, step: BARE, brief }, limit);
+
+  // A changed queue is already identified in prs.savedQueue. Keep the
+  // refusal and exact hold texts before timestamps or longer recovery advice.
+  const refusal =
+    source.status !== 'unconfirmed'
+      ? guarded.reason
+      : source.checkpoint.pr?.state === 'merged'
+        ? 'Checkpoint PR merged.'
+        : source.prs.savedQueue === 'differs'
+          ? 'PR queue changed.'
+          : guarded.reason;
+  if (compactReads) {
+    for (const brief of ['id', 'text'] as const) {
+      const small = { ...guarded, brief, reason: refusal };
+      if (fits(small, limit)) return withJobs(small, limit);
+    }
+  }
+
+  // Settle the action first, then add what fits: holds, blockers, other directives.
+  const bare: Kept = {
+    ...whole,
+    step: BARE,
+    brief: 'text',
+    compactReads,
+    holds: [],
+    blockers: [],
+    reason: source.statusReason && cut(source.statusReason, 1200),
+  };
+  if (source.ambiguousDirection && !fits({ ...bare, directives: false }, limit)) {
+    source = {
+      ...source,
+      ambiguousDirection: pageAmbiguousDirection(source.ambiguousDirection, source.handoffRead),
+      historicalContext: undefined,
+    };
+  }
+  let kept = bare;
+  for (const bytes of [Number.POSITIVE_INFINITY, 4096, 2048, 1024]) {
+    const action = cut(whole.action, bytes);
+    kept = { ...bare, action };
+    if (fits(kept, limit)) break;
+    kept = { ...kept, directives: false };
+    if (fits(kept, limit)) break;
+  }
+  const addHolds = (rule: boolean) => {
+    for (const hold of source.holds) {
+      if (Boolean(hold.rule) !== rule || size(hold) > limit) continue;
+      const next = { ...kept, holds: [...kept.holds, hold] };
+      if (fits(next, limit)) kept = next;
+      else if (!rule && compactReads) {
+        // A queue marker costs bytes too. Drop ordinary root previews and
+        // shorten the refusal before leaving a whole STOP off this page.
+        // Keep the queue count and its exact read even at the byte boundary.
+        const priority = { ...next, directives: false, reason: refusal };
+        if (fits(priority, limit)) kept = priority;
+      }
+    }
+  };
+  addHolds(false);
+  // The last blocker removes its omission marker, so try the complete set first.
+  // Root previews and optional field selectors give way before a parked decision.
+  const all = { ...kept, blockers: source.blockers };
+  const priority = { ...all, directives: false };
+  const options = [all, priority, { ...priority, compactOmissions: true }];
+  const complete =
+    options.find((page) => fits({ ...page, heads }, limit)) ??
+    options.find((page) => fits(page, limit));
+  if (complete) kept = complete;
+  else {
+    for (const blocker of source.blockers) {
+      if (size(blocker) > limit) continue;
+      const blockers = [...kept.blockers, blocker];
+      const page = options.find((option) => fits({ ...option, blockers }, limit));
+      if (page) kept = { ...page, blockers };
+    }
+  }
+  addHolds(true);
+  return withJobs(kept, limit);
+}
+
+/**
+ * What a reader of this view is still missing. The native hook reports it, so it
+ * describes the view that was sent and never the longer board behind it.
+ *
+ * @param view - The fitted view.
+ * @returns The gaps, empty when the view is whole and confirmed.
+ */
+export function leadViewIncomplete(view: ResumeLeadView): string[] {
+  const { prs, omitted = [], rootsWithoutNote = [] } = view;
+  const gaps = new Set<string>();
+  if (view.status !== 'checked') gaps.add('handoff');
+  if (view.clipped) gaps.add('action text');
+  if (view.incumbent.state !== 'live') gaps.add('incumbent');
+  if (!view.cursor) gaps.add('cursor');
+  if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
+    gaps.add('child task updates');
+  const { governed } = view.workers;
+  if (governed && (governed.unknown || governed.unregistered || governed.gaps?.length))
+    gaps.add('governed runs');
+  if (rootsWithoutNote.some((root) => root.reason !== 'no-notes')) gaps.add('notes');
+  if (view.directives.some((d) => d.read)) gaps.add('directives');
+  if (prs.state !== 'live') gaps.add('PR heads');
+  else if (prs.savedQueue === 'differs') gaps.add('changed PR queue');
+  else if (prs.savedQueue !== 'matches') gaps.add('unknown PR queue');
+  for (const { section } of omitted) gaps.add(section === 'prHeads' ? 'PR heads' : section);
+  return [...gaps];
+}

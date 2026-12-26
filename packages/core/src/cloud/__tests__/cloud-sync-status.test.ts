@@ -10,7 +10,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CloudWarning } from '@cleocode/contracts';
+import type {
+  CloudStatusSync,
+  CloudStatusSyncStream,
+  CloudSyncUnknown,
+  CloudWarning,
+} from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../store/dual-scope-db.js';
 import {
@@ -20,9 +25,47 @@ import {
 } from '../../store/sync/capture.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
 import { sealPending } from '../../store/sync/sealer.js';
-import { readCloudSyncStatus } from '../nexus-cloud-status.js';
+import { readCloudSyncStatus, withServerFacts } from '../nexus-cloud-status.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../migrations/sync-journal');
+
+/** A server fact this status did not get (T13717). */
+const NO_SERVER: CloudSyncUnknown = { known: false, needs: 'server', reason: 'x' };
+
+/**
+ * A fully typed sync stream (T13717): nothing unsent, pulled to `pulled`, and
+ * every server fact unknown, so `withServerFacts` is the only thing that fills them.
+ */
+function streamFixture(
+  stream: string,
+  scope: 'project' | 'global',
+  pulled: number,
+): CloudStatusSyncStream {
+  return {
+    scope,
+    stream,
+    dbPath: `/tmp/${scope}.db`,
+    journalInstalled: true,
+    flags: { capture: true, seal: true, push: true, pull: true, strict: false },
+    unsealedOps: 0,
+    oldestUnsealedAtMs: null,
+    lastSealedSeq: pulled,
+    genesisCut: 0,
+    genesisPending: false,
+    quarantined: {},
+    suspectTables: [],
+    held: { count: 0, oldestAt: null, long: [], warnDays: 7 },
+    undo: { bytes: 0, budget: 268435456, state: 'ok', exceededAt: null },
+    seenTxns: { rows: 0, bytes: 0, byStream: {} },
+    unsentOps: { known: true, value: 0 },
+    lastPushedSeq: { known: true, value: pulled },
+    lastPulledSeq: { known: true, value: pulled },
+    serverHeadSeq: NO_SERVER,
+    devices: NO_SERVER,
+    openConflicts: { known: true, value: 0 },
+    lag: NO_SERVER,
+  };
+}
 const REPLICA = '01929a3e-7f00-7000-8000-000000000001';
 
 let dir: string;
@@ -136,7 +179,13 @@ describe('cloud status sync block (T12998)', () => {
       'devices',
       'lag',
     ] as const) {
-      expect(project?.[field]).toMatchObject({ known: false, needs: 'S4' });
+      // T13717: S4 has shipped, so no reason may name it (or the outbox, T12343).
+      const fact = project?.[field];
+      expect(fact?.known).toBe(false);
+      if (fact && !fact.known) {
+        expect(['sync', 'server']).toContain(fact.needs);
+        expect(fact.reason).not.toMatch(/S4|T12343|lands|not built yet/);
+      }
     }
     // The apply's conflict log is local (T12997): known, and empty here.
     expect(project?.openConflicts).toEqual({ known: true, value: 0 });
@@ -208,5 +257,90 @@ describe('cloud status sync block (T12998)', () => {
   it('no store anywhere: no block', async () => {
     const warnings: CloudWarning[] = [];
     expect(await readCloudSyncStatus(null, null, warnings, home)).toBeUndefined();
+  });
+});
+
+describe('cloud status sync block: live facts, no stale slice text (T13717)', () => {
+  it('a store with no journal names its real state, never a shipped slice (S4/T12343)', async () => {
+    await store(false);
+    const { project } = await projectBlock();
+    for (const field of [
+      'unsentOps',
+      'lastPushedSeq',
+      'lastPulledSeq',
+      'serverHeadSeq',
+      'devices',
+      'openConflicts',
+      'lag',
+    ] as const) {
+      const fact = project?.[field];
+      expect(fact?.known).toBe(false);
+      if (fact && !fact.known) {
+        expect(fact.needs === 'S4' || fact.needs === 'T12343').toBe(false);
+        expect(fact.reason).not.toMatch(/S4|T12343|lands|not built yet/);
+      }
+    }
+  });
+
+  it('withServerFacts fills the head for the matching stream, and a zero lag once at head', async () => {
+    const db = await store(true);
+    addTask(db, 'T1');
+    seal(db);
+    const { sync } = await projectBlock();
+    expect(sync).toBeDefined();
+    if (!sync) return;
+    const filled = withServerFacts(sync, { streamId: 'project:p1', headSeq: 7 });
+    const project = filled.streams.find((s) => s.scope === 'project');
+    expect(project?.serverHeadSeq).toEqual({ known: true, value: 7 });
+    // One sealed op is still unsent, so lag is not zero and keeps its reason.
+    expect(project?.lag.known).toBe(false);
+    // Another stream is left alone.
+    const other = withServerFacts(sync, { streamId: 'project:other', headSeq: 7 });
+    expect(other.streams.find((s) => s.scope === 'project')?.serverHeadSeq.known).toBe(false);
+    expect(withServerFacts(sync, null)).toBe(sync);
+  });
+
+  it('withServerFacts reports a zero lag when nothing is unsent and the head is pulled', () => {
+    const sync: CloudStatusSync = {
+      streams: [streamFixture('project:p1', 'project', 5)],
+      partial: true,
+    };
+    const out = withServerFacts(sync, { streamId: 'project:p1', headSeq: 5 }).streams[0];
+    expect(out?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
+    const behind = withServerFacts(sync, { streamId: 'project:p1', headSeq: 9 }).streams[0];
+    expect(behind?.lag.known).toBe(false);
+  });
+});
+
+describe('withServerFacts: several streams, devices and the home head (T13717)', () => {
+  const mk = (stream: string, scope: 'project' | 'global'): CloudStatusSyncStream =>
+    streamFixture(stream, scope, 4);
+
+  it("fills the global store head and each stream's devices from its own facts", () => {
+    const sync: CloudStatusSync = {
+      streams: [mk('project:p1', 'project'), mk('home:u1', 'global')],
+      partial: true,
+    };
+    const out = withServerFacts(sync, [
+      { streamId: 'project:p1', headSeq: 6, devices: [{ deviceId: 'd1', lastSyncAt: 't1' }] },
+      { streamId: 'home:u1', headSeq: 4, devices: [{ deviceId: 'd1', lastSyncAt: null }] },
+    ]);
+    const [project, global] = out.streams;
+    expect(project?.serverHeadSeq).toEqual({ known: true, value: 6 });
+    expect(project?.lag.known).toBe(false);
+    expect(project?.devices).toEqual({
+      known: true,
+      value: [{ deviceId: 'd1', lastSyncAt: 't1' }],
+    });
+    expect(global?.serverHeadSeq).toEqual({ known: true, value: 4 });
+    expect(global?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
+    expect(global?.devices.known).toBe(true);
+  });
+
+  it('a stream with no server facts keeps its reasons', () => {
+    const sync: CloudStatusSync = { streams: [mk('home:u1', 'global')], partial: true };
+    const out = withServerFacts(sync, [{ streamId: 'project:p1', headSeq: 6 }]);
+    expect(out.streams[0]?.serverHeadSeq.known).toBe(false);
+    expect(out.streams[0]?.devices.known).toBe(false);
   });
 });

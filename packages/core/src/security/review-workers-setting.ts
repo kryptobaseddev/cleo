@@ -85,7 +85,7 @@ function audit(
  */
 export async function resolveReviewWorkersCounted(projectRoot: string): Promise<boolean> {
   const state = await judgeOwnerState(projectRoot);
-  if (state.kind !== 'ok' || state.global.resetFrom) return false;
+  if (state.kind !== 'ok') return false;
   return (await readSealedOwnerSetting(projectRoot, REVIEW_WORKERS_COUNTED_KEY)) === 1;
 }
 
@@ -143,7 +143,11 @@ export async function setOwnerReviewWorkersCounted(
   if (state.kind !== 'ok')
     return refuse(
       // @sync-invariant none:local-only owner enrollment state is device-local and git-tracked; refused before any write
-      state.kind === 'none' ? 'E_OWNER_NOT_ENROLLED' : 'E_OWNER_SETTINGS_TAMPERED',
+      state.kind === 'none'
+        ? 'E_OWNER_NOT_ENROLLED'
+        : state.kind === 'unconfirmed'
+          ? 'E_OWNER_ENROLLMENT_UNCONFIRMED'
+          : 'E_OWNER_SETTINGS_TAMPERED',
       state.kind === 'none'
         ? 'No owner is enrolled for this project.'
         : `Owner settings are not usable: ${state.why}.`,

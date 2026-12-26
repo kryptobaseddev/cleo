@@ -12,27 +12,41 @@
  * @epic T12497
  */
 
-import type { TaskClaim, TaskClaimMode } from '@cleocode/contracts';
-import { and, eq, gt, inArray, or } from 'drizzle-orm';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
+import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
+import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
+import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
+import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import {
+  bindCallerWorktreeIfFree,
   ensureAgentSession,
   getSession,
   resolveBoundSession,
+  SESSION_ACTIVITY_THROTTLE_MS,
   sessionHoldsStaleClaim,
   setSessionSpawnedBy,
   touchSessionActivity,
   updateSession,
 } from '../store/session-store.js';
-import { getDb } from '../store/sqlite.js';
+import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import {
   claimClockNow,
+  DISPATCH_TAKEOVER_WINDOW_MS,
   leaseExpiresAtFrom,
+  resolveClaimMode,
   sameClaimAgent,
+  TASK_CLAIM_DISPATCH_ACTION,
   taskClaimLeaseMs,
 } from '../store/task-claim.js';
 import * as schema from '../store/tasks-schema.js';
+import { runHeartbeatWrite } from '../store/with-retry.js';
 
 /** The identity a claim is recorded under. */
 export interface Claimant {
@@ -71,6 +85,8 @@ export async function resolveClaimant(cwd?: string, agentId?: string | null): Pr
   await ensureAgentSession(cwd);
   const bound = await resolveBoundSession(cwd);
   const session = bound?.session;
+  // T14869: a claim from a linked worktree binds it to the claimant's session.
+  if (session && !bound?.adopted) await bindCallerWorktreeIfFree(session.id, cwd);
   return {
     sessionId: session?.id ?? null,
     agentId:
@@ -93,9 +109,7 @@ export async function resolveClaimant(cwd?: string, agentId?: string | null): Pr
  * ```
  */
 export function claimModeFor(flags: ClaimOverrideFlags): Exclude<TaskClaimMode, 'release'> {
-  if (flags.forceClaim) return 'force';
-  if (flags.takeOver) return 'take-over';
-  return 'acquire';
+  return resolveClaimMode(flags);
 }
 
 /**
@@ -178,14 +192,18 @@ export interface SessionHeartbeatResult {
 /**
  * The ONE activity heartbeat a bound session's successful mutation triggers
  * (T12540 · T12502): refresh the session's `lastActivity` (throttled to once
- * per `SESSION_ACTIVITY_THROTTLE_MS`) and extend its claim leases. Both halves
- * are best-effort, cheap in the common case (an indexed read, no write lock),
- * and skip rather than wait on a contended lock; a failure of one never stops
- * the other.
+ * per `SESSION_ACTIVITY_THROTTLE_MS`), extend its claim leases, and refresh a
+ * lead's crash checkpoint: at once when a claim, PR, worker or job changed, else
+ * when its own minute throttle expires. An active lead's first mutation seeds an
+ * empty-intent checkpoint, or takes the seat of a holder that ended or died.
+ * Activity and claims are best-effort, cheap in the common case (an indexed
+ * read, no write lock), and skip rather than wait on a contended lock; a failure
+ * of one never stops the other. Checkpoint code loads only for that lead session.
  *
  * @param projectRoot - Project root.
  * @param sessionId - The session that just did work.
  * @param nowMs - Clock override for tests.
+ * @param source - Only a mutation that landed an activity beat may update worker rows.
  * @returns What the beat did.
  * @example
  * ```ts
@@ -197,12 +215,47 @@ export async function heartbeatProjectSession(
   projectRoot: string,
   sessionId: string,
   nowMs: number = Date.now(),
+  source: 'mutation' | 'read' = 'mutation',
 ): Promise<SessionHeartbeatResult> {
   const activityTouched = await touchSessionActivity(sessionId, projectRoot, nowMs).catch(
     () => false,
   );
+  if (activityTouched && source === 'mutation') {
+    try {
+      const db = await getDb(projectRoot);
+      const due = and(
+        eq(tasksAgentInstances.sessionId, sessionId),
+        eq(tasksAgentInstances.agentType, 'executor'),
+        isNull(tasksAgentInstances.stoppedAt),
+        lte(
+          tasksAgentInstances.lastHeartbeat,
+          new Date(nowMs - SESSION_ACTIVITY_THROTTLE_MS).toISOString(),
+        ),
+      );
+      // Probe the session index first. Even a zero-row UPDATE takes the writer lock.
+      if (
+        db
+          .select({ id: tasksAgentInstances.id })
+          .from(tasksAgentInstances)
+          .where(due)
+          .limit(1)
+          .get()
+      ) {
+        runHeartbeatWrite(db, getNativeTasksDb(projectRoot), () =>
+          db
+            .update(tasksAgentInstances)
+            .set({ lastHeartbeat: new Date(nowMs).toISOString() })
+            .where(due)
+            .run(),
+        );
+      }
+    } catch {
+      // An unavailable worker registry must not prevent claim renewal.
+    }
+  }
+  const accessor = await getTaskAccessor(projectRoot);
   const leasesRenewed = await renewClaimsForSession(
-    await getTaskAccessor(projectRoot),
+    accessor,
     sessionId,
     new Date(nowMs).toISOString(),
   );
@@ -221,7 +274,91 @@ export async function heartbeatProjectSession(
   } catch {
     // Best-effort: the lease lapses with its TTL, as an idle claim does.
   }
+  // T14805: the worker's own first heartbeat records its harness process on its lease
+  // (once), so the task's completion can end a packet-spawned worker too.
+  try {
+    if (process.env['CLEO_SESSION_ID'] === sessionId) {
+      const { liveAgentLeases, setAgentLeaseProcess } = await import('../resources/agent-lease.js');
+      const unprobed = liveAgentLeases(nowMs).filter(
+        (l) => l.sessionId === sessionId && l.procProbed !== true && (l.pid ?? null) === null,
+      );
+      if (unprobed.length > 0) {
+        const { findSessionHarnessRoot } = await import('../orchestrate/worker-process.js');
+        const proc = findSessionHarnessRoot(sessionId);
+        for (const l of unprobed) setAgentLeaseProcess(l.id, proc);
+      }
+    }
+  } catch {
+    // Best-effort: without a recorded process the worker ends with its session.
+  }
+  try {
+    const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
+    // The role only decides whether to ask: check the live AgentMBX seat lightly
+    // first so non-lead sessions never load lead-checkpoint or resume-lead (T15739).
+    const holdsActiveSeat = checkpoint?.sessionId === sessionId && checkpoint.phase !== 'ended';
+    if (
+      holdsActiveSeat ||
+      (process.env['CLEO_AGENT_ROLE'] === 'lead' && holdsLiveLeadSeat(projectRoot))
+    ) {
+      const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+      await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs });
+    }
+  } catch {
+    // The next mutation retries; transactional intent remains durable.
+  }
   return { activityTouched, leasesRenewed };
+}
+
+/**
+ * Lightweight pre-check before importing `lead-checkpoint.js` when
+ * `CLEO_AGENT_ROLE=lead` is set without an active checkpoint seat (T15739).
+ *
+ * Mirrors `observeLeadSeat` in `resume-lead.ts` without pulling `zod`,
+ * `resume-lead`, or `lead-checkpoint` into plain mutations from non-lead
+ * terminals or epic leads.
+ */
+function holdsLiveLeadSeat(projectRoot: string): boolean {
+  if (process.env['CLEO_AGENTMBX_DISABLE'] === '1') return false;
+  const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
+    kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
+  );
+  if (own.length === 0) return false;
+  const project = readPortableProjectId(projectRoot);
+  if (project.status !== 'valid') return false;
+  const override = process.env['CLEO_AGENTMBX_BIN']?.trim();
+  const launcher = join(homedir(), '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
+  const bin =
+    override && override.length > 0 ? override : existsSync(launcher) ? launcher : 'agentmbx';
+  try {
+    const stdout = execFileSync(bin, ['lead', 'state', '--project', projectRoot, '--json'], {
+      ...boundedExecOptions({ timeout: 1500 }),
+      encoding: 'utf8',
+    });
+    const parsed = JSON.parse(stdout) as {
+      key?: unknown;
+      state?: unknown;
+      head?: { agent?: unknown } | null;
+      liveness?: {
+        authoritative?: unknown;
+        scope?: unknown;
+        session?: { session_id?: unknown } | null;
+      } | null;
+    };
+    if (
+      parsed.state !== 'live' ||
+      parsed.key !== project.projectId ||
+      parsed.liveness?.authoritative !== true ||
+      parsed.liveness?.scope !== 'native'
+    ) {
+      return false;
+    }
+    const agent = process.env['CLEO_AGENT_ID'];
+    if (agent && agent !== parsed.head?.agent) return false;
+    const seatSessionId = parsed.liveness?.session?.session_id;
+    return typeof seatSessionId === 'string' && own.every((id) => id === seatSessionId);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -230,7 +367,7 @@ export async function heartbeatProjectSession(
  * waiting on CI or a review round makes no mutation for longer than a lease,
  * so its claim lapsed while its dispatch was live.
  *
- * Runs the full {@link heartbeatProjectSession} only when a lease the session
+ * Runs {@link heartbeatProjectSession} without updating workers only when a lease the session
  * holds has less than half its length left (or has already lapsed; the probe
  * is `sessionHoldsStaleClaim`), so an
  * agent whose mutations keep its leases fresh pays one indexed read and no
@@ -256,7 +393,7 @@ export async function renewStaleSessionClaims(
   if (!(await sessionHoldsStaleClaim(sessionId, projectRoot, nowMs))) return 0;
   const { storeWriteBlock } = await import('../store/store-write-guard.js');
   if (await storeWriteBlock(projectRoot, { domain: 'tasks', operation: 'claim' })) return 0;
-  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs)).leasesRenewed;
+  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs, 'read')).leasesRenewed;
 }
 
 /**
@@ -349,6 +486,160 @@ export async function renewTaskClaim(
   return acc.claimTask(taskId, { ...claimant, mode: 'renew' });
 }
 
+/** Audit actions a dispatcher may write between its take-over and the hand-off (T15055). */
+const DISPATCH_STEP_ACTIONS = new Set([
+  'task_claim_takeover',
+  'task_claim_renew',
+  'task_claim_released',
+  'task_claim_handoff',
+  'start',
+  'task_start',
+  'task_stop',
+  'spawn',
+  'spawn_claim_grant',
+]);
+
+/**
+ * Record that `dispatcher` handed `taskId` to a spawned worker right after taking
+ * over an expired claim (T15055). The marker is written only when the dispatcher's
+ * first take-over of the task (of an expired lease) is at most
+ * {@link DISPATCH_TAKEOVER_WINDOW_MS} old and nothing but claim and spawn steps was
+ * recorded on the task in its session since. The window runs from the durable
+ * take-over row, so lease-renewal receipts cannot stretch it, and a lead
+ * that holds the task to work on it and spawns later stays an author. The marker records
+ * the commit the worker starts from ({@link SpawnHead}); with no answer from git, no marker
+ * is written. Best-effort: a failed write leaves the dispatcher an author, as before.
+ */
+async function recordDispatchTakeover(
+  acc: DataAccessor,
+  taskId: string,
+  dispatcher: { id: string; agentHandle?: string | null },
+  worker: { sessionId: string; agentId: string | null },
+  spawnHead: () => SpawnHead | null,
+): Promise<void> {
+  try {
+    const rows = await acc.queryAuditLog({ taskIds: [taskId] });
+    const now = new Date().toISOString();
+    const mine = (row: TaskAuditLogRow): boolean => {
+      try {
+        return (
+          (JSON.parse(row.afterJson ?? 'null') as { sessionId?: unknown } | null)?.sessionId ===
+          dispatcher.id
+        );
+      } catch {
+        return false;
+      }
+    };
+    const takeovers = rows.filter((r) => r.action === 'task_claim_takeover' && mine(r));
+    const first = takeovers.map((r) => r.timestamp).sort()[0];
+    if (first === undefined) return;
+    if (Date.parse(now) - Date.parse(first) > DISPATCH_TAKEOVER_WINDOW_MS) return;
+    const expired = takeovers.every((r) => {
+      try {
+        return (
+          (JSON.parse(r.detailsJson ?? 'null') as { leaseExpired?: unknown } | null)
+            ?.leaseExpired === true
+        );
+      } catch {
+        return false;
+      }
+    });
+    if (!expired) return;
+    // A new claim keeps the dispatcher an author; lease renewal alone does not.
+    if (
+      rows.some(
+        (r) =>
+          r.action !== 'task_claim_takeover' &&
+          r.action !== 'task_claim_renew' &&
+          r.action !== 'task_claim_released' &&
+          mine(r),
+      )
+    )
+      return;
+    const worked = rows.some(
+      (r) =>
+        r.sessionId === dispatcher.id &&
+        r.timestamp >= first &&
+        !DISPATCH_STEP_ACTIONS.has(r.action),
+    );
+    if (worked) return;
+    // T15055: a git commit writes no audit row, so the marker records the commit the worker
+    // starts from; the review check clears the dispatcher only from a clean head.
+    const head = spawnHead();
+    if (head === null) return;
+    await acc.appendLog({
+      action: TASK_CLAIM_DISPATCH_ACTION,
+      taskId,
+      actor: dispatcher.agentHandle || dispatcher.id,
+      sessionId: dispatcher.id,
+      timestamp: now,
+      details: {
+        dispatcherSessionId: dispatcher.id,
+        takeoverAt: first,
+        headSha: head.headSha,
+        baseSha: head.baseSha,
+        clean: head.clean,
+        workerSessionId: worker.sessionId,
+        workerAgentId: worker.agentId,
+      },
+    });
+  } catch {
+    // the dispatcher stays an author of the task
+  }
+}
+
+/** The commit a spawned worker starts from (T15055). */
+export interface SpawnHead {
+  /** The task branch head (local, else remote), or the base when the branch does not exist yet. */
+  headSha: string;
+  /** The base the branch is judged against (`origin/HEAD`, else `origin/main`). */
+  baseSha: string;
+  /** Whether every existing task branch head is an ancestor of the base: no commits of its own. */
+  clean: boolean;
+}
+
+/** Reads the {@link SpawnHead} of a task, or null when git cannot answer. Injected by tests. */
+export type SpawnHeadProbe = (projectRoot: string, taskId: string) => SpawnHead | null;
+
+/**
+ * The default {@link SpawnHeadProbe}: `task/<taskId>` (local and `origin/`) against
+ * `origin/HEAD`, else `origin/main`, in the project's git clone (T15055).
+ */
+export const probeSpawnHead: SpawnHeadProbe = (projectRoot, taskId) => {
+  const git = (args: string[]): string =>
+    execFileSync(
+      'git',
+      args,
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 30_000,
+      }),
+    ).trim();
+  const sha = (ref: string): string | null => {
+    try {
+      const s = git(['rev-parse', '--verify', '-q', ref + '^{commit}']);
+      return /^[0-9a-f]{40}$/.test(s) ? s : null;
+    } catch {
+      return null;
+    }
+  };
+  const baseSha = sha('refs/remotes/origin/HEAD') ?? sha('refs/remotes/origin/main');
+  if (baseSha === null) return null;
+  const branches = [sha(`refs/heads/task/${taskId}`), sha(`refs/remotes/origin/task/${taskId}`)];
+  const heads = branches.filter((b): b is string => b !== null);
+  const clean = heads.every((b) => {
+    try {
+      git(['merge-base', '--is-ancestor', b, baseSha]);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  return { headSha: heads[0] ?? baseSha, baseSha, clean };
+};
+
 /**
  * What {@link claimSpawnedTask} changed, so a failed spawn can undo it with
  * {@link releaseSpawnClaim} (T12502).
@@ -379,6 +670,7 @@ export interface SpawnClaimReceipt {
  * @param projectRoot - Project root.
  * @param taskId - The task being spawned.
  * @param identity - The spawned agent's session and agent id.
+ * @param probe - Reads the commit the worker starts from, for the dispatch marker (T15055).
  * @returns The lease taken and the lease it replaced (for rollback).
  * @throws CleoError `E_TASK_CLAIMED` when another session holds the task.
  * @example
@@ -390,6 +682,7 @@ export async function claimSpawnedTask(
   projectRoot: string,
   taskId: string,
   identity: { sessionId: string; agentId: string | null },
+  probe: SpawnHeadProbe = probeSpawnHead,
 ): Promise<SpawnClaimReceipt> {
   const acc = await getTaskAccessor(projectRoot);
   const task = await acc.loadSingleTask(taskId);
@@ -410,6 +703,11 @@ export async function claimSpawnedTask(
     mode: 'acquire',
     handoffFrom: orchestrator?.id ?? null,
   });
+  if (claim && orchestrator && orchestrator.id !== identity.sessionId) {
+    await recordDispatchTakeover(acc, taskId, orchestrator, identity, () =>
+      probe(projectRoot, taskId),
+    );
+  }
   return { claim, previous: task.claim ?? null };
 }
 

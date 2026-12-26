@@ -14,10 +14,14 @@
  * replaced, and a claim since released) plus the session and agent that made
  * the PR's commits, read from their `Cleo-Session:` / `Cleo-Agent:` trailers
  * (stamped by the managed commit-msg hook). Filing a task is not authoring
- * it: the filer recorded in the task's provenance is never an author, so a
- * lead that files a task can still record a verdict on it. Git identity
- * cannot serve, since every agent pushes under one GitHub account. A reviewer whose session or agent id is among them is
- * refused, and a task with no recorded author refuses every verdict.
+ * it: the filer recorded in the task's provenance is not an author while any
+ * claimant or trailer is, so a lead that files a task can still record a
+ * verdict on it. Only when nothing proves who delivered it (no claim, no
+ * trailer) does the verdict path flag the assignee or filer in `authors.fallback`
+ * (T14850). This refuses the verdict without attributing delivery to either.
+ * Git identity cannot serve, since every agent pushes under one GitHub
+ * account. A reviewer whose session or agent id is among them is refused, and
+ * a task with no author at all (not even a filer) refuses every verdict.
  *
  * Verdicts are task audit rows (`review.verdict`), written only by
  * {@link recordReviewVerdict}; nothing parses PR text. The merge sweep
@@ -37,6 +41,7 @@ import type {
   ReviewGap,
   ReviewJudgement,
   ReviewPacket,
+  ReviewRecord,
   ReviewShadowComparison,
   ReviewVerdict,
   Task,
@@ -45,6 +50,21 @@ import type {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import { DISPATCH_TAKEOVER_WINDOW_MS, TASK_CLAIM_DISPATCH_ACTION } from '../store/task-claim.js';
+import { CONFUSABLES_DATA } from './confusables.generated.js';
+import {
+  carriesOn,
+  carryVerdictsForward,
+  fetchPrRefs,
+  type GitRunner,
+  gitPatchFingerprint,
+  type LocalPrDiff,
+  localPrDiff,
+  type PatchFingerprint,
+  type PrDiff,
+  type PrRefs,
+  prCommitsDescendFrom,
+} from './review-carry.js';
 
 /** The audit action a verdict is recorded under. */
 export const REVIEW_VERDICT_ACTION = 'review.verdict';
@@ -59,10 +79,7 @@ export const REVIEW_SHADOW_VERDICT_ACTION = 'review.shadow-verdict';
 /** The audit action a reviewer dispatch is recorded under (T14372). */
 export const REVIEW_DISPATCH_ACTION = 'review.dispatch';
 
-/**
- * The agent-id prefix of a dispatched reviewer worker (T14372). A verdict
- * under such an id is accepted only from the session its dispatch created.
- */
+/** Prefix for generated reviewer ids. The prefix alone carries no dispatch authority. */
 export const REVIEWER_AGENT_PREFIX = 'reviewer-';
 
 /**
@@ -143,18 +160,12 @@ export async function reviewDispatchesFor(
   return out;
 }
 
-/** Whether a verdict came from a dispatched reviewer worker rather than the lead (T14372). */
-function isWorkerVerdict(v: ReviewVerdict, workerSessions: ReadonlySet<string>): boolean {
-  return (
-    workerSessions.has(v.reviewer.sessionId) ||
-    (v.reviewer.agentId?.startsWith(REVIEWER_AGENT_PREFIX) ?? false)
-  );
-}
-
 /**
  * Audit actions that name a task's claim holders (T14213): a fresh claim, a
  * holder's own release, and every replacement or forced release. A holder
- * stays an author after its claim is released or refocused.
+ * stays an author after its claim is released or refocused. The dispatch
+ * marker (T15055) names no author; it lets {@link reviewAuthors} leave out a
+ * dispatcher whose only hold was a take-over of an expired claim.
  */
 export const CLAIM_AUTHOR_ACTIONS = [
   'task_claimed',
@@ -163,7 +174,135 @@ export const CLAIM_AUTHOR_ACTIONS = [
   'task_claim_force',
   'task_claim_takeover',
   'task_claim_force_release',
+  TASK_CLAIM_DISPATCH_ACTION,
 ];
+
+/** A claim audit row as {@link reviewAuthors} reads it. */
+type ClaimAuthorRow = Pick<TaskAuditLogRow, 'beforeJson' | 'afterJson' | 'sessionId'> &
+  Partial<Pick<TaskAuditLogRow, 'action' | 'timestamp' | 'detailsJson'>>;
+
+/** The `sessionId` a row's JSON column names, or null. */
+function jsonSession(json: string | null | undefined): string | null {
+  if (json === null || json === undefined) return null;
+  try {
+    const v = (JSON.parse(json) as { sessionId?: unknown } | null)?.sessionId;
+    return typeof v === 'string' && v !== '' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Sessions that only dispatched the task (T15055): each has a dispatch marker
+ * ({@link TASK_CLAIM_DISPATCH_ACTION}) and every claim row naming it as holder
+ * is a take-over of an EXPIRED lease made at most {@link DISPATCH_TAKEOVER_WINDOW_MS} before
+ * that marker, or its own
+ * release. A session that ever claimed the task another way, still holds it,
+ * or signed a commit (`excluded`) stays an author. Fails closed: a row with no
+ * timestamp or unreadable details keeps the session an author. A git commit writes no audit
+ * row and its dates can be forged, so the check is structural (T15055 re-review): the marker's
+ * recorded branch head must have carried no commits of its own beyond the base at hand-off
+ * (`clean`) and be in `clearedHeads` ({@link clearedDispatchHeads}: every PR commit lies in
+ * recordedHead..prHead). Otherwise the dispatcher stays an author.
+ */
+function dispatchOnlySessions(
+  currentHolder: string | null,
+  claimRows: readonly ClaimAuthorRow[],
+  excluded: ReadonlySet<string>,
+  clearedHeads: ReadonlySet<string> | null,
+): Set<string> {
+  if (clearedHeads === null) return new Set();
+  const marked = new Map<string, ClaimAuthorRow & { timestamp: string }>();
+  for (const row of claimRows) {
+    if (row.action !== TASK_CLAIM_DISPATCH_ACTION) continue;
+    if (typeof row.sessionId !== 'string' || row.sessionId === '') continue;
+    if (typeof row.timestamp !== 'string') continue;
+    const prev = marked.get(row.sessionId);
+    if (prev === undefined || row.timestamp > prev.timestamp)
+      marked.set(row.sessionId, { ...row, timestamp: row.timestamp });
+  }
+  const out = new Set<string>();
+  for (const [session, markerRow] of marked) {
+    const at = markerRow.timestamp;
+    if (session === currentHolder || excluded.has(session)) continue;
+    const head = dispatchMarkerHead(markerRow);
+    if (head === null || !clearedHeads.has(head)) continue;
+    let tookOver = false;
+    const onlyDispatched = claimRows.every((row) => {
+      if (row.action === TASK_CLAIM_DISPATCH_ACTION) return true;
+      const holder = jsonSession(row.afterJson);
+      const actor =
+        row.action !== undefined && RELEASER_ACTIONS.has(row.action) ? null : row.sessionId;
+      if (holder !== session && actor !== session) return true;
+      if (row.action === 'task_claim_released') return jsonSession(row.beforeJson) === session;
+      if (row.action !== 'task_claim_takeover' || holder !== session) return false;
+      if (typeof row.timestamp !== 'string' || row.timestamp > at) return false;
+      // The hand-off must follow the take-over closely; a later spawn does not clear the holder.
+      if (!(Date.parse(at) - Date.parse(row.timestamp) <= DISPATCH_TAKEOVER_WINDOW_MS))
+        return false;
+      try {
+        const details = JSON.parse(row.detailsJson ?? 'null') as { leaseExpired?: unknown } | null;
+        if (details?.leaseExpired !== true) return false;
+      } catch {
+        return false;
+      }
+      tookOver = true;
+      return true;
+    });
+    if (onlyDispatched && tookOver) out.add(session);
+  }
+  return out;
+}
+
+/**
+ * The branch head a dispatch marker recorded at hand-off (T15055), or null when the marker
+ * names none or recorded that the branch already carried commits of its own beyond the base.
+ */
+function dispatchMarkerHead(row: Pick<ClaimAuthorRow, 'detailsJson'>): string | null {
+  try {
+    const d = JSON.parse(row.detailsJson ?? 'null') as {
+      headSha?: unknown;
+      clean?: unknown;
+    } | null;
+    return d?.clean === true && typeof d.headSha === 'string' && /^[0-9a-f]{40}$/.test(d.headSha)
+      ? d.headSha
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The recorded hand-off heads of a task's dispatch markers whose PR commits all lie in
+ * recordedHead..prHead (T15055), read through {@link ReviewDeps.prCommitsFrom}; null when the
+ * task has no clean marker, so no git or gh call is made.
+ *
+ * @param projectRoot - Project root.
+ * @param prNumber - The PR.
+ * @param claimRows - The task's claim audit rows ({@link CLAIM_AUTHOR_ACTIONS}).
+ * @param deps - GitHub and git access.
+ * @returns The heads that clear their dispatcher, or null.
+ */
+export async function clearedDispatchHeads(
+  projectRoot: string,
+  prNumber: number,
+  claimRows: readonly ClaimAuthorRow[],
+  deps: Pick<ReviewDeps, 'prCommitsFrom'>,
+): Promise<ReadonlySet<string> | null> {
+  const heads = new Set<string>();
+  for (const row of claimRows) {
+    if (row.action !== TASK_CLAIM_DISPATCH_ACTION) continue;
+    const head = dispatchMarkerHead(row);
+    if (head !== null) heads.add(head);
+  }
+  if (heads.size === 0) return null;
+  const cleared = new Set<string>();
+  for (const head of heads) {
+    const ok = await deps.prCommitsFrom?.(projectRoot, prNumber, head).catch(() => null);
+    if (ok === true) cleared.add(head);
+  }
+  return cleared;
+}
 
 /** The forced release's row session is the releaser, never an author. */
 const RELEASER_ACTIONS = new Set(['task_claim_force_release']);
@@ -175,10 +314,28 @@ const WITHHELD_PATH = /^\.changeset\//;
 export interface ReviewDeps {
   /** The PR's current head sha, or null when it cannot be read; may throw gh's own error (T14328). */
   prHead(cwd: string, prNumber: number): Promise<string | null>;
-  /** The PR's diff at its current head, or null when it cannot be read; may throw gh's own error (T14328). */
-  prDiff(cwd: string, prNumber: number): Promise<string | null>;
+  /** The PR's diff at its current head and the merge base it is from (T15609), or null when it cannot be read; may throw gh's own error (T14328). */
+  prDiff(cwd: string, prNumber: number): Promise<PrDiff | null>;
   /** The full message of every commit on the PR, or null when they cannot be read; may throw gh's own error (T14718). */
   prCommitMessages(cwd: string, prNumber: number): Promise<string[] | null>;
+  /**
+   * Whether `fromSha` is an ancestor of the PR head and every commit on the PR lies in
+   * fromSha..head (T15055), or null when that cannot be read. Unset, false or null: no dispatch
+   * marker clears its dispatcher.
+   */
+  prCommitsFrom?(cwd: string, prNumber: number, fromSha: string): Promise<boolean | null>;
+  /** The PR's body, or null when it cannot be read (T14825: `review approve` reads the tasks it names; T14830: its Closes: line says which criteria the PR claims). */
+  prBody?(cwd: string, prNumber: number): Promise<string | null>;
+  /**
+   * The net-diff fingerprint of each PR head named, or null for a head it cannot compute one for
+   * (T14908). Unset: no verdict carries forward to a new head. It may throw; the check then keeps
+   * the verdicts stale.
+   */
+  prPatchIds?(
+    cwd: string,
+    prNumber: number,
+    shas: readonly string[],
+  ): Promise<ReadonlyMap<string, PatchFingerprint | null>>;
 }
 
 /** Runs `gh` with arguments in a work tree and returns its stdout; throws on failure. */
@@ -197,6 +354,104 @@ const runGh: GhRunner = (args, cwd) =>
     }),
   );
 
+/** The code name of a PR diff GitHub refuses with HTTP 406 `too_large` (T15609). */
+export const PR_DIFF_TOO_LARGE = 'E_PR_DIFF_TOO_LARGE';
+
+/** The code name of a PR whose merge base GitHub does not name (T15609). */
+export const PR_MERGE_BASE_UNKNOWN = 'E_PR_MERGE_BASE_UNKNOWN';
+
+const CLONE_FIX =
+  "Run the command again in a full clone whose `origin` is the PR's repository: CLEO reads the PR's commits from local git.";
+
+/** The PR's base and head as gh reports them now, or null when gh names no commits. */
+function readPrRefs(run: GhRunner, cwd: string, prNumber: number): PrRefs | null {
+  const [headSha = '', baseSha = '', base = ''] = gh(
+    run,
+    [
+      'pr',
+      'view',
+      String(prNumber),
+      '--json',
+      'headRefOid,baseRefOid,baseRefName',
+      '-q',
+      '[.headRefOid,.baseRefOid,.baseRefName]|join(" ")',
+    ],
+    cwd,
+  )
+    .trim()
+    .split(' ');
+  const sha = /^[0-9a-f]{40}$/;
+  return sha.test(headSha) && sha.test(baseSha) && /^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base)
+    ? { base, baseSha, headSha }
+    : null;
+}
+
+/**
+ * The PR's diff from local git, for a diff GitHub refuses as too large (T15609).
+ * It throws {@link PR_DIFF_TOO_LARGE} when git cannot compute it whole, or when
+ * the head `origin` serves is not the `headRefOid` gh reports.
+ */
+function tooLargePrDiff(run: GhRunner, cwd: string, prNumber: number, git?: GitRunner): PrDiff {
+  const refuse = (code: ExitCode, why: string, fix: string, cause?: unknown): CleoError =>
+    // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
+    new CleoError(code, `PR #${prNumber}'s diff is too large for GitHub to serve, and ${why}`, {
+      codeName: PR_DIFF_TOO_LARGE,
+      fix,
+      cause,
+    });
+  const pr = readPrRefs(run, cwd, prNumber);
+  if (pr === null)
+    // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
+    throw refuse(ExitCode.DEPENDENCY_ERROR, 'gh did not name its base and head commits', CLONE_FIX);
+  let local: LocalPrDiff;
+  try {
+    local = localPrDiff(cwd, prNumber, pr, git);
+  } catch (err) {
+    const said = err instanceof Error ? err.message : String(err);
+    // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
+    throw refuse(
+      ExitCode.DEPENDENCY_ERROR,
+      `local git could not compute it: ${said}`,
+      CLONE_FIX,
+      err,
+    );
+  }
+  if (local.read === null)
+    // @sync-invariant none:input-shape a PR diff git cannot verify is refused before anything is written
+    throw refuse(
+      ExitCode.CONTEXT_STALE,
+      `origin's refs/pull/${prNumber}/head is ${local.localHead || 'missing'}, not the head gh reports (${pr.headSha})`,
+      local.localHead === ''
+        ? CLONE_FIX
+        : "The PR head moved; rerun the command. If it is refused again, this clone's `origin` is not the PR's repository.",
+    );
+  return local.read;
+}
+
+/** The merge base of the PR's base and head as GitHub computes it, so no local commit is needed (T15609). */
+function ghMergeBase(run: GhRunner, cwd: string, prNumber: number): string {
+  const pr = readPrRefs(run, cwd, prNumber);
+  const sha =
+    pr === null
+      ? ''
+      : gh(
+          run,
+          [
+            'api',
+            `repos/{owner}/{repo}/compare/${pr.baseSha}...${pr.headSha}`,
+            '--jq',
+            '.merge_base_commit.sha',
+          ],
+          cwd,
+        ).trim();
+  if (/^[0-9a-f]{40}$/.test(sha)) return sha;
+  // @sync-invariant none:input-shape a PR whose merge base is unknown is refused before anything is written
+  throw new CleoError(ExitCode.DEPENDENCY_ERROR, `GitHub named no merge base for PR #${prNumber}`, {
+    codeName: PR_MERGE_BASE_UNKNOWN,
+    fix: `Check that \`gh pr view ${prNumber} --json baseRefOid,headRefOid\` names two commits with a common history, then run the command again.`,
+  });
+}
+
 /**
  * One `gh` call; a failure throws gh's own stderr (T14328), never a bare
  * "could not be read".
@@ -213,6 +468,13 @@ function gh(run: GhRunner, args: string[], cwd: string): string {
           ? stderr.toString('utf-8')
           : ''
       ).trim() || (err instanceof Error ? err.message : String(err));
+    if (/\bHTTP 406\b/.test(said) && /\btoo_large\b/.test(said))
+      // @sync-invariant none:input-shape a PR diff over GitHub's limit is refused before anything is written
+      throw new CleoError(
+        ExitCode.DEPENDENCY_ERROR,
+        `gh ${args.slice(0, 3).join(' ')} failed: GitHub does not serve a diff this large: ${said}`,
+        { codeName: PR_DIFF_TOO_LARGE, fix: CLONE_FIX, cause: err },
+      );
     // @sync-invariant none:input-shape a PR gh cannot read is refused before anything is written
     throw new CleoError(ExitCode.NOT_FOUND, `gh ${args.slice(0, 3).join(' ')} failed: ${said}`, {
       fix: 'Check `gh auth status` and that the PR number belongs to this repository.',
@@ -223,13 +485,15 @@ function gh(run: GhRunner, args: string[], cwd: string): string {
 /**
  * {@link ReviewDeps} over a `gh` runner (T14328): `gh pr view` and
  * `gh pr diff`, the diff verbatim (`--allow-escape-sequences`, no colour), so
- * a diff carrying terminal escapes in its content is read, not refused.
+ * a diff carrying terminal escapes in its content is read, not refused. A diff
+ * GitHub refuses as too large is read from local git instead (T15609).
  *
  * @param run - The `gh` runner (tests inject one).
+ * @param git - The `git` runner (tests inject one).
  * @returns The deps.
  * @task T14328
  */
-export function ghReviewDeps(run: GhRunner = runGh): ReviewDeps {
+export function ghReviewDeps(run: GhRunner = runGh, git?: GitRunner): ReviewDeps {
   return {
     async prHead(cwd, prNumber) {
       const out = gh(
@@ -240,12 +504,58 @@ export function ghReviewDeps(run: GhRunner = runGh): ReviewDeps {
       const sha = out.trim();
       return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
     },
+    async prBody(cwd, prNumber) {
+      return gh(run, ['pr', 'view', String(prNumber), '--json', 'body', '-q', '.body'], cwd);
+    },
     async prDiff(cwd, prNumber) {
-      return gh(
+      let diff: string;
+      try {
+        diff = gh(
+          run,
+          ['pr', 'diff', String(prNumber), '--color', 'never', '--allow-escape-sequences'],
+          cwd,
+        );
+      } catch (err) {
+        if (!(err instanceof CleoError) || err.codeName !== PR_DIFF_TOO_LARGE) throw err;
+        return tooLargePrDiff(run, cwd, prNumber, git);
+      }
+      return { diff, mergeBaseSha: ghMergeBase(run, cwd, prNumber) };
+    },
+    async prPatchIds(cwd, prNumber, shas) {
+      const base = gh(
         run,
-        ['pr', 'diff', String(prNumber), '--color', 'never', '--allow-escape-sequences'],
+        ['pr', 'view', String(prNumber), '--json', 'baseRefName', '-q', '.baseRefName'],
+        cwd,
+      ).trim();
+      const out = new Map<string, PatchFingerprint | null>();
+      if (!/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base)) return out;
+      // The base and the PR's heads, so each head and its merge base are in this clone. A failed
+      // fetch leaves what is there: a head that is missing then has no fingerprint.
+      fetchPrRefs(cwd, base, prNumber, git);
+      for (const sha of shas) out.set(sha, gitPatchFingerprint(cwd, 'origin/' + base, sha, git));
+      return out;
+    },
+    async prCommitsFrom(cwd, prNumber, fromSha) {
+      if (!/^[0-9a-f]{40}$/.test(fromSha)) return null;
+      const out = gh(
+        run,
+        ['pr', 'view', String(prNumber), '--json', 'commits,headRefOid,baseRefName'],
         cwd,
       );
+      const parsed = JSON.parse(out) as {
+        commits?: { oid?: unknown }[];
+        headRefOid?: unknown;
+        baseRefName?: unknown;
+      };
+      const head = parsed.headRefOid;
+      const base = parsed.baseRefName;
+      if (typeof head !== 'string' || !/^[0-9a-f]{40}$/.test(head)) return null;
+      if (typeof base !== 'string' || !/^[A-Za-z0-9._][A-Za-z0-9._/-]*$/.test(base)) return null;
+      if (!Array.isArray(parsed.commits)) return null;
+      const oids = parsed.commits.map((c) => c.oid);
+      if (!oids.every((o): o is string => typeof o === 'string')) return null;
+      fetchPrRefs(cwd, base, prNumber, git);
+      return prCommitsDescendFrom(cwd, fromSha, head, oids, git);
     },
     async prCommitMessages(cwd, prNumber) {
       const out = gh(run, ['pr', 'view', String(prNumber), '--json', 'commits'], cwd);
@@ -373,11 +683,14 @@ export function canonicalDiff(diff: string): string {
 
 function packetHash(
   headSha: string,
+  mergeBaseSha: string,
   taskId: string,
   acs: ReviewPacket['acs'],
   diff: string,
 ): string {
-  return createHash('sha256').update(JSON.stringify({ headSha, taskId, acs, diff })).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify({ headSha, mergeBaseSha, taskId, acs, diff }))
+    .digest('hex');
 }
 
 /**
@@ -425,7 +738,7 @@ export async function buildReviewPacket(
       { fix: `Run \`cleo review packet ${prNumber} --task ${taskId}\` again.` },
     );
   }
-  const { diff, withheldPaths } = withholdDiffPaths(canonicalDiff(visibleEscapes(raw)));
+  const { diff, withheldPaths } = withholdDiffPaths(canonicalDiff(visibleEscapes(raw.diff)));
   return {
     prNumber,
     headSha: after,
@@ -433,7 +746,7 @@ export async function buildReviewPacket(
     acs,
     diff,
     withheldPaths,
-    packetSha256: packetHash(after, taskId, acs, diff),
+    packetSha256: packetHash(after, raw.mergeBaseSha, taskId, acs, diff),
   };
 }
 
@@ -442,18 +755,25 @@ export async function buildReviewPacket(
  * every session that ever claimed it, including a claim since released or
  * refocused (T14213), every holder a hand-off or take-over replaced, and the
  * session and agent named by the `Cleo-Session:` / `Cleo-Agent:` trailers of
- * the PR's commits (T14718). The filer (the task's provenance) is never an
- * author: filing a task is not producing its change.
+ * the PR's commits (T14718). The filer (the task's provenance) is not an
+ * author while any of those exist: filing a task is not producing its change.
+ * With a `fallback` (T14850) and none of those, the assignee, else the filer, is presumed.
+ * A session whose only hold was a take-over of an expired claim, made to dispatch a worker
+ * ({@link TASK_CLAIM_DISPATCH_ACTION}, T15055), is left out unless a trailer or the current
+ * claim names it or its marker is not cleared (`clearedHeads`, {@link clearedDispatchHeads}).
  *
  * @param task - The task.
  * @param claimRows - Its claim audit rows ({@link CLAIM_AUTHOR_ACTIONS}); a row's `action`, when given, keeps a forced release's releaser out (T14213).
  * @param commitMessages - The full messages of the PR's commits ({@link ReviewDeps.prCommitMessages}).
+ * @param fallback - Presume the assignee, else the filer, when nothing else names an author (T14850).
+ * @param clearedHeads - Hand-off heads whose PR commits all descend from them ({@link clearedDispatchHeads}); null leaves every dispatcher an author.
  */
 export function reviewAuthors(
-  task: Pick<Task, 'claim'>,
-  claimRows: readonly (Pick<TaskAuditLogRow, 'beforeJson' | 'afterJson' | 'sessionId'> &
-    Partial<Pick<TaskAuditLogRow, 'action'>>)[],
+  task: Pick<Task, 'claim'> & Partial<Pick<Task, 'assignee' | 'provenance'>>,
+  claimRows: readonly ClaimAuthorRow[],
   commitMessages: readonly string[],
+  fallback: ReviewAuthorFallback | undefined = undefined,
+  clearedHeads: ReadonlySet<string> | null = null,
 ): ReviewAuthors {
   const sessions = new Set<string>();
   const agents = new Set<string>();
@@ -464,22 +784,184 @@ export function reviewAuthors(
     if (typeof holder?.agentId === 'string' && holder.agentId !== '') agents.add(holder.agentId);
   };
   add(task.claim);
-  for (const sessionId of trailerValues(commitMessages, COMMIT_SESSION_TRAILER)) add({ sessionId });
+  const trailerSessions = trailerValues(commitMessages, COMMIT_SESSION_TRAILER);
+  for (const sessionId of trailerSessions) add({ sessionId });
   for (const agentId of trailerValues(commitMessages, COMMIT_AGENT_TRAILER)) add({ agentId });
+  // T15055: a lead that took over an expired claim only to dispatch a worker is not an author.
+  const dispatchers = dispatchOnlySessions(
+    task.claim?.sessionId ?? null,
+    claimRows,
+    new Set(trailerSessions),
+    clearedHeads,
+  );
   for (const row of claimRows) {
+    if (row.action === TASK_CLAIM_DISPATCH_ACTION) continue;
     for (const json of [row.beforeJson, row.afterJson]) {
       if (json === null) continue;
       try {
-        add(JSON.parse(json) as { sessionId?: unknown; agentId?: unknown });
+        const holder = JSON.parse(json) as { sessionId?: unknown; agentId?: unknown } | null;
+        if (typeof holder?.sessionId === 'string' && dispatchers.has(holder.sessionId)) continue;
+        add(holder);
       } catch {
         // A malformed row names nobody.
       }
     }
-    if (row.action === undefined || !RELEASER_ACTIONS.has(row.action)) {
+    if (
+      (row.action === undefined || !RELEASER_ACTIONS.has(row.action)) &&
+      !(typeof row.sessionId === 'string' && dispatchers.has(row.sessionId))
+    ) {
       add({ sessionId: row.sessionId });
     }
   }
+  if (fallback !== undefined && sessions.size === 0 && agents.size === 0) {
+    // T14850: nothing proves who delivered the task. Presume the union of the
+    // assignee and the filer (never one instead of the other, so naming a
+    // placeholder assignee cannot drop the filer), so a reviewer who is either
+    // identity is refused. A presumed author set never lets a verdict through on
+    // its own: see recordReviewVerdict.
+    const presumedAssignee = typeof task.assignee === 'string' && task.assignee !== '';
+    if (presumedAssignee) agents.add(task.assignee as string);
+    add({ sessionId: task.provenance?.sessionId, agentId: task.provenance?.createdBy });
+    for (const row of fallback.createdRows ?? []) {
+      add({ sessionId: row.sessionId });
+      // The creation row's actor is the filer's agent when one was recorded.
+      const actor = (row as { actor?: unknown }).actor;
+      if (typeof actor === 'string' && actor !== '' && actor !== 'system' && actor !== 'agent') {
+        agents.add(actor);
+      }
+    }
+    if (sessions.size > 0 || agents.size > 0) {
+      return {
+        sessionIds: [...sessions].sort(),
+        agentIds: [...agents].sort(),
+        fallback: presumedAssignee ? 'assignee' : 'filer',
+      };
+    }
+  }
   return { sessionIds: [...sessions].sort(), agentIds: [...agents].sort() };
+}
+
+/**
+ * Characters that carry no identity (T14859, T14885): Unicode default-ignorable code points
+ * (zero-width characters, the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, variation
+ * selectors), format characters (BOM, soft hyphen), control characters and whitespace.
+ */
+const IGNORABLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\s]/gu;
+
+/** Drop a trailing `@host` (a leading `@` is not a host). */
+function dropHost(name: string): string {
+  const at = name.indexOf('@');
+  return at > 0 ? name.slice(0, at) : name;
+}
+
+/**
+ * Opt-in for {@link reviewAuthors} (T14850): when no claim or commit trailer
+ * names an author, presume the task's assignee, else its filer. Only the
+ * verdict path asks for it; dispatch and request routing keep the strict set.
+ */
+export interface ReviewAuthorFallback {
+  /** The task's `task_created` audit rows: the filer of a task whose provenance was never stored. */
+  createdRows?: readonly (Pick<TaskAuditLogRow, 'sessionId'> &
+    Partial<Pick<TaskAuditLogRow, 'actor'>>)[];
+}
+
+/**
+ * One identity key for the author/self-review comparison (T14852, T14859): NFKD first (full-width
+ * letters become ASCII, accented letters split into base letter plus combining mark), then
+ * format/zero-width characters, control characters, whitespace and combining marks are removed
+ * (`Cléo-Dev` is `cleo-dev`), a trailing `@host` is dropped (`cleo-dev@mac-mini` is
+ * `cleo-dev`), the rest is lowercased and folded through the UTS #39 confusables skeleton (T14885), and
+ * every remaining non-alphanumeric character is removed (`CleoDev`, `cleo-dev`, `Cleo Dev` are
+ * one identity). A handle that keeps a letter outside a-z after folding (CJK, и, п, ...), or has no
+ * Latin letter or digit left, falls back to the folded string with punctuation dropped (letters of
+ * any script kept), so 全栈-1, 测试-1
+ * and 1 stay distinct and two different such agents never share the empty key. A leading
+ * `@` is not a host.
+ */
+export function identityKey(name: string): string {
+  const decomposed = dropHost(name.normalize('NFKD').replace(IGNORABLE, ''));
+  let folded = '';
+  for (const ch of decomposed.replace(/\p{M}/gu, '')) folded += foldConfusable(ch);
+  const key = folded.replace(/[^a-z0-9]+/g, '');
+  // A letter that is still not a-z after folding (CJK, и, п, ...) carries identity of its own:
+  // stripping it would make 全栈-1, 测试-1 and 1 one key, and иван become bah (T14859).
+  const keepsForeignLetter = /(?![a-z])\p{L}/u.test(folded);
+  if (key !== '' && !keepsForeignLetter) return key;
+  // The fallback is the folded string itself (accents, zero-width characters and confusables
+  // already folded), keeping letters of any script and digits but dropping punctuation, so a
+  // look-alike letter still folds when the handle also has a foreign letter (T14859).
+  const kept = folded.replace(/[^\p{L}\p{N}]+/gu, '');
+  if (kept !== '') return kept;
+  return dropHost(name.normalize('NFKC').replace(IGNORABLE, '')).toLowerCase();
+}
+
+/** The UTS #39 confusables table, parsed on first use (T14885). */
+let confusables: Map<string, string> | undefined;
+const confusableCache = new Map<string, string>();
+
+function confusableTable(): Map<string, string> {
+  if (confusables === undefined) {
+    confusables = new Map();
+    for (const line of CONFUSABLES_DATA.split('\n')) {
+      const [from] = line;
+      if (from !== undefined) confusables.set(from, line.slice(from.length));
+    }
+  }
+  return confusables;
+}
+
+/** NFKD, then combining marks removed. */
+function stripMarks(s: string): string {
+  return s.normalize('NFKD').replace(/\p{M}/gu, '');
+}
+
+/** The UTS #39 skeleton of a string: each character mapped to its prototype until it settles. */
+function skeleton(s: string): string {
+  const table = confusableTable();
+  let out = stripMarks(s);
+  for (let i = 0; i < 4; i++) {
+    let next = '';
+    for (const ch of out) next += table.get(ch) ?? ch;
+    next = stripMarks(next);
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * One character folded for the identity key (T14885): lowercased, and a non-ASCII character
+ * replaced by its UTS #39 skeleton, tried as written, uppercased and lowercased (the table is
+ * case-sensitive, so Cyrillic н only reaches h through Н). The first candidate made only of
+ * a-z and 0-9 wins; otherwise the as-written skeleton, lowercased, stands.
+ */
+function foldConfusable(ch: string): string {
+  const code = ch.codePointAt(0) ?? 0;
+  if (code < 0x80) return ch.toLowerCase();
+  const cached = confusableCache.get(ch);
+  if (cached !== undefined) return cached;
+  // Lowercase first (T14885 review): UTS #39 maps Greek Ι U+0399 and Cyrillic І
+  // U+0406 to 'l', while ASCII I lowercases to i. The skeleton of the lowercased
+  // character keeps Ι/І folding to i, as the base did.
+  const candidates = [ch.toLowerCase(), ch, ch.toUpperCase()].map((c) => skeleton(c).toLowerCase());
+  const folded = candidates.find((c) => /^[a-z0-9]+$/.test(c)) ?? candidates[0] ?? ch;
+  confusableCache.set(ch, folded);
+  return folded;
+}
+
+/** Whether `reviewer` is one of `authors`, by session or by agent, compared with {@link identityKey} (T14852). */
+export function reviewerIsAuthor(
+  authors: Pick<ReviewAuthors, 'sessionIds' | 'agentIds'>,
+  reviewer: { sessionId: string | null; agentId: string | null },
+): boolean {
+  const sessions = new Set(authors.sessionIds.map(identityKey));
+  const agents = new Set(authors.agentIds.map(identityKey));
+  if (reviewer.sessionId !== null && sessions.has(identityKey(reviewer.sessionId))) return true;
+  if (reviewer.agentId !== null && reviewer.agentId !== '') {
+    const key = identityKey(reviewer.agentId);
+    if (agents.has(key) || sessions.has(key)) return true;
+  }
+  return false;
 }
 
 /** What {@link recordReviewVerdict} records. */
@@ -500,6 +982,71 @@ export interface ReviewVerdictInput {
   answers?: string;
   /** Record a shadow verdict (T14372): every check still applies; it never counts toward a merge. */
   shadow?: boolean;
+  /** Reject the verdict when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
+}
+
+/**
+ * The reviewer recording a verdict or review record: the caller's own bound CLEO session and the
+ * agent its session registered under (`CLEO_AGENT_ID` only as the fallback for a session with no
+ * handle). Shared by {@link recordReviewVerdict} and `addReviewRecord` (T14925).
+ *
+ * @param projectRoot - Project root.
+ * @param env - The reviewer's environment (session binding, `CLEO_AGENT_ID`).
+ * @returns The reviewer's session id and agent id.
+ * @throws CleoError when the caller has no bound session, `CLEO_AGENT_ID` names another agent
+ *   than the session handle, or no agent identity resolves.
+ */
+export async function resolveReviewer(
+  projectRoot: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ sessionId: string; agentId: string }> {
+  const { ensureAgentSession, resolveBoundSession } = await import('../store/session-store.js');
+  // T14269: an agent in a shared harness session reviews as its own session.
+  const { resolveTerminalKeys } = await import('../sessions/terminal-identity.js');
+  await ensureAgentSession(projectRoot, resolveTerminalKeys({ env }), env);
+  const bound = await resolveBoundSession(projectRoot, env);
+  if (bound === null) {
+    // @sync-invariant none:local-only the reviewer's own session binding is local; nothing is written without it
+    throw new CleoError(
+      ExitCode.SESSION_UNBOUND,
+      'A review verdict is recorded under the reviewer’s own CLEO session, and this caller has none',
+      {
+        fix: 'Start a reviewer session (`cleo session start --scope global --name "review #<pr>"`) and run the verdict with CLEO_SESSION_ID set to it.',
+      },
+    );
+  }
+  // T14852: the reviewer's agent is the handle its bound session registered under; CLEO_AGENT_ID
+  // is only the fallback for a session that carries no handle. A caller sets CLEO_AGENT_ID freely,
+  // so a value that names a different agent than the session handle is refused, never trusted.
+  const envAgent = (env['CLEO_AGENT_ID'] ?? '').trim();
+  const sessionAgent = (bound.session.agentHandle || bound.session.agentIdentifier || '').trim();
+  if (
+    envAgent !== '' &&
+    sessionAgent !== '' &&
+    identityKey(envAgent) !== identityKey(sessionAgent)
+  ) {
+    // @sync-invariant none:input-shape a verdict whose CLEO_AGENT_ID disagrees with the session handle is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `CLEO_AGENT_ID=${envAgent} names a different agent than the bound session ${bound.session.id} (handle ${sessionAgent}); a review verdict is recorded as the session's own agent`,
+      {
+        fix: `Unset CLEO_AGENT_ID, or set it to ${sessionAgent}, and record the verdict again. To review as another agent, use that agent's own CLEO session.`,
+      },
+    );
+  }
+  const reviewerAgent = sessionAgent || envAgent;
+  if (reviewerAgent === '') {
+    // @sync-invariant none:input-shape a verdict from a reviewer with no resolvable agent identity is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The bound session ${bound.session.id} has no agent handle and CLEO_AGENT_ID is unset, so the reviewer has no identity and an independent review cannot be proven`,
+      {
+        fix: 'Record the verdict with CLEO_AGENT_ID=<your agent id>, or from a session started under your agent handle.',
+      },
+    );
+  }
+  return { sessionId: bound.session.id, agentId: reviewerAgent };
 }
 
 /**
@@ -534,22 +1081,7 @@ export async function recordReviewVerdict(
       fix: 'Drop --answers: a shadow verdict is compared with the counted ones, never answers them.',
     });
   }
-  const { ensureAgentSession, resolveBoundSession } = await import('../store/session-store.js');
-  // T14269: an agent in a shared harness session reviews as its own session.
-  const { resolveTerminalKeys } = await import('../sessions/terminal-identity.js');
-  await ensureAgentSession(projectRoot, resolveTerminalKeys({ env }), env);
-  const bound = await resolveBoundSession(projectRoot, env);
-  if (bound === null) {
-    // @sync-invariant none:local-only the reviewer's own session binding is local; nothing is written without it
-    throw new CleoError(
-      ExitCode.SESSION_UNBOUND,
-      'A review verdict is recorded under the reviewer’s own CLEO session, and this caller has none',
-      {
-        fix: 'Start a reviewer session (`cleo session start --scope global --name "review #<pr>"`) and run the verdict with CLEO_SESSION_ID set to it.',
-      },
-    );
-  }
-  const reviewer = { sessionId: bound.session.id, agentId: env['CLEO_AGENT_ID'] || null };
+  const reviewer = await resolveReviewer(projectRoot, env);
 
   const packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
   const criterion = packet.acs.find((a) => a.alias === input.ac);
@@ -584,6 +1116,10 @@ export async function recordReviewVerdict(
     taskIds: [input.taskId],
     actions: CLAIM_AUTHOR_ACTIONS,
   });
+  const createdRows = await accessor.queryAuditLog({
+    taskIds: [input.taskId],
+    actions: ['task_created'],
+  });
   const deps = opts.deps ?? defaultReviewDeps;
   const commitMessages = await deps.prCommitMessages(projectRoot, input.prNumber);
   if (commitMessages === null) {
@@ -594,7 +1130,11 @@ export async function recordReviewVerdict(
       { fix: 'Check `gh auth status` and that the PR number belongs to this repository.' },
     );
   }
-  const authors = reviewAuthors(task, claimRows, commitMessages);
+  // T14850: a task filed with `cleo add` and delivered without `cleo claim` or commit
+  // trailers has only a presumed assignee or filer, insufficient to prove independence.
+  // T15055: a dispatch marker counts only when every PR commit descends from its recorded head.
+  const clearedHeads = await clearedDispatchHeads(projectRoot, input.prNumber, claimRows, deps);
+  const authors = reviewAuthors(task, claimRows, commitMessages, { createdRows }, clearedHeads);
   if (authors.sessionIds.length === 0 && authors.agentIds.length === 0) {
     // @sync-invariant none:input-shape a task with no recorded author is refused before the verdict row is written
     throw new CleoError(
@@ -605,14 +1145,28 @@ export async function recordReviewVerdict(
       // refuses). It must run in the author's session: the reviewer who ran it
       // would become an author and be refused.
       {
-        fix: `The session that delivers ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\`, which records it as the author even while the task is blocked; then record the verdict again from the reviewer's own session. (Commits made with CLEO_SESSION_ID or CLEO_AGENT_ID set carry ${COMMIT_SESSION_TRAILER}/${COMMIT_AGENT_TRAILER} trailers that name their author without a claim.)`,
+        codeName: 'E_AUTHOR_UNPROVEN',
+        fix: `No claim, commit trailer, assignee or filer names an author of ${input.taskId}. The session that delivers it (never the reviewer) runs \`cleo claim ${input.taskId}\` (as \`CLEO_SESSION_ID=<author session id> cleo claim ${input.taskId}\` when that session is not the shell's own; it works while the task is blocked), then record the verdict again from the reviewer's own session. (Commits made with CLEO_SESSION_ID or CLEO_AGENT_ID set carry ${COMMIT_SESSION_TRAILER}/${COMMIT_AGENT_TRAILER} trailers that name their author without a claim, and \`cleo add\` run under a bound session records its filer, which this check falls back to.)`,
       },
     );
   }
-  if (
-    authors.sessionIds.includes(reviewer.sessionId) ||
-    (reviewer.agentId !== null && authors.agentIds.includes(reviewer.agentId))
-  ) {
+  if (authors.fallback !== undefined) {
+    // T14850 B4, fail closed: with no claim and no commit trailer, nobody can tell who
+    // delivered the change. The presumed assignee and filer are only a lower bound, so a
+    // worker who delivered without claiming could be any other reviewer. The verdict is
+    // refused until the delivering session claims the task, which records the real author.
+    // @sync-invariant none:input-shape a verdict on a task whose author is only presumed is refused before the verdict row is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `${input.taskId} has no proven author: no claim and no Cleo-Session/Cleo-Agent commit trailer names who delivered it, only its presumed ${authors.fallback === 'assignee' ? 'assignee and filer' : 'filer'}, so an independent review cannot be proven`,
+      {
+        codeName: 'E_AUTHOR_UNPROVEN',
+        fix: `The session that delivered ${input.taskId} (never the reviewer) runs \`cleo claim ${input.taskId}\` (as \`CLEO_SESSION_ID=<author session id> cleo claim ${input.taskId}\` when that session is not the shell's own; it works while the task is blocked), then record the verdict again from the reviewer's own session.`,
+      },
+    );
+  }
+
+  if (reviewerIsAuthor(authors, reviewer)) {
     // @sync-invariant none:input-shape a reviewer who is an author is refused before the verdict row is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
@@ -627,11 +1181,19 @@ export async function recordReviewVerdict(
   // the session the dispatch created, this head and the dispatch's mode. A
   // `reviewer-*` id or a dispatched session alone proves nothing.
   const dispatches = await reviewDispatchesFor(projectRoot, input.taskId, input.prNumber);
+  // Reserve the generated dispatch ids, including when the dispatch row is missing.
+  // An ordinary name like reviewer-design says nothing about how the agent started.
   const workerClaimed =
     input.shadow === true ||
-    (reviewer.agentId?.startsWith(REVIEWER_AGENT_PREFIX) ?? false) ||
-    dispatches.some((d) => d.reviewerSessionId === reviewer.sessionId);
-  if (workerClaimed) {
+    /^reviewer-(?:shadow|counted)-pr[0-9]+-[a-f0-9]{7}$/i.test(reviewer.agentId) ||
+    dispatches.some(
+      (d) =>
+        d.reviewerSessionId === reviewer.sessionId ||
+        identityKey(d.reviewerAgentId) === identityKey(reviewer.agentId),
+    );
+  if (!workerClaimed) {
+    await assertIndependentReviewer(projectRoot, input, reviewer.agentId, authors);
+  } else {
     const bound = dispatches.find(
       (d) =>
         d.reviewerAgentId === reviewer.agentId &&
@@ -644,7 +1206,7 @@ export async function recordReviewVerdict(
         ExitCode.VALIDATION_ERROR,
         `No dispatch of ${input.taskId} on PR #${input.prNumber} at head ${packet.headSha.slice(0, 7)} names agent ${reviewer.agentId ?? '(none)'} with session ${reviewer.sessionId}`,
         {
-          fix: 'A reviewer worker records only under the CLEO_SESSION_ID and CLEO_AGENT_ID its `cleo review dispatch` brief names, on that head; the lead records without --shadow under its own identity.',
+          fix: `A reviewer worker records only under the CLEO_SESSION_ID and CLEO_AGENT_ID its \`cleo review dispatch\` brief names, on that head; a reviewer named with \`cleo review request ${input.prNumber} --task ${input.taskId} --reviewer <agent>\` records counted verdicts under its own session; the lead records without --shadow under its own identity.`,
         },
       );
     }
@@ -671,9 +1233,16 @@ export async function recordReviewVerdict(
   }
 
   if (input.answers !== undefined) {
-    const answered = (await reviewVerdictsFor(projectRoot, input.taskId, input.prNumber)).find(
-      (v) => v.id === input.answers,
-    );
+    // T14908: an unmet carried to this head (the net diff is unchanged) is answered on this head.
+    const answered = (
+      await reviewVerdictsCarriedTo(
+        projectRoot,
+        input.taskId,
+        input.prNumber,
+        packet.headSha,
+        opts.deps ?? defaultReviewDeps,
+      )
+    ).find((v) => v.id === input.answers);
     if (
       input.verdict !== 'met' ||
       answered === undefined ||
@@ -692,6 +1261,35 @@ export async function recordReviewVerdict(
     }
   }
   const acRow = (await accessor.getAcRows(input.taskId)).find((r) => `AC${r.ordinal}` === input.ac);
+  // T14865: recording the same verdict again is idempotent. When this reviewer's latest
+  // verdict on this criterion and head already says the same thing about the same packet
+  // and criterion text, that verdict is returned and no row is added. A different outcome,
+  // head, packet, criterion text or --answers still records a new verdict that supersedes.
+  const repeat = await repeatedVerdict(projectRoot, input, {
+    headSha: packet.headSha,
+    packetSha256: packet.packetSha256,
+    acTextSha256: acRow ? acTextSha256(acRow.text) : undefined,
+    reviewer,
+  });
+  if (repeat !== undefined) {
+    if (input.expectedEpoch !== undefined) {
+      // @sync-side-effect task.claim.stale-epoch the no-op write proves the expected generation before an idempotent return
+      await accessor.updateTaskFields(
+        input.taskId,
+        {},
+        {
+          claim: {
+            sessionId: null,
+            mode: 'force',
+            now: new Date().toISOString(),
+            expectedEpoch: input.expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+    }
+    return repeat;
+  }
   const verdict: ReviewVerdict = {
     id: randomUUID(),
     taskId: input.taskId,
@@ -709,15 +1307,130 @@ export async function recordReviewVerdict(
     ...(input.shadow === true ? { shadow: true as const } : {}),
     createdAt: new Date().toISOString(),
   };
-  await accessor.appendLog({
+  const entry = {
     action: input.shadow === true ? REVIEW_SHADOW_VERDICT_ACTION : REVIEW_VERDICT_ACTION,
     taskId: input.taskId,
     actor: reviewer.agentId ?? reviewer.sessionId,
     sessionId: reviewer.sessionId,
     timestamp: verdict.createdAt,
     details: verdict,
-  });
+  };
+  const expectedEpoch = input.expectedEpoch;
+  const { hasTaskV1LedgerEffect } = await import('../store/task-operation-results.js');
+  if (expectedEpoch === undefined && !hasTaskV1LedgerEffect()) {
+    await accessor.appendLog(entry);
+  } else {
+    await accessor.transaction(async (tx) => {
+      // @sync-side-effect task.claim.stale-epoch the verdict and its generation check commit atomically
+      await tx.updateTaskFields(
+        input.taskId,
+        {},
+        {
+          claim: {
+            sessionId: null,
+            mode: 'force',
+            now: new Date().toISOString(),
+            expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+      await tx.appendLog(entry);
+    });
+  }
   return verdict;
+}
+
+/**
+ * A named review still needs a current, bound non-author request (T15055).
+ * With no request, an independent reviewer can use its own session directly.
+ */
+async function assertIndependentReviewer(
+  projectRoot: string,
+  input: Pick<ReviewVerdictInput, 'taskId' | 'prNumber'>,
+  agentId: string,
+  authors: ReviewAuthors,
+): Promise<void> {
+  const { reviewRequestRowsFor, reviewerKey } = await import('./review-request.js');
+  const key = reviewerKey(agentId);
+  const rows = (await reviewRequestRowsFor(projectRoot, [input.taskId], input.prNumber)).filter(
+    (r) => reviewerKey(r.reviewer) === key,
+  );
+  // Only the newest row counts: a withdrawal ends the vouch, and a later PR-body name (which
+  // carries no requester) never revives an older CLI request.
+  const newest = rows.at(-1);
+  const vouched =
+    newest !== undefined &&
+    newest.kind === 'request' &&
+    newest.source === 'cli' &&
+    typeof newest.requesterSessionId === 'string' &&
+    newest.requesterSessionId !== '' &&
+    !reviewerIsAuthor(authors, {
+      sessionId: newest.requesterSessionId,
+      agentId: newest.requesterAgentId ?? null,
+    });
+  if (newest && !vouched) {
+    // @sync-invariant none:input-shape an unsigned or withdrawn request cannot vouch for a named reviewer
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `No current independent review request names ${agentId} for ${input.taskId} on PR #${input.prNumber}`,
+      {
+        fix: `A non-author can request this review with \`cleo review request ${input.prNumber} --task ${input.taskId} --reviewer <agent>\` under their own session.`,
+      },
+    );
+  }
+  const { getSession } = await import('../store/session-store.js');
+  for (const sessionId of authors.sessionIds) {
+    const s = await getSession(sessionId, projectRoot).catch(() => null);
+    const handle = s?.agentHandle || s?.agentIdentifier || '';
+    if (handle !== '' && identityKey(handle) === identityKey(agentId)) {
+      // @sync-invariant none:input-shape a reviewer whose agent ran an author session cannot record a verdict
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `The reviewer ${agentId} ran a session that authored ${input.taskId}. A verdict must come from someone else.`,
+        {
+          fix: 'Hand the packet to a reviewer agent that never claimed or committed to the task, under its own CLEO session and agent id.',
+        },
+      );
+    }
+  }
+}
+
+/**
+ * This reviewer's latest verdict on the same criterion and head when it repeats the one
+ * being recorded (T14865): same outcome, packet, criterion text, --answers and kind
+ * (shadow or counted). Reviewer identity is the same session and the same agent id.
+ */
+async function repeatedVerdict(
+  projectRoot: string,
+  input: ReviewVerdictInput,
+  bound: {
+    headSha: string;
+    packetSha256: string;
+    acTextSha256: string | undefined;
+    reviewer: { sessionId: string; agentId: string | null };
+  },
+): Promise<ReviewVerdict | undefined> {
+  const prior = (
+    input.shadow === true
+      ? await shadowVerdictsFor(projectRoot, input.taskId, input.prNumber)
+      : await reviewVerdictsFor(projectRoot, input.taskId, input.prNumber)
+  ).filter(
+    (v) =>
+      v.ac === input.ac &&
+      v.headSha === bound.headSha &&
+      v.reviewer.sessionId === bound.reviewer.sessionId &&
+      (v.reviewer.agentId ?? null) === bound.reviewer.agentId,
+  );
+  const latest = prior.at(-1);
+  if (latest === undefined) return undefined;
+  const same =
+    latest.verdict === input.verdict &&
+    latest.packetSha256 === bound.packetSha256 &&
+    latest.acTextSha256 === bound.acTextSha256 &&
+    (latest.answers ?? undefined) === (input.answers ?? undefined) &&
+    (latest.shadow === true) === (input.shadow === true);
+  return same ? latest : undefined;
 }
 
 function isVerdict(v: unknown): v is ReviewVerdict {
@@ -767,6 +1480,38 @@ export async function shadowVerdictsFor(
   return verdictRows(projectRoot, taskId, prNumber, REVIEW_SHADOW_VERDICT_ACTION);
 }
 
+/**
+ * The verdicts recorded for one task on one PR as they read on {@link headSha} (T14908): a verdict
+ * recorded on an older head whose net diff equals this head's (a push that only merged main in) reads
+ * as on this head, with `carriedFrom` set, and the carry is audited. The stored rows are not changed.
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - The task.
+ * @param prNumber - The PR.
+ * @param headSha - The PR head being judged.
+ * @param deps - GitHub and git access.
+ * @param opts - `record: false` carries without the audit row (a dry run).
+ * @task T14908
+ */
+export async function reviewVerdictsCarriedTo(
+  projectRoot: string,
+  taskId: string,
+  prNumber: number,
+  headSha: string,
+  deps: ReviewDeps = defaultReviewDeps,
+  opts: { record?: boolean } = {},
+): Promise<ReviewVerdict[]> {
+  return carryVerdictsForward(
+    projectRoot,
+    prNumber,
+    taskId,
+    await reviewVerdictsFor(projectRoot, taskId, prNumber),
+    headSha,
+    deps,
+    opts,
+  );
+}
+
 async function verdictRows(
   projectRoot: string,
   taskId: string,
@@ -774,9 +1519,12 @@ async function verdictRows(
   action: string,
 ): Promise<ReviewVerdict[]> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
+  // Every row: the default page (100) could drop an older verdict on this PR behind newer verdicts
+  // on other PRs, and a dropped unmet would release the review (T14908).
   const rows = await (await getTaskAccessor(projectRoot)).queryAuditLog({
     taskIds: [taskId],
     actions: [action],
+    limit: Number.MAX_SAFE_INTEGER,
   });
   const byId = new Map<string, ReviewVerdict>();
   for (const row of rows) {
@@ -820,16 +1568,37 @@ export function judgeReviewVerdicts(
 ): ReviewJudgement {
   const short = (sha: string): string => sha.slice(0, 7);
   const byAuthor = (v: ReviewVerdict): boolean =>
-    v.authors.sessionIds.includes(v.reviewer.sessionId) ||
-    (v.reviewer.agentId !== null && v.authors.agentIds.includes(v.reviewer.agentId));
+    reviewerIsAuthor(v.authors, v.reviewer) || v.authors.fallback !== undefined;
   const met: string[] = [];
   const gaps: ReviewGap[] = [];
+  // T14908: every verdict that reads on this head from an older one shows where it came from.
+  const carried = carriesOn(verdicts, acs, headSha);
   for (const ac of acs) {
     const mine = verdicts.filter((v) => v.ac === ac);
     const head = mine
       .filter((v) => v.headSha === headSha)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const onHead = head.at(-1);
+    // T14825: a later met from the SAME reviewer supersedes their own earlier unmet; another
+    // reviewer's met still has to answer it by id, so shopping for a friendlier reviewer fails.
+    // Why agent id counts as well as session: the session id is bound by CLEO, but a reviewer who
+    // comes back in a new session has a new one, and the agent id is the only identity that carries
+    // across sessions. Requiring both would make that reviewer answer their own unmet by id again.
+    // Both ids are compared as identityKey folds, so an accent, a zero-width character or a
+    // look-alike letter does not make one reviewer two (T14859). A null id never matches, so
+    // two verdicts that both lack a session or agent, or whose id folds to nothing (' ', a
+    // zero-width space), are not one reviewer. The agent id a
+    // verdict records is the bound session's handle (T14852), not a caller-set value.
+    const sameKey = (x: string | null, y: string | null): boolean =>
+      x !== null &&
+      y !== null &&
+      x !== '' &&
+      y !== '' &&
+      identityKey(x) !== '' &&
+      identityKey(x) === identityKey(y);
+    const sameReviewer = (a: ReviewVerdict, b: ReviewVerdict): boolean =>
+      sameKey(a.reviewer.sessionId, b.reviewer.sessionId) ||
+      sameKey(a.reviewer.agentId, b.reviewer.agentId);
     const unanswered =
       onHead?.verdict === 'met' && !byAuthor(onHead)
         ? head.find(
@@ -840,8 +1609,8 @@ export function judgeReviewVerdicts(
                 (m) =>
                   m.verdict === 'met' &&
                   !byAuthor(m) &&
-                  m.answers === u.id &&
-                  m.createdAt >= u.createdAt,
+                  m.createdAt >= u.createdAt &&
+                  (m.answers === u.id || sameReviewer(m, u)),
               ),
           )
         : undefined;
@@ -889,14 +1658,14 @@ export function judgeReviewVerdicts(
       );
     }
   }
-  return { headSha, met, gaps };
+  return { headSha, met, gaps, ...(carried.length > 0 ? { carried } : {}) };
 }
 
 /**
  * Each criterion's latest shadow verdict on a head next to the lead's latest
  * counted one (T14372), so the lead can see whether a reviewer worker decides
  * as it does before routine PRs are handed over. A counted verdict from a
- * worker (a dispatched session or a `reviewer-*` agent id) is never the lead's,
+ * dispatched session is never the lead's,
  * so a worker is never compared with itself.
  *
  * @param verdicts - Counted verdicts ({@link reviewVerdictsFor}).
@@ -913,7 +1682,7 @@ export function compareShadowVerdicts(
   headSha: string,
   workerSessions: ReadonlySet<string> = new Set(),
 ): ReviewShadowComparison[] {
-  const leads = verdicts.filter((v) => !isWorkerVerdict(v, workerSessions));
+  const leads = verdicts.filter((v) => !workerSessions.has(v.reviewer.sessionId));
   const latest = (rows: readonly ReviewVerdict[], ac: string): 'met' | 'unmet' | null =>
     rows
       .filter((v) => v.ac === ac && v.headSha === headSha)
@@ -932,8 +1701,15 @@ export interface PrReviewCheck extends ReviewJudgement {
   taskId: string;
   /** Each `unmet` on the head a later `met` answered, and by whom (T14137). */
   answered: ReviewAnswer[];
+  /** The task's other criteria, which this PR does not claim (T14830): listed, never required here. */
+  notClaimed: string[];
   /** Shadow verdicts next to counted ones, when any shadow verdict is on the head (T14372). */
   shadow?: ReviewShadowComparison[];
+  /**
+   * The task's durable review records for this PR or the whole task (`cleo review add`, T14925),
+   * with `onHead` true when the record judged the PR's current head. Listed, never counted.
+   */
+  records?: Array<ReviewRecord & { onHead: boolean }>;
 }
 
 /**
@@ -968,14 +1744,22 @@ export function reviewAnswers(verdicts: readonly ReviewVerdict[], headSha: strin
  * @param projectRoot - Project root.
  * @param prNumber - The PR.
  * @param taskIds - The tasks the PR delivers.
- * @param opts - Narrow to these criteria (default: all of each task's), and GitHub access.
+ * @param opts - Narrow to these criteria (default: all of each task's), GitHub access, and
+ *   `claimedFromBody`: narrow to the criteria the PR body's `Closes:`/`Refs:` line names for the task
+ *   (T14830; no criteria on the line, or no readable body, requires them all).
  * @throws CleoError when the PR head cannot be read.
  */
 export async function checkPrReviews(
   projectRoot: string,
   prNumber: number,
   taskIds: readonly string[],
-  opts: { acs?: readonly string[]; deps?: ReviewDeps } = {},
+  opts: {
+    acs?: readonly string[];
+    claimedFromBody?: boolean;
+    deps?: ReviewDeps;
+    /** `false`: a carried verdict is read without writing its audit row (a dry run, T14908). */
+    record?: boolean;
+  } = {},
 ): Promise<PrReviewCheck[]> {
   const deps = opts.deps ?? defaultReviewDeps;
   const headSha = await deps.prHead(projectRoot, prNumber);
@@ -988,19 +1772,62 @@ export async function checkPrReviews(
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(projectRoot);
   const checks: PrReviewCheck[] = [];
+  // T14830: a partial PR (one of several that deliver a task) is judged on the criteria it claims.
+  let claimed: ReadonlyMap<string, readonly string[]> | undefined;
+  if (opts.acs === undefined && opts.claimedFromBody === true && deps.prBody) {
+    const body = await deps.prBody(projectRoot, prNumber);
+    if (body !== null) {
+      const { parseMergeDirectives } = await import('./merge-close.js');
+      const { directives, errors } = parseMergeDirectives(body);
+      if (errors.length === 0)
+        claimed = new Map(directives.filter((d) => d.acs.length > 0).map((d) => [d.taskId, d.acs]));
+    }
+  }
   for (const taskId of taskIds) {
     const all = [...(await accessor.getAcRows(taskId))]
       .sort((a, b) => a.ordinal - b.ordinal)
       .map((r) => `AC${r.ordinal}`);
-    const acs = opts.acs === undefined ? all : all.filter((a) => opts.acs?.includes(a));
-    const verdicts = await reviewVerdictsFor(projectRoot, taskId, prNumber);
+    const named = opts.acs ?? claimed?.get(taskId.toUpperCase());
+    // T14830 review: a named criterion the task does not have (AC9, AC0) is not a
+    // claim anyone can review, so the check requires every criterion instead.
+    const unknown = named?.some((a) => !all.includes(a));
+    const narrowTo = unknown ? undefined : named;
+    const acs = narrowTo === undefined ? all : all.filter((a) => narrowTo.includes(a));
+    const verdicts = await reviewVerdictsCarriedTo(projectRoot, taskId, prNumber, headSha, deps, {
+      ...(opts.record !== undefined ? { record: opts.record } : {}),
+    });
     const shadow = (await shadowVerdictsFor(projectRoot, taskId, prNumber)).filter(
       (v) => v.headSha === headSha,
     );
+    const judged = judgeReviewVerdicts(
+      verdicts,
+      acs,
+      headSha,
+      await currentAcTexts(projectRoot, taskId),
+    );
+    // T14830 review: nothing required means nothing was reviewed, so it is never ready.
+    if (acs.length === 0) {
+      judged.gaps.push({
+        ac: '*',
+        kind: 'missing',
+        reason:
+          taskId +
+          ' has no criterion to review on head ' +
+          headSha.slice(0, 7) +
+          '; an empty required set is never ready',
+      });
+    }
+    // T14925: durable review records are listed next to the verdicts, never counted.
+    const { reviewRecordsFor } = await import('./review-record.js');
+    const records = (await reviewRecordsFor(projectRoot, taskId, prNumber)).map((r) => ({
+      ...r,
+      onHead: headSha.startsWith(r.headSha),
+    }));
     checks.push({
       taskId,
-      ...judgeReviewVerdicts(verdicts, acs, headSha, await currentAcTexts(projectRoot, taskId)),
+      ...judged,
       answered: reviewAnswers(verdicts, headSha).filter((a) => acs.includes(a.ac)),
+      notClaimed: all.filter((a) => !acs.includes(a)),
       ...(shadow.length > 0
         ? {
             shadow: compareShadowVerdicts(
@@ -1016,6 +1843,7 @@ export async function checkPrReviews(
             ),
           }
         : {}),
+      ...(records.length > 0 ? { records } : {}),
     });
   }
   return checks;

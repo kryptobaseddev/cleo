@@ -46,7 +46,7 @@ import {
   derivedStatusIn,
   derivedStatusSql,
 } from './sqlite-data-accessor.js';
-import { claimClockNow } from './task-claim.js';
+import { claimClockNow, DERIVED_STATUS_SQL, LIVE_CLAIM_SQL } from './task-claim.js';
 import { assertTaskVersion, nextTaskVersion } from './task-version.js';
 import type { TaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
@@ -490,6 +490,60 @@ export async function getRelations(
 
 // === GRAPH OPERATIONS ===
 
+/**
+ * Read recent reports below declared roots, excluding the roots themselves.
+ * Include ties at checkpoint precision and undated rows. UNION terminates cycles.
+ * @task T15798
+ */
+export function recentDescendantReports(
+  projectRoot: string,
+  roots: readonly string[],
+  since: string | null,
+  limit: number,
+) {
+  return getNativeDb(projectRoot)
+    ?.prepare(
+      `WITH RECURSIVE roots(id) AS (SELECT value FROM json_each(?)),
+       tree(id) AS (
+         SELECT id FROM tasks_tasks WHERE id IN (SELECT id FROM roots)
+         UNION
+         SELECT t.id FROM tasks_tasks t JOIN tree ON t.parent_id = tree.id WHERE t.archived_at IS NULL
+       )
+       SELECT id, parent_id, status, updated_at, notes_json FROM tasks_tasks
+       WHERE id IN (SELECT id FROM tree) AND id NOT IN (SELECT id FROM roots)
+         AND (? IS NULL OR datetime(updated_at) IS NULL OR datetime(updated_at) >= datetime(?))
+       ORDER BY julianday(updated_at) DESC, id LIMIT ?`,
+    )
+    .all(JSON.stringify(roots), since, since, limit);
+}
+
+/**
+ * Read a checkpoint target's status and version under the same snapshot as
+ * its claim and containment checks. UNION stops on cycles. Both parent chains
+ * must terminate and neither task may appear in the other's ancestry.
+ * @task T15526
+ */
+export function getIndependentUnclaimedTask(
+  projectRoot: string,
+  continuation: string,
+  target: string,
+) {
+  const now = claimClockNow();
+  return getNativeDb(projectRoot)
+    ?.prepare(
+      `WITH RECURSIVE lineage(origin,id,parent_id) AS (
+      SELECT id,id,parent_id FROM tasks_tasks WHERE id IN (?,?)
+      UNION
+      SELECT l.origin,p.id,p.parent_id FROM lineage l JOIN tasks_tasks p ON p.id=l.parent_id
+    )
+    SELECT ${DERIVED_STATUS_SQL} AS status,updated_at FROM tasks_tasks
+    WHERE id=? AND NOT ${LIVE_CLAIM_SQL}
+      AND (SELECT COUNT(*) FROM lineage WHERE parent_id IS NULL)=2
+      AND NOT EXISTS (SELECT 1 FROM lineage WHERE parent_id IN (?,?))`,
+    )
+    .get(continuation, target, now, target, now, continuation, target);
+}
+
 /** Get the dependency chain (blockers) for a task using recursive CTE. */
 export async function getBlockerChain(taskId: string, cwd?: string): Promise<string[]> {
   return inTaskStoreScope(cwd, async (cwd) => {
@@ -547,6 +601,37 @@ export async function getSubtree(rootId: string, cwd?: string): Promise<Task[]> 
   `)
       .all(rootId) as TaskRow[];
     return rows.map(rowToTask);
+  });
+}
+
+/**
+ * The ids and types of a task and every descendant, without loading the tasks
+ * (T14930): the subtree CTE of {@link getSubtree}, reading only two columns.
+ *
+ * @param rootId - The subtree root.
+ * @param cwd - The project root.
+ * @returns One row per subtree task; empty when the root does not exist.
+ * @task T14930
+ */
+export async function getSubtreeIdTypes(
+  rootId: string,
+  cwd?: string,
+): Promise<Array<{ id: string; type: string | null }>> {
+  return inTaskStoreScope(cwd, async (cwd) => {
+    await getDb(cwd);
+    const nativeDb = getNativeDb(cwd);
+    if (!nativeDb) return [];
+    // T12307: UNION, not UNION ALL, so a cyclic parent edge terminates.
+    return nativeDb
+      .prepare(
+        `WITH RECURSIVE subtree(id) AS (
+          SELECT id FROM tasks_tasks WHERE id = ?
+          UNION
+          SELECT t.id FROM tasks_tasks t JOIN subtree s ON t.parent_id = s.id
+        )
+        SELECT s.id AS id, t.type AS type FROM subtree s JOIN tasks_tasks t ON t.id = s.id`,
+      )
+      .all(rootId) as Array<{ id: string; type: string | null }>;
   });
 }
 

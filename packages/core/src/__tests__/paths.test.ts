@@ -376,12 +376,17 @@ describe('path helper functions', () => {
   });
 
   it('getGlobalConfigPath returns correct path', () => {
-    const origHome = process.env['CLEO_HOME'];
-    delete process.env['CLEO_HOME'];
-    const expectedBase = envPaths('cleo', { suffix: '' }).data;
-    expect(getGlobalConfigPath()).toBe(join(expectedBase, 'config.json'));
-    if (origHome !== undefined) process.env['CLEO_HOME'] = origHome;
-    else delete process.env['CLEO_HOME'];
+    const origConfigHome = process.env['CLEO_CONFIG_HOME'];
+    try {
+      delete process.env['CLEO_CONFIG_HOME'];
+      const expectedBase = envPaths('cleo', { suffix: '' }).config;
+      expect(getGlobalConfigPath()).toBe(join(expectedBase, 'config.json'));
+      process.env['CLEO_CONFIG_HOME'] = join(expectedBase, 'override');
+      expect(getGlobalConfigPath()).toBe(join(expectedBase, 'override', 'config.json'));
+    } finally {
+      if (origConfigHome !== undefined) process.env['CLEO_CONFIG_HOME'] = origConfigHome;
+      else delete process.env['CLEO_CONFIG_HOME'];
+    }
   });
 });
 

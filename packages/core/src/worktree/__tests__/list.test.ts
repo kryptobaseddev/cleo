@@ -172,6 +172,26 @@ describe('taskIdFromBranch', () => {
     expect(taskIdFromBranch('chore/T1-y')).toBe('T1');
   });
 
+  it.each([
+    ['docs/T14969-verb-matrix-cut', 'T14969'],
+    ['fix/T13098-x', 'T13098'],
+    ['chore/T1-y', 'T1'],
+    ['feat/T9804-some-slug', 'T9804'],
+    ['task/T14995', 'T14995'],
+    ['T14969-no-prefix', 'T14969'],
+    ['keaton/wip-T42_cleanup', 'T42'],
+    ['docs/T7-then-T8', 'T7'],
+  ])('T14995: the first word-bounded task id under any prefix: %s -> %s', (branch, expected) => {
+    expect(taskIdFromBranch(branch)).toBe(expected);
+  });
+
+  it('T14995: no id, or an id glued to other letters or digits, is no task', () => {
+    expect(taskIdFromBranch('docs/verb-matrix-cut')).toBeNull();
+    expect(taskIdFromBranch('fix/T12x')).toBeNull();
+    expect(taskIdFromBranch('feat/AT12-x')).toBeNull();
+    expect(taskIdFromBranch('chore/release-T')).toBeNull();
+  });
+
   it('returns null for non-task branches', () => {
     expect(taskIdFromBranch('main')).toBeNull();
     expect(taskIdFromBranch('feat/foo')).toBeNull();

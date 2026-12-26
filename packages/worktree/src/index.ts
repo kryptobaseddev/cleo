@@ -57,12 +57,19 @@ export {
 } from './git.js';
 // NAPI bindings (sync, direct to Rust). The raw destroy is not exported:
 // every disposal goes through `disposeWorktree` (T13924, arch gate 41).
+export type { ProcessBsdInfoNapi, WorktreeNapiStatus } from './napi-binding.js';
 export {
+  createTestFallbackNativeModule,
   integrateWorktree,
+  missingWorktreeNapiBindings,
   provisionWorktree,
   provisionWorktree as napiProvisionWorktree,
   pruneWorktrees as napiPruneWorktrees,
+  REQUIRED_WORKTREE_NAPI_BINDINGS,
+  readProcessBsdInfo,
   removeDir as napiRemoveDir,
+  WORKTREE_NAPI_REBUILD_COMMAND,
+  worktreeNapiStatus,
 } from './napi-binding.js';
 export type { PartialWorktreeSignals, RecoveryResult } from './recovery.js';
 export { detectPartialWorktree, recoverPartialWorktree } from './recovery.js';
@@ -106,6 +113,8 @@ export {
   newCompareBudget,
   /** Read a checkout's `temp/cleo-worker-report.txt` under the disposal proof's rule (T14694). */
   readWorkerReport,
+  /** Read several checkouts' disposal-proof git answers concurrently for a listing's dry runs (T15084). */
+  readWorktreeProofReads,
   type UnprovenContentOptions,
   unpreservedCommits,
   unprovenContent,

@@ -97,10 +97,11 @@ import {
   markTxns,
   reopenRefusedSchema,
   type StagedTxn,
-  stagedTxns,
+  stagedWindows,
 } from '../inbox.js';
+import { inheritRetiredTxns } from '../inherit.js';
 import { applyOp, checkSchemaVersion } from '../merge/engine.js';
-import { mergeSpecFor } from '../merge/rules.js';
+import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
 import {
   type FieldState,
   type MergeConflict,
@@ -116,7 +117,7 @@ import { hasTable } from '../schema.js';
 import { canonicalJson } from '../sealer-values.js';
 import {
   capturePosition,
-  type LocalTxn,
+  isJournalVia,
   markSequenced,
   ownEchoFastPath,
   readRowUndo,
@@ -166,6 +167,17 @@ export interface ApplyStagedOptions {
   readonly pageMs?: number;
   /** The undo budget in bytes; defaults to 256 MiB (`UNDO_BUDGET_BYTES`). */
   readonly undoBudgetBytes?: number;
+  /**
+   * Start no new page once this many ms have passed (T15192): what is left
+   * stays staged for the next apply, counted in {@link ApplyReport.deferred}.
+   * Every pass still applies at least one page. Unbounded by default.
+   */
+  readonly budgetMs?: number;
+  /**
+   * Leaves the write lock free for `ms` between two frames (T15192); defaults
+   * to blocking this thread. A test seam.
+   */
+  readonly writerTurn?: (ms: number) => void;
   /**
    * Secret values the receiver unsealed and re-encrypted under its own machine
    * key BEFORE the frame (§2.7, H1; T13467), keyed by {@link openedSecretKey}.
@@ -242,6 +254,8 @@ export interface ApplyReport {
   readonly undoBudget: UndoBudget | null;
   /** Why nothing was applied (PAC-15 apply preconditions), when so. */
   readonly blocked?: string;
+  /** Staged transactions left for the next apply once {@link ApplyStagedOptions.budgetMs} ran out (T15192). */
+  readonly deferred: number;
 }
 
 /** An op's decision inside its transaction. */
@@ -338,6 +352,35 @@ function ownEcho(op: LedgerOp, st: StagedTxn, localReplica: string): LedgerOp {
     Object.entries(op.a).filter(([, v]) => !(typeof v === 'object' && v !== null && '$inc' in v)),
   );
   return { ...op, a };
+}
+
+/**
+ * A journal-only U (a repair diff or rebind reconcile, §4.4) with no
+ * before-image that carries part of a merge group, completed from the
+ * receiver's own row (T15089). Before T15089 a rebind reconcile sealed a row
+ * it re-inserted over live meta as such a U from the insert image, which
+ * omits NULL columns, so a group member could be missing; every receiver, its
+ * own echo included, refused it as malformed. A missing member is the
+ * receiver's value, left as it stands: nothing is lost on any replica. Every
+ * other op passes unchanged, so a malformed write is still refused.
+ */
+function journalGroups(
+  op: LedgerOp,
+  st: StagedTxn,
+  before: RowState,
+  columns: readonly string[],
+): LedgerOp {
+  if (op.o !== 'U' || !op.a || op.b !== undefined || !isJournalVia(st.txn.via)) return op;
+  let a: Record<string, NonNullable<LedgerOp['a']>[string]> | null = null;
+  for (const g of mergeGroupsOf(op.t, columns)) {
+    if (!g.some((c) => c in (op.a ?? {}))) continue;
+    for (const c of g) {
+      if (c in (a ?? op.a)) continue;
+      a ??= { ...op.a };
+      a[c] = before.fields[c]?.value ?? null;
+    }
+  }
+  return a === null ? op : { ...op, a };
 }
 
 /** Why this slice cannot apply `op` yet, or null. */
@@ -573,10 +616,14 @@ function planTxn(
       spec = mergeSpecFor(op.t, def.columns);
       specs.set(op.t, spec);
     }
-    const out = applyOp(before, ownEcho(op, st, localReplica), {
-      table: spec,
-      actorOp: st.txn.actor?.op ?? null,
-    });
+    const out = applyOp(
+      before,
+      journalGroups(ownEcho(op, st, localReplica), st, before, def.columns),
+      {
+        table: spec,
+        actorOp: st.txn.actor?.op ?? null,
+      },
+    );
     if (out.status === 'refused-schema') {
       const reason = out.malformed?.length
         ? `${op.t}/${op.u}: malformed column(s) ${out.malformed.join(', ')}`
@@ -652,10 +699,24 @@ function effect(
       });
       break;
     }
-    case 'update':
-      api.writeFields(op.t, op.u, localValues(out.next, out.written, d.refKeys));
+    case 'update': {
+      // A journal-only transaction (T15089) journals a row as it stands, so a
+      // column it writes with the value the row already holds is not written
+      // again: an UPDATE fires the table's guards even when nothing changes,
+      // and a write-once table refuses it. Its field HLC still moves with the
+      // row meta below.
+      const changed = !isJournalVia(st.txn.via)
+        ? out.written
+        : out.written.filter(
+            (c) =>
+              before.fields[c] === undefined ||
+              canonicalJson(before.fields[c].value) !==
+                canonicalJson(out.next.fields[c]?.value ?? null),
+          );
+      api.writeFields(op.t, op.u, localValues(out.next, changed, d.refKeys));
       api.setMergedRowMeta(op.t, op.u, { ...meta, fieldHlc: liveHlcs(), tombstone: null });
       break;
+    }
     case 'delete':
     case 'tombstone': {
       if (out.effect === 'delete') api.deleteRow(op.t, op.u);
@@ -996,10 +1057,14 @@ function applyOne(
   const { out, renameLocal } = yieldDocSlug(
     c.db,
     op,
-    applyOp(before, c.replay ? op : ownEcho(op, c.st, c.replica), {
-      table: mergeSpecFor(op.t, def.columns),
-      actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
-    }),
+    applyOp(
+      before,
+      c.replay ? op : journalGroups(ownEcho(op, c.st, c.replica), c.st, before, def.columns),
+      {
+        table: mergeSpecFor(op.t, def.columns),
+        actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
+      },
+    ),
   );
   const live =
     out.effect === 'delete'
@@ -1310,17 +1375,15 @@ function footprintOf(
  */
 function echoInPlace(
   db: DatabaseSync,
-  st: StagedTxn,
-  defs: (table: string) => CaptureTableDef | null,
-  local: LocalTxn,
-  unsequenced: readonly UnsequencedTxn[],
+  fp: ReadonlyMap<string, TouchedRow>,
+  local: UnsequencedTxn,
+  position: number,
+  latest: ReadonlyMap<string, number>,
 ): boolean {
-  // A held op sits rewound: only a rebase can apply it and restore what it kept.
   if (txnHasHold(db, local.txn)) return false;
-  const fp = footprintOf(db, st.txn.ops, defs);
   if (!ownEchoFastPath(db, local, [...fp.values()])) return false;
-  const later = unsequenced.slice(unsequenced.findIndex((l) => l.txn === local.txn) + 1);
-  return later.every((l) => ![...footprintOf(db, l.ops, defs).keys()].some((k) => fp.has(k)));
+  for (const key of fp.keys()) if ((latest.get(key) ?? -1) > position) return false;
+  return true;
 }
 
 /**
@@ -1333,15 +1396,16 @@ function echoInPlace(
 function scopeRewind(
   db: DatabaseSync,
   locals: readonly UnsequencedTxn[],
-  defs: (table: string) => CaptureTableDef | null,
+  footprints: ReadonlyMap<string, readonly string[]>,
   reach: Set<string>,
   scope: Set<string>,
 ): UnsequencedTxn[] | null {
+  if (!reach.size && !scope.size) return null;
   for (let grown = true; grown; ) {
     grown = false;
     for (const l of locals) {
       if (scope.has(l.txn)) continue;
-      const fp = [...footprintOf(db, l.ops, defs).keys()];
+      const fp = footprints.get(l.txn) ?? [];
       if (fp.some((k) => reach.has(k))) {
         scope.add(l.txn);
         for (const k of fp) reach.add(k);
@@ -1373,7 +1437,10 @@ function planOwnRebase(
   if (!own) return null;
   const reach = new Set(footprintOf(db, st.txn.ops, defs).keys());
   for (const k of footprintOf(db, own.ops, defs).keys()) reach.add(k);
-  const rewind = scopeRewind(db, locals, defs, reach, new Set([own.txn]));
+  const footprints = new Map(
+    locals.map((l) => [l.txn, [...footprintOf(db, l.ops, defs).keys()]] as const),
+  );
+  const rewind = scopeRewind(db, locals, footprints, reach, new Set([own.txn]));
   return rewind ? { rewind, replay: rewind.filter((l) => l !== own), own } : null;
 }
 
@@ -1387,29 +1454,44 @@ function planPageRebase(
   page: readonly StagedTxn[],
   defs: (table: string) => CaptureTableDef | null,
   localReplica: string,
+  parsed: Map<string, LedgerOp>,
 ): { readonly plan: RebasePlan | null; readonly inPlace: ReadonlySet<string> } {
   const inPlace = new Set<string>();
-  const locals = unsequencedLocalTxns(db);
+  if (page.every((st) => st.replicaId === localReplica)) {
+    const pending = db.prepare(
+      `SELECT 1 FROM _sync_txn t WHERE txn = ? AND state IN ('sealed','segmented')
+       AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)`,
+    );
+    if (!page.some((st) => pending.get(st.txn.txn))) return { plan: null, inPlace };
+  }
+  const locals = unsequencedLocalTxns(db, parsed);
   if (locals.length === 0) return { plan: null, inPlace };
+  // Footprints consult live rows. Index them once per page, never across commits.
+  const latest = new Map<string, number>();
+  const footprints = new Map<string, string[]>();
+  for (const [i, l] of locals.entries()) {
+    const keys = [...footprintOf(db, l.ops, defs).keys()];
+    footprints.set(l.txn, keys);
+    for (const key of keys) latest.set(key, i);
+  }
   const reach = new Set<string>();
   const scope = new Set<string>();
   for (const st of page) {
-    if (st.replicaId !== localReplica) {
-      for (const k of footprintOf(db, st.txn.ops, defs).keys()) reach.add(k);
-      continue;
+    const fp = footprintOf(db, st.txn.ops, defs);
+    if (st.replicaId === localReplica) {
+      const i = locals.findIndex((l) => l.txn === st.txn.txn);
+      const own = locals[i];
+      if (!own) continue;
+      if (echoInPlace(db, fp, own, i, latest)) {
+        inPlace.add(own.txn);
+        continue;
+      }
+      scope.add(own.txn);
+      for (const k of footprints.get(own.txn) ?? []) reach.add(k);
     }
-    const own = locals.find((l) => l.txn === st.txn.txn);
-    if (!own) continue;
-    // Judged once per page: a page write meeting it puts it in scope instead.
-    if (echoInPlace(db, st, defs, own, locals)) {
-      inPlace.add(own.txn);
-      continue;
-    }
-    scope.add(own.txn);
-    for (const k of footprintOf(db, st.txn.ops, defs).keys()) reach.add(k);
-    for (const k of footprintOf(db, own.ops, defs).keys()) reach.add(k);
+    for (const k of fp.keys()) reach.add(k);
   }
-  const rewind = scopeRewind(db, locals, defs, reach, scope);
+  const rewind = scopeRewind(db, locals, footprints, reach, scope);
   for (const l of rewind ?? []) inPlace.delete(l.txn);
   return { plan: rewind ? { rewind, replay: rewind, own: null } : null, inPlace };
 }
@@ -1499,6 +1581,14 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
   c.db.exec('PRAGMA defer_foreign_keys = ON');
   withTriggersSuspended(c.db, ['capture', 'guard', 'side-effect'], 'rewind', () => {
     for (const l of [...plan.rewind].reverse()) {
+      // A journal-only transaction (the repair diff, a rebind reconcile;
+      // journal spec §4.4) journals rows as they already stood and changes no
+      // value, so its rewind restores row meta only (T15089). An fk_orphans
+      // repair writes for real and rewinds like any write. Undoing its ops as
+      // writes deleted every row its I journaled and re-inserted its orphan
+      // D's row from an empty image (NOT NULL), and the echo could then void
+      // rows whose references it inserts later in the same transaction.
+      const journalOnly = l.journalOnly;
       adoptNaturalRows(c.db, c.api, c.defs, l.ops);
       for (let i = l.ops.length - 1; i >= 0; i--) {
         const op = l.ops[i] as LedgerOp;
@@ -1516,7 +1606,14 @@ function rewindTxns(c: OpContext, plan: RebasePlan): Rewound {
         const before = undo.values ?? op.b ?? {};
         // A replay that found its row already gone snapshotted it as absent.
         const absent = undo.values !== null && Object.keys(undo.values).length === 0;
-        if (op.o === 'I' && exists(op.u) && undo.values && Object.keys(undo.values).length > 0) {
+        if (journalOnly) {
+          // A repair op changed no value: the row stands as it was before it.
+        } else if (
+          op.o === 'I' &&
+          exists(op.u) &&
+          undo.values &&
+          Object.keys(undo.values).length > 0
+        ) {
           // Its last replay sat on a row the stream had inserted too (a natural
           // twin): rewinding restores that row, never deletes it (D2).
           const local = toLocal(c.db, def, undo.values);
@@ -1632,6 +1729,21 @@ export const REBASE_PAGE_OPS = 2_000;
 /** A page stops taking transactions after this long (§3.5 Rule 3). */
 export const REBASE_PAGE_MS = 50;
 
+/** Frames that held the write lock this long in all since the last writer turn give other writers one (T15192). */
+export const WRITER_TURN_AFTER_MS = 100;
+
+/**
+ * How long the applier leaves the write lock free after such a frame: longer
+ * than SQLite's longest busy-handler sleep (100 ms), so a writer waiting in
+ * `busy_timeout` always takes the lock before the next frame does (T15192).
+ */
+export const WRITER_TURN_MS = 150;
+
+/** Block this thread for `ms` without holding any lock (the apply is synchronous). */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 /** A staged transaction of a page, with the actor its apply frame records. */
 interface PageTxn {
   readonly st: StagedTxn;
@@ -1639,19 +1751,26 @@ interface PageTxn {
 }
 
 /**
- * The next page from `staged[from]`: consecutive transactions with the same
- * actor (one apply frame records one), up to `maxOps` ops. A
+ * Consecutive own echoes share a rewind across capture actors. A
  * page breaks only between transactions, and a transaction larger than a
  * page is a page alone (the declared exemption).
  */
-function takePage(staged: readonly StagedTxn[], from: number, maxOps: number): PageTxn[] {
+function takePage(
+  staged: readonly StagedTxn[],
+  from: number,
+  maxOps: number,
+  replica: string,
+): PageTxn[] {
   const out: PageTxn[] = [];
+  let ownOnly = true;
   let ops = 0;
   for (let i = from; i < staged.length; i++) {
     const st = staged[i] as StagedTxn;
     const actor = st.txn.actor ? JSON.stringify(st.txn.actor) : null;
     const first = out[0];
-    if (first && (actor !== first.actor || ops + st.txn.ops.length > maxOps)) break;
+    if (first && ops + st.txn.ops.length > maxOps) break;
+    if (first && actor !== out.at(-1)?.actor && (st.replicaId !== replica || !ownOnly)) break;
+    if (st.replicaId !== replica) ownOnly = false;
     out.push({ st, actor });
     ops += st.txn.ops.length;
   }
@@ -1928,9 +2047,11 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
       held: [],
       undoBudget: null,
       blocked,
+      deferred: 0,
     };
   }
   reopenRefusedSchema(db, opts.stream);
+  inheritRetiredTxns(db, opts.scope, opts.replica);
   opts.seal?.();
   const sequencingOn = hasTable(db, '_sync_sequenced');
   const defCache = new Map<string, CaptureTableDef | null>();
@@ -1938,35 +2059,53 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     if (!defCache.has(table)) defCache.set(table, captureTableDef(db, opts.scope, table) ?? null);
     return defCache.get(table) ?? null;
   };
+  const parsed = new Map<string, LedgerOp>();
   const last = new Map<string, InboxStatus>();
   let conflicts = 0;
   let passes = 0;
   let rebased = 0;
   const heldTxns = new Set<string>();
+  const deadline = opts.budgetMs === undefined ? Number.POSITIVE_INFINITY : now() + opts.budgetMs;
+  let deferred = 0;
+  // Write-lock time since other writers last had a turn: short frames back to back starve them too.
+  let heldSinceTurn = 0;
+  const writerTurn = opts.writerTurn ?? sleepSync;
   const runPasses = (): void => {
-    for (let progress = true; progress && passes < maxPasses; ) {
+    for (let progress = true; progress && passes < maxPasses && deferred === 0; ) {
       progress = false;
       passes += 1;
       const heldReplicas = new Set<string>();
       const held = new Set<string>(); // rows written by a pending transaction
-      // An origin's display-key re-mint folds into the insert it held (T13405).
-      const staged = foldDisplayRemints(
-        db,
-        stagedTxns(db, opts.stream).map((st) =>
-          followUidAliases(
-            db,
-            withOpenedSecrets(withoutLocalColumns(st, defs), defs, opts.secrets),
-            defs,
-          ),
-        ),
-        defs,
-      );
-      // Each page is one frame and one scoped rebase (§3.5 Rule 3): rewind the
-      // page's scope once, apply its transactions in stream order, replay once.
-      for (let at = 0; at < staged.length; ) {
-        const page = takePage(staged, at, opts.pageOps ?? REBASE_PAGE_OPS);
+      const windows = stagedWindows(db, opts.stream);
+      const prepare = (st: StagedTxn) =>
+        followUidAliases(
+          db,
+          withOpenedSecrets(withoutLocalColumns(st, defs), defs, opts.secrets),
+          defs,
+        );
+      let staged: StagedTxn[] = [];
+      let next = 0;
+      let at = 0;
+      let started = false;
+      while (at < staged.length || next < windows.length) {
+        if (started && now() >= deadline) {
+          deferred = staged.length - at + (windows[next - 1]?.remaining ?? 0);
+          break;
+        }
+        if (at === staged.length) {
+          const window = windows[next++];
+          if (!window) break;
+          // Only a display collision needs to look ahead for a later re-mint.
+          staged = foldDisplayRemints(db, window.read().map(prepare), defs, function* () {
+            for (const later of windows.slice(next)) yield* later.read().map(prepare);
+          });
+          at = 0;
+          if (!staged.length) continue;
+        }
+        started = true;
+        const page = takePage(staged, at, opts.pageOps ?? REBASE_PAGE_OPS, opts.replica);
         const pageStart = now();
-        const done = withApplyFrame(db, opts.scope, page[0]?.actor ?? null, (api) => {
+        const done = withApplyFrame(db, opts.scope, page[0]?.actor ?? null, (api, selectActor) => {
           const pageIso = new Date(pageStart).toISOString();
           for (const p of page) adoptNaturalRows(db, api, defs, p.st.txn.ops);
           const planned = sequencingOn
@@ -1975,6 +2114,7 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
                 page.map((p) => p.st),
                 defs,
                 opts.replica,
+                parsed,
               )
             : { plan: null, inPlace: new Set<string>() };
           const rebase = planned.plan;
@@ -1995,9 +2135,10 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           // not shrink every page to one transaction that rewinds it again.
           const applyStart = now();
           let taken = 0;
-          for (const { st } of page) {
+          for (const { st, actor } of page) {
             // The time bound cuts a page between transactions (never inside one).
             if (taken > 0 && now() - applyStart > (opts.pageMs ?? REBASE_PAGE_MS)) break;
+            selectActor(actor);
             taken += 1;
             const nowMs = now();
             const nowIso = new Date(nowMs).toISOString();
@@ -2045,20 +2186,30 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
           return taken;
         });
         at += done;
+        // T15192: back-to-back frames starved writers waiting in busy_timeout, since
+        // the next frame took the lock back at once. Leave it free for their turn.
+        heldSinceTurn += now() - pageStart;
+        if (
+          heldSinceTurn >= WRITER_TURN_AFTER_MS &&
+          (at < staged.length || next < windows.length)
+        ) {
+          writerTurn(WRITER_TURN_MS);
+          heldSinceTurn = 0;
+        }
       }
     }
   };
   runPasses();
   // The origin of a lost uid collision re-keys its row, then the held winner
   // places under the freed uid (T12341 §6.4, T13397).
-  if (settleLostUidCollisions(db, opts).length > 0) {
+  if (deferred === 0 && settleLostUidCollisions(db, opts).length > 0) {
     opts.seal?.();
     runPasses();
   }
   // The origin of a row that lost a key collision re-mints its key, then the
   // held insert places (T13405). Driven by the open conflicts, so a failed
   // re-mint is retried by the next apply (T13431).
-  if (remintLostKeyCollisions(db, opts).length > 0) {
+  if (deferred === 0 && remintLostKeyCollisions(db, opts).length > 0) {
     opts.seal?.();
     runPasses();
   }
@@ -2086,5 +2237,6 @@ export function applyStagedTxns(db: DatabaseSync, opts: ApplyStagedOptions): App
     undoBudget: sequencingOn
       ? recordUndoBudget(db, new Date(now()).toISOString(), opts.undoBudgetBytes)
       : null,
+    deferred,
   };
 }

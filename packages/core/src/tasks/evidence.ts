@@ -47,7 +47,7 @@ import {
   validateEvidenceForGate,
 } from '@cleocode/contracts/evidence-atom-schema.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import {
   brokenWorkTreeReason,
@@ -74,6 +74,7 @@ import {
   readCommitRevalidationEntry,
   writeCommitRevalidationEntry,
 } from './revalidation-cache.js';
+import type { ReviewDeps } from './review-verdict.js';
 import {
   present,
   readTestReport,
@@ -277,7 +278,9 @@ export type ParsedAtom =
   | {
       /**
        * A green repeat-run.yml run (T14149): `ci-run:<runId>`. Links criteria
-       * that need a heavy or repeated run; never `testsPassed` on its own.
+       * that need a heavy or repeated run; never `testsPassed` on its own. A
+       * default-branch push run of a changed workflow (T14927) satisfies
+       * `testsPassed` for a workflow-only change.
        */
       kind: 'ci-run';
       runId: number;
@@ -373,7 +376,13 @@ export function parseEvidence(raw: string): ParsedEvidence {
  */
 export type AtomValidation =
   | { ok: true; atom: EvidenceAtom }
-  | { ok: false; reason: string; codeName: string };
+  | {
+      ok: false;
+      reason: string;
+      codeName: string;
+      /** T14831: each refused required-check evaluation's status, for a ci:/pr: atom. */
+      checksStatus?: readonly ('missing' | 'pending' | 'failed')[];
+    };
 
 /**
  * The two roots an evidence atom may be about, named so an arm cannot inherit
@@ -417,6 +426,79 @@ function taskChangePaths(context: EvidenceValidationContext): string[] {
       ),
     ]),
   ].map(normalizeEvidencePath);
+}
+
+/**
+ * The paths the task's recorded `implemented` commits and PRs actually
+ * changed (T14927): each `commit:`'s diff read from git, each `pr:`'s
+ * changed paths as GitHub reported them at verify time. Null when no commit
+ * or PR is recorded, or one cannot be read, so a caller never judges a change
+ * from the declared files alone.
+ *
+ * @param context - The task the evidence is verified for.
+ * @param executionRoot - The repository the commits live in.
+ * @returns The changed paths (sorted, unique), or null.
+ * @task T14927
+ */
+export async function implementedDiffPaths(
+  context: EvidenceValidationContext,
+  executionRoot: string,
+): Promise<string[] | null> {
+  const atoms = (context.task.verification?.evidence?.implemented?.atoms ?? []).filter(
+    (atom) => atom.kind === 'commit' || atom.kind === 'pr',
+  );
+  if (atoms.length === 0) return null;
+  const paths: string[] = [];
+  for (const atom of atoms) {
+    if (atom.kind === 'pr') {
+      if (!atom.changedPaths?.length) return null;
+      paths.push(...atom.changedPaths);
+    } else if (atom.kind === 'commit') {
+      const files = await commitFilesOrNull(atom.sha, executionRoot);
+      if (files === null) return null;
+      paths.push(...files);
+    }
+  }
+  return [...new Set(paths.map(normalizeEvidencePath))].sort();
+}
+
+/**
+ * Why a recorded push-run `ci-run:` no longer stands at `cleo complete`
+ * (T14927), or null. The run was judged against the diff of the implemented
+ * work at verify time (`changedPaths`); `implemented` may have been
+ * re-recorded since with more commits. The diff is re-derived, and a push run
+ * stands only while it is still exactly the workflow-only change it recorded.
+ *
+ * @param context - The task the gate belongs to (its current implemented evidence).
+ * @param atoms - The gate's atoms.
+ * @param executionRoot - The repository the implemented commits live in.
+ * @returns The refusal, or null.
+ * @task T14927
+ */
+export async function pushRunDiffDriftReason(
+  context: EvidenceValidationContext,
+  atoms: readonly EvidenceAtom[],
+  executionRoot: string,
+): Promise<string | null> {
+  const runs = atoms.flatMap((a) => (a.kind === 'ci-run' && a.event === 'push' ? [a] : []));
+  if (runs.length === 0) return null;
+  const now = await implementedDiffPaths(context, executionRoot);
+  for (const run of runs) {
+    const recorded = [...(run.changedPaths ?? [])].sort();
+    if (now !== null && now.length === recorded.length && now.every((p, i) => p === recorded[i]))
+      continue;
+    const { WORKFLOW_FILE } = await import('../release/ci-run-evidence.js');
+    const extra = (now ?? []).filter((p) => !WORKFLOW_FILE.test(p));
+    return (
+      `ci-run:${run.runId} was judged against an implemented diff of ${recorded.join(', ') || 'nothing'}, ` +
+      `but ${context.task.id}'s implemented evidence now ${
+        now === null
+          ? 'names no commit or PR git can read'
+          : `changes ${now.slice(0, 5).join(', ')}${now.length > 5 ? ', …' : ''}`
+      }${extra.length > 0 ? ', which is not workflow-only' : ''}. Re-verify testsPassed for the current change.`
+    );
+  }
+  return null;
 }
 
 export interface EvidenceRoots {
@@ -592,7 +674,12 @@ export async function validateAtom(
       });
       return result.ok
         ? { ok: true, atom: result.atom }
-        : { ok: false, reason: result.reason, codeName: result.codeName };
+        : {
+            ok: false,
+            reason: result.reason,
+            codeName: result.codeName,
+            ...(result.checksStatus ? { checksStatus: result.checksStatus } : {}),
+          };
     }
     case 'ci-run': {
       // T14149: a repeat-run.yml run, read from GitHub in the repository. Its
@@ -608,6 +695,7 @@ export async function validateAtom(
       const result = await resolveCiRunEvidenceAtom(parsed.runId, roots, {
         taskId: owner,
         changedPaths: taskChangePaths(context),
+        committedPaths: await implementedDiffPaths(context, roots.executionRoot),
         criteriaTexts: (context.creditedCriteria ?? []).map((criterion) => criterion.text),
       });
       return result.ok
@@ -1759,12 +1847,24 @@ export interface EvidenceExecutionRootHints {
  */
 async function validateAffectedTests(
   roots: EvidenceRoots,
-  taskId: string | undefined,
+  task: EvidenceValidationContext['task'] | undefined,
 ): Promise<AtomValidation> {
   const { planAffectedTestRun } = await import('./affected-packages.js');
-  const run = await planAffectedTestRun(roots.storeRoot, roots.executionRoot, { wait: true });
+  // T14916: a checkout with no diff tests the task's merged change, the set
+  // `cleo complete` asks a run to cover.
+  const run = await planAffectedTestRun(roots.storeRoot, roots.executionRoot, {
+    wait: true,
+    ...(task
+      ? {
+          mergedChange: async () =>
+            (await import('./affected-scope.js')).mergedChangeFiles(task, roots.storeRoot, {
+              executionRoot: roots.executionRoot,
+            }),
+        }
+      : {}),
+  });
   if (!run.ok) return { ok: false, codeName: run.codeName, reason: run.reason };
-  return runAffectedTests('test-affected', run, roots, taskId);
+  return runAffectedTests('test-affected', run, roots, task?.id);
 }
 
 /**
@@ -1907,23 +2007,7 @@ export function resolveEvidenceExecutionRoot(
   const declared = resolveDeclaredEvidenceGitRoot(projectRoot);
   if (declared !== null) return gitToplevel(declared.path) ?? declared.path;
 
-  let toplevel: string | null = null;
-  try {
-    toplevel =
-      execFileSync(
-        'git',
-        ['rev-parse', '--show-toplevel'],
-        boundedExecOptions({
-          cwd,
-          encoding: 'utf-8',
-          // T13697: the cwd's own checkout, never an inherited GIT_DIR/GIT_WORK_TREE.
-          env: discoveryEnv(),
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-      ).trim() || null;
-  } catch {
-    toplevel = null; // not a git checkout — try the store root and its children
-  }
+  const toplevel = gitToplevel(cwd);
 
   const sameProject = (a: string, b: string): boolean => {
     const norm = (x: string): string => {
@@ -2397,7 +2481,7 @@ async function typedGateInputs(
 /** Run git in `cwd`, returning trimmed stdout, or null on failure. */
 function gitOutput(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -2621,7 +2705,7 @@ async function validateTool(
       };
     }
   }
-  if (tool === 'test-affected') return validateAffectedTests(roots, context?.task.id);
+  if (tool === 'test-affected') return validateAffectedTests(roots, context?.task);
   // T12959: `tool:test` runs the affected packages first when a template is
   // declared; the full suite runs only when that scope cannot be trusted, and
   // the atom says which scope ran and why.
@@ -3372,6 +3456,9 @@ export function checkPrTaskLinkage(
  * @param headSha - Its head (`headRefOid`), or undefined when unknown.
  * @param storeRoot - The CLEO store (verdicts and criteria).
  * @param taskId - The task.
+ * @param deps - GitHub and git access for the verdict carry-forward (T14908).
+ * @param opts - `record: false` (a read-only validation) reads carried verdicts without writing
+ *   their audit rows.
  * @returns True when the line and the verdicts link the PR to the task.
  * @task T14259
  */
@@ -3381,16 +3468,25 @@ export async function reviewedDirectiveLinkage(
   headSha: string | undefined,
   storeRoot: string,
   taskId: string,
+  deps?: ReviewDeps,
+  opts: { record?: boolean } = {},
 ): Promise<boolean> {
   if (!headSha) return false;
   const { parseMergeDirectives } = await import('./merge-close.js');
   const line = parseMergeDirectives(body).directives.find((d) => d.taskId === taskId);
   if (line === undefined) return false;
-  const { currentAcTexts, judgeReviewVerdicts, reviewVerdictsFor } = await import(
-    './review-verdict.js'
-  );
+  const { currentAcTexts, defaultReviewDeps, judgeReviewVerdicts, reviewVerdictsCarriedTo } =
+    await import('./review-verdict.js');
+  // T14908: a verdict on an older head counts when the PR's net diff is unchanged.
   const judged = judgeReviewVerdicts(
-    await reviewVerdictsFor(storeRoot, taskId, prNumber),
+    await reviewVerdictsCarriedTo(
+      storeRoot,
+      taskId,
+      prNumber,
+      headSha,
+      deps ?? defaultReviewDeps,
+      opts,
+    ),
     line.acs,
     headSha,
     await currentAcTexts(storeRoot, taskId),
@@ -3529,6 +3625,9 @@ async function validatePrAtom(
       result.headRefOid,
       roots.storeRoot,
       context.task.id,
+      undefined,
+      // T14908: a read-only validation (a preview, a plan) writes no carry audit row.
+      { record: context.readOnly !== true },
     ));
   const unlinked = checkPrTaskLinkage(
     linked.prNumber,
@@ -3583,6 +3682,7 @@ async function validatePrAtom(
       ...(componentPrNumber !== undefined ? { componentPrNumber } : {}),
       ...(deletedPaths.length > 0 ? { deletedPaths } : {}),
       ...(restoredPaths.length > 0 ? { restoredPaths } : {}),
+      ...(result.scopeManifest !== undefined ? { scopeManifest: result.scopeManifest } : {}),
     },
   };
 }
@@ -3856,6 +3956,46 @@ function deletionNoteRefusal(
 }
 
 /**
+ * Why `ci-run:` atoms cannot carry `testsPassed` in a write with no other test
+ * result (T14927), or null. A repeat-run links criteria and never stands
+ * alone (T14149); push runs stand for a workflow-only change only when they
+ * cover every workflow it changed.
+ */
+function pushRunCoverageGap(atoms: readonly EvidenceAtom[]): string | null {
+  const runs = atoms.flatMap((atom) => (atom.kind === 'ci-run' ? [atom] : []));
+  const otherResult = atoms.some(
+    (atom) =>
+      atom.kind === 'test-run' ||
+      atom.kind === 'tool' ||
+      atom.kind === 'ci' ||
+      (atom.kind === 'deploy' && atom.satisfiesGates.includes('testsPassed')),
+  );
+  if (runs.length === 0 || otherResult) return null;
+  const repeat = runs.filter((run) => run.event !== 'push');
+  if (repeat.length > 0)
+    return (
+      `ci-run:${repeat[0]!.runId} is a repeat-run: it links the criteria that need a repeated run ` +
+      'and does not satisfy testsPassed on its own. Record it beside ci:<pr>, tool:test or a ' +
+      'test-run: report.'
+    );
+  // Every push run was judged against the diff of the implemented work; a
+  // run recorded without it (none, or an older atom) proves nothing here.
+  const unjudged = runs.find((run) => run.changedPaths === undefined);
+  if (unjudged)
+    return `ci-run:${unjudged.runId} was recorded without the change's diff; verify it again.`;
+  const proven = new Set(runs.map((run) => run.workflow));
+  const changed = new Set(runs.flatMap((run) => run.changedPaths ?? []));
+  const unproven = [...changed].filter((path) => !proven.has(path));
+  if (unproven.length > 0)
+    return (
+      `A workflow-only change is tested by a green default-branch push run of each workflow it ` +
+      `changed; none is recorded for ${unproven.join(', ')}. Add ci-run:<runId> of its push run, ` +
+      'or record ci:<pr>.'
+    );
+  return null;
+}
+
+/**
  * Require explicit criterion linkage to inspected artifacts and real gate results.
  * @param context - Current task classification, requested gates and criterion records.
  * @param gate - Individual gate whose evidence is being assessed.
@@ -3921,6 +4061,11 @@ export function checkTaskEvidenceContext(
       return 'Documentation-only PR evidence cannot implement the current code task.';
   }
   if (!['implemented', 'testsPassed', 'qaPassed'].includes(gate)) return null;
+  // T14927: ci-run alone carries testsPassed only as push runs of a workflow-only change.
+  if (gate === 'testsPassed') {
+    const gap = pushRunCoverageGap(atoms);
+    if (gap !== null) return gap;
+  }
   if (
     classifyEvidenceTask(context) === 'code' &&
     (gate === 'testsPassed' || gate === 'qaPassed') &&
@@ -3930,6 +4075,7 @@ export function checkTaskEvidenceContext(
         atom.kind === 'qa-run' ||
         atom.kind === 'ci' ||
         (atom.kind === 'deploy' && atom.satisfiesGates.includes(gate)) ||
+        (atom.kind === 'ci-run' && atom.event === 'push' && gate === 'testsPassed') ||
         (atom.kind === 'tool' && (!atom.notApplicable || atom.nonCodeChange === true)),
     )
   ) {
@@ -4524,7 +4670,9 @@ export async function boundHeadGapReason(
         : run.kind === 'deploy'
           ? `deploy:${run.provider}/${run.deploymentId} serves ${head.slice(0, 12)}`
           : run.kind === 'ci-run'
-            ? `ci-run:${run.runId} (${run.test} x${run.runs}) tested ${head.slice(0, 12)}`
+            ? run.event === 'push'
+              ? `ci-run:${run.runId} (push run of ${run.workflow}) ran ${head.slice(0, 12)}`
+              : `ci-run:${run.runId} (${run.test} x${run.runs}) tested ${head.slice(0, 12)}`
             : `${run.kind}:${run.path} was bound at ${head.slice(0, 12)}`;
     if (missing !== null) {
       return (
@@ -4546,8 +4694,10 @@ export async function boundHeadGapReason(
     }
     if (run.kind === 'ci-run') {
       return (
-        `${bound}, which does not contain ${task.id}'s implemented commit ${shas}: dispatch ` +
-        'repeat-run.yml on the default branch after the change merged, and record that run.'
+        `${bound}, which does not contain ${task.id}'s implemented commit ${shas}: ` +
+        (run.event === 'push'
+          ? `record the push run of ${run.workflow} for the merge that landed the change.`
+          : 'dispatch repeat-run.yml on the default branch after the change merged, and record that run.')
       );
     }
     if (run.kind === 'deploy') {
@@ -4836,6 +4986,13 @@ export async function revalidateEvidence(
     let reason = checkTaskEvidenceContext(context, gate, evidence.atoms);
     // T14004: a run bound in another task's checkout is not this task's evidence.
     reason ??= await boundHeadGapReason(task, evidence.atoms, projectRoot);
+    // T14927: a push run stands only while the implemented diff is still the
+    // workflow-only change it was judged against.
+    reason ??= await pushRunDiffDriftReason(
+      context,
+      evidence.atoms,
+      resolveEvidenceExecutionRoot(projectRoot),
+    );
     if (
       !reason &&
       !(

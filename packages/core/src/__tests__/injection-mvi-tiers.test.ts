@@ -153,13 +153,32 @@ describe('CLEO-INJECTION CLI-only template', () => {
 
   describe('Mandatory protocol semantics survive compact delivery', () => {
     it.each([
+      injectionPath,
+      referencePath,
+      ...[
+        'ct-cleo/SKILL.md',
+        'ct-lead/SKILL.md',
+        'ct-orchestrator/SKILL.md',
+        'ct-orchestrator/references/autonomous-operation.md',
+        'ct-orchestrator/references/SUBAGENT-PROTOCOL-BLOCK.md',
+      ].map((path) => join(corePackageRoot, '..', 'skills', 'skills', path)),
+    ])('reserves only live force-claims for the owner in %s (T15810)', (path) => {
+      const text = readFileSync(path, 'utf8').replace(/\s+/g, ' ');
+      expect(text).not.toContain('force/takeOver');
+      expect(text).toContain('cleo claim <id> --take-over');
+      expect(text).toMatch(/expired lease.*ended or provably dead/i);
+      expect(text).toMatch(/record why.*without asking the owner/i);
+      expect(text).toMatch(/--force-claim.*live lease.*live (holder|session).*owner decision/i);
+    });
+
+    it.each([
       {
         rule: 'authority and static-analysis limitations',
         clauses: [
           /Recency or similarity alone does not establish authority/,
           /`UNKNOWN` means assessment is incomplete; `NONE` means no impact detected/,
           /Static analysis cannot prove all runtime callers/,
-          /Preserve historical handoffs; present corrections separately/,
+          /Preserve historical handoffs and present corrections separately/,
         ],
       },
       {
@@ -206,16 +225,19 @@ describe('CLEO-INJECTION CLI-only template', () => {
           /Automatic repairs must be bounded and reversible/,
           /owner decisions stay explicit/,
           /No background LLM is required for repair/,
+          /Lessons default to global\. Use `--type lesson --scope project` for project rules/,
           /Avoid empty completion traces/,
         ],
       },
       {
-        rule: 'owner questions through the ask tool (T12481)',
+        rule: 'agents decide routine choices; closed-list owner questions use the ask tool (T12481, T15553)',
         clauses: [
+          /Decide routine choices yourself with a decision tool .*record why and proceed/,
+          /Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included \(force or destructive operations, [^)]*\); secrets or credentials; owner-reserved items: branch-protection or deploy bypasses/,
           /goes through the ask tool \(`AskUserQuestion` or the provider equivalent\) with concrete selectable options, recommended first/,
           /Never ask in prose or bury a question in a response/,
           /Subagents never ask the human; they return the question and options to their orchestrator, which asks/,
-          /emit one LAFS `hitl\.request` envelope `\{question, options\[\{label, description\}\], recommended\}` and stop/,
+          /park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`/,
         ],
       },
     ])('retains $rule', ({ clauses }) => {
@@ -278,18 +300,19 @@ describe('CLEO-INJECTION CLI-only template', () => {
   });
 
   describe('Template size', () => {
-    it('core stays under 14,600 characters (~3,750 cl100k tokens — T12580, T13421)', () => {
+    it('core stays under 14,850 characters (~3,800 cl100k tokens — T12580, T13421, T15553)', () => {
       expect(
         content.length,
-        `CLEO-INJECTION.md is ${content.length} characters against a cap of 14,600. It is ` +
+        `CLEO-INJECTION.md is ${content.length} characters against a cap of 14,850. It is ` +
           'loaded into EVERY session and embedded into every tier-1 spawn prompt; T12580 cut it ' +
           'from 9,045 to ~3,360 cl100k tokens by moving reference material to ' +
           'CLEO-REFERENCE.md. New reference material belongs there, behind a section in the ' +
           "core's On-demand reference table — not here. If you raise the cap, say so " +
           'explicitly in the commit message. T13421 raised it from 14,000 for the always-loaded ' +
           'answer-first reply rule and the ct-lean pointer (T13422): both govern every reply, so ' +
-          'neither can be an on-demand section.',
-      ).toBeLessThanOrEqual(14600);
+          'neither can be an on-demand section. T15553 raised it from 14,600 for the closed ' +
+          'owner-escalation list, which governs every decision an agent makes.',
+      ).toBeLessThanOrEqual(14850);
     });
 
     it('is at least 50 lines (not accidentally empty)', () => {

@@ -79,6 +79,9 @@ describe('checkAtomicity — worker role', () => {
     expect(result.code).toBe('E_ATOMICITY_NO_SCOPE');
     expect(result.message).toContain('T300');
     expect(result.message).toContain('AC.files');
+    // T14870: the message itself names the flag and an example value.
+    expect(result.message).toContain('--files "<path,...>"');
+    expect(result.message).toContain('cleo update T300');
     expect(result.fixHint).toContain('T300');
     expect(result.fixHint).toContain('orchestrator-defer');
     expect(result.fixHint).toContain('--files');

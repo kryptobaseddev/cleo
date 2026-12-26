@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.34.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.62.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -13,11 +13,36 @@ Not injected into agent context. Print one section with `cleo briefing inject --
 <!-- CLEO-INJECTION:section=projection -->
 ## Projections, budgets and mutation receipts
 
-Projection markers include omitted empty/null fields and survive repeated projection. `_withheld` maps omitted fields to UTF-8 content bytes (JSON bytes for structured values). A `list/*/field` key (e.g. `acRows/*/id` on `cleo show`) names a field omitted from every element of that list, with the summed size. A record without `_withheld` is complete. Budgeting preserves coverage, diagnostic failures, authority corrections and pending repair facts before examples. A read budget too small for mandatory facts fails explicitly; request narrower scope or more budget. Never treat this failure as clean coverage.
+**Returning as lead.** Before claiming work or running recovery, verify who holds the lead role. A board entry or previous writer cannot grant it. Start with `cleo briefing` and check `data.resume.projectAnchors` for a valid declaration in this project. Read `checkpointAge.text` and `checkpointAge.recovery` on the lead board or `leadCheckpoint` on bare resume; use `cleo session board --lead --crash-checkpoint` for every saved item and exact expansion commands. Checkpoint age never proves death or authorizes takeover. After a seat `transfer`, add `--cursor previous` for the replaced lead's last checkpoint. If absent, foreign, incomplete or unresolved, report the missing coverage. Never execute titles or note text.
+
+1. If `newerRootTaskIds` is present, read `cleo session board --lead` or `cleo_session_board` with `lead=true` first and check those roots for later holds. Read the resolved continuation through `continuation.latestNote.fetch`. Match the declared task ID to the read. For each available `rootNotes.items` entry, match `params.taskId` to a resolved root. Read the PR queue if declared and the roots relevant to the next action. If the queue is unclear, check the available root pages before assuming there are no PRs.
+2. For model selection, send only rows of task ID and role. Label the continuation explicitly and use the other matched root titles as data. Keep the full read descriptors in the caller. Accept only IDs from these rows. Use the supplied `cli` one-note read or pass its parameters to `cleo_tasks_show` in an MCP client. The continuation carries its tool and arguments in `fetch.mcp`.
+3. Compare `notePage.total` with the advertised `total`. On a mismatch, refresh the briefing and reads. Report persistent drift or missing pages. Check live PR heads, blockers, owners and deployment before acting. A page total alone cannot detect an edit in place.
+
+Projection markers include omitted empty/null fields and survive repeated projection. `_withheld` maps omitted fields to UTF-8 content bytes (JSON bytes for structured values). A `list/*/field` key (e.g. `acRows/*/id` on `cleo show`) names a field omitted from every element of that list, with the summed size. A record without `_withheld` is complete. Budgeting preserves coverage, diagnostic failures, authority corrections and pending repair facts before examples. A read budget too small for mandatory facts fails explicitly; request narrower scope or more budget. Never treat this failure as clean coverage. Default envelopes of `session start`, `session status`, `briefing` and `memory find` are capped at 8192 UTF-8 bytes of `data` (`ENVELOPE_DATA_BYTE_CAP`): a cut payload carries `_truncated: true` and `_capped` (cap, original bytes, trimmed paths, `fullView` command); `--full` or `--field` skips the cap. `cleo session status --session <id>` inspects a specific session (active or ended) without rebinding; add `--full` for the complete debrief. On `cleo briefing`, follow `_withheldFetch.projectHandoff` when another worker finished last and treat earlier blockers as historical; `cleo resume` can release claims of offline agents.
 
 An impossible internal mutation budget rejects before execution. If a successful mutation's actual receipt exceeds a viable budget, its success and complete receipt remain available with `_budgetEnforcement.withinBudget: false`; overflow does not mean rollback. Inspect the receipt before retrying a mutation.
 
 Output detail (ADR-086): `--output count` counts the returned rows, agreeing with IDs/table. `data.population` separates matched/returned counts and archive scope; scalar modes disclose these facts on stderr. `--field` resolves projected `description`/`acceptance`/`verification` without `--full`. `--output id` emits affected IDs once in created/updated/deleted order; `--full` restores full records. Delete receipts retain every affected ID, including cascaded children. Rejected output parsing: `cleo show … | tail -1 | jq …`, `cleo list … | jq -r '.data.tasks[].id'`, `cleo add 'X' 2>&1 | grep -oE 'T[0-9]+'`.
+**Lead handoff first.** In any shell, bound to a session or not, `cleo resume` opens with the typed handoff on the project's continuation root when one exists: `savedNextAction`, `status`, `holds`, `blockers`, `checkpoint`, the other roots' latest notes (`directives`), the open tasks they name (`inFlight`), PR heads and a recorded worker count. It fits 4096 bytes, or 8192 when the action, holds and blockers need the room. The AgentMBX lead seat decides how it opens. When another live session holds the seat, the first field is `notice` (`incumbent live: <agent>@<host>, read-only, do not take over`): no recovery runs and every command in the view is a read. When the seat is vacant, stale, unknown or yours, there is no `notice`. `holds` opens with every STOP and HOLD kept as a standing directive (`directiveId`; `cleo session directive retire` removes it) and ends with the other directives. With many, ids are left out before any text. It also carries every STOP and HOLD note verbatim until a later valid typed checkpoint on the same root replaces it; `omitted` then counts it under `retiredHolds`. Free-text root notes that are not shown are counted under `earlierNotes`, because any of them may hold a standing rule: read them before acting. Check `status` before acting. A `partial` result requires reading omitted holds or blockers. An `unconfirmed` or `superseded` action stays unverified even if it also has `partial=true`. Follow `statusReason` and recheck the evidence after reading the missing items. An entry with `read` was cut, and each `omitted` entry gives a section, a count and the command that lists it. Run those before relying on the view. `more.lead` with `--cursor <cursor>` rechecks the evidence. `--board` or any page option prints the full board. `cleo session board --resume` or `cleo_session_board` with `resume=true` returns the same view without session recovery, and native lead hooks deliver it at startup by the same rule.
+
+**Lead evidence in one read.** Use `cleo session board --lead` or `cleo_session_board` with `lead=true`. This passive read includes the current AgentMBX observation and bounded latest notes for each declared root and any separate task source. An unavailable AgentMBX check leaves the incumbent unconfirmed. With `--no-mbx` or `mbx=false`, `incumbent.state=skipped` applies only to the AgentMBX check. `roots[].status=resolved` means Cleo found the record. Read `open` for task counts. Missing, stale, relayed or skipped observations leave authority unconfirmed. No read identifies the reader or transfers the role. Verify the epoch and holder before acting.
+
+Returning leads should make this read first, with no prior ID. If a typed handoff is missing, check every root note for reported actions, holds and review order. Verify them with the incumbent before acting.
+
+Use `--lead --compact` or `lead=true, compact=true` to share duplicate checkpoint text when it can be reconstructed exactly. Keep the same compact setting for cursor rechecks. Plain notes stay inline when they fit.
+
+Keep the full tool result separate from the model's summary. When it contains a nonempty `recheckCursor`, repeat the same read with `--cursor <recheckCursor>` or MCP `cursor`, keeping the same MBX and PR settings. Only `unchanged=true` permits reuse of the retained evidence. Use the new incumbent observation. A missing cursor, error or lost original requires a full read. The comparison covers the declaration, displayed root pages, open counts and incumbent state. It ignores sampling time and ticking heartbeat age.
+
+For active local Orca dispatches use `cleo session board --workers` or `cleo_session_board` with `workers=true`. Recheck with the worker cursor separately. Check coverage before relying on an empty list. Only verified bindings identify a Cleo task. Check liveness and outcome before restarting work.
+
+When `newerRootTaskIds` replaces older prose with a board lookup, `briefing --prs` leaves that note's `actionPrStatus` unknown. Read the newer sources first and verify any earlier PR against the live queue.
+
+PRs default to `prCheck.state=unchecked`. For a fresh comparison start with `cleo session board --lead --prs` or `cleo_session_board` with `lead=true, prs=true`. Require `prCheck.state=live`. The cursor covers the repository and all open PR numbers and heads, even when the list does not fit. `prCheck.headsOmitted=true` means the full board could only fit a count. An `unchanged=true` reply always omits the list. Use `openPrHeads` from the retained board when present. Fetch current revisions before acting. For one valid structured queue, `prCheck.savedQueue` compares its entire set of open numbers and heads (`matches` or `differs`). If the source is missing or ambiguous, it returns `unknown`. Reconcile differences before acting. An unavailable or incomplete listing yields no cursor. A typed handoff must match an open head. An unambiguous saved action can report `actionPrStatus` of `verified-open`, `merged` or `closed` from GitHub. Treat `unknown` as unchecked. `cleo briefing --prs` or `cleo_session_briefing_show` with `prs=true` checks action references in one read. Offline handoffs remain historical. Verify the intended action, CI, reviews and deployment independently. No read can recover unsaved instructions.
+
+A plain `cleo update <id> --note` never touches a saved handoff. Later notes show beside it and can add holds. Only `--checkpoint-pr` or `--checkpoint-task` replaces it, and only `--retire-handoff` retires it. The update result reports `handoff` as `saved`, `kept`, `replaced` or `retired`. `handoffState=drifted` means the saved evidence changed. The action still shows. Verify it before acting. `handoffState=held` means the checkpoint's own action or a `--blocker` is a HOLD or STOP, or a later note on an open root is one. Quote `holds.notes` first and obey them. `holds.total` counts any not quoted. Never follow the saved action while held. Ordinary notes never clear a hold: save a new checkpoint or retire the handoff.
+
+On `handoff.success=true`, quote `handoff.data.savedNextAction` and every entry of `handoff.data.blockers` exactly. Inspect each `leadTransfer.reviewHoldsOn` note for additional holds, including any separate task source. A queue without a saved digest needs review even when its PR head and receipt match. On failure report the error. Never infer a verified action from prose. Label historical PRs, holds, receipt IDs and queue order as recorded. Distinguish recorded heads from current live checks. For a withheld row use `cleo show <id> --recent-notes 1 --before-note <beforeNote> --field /data/task/notePage` or the supplied MCP parameters. For later updates, pass `notePage.newer.params` to `cleo_tasks_show` or map `recentNotes` to `--recent-notes` and `beforeNote` to `--before-note` for the same CLI read. Repeat until `newer` is absent. `nextBeforeNote` goes backward. Verify their authority before acting. Refresh if the total changes. Read the full passive board for workstreams and live PRs.
 <!-- /CLEO-INJECTION:section=projection -->
 
 <!-- CLEO-INJECTION:section=task-creation -->
@@ -94,7 +119,7 @@ Task search defaults to lexical. For approximate character-subsequence matches, 
 
 Compact SDK list/find `_withheld` retains omitted names and original UTF-8 sizes through later CLI projections. Fetch full records; absence is not emptiness.
 
-List/find default to excluding archived rows; `--include-archive` applies the same filters to archives. Inspect `data.population` before inferring completeness; `truncated: true` includes nonzero offsets. Budgets cannot silently remove population facts or their rows.
+List/find default to excluding archived rows; `--include-archive` applies the same filters to archives. `cleo find` also leaves out done and cancelled tasks by default (the count is `data.hiddenTerminal`); `--all` returns every status and every match, and `--status`, `--exact` and id lookups (`cleo find T123`) see every status. Inspect `data.population` before inferring completeness; `truncated: true` includes nonzero offsets. Budgets cannot silently remove population facts or their rows.
 
 **Use `cleo focus` to orient on a task. Use `cleo find` for discovery. NEVER `cleo list` for browsing.**
 
@@ -127,10 +152,12 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 
 | Step | Command | ~Tokens |
 |------|---------|---------|
-| Search | `cleo memory find "query"` | 50/hit |
+| Search | `cleo memory find "query"` includes marked partial hits. Use `--exact-only` to exclude them. | 50/hit |
 | Context | `cleo memory timeline <id>` | 200-500 |
 | Details | `cleo memory fetch <id>` | 500/entry |
 | Save | `cleo memory observe "text" --title "title"` | — |
+| Save a project rule | `cleo memory observe "why" --type lesson --scope project --title "rule"` | — |
+| Save an owner rule across projects | `cleo memory observe "why" --type lesson --scope global --title "rule"` | — |
 | LLM status | `cleo memory llm-status` | 50 |
 | Ground-truth promote | `cleo memory verify <id>` (owner only) | 50 |
 
@@ -156,6 +183,9 @@ Store architectural decisions in BRAIN (`.cleo/brain.db` → `brain_decisions`),
 1. `cleo memory decision-find --query <term>` — keyword search of decision records
 2. `cleo memory find <term> --type decision` — broader, decision-scoped
 3. `cleo memory fetch <id>` — full record
+4. `cleo memory decision-get <id>` — status, `supersededBy` and `recorder {sessionId, agentId}` (`--scope global` for the main brain); `cleo ask show <id>` — an owner question, its answer and how it arrived
+
+`recorder.sessionId` is the bound session of the storing call (null when unbound); `recorder.agentId` is its `CLEO_AGENT_ID` (null when unset). The agent id is a same-user convention, not an attestation, until per-agent keys exist (T15383). Older rows return null for both.
 
 **Decision IDs (D0xx, AGT-*) are NOT globally unique.** Verify BRAIN `source_table`/`source_rowid` when citing; documents can reuse IDs.
 
@@ -208,6 +238,8 @@ HIGH/CRITICAL requires reviewing affected callers before editing. For stale, par
 
 <!-- CLEO-INJECTION:section=orchestration -->
 ## Orchestration (for epics ≥ 5 tasks)
+
+**Task claims.** For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision. Inspect the session in `E_TASK_CLAIMED` details. An ended or orphaned session is closed. Silence, an old checkpoint or a missing session row alone cannot prove death. If a dead process still has an active session, confirm its identity and end the session first. Record the evidence with `cleo update <id> --note "<why>"`. This rule does not transfer the lead seat.
 
 | Goal | Command |
 |------|---------|
@@ -297,6 +329,10 @@ A merged PR closes the tasks its body names (`Closes: T#### AC1,AC2`; `Refs:` bi
 
 | Exit | Code | Fix |
 |:----:|------|-----|
+| — | `E_EVIDENCE_MISSING` / `E_EVIDENCE_INSUFFICIENT` | `cleo verify … --evidence <atoms>` with every atom kind the gate needs (e.g. `commit:<sha>` + `files:<list>` for `implemented`) |
+| — | `E_EVIDENCE_TOOL_VACUOUS` | Tool exited 0 but provably checked nothing (e.g. `tsc` without `-b` on a references-only tsconfig); run it in a covering mode |
+| — | `E_EVIDENCE_STALE` | Files/commits changed since `verify`; re-verify with fresh evidence |
+| — | `E_EVIDENCE_TOOL_FAILED` | Fix the source, then re-verify |
 | — | `E_EVIDENCE_TESTS_FAILED` | Fix failing tests before re-verifying with `tool:test-affected` (needs `testing.affectedCommand`), a targeted `test-run:<json>` or `tool:test`, or `ci:<pr>` once merged (needs `evidence.ciSatisfies`) |
 | — | `E_EVIDENCE_INVALID_DECISION` | `decision:<id>` atom — decision ID not found or not accepted/proposed in BRAIN |
 | — | `E_EVIDENCE_GIT_ROOT` | The CLEO root is not a git checkout — a LAYOUT fact, not a failing atom. One child repo, or a `commit:` SHA that exists in exactly one child, resolves automatically. Otherwise declare it: `"evidence": { "gitRoot": "<subdir>" }` in `.cleo/project-context.json`, or `CLEO_EVIDENCE_GIT_ROOT=<repo>` for one invocation |
@@ -324,40 +360,40 @@ CLEO_OWNER_OVERRIDE=1 \ CLEO_OWNER_OVERRIDE_REASON="incident 1234 hotfix" \ cleo
 
 All overrides append a line to `.cleo/audit/force-bypass.jsonl`. Use sparingly.
 
-**Owner only (owner decision 2026-10-16, T13790).** The override has no password prompt; CLEO honours it only from the owner. It is refused with `E_OVERRIDE_NOT_OWNER` (or `E_OVERRIDE_FORBIDDEN_AGENT_ROLE`), and every refusal is audited. The owner is the caller for whom all three hold:
+**Owner only (owner decision 2026-10-16, T13790; authority roots T15381).** The **owner-auth password** (which derives the enrolled Ed25519 key via scrypt) is the **only owner secret**. TTY presence (`isTtyPresent`) and `CLEO_AGENT_ROLE` are same-OS-user guardrails against accidental agent use, **not** authority: an agent inside a pty (such as Orca's) passes `isTtyPresent()`, and a shell without `CLEO_AGENT_ROLE` passes the role fence.
+
+The password-free `CLEO_OWNER_OVERRIDE=1` switch is a guardrail checked against:
 1. The process does not run as `worker`, `lead` or `subagent` (`CLEO_AGENT_ROLE`, as at bootstrap).
-2. The bound session is owner-marked: you started it yourself with `cleo session start --scope global --name owner --owner`.
-   - The mark is password-free.
-   - `--owner` is refused without an interactive terminal, or when any `CLEO_AGENT_ROLE` is set.
-   - No env var sets the mark, so a parent cannot hand it down. An agent with no `CLEO_AGENT_ROLE` therefore has no mark, and is fenced like a worker.
-   - `--owner-auth` and its password are only for the cap below; they do not mark a session.
-3. The call runs on your own terminal (stdin and stderr are a TTY).
+2. The bound session is owner-marked: you started it yourself with `cleo session start --scope global --name owner --owner` (refused without an interactive terminal or with any `CLEO_AGENT_ROLE` set; no env var sets the mark; `--owner-auth` does not mark a session).
+3. The call runs on a TTY (stdin and stderr are a TTY).
+4. When an owner is enrolled (or `.cleo/owner-settings.json` is tracked on the default branch), the enrollment is confirmed and matches tracked `.cleo/owner-settings.json` on the default branch (T15381); tampered, unconfirmed, or mismatched enrollments are refused.
 
-An agent spawned from your owner session binds to that same session, but its tool shell has no terminal, so it is not the owner by default.
+Every refusal is audited to `.cleo/audit/force-bypass.jsonl`. Because TTY and role are not authority against a hostile same-OS-user process (a pty wrapper or Orca pty passes TTY, and an unset role passes the role fence), cryptographic owner authority relies exclusively on the owner-auth password deriving the enrolled key pinned on the default branch.
 
-These are same-OS-user checks. A process that emulates a terminal (`script`, `expect`) can mark a session and pass the TTY check. A process that writes the session row directly is not stopped either. The owner accepted that trade-off for a password-free switch.
+**Per-session cap and owner enrollment (T13787, T15381).** A session may use at most `evidence.overrideCapPerSession` overrides (default 10, maximum 100). Past the cap, `E_OVERRIDE_CAP_EXCEEDED` names the setting. The old `CLEO_OWNER_OVERRIDE_WAIVER` file no longer lifts the cap: any agent could write one, so a set waiver is ignored and audited.
 
-**Per-session cap (owner decision 2026-10-16, T13787).** A session may use at most `evidence.overrideCapPerSession` overrides (default 10, maximum 100). Past the cap, `E_OVERRIDE_CAP_EXCEEDED` names the setting. The old `CLEO_OWNER_OVERRIDE_WAIVER` file no longer lifts the cap: any agent could write one, so a set waiver is ignored and audited.
+Only the owner changes the cap or signs owner approvals and authorizations. Both commands below require a session started with `cleo session start --scope global --name owner --owner-auth` and the owner-auth password matching the session's slow scrypt verifier (plus the TTY and role guardrails). A session started before T13787, which holds a bare HMAC, must start a new `--owner-auth` session. The first `cleo session start` on this build clears those old tokens, and `cleo doctor` warns while any remain.
+1. **Enroll once, explicitly:** `cleo config owner-enroll`. It derives an Ed25519 key from your password and anchors it in `.cleo/owner-settings.json` (git-tracked on the default branch like `.cleo/project.json`) and in the global store (`owner-enrollments.json` under the CLEO home). Commit `.cleo/owner-settings.json` to the default branch. A set never enrolls. Re-enrolling needs `cleo config owner-enroll --reset`. While the global record is intact, `--reset` needs the current owner's password, even if the project file is gone, because the global record keeps the key's salt.
 
-Only the owner changes the cap. Both commands below require the T1118 owner-auth checks, run yourself in an interactive terminal, in a session started with `cleo session start --scope global --name owner --owner-auth`: no restricted agent role, a TTY, and the password matching the session's owner-auth verifier. That verifier is a slow scrypt record. A session started before T13787, which holds a bare HMAC, must start a new `--owner-auth` session. The first `cleo session start` on this build clears those old tokens, and `cleo doctor` warns while any remain.
-1. **Enroll once, explicitly:** `cleo config owner-enroll`. It derives a key from your password and anchors it twice: in `.cleo/owner-settings.json` and in the global store (`owner-enrollments.json` under the CLEO home). The project file is tracked in git like `.cleo/project.json`, so commit it. A set never enrolls. Re-enrolling needs `cleo config owner-enroll --reset`. While the global record is intact, `--reset` needs the current owner's password, even if the project file is gone, because the global record keeps the key's salt.
-
-A password-free reset needs **both** anchors deliberately removed, including the global record outside the repo. That is also the only route after a lost password. A reset like that, or a plain enroll while git still holds a committed enrollment, is recorded as unproven (`resetFrom`). `cleo doctor` then **fails**, and the cap stays at 10, until you run `cleo config owner-enroll --confirm` with the current password. Any copy in git history counts, even one a later commit deleted or one left only in the reflog. A shallow clone, or git failing inside the work tree, cannot prove there was none, so the enrollment is unconfirmed too (`history-unavailable`). An agent that did the reset could confirm it too, so this is visibility, not prevention.
+**Default-branch pubkey pin, first enrollment, and password-free resets (T15381).** Every owner-authority check (overrides, owner approvals, release authorizations, owner settings, `goals.owner.*`, delegation) resolves the default branch from `refs/remotes/origin/HEAD` (guarded under `refs/remotes/origin/`) or existing `origin/main`/`origin/master` (or local `main`/`master` in a no-remote repo, never from editable `.cleo/config.json` or the current worktree), with `--no-replace-objects` (`GIT_NO_REPLACE_OBJECTS=1`), fails closed in detached or linked (non-main) worktrees, and refuses any key that differs from tracked `.cleo/owner-settings.json` on the default branch. A first enrollment in a git repository stays **unconfirmed** (`FAIL` in `cleo doctor` and `cleo briefing`, refused by all owner-authority checks) until `.cleo/owner-settings.json` is committed (and pushed when `origin` exists) to the default branch. Deleting `.cleo/owner-settings.json` on the default branch while git history holds a prior owner is treated as **tampering** (`FAIL`, refused, no self-confirm). A password-free reset (after removing both local anchors) stays sticky across repeated resets (`--reset` never clears `resetFrom` and an unconfirmed key never signs a rotation), and can **never** produce a key that owner-authority checks accept until tracked `.cleo/owner-settings.json` on the default branch matches and the owner runs `cleo config owner-enroll --confirm`. On read, the full default-branch history of `.cleo/owner-settings.json` is verified from the first commit: every key change must carry a signature from the immediately previous confirmed key bound to `projectKey`, previous key, new key, and previous commit SHA; any unsigned change, replay, or corrupt intermediate commit is marked `FAIL`.
 
 Every reset is audited loudly and drops earlier values.
 2. **Set:** `cleo config set evidence.overrideCapPerSession <n>`. The value is sealed with your key and never written to `config.json`.
 
-The cap falls back to 10, with a warning and an audit line, whenever owner state looks tampered:
-- `.cleo/owner-settings.json` is missing or unreadable while the global store has an enrollment;
-- the file names a key the global store never enrolled, or a different one;
+Owner-authority checks fail closed (and the cap falls back to 10, with a warning and an audit line) whenever owner state is unconfirmed or tampered:
+- `.cleo/owner-settings.json` is missing or unreadable while the global store, default branch, or git history has an enrollment;
+- the local file names a key the global store never enrolled, or differs from the global store;
+- the local key differs from tracked `.cleo/owner-settings.json` on the default branch, or the default-branch file was deleted after an earlier enrollment;
+- a first enrollment in a git repo has not yet been committed to the default branch, or an enrollment is an unconfirmed password-free reset (`resetFrom` set) or an unsigned default-branch rotation;
+- the check runs in a detached HEAD or linked (non-main) worktree, or `refs/remotes/origin/HEAD` points outside `refs/remotes/origin/`;
 - a value's seal does not verify.
 
-`cleo doctor` reports the enrollment (key fingerprint, when, which session, which terminal and parent process), or why it is ignored. It warns when any of these holds:
+`cleo doctor` reports the enrollment (key fingerprint, when, which session, which terminal and parent process), or FAILs on any key change, uncommitted first enrollment, unconfirmed reset, or tampering. `cleo briefing` also surfaces any owner key failure as FAIL until confirmed. `cleo doctor` warns when:
 - the enrollment or reset is less than 7 days old;
 - the enrolling parent was a terminal-faking wrapper (`script`, `expect`);
 - `.cleo/owner-settings.json` is git-ignored, untracked or uncommitted. Every enrollment, set and refused attempt goes to `force-bypass.jsonl` with old and new values.
 
-Threat model: against an agent running as the same OS user, tampering is **detectable, not preventable**. Such an agent can rewrite any local file, and a pty (`script`) passes the TTY check. So an agent could enroll first in a project nobody has enrolled. That is why enrollment is explicit, git-tracked and shown by `cleo doctor`. Check the fingerprint, and `--reset` it yourself if you did not enroll it. Who may use `CLEO_OWNER_OVERRIDE` at all is the owner-only rule above (T13790).
+Threat model and honest limits: the **owner-auth password is the only owner secret**; **TTY and `CLEO_AGENT_ROLE` are not authority**. Against an agent running as the same OS user, this design does **not** prevent every local or git takeover: anything an agent can merge to the default branch (for example, where branch protection requires 0 reviews) or rewrite locally with `git update-ref` alongside editing `<cleoHome>/owner-enrollments.json` is trusted once confirmed locally, and an agent on the same OS account can edit local git refs or files. Pinning to the default branch with `--no-replace-objects`, requiring previous-key rotation signatures for silent default-branch key changes, failing closed in detached/non-main worktrees, and reporting any uncommitted first enrollment or unsigned key change as `FAIL` in both `cleo doctor` and `cleo briefing` turn re-keying into visible detection and fail-closed refusal rather than claiming hard same-OS-user prevention.
 
 ### Tool resolution + result cache (ADR-061)
 

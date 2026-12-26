@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.45.0
+version: 3.51.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,13 +16,13 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.45.0
+  version: 3.51.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/docs.ts
     - packages/contracts/src/docs-taxonomy.ts
-  lastReviewed: 2026-11-27
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -74,6 +74,20 @@ main after the doc did), **duplicates** (same body, near-identical titles),
 post-merge sweep labels its tasks `docs-update`); `--strict` exits 2 on any
 finding, and the release cut runs it. When you change covered code, update the
 doc in the same PR.
+
+A procedure a task depends on (a query, command or schedule) lives in that
+task's **runbook** (T15039): one `--type runbook` doc per task, whose fenced
+code blocks are the commands and whose `Schedule:` line says when to run them.
+`cleo show` and `cleo focus` return it as `runbook`; a second runbook for the
+same task is refused with `E_DOC_DUPLICATE`, naming the `cleo docs update`
+that changes the existing one. Before you hand off, run
+`cleo docs citations <file>` (or `--doc <slug>`, `--content <text>`) on the
+handoff or note: it flags a task id no task carries, a claim that a procedure
+lives in a task with no runbook (run-it-in, lives-in, see-for and possessive
+phrasing only; history prose that merely names a task near a command is not a
+claim), a `cleo docs fetch` slug no doc has, and a backticked relative path
+found neither beside the citing file, up to its package root, nor in the
+repository, and exits 2 on any finding.
 
 `cleo docs doctor` (T13447) audits the docs store — dangling `local-file`
 pointers, docVersion skew vs the audit log, empty topics/related_tasks,
@@ -181,6 +195,7 @@ in `error.fix`.
 | `handoff` (session/agent transition) | `ct-documentor` (this skill) | `cleo docs add <ownerId> <path> --type handoff --slug handoff-<context>` |
 | `note` (conversational prose) | `ct-documentor` (`references/writing.md`) | `cleo docs add <ownerId> <path> --type note --slug <kebab-topic>` |
 | `llm-readme` (agent-facing) | `ct-documentor` (`references/writing.md`) | `cleo docs add <ownerId> <path> --type llm-readme --slug <kebab-topic>` |
+| `runbook` (a task's runnable procedure, T15039) | the task's worker | `cleo docs add <T####> <path> --type runbook --slug <kebab-topic>`; one per task, so change it with `cleo docs update <slug>` |
 
 Hard rule: EVERY canonical-type write goes through the SSoT. The coordinator
 rejects any subagent return that wrote raw markdown into `.cleo/adrs/`,
@@ -191,7 +206,7 @@ materializing through `cleo docs add` + (optionally) `cleo docs publish`.
 
 ## Kinds and names (T14107 · D11210)
 
-One kind per published directory; `cleo docs list-types` prints them (adr, spec, plan, research, guide, concept, reference, migration, release-note, note; handoffs are store-only and never published). Name a doc by its subject: lowercase kebab-case, at most 64 characters, with no task id, session id or date in it. The ADR number and the release-note version are allowed. Task and decision links and dates go in the doc's metadata. `cleo docs add` refuses a new slug that breaks the rule with `E_DOC_NAME_RULE` and a subject-only suggestion (existing docs keep their names and still read, update and fetch), CLEO's own minted slugs (ADR allocation, the spawn `{{TOPIC_SLUG}}`) follow it, and `cleo check canon docs` refuses a tracked doc whose name breaks the rule, naming the `git mv` that fixes it; the rule is implemented once in `packages/core/src/docs/doc-name-rule.ts` (`docNameViolation`), and names that broke it before it existed are in the shrink-only `scripts/.docs-name-baseline.json`.
+One kind per published directory; `cleo docs list-types` prints them (adr, spec, plan, research, guide, concept, reference, migration, release-note, note; handoffs and runbooks are store-only and never published). Name a doc by its subject: lowercase kebab-case, at most 64 characters, with no task id, session id or date in it. The ADR number and the release-note version are allowed. Task and decision links and dates go in the doc's metadata. `cleo docs add` refuses a new slug that breaks the rule with `E_DOC_NAME_RULE` and a subject-only suggestion, which `--apply-suggested` uses in place of the refused slug (existing docs keep their names and still read, update and fetch), CLEO's own minted slugs (ADR allocation, the spawn `{{TOPIC_SLUG}}`) follow it, and `cleo check canon docs` refuses a tracked doc whose name breaks the rule, naming the `git mv` that fixes it; the rule is implemented once in `packages/core/src/docs/doc-name-rule.ts` (`docNameViolation`), and names that broke it before it existed are in the shrink-only `scripts/.docs-name-baseline.json`.
 
 ## Update before create (T14109 · D11210)
 
@@ -231,12 +246,22 @@ Before adding a new doc, ALWAYS ask: is this **a new doc**, **a change to an exi
 
 **Canonical discovery path**: `cleo docs list` (browse by owner/type) → `cleo docs fetch <slug>` (read). Reserve `cleo docs query --similar <slug>` (ADVANCED — T10163) for near-duplicate collision checks and `cleo docs query "<text>"` for semantic queries.
 
+Use `cleo docs fetch <slug> --no-content` to check identity, hash, head and
+lineage without printing inline text or binary bytes. For raw UTF-8, use
+`--content` or `--decoded`. A missing slug suggests a retry that keeps
+`--content`. An explicit `--no-content` takes precedence in either order.
+
+Fetch and list load only the read path. Keep viewer startup, changeset parsing
+and write handlers inside the commands that use them. Check `cleo docs --help`
+for the full command list, including commands loaded on demand.
+
 ### Examples
 
 - **"Fix a typo in ADR-076 saga-first-class"** - `cleo docs update adr-076-saga-first-class --file /tmp/fixed.md --message "fix typo in §2"` (canonical - T10161). NOT a new doc. NOT a supersession. Just patch in place; T10161 squashes patches within a 5-minute window so consecutive typo fixes don't bloat the audit log.
 - **"Accept a spec that review signed off"** - `cleo docs update <slug> --status accepted` (T12654). `--status` alone changes only the lifecycle status (draft, proposed, accepted, superseded, archived, deprecated); the stored bytes are kept, so there is no need to re-supply `--file` or `--content`. Any content edit without `--status` resets the doc to `draft`.
 - **"Replace a doc's body from a pipe"** - `cat new.md | cleo docs update <slug> --content -` (T13564). As in `docs add`, `-` reads stdin; an empty or bare `-` body is refused, never stored.
 - **"Editing a doc another agent may touch"** - `cleo docs fetch <slug>` first, note `metadata.headVersionUid`, then `cleo docs update <slug> --file new.md --base-version-uid <headVersionUid>` (T13674). A stale base merges append edits into the head (`staleBaseMerged: true`) or records `sectionConflicts` — a concurrent writer's edit is never silently dropped; a base that no longer resolves is refused with `E_DOC_BASE_UNKNOWN`. `--file` must be UTF-8 text when a base is given (`E_DOC_BASE_UNSUPPORTED` otherwise). The update result's `headVersionUid` is the base for your next edit, so chained edits need no re-fetch.
+- **"`docs fetch` says doc not found"** - every slug `cleo docs list` shows resolves on `docs fetch` (envelope and `--content`) and `docs view`, including blob-store-only entries with no registry row (T14872). A miss is `E_NOT_FOUND` naming up to 5 nearest slugs (`error.details.candidates`) with `fix: cleo docs fetch <best>`; run that fix instead of guessing. A unique case-insensitive slug match resolves directly. A file path is not a doc ref: read the file, or import it with `cleo docs add <OWNER-ID> <file> --slug <kebab>`.
 - **"`docs fetch --content` says content not retrievable"** - the doc row exists but its bytes are not in the blob store. A doc synced from another device gets its bytes on the next `cleo cloud sync` (T13721): they travel encrypted on the stream, and the sync's `W_SYNC_DOC_BYTES_UNAVAILABLE` / `W_SYNC_DOC_BYTES_REFUSED` warnings say why when they cannot. Otherwise run `cleo docs doctor --repair`.
 - **"Trace an ADR to the decisions it ratifies"** - `cleo docs link-decision <adr-slug> D####` (T13598): the slug must be an existing doc and the decision a stored one, since a link is permanent. `cleo docs fetch <adr-slug>` then lists them as `linkedDecisions`. `cleo docs unlink-decision <adr-slug> D####` cannot be undone: the revoke is a permanent tombstone, and that pair can never be re-linked.
 

@@ -26,7 +26,11 @@
  */
 
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
+import { CleoError } from '../errors.js';
+import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import type { DataAccessor } from '../store/data-accessor.js';
+import { resolveBoundSessionId } from '../store/session-store.js';
+import { parseAcceptanceCriteria } from './acceptance-input.js';
 import { type AddTaskOptions, type AddTaskResult, addTask } from './add.js';
 
 // ---------------------------------------------------------------------------
@@ -41,6 +45,8 @@ export interface AddBatchOptions {
   tasks: AddTaskOptions[];
   /** Optional default parent ID applied when a task spec omits `parentId`. */
   defaultParent?: string;
+  /** Reject the batch when the parent's retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * When true, validate and predict IDs without writing to the database.
    * All tasks in the batch receive a synthetic ID of the form
@@ -195,6 +201,27 @@ export async function addBatchTasks(
   const results: AddTaskResult[] = [];
 
   await dataAccessor.transaction(async () => {
+    if (defaultParent && opts.expectedEpoch !== undefined) {
+      const parent = await dataAccessor.loadSingleTask(defaultParent);
+      const claim = parent?.claim
+        ? {
+            sessionId: await resolveBoundSessionId(cwd),
+            mode: 'acquire' as const,
+            now: new Date().toISOString(),
+            expectedEpoch: opts.expectedEpoch,
+          }
+        : undefined;
+      // @sync-side-effect task.claim.stale-epoch the parent generation is checked before any child is created
+      await dataAccessor.updateTaskFields(
+        defaultParent,
+        {},
+        {
+          expectedEpoch: opts.expectedEpoch,
+          ...(claim ? { claim } : {}),
+          keepVersion: true,
+        },
+      );
+    }
     for (let i = 0; i < taskSpecs.length; i++) {
       const spec = taskSpecs[i]!;
       const merged: AddTaskOptions = {
@@ -209,18 +236,19 @@ export async function addBatchTasks(
         // The outer transaction catch will rollback all prior inserts.
         const message =
           err instanceof Error ? err.message : `Unknown error in task spec at index ${i}`;
-        const contextErr = new Error(
-          `tasks.add-batch: failed at index ${i} (title: "${spec.title ?? '?'}"): ${message}`,
-        );
-        // Preserve exit code if available (CleoError shape)
-        const cleo = err as { exitCode?: number; fix?: string };
-        if (cleo.exitCode !== undefined) {
-          (contextErr as { exitCode?: number }).exitCode = cleo.exitCode;
+        const contextMessage = `tasks.add-batch: failed at index ${i} (title: "${spec.title ?? '?'}"): ${message}`;
+        if (err instanceof CleoError) {
+          // @sync-invariant none:input-shape preserves the original refusal while adding its batch index
+          throw new CleoError(err.code, contextMessage, {
+            cause: err,
+            codeName: err.codeName,
+            fix: err.fix,
+            alternatives: err.alternatives,
+            details: err.details,
+          });
         }
-        if (cleo.fix) {
-          (contextErr as { fix?: string }).fix = cleo.fix;
-        }
-        throw contextErr;
+        // @sync-invariant none:input-shape preserves a non-CLEO refusal while adding its batch index
+        throw new Error(contextMessage);
       }
     }
   });
@@ -245,7 +273,8 @@ export interface AddBatchTaskSpec {
   priority?: string;
   labels?: string[];
   type?: string;
-  acceptance?: string[];
+  /** Array, or a pipe-separated string split as `cleo add --acceptance` splits it (T14929). */
+  acceptance?: string[] | string;
   phase?: string;
   size?: string;
   notes?: string;
@@ -281,11 +310,47 @@ export async function tasksAddBatchOp(
   params: {
     tasks: AddBatchTaskSpec[];
     defaultParent?: string;
+    expectedEpoch?: number;
     dryRun?: boolean;
   },
 ): Promise<EngineResult<AddBatchResult>> {
+  if (params.expectedEpoch !== undefined && !params.defaultParent) {
+    // @sync-invariant none:input-shape an epoch guard without its parent is invalid before any write
+    return engineError('E_INVALID_INPUT', 'expectedEpoch requires defaultParent');
+  }
   // Map wire-format specs (parent) → AddTaskOptions (parentId)
-  const taskOpts: AddTaskOptions[] = params.tasks.map((spec) => ({
+  let taskOpts: AddTaskOptions[];
+  try {
+    taskOpts = params.tasks.map(toAddTaskOptions);
+  } catch (err) {
+    return batchError(err);
+  }
+
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+
+  const accessor = await getTaskAccessor(projectRoot);
+  try {
+    const result = await addBatchTasks(
+      {
+        tasks: taskOpts,
+        defaultParent: params.defaultParent,
+        expectedEpoch: params.expectedEpoch,
+        dryRun: params.dryRun,
+      },
+      accessor,
+      projectRoot,
+    );
+    return engineSuccess(result);
+  } catch (err) {
+    return batchError(err);
+  } finally {
+    await accessor.close();
+  }
+}
+
+/** Map one wire-format spec (`parent`, string or array `acceptance`) to {@link AddTaskOptions}. */
+function toAddTaskOptions(spec: AddBatchTaskSpec): AddTaskOptions {
+  return {
     title: spec.title,
     description: spec.description,
     // ADR-057 D2: wire field `parent` maps to Core internal `parentId`
@@ -294,7 +359,10 @@ export async function tasksAddBatchOp(
     priority: spec.priority as AddTaskOptions['priority'],
     labels: spec.labels,
     type: spec.type as AddTaskOptions['type'],
-    acceptance: spec.acceptance,
+    acceptance:
+      typeof spec.acceptance === 'string'
+        ? parseAcceptanceCriteria(spec.acceptance)
+        : spec.acceptance,
     phase: spec.phase,
     size: spec.size as AddTaskOptions['size'],
     notes: spec.notes,
@@ -303,29 +371,10 @@ export async function tasksAddBatchOp(
     scope: spec.scope as AddTaskOptions['scope'],
     severity: spec.severity as AddTaskOptions['severity'],
     forceDuplicate: spec.forceDuplicate,
-  }));
+  };
+}
 
-  const { getTaskAccessor } = await import('../store/data-accessor.js');
-  const accessor = await getTaskAccessor(projectRoot);
-  try {
-    const result = await addBatchTasks(
-      {
-        tasks: taskOpts,
-        defaultParent: params.defaultParent,
-        dryRun: params.dryRun,
-      },
-      accessor,
-      projectRoot,
-    );
-    return engineSuccess(result);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown batch error';
-    const cleo = err as { exitCode?: number; fix?: string };
-    return engineError<AddBatchResult>('E_BATCH_FAILED', message, {
-      exitCode: cleo.exitCode,
-      fix: typeof cleo.fix === 'string' ? cleo.fix : undefined,
-    });
-  } finally {
-    await accessor.close();
-  }
+/** Preserve a batch refusal's canonical code and exit code, falling back to `E_BATCH_FAILED`. */
+function batchError(err: unknown): EngineResult<AddBatchResult> {
+  return cleoErrorToEngineResult(err, 'E_BATCH_FAILED', 'Unknown batch error');
 }

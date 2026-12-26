@@ -7,6 +7,7 @@
 import type {
   MinimalTaskRecord,
   RecordProjectionDisclosure,
+  Task,
   TaskKind,
   TaskMatch,
   TaskPopulation,
@@ -16,6 +17,7 @@ import type {
   TasksFindResult,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { discloseProjection } from '../dispatch/mvi-projection.js';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
@@ -114,6 +116,15 @@ export interface FindTasksOptions {
    * @saga T9862
    */
   parent?: string;
+  /**
+   * Leave out terminal tasks (`done`, `cancelled`, and `archived` unless
+   * `includeArchive`) unless a status filter asks for one or the search is an
+   * id or `exact` title lookup. `cleo find` sets it by default and clears it
+   * for `--all`; other callers keep every status.
+   *
+   * @task T14929
+   */
+  openOnly?: boolean;
 }
 
 /** Result of finding tasks. */
@@ -123,6 +134,8 @@ export interface FindTasksResult {
   population: TaskPopulation;
   query: string;
   searchType: TaskMatch['kind'];
+  /** Matches left out by {@link FindTasksOptions.openOnly}; present only when it applied. */
+  hiddenTerminal?: number;
 }
 
 /**
@@ -343,6 +356,26 @@ export function extractInlineFilters(options: FindTasksOptions): FindTasksOption
 }
 
 /**
+ * The task ids a query names when it is exactly one id: "T123", "t123" or "123". The id as
+ * typed comes first, then the zero-stripped form (0852 -> T852) as a fallback.
+ *
+ * @param query - The raw search query.
+ * @returns Candidate ids in lookup order, or an empty list when the query is anything else.
+ * @task T14862
+ */
+export function bareTaskIds(query: string | undefined): string[] {
+  const m = /^\s*T?(\d+)\s*$/i.exec(query ?? '');
+  if (!m) return [];
+  const digits = m[1] as string;
+  // The id as typed comes first: a store can hold T002 and T000 (the live one holds T000-T099),
+  // and those must not collapse onto T2 / T0. The zero-stripped form is the fallback, so 0852
+  // and T0852 still reach T852 when no T0852 exists (T14862 review).
+  const typed = 'T' + digits;
+  const stripped = 'T' + digits.replace(/^0+(?=\d)/, '');
+  return stripped === typed ? [typed] : [typed, stripped];
+}
+
+/**
  * Search tasks lexically, by explicit fuzzy matching, ID, exact title, or filters.
  * Returns minimal fields only (context-efficient).
  *
@@ -362,6 +395,18 @@ export async function findTasks(
   cwd?: string,
   accessor?: DataAccessor,
 ): Promise<FindTasksResult> {
+  return (await searchTasks(rawOptions, cwd, accessor)).result;
+}
+
+/**
+ * {@link findTasks}, plus the whole record of every printed row by id
+ * (T15079), so `--verbose` and `--fields` read no row a second time.
+ */
+async function searchTasks(
+  rawOptions: FindTasksOptions,
+  cwd?: string,
+  accessor?: DataAccessor,
+): Promise<{ result: FindTasksResult; records: ReadonlyMap<string, Task> }> {
   const options = extractInlineFilters(rawOptions);
   const supportedFields: TaskMatch['fields'] = ['title', 'description', 'notes', 'id'];
   if (options.field && !supportedFields.includes(options.field as TaskMatch['fields'][number])) {
@@ -406,13 +451,35 @@ export async function findTasks(
 
   const acc = accessor ?? (await getTaskAccessor(cwd));
 
+  // T15079: summary rows, keeping only the text the search scores; archive
+  // rows come whole, so an archive search reads every row whole as before.
+  const textSearch = options.query != null && !options.id && !options.exact;
+  const summary = !options.includeArchive;
   const filters: TaskQueryFilters = {
     status: options.status,
     label: options.label,
     parentId: options.parent,
     kind: options.kind,
+    ...(summary && {
+      summary: true,
+      summaryKeep: textSearch
+        ? fields.filter((f): f is 'description' | 'notes' => f === 'description' || f === 'notes')
+        : [],
+    }),
   };
-  let allTasks = await readTaskPopulation(acc, filters, options.includeArchive);
+  // A bare id hit outranks every text match. Probe just those primary keys
+  // before copying the whole warm population. Misses still search free text.
+  const candidates =
+    !options.id && !options.exact && !options.fuzzy && !options.field
+      ? bareTaskIds(options.query)
+      : [];
+  const byId =
+    candidates.length && summary && !options.urgent
+      ? await readTaskPopulation(acc, { ...filters, ids: candidates })
+      : [];
+  let allTasks = byId.length
+    ? byId
+    : await readTaskPopulation(acc, filters, options.includeArchive);
 
   // T9905: unified urgency filter. Disjunctive across the two orthogonal axes:
   //   priority IN ('critical','high') OR severity IN ('P0','P1')
@@ -424,13 +491,24 @@ export async function findTasks(
   let searchType: FindTasksResult['searchType'];
   let queryStr: string;
 
-  if (options.id) {
-    // ID prefix search
+  // T14862: a query that IS a task id ("T123" or "123") resolves that task. Agents typed
+  // cleo find T852, got nothing, and fell back to listing 500 tasks. Only an EXACT id
+  // hit takes this path; any other query (including digits that match no task) is a
+  // normal text search, and --exact / --fuzzy / --field keep their text meaning.
+  const bareId = candidates.find((c) => allTasks.some((t) => t.id.toUpperCase() === c));
+  const bareIdHit = bareId !== undefined;
+
+  if (options.id || bareIdHit) {
+    // ID prefix search (--id), or the exact task a bare id names
     searchType = 'id';
-    queryStr = options.id;
-    const idQuery = options.id.toUpperCase();
+    queryStr = options.id ?? options.query ?? '';
+    const idQuery = (options.id ?? bareId ?? '').toUpperCase();
     results = allTasks
-      .filter((t) => t.id.toUpperCase().startsWith(idQuery) || t.id.toUpperCase().includes(idQuery))
+      .filter((t) =>
+        options.id
+          ? t.id.toUpperCase().startsWith(idQuery) || t.id.toUpperCase().includes(idQuery)
+          : t.id.toUpperCase() === idQuery,
+      )
       .map((t) => ({
         id: t.id,
         title: t.title,
@@ -445,7 +523,9 @@ export async function findTasks(
           kind: 'id',
           fields: ['id'],
           terms: [idQuery],
-          reason: 'Case-insensitive ID equality, prefix, or substring',
+          reason: options.id
+            ? 'Case-insensitive ID equality, prefix, or substring'
+            : 'Exact task ID (the query is a bare id)',
         },
         score:
           t.id.toUpperCase() === idQuery ? 100 : t.id.toUpperCase().startsWith(idQuery) ? 80 : 50,
@@ -561,8 +641,26 @@ export async function findTasks(
     const relevant =
       options.fuzzy && hasStrong ? scored.filter((r) => r.score >= RELEVANCE_STRONG_MIN) : scored;
 
-    results = relevant.sort((a, b) => b.score - a.score);
+    results = relevant;
   }
+
+  // T14929: open tasks by default, most recently updated first among equal scores.
+  const sourceById = new Map(allTasks.map((task) => [task.id, task]));
+  let hiddenTerminal: number | undefined;
+  // An explicit --status, an id lookup and an --exact title lookup (dedupe)
+  // see every status; --include-archive keeps the archived rows it asked for.
+  if (options.openOnly && !options.status && searchType !== 'id' && searchType !== 'exact') {
+    const terminal: ReadonlySet<string> = TERMINAL_TASK_STATUSES;
+    const hides = (status: string): boolean =>
+      terminal.has(status) && !(options.includeArchive && status === 'archived');
+    const open = results.filter((r) => !hides(r.status));
+    hiddenTerminal = results.length - open.length;
+    results = open;
+  }
+  const updatedAt = (id: string): string => sourceById.get(id)?.updatedAt ?? '';
+  results = results.sort(
+    (a, b) => b.score - a.score || updatedAt(b.id).localeCompare(updatedAt(a.id)),
+  );
 
   const total = results.length;
 
@@ -574,20 +672,39 @@ export async function findTasks(
   );
   results = rows;
 
+  // T15079: a printed row is disclosed against its whole record: the summary
+  // row plus its free text, read (and JSON-parsed) for the printed rows only.
+  // A task deleted since the population read is dropped.
+  if (summary) {
+    const text = await acc.loadTaskText(results.map((r) => r.id));
+    results = results.filter((r) => text.has(r.id));
+    population.returned = results.length;
+    population.truncated = results.length < population.matched;
+    for (const r of results) {
+      const source = sourceById.get(r.id);
+      if (source) sourceById.set(r.id, { ...source, ...text.get(r.id) });
+    }
+  }
+
+  const records = new Map<string, Task>();
   // Enrich each result with _next progressive disclosure directives
-  const sourceById = new Map(allTasks.map((task) => [task.id, task]));
   const enrichedResults = results.map((r) => {
     const source = sourceById.get(r.id);
     if (!source) throw new CleoError(ExitCode.GENERAL_ERROR, `Search source missing for ${r.id}`);
+    records.set(r.id, source);
     return discloseProjection({ ...source }, { ...r, _next: taskListItemNext(r.id) });
   });
 
   return {
-    results: enrichedResults,
-    total,
-    population,
-    query: queryStr,
-    searchType,
+    result: {
+      results: enrichedResults,
+      total,
+      population,
+      query: queryStr,
+      searchType,
+      ...(hiddenTerminal !== undefined ? { hiddenTerminal } : {}),
+    },
+    records,
   };
 }
 
@@ -609,7 +726,7 @@ export async function findTasks(
  */
 export async function taskFind(
   projectRoot: string,
-  query: string,
+  query?: string,
   limit?: number,
   options?: {
     id?: string;
@@ -628,11 +745,13 @@ export async function taskFind(
     label?: string;
     /** Filter by parent task ID — see {@link FindTasksOptions.parent}. @task T10108 */
     parent?: string;
+    /** Leave out terminal tasks — see {@link FindTasksOptions.openOnly}. @task T14929 */
+    openOnly?: boolean;
   },
 ): Promise<EngineResult<TasksFindResult>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
-    const findResult = await findTasks(
+    const { result: findResult, records } = await searchTasks(
       {
         query,
         id: options?.id,
@@ -647,28 +766,26 @@ export async function taskFind(
         urgent: options?.urgent,
         label: options?.label,
         parent: options?.parent,
+        openOnly: options?.openOnly,
       },
       projectRoot,
       accessor,
     );
 
     if (options?.verbose || options?.fields) {
-      const fullResults: TaskRecord[] = [];
-      for (const r of findResult.results) {
-        const task = await accessor.loadSingleTask(r.id);
-        if (!task)
-          throw new CleoError(
-            ExitCode.GENERAL_ERROR,
-            `Task ${r.id} disappeared during search projection; retry the query`,
-          );
-        fullResults.push({ ...taskToRecord(task), match: r.match });
-      }
+      // T15079: the records the search already read whole.
+      const fullResults: TaskRecord[] = findResult.results.map((r) => {
+        const task = records.get(r.id);
+        if (!task) throw new CleoError(ExitCode.GENERAL_ERROR, `Search record missing for ${r.id}`);
+        return { ...taskToRecord(task), match: r.match };
+      });
       return engineSuccess({
         results: fullResults,
         total: findResult.total,
         population: findResult.population,
         query: findResult.query,
         searchType: findResult.searchType,
+        ...hiddenField(findResult),
       });
     }
 
@@ -699,10 +816,16 @@ export async function taskFind(
       population: findResult.population,
       query: findResult.query,
       searchType: findResult.searchType,
+      ...hiddenField(findResult),
     });
   } catch (err: unknown) {
     // T9940: preserve CleoError LAFS codes; non-CleoError → E_INTERNAL,
     // never the misleading E_NOT_INITIALIZED blanket label.
     return cleoErrorToEngineResult(err, 'E_INTERNAL', 'Failed to search tasks');
   }
+}
+
+/** The `hiddenTerminal` count as a spreadable field, absent when open-only did not apply. */
+function hiddenField(result: FindTasksResult): { hiddenTerminal?: number } {
+  return result.hiddenTerminal !== undefined ? { hiddenTerminal: result.hiddenTerminal } : {};
 }

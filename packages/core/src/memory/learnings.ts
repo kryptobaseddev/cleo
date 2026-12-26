@@ -15,6 +15,7 @@ import { getBrainAccessor } from '../store/memory-accessor.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { upsertGraphNode } from './graph-auto-populate.js';
 import { computeLearningQuality } from './quality-scoring.js';
+import { typedStoreError } from './typed-store-error.js';
 
 /** Parameters for storing a new learning. */
 export interface StoreLearningParams {
@@ -28,6 +29,7 @@ export interface StoreLearningParams {
    * T992: Internal flag — when true, bypasses the verifyAndStore gate.
    * Set only by storeVerifiedCandidate in extraction-gate.ts to avoid
    * infinite recursion (gate → storeVerifiedCandidate → storeLearning → gate).
+   * Skips admission only; capture authority defaults still apply.
    * External callers MUST NOT set this flag.
    */
   _skipGate?: boolean;
@@ -64,6 +66,12 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
     throw new Error('Confidence must be between 0.0 and 1.0');
   }
 
+  // Capture labels describe provenance; they never establish owner authority.
+  const isTranscript = params.source.includes('transcript:ses_');
+  const sourceConfidence = isTranscript ? ('speculative' as const) : ('agent' as const);
+  const memoryTier = 'short' as const;
+  const memoryType = isTranscript ? ('episodic' as const) : ('semantic' as const);
+
   // T992: Route through verifyCandidate gate unless called internally from
   // storeVerifiedCandidate (which already ran the gate before calling here).
   // Uses verifyCandidate (not verifyAndStore) to avoid double-writes — this
@@ -71,53 +79,28 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
   if (!params._skipGate) {
     const { verifyCandidate } = await import('./extraction-gate.js');
     const isManualSrc = params.source.includes('manual') || params.source.includes('owner');
-    const isTranscriptSrc = params.source.includes('transcript:ses_');
-    const sourceConf = isManualSrc
-      ? ('owner' as const)
-      : isTranscriptSrc
-        ? ('speculative' as const)
-        : ('agent' as const);
     const gateResult = await verifyCandidate(projectRoot, {
       text: params.insight.trim(),
       memoryType: 'semantic',
-      tier: isManualSrc ? 'medium' : 'short',
+      tier: memoryTier,
       confidence: params.confidence,
       source: isManualSrc ? 'manual' : 'transcript',
-      sourceConfidence: sourceConf,
-      trusted: isManualSrc,
+      sourceConfidence,
+      trusted: false,
     });
     if (gateResult.action !== 'stored') {
-      // Gate merged, rejected, or queued — return best available representation
-      const existing = gateResult.id
-        ? await (await getBrainAccessor(projectRoot)).getLearning(gateResult.id).catch(() => null)
-        : null;
-      if (existing) {
-        return { ...existing, applicableTypes: JSON.parse(existing.applicableTypesJson || '[]') };
-      }
-      // Fallback: return minimal shape when no existing entry found
+      const existing =
+        gateResult.action === 'merged' && gateResult.id
+          ? await (await getBrainAccessor(projectRoot)).getLearning(gateResult.id)
+          : null;
+      // @sync-invariant none:local-only report the existing gate outcome to this caller, without changing the accepted rows
+      if (!existing) throw typedStoreError('learning', gateResult);
       return {
-        id: gateResult.id ?? '',
-        insight: params.insight.trim(),
-        source: params.source,
-        confidence: params.confidence,
-        actionable: params.actionable ?? false,
-        application: params.application ?? null,
-        applicableTypesJson: '[]',
-        applicableTypes: [],
-        qualityScore: 0,
-        memoryTier: 'short' as const,
-        memoryType: 'semantic' as const,
-        sourceConfidence: sourceConf,
-        verified: false,
-        contentHash: '',
-        createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
-        updatedAt: null,
-        tierPromotedAt: null,
-        tierPromotionReason: null,
-        invalidAt: null,
-        pruneCandidateAt: null,
-        citationCount: 0,
-        pruneCandidate: false,
+        ...existing,
+        applicableTypes: JSON.parse(existing.applicableTypesJson || '[]'),
+        stored: false as const,
+        gateAction: 'merged' as const,
+        gateReason: gateResult.reason,
       };
     }
     // Gate approved — fall through to native storage below (no recursion needed).
@@ -140,6 +123,14 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
     });
 
     const updated = await accessor.getLearning(duplicate.id);
+    if (!updated) {
+      // @sync-invariant none:local-only read-back failed after the merge, so this call cannot return the updated row
+      throw typedStoreError('learning', {
+        action: 'merged',
+        id: duplicate.id,
+        reason: 'normalized-duplicate',
+      });
+    }
 
     // Refresh graph node for the updated learning (best-effort, T537).
     upsertGraphNode(
@@ -155,35 +146,13 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
     });
 
     return {
-      ...updated!,
-      applicableTypes: JSON.parse(updated!.applicableTypesJson || '[]'),
+      ...updated,
+      stored: false as const,
+      gateAction: 'merged' as const,
+      gateReason: 'normalized-duplicate',
+      applicableTypes: JSON.parse(updated.applicableTypesJson || '[]'),
     };
   }
-
-  // T549 Wave 1-A: Tier routing for learnings.
-  // Learnings are short-term semantic entries — they start unverified and must earn promotion.
-  // sourceConfidence routing (spec §4.1 Decision Tree):
-  //   - source contains 'manual' → 'owner' (manually entered learnings are owner-stated)
-  //   - source contains 'transcript:ses_' → 'speculative' (transcript-extracted, low confidence)
-  //   - otherwise → 'agent' (agent-generated during session grading, hooks, etc.)
-  // memoryTier routing:
-  //   - source contains 'manual' → 'medium' (owner-stated facts skip short-term)
-  //   - otherwise → 'short' (auto/agent learnings start short-term, consolidator promotes)
-  // memoryType routing (spec §4.1 Decision Tree for memoryType):
-  //   - source contains 'transcript:ses_' → 'episodic' (event-specific insight)
-  //   - otherwise → 'semantic' (declarative factual learning)
-  // Owner-stated learnings are ground truth (auto-verified).
-  // Transcript-extracted and agent-inferred start unverified — consolidator promotes.
-  const isManual = params.source.includes('manual') || params.source.includes('owner');
-  const isTranscript = params.source.includes('transcript:ses_');
-  const sourceConfidence = isManual
-    ? ('owner' as const)
-    : isTranscript
-      ? ('speculative' as const)
-      : ('agent' as const);
-  const memoryTier = isManual ? ('medium' as const) : ('short' as const);
-  const memoryType = isTranscript ? ('episodic' as const) : ('semantic' as const);
-  const verified = isManual;
 
   // Compute quality score from confidence, actionability, content richness,
   // and T549 source multiplier.
@@ -216,7 +185,7 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
     memoryTier,
     memoryType,
     sourceConfidence,
-    verified,
+    verified: false,
     // T737: content hash for dedup gating
     contentHash: contentHashValue,
   };
@@ -242,6 +211,7 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
 
   return {
     ...saved,
+    stored: true as const,
     applicableTypes: JSON.parse(saved.applicableTypesJson || '[]'),
   };
 }

@@ -9,8 +9,10 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   AcceptanceGate,
+  ClosureWaiver,
   DisposeWorktreeResult,
   KnowledgeCoverage,
+  LocalAncestryMode,
   Task,
   TaskRecord,
   TaskRef,
@@ -44,6 +46,7 @@ import { createOperationExecutionContext, trackBackgroundOp } from '../store/bac
 import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { assertTaskVersion, nextTaskVersion, taskVersion } from '../store/task-version.js';
 import {
   appendAcCoverageForceBypass,
@@ -56,6 +59,8 @@ import {
 } from './ac-coverage-gate.js';
 import { type AcCoverageAccessor, completionCoverageAccessor } from './ac-table.js';
 import { assertCancelledChildrenWaived } from './cancelled-child-waiver.js';
+import { closureWaiversOf, waivedPrOf } from './closure-waiver.js';
+import type { MergedCiOutcome } from './complete-ci.js';
 import { buildRollupEvidence, isCoordinationParent } from './coordination-parent.js';
 import { createAcceptanceEnforcement } from './enforcement.js';
 import { epicStageBlockers, stageGateModeFrom, stageGateRemedy } from './epic-enforcement.js';
@@ -125,6 +130,8 @@ export interface CompleteTaskOptions {
    * @task T10509
    */
   waiveReason?: string;
+  /** Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row. */
+  waiveApprovedBy?: string;
   /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate (PM-Core V2
    * design-point 4). When a parent has `cancelled` children, completion is
@@ -163,6 +170,8 @@ export interface CompleteTaskOptions {
    * @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree merging (`cleo complete --no-integrate`). Terminal-task
    * cleanup still releases locks and removes proven-safe worktrees, keeping branches.
@@ -181,6 +190,12 @@ export interface TaskCompletionReceiptSummary {
   receiptId: string;
   /** Ed25519 signature (present for RemoteBackend; stub until llmtxt T461). */
   signature?: string;
+  /** Ancestry mode recorded when completed in a local-only git repository (T15353). */
+  ancestryMode?: 'local-ancestry';
+  /** Local default branch used for local-ancestry verification (T15353). */
+  defaultBranch?: string;
+  /** Local merge commit SHA when the task landed on the local default branch (T15353). */
+  mergeCommitSha?: string;
 }
 
 /** Result of completing a task. */
@@ -205,6 +220,11 @@ export interface CompleteTaskResult {
    * when running in VITEST with no audit layer.
    */
   receipt?: TaskCompletionReceiptSummary;
+  /**
+   * Local-ancestry completion mode recorded when a remote-less git repository
+   * completed without a remote merge-status lookup (T15353).
+   */
+  localAncestry?: LocalAncestryMode;
   /**
    * What completion did with the task's worktree branch (T14053). Absent only
    * when the integration helper could not load.
@@ -338,6 +358,7 @@ async function enforceAcCoverageGate(
   options: CompleteTaskOptions,
   projectRoot: string,
   accessor: AcCoverageAccessor,
+  closureWaiver?: ClosureWaiver,
 ): Promise<void> {
   // 1. Validate `--waive-ac` arrives with a reason. Operators that pass
   //    `--waive-ac` alone get a hard rejection — the reason is the
@@ -388,8 +409,29 @@ async function enforceAcCoverageGate(
         timestamp: new Date().toISOString(),
         taskId: options.taskId,
         reason: ownerReason,
-        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        actor: resolveAuditActor(),
         unsatisfied: coverage.unsatisfied,
+      },
+      projectRoot,
+    );
+    return;
+  }
+
+  // 3b. T14812: an approved ac-mapping-needed closure waiver stands in for the
+  //     per-criterion evidence on this task only. It is audited next to the
+  //     --waive-ac rows, and the task is marked closed-by-waiver.
+  if (closureWaiver) {
+    await appendAcWaiverAudit(
+      {
+        timestamp: new Date().toISOString(),
+        taskId: options.taskId,
+        waivedAcs: coverage.unsatisfied.map((u) => u.acId),
+        waivedAliases: coverage.unsatisfied.map((u) => u.alias),
+        reason: closureWaiver.reason,
+        actor: resolveAuditActor(),
+        unresolvedTokens: [],
+        approvedBy: closureWaiver.approvedBy,
+        closureWaiverId: closureWaiver.id,
       },
       projectRoot,
     );
@@ -419,8 +461,9 @@ async function enforceAcCoverageGate(
         waivedAcs: resolved.acIds,
         waivedAliases: resolved.aliases,
         reason: (options.waiveReason ?? '').trim(),
-        actor: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+        actor: resolveAuditActor(),
         unresolvedTokens,
+        ...(options.waiveApprovedBy?.trim() ? { approvedBy: options.waiveApprovedBy.trim() } : {}),
       },
       projectRoot,
     );
@@ -485,6 +528,7 @@ export async function withTaskWriteTransaction<T>(
  * const completed = await completeTask({ taskId: 'T123' }, projectRoot);
  * ```
  * @task T4461
+ * @sync-side-effect task.claim.stale-epoch an expected claim generation is checked under the completion write lock
  */
 export async function completeTask(
   options: CompleteTaskOptions,
@@ -518,6 +562,22 @@ export async function completeTask(
   // fresh shell. The `cleo verify` E_ALREADY_DONE guard (ADR-051 §11.1
   // evidence immutability) is a different path and is NOT loosened.
   if (task.status === 'done') {
+    if (options.expectedEpoch !== undefined) {
+      // @sync-side-effect task.claim.stale-epoch the no-op write proves the expected generation under the write lock
+      await acc.updateTaskFields(
+        options.taskId,
+        {},
+        {
+          claim: {
+            sessionId: await resolveBoundSessionId(completionRoot),
+            mode: 'release',
+            now: new Date().toISOString(),
+            expectedEpoch: options.expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+    }
     return {
       task,
       alreadyCompleted: true,
@@ -591,7 +651,7 @@ export async function completeTask(
             unresolvedDeps,
             waiverReason,
             timestamp: new Date().toISOString(),
-            agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+            agent: resolveAuditActor(),
           },
           cwd,
         );
@@ -617,6 +677,8 @@ export async function completeTask(
 
   // T14163: a manifest-only change's post-merge stand-in, recorded on completion.
   let testsPassedStandIn: { mergeCommit: string; importers: string[] } | undefined;
+  // T15353: local-ancestry mode when completing in a remote-less git repo.
+  let localAncestry: LocalAncestryMode | undefined;
   if (enforcement.verificationEnabled && task.type !== 'epic') {
     if (!task.verification) {
       throw new CleoError(
@@ -650,21 +712,47 @@ export async function completeTask(
     const { satisfyGatesFromMergedCi } = await import('./complete-ci.js');
     // T13637: with `cleo done --pr <n>`, derive the change set through that PR
     // as the plan did, so plan and completion judge the same carrier.
+    // T14812: a pr-unverified closure waiver stands in for the PR evidence the task cannot
+    // have; merged CI is still read, and red or unfinished CI still refuses below.
+    const recordedPrWaiver = closureWaiversOf(task).find((w) => w.gate === 'pr-unverified');
+    // T14831: a waiver recorded for one PR covers only that PR, so a waiver on
+    // PR 41 cannot close the task through --pr 42.
+    const prWaiver =
+      recordedPrWaiver &&
+      (options.prNumber === undefined ||
+        recordedPrWaiver.prNumber === undefined ||
+        recordedPrWaiver.prNumber === options.prNumber)
+        ? recordedPrWaiver
+        : undefined;
+    // T14820: the waiver's PR carries the closure when none is named.
+    const closingPr = options.prNumber ?? (prWaiver ? waivedPrOf(task) : undefined);
     const derived =
-      options.prNumber === undefined
+      closingPr === undefined
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
             task,
             storeRoot: completionRoot,
-            prNumber: options.prNumber,
+            prNumber: closingPr,
           });
-    const mergedCi = await satisfyGatesFromMergedCi(
+    let mergedCi: MergedCiOutcome = await satisfyGatesFromMergedCi(
       task,
       completionRoot,
       requiredGates,
       derived ? { merge: { derived } } : {},
     );
-    if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
+    if (mergedCi.kind === 'skipped') {
+      testsPassedStandIn = mergedCi.testsPassedStandIn;
+      localAncestry = mergedCi.localAncestry;
+    }
+    // T14831: a pr-unverified waiver stands in for a PR whose required checks were never
+    // found (it merged before CI existed). 'cleo done --pr' judges that PR and refused,
+    // while 'cleo complete' succeeded. The decision uses the structured flag from the
+    // pr/ci validators, never the reason text: every required-check evaluation behind the
+    // refusal (the PR head's and the merge commit's) must be 'missing'. Checks that ran
+    // and failed, and checks still pending, on either side still refuse.
+    if (prWaiver && mergedCi.kind === 'ci-red' && mergedCi.requiredChecksMissing === true) {
+      mergedCi = { kind: 'skipped', testsPassedReason: null, qaPassedReason: null };
+    }
     if (mergedCi.kind === 'wait-for-ci' || mergedCi.kind === 'ci-red') {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
@@ -698,7 +786,25 @@ export async function completeTask(
 
     const missingRequiredGates = findMissingRequiredGates(verification.gates, requiredGates);
 
-    if (missingRequiredGates.length > 0 || verification.passed !== true) {
+    // T14812: a waiver covers a gate that has no evidence (the PR cannot supply it). A gate
+    // recorded as failed, or a verification that failed with every gate set (a typed gate),
+    // is not missing evidence, so it still refuses.
+    // A gate reads false until evidence is recorded; it is failed only when a verify set it to
+    // false (the failure log says so) or a typed gate result failed.
+    const failedRequiredGates = requiredGates.filter(
+      (g) =>
+        verification.gates?.[g] === false &&
+        (verification.failureLog ?? []).some((f) =>
+          f.reason.startsWith('Gate ' + g + ' set to false'),
+        ),
+    );
+    const typedGateFailed = (verification.gateResults ?? []).some((r) => r.result === 'fail');
+    const refusedByGates = prWaiver
+      ? failedRequiredGates.length > 0 ||
+        typedGateFailed ||
+        (missingRequiredGates.length === 0 && verification.passed !== true)
+      : missingRequiredGates.length > 0 || verification.passed !== true;
+    if (refusedByGates) {
       const exitCode =
         enforcement.lifecycleMode === 'strict'
           ? ExitCode.LIFECYCLE_GATE_FAILED
@@ -706,7 +812,8 @@ export async function completeTask(
 
       throw new CleoError(
         exitCode,
-        `Task ${options.taskId} failed verification gates: ${missingRequiredGates.join(', ') || 'verification.passed=false'}` +
+        `Task ${options.taskId} failed verification gates: ${(prWaiver ? failedRequiredGates : missingRequiredGates).join(', ') || 'verification.passed=false'}` +
+          (prWaiver ? ' (a waiver covers missing evidence, not a failed gate)' : '') +
           (mergedCi.kind === 'skipped' && mergedCi.ciUnavailable
             ? ` (merged CI could not stand in: ${mergedCi.ciUnavailable})`
             : '') +
@@ -726,7 +833,7 @@ export async function completeTask(
     // T12656 (D11150): a scoped testsPassed counts before merge only;
     // T12965: a tree-bound test-run counts only while its tree stands. Merged
     // CI already replaced either above when it could.
-    if (mergedCi.kind === 'skipped' && mergedCi.testsPassedReason) {
+    if (!prWaiver && mergedCi.kind === 'skipped' && mergedCi.testsPassedReason) {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
@@ -740,7 +847,7 @@ export async function completeTask(
     }
     // T13427: a qa-run receipt counts only while its tree stands; merged CI
     // already replaced it above when it could.
-    if (mergedCi.kind === 'skipped' && mergedCi.qaPassedReason) {
+    if (!prWaiver && mergedCi.kind === 'skipped' && mergedCi.qaPassedReason) {
       // @sync-invariant none:local-only completion-time evidence gate on the local verification record; nothing is written
       throw new CleoError(
         enforcement.lifecycleMode === 'strict'
@@ -818,7 +925,7 @@ export async function completeTask(
         })),
         reason: options.acknowledgeRisk,
         timestamp: new Date().toISOString(),
-        agent: process.env.CLEO_AGENT_ID ?? 'cleo',
+        agent: resolveAuditActor(),
       });
     } catch (err) {
       console.warn(
@@ -865,7 +972,7 @@ export async function completeTask(
           pendingChildIds: pendingChildren.map((c) => c.id),
           overrideReason: options.overrideReason,
           timestamp: new Date().toISOString(),
-          agent: process.env['CLEO_AGENT_ID'] ?? 'cleo',
+          agent: resolveAuditActor(),
         },
         cwd,
       );
@@ -952,7 +1059,7 @@ export async function completeTask(
           {
             projectId: info.projectId,
             projectRoot: completionRoot,
-            actor: process.env.CLEO_AGENT_ID ?? 'cleo',
+            actor: resolveAuditActor(),
             operation: 'tasks.complete',
             idempotencyKey: `${options.taskId}:${randomUUID()}`,
           },
@@ -1003,11 +1110,12 @@ export async function completeTask(
         typeof process.env.CLEO_SESSION_ID === 'string' && process.env.CLEO_SESSION_ID.length > 0
           ? process.env.CLEO_SESSION_ID
           : undefined,
-      agentId: process.env.CLEO_AGENT_ID ?? 'cleo',
+      agentId: resolveAuditActor(),
       projectRoot: resolveOrCwd(cwd),
       label: `complete:${options.taskId}`,
     },
     async () =>
+      // @sync-side-effect task.claim.stale-epoch the expected generation is revalidated inside this transaction
       withTaskWriteTransaction(acc, async (tx) => {
         // A SQLITE_BUSY retry re-runs this callback in a new transaction: its
         // revalidations and parent rollup must run again, never reuse a
@@ -1041,6 +1149,22 @@ export async function completeTask(
         }
         assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, initialTask);
         assertTaskVersion(options.taskId, current, taskVersion(initialTask), initialTask);
+        if (options.expectedEpoch !== undefined) {
+          // @sync-side-effect task.claim.stale-epoch the no-op write proves the expected generation under the write lock
+          await tx.updateTaskFields(
+            options.taskId,
+            {},
+            {
+              claim: {
+                sessionId: await resolveBoundSessionId(completionRoot),
+                mode: 'release',
+                now: new Date().toISOString(),
+                expectedEpoch: options.expectedEpoch,
+              },
+              keepVersion: true,
+            },
+          );
+        }
         const currentCriteria = await tx.getAcRows(options.taskId);
         if (
           (initialTask.acceptance ?? []).some((item) => typeof item !== 'string') ||
@@ -1059,6 +1183,7 @@ export async function completeTask(
           options,
           completionRoot,
           completionCoverageAccessor(task, tx, (id) => acc.loadSingleTask(id), currentCriteria),
+          closureWaiversOf(task).find((w) => w.gate === 'ac-mapping-needed'),
         );
 
         // Auto-advance pipelineStage: IVTR execution stages → release (T719)
@@ -1088,16 +1213,26 @@ export async function completeTask(
         task.status = 'done';
         task.completedAt = now;
         task.updatedAt = nextTaskVersion(current, now);
-        // T14163: record why a scoped post-merge run stood in for a
-        // manifest-only workspace change, so the reason outlives this command.
+        // T14163 / T15353: record why a scoped run stood in (manifest-scoped
+        // importers or local-ancestry mode in a no-remote repo), so the reason
+        // outlives this command on the persisted task record.
         const testsEvidence = task.verification?.evidence?.testsPassed;
-        if (testsPassedStandIn && testsEvidence)
+        if (testsPassedStandIn && testsEvidence) {
           testsEvidence.standIn = {
             kind: 'manifest-scoped',
             mergeCommit: testsPassedStandIn.mergeCommit,
             importers: testsPassedStandIn.importers,
             recordedAt: now,
           };
+        } else if (localAncestry && testsEvidence && !testsEvidence.standIn) {
+          testsEvidence.standIn = {
+            kind: 'local-ancestry',
+            defaultBranch: localAncestry.defaultBranch,
+            reason: localAncestry.reason,
+            ...(localAncestry.mergeCommitSha ? { mergeCommit: localAncestry.mergeCommitSha } : {}),
+            recordedAt: now,
+          };
+        }
 
         if (options.notes) {
           const timestampedNote = `${new Date()
@@ -1111,6 +1246,15 @@ export async function completeTask(
         if (options.changeset) {
           if (!task.notes) task.notes = [];
           task.notes.push(`Changeset: ${options.changeset}`);
+        }
+
+        // T14812: a task closed over a waiver says so on its record.
+        const closedWaivers = closureWaiversOf(task);
+        if (closedWaivers.length > 0) {
+          if (!task.notes) task.notes = [];
+          task.notes.push(
+            `Closed by waiver (not by evidence): ${closedWaivers.map((w) => `${w.id} ${w.gate}, approved by ${w.approvedBy}`).join('; ')}`,
+          );
         }
 
         // Check if parent epic should auto-complete
@@ -1361,7 +1505,20 @@ export async function completeTask(
             action: 'task_completed',
             taskId: options.taskId,
             actor: 'system',
-            details: { title: task.title, previousStatus: before.status },
+            details: {
+              title: task.title,
+              previousStatus: before.status,
+              ...(localAncestry
+                ? {
+                    ancestryMode: localAncestry.mode,
+                    defaultBranch: localAncestry.defaultBranch,
+                    localAncestryReason: localAncestry.reason,
+                    ...(localAncestry.mergeCommitSha
+                      ? { mergeCommitSha: localAncestry.mergeCommitSha }
+                      : {}),
+                  }
+                : {}),
+            },
             before: null,
             after: { title: task.title, previousStatus: before.status },
           });
@@ -1569,6 +1726,15 @@ export async function completeTask(
       ? {
           receiptId: receipt.sessionId,
           ...(receipt.signature ? { signature: receipt.signature } : {}),
+          ...(localAncestry
+            ? {
+                ancestryMode: localAncestry.mode,
+                defaultBranch: localAncestry.defaultBranch,
+                ...(localAncestry.mergeCommitSha
+                  ? { mergeCommitSha: localAncestry.mergeCommitSha }
+                  : {}),
+              }
+            : {}),
         }
       : undefined;
 
@@ -1579,6 +1745,7 @@ export async function completeTask(
     ...(autoCompleted.length > 0 && { autoCompleted }),
     ...(unblockedTasks.length > 0 && { unblockedTasks }),
     ...(receiptSummary ? { receipt: receiptSummary } : {}),
+    ...(localAncestry ? { localAncestry } : {}),
     ...(integration ? { integration } : {}),
     ...(worktreeRelease.length > 0 ? { worktreeRelease } : {}),
   };
@@ -1593,6 +1760,11 @@ interface CompleteEngineSuccess {
   task: TaskRecord;
   autoCompleted?: string[];
   unblockedTasks?: Array<{ id: string; title: string }>;
+  /**
+   * Local-ancestry completion mode recorded when a remote-less git repository
+   * completed without a remote merge-status lookup (T15353).
+   */
+  localAncestry?: LocalAncestryMode;
   /**
    * `true` when the task was already `done` and the complete call was an
    * idempotent no-op (T12102 / gh#1196). Accompanies {@link note}; exit
@@ -1701,6 +1873,11 @@ export interface TaskCompleteEngineOptions {
    */
   waiveReason?: string;
   /**
+   * Who approved the {@link waiveAc} waiver (T14812); recorded in the audit row.
+   * @see CompleteTaskOptions.waiveApprovedBy
+   */
+  waiveApprovedBy?: string;
+  /**
    * Reason for waiving the `E_CANCELLED_CHILD_NO_WAIVER` gate.
    * @see CompleteTaskOptions.cancelledChildWaiverReason
    * @saga T10538 (PM-Core V2 agent-trust)
@@ -1725,12 +1902,38 @@ export interface TaskCompleteEngineOptions {
    * @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree integration (`--no-integrate`).
    * @see CompleteTaskOptions.noIntegrate
    * @task T14053
    */
   noIntegrate?: boolean;
+  /** T14776: complete although the task worktree holds unsaved work (`--abandon-local`). */
+  abandonLocal?: boolean;
+  /** T14776: why the unsaved local work may be left behind (`--reason`). */
+  abandonReason?: string;
+}
+
+/**
+ * T14805: end each finished task's worker (its session leases, its lane queue place
+ * and its process group). Best-effort and idempotent: a cleanup failure never undoes
+ * a completion; leases lapse and records are swept. Loaded lazily so the read paths
+ * stay off the worker modules.
+ *
+ * @param projectRoot - The project.
+ * @param taskIds - The finished tasks.
+ */
+async function endFinishedWorkers(projectRoot: string, taskIds: readonly string[]): Promise<void> {
+  try {
+    const { endTaskWorker } = await import('../orchestrate/worker-finish.js');
+    for (const id of taskIds) {
+      await endTaskWorker(id, projectRoot);
+    }
+  } catch {
+    // A cleanup failure never undoes a completion.
+  }
 }
 
 /**
@@ -1765,9 +1968,11 @@ export async function taskComplete(
         acknowledgeRisk: opts.acknowledgeRisk,
         waiveAc: opts.waiveAc,
         waiveReason: opts.waiveReason,
+        waiveApprovedBy: opts.waiveApprovedBy,
         cancelledChildWaiverReason: opts.cancelledChildWaiverReason,
         waiveDependsReason: opts.waiveDependsReason,
         expectedUpdatedAt: opts.expectedUpdatedAt,
+        expectedEpoch: opts.expectedEpoch,
         ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
         ...(opts.noIntegrate ? { noIntegrate: true } : {}),
       },
@@ -1781,6 +1986,8 @@ export async function taskComplete(
     // agent recovering from a timed-out complete can confirm state by
     // simply re-running the command.
     if (result.alreadyCompleted) {
+      // T14805: a retry still ends the worker a timed-out run may have left running.
+      await endFinishedWorkers(projectRoot, [taskId]);
       return engineSuccess({
         task: result.task as TaskRecord,
         knowledgeCoverage: result.knowledgeCoverage,
@@ -1791,6 +1998,17 @@ export async function taskComplete(
       });
     }
 
+    // Both strict CLI completion and the merge sweep enter here. A retry
+    // above must not give a later memory report credit for earlier work.
+    void trackBackgroundOp(async () => {
+      try {
+        const { trackTaskMemoryOutcome } = await import('../memory/quality-feedback.js');
+        await trackTaskMemoryOutcome(projectRoot, taskId, 'success');
+      } catch {
+        // The task already committed. Feedback is best effort.
+      }
+    });
+
     // T1222 / CLEO-VALID-27: stamp modified_by on every successful completion,
     // and session_id when the task has none yet (T14718).
     // Best-effort — failure here must not roll back the completion that already landed.
@@ -1798,7 +2016,7 @@ export async function taskComplete(
     // the post-stamp `updatedAt` — the value a follow-up `--if-match` needs.
     let completedTask = result.task as TaskRecord;
     try {
-      const agentId = process.env['CLEO_AGENT_ID'] ?? 'cleo';
+      const agentId = resolveAuditActor();
       // T11640 — stamp the CALLER's session (connection-handle → CLEO_SESSION_ID
       // → most-recent-active). This collapses the prior hand-rolled
       // "env-then-active-override" — which let the most-recent active row shadow
@@ -1820,11 +2038,17 @@ export async function taskComplete(
       // Provenance write failure is non-fatal.
     }
 
+    // T14805: a finished task's worker ends with it: its session leases, its place in the
+    // lane's spawn queue and its process group. Best-effort and idempotent; the completion
+    // already landed. Loaded here so the read paths stay off the worker modules.
+    await endFinishedWorkers(projectRoot, [taskId, ...(result.autoCompleted ?? [])]);
+
     return engineSuccess({
       knowledgeCoverage: result.knowledgeCoverage,
       task: completedTask,
       ...(result.autoCompleted && { autoCompleted: result.autoCompleted }),
       ...(result.unblockedTasks && { unblockedTasks: result.unblockedTasks }),
+      ...(result.localAncestry && { localAncestry: result.localAncestry }),
       ...(result.integration && { integration: result.integration }),
       ...(result.worktreeRelease && { worktreeRelease: result.worktreeRelease }),
       ...(await clearFinishedFocus(projectRoot, [taskId, ...(result.autoCompleted ?? [])])),
@@ -1871,6 +2095,20 @@ export async function completeTaskStrict(
   const opts: TaskCompleteEngineOptions =
     typeof notesOrOptions === 'string' ? { notes: notesOrOptions } : (notesOrOptions ?? {});
   try {
+    // T14776 + T14875: one close gate. The task worktree must hold no unsaved work (unless
+    // --abandon-local --reason), and its branch must be pushed and held by an open or merged
+    // PR. An already-done task skips it (idempotent retry); done --from-merge closes through
+    // taskComplete and is not gated.
+    {
+      const current = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+      if (current && current.status !== 'done') {
+        const { requireTaskWorkSaved } = await import('./close-gate.js');
+        requireTaskWorkSaved(projectRoot, taskId, {
+          ...(opts.abandonLocal === true ? { abandonLocal: true } : {}),
+          ...(opts.abandonReason !== undefined ? { abandonReason: opts.abandonReason } : {}),
+        });
+      }
+    }
     const config = await loadConfig(projectRoot);
     const lifecycleMode = config.lifecycle?.mode ?? 'strict';
 

@@ -13,7 +13,12 @@
  * @saga T11243
  */
 
-import type { OperationDef, ParamDef } from '@cleocode/contracts';
+import type { JsonSchema, OperationDef } from '@cleocode/contracts';
+import {
+  tasksAddBatchInputContract,
+  tasksAddInputContract,
+  tasksUpdateInputContract,
+} from '@cleocode/contracts/operations/tasks.js';
 import { OPERATIONS } from '../registry.js';
 import { operationToToolName } from './tool-naming.js';
 import type { McpInputProperty, McpTool } from './types.js';
@@ -29,24 +34,41 @@ export function exposedOperations(): OperationDef[] {
 }
 
 /**
- * Map a JSON-ish {@link ParamDef} type to its JSON Schema primitive.
+ * The subset of {@link exposedOperations} that stdio MCP serves and executes.
  *
- * MCP clients consume standard JSON Schema, so `'array'` widens to `'string'`
- * the same way the CLI's citty bridge does (callers split/parse) and every
- * other type passes through unchanged.
+ * Approval-gated ops ({@link OperationDef.mcpApprovalRequired}, e.g.
+ * `tasks.delete`) need an arg-bound, owner-signed confirm ticket that stdio has
+ * no way to carry, so they are neither listed nor callable here; they are only
+ * reachable through the host-side `cleo-rpc` handler.
  *
- * @param type - The {@link ParamDef} runtime type.
- * @returns The JSON Schema `type` keyword.
+ * @returns Every exposed op that is not approval-gated, in registry order.
  */
-function paramTypeToJsonSchema(type: ParamDef['type']): string {
-  return type === 'array' ? 'string' : type;
+export function stdioOperations(): OperationDef[] {
+  return exposedOperations().filter((op) => op.mcpApprovalRequired !== true);
+}
+
+/**
+ * Preserve the item shape from the canonical task schemas. The relation batch
+ * supports both edge aliases. The other untyped arrays contain strings.
+ */
+function arrayItems(op: OperationDef, name: string): JsonSchema {
+  const key = op.domain + '.' + op.operation;
+  const schema = [tasksAddInputContract, tasksAddBatchInputContract, tasksUpdateInputContract].find(
+    (contract) => contract.operation === key,
+  )?.schema;
+  const record = (value: unknown): value is JsonSchema =>
+    typeof value === 'object' && value !== null && !Array.isArray(value);
+  const fields = schema?.['properties'];
+  const field = record(fields) ? fields[name] : undefined;
+  if (record(field) && record(field['items'])) return field['items'];
+  return { type: key === 'tasks.relates.add-batch' ? 'object' : 'string' };
 }
 
 /**
  * Build the MCP `inputSchema` for a single operation from its `params`.
  *
  * Hidden params (`hidden: true`) are excluded from the public tool surface,
- * matching the JSON Schema generation policy declared on {@link ParamDef}.
+ * matching the JSON Schema generation policy declared on the operation.
  *
  * @param op - The exposed operation definition.
  * @returns A JSON Schema object describing the tool's input.
@@ -58,7 +80,8 @@ function buildInputSchema(op: OperationDef): McpTool['inputSchema'] {
   for (const param of op.params ?? []) {
     if (param.hidden === true) continue;
     const prop: McpInputProperty = {
-      type: paramTypeToJsonSchema(param.type),
+      type: param.type,
+      ...(param.type === 'array' ? { items: arrayItems(op, param.name) } : {}),
       description: param.description,
     };
     if (param.enum !== undefined && param.enum.length > 0) {
@@ -90,9 +113,9 @@ export function operationToMcpTool(op: OperationDef): McpTool {
 /**
  * Generate the full MCP `tools/list` payload from the registry.
  *
- * @returns Every exposed operation rendered as an {@link McpTool}, in registry
- *   order (stable across calls).
+ * @returns Every stdio-servable exposed operation (approval-gated ops excluded)
+ *   rendered as an {@link McpTool}, in registry order (stable across calls).
  */
 export function buildToolsList(): McpTool[] {
-  return exposedOperations().map(operationToMcpTool);
+  return stdioOperations().map(operationToMcpTool);
 }

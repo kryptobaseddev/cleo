@@ -30,6 +30,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mergedGateVerifyCommand } from '../gate-runner.js';
 
@@ -58,6 +59,8 @@ interface PrintedRun {
   dirty: string;
   tree: string;
   checkout: string;
+  store: string;
+  evidence: string;
   status: number | null;
   stderr: string;
 }
@@ -81,7 +84,9 @@ function stubCleo(pkgDir: string, dep: string, verifyTail: string): NodeJS.Proce
       `resolves=$(cd ${pkgDir} && node -e "try{require.resolve('${dep}');process.stdout.write('yes')}catch{process.stdout.write('no')}")`,
       'dirty=$(git status --porcelain --untracked-files=no)',
       'tree=$(git rev-parse HEAD^{tree})',
-      `printf '{"resolves":"%s","dirty":"%s","tree":"%s","checkout":"%s"}' "$resolves" "$dirty" "$tree" "$PWD" > ${JSON.stringify(report())}`,
+      `printf '{"resolves":"%s","dirty":"%s","tree":"%s","checkout":"%s","store":"%s","evidence":"%s"}' "$resolves" "$dirty" "$tree" "$PWD" "$CLEO_PROJECT_ROOT" "$CLEO_EVIDENCE_GIT_ROOT" > ${JSON.stringify(report())}`,
+      // T15068: keep the checkout's scratch record, which the cleanup removes.
+      `cp "$PWD.json" ${JSON.stringify(join(base, 'record.json'))} 2>/dev/null || true`,
       verifyTail,
       '',
     ].join('\n'),
@@ -112,8 +117,9 @@ function runPrinted(
   pkgDir: string,
   dep: string,
   verifyTail = 'exit 0',
+  storeRoot = root,
 ): PrintedRun {
-  const run = spawnSync('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, merge)], {
+  const run = spawnSync('/bin/sh', ['-c', mergedGateVerifyCommand('T1', storeRoot, root, merge)], {
     env: stubCleo(pkgDir, dep, verifyTail),
     encoding: 'utf-8',
   });
@@ -134,7 +140,7 @@ function runPrintedSignalled(
   const env = stubCleo('.', 'none', 'sleep 30');
   const child = spawn(
     'bash',
-    ['-c', `${mergedGateVerifyCommand('T1', root, merge)}; echo "status=$?" >&2`],
+    ['-c', `${mergedGateVerifyCommand('T1', root, root, merge)}; echo "status=$?" >&2`],
     { env, detached: true, stdio: ['ignore', 'ignore', 'pipe'] },
   );
   let stderr = '';
@@ -210,12 +216,29 @@ describe('mergedGateVerifyCommand dependency layout (T14625)', () => {
     // The source checkout has deps installed: only its root node_modules could be linked.
     execFileSync('pnpm', ['install', '--offline'], { cwd: root, stdio: 'ignore' });
 
-    expect(runPrinted(root, merge, 'packages/a', 'b')).toMatchObject({
+    const out = runPrinted(root, merge, 'packages/a', 'b');
+    expect(out).toMatchObject({
       resolves: 'yes',
       dirty: '',
       tree: git(root, ['rev-parse', `${merge}^{tree}`]),
+      store: root,
+      evidence: out.checkout,
     });
+    expect(out.evidence).not.toBe(root);
   }, 60_000);
+
+  it('pins CLEO_PROJECT_ROOT to the store and CLEO_EVIDENCE_GIT_ROOT to the temp merge checkout (T15244)', () => {
+    const { root, merge } = plainRepo();
+    const storeRoot = join(base, "hub store 'quoted'");
+    mkdirSync(storeRoot, { recursive: true });
+
+    const out = runPrinted(root, merge, '.', 'none', 'exit 0', storeRoot);
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.store).toBe(storeRoot);
+    expect(out.evidence).toBe(out.checkout);
+    expect(out.evidence).not.toBe(root);
+    expect(out.evidence).not.toBe(storeRoot);
+  });
 
   it('links the root node_modules for a project without pnpm-lock.yaml (npm, Yarn, Bun)', () => {
     const root = join(base, 'repo');
@@ -249,8 +272,31 @@ describe('mergedGateVerifyCommand checkout removal (T14628)', () => {
     expect(run.status).toBe(status);
     expect(run.tree).toBe(git(root, ['rev-parse', `${merge}^{tree}`]));
     expect(existsSync(run.checkout)).toBe(false);
+    // T15068: the checkout was a registered scratch dir, and its record went with it.
+    expect(run.checkout.startsWith(getCleoScratchRoot())).toBe(true);
+    expect(existsSync(`${run.checkout}.json`)).toBe(false);
     expect(worktrees(root)).toHaveLength(1);
     expect(run.stderr).not.toContain('kept the gate checkout');
+  });
+
+  it('records the running shell and its start time as the checkout owner (T15068)', async () => {
+    const { root, merge } = plainRepo();
+    const child = spawn('/bin/sh', ['-c', mergedGateVerifyCommand('T1', root, root, merge)], {
+      env: stubCleo('.', 'none', 'exit 0'),
+      stdio: 'ignore',
+    });
+    const status = await new Promise<number | null>((done) => child.on('close', done));
+    expect(status).toBe(0);
+    const record = JSON.parse(readFileSync(join(base, 'record.json'), 'utf-8')) as {
+      owner: string;
+      purpose: string;
+      pid: number;
+      pidStart: string | null;
+    };
+    expect(record).toMatchObject({ owner: 'tasks/gate-runner', purpose: 'gate-checkout' });
+    // The shell's own pid ($$), so a sweep can tell when the owner is gone.
+    expect(record.pid).toBe(child.pid);
+    expect(record.pidStart).toMatch(/\d{4}$/);
   });
 
   it('unlinks the root node_modules link it made, so removal is not refused', () => {

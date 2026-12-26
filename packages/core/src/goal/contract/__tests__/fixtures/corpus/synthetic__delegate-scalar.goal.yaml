@@ -1,0 +1,12 @@
+schema: goal/v1
+id: d
+title: Delegation survives the core provider
+intent: {verbatim: a lead may rebase}
+outcome: the delegate list is read
+non_goals: [none]
+criteria:
+  - id: C1
+    statement: one.txt exists
+    check: {kind: file, path: one.txt}
+autonomy: {delegate: bless}
+verification: {mode: host, max_rejections: 1}

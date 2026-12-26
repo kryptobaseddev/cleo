@@ -576,6 +576,43 @@ export async function listAgentsForProject(
 }
 
 /**
+ * Every registered agent's id and display name in the global registry
+ * (T14921), for linting task titles against agent names. Reads two columns
+ * of at most {@link AGENT_NAME_LINT_LIMIT} rows: no project join and no API
+ * key is opened. Cached per global DB handle, so one process reads the
+ * registry once; an agent registered later in the same process is seen once
+ * the handle is reopened.
+ *
+ * @returns Distinct non-empty agent ids and names.
+ *
+ * @task T14921
+ */
+export async function listRegisteredAgentNames(): Promise<string[]> {
+  // SHARED global cleo.db handle — do NOT close (lifecycle owned by openDualScopeDb).
+  const globalDb = await openGlobalDb();
+  const cached = agentNamesByHandle.get(globalDb);
+  if (cached) return cached;
+  const names = new Set<string>();
+  const rows = globalDb
+    .prepare('SELECT agent_id, name FROM agent_registry_agents ORDER BY agent_id LIMIT ?')
+    .all(AGENT_NAME_LINT_LIMIT);
+  for (const row of rows) {
+    for (const value of [row.agent_id, row.name]) {
+      if (typeof value === 'string' && value.trim()) names.add(value.trim());
+    }
+  }
+  const result = [...names];
+  agentNamesByHandle.set(globalDb, result);
+  return result;
+}
+
+/** Most registry rows the title lint reads (T14921). */
+export const AGENT_NAME_LINT_LIMIT = 1000;
+
+/** {@link listRegisteredAgentNames} results per global DB handle (T14921). */
+const agentNamesByHandle = new WeakMap<DatabaseSync, string[]>();
+
+/**
  * Creates a new agent: writes identity row to global cleo.db (Agent Registry) AND attaches
  * it to the current project via conduit.db:project_agent_refs.
  *

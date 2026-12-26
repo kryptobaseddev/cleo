@@ -33,6 +33,12 @@ import type { ResourceSample } from '../resources/backend.js';
 import { auditMemoryGuard, type MemoryGuardAudit } from '../resources/memory-guard.js';
 import { classifyPressure, defaultResourceBackend } from '../resources/monitor.js';
 import { looksHeavy } from '../resources/run-class.js';
+import {
+  auditSpotlight,
+  formatSpotlightCountSummary,
+  SPOTLIGHT_MDFIND_QUERY,
+  type SpotlightAuditReport,
+} from './spotlight.js';
 
 // ---------------------------------------------------------------------------
 // Report types
@@ -159,14 +165,16 @@ export interface DockerSnapshot {
   readonly containers: string | null;
 }
 
-/** The project's indexing state (macOS). `null` fields were not measured. */
+/** The project's and machine's indexing state (macOS). `null` fields were not measured. */
 export interface IndexingSnapshot {
-  /** The project root the checks looked at. */
-  readonly projectRoot: string;
+  /** The project root the checks looked at, or `null` when run outside a project. */
+  readonly projectRoot: string | null;
   /** `tmutil isexcluded <root>/node_modules` output, `null` when there is no node_modules. */
   readonly timeMachine: string | null;
   /** `mdfind -onlyin <root>/node_modules -count …` output. */
   readonly spotlightCount: string | null;
+  /** Machine-wide Spotlight audit across CLEO, agent, and dev-cache paths (T15350). */
+  readonly spotlight?: SpotlightAuditReport | null;
 }
 
 /** Everything {@link assessSystemHealth} needs, gathered by {@link collectSystemSnapshot}. */
@@ -604,7 +612,14 @@ function mcpFindings(tree: Tree, rows: readonly ProcessRow[]): Finding[] {
   for (const sess of sessions) for (const r of subtree(tree, sess)) sessionOf.set(r.pid, sess.pid);
   const groups = new Map<
     string,
-    { count: number; rss: number; pids: number[]; sessions: Set<number>; orphans: number }
+    {
+      count: number;
+      rss: number;
+      outsideRss: number;
+      pids: number[];
+      sessions: Set<number>;
+      orphans: number;
+    }
   >();
   for (const r of rows) {
     const name = mcpServerName(r);
@@ -612,13 +627,24 @@ function mcpFindings(tree: Tree, rows: readonly ProcessRow[]): Finding[] {
     // Count a wrapper (`npm exec` → `node … mcp`) once: skip a server under another server.
     const parent = tree.byPid.get(r.ppid);
     if (parent && mcpServerName(parent) !== null) continue;
-    const g = groups.get(name) ?? { count: 0, rss: 0, pids: [], sessions: new Set(), orphans: 0 };
+    const g = groups.get(name) ?? {
+      count: 0,
+      rss: 0,
+      outsideRss: 0,
+      pids: [],
+      sessions: new Set(),
+      orphans: 0,
+    };
     g.count++;
-    g.rss += sumRss(subtree(tree, r));
+    const rss = sumRss(subtree(tree, r));
+    g.rss += rss;
     if (g.pids.length < 10) g.pids.push(r.pid);
     const sess = sessionOf.get(r.pid);
     if (sess !== undefined) g.sessions.add(sess);
-    else if (isOrphanParent(tree.byPid.get(r.ppid), r.ppid)) g.orphans++;
+    else {
+      g.outsideRss += rss;
+      if (isOrphanParent(tree.byPid.get(r.ppid), r.ppid)) g.orphans++;
+    }
     groups.set(name, g);
   }
   const out: Finding[] = [];
@@ -642,6 +668,8 @@ function mcpFindings(tree: Tree, rows: readonly ProcessRow[]): Finding[] {
         sessionsTotal: sessions.length,
         inEverySession: everySession,
         orphans: g.orphans,
+        // Copies outside every session tree; the rest are already in a session's RSS (T15067).
+        outsideSessionsRssMib: mib(g.outsideRss),
         samplePids: g.pids.map(String),
       },
       impactBytes: g.rss,
@@ -944,7 +972,7 @@ function indexingFindings(
   const out: Finding[] = [];
   for (const r of rows) {
     const name = commandWords(r.argv)[0] ?? '';
-    if (!/^(mds_stores|mdworker_shared|backupd|baloo_file|tracker-miner-fs-3?)$/.test(name))
+    if (!/^(mds|mds_stores|mdworker_shared|backupd|baloo_file|tracker-miner-fs-3?)$/.test(name))
       continue;
     if (r.pcpu < 50) continue;
     out.push({
@@ -957,45 +985,88 @@ function indexingFindings(
       remedy: {
         command: null,
         description:
-          'Indexing or backup is churning, usually over node_modules, build output or worktrees. Exclude code directories (see below).',
+          'Indexing or backup is churning, usually over node_modules, build output or worktrees. Exclude code directories (see below or run `cleo doctor spotlight`).',
       },
       needsOwnerChoice: false,
     });
   }
   if (!indexing) return out;
-  const nodeModules = join(indexing.projectRoot, 'node_modules');
-  if (indexing.timeMachine?.trimStart().startsWith('[Included]')) {
-    out.push({
-      id: 'time-machine-node-modules',
-      category: 'indexing',
-      severity: 'info',
-      title: 'Time Machine backs up this project’s node_modules',
-      evidence: { path: nodeModules },
-      impactBytes: null,
-      remedy: {
-        command: `tmutil addexclusion ${shellQuoteAlways(nodeModules)}`,
-        description:
-          'A sticky exclusion on the directory; it is reinstallable, so nothing of value is lost. ' +
-          'It changes the owner’s backup settings, so ask first.',
-      },
-      needsOwnerChoice: true,
-    });
+  if (indexing.projectRoot !== null) {
+    const nodeModules = join(indexing.projectRoot, 'node_modules');
+    if (indexing.timeMachine?.trimStart().startsWith('[Included]')) {
+      out.push({
+        id: 'time-machine-node-modules',
+        category: 'indexing',
+        severity: 'info',
+        title: 'Time Machine backs up this project’s node_modules',
+        evidence: { path: nodeModules },
+        impactBytes: null,
+        remedy: {
+          command: `tmutil addexclusion ${shellQuoteAlways(nodeModules)}`,
+          description:
+            'A sticky exclusion on the directory; it is reinstallable, so nothing of value is lost. ' +
+            'It changes the owner’s backup settings, so ask first.',
+        },
+        needsOwnerChoice: true,
+      });
+    }
+    const count = Number((indexing.spotlightCount ?? '').trim());
+    if (Number.isFinite(count) && count > 0) {
+      out.push({
+        id: 'spotlight-node-modules',
+        category: 'indexing',
+        severity: 'info',
+        title: `Spotlight indexes this project’s node_modules (${count} package.json files indexed)`,
+        evidence: { path: nodeModules, indexedPackageJson: count },
+        impactBytes: null,
+        remedy: {
+          command: null,
+          description: `Add ${indexing.projectRoot} (or its parent code directory) under System Settings > Spotlight > Search Privacy…`,
+        },
+        needsOwnerChoice: true,
+      });
+    }
   }
-  const count = Number((indexing.spotlightCount ?? '').trim());
-  if (Number.isFinite(count) && count > 0) {
-    out.push({
-      id: 'spotlight-node-modules',
-      category: 'indexing',
-      severity: 'info',
-      title: `Spotlight indexes this project’s node_modules (${count} package.json files indexed)`,
-      evidence: { path: nodeModules, indexedPackageJson: count },
-      impactBytes: null,
-      remedy: {
-        command: null,
-        description: `Add ${indexing.projectRoot} (or its parent code directory) under System Settings > Siri & Spotlight > Spotlight Privacy.`,
-      },
-      needsOwnerChoice: true,
-    });
+
+  // T15350: machine-wide Spotlight indexing across CLEO roots, agent homes, and dev caches.
+  if (indexing.spotlight?.supported) {
+    const mdsSummary = indexing.spotlight.mdsSummary;
+    for (const entry of indexing.spotlight.paths) {
+      if (!entry.indexed) continue;
+      const countText = formatSpotlightCountSummary(entry);
+      out.push({
+        id: `spotlight:${entry.id}`,
+        category: 'indexing',
+        severity: entry.group === 'cleo' ? 'warning' : 'info',
+        title: `Spotlight indexes ${entry.label} (${entry.path}: ${countText})`,
+        evidence: {
+          path: entry.path,
+          group: entry.group,
+          indexedCount: entry.indexedCount,
+          countTimedOut: entry.countTimedOut,
+          countTimeoutMs: entry.countTimeoutMs,
+          scopedFolderCount: entry.scopedFolderCount,
+          mdlsIndexed: entry.mdlsIndexed,
+          mdlsSampled: entry.mdlsSampled,
+          hasNoindexSuffix: entry.hasNoindexSuffix,
+          hasNeverIndexMarker: entry.hasNeverIndexMarker,
+          measurementMethod: indexing.spotlight.measurementMethod,
+          mdsCpuPercent: mdsSummary.totalCpuPercent,
+          mdsRssMib: mdsSummary.totalRssMib,
+        },
+        impactBytes: entry.group === 'cleo' ? mdsSummary.totalRssBytes || null : null,
+        remedy: entry.remedy
+          ? {
+              command: null,
+              description:
+                `${entry.remedy.privacySetting} ` +
+                `If stale index entries remain: \`sudo mdutil -E /\`. ` +
+                `Verify: \`${entry.remedy.verifyCommand}\` (or \`cleo doctor spotlight\`).`,
+            }
+          : null,
+        needsOwnerChoice: true,
+      });
+    }
   }
   return out;
 }
@@ -1375,16 +1446,22 @@ export async function collectSystemSnapshot(
       : { danglingVolumes, systemDf, containers };
 
   let indexing: IndexingSnapshot | null = null;
-  if (platform === 'darwin' && opts.projectRoot !== null) {
-    const nodeModules = join(opts.projectRoot, 'node_modules');
-    const present = existsSync(nodeModules);
-    const [timeMachine, spotlightCount] = present
-      ? await Promise.all([
-          run('tmutil', ['isexcluded', nodeModules]),
-          run('mdfind', ['-onlyin', nodeModules, '-count', 'kMDItemFSName == "package.json"']),
-        ])
-      : [null, null];
-    indexing = { projectRoot: opts.projectRoot, timeMachine, spotlightCount };
+  if (platform === 'darwin') {
+    const nodeModules = opts.projectRoot !== null ? join(opts.projectRoot, 'node_modules') : null;
+    const present = nodeModules !== null && existsSync(nodeModules);
+    const [timeMachine, spotlightCount, spotlight] = await Promise.all([
+      present && nodeModules !== null ? run('tmutil', ['isexcluded', nodeModules]) : null,
+      present && nodeModules !== null
+        ? run('mdfind', [
+            '-onlyin',
+            nodeModules,
+            '-count',
+            `kMDItemFSName == "package.json" && ${SPOTLIGHT_MDFIND_QUERY}`,
+          ])
+        : null,
+      auditSpotlight({ timeoutMs: 5_000, psOutput: ps }).catch(() => null),
+    ]);
+    indexing = { projectRoot: opts.projectRoot, timeMachine, spotlightCount, spotlight };
   }
 
   const sessionContext = ps === null ? {} : await collectSessionContext(platform, parsePs(ps));

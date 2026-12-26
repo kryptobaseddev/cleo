@@ -15,6 +15,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -41,6 +42,7 @@ import { resolveGlobalHubContent } from './system/cleo-link.js';
 import {
   CAAMP_DAMAGED_END_PATTERN_SOURCE,
   CAAMP_DAMAGED_START_PATTERN_SOURCE,
+  CAAMP_SOURCE_STAMP_PATTERN_SOURCE,
   GLOBAL_INSTRUCTION_REFRESH_COMMAND,
   type GlobalInstructionRefreshReport,
   type GlobalInstructionStalenessReport,
@@ -120,6 +122,17 @@ export function listInjectionSections(content: string): string[] {
   return [...new Set(names)];
 }
 
+/**
+ * File name of a project's own on-demand reference, beside its `AGENTS.md`.
+ *
+ * It uses the same section anchors as {@link CLEO_REFERENCE_TEMPLATE} and is
+ * never `@`-referenced, so project detail costs nothing until an agent asks
+ * for it with `cleo briefing inject --section <name>`.
+ *
+ * @task T15669
+ */
+export const PROJECT_REFERENCE_FILE = 'AGENTS-REFERENCE.md';
+
 /** Result of {@link readInjectionSection}. */
 export interface InjectionSectionLookup {
   /** Requested section name. */
@@ -128,7 +141,7 @@ export interface InjectionSectionLookup {
   content: string | null;
   /** Absolute path of the file the section came from, or null when not found. */
   source: string | null;
-  /** Every section name the searched sources declare (core first). */
+  /** Every section name the searched sources declare (core first, project last). */
   available: string[];
 }
 
@@ -139,21 +152,27 @@ export interface InjectionSectionLookup {
  * Sources, in order: the package-bundled `CLEO-INJECTION.md` and
  * {@link CLEO_REFERENCE_TEMPLATE} (version-matched with the running CLI), then
  * the installed `<cleoHome>/templates/CLEO-INJECTION.md` as a fallback for a
- * layout whose package templates are missing.
+ * layout whose package templates are missing, then the project's own
+ * {@link PROJECT_REFERENCE_FILE} when `checkoutRoot` is given. The project
+ * comes last, so it can add sections but never replace a protocol one.
  *
  * @param sectionName - Section anchor name, e.g. `task-creation`.
  * @param templatesDir - Package templates directory; defaults to the bundled one.
+ * @param checkoutRoot - Checkout whose {@link PROJECT_REFERENCE_FILE} is searched too.
  * @returns The section content with its source, plus every available name.
  * @task T12580
+ * @task T15669
  */
 export function readInjectionSection(
   sectionName: string,
   templatesDir: string = join(getPackageRoot(), 'templates'),
+  checkoutRoot?: string,
 ): InjectionSectionLookup {
   const candidates = [
     join(templatesDir, 'CLEO-INJECTION.md'),
     join(templatesDir, CLEO_REFERENCE_TEMPLATE),
     join(getCleoHome(), 'templates', 'CLEO-INJECTION.md'),
+    ...(checkoutRoot === undefined ? [] : [join(checkoutRoot, PROJECT_REFERENCE_FILE)]),
   ];
   const available: string[] = [];
   let found: { content: string; source: string } | null = null;
@@ -770,14 +789,90 @@ export function buildContributorInjectionBlock(projectRoot: string): string | nu
 
 // ── Check injection health ───────────────────────────────────────────
 
+/** Repairs a stale managed project block: the `injection_health` doctor fixer (T15040). */
+const STALE_BLOCK_FIX = 'cleo doctor --fix';
+
+/**
+ * Stamped sources of the embedded CAAMP blocks in `content` that changed or no
+ * longer exist since delivery (T15040). An embedded block carries a copy of the
+ * protocol; once its source moves on, the copy is a second, older protocol
+ * version loaded beside the current one. Empty for a reference-only block.
+ */
+function staleEmbeddedSources(content: string): string[] {
+  const stale: string[] = [];
+  const blocks = content.match(/<!-- CAAMP:START -->[\s\S]*?<!-- CAAMP:END -->/g) ?? [];
+  for (const block of blocks) {
+    for (const [, encoded, expected] of block.matchAll(
+      new RegExp(CAAMP_SOURCE_STAMP_PATTERN_SOURCE, 'gm'),
+    )) {
+      if (!encoded || !expected) continue;
+      let source: string;
+      try {
+        source = decodeURIComponent(encoded);
+      } catch {
+        source = encoded;
+      }
+      let digest: string | null = null;
+      try {
+        digest = createHash('sha256').update(readFileSync(source)).digest('hex');
+      } catch {
+        // A missing or unreadable source is stale: the block can no longer be refreshed from it.
+      }
+      if (digest !== expected && !stale.includes(source)) stale.push(source);
+    }
+  }
+  return stale;
+}
+
+/** Warning for a managed block whose embedded protocol copy is stale (T15040). */
+function staleBlockWarning(file: string, path: string, stale: string[]): InjectionCheckResult {
+  return {
+    id: 'injection_health',
+    category: 'configuration',
+    status: 'warning',
+    message:
+      `${file} has a stale CAAMP-managed protocol block: ${stale.length} embedded source(s) ` +
+      `changed or missing since delivery (${stale.join(', ')}), so agents load an older protocol ` +
+      'version beside the current one',
+    details: { path, file, staleSources: stale },
+    fix: STALE_BLOCK_FIX,
+  };
+}
+
 /**
  * Verify injection health: AGENTS.md exists, has CAAMP markers,
- * markers are balanced, and @ references resolve.
+ * markers are balanced, @ references resolve, and no embedded protocol copy
+ * in AGENTS.md or CLAUDE.md is stale.
  *
  * Combines logic from doctor/checks.ts checkAgentsMdHub,
- * checkCaampMarkerIntegrity, and checkAtReferenceTargetExists.
+ * checkCaampMarkerIntegrity, and checkAtReferenceTargetExists. A stale
+ * CLAUDE.md block is reported even when AGENTS.md is missing or fails an
+ * earlier check (T15040).
+ *
+ * @param projectRoot - Project whose instruction files are checked.
+ * @returns The first finding, with any stale CLAUDE.md block appended.
  */
 export function checkInjection(projectRoot: string): InjectionCheckResult {
+  const result = checkProjectInjection(projectRoot);
+  if (result.status === 'passed' || result.details['file'] === 'CLAUDE.md') return result;
+  const claudeMdPath = join(projectRoot, 'CLAUDE.md');
+  let claudeContent: string;
+  try {
+    claudeContent = readFileSync(claudeMdPath, 'utf-8');
+  } catch {
+    return result;
+  }
+  const stale = staleEmbeddedSources(claudeContent);
+  if (stale.length === 0) return result;
+  return {
+    ...result,
+    message: `${result.message}; also: ${staleBlockWarning('CLAUDE.md', claudeMdPath, stale).message}`,
+    details: { ...result.details, claudeStaleSources: stale },
+  };
+}
+
+/** {@link checkInjection} without the CLAUDE.md staleness carried past an earlier finding. */
+function checkProjectInjection(projectRoot: string): InjectionCheckResult {
   const agentsMdPath = join(projectRoot, 'AGENTS.md');
 
   // Check 1: AGENTS.md exists
@@ -898,6 +993,10 @@ export function checkInjection(projectRoot: string): InjectionCheckResult {
     }
   }
 
+  // Check 6: an embedded protocol copy whose sources moved on (T15040).
+  const staleAgents = staleEmbeddedSources(content);
+  if (staleAgents.length > 0) return staleBlockWarning('AGENTS.md', agentsMdPath, staleAgents);
+
   // Also check CLAUDE.md CAAMP marker integrity
   const claudeMdPath = join(projectRoot, 'CLAUDE.md');
   if (existsSync(claudeMdPath)) {
@@ -916,6 +1015,9 @@ export function checkInjection(projectRoot: string): InjectionCheckResult {
           fix: 'cleo caamp repair',
         };
       }
+
+      const staleClaude = staleEmbeddedSources(claudeContent);
+      if (staleClaude.length > 0) return staleBlockWarning('CLAUDE.md', claudeMdPath, staleClaude);
 
       if (cStartCount === 0) {
         return {

@@ -10,6 +10,7 @@
 
 import type {
   CloudDevicesResult,
+  CloudFleetResult,
   CloudProjectShowResult,
   CloudProjectsResult,
   CloudRetiredReplica,
@@ -108,11 +109,15 @@ function retiredList(retired: readonly CloudRetiredReplica[]): string {
  * One human line for `cleo cloud status`.
  *
  * @param r - Status result.
- * @returns e.g. `Cloud status: ok. Device 0198… (device); project 0190… linked; replica attached; 2 device(s); head 7; 0 open conflict(s).`
+ * @returns The connection verdict and any unmet replication prerequisites.
  */
 export function cloudStatusSummary(r: CloudStatusResult): string {
+  const binding = r.local.replicaBinding;
+  const ownership = binding
+    ? ` Replica ${terminalSafe(r.local.replicaId ?? '')} bound to local device ${terminalSafe(binding.boundDeviceId)} in ${terminalSafe(binding.boundHome ?? 'an unknown CLEO home')} (${binding.matches ? 'current home' : 'home mismatch'}).`
+    : '';
   if (r.verdict === 'not-signed-in') {
-    return `Cloud status: not signed in to ${r.local.apiUrl}. Run \`cleo login nexus\`.${syncSummary(r)}`;
+    return `Cloud status: not signed in to ${r.local.apiUrl}. Run \`cleo login nexus\`.${ownership}${syncSummary(r)}`;
   }
   const s = r.summary;
   const parts = [`device ${r.local.nexusDeviceId ?? 'unknown'} (${s.profile ?? 'no profile'})`];
@@ -126,12 +131,14 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
     if (s.headSeq !== null) parts.push(`head ${s.headSeq}`);
     if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
   }
-  return `Cloud status: ${r.verdict}. ${parts.join('; ')}.${devicesClause(r.holders ?? [])}${syncSummary(r)}`;
+  const blocked = (['project', 'global'] as const).filter((scope) => !s.replicationReady[scope]);
+  const note = blocked.length ? ` Replication not ready for ${blocked.join(' and ')}.` : '';
+  return `Cloud status: ${r.verdict}.${note} ${parts.join('; ')}.${ownership}${devicesClause(r.holders ?? [])}${syncSummary(r)}`;
 }
 
 /**
  * The local sync journal of each store, one clause per store (T12998), e.g.
- * ` Sync (project): capture on; 3 unsealed; last sealed seq 41; server fields unknown until T12343/S4.`
+ * ` Sync (project): capture on; 3 unsealed; last sealed seq 41; pushed to 40; pulled to 40; server head 40; lag 0 op(s).`
  */
 function syncSummary(r: CloudStatusResult): string {
   if (r.sync === undefined) return '';
@@ -165,7 +172,11 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
       ? []
       : [`cut at ${st.genesisCut}${st.genesisPending ? ' (checkpoint not yet stored)' : ''}`]),
     ...(st.unsentOps.known ? [`${st.unsentOps.value} unsent`] : []),
+    ...(st.lastPushedSeq.known ? [`pushed to ${st.lastPushedSeq.value}`] : []),
     ...(st.lastPulledSeq.known ? [`pulled to ${st.lastPulledSeq.value}`] : []),
+    ...(st.serverHeadSeq.known ? [`server head ${st.serverHeadSeq.value}`] : []),
+    ...(st.lag.known ? [`lag ${st.lag.value.ops} op(s)`] : []),
+    ...(st.devices.known ? [`${st.devices.value.length} device(s) synced`] : []),
     ...(quarantined > 0 ? [`${quarantined} quarantined`] : []),
     ...(st.openConflicts.known && st.openConflicts.value > 0
       ? [`${st.openConflicts.value} open conflict(s): cleo cloud conflicts`]
@@ -185,7 +196,11 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
           `${st.held.count} held by a rebase${long > 0 ? ` (${long} older than ${st.held.warnDays} days)` : ''}`,
         ]
       : []),
-    ...(st.unsentOps.known ? [] : ['server fields unknown until T12343/S4']),
+    // The real state, from the fact itself (T13717): never a shipped slice.
+    ...(st.unsentOps.known ? [] : [st.unsentOps.reason]),
+    ...(st.unsentOps.known && !st.serverHeadSeq.known
+      ? ['server head not read (offline, not signed in, or the server did not report it)']
+      : []),
   ];
   return ` Sync (${st.scope}${st.stream ? ` ${st.stream}` : ''}): ${parts.join('; ')}.`;
 }
@@ -288,6 +303,60 @@ export async function runCloudWhoami(args: Args): Promise<void> {
     },
     (r) =>
       `Signed in to ${r.apiUrl} as ${r.user.email} with a ${r.credential.kind} credential${r.device ? ` (device ${r.device.deviceId}, profile ${r.credential.profile ?? 'none'})` : ''}.`,
+  );
+}
+
+/**
+ * The human form of `cleo cloud fleet`: one line per host (health, name,
+ * state, last sync) and one indented line per agent, as `agentmbx fleet`
+ * prints it. Every value came from the AgentMBX cloud, so each is folded to
+ * one line.
+ *
+ * @param r - The fleet view.
+ * @returns The block, or the note when there is no view yet.
+ */
+export function cloudFleetSummary(r: CloudFleetResult): string {
+  if (r.asOf === null) return `AgentMBX fleet: ${r.note ?? 'no fleet view yet'}.`;
+  const lines = [
+    `AgentMBX fleet (${terminalSafe(r.source)}, as of ${terminalSafe(r.asOf)}${r.ageSeconds !== null ? `, ${r.ageSeconds}s old` : ''}): ${r.hosts.length} device(s).`,
+  ];
+  for (const h of r.hosts) {
+    const relay = h.relayLastPullAt ? `  relay pull ${terminalSafe(h.relayLastPullAt)}` : '';
+    lines.push(
+      `${h.health.toUpperCase().padEnd(5)}  ${terminalSafe(h.host)}  ${h.state}  last sync ${terminalSafe(h.lastSyncAt ?? 'never')}${relay}`,
+    );
+    for (const a of h.agents) {
+      const role = a.role ? `  role:${terminalSafe(a.role)}` : '';
+      const cli = a.cli ? `  (${terminalSafe(a.cli)})` : '';
+      const keys = a.projectKeys.length ? `  ${terminalSafe(a.projectKeys.join(', '))}` : '';
+      lines.push(
+        `         ${terminalSafe(a.address)}  ${terminalSafe(a.state)}${role}${cli}${keys}`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * `cleo cloud fleet`: the AgentMBX fleet view (sync contract 4) this host
+ * holds, read through the agentmbx adapter (T14917). Fails with
+ * `E_AGENTMBX_UNAVAILABLE` when agentmbx is absent or the read fails.
+ */
+export async function runCloudFleet(): Promise<void> {
+  await runCloudRead<CloudFleetResult>(
+    'cloud.fleet',
+    async () => {
+      const { readAgentMbxFleet } = await import(
+        /* webpackIgnore: true */ '@cleocode/core/orchestrate/agentmbx'
+      );
+      const read = await readAgentMbxFleet();
+      if (read.ok) return read.value;
+      throw Object.assign(new Error(read.warning), {
+        code: 'E_AGENTMBX_UNAVAILABLE',
+        fix: 'install agentmbx 0.5.66 or newer and run `cleo login`',
+      });
+    },
+    cloudFleetSummary,
   );
 }
 

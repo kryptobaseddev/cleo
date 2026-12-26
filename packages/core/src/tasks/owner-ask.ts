@@ -1,0 +1,761 @@
+/**
+ * `cleo ask` / `cleo ask answer` — park a task on an owner question, continue
+ * with other work, and resume when the owner answers (T14302).
+ *
+ * - {@link askOwner} stores the question as a proposed D-record (the
+ *   `hitl.request` shape: question, 2-4 options with what each does, the
+ *   recommended one), then blocks the task with the `owner-decision` label.
+ *   `cleo next` only picks `pending` tasks, so the asker takes the next task
+ *   instead of stopping.
+ * - {@link answerOwner} stores the owner's choice as an accepted D-record that
+ *   supersedes the question (`decidedBy: owner`) and returns the task to
+ *   `pending`. The label is the only authority for the park: a task whose label
+ *   was removed by hand is refused rather than silently unblocked.
+ *
+ * Who may answer (D11232): an owner-marked session answers directly. An agent
+ * that put the question to the owner through its ask tool relays the answer
+ * with `via: 'ask-tool'`; an agent acting on a signed mbx OWNER message relays
+ * it with `via: 'mbx-owner'` and the message id. Both are audited with the
+ * relaying session and agent. A relay from the session that asked is refused
+ * only when that session has no ask tool: it cannot have asked the owner.
+ *
+ * @task T14302
+ */
+
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '../errors.js';
+import { toIsoUtc } from '../memory/brain-dates.js';
+import type { MbxRunner } from '../orchestrate/agentmbx.js';
+import { getBrainAccessor } from '../store/memory-accessor.js';
+import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
+
+/** Label that parks a task on an open owner question. */
+export const OWNER_DECISION_LABEL = 'owner-decision';
+
+/** `contextPhase` of a stored owner question. */
+export const OWNER_QUESTION_PHASE = 'owner-question';
+
+/** `contextPhase` of a stored owner answer. */
+export const OWNER_ANSWER_PHASE = 'owner-answer';
+
+/** Separator between an option's label and its description in `alternatives`. */
+const OPTION_SEPARATOR = ' — ';
+
+/** One selectable option of an owner question. */
+export interface OwnerQuestionOption {
+  /** Short label the owner selects. */
+  readonly label: string;
+  /** What happens if chosen, and its trade-off. */
+  readonly description: string;
+}
+
+/** The `hitl.request` shape: a question, 2-4 options and the recommended one. */
+export interface OwnerQuestionRequest {
+  /** The question, as the owner will read it. */
+  readonly question: string;
+  /** 2-4 options, recommended first. */
+  readonly options: readonly OwnerQuestionOption[];
+  /** Label of the recommended option. */
+  readonly recommended: string;
+}
+
+/** How an answer reached CLEO when the answering session is not the owner's. */
+export type OwnerAnswerVia = 'ask-tool' | 'mbx-owner';
+
+/** Input to {@link answerOwner}. */
+export interface OwnerAnswerInput {
+  /** The question's D-record id. */
+  readonly decisionId: string;
+  /** Label of the chosen option. */
+  readonly option: string;
+  /** Optional owner note kept with the answer. */
+  readonly note?: string;
+  /** Relay channel; omitted when the answering session is owner-marked. */
+  readonly via?: OwnerAnswerVia;
+  /** Signed mbx message id; required with `via: 'mbx-owner'`. */
+  readonly source?: string;
+}
+
+/** An open owner question, as `cleo briefing` lists it. */
+export interface OpenOwnerQuestion {
+  /** The question's D-record id. */
+  readonly decisionId: string;
+  /** The parked task. */
+  readonly taskId: string | null;
+  /** The question text. */
+  readonly question: string;
+  /** Option labels, as asked. */
+  readonly options: string[];
+  /** When it was asked. */
+  readonly askedAt: string;
+}
+
+/** An answered owner question, as `cleo briefing` lists it. */
+export interface AnsweredOwnerQuestion {
+  /** The answer's D-record id. */
+  readonly decisionId: string;
+  /** The task the answer resumed. */
+  readonly taskId: string | null;
+  /** The answer, as stored. */
+  readonly answer: string;
+  /** When it was answered. */
+  readonly answeredAt: string;
+}
+
+/** Result of {@link askOwner}. */
+export interface AskOwnerResult {
+  /** The question's D-record id. */
+  readonly decisionId: string;
+  /** The parked task. */
+  readonly taskId: string;
+  /** What the asker does next. */
+  readonly next: string;
+}
+
+/** Result of {@link answerOwner}. */
+export interface AnswerOwnerResult {
+  /** The answer's D-record id. */
+  readonly decisionId: string;
+  /** The question it answers. */
+  readonly questionId: string;
+  /** The resumed task, now `pending`; `null` for a question that parked no task. */
+  readonly taskId: string | null;
+  /** The chosen option's label. */
+  readonly option: string;
+  /** Who the answer is attributed to and how it arrived. */
+  readonly answeredBy: {
+    readonly via: OwnerAnswerVia | 'owner-session';
+    readonly session: string | null;
+  };
+}
+
+/** Result of {@link showOwnerQuestion} (`cleo ask show`, T15597). */
+export interface ShowOwnerQuestionResult {
+  /** The question's D-record id. */
+  readonly id: string;
+  /** The task it parked, or null when it parked none. */
+  readonly task: string | null;
+  /** The question text. */
+  readonly question: string;
+  /** The options, as asked. */
+  readonly options: readonly OwnerQuestionOption[];
+  /** The chosen option and the owner's note; null while the question is open. */
+  readonly answer: { readonly option: string; readonly note: string | null } | null;
+  /**
+   * Who the answer is attributed to; null while open, and null when the stored
+   * answer does not say exactly how it arrived.
+   */
+  readonly answeredBy: 'owner' | 'agent' | null;
+  /** Relay channel; null when an owner-marked session answered directly. */
+  readonly via: OwnerAnswerVia | null;
+  /** The `--source` of the relay (a signed mbx message id), or null. */
+  readonly source: string | null;
+  /** ISO 8601 time of the answer, or null while open. */
+  readonly answeredAt: string | null;
+  /** CLEO session that recorded the answer; null while open or recorded before T15597. */
+  readonly sessionId: string | null;
+}
+
+/** Process env shape read for the caller's session and harness. */
+type Env = Readonly<Record<string, string | undefined>>;
+
+/** Rationale sentence marking a question asked with {@link askOwnerUnparked}: it parks no task. */
+const UNPARKED_MARK = 'Parks no task.';
+
+/** Prefix of the relay line that ends an answer's rationale. */
+const ANSWERED_VIA = 'Answered via ';
+
+/** Prefix of the asking-session line in a question's rationale. */
+const ASKED_BY = 'Asked by session ';
+
+/**
+ * Validate a `hitl.request`-shaped question.
+ *
+ * @param request - The question to validate.
+ * @throws CleoError(VALIDATION_ERROR) naming the first problem.
+ */
+function validateRequest(request: OwnerQuestionRequest): void {
+  const problem = (() => {
+    const strings = [request.question, request.recommended].concat(
+      request.options.flatMap((o) => [o?.label, o?.description]),
+    );
+    if (strings.some((v) => typeof v !== 'string')) return 'every field must be a string';
+    if (request.question.trim() === '') return 'the question is empty';
+    if (request.options.length < 2 || request.options.length > 4)
+      return `it has ${request.options.length} options; give 2-4`;
+    const labels = request.options.map((o) => o.label.trim());
+    if (labels.some((l) => l === '' || l.includes(OPTION_SEPARATOR)))
+      return `every option needs a label without "${OPTION_SEPARATOR}"`;
+    if (new Set(labels.map((l) => l.toLowerCase())).size !== labels.length)
+      return 'option labels repeat';
+    if (request.options.some((o) => o.description.trim() === ''))
+      return 'every option needs a description of what happens and its trade-off';
+    if (!labels.includes(request.recommended.trim()))
+      return `recommended "${request.recommended}" is not one of the option labels`;
+    return null;
+  })();
+  if (problem !== null) {
+    // @sync-invariant none:input-shape a malformed owner question is refused before anything is written
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `Owner question refused: ${problem}`, {
+      fix: 'Pass {"question","options":[{"label","description"}],"recommended"} with 2-4 options.',
+    });
+  }
+}
+
+/**
+ * The ask tool of the harness this process runs in, or null (headless).
+ *
+ * Reads the provider rows of `TERMINAL_KEY_SOURCES`, the single table of
+ * per-session harness env keys, and asks CAAMP for that provider's tool.
+ *
+ * @param env - Process env.
+ * @returns The native ask tool's name, or null.
+ */
+export async function callerAskTool(env: Env = process.env): Promise<string | null> {
+  const { TERMINAL_KEY_SOURCES } = await import('../sessions/terminal-identity.js');
+  for (const row of TERMINAL_KEY_SOURCES) {
+    if (row.kind !== 'provider' || !env[row.envVar]) continue;
+    const { getProviderAskTool } = await import('@cleocode/caamp');
+    const tool = getProviderAskTool(row.origin);
+    if (tool.status === 'native' && tool.toolName) return tool.toolName;
+  }
+  return null;
+}
+
+/**
+ * Store an owner question as a proposed D-record (the `hitl.request` shape).
+ *
+ * @param projectRoot - Project root.
+ * @param subject - What the question is about, shown in its text (a task id, or e.g. `gc`).
+ * @param taskId - The task the question parks, or `null` when it parks none.
+ * @param request - The validated question.
+ * @param env - Process env (session binding, agent id).
+ * @returns The stored row.
+ */
+async function storeOwnerQuestion(
+  projectRoot: string,
+  subject: string,
+  taskId: string | null,
+  request: OwnerQuestionRequest,
+  env: Env,
+): Promise<BrainDecisionRow> {
+  const { resolveBoundSessionId } = await import('../store/session-store.js');
+  const session = await resolveBoundSessionId(projectRoot, env);
+  const agent = env['CLEO_AGENT_ID'] ?? null;
+  const askedAt = new Date().toISOString();
+  const question = request.question.trim();
+  const { storeDecision } = await import('../memory/decisions.js');
+  const stored = await storeDecision(projectRoot, {
+    type: 'process',
+    // The timestamp keeps a re-asked question a new row, not an update of the old one.
+    decision: `Owner question on ${subject} (${askedAt}): ${question}`,
+    rationale: [
+      `Recommended: ${request.recommended.trim()}.`,
+      `${ASKED_BY}${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
+      ...(taskId === null ? [UNPARKED_MARK] : []),
+    ].join(' '),
+    confidence: 'medium',
+    outcome: 'pending',
+    alternatives: request.options.map(
+      (o) => `${o.label.trim()}${OPTION_SEPARATOR}${o.description.trim()}`,
+    ),
+    ...(taskId !== null ? { contextTaskId: taskId } : {}),
+    contextPhase: OWNER_QUESTION_PHASE,
+    confirmationState: 'proposed',
+    decidedBy: 'agent',
+    env,
+  });
+  return stored;
+}
+
+/**
+ * Put a question to the owner that parks no task (T15069): machine
+ * maintenance such as scheduled GC asks here. It is listed by `cleo briefing`
+ * with the task-parking questions and answered the same way
+ * (`cleo ask answer <decisionId> --option <label>`); the caller reads the
+ * answer back with {@link ownerAnswerOption}.
+ *
+ * @param projectRoot - Project root whose decision store holds the question.
+ * @param subject - One word naming what asks (shown in the question text).
+ * @param request - The question, its options and the recommended one.
+ * @param env - Process env (session binding, agent id).
+ * @returns The question's D-record id.
+ */
+export async function askOwnerUnparked(
+  projectRoot: string,
+  subject: string,
+  request: OwnerQuestionRequest,
+  env: Env = process.env,
+): Promise<{ readonly decisionId: string }> {
+  validateRequest(request);
+  const stored = await storeOwnerQuestion(projectRoot, subject, null, request, env);
+  return { decisionId: stored.id };
+}
+
+/**
+ * The option label the owner chose for a question, or `null` while it is
+ * still open (or the id is not an answered owner question).
+ *
+ * @param projectRoot - Project root.
+ * @param decisionId - The question's D-record id.
+ * @returns The chosen label, or `null`.
+ */
+export async function ownerAnswerOption(
+  projectRoot: string,
+  decisionId: string,
+): Promise<string | null> {
+  const brain = await getBrainAccessor(projectRoot);
+  const asked = await brain.getDecision(decisionId);
+  if (asked === null || asked.contextPhase !== OWNER_QUESTION_PHASE || !asked.supersededBy) {
+    return null;
+  }
+  const answer = await brain.getDecision(asked.supersededBy);
+  if (answer === null || answer.contextPhase !== OWNER_ANSWER_PHASE) return null;
+  const label = parseOptions(asked).find((o) =>
+    answer.decision.toLowerCase().endsWith(`: ${o.label.toLowerCase()}`),
+  );
+  return label?.label ?? null;
+}
+
+/**
+ * Park a task on an owner question (`cleo ask`).
+ *
+ * @param projectRoot - Project root.
+ * @param taskId - The task that cannot continue without the owner.
+ * @param request - The question, its options and the recommended one.
+ * @param env - Process env (session binding, agent id).
+ * @returns The question's D-record id and what to do next.
+ */
+export async function askOwner(
+  projectRoot: string,
+  taskId: string,
+  request: OwnerQuestionRequest,
+  env: Env = process.env,
+): Promise<AskOwnerResult> {
+  validateRequest(request);
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+  if (task === null || task.status === 'done' || task.status === 'cancelled') {
+    // @sync-invariant none:input-shape a missing or finished task is refused before the question is stored
+    throw new CleoError(
+      ExitCode.NOT_FOUND,
+      `Task ${taskId} ${task === null ? 'not found' : `is ${task.status}`}; only open work can wait on the owner`,
+    );
+  }
+  const stored = await storeOwnerQuestion(projectRoot, taskId, taskId, request, env);
+  const { updateTask } = await import('./update.js');
+  await updateTask(
+    {
+      taskId,
+      status: 'blocked',
+      addLabels: [OWNER_DECISION_LABEL],
+      blockedBy: `owner decision ${stored.id}`,
+    },
+    projectRoot,
+  );
+  return {
+    decisionId: stored.id,
+    taskId,
+    next: `${taskId} is parked until the owner answers ${stored.id}; run \`cleo next\` and continue with other work.`,
+  };
+}
+
+/**
+ * Record the owner's answer and resume the parked task (`cleo ask answer`).
+ *
+ * @param projectRoot - Project root.
+ * @param input - The question id, the chosen option and how the answer arrived.
+ * @param env - Process env (session binding, agent id, harness).
+ * @returns The answer's D-record id and the resumed task.
+ */
+export async function answerOwner(
+  projectRoot: string,
+  input: OwnerAnswerInput,
+  env: Env = process.env,
+  /** Runs `agentmbx`; tests inject it. */
+  mbxRunner?: MbxRunner,
+): Promise<AnswerOwnerResult> {
+  const brain = await getBrainAccessor(projectRoot);
+  const asked = await brain.getDecision(input.decisionId);
+  if (asked === null || asked.contextPhase !== OWNER_QUESTION_PHASE) {
+    // @sync-invariant none:input-shape an id that is not an owner question is refused before anything is written
+    throw new CleoError(ExitCode.NOT_FOUND, `${input.decisionId} is not an owner question`, {
+      fix: 'Run `cleo briefing`; its openQuestions list the ids to answer.',
+    });
+  }
+  if (asked.confirmationState !== 'proposed') {
+    // @sync-invariant none:input-shape an already answered question is refused before anything is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `${input.decisionId} is already ${asked.confirmationState}${asked.supersededBy ? ` by ${asked.supersededBy}` : ''}`,
+    );
+  }
+  const options = parseOptions(asked);
+  const chosen = options.find((o) => o.label.toLowerCase() === input.option.trim().toLowerCase());
+  if (chosen === undefined) {
+    // @sync-invariant none:input-shape an option the question did not offer is refused before anything is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `"${input.option}" is not an option of ${input.decisionId}`,
+      {
+        fix: `Choose one of: ${options.map((o) => o.label).join(', ')}.`,
+      },
+    );
+  }
+  // Only a question asked with askOwnerUnparked (machine maintenance, T15069)
+  // parks no task; a task question that lost its task id is still refused.
+  const taskId = asked.contextTaskId ?? null;
+  if (taskId === null && !asked.rationale.includes(UNPARKED_MARK)) {
+    // @sync-invariant none:input-shape a question whose task is gone is refused before anything is written
+    throw new CleoError(ExitCode.NOT_FOUND, `${input.decisionId} names no task to resume`);
+  }
+
+  const { resolveBoundSessionId, getSessionOwnerAuth } = await import('../store/session-store.js');
+  const session = await resolveBoundSessionId(projectRoot, env);
+  const agent = env['CLEO_AGENT_ID'] ?? null;
+  await assertMayAnswer(
+    projectRoot,
+    input,
+    asked,
+    session,
+    env,
+    getSessionOwnerAuth,
+    mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx,
+  );
+
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const task =
+    taskId === null ? null : await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+  if (taskId !== null && task === null) {
+    // @sync-invariant none:input-shape a question whose task is gone is refused before anything is written
+    throw new CleoError(ExitCode.NOT_FOUND, `Task ${taskId} of ${input.decisionId} not found`);
+  }
+  if (task !== null && !(task.labels ?? []).some((l) => l.toLowerCase() === OWNER_DECISION_LABEL)) {
+    // @sync-invariant none:input-shape a park whose label was removed by hand is refused before anything is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `${taskId} no longer carries the ${OWNER_DECISION_LABEL} label, so it is not parked on ${input.decisionId}`,
+      {
+        fix: `Check \`cleo show ${taskId}\`; ask again with \`cleo ask ${taskId}\` if the question is still open.`,
+      },
+    );
+  }
+
+  const via = input.via ?? 'owner-session';
+  // Read back by parseAnswerProvenance: change both together.
+  const relay = [
+    `${ANSWERED_VIA}${via}`,
+    input.source ? ` (source ${input.source})` : '',
+    `, recorded by session ${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
+  ].join('');
+  const { storeDecision } = await import('../memory/decisions.js');
+  const stored = await storeDecision(projectRoot, {
+    type: asked.type,
+    decision: `Owner answer to ${asked.id} on ${taskId ?? 'no task'}: ${chosen.label}`,
+    rationale: [`${chosen.label}: ${chosen.description}.`, input.note?.trim(), relay]
+      .filter((part) => part)
+      .join(' '),
+    confidence: 'high',
+    outcome: 'success',
+    ...(taskId !== null ? { contextTaskId: taskId } : {}),
+    contextPhase: OWNER_ANSWER_PHASE,
+    supersedes: asked.id,
+    confirmationState: 'accepted',
+    decidedBy: 'owner',
+    env,
+  });
+  // storeDecision records the supersedes link but leaves the question as it was;
+  // close it here so it stops listing as open and cannot be answered twice.
+  await brain.updateDecision(asked.id, {
+    confirmationState: 'superseded',
+    supersededBy: stored.id,
+  });
+  if (taskId !== null) {
+    const { updateTask } = await import('./update.js');
+    await updateTask(
+      {
+        taskId,
+        status: 'pending',
+        removeLabels: [OWNER_DECISION_LABEL],
+        clearBlockedBy: true,
+      },
+      projectRoot,
+    );
+  }
+  return {
+    decisionId: stored.id,
+    questionId: asked.id,
+    taskId,
+    option: chosen.label,
+    answeredBy: { via, session },
+  };
+}
+
+/** Message ids are opaque tokens; anything else is never passed to `agentmbx`. */
+const MBX_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/;
+
+/**
+ * Refuse an mbx relay whose source is not a message AgentMBX shows as owner-signed (D11232).
+ *
+ * Reads `agentmbx read <id>` as the calling session and looks only at the header
+ * lines before the content boundary (a sender cannot forge those, T196), so a body
+ * that says "authority: OWNER" proves nothing. Anything unreadable is refused.
+ *
+ * @param source - The mbx message id given as `--source`.
+ * @param run - Runs `agentmbx`.
+ */
+async function assertSignedOwnerMessage(source: string, run: MbxRunner): Promise<void> {
+  const refuse = (why: string): CleoError =>
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
+    new CleoError(ExitCode.AUTONOMOUS_BOUNDARY, `--via mbx-owner: ${why}`, {
+      fix: 'Relay only a message whose mbx header shows `authority: OWNER`, or leave the task parked for an owner-marked session.',
+    });
+  if (!MBX_ID.test(source))
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
+    throw refuse(`--source ${JSON.stringify(source)} is not an mbx message id`);
+  const r = await run(['read', source]);
+  if (r.missing)
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
+    throw refuse('agentmbx is not installed, so the source message cannot be verified');
+  if (r.exitCode !== 0)
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
+    throw refuse(
+      `message ${source} could not be read (${(r.stderr.trim() || r.stdout.trim()).split('\n')[0] || 'exit ' + r.exitCode})`,
+    );
+  const lines = r.stdout.split('\n');
+  const end = lines.findIndex((l) => l.startsWith('--- message content '));
+  const header = end < 0 ? [] : lines.slice(0, end);
+  const idLine = header.find((l) => l.startsWith('id: '));
+  // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
+  if (idLine?.split(/\s+/)[1] !== source) throw refuse(`agentmbx did not return message ${source}`);
+  const trust = header.find((l) => l.startsWith('trust: '));
+  if (trust === undefined || !/\bauthority: OWNER\b/.test(trust) || /authority: none/.test(trust))
+    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
+    throw refuse(
+      `message ${source} is not signed by the owner (its header shows no authority: OWNER)`,
+    );
+}
+
+/**
+ * Refuse an answer the caller may not record (D11232).
+ *
+ * @param projectRoot - Project root.
+ * @param input - The answer being recorded.
+ * @param asked - The question's D-record.
+ * @param session - The answering session, or null when unbound.
+ * @param env - Process env (harness detection).
+ * @param getOwnerAuth - Reads a session's owner mark.
+ */
+async function assertMayAnswer(
+  projectRoot: string,
+  input: OwnerAnswerInput,
+  asked: BrainDecisionRow,
+  session: string | null,
+  env: Env,
+  getOwnerAuth: (id: string, cwd?: string) => Promise<{ token: string | null } | null>,
+  runMbx: MbxRunner,
+): Promise<void> {
+  if (input.via === undefined) {
+    const { isOwnerSessionMark } = await import('../security/owner-override-auth.js');
+    const auth = session === null ? null : await getOwnerAuth(session, projectRoot);
+    if (isOwnerSessionMark(auth?.token)) return;
+    // @sync-invariant none:local-only the owner mark is session-local; nothing is written without it
+    throw new CleoError(
+      ExitCode.AUTONOMOUS_BOUNDARY,
+      'Only an owner-marked session answers without --via',
+      {
+        fix: `Relay the owner's choice from your ask tool: cleo ask answer ${asked.id} --option "<label>" --via ask-tool`,
+      },
+    );
+  }
+  if (session === null) {
+    // @sync-invariant none:local-only a relay is attributed to its session; nothing is written unbound
+    throw new CleoError(ExitCode.SESSION_UNBOUND, 'A relayed owner answer needs a bound session', {
+      fix: 'Bind one with `cleo session start --scope global --name "<what you are doing>"`.',
+    });
+  }
+  if (input.via === 'mbx-owner') {
+    if (!input.source?.trim()) {
+      // @sync-invariant none:input-shape an mbx relay without its message id is refused before anything is written
+      throw new CleoError(ExitCode.VALIDATION_ERROR, '--via mbx-owner needs --source <message id>');
+    }
+    await assertSignedOwnerMessage(input.source.trim(), runMbx);
+  }
+  const askedBy = asked.rationale.match(new RegExp(`${ASKED_BY}(\\S+?)[ .]`))?.[1];
+  if (askedBy === session && (await callerAskTool(env)) === null) {
+    // @sync-invariant none:local-only the asking session's ask tool is local; nothing is written without one
+    throw new CleoError(
+      ExitCode.AUTONOMOUS_BOUNDARY,
+      `This session asked ${asked.id} and has no ask tool, so it cannot have put it to the owner`,
+      {
+        fix: 'Leave the task parked; the owner answers from an owner-marked session, Studio, or a signed mbx message.',
+      },
+    );
+  }
+}
+
+/**
+ * The options of a stored question, from its `alternatives`.
+ *
+ * @param row - The question's D-record.
+ * @returns Each option's label and description.
+ */
+function parseOptions(row: BrainDecisionRow): OwnerQuestionOption[] {
+  const raw: unknown = JSON.parse(row.alternativesJson ?? '[]');
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => {
+      const at = item.indexOf(OPTION_SEPARATOR);
+      return at < 0
+        ? { label: item, description: '' }
+        : { label: item.slice(0, at), description: item.slice(at + OPTION_SEPARATOR.length) };
+    });
+}
+
+/** The question as asked, without the subject and time its D-record adds. */
+function questionText(row: BrainDecisionRow): string {
+  return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
+}
+
+/**
+ * Read the note and relay line {@link answerOwner} put after the option text.
+ *
+ * Fails closed: the note, `--source` and agent id are free text, so a rationale
+ * that names a relay more than once, or not in the exact stored form, yields
+ * null instead of a guess at which one is real.
+ *
+ * @param rationale - The answer's rationale.
+ * @param chosen - The option it chose.
+ * @returns How the answer arrived, or null when the text does not say exactly.
+ */
+function parseAnswerProvenance(
+  rationale: string,
+  chosen: OwnerQuestionOption,
+): { note: string | null; via: OwnerAnswerVia | null; source: string | null } | null {
+  const head = `${chosen.label}: ${chosen.description}. `;
+  if (!rationale.startsWith(head)) return null;
+  const rest = rationale.slice(head.length);
+  const at = rest.indexOf(ANSWERED_VIA);
+  if (at < 0 || at !== rest.lastIndexOf(ANSWERED_VIA)) return null;
+  const relay = rest
+    .slice(at + ANSWERED_VIA.length)
+    .match(
+      /^(owner-session|ask-tool|mbx-owner)(?: \(source ([^()]+)\))?, recorded by session [^\s()]+(?: \(agent [^()]*\))?\.$/,
+    );
+  if (relay === null) return null;
+  const via = relay[1] === 'ask-tool' || relay[1] === 'mbx-owner' ? relay[1] : null;
+  const source = relay[2] ?? null;
+  if (via === 'mbx-owner' && source === null) return null;
+  return { note: rest.slice(0, at).trim() || null, via, source };
+}
+
+/**
+ * Read an owner question and its answer (`cleo ask show`, T15597).
+ *
+ * The answer is the accepted D-record the question points to. An answer that
+ * was itself replaced no longer counts and reads as unanswered. `answeredBy`
+ * is what the row records; a relayed answer is attested only as far as its
+ * `via` and `source` are checked by the reader.
+ *
+ * @param projectRoot - Project root.
+ * @param decisionId - The question's D-record id.
+ * @returns The question, its options and the answer with its provenance.
+ * @throws CleoError(NOT_FOUND) when the id is not an owner question.
+ */
+export async function showOwnerQuestion(
+  projectRoot: string,
+  decisionId: string,
+): Promise<ShowOwnerQuestionResult> {
+  const brain = await getBrainAccessor(projectRoot);
+  const asked = await brain.getDecision(decisionId);
+  if (asked === null || asked.contextPhase !== OWNER_QUESTION_PHASE) {
+    // @sync-invariant none:input-shape a read refuses an id that is not an owner question
+    throw new CleoError(ExitCode.NOT_FOUND, `${decisionId} is not an owner question`, {
+      fix: `Read any other decision with \`cleo memory decision-get ${decisionId}\`; \`cleo briefing\` lists the open questions.`,
+    });
+  }
+  const options = parseOptions(asked);
+  const row = asked.supersededBy ? await brain.getDecision(asked.supersededBy) : null;
+  const current =
+    row !== null &&
+    row.contextPhase === OWNER_ANSWER_PHASE &&
+    row.supersedes === asked.id &&
+    row.confirmationState === 'accepted' &&
+    !row.supersededBy &&
+    !row.invalidAt;
+  const label = current
+    ? row.decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '')
+    : null;
+  const chosen = options.find((o) => o.label === label);
+  const open = { answer: null, answeredBy: null, via: null, source: null };
+  const provenance =
+    row !== null && chosen !== undefined ? parseAnswerProvenance(row.rationale, chosen) : null;
+  const decidedBy = row?.decidedBy === 'council' ? null : (row?.decidedBy ?? null);
+  return {
+    id: asked.id,
+    task: asked.contextTaskId ?? null,
+    question: questionText(asked),
+    options,
+    ...(chosen === undefined
+      ? open
+      : {
+          answer: { option: chosen.label, note: provenance?.note ?? null },
+          answeredBy: provenance === null ? null : decidedBy,
+          via: provenance?.via ?? null,
+          source: provenance?.source ?? null,
+        }),
+    answeredAt: row !== null && chosen !== undefined ? toIsoUtc(row.createdAt) : null,
+    sessionId: row !== null && chosen !== undefined ? row.recorderSessionId : null,
+  };
+}
+
+/**
+ * Owner questions still open, newest first.
+ *
+ * @param projectRoot - Project root.
+ * @returns Each open question with its task and option labels.
+ */
+export async function listOpenOwnerQuestions(projectRoot: string): Promise<OpenOwnerQuestion[]> {
+  const rows = await (await getBrainAccessor(projectRoot)).findDecisions({});
+  return rows
+    .filter((r) => r.contextPhase === OWNER_QUESTION_PHASE && r.confirmationState === 'proposed')
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .map((r) => ({
+      decisionId: r.id,
+      taskId: r.contextTaskId ?? null,
+      question: questionText(r),
+      options: parseOptions(r).map((o) => o.label),
+      askedAt: r.createdAt,
+    }));
+}
+
+/**
+ * Owner answers recorded after `since`, newest first.
+ *
+ * @param projectRoot - Project root.
+ * @param since - ISO time (the last session's end); null lists none.
+ * @returns Each answer with the task it resumed.
+ */
+export async function listOwnerAnswersSince(
+  projectRoot: string,
+  since: string | null,
+): Promise<AnsweredOwnerQuestion[]> {
+  if (since === null) return [];
+  const sinceMs = Date.parse(since);
+  const rows = await (await getBrainAccessor(projectRoot)).findDecisions({});
+  return rows
+    .filter((r) => r.contextPhase === OWNER_ANSWER_PHASE && toMs(r.createdAt) > sinceMs)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .map((r) => ({
+      decisionId: r.id,
+      taskId: r.contextTaskId ?? null,
+      answer: r.decision,
+      answeredAt: r.createdAt,
+    }));
+}
+
+/** Milliseconds of a stored `YYYY-MM-DD HH:MM:SS` (UTC) or ISO timestamp. */
+function toMs(stamp: string): number {
+  return Date.parse(stamp.includes('T') ? stamp : `${stamp.replace(' ', 'T')}Z`);
+}

@@ -26,9 +26,13 @@ import {
   evaluateMemoryGate,
   externalPressureFix,
   isCriticalMemory,
+  isCriticalMemoryForLight,
+  LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES,
+  LIGHT_SWAP_EXEMPTION_RECLAIMABLE_BYTES,
   MEMORY_GATE_LATCH_TTL_MS,
   MEMORY_GATE_NOTICE_INTERVAL_MS,
   memoryGateReporter,
+  memoryGateWaitingLine,
 } from '../pressure-gate.js';
 
 const GIB = 1024 ** 3;
@@ -412,6 +416,93 @@ describe('memoryGateReporter', () => {
           darwin: darwin({ swapUsedBytes: 9 * GIB, swapTotalBytes: 10 * GIB }),
         }),
       ),
+    ).toBe(true);
+  });
+
+  it('memoryGateWaitingLine includes queue position (position N of M) and aggregated holders (T15243)', () => {
+    const reading = evaluateMemoryGate(sampleAt(40), false).reading;
+    if (reading === null) throw new Error('expected a reading');
+    const withHolders = {
+      ...reading,
+      topConsumers: {
+        sampledAtMs: 0,
+        processes: [
+          {
+            pid: 83406,
+            command: 'RobloxStudio',
+            footprintBytes: Math.round(9.4 * GIB),
+            count: 3,
+            pids: [83406, 91990, 87392],
+          },
+        ],
+      },
+    };
+    const line = memoryGateWaitingLine(withHolders, 'test-run job', 0, 1_800_000, {
+      position: 2,
+      total: 4,
+    });
+    expect(line).toContain('position 2 of 4');
+    expect(line).toContain('RobloxStudio × 3: 9.4 GiB (pids 83406, 91990, 87392)');
+    expect(line).toContain('gives up in 30m 00s');
+
+    const lines: string[] = [];
+    const r = memoryGateReporter((l) => lines.push(l), 'test-run job', { now: () => 0 });
+    r.waiting(withHolders, 0, 1_800_000, { position: 1, total: 3 });
+    expect(lines[0]).toContain('position 1 of 3');
+
+    const fix = externalPressureFix({
+      topProcesses: [
+        {
+          pid: 83406,
+          command: 'RobloxStudio',
+          rssBytes: Math.round(9.4 * GIB),
+          count: 3,
+          pids: [83406, 91990, 87392],
+        },
+      ],
+      expectedAdmitAt: null,
+      waitedMs: 120_000,
+      memoryPressure: withHolders,
+    });
+    expect(fix).toContain('RobloxStudio × 3: 9.4 GiB (pids 83406, 91990, 87392)');
+  });
+
+  it('isCriticalMemoryForLight exempts macOS dynamic swap >=90% at warning when reclaimable >= 4 GiB (T15243, D11296 Q9 Option C)', () => {
+    expect(LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES).toBe(2 * GIB);
+    expect(LIGHT_SWAP_EXEMPTION_RECLAIMABLE_BYTES).toBe(4 * GIB);
+    const darwin = (over: Partial<DarwinMemorySignals>): DarwinMemorySignals => ({
+      pressureLevel: 2,
+      availablePercent: 25,
+      compressorBytes: 18 * GIB,
+      reclaimableBytes: 14 * GIB,
+      swapUsedBytes: 7.4 * GIB,
+      swapTotalBytes: 8 * GIB,
+      totalBytes: 64 * GIB,
+      ...over,
+    });
+    // Swap 92.5% at warning with 14 GiB reclaimable: critical for heavy, NOT critical for --class light.
+    const warnHighSwap = sampleAt(40, { darwin: darwin({}) });
+    expect(isCriticalMemory(warnHighSwap)).toBe(true);
+    expect(isCriticalMemoryForLight(warnHighSwap)).toBe(false);
+
+    // At exactly 4 GiB reclaimable: exempt. Below 4 GiB: still critical for light.
+    expect(
+      isCriticalMemoryForLight(sampleAt(40, { darwin: darwin({ reclaimableBytes: 4 * GIB }) })),
+    ).toBe(false);
+    expect(
+      isCriticalMemoryForLight(
+        sampleAt(40, { darwin: darwin({ reclaimableBytes: Math.round(3.9 * GIB) }) }),
+      ),
+    ).toBe(true);
+
+    // Kernel critical (level 4) or full stall ALWAYS blocks even --class light.
+    expect(isCriticalMemoryForLight(sampleAt(40, { darwin: darwin({ pressureLevel: 4 }) }))).toBe(
+      true,
+    );
+    expect(isCriticalMemoryForLight(sampleAt(40, { full: 12, darwin: darwin({}) }))).toBe(true);
+    // Unknown kernel pressure level stays fail-closed.
+    expect(
+      isCriticalMemoryForLight(sampleAt(40, { darwin: darwin({ pressureLevel: null }) })),
     ).toBe(true);
   });
 });

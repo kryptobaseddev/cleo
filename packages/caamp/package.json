@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/caamp",
-  "version": "2026.12.2",
+  "version": "2026.12.19",
   "description": "Central AI Agent Managed Packages - unified provider registry and package manager for AI coding agents",
   "type": "module",
   "bin": {
@@ -35,6 +35,8 @@
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
+    "gen:host-manifests": "tsx scripts/generate-host-manifests.ts",
+    "gen:host-manifests:check": "tsx scripts/generate-host-manifests.ts --check",
     "lint": "biome lint src tests",
     "lint:fix": "biome lint --write src tests",
     "docs": "forge-ts check && forge-ts build --skip-api",

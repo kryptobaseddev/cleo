@@ -48,11 +48,11 @@ export type MutateTasksReqReplaceData = {
          */
         taskId: string;
         /**
-         * REQ-ID of the gate to replace
+         * Existing REQ-ID or the AC number of an unnamed gate, for example AC4
          */
         req: string;
         /**
-         * Replacement AcceptanceGate JSON; its req must be absent or equal the REQ-ID
+         * Replacement gate JSON. Supply a unique non-AC "req" for an unnamed gate. For a named gate, omit "req" or repeat its ID.
          */
         gate: string;
         /**
@@ -248,6 +248,14 @@ export type QueryTasksShowData = {
          * Expand relation/doc lists while preserving compact MVI counts
          */
         relations?: boolean;
+        /**
+         * Return 1 to 20 recent notes in task.notePage, oldest first. Notes can be superseded.
+         */
+        recentNotes?: number;
+        /**
+         * With recentNotes, use notePage.nextBeforeNote for older notes. For later updates, follow notePage.newer.params until absent.
+         */
+        beforeNote?: number;
     };
     path?: never;
     query?: never;
@@ -256,13 +264,13 @@ export type QueryTasksShowData = {
 
 export type QueryTasksShowResponses = {
     /**
-     * The task record is nested under `task` — use /data/task/<field>, not /data/<field>. Mutation envelopes are FLAT by contrast (/data/created/0, /data/updated/0), which is the asymmetry that produced GH #1225/#1239/#1231. `view` may be null. `acRows` and `relations` are conditional. The default (MVI) projection withholds each `acRows` UUID and names it once in `/data/_withheld` as `acRows*id` (T12523); cite a criterion by `alias` (AC1..n). `description`, `acceptance` and `verification` are withheld by the default (MVI) projection but `--field` resolves them transparently (T12108) — no `--full` needed. Evidence is NOT a task field: it lives at /data/task/verification/evidence (keyed by gate), alongside /data/task/verification/gates. T12127 (GH #1231) — the previous wording advertised `/data/task/evidence`, which does not exist, in the very text shown to an agent whose pointer had just failed.
+     * The task record is nested under `task` — use /data/task/<field>, not /data/<field>. Mutation envelopes are FLAT by contrast (/data/created/0, /data/updated/0), which is the asymmetry that produced GH #1225/#1239/#1231. `view` may be null. `acRows` and `relations` are conditional. With --recent-notes, the default response keeps task id, title, status and /data/task/notePage (including total). Add --full for the complete record. The default (MVI) projection withholds each `acRows` UUID and names it once in `/data/_withheld` as `acRows*id` (T12523); cite a criterion by `alias` (AC1..n). `description`, `acceptance` and `verification` are withheld by the default (MVI) projection but `--field` resolves them transparently (T12108) — no `--full` needed. Evidence is NOT a task field: it lives at /data/task/verification/evidence (keyed by gate), alongside /data/task/verification/gates. T12127 (GH #1231) — the previous wording advertised `/data/task/evidence`, which does not exist, in the very text shown to an agent whose pointer had just failed.
      */
     200: {
         success: true;
         data: {
             /**
-             * Full task record (id, title, status, priority, type, parentId, ...).
+             * Task identity and the requested fields.
              */
             task: {
                 id: string;
@@ -309,6 +317,22 @@ export type QueryTasksShowResponses = {
                  * Timestamped notes; absent when none.
                  */
                 notes?: Array<unknown>;
+                notePage?: {
+                    items: Array<string>;
+                    total: number;
+                    nextBeforeNote: number | null;
+                    /**
+                     * Later notes and the next tasks.show read in storage order.
+                     */
+                    newer?: {
+                        count: number;
+                        params: {
+                            taskId: string;
+                            recentNotes: number;
+                            beforeNote: number;
+                        };
+                    };
+                };
                 labels?: Array<unknown>;
                 /**
                  * Declared files (`--files`).
@@ -327,19 +351,19 @@ export type QueryTasksShowResponses = {
             /**
              * Canonical task view projection produced by computeTaskView. Null when unavailable.
              */
-            view: {
+            view?: {
                 [key: string]: unknown;
             } | null;
             /**
-             * Docs attachments linked to this task. Always an array (empty when none).
+             * Docs attachments linked to this task. Withheld on compact note pages.
              */
-            attachments: Array<unknown>;
+            attachments?: Array<unknown>;
             /**
              * Acceptance-criterion rows (alias AC<n>, ordinal, text; the UUID id only with --full). Optional.
              */
             acRows?: Array<unknown>;
             /**
-             * Fields the default projection withheld from list elements, e.g. `acRows*id` → UTF-8 byte total. Absent with --full.
+             * UTF-8 bytes withheld by the default projection, e.g. `acRows*id` or all of `acRows` on a note page. Absent with --full.
              */
             _withheld?: {
                 [key: string]: unknown;
@@ -403,22 +427,25 @@ export type QueryTasksTraverseResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
-            direction: {
-                [key: string]: unknown;
-            };
-            nodes: {
-                [key: string]: unknown;
-            };
-            edges: {
-                [key: string]: unknown;
-            };
+            rootId: string;
+            direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
+            nodes: Array<{
+                id: string;
+                type: 'saga' | 'epic' | 'task' | 'subtask';
+                title: string;
+                status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                priority: 'critical' | 'high' | 'medium' | 'low';
+                parentId?: string;
+            }>;
+            edges: Array<{
+                fromId: string;
+                toId: string;
+                kind: 'contains' | 'depends_on' | 'blocks' | 'relates_to' | 'groups' | 'satisfies';
+            }>;
             pageInfo: {
-                [key: string]: unknown;
+                nextCursor?: string;
+                hasMore: boolean;
             };
-            [key: string]: unknown;
         };
         /**
          * LAFS response metadata.
@@ -453,7 +480,7 @@ export type QueryTasksTreeData = {
     };
     path?: never;
     query?: never;
-    url: '/v1/tasks/tree/query';
+    url: '/v1/tasks/tree';
 };
 
 export type QueryTasksTreeResponses = {
@@ -463,19 +490,25 @@ export type QueryTasksTreeResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
-            nodes: {
-                [key: string]: unknown;
-            };
-            edges: {
-                [key: string]: unknown;
-            };
+            rootId: string;
+            nodes: Array<{
+                id: string;
+                type: 'saga' | 'epic' | 'task' | 'subtask';
+                title: string;
+                status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                priority: 'critical' | 'high' | 'medium' | 'low';
+                parentId?: string;
+                depth: number;
+            }>;
+            edges: Array<{
+                fromId: string;
+                toId: string;
+                kind: 'contains';
+            }>;
             pageInfo: {
-                [key: string]: unknown;
+                nextCursor?: string;
+                hasMore: boolean;
             };
-            [key: string]: unknown;
         };
         /**
          * LAFS response metadata.
@@ -512,28 +545,43 @@ export type QueryTasksRollupResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
+            rootId: string;
             direct: {
-                [key: string]: unknown;
+                total: number;
+                byStatus: {
+                    [key: string]: number;
+                };
+                byType: {
+                    [key: string]: number;
+                };
             };
             subtree: {
-                [key: string]: unknown;
+                total: number;
+                byStatus: {
+                    [key: string]: number;
+                };
+                byType: {
+                    [key: string]: number;
+                };
             };
             percentDenominator: {
-                [key: string]: unknown;
+                basis: 'subtree-total';
+                total: number;
+                description: string;
             };
             percentages: {
-                [key: string]: unknown;
+                done: number;
+                active: number;
+                blocked: number;
+                pending: number;
+                cancelled: number;
             };
-            staleProjection: {
-                [key: string]: unknown;
-            };
-            projectionMismatches: {
-                [key: string]: unknown;
-            };
-            [key: string]: unknown;
+            staleProjection: boolean;
+            projectionMismatches: Array<{
+                field: string;
+                expected: number;
+                actual: number;
+            }>;
         };
         /**
          * LAFS response metadata.
@@ -570,16 +618,51 @@ export type QueryTasksFrontierResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
-            role: {
-                [key: string]: unknown;
-            };
+            rootId: string;
+            role?: string;
             groups: {
-                [key: string]: unknown;
+                ready: Array<{
+                    id: string;
+                    type: 'saga' | 'epic' | 'task' | 'subtask';
+                    title: string;
+                    status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    priority: 'critical' | 'high' | 'medium' | 'low';
+                    parentId?: string;
+                    role?: string;
+                    dependencyBlockers: Array<{
+                        taskId: string;
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    }>;
+                    gateBlockers: Array<{
+                        gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                    }>;
+                }>;
+                blocked: Array<{
+                    id: string;
+                    type: 'saga' | 'epic' | 'task' | 'subtask';
+                    title: string;
+                    status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    priority: 'critical' | 'high' | 'medium' | 'low';
+                    parentId?: string;
+                    role?: string;
+                    dependencyBlockers: Array<{
+                        taskId: string;
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    }>;
+                    gateBlockers: Array<{
+                        gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                    }>;
+                }>;
+                blockedBy: Array<{
+                    kind: 'dependency';
+                    blockerId: string;
+                    blocks: Array<string>;
+                } | {
+                    kind: 'gate';
+                    gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                    blocks: Array<string>;
+                }>;
             };
-            [key: string]: unknown;
         };
         /**
          * LAFS response metadata.
@@ -628,25 +711,142 @@ export type QueryTasksWorkgraphAuditResponses = {
     200: {
         success: true;
         data: {
-            rootId: {
-                [key: string]: unknown;
-            };
+            rootId: string;
             hierarchy: {
-                [key: string]: unknown;
+                valid: boolean;
+                violations: Array<{
+                    code: 'E_WORKGRAPH_PARENT_TYPE_MATRIX';
+                    taskId: string;
+                    taskType: 'saga' | 'epic' | 'task' | 'subtask';
+                    parentId: string | null;
+                    parentType?: 'saga' | 'epic' | 'task' | 'subtask';
+                    message: string;
+                }>;
             };
             traversal: {
-                [key: string]: unknown;
+                rootId: string;
+                direction: 'ancestors' | 'descendants' | 'upstream' | 'downstream';
+                nodes: Array<{
+                    id: string;
+                    type: 'saga' | 'epic' | 'task' | 'subtask';
+                    title: string;
+                    status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                    priority: 'critical' | 'high' | 'medium' | 'low';
+                    parentId?: string;
+                }>;
+                edges: Array<{
+                    fromId: string;
+                    toId: string;
+                    kind: 'contains' | 'depends_on' | 'blocks' | 'relates_to' | 'groups' | 'satisfies';
+                }>;
+                pageInfo: {
+                    nextCursor?: string;
+                    hasMore: boolean;
+                };
             };
             frontier: {
-                [key: string]: unknown;
+                rootId: string;
+                role?: string;
+                groups: {
+                    ready: Array<{
+                        id: string;
+                        type: 'saga' | 'epic' | 'task' | 'subtask';
+                        title: string;
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        priority: 'critical' | 'high' | 'medium' | 'low';
+                        parentId?: string;
+                        role?: string;
+                        dependencyBlockers: Array<{
+                            taskId: string;
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        }>;
+                        gateBlockers: Array<{
+                            gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                        }>;
+                    }>;
+                    blocked: Array<{
+                        id: string;
+                        type: 'saga' | 'epic' | 'task' | 'subtask';
+                        title: string;
+                        status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        priority: 'critical' | 'high' | 'medium' | 'low';
+                        parentId?: string;
+                        role?: string;
+                        dependencyBlockers: Array<{
+                            taskId: string;
+                            status: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled' | 'archived' | 'proposed';
+                        }>;
+                        gateBlockers: Array<{
+                            gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                        }>;
+                    }>;
+                    blockedBy: Array<{
+                        kind: 'dependency';
+                        blockerId: string;
+                        blocks: Array<string>;
+                    } | {
+                        kind: 'gate';
+                        gate: 'implemented' | 'testsPassed' | 'qaPassed' | 'cleanupDone' | 'securityPassed' | 'documented' | 'nexusImpact';
+                        blocks: Array<string>;
+                    }>;
+                };
             };
             rollup: {
-                [key: string]: unknown;
+                rootId: string;
+                direct: {
+                    total: number;
+                    byStatus: {
+                        [key: string]: number;
+                    };
+                    byType: {
+                        [key: string]: number;
+                    };
+                };
+                subtree: {
+                    total: number;
+                    byStatus: {
+                        [key: string]: number;
+                    };
+                    byType: {
+                        [key: string]: number;
+                    };
+                };
+                percentDenominator: {
+                    basis: 'subtree-total';
+                    total: number;
+                    description: string;
+                };
+                percentages: {
+                    done: number;
+                    active: number;
+                    blocked: number;
+                    pending: number;
+                    cancelled: number;
+                };
+                staleProjection: boolean;
+                projectionMismatches: Array<{
+                    field: string;
+                    expected: number;
+                    actual: number;
+                }>;
             };
-            relationEdges: {
-                [key: string]: unknown;
+            relationEdges?: {
+                rootId: string;
+                direction: 'out' | 'in' | 'both';
+                edges: Array<{
+                    fromId: string;
+                    toId: string;
+                    kind: 'contains' | 'depends_on' | 'blocks' | 'relates_to' | 'groups' | 'satisfies';
+                    source: 'relation';
+                    relationType: 'related' | 'blocks' | 'duplicates' | 'absorbs' | 'fixes' | 'extends' | 'supersedes' | 'groups';
+                    reason?: string;
+                } | {
+                    fromId: string;
+                    toId: string;
+                    kind: 'depends_on';
+                    source: 'dependency';
+                }>;
             };
-            [key: string]: unknown;
         };
         /**
          * LAFS response metadata.
@@ -812,7 +1012,72 @@ export type QueryTasksListResponses = {
 export type QueryTasksListResponse = QueryTasksListResponses[keyof QueryTasksListResponses];
 
 export type QueryTasksFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text or a full task ID
+         */
+        query?: string;
+        /**
+         * Case-insensitive ID fragment
+         */
+        id?: string;
+        /**
+         * Exact, case-sensitive title. Excludes fuzzy and non-title fields.
+         */
+        exact?: boolean;
+        /**
+         * Also match character subsequences
+         */
+        fuzzy?: boolean;
+        /**
+         * Search one field (default title and description)
+         */
+        field?: 'title' | 'description' | 'notes' | 'id';
+        /**
+         * Filter by task status
+         */
+        status?: string;
+        /**
+         * Filter by task kind
+         */
+        kind?: string;
+        /**
+         * Require this label
+         */
+        label?: string;
+        /**
+         * Direct children of a task or saga ID
+         */
+        parent?: string;
+        /**
+         * Critical/high priority or P0/P1 severity
+         */
+        urgent?: boolean;
+        /**
+         * Hide terminal tasks unless matching ID, exact title or status. CLI default unless --all.
+         */
+        openOnly?: boolean;
+        /**
+         * Include archived tasks even with openOnly
+         */
+        includeArchive?: boolean;
+        /**
+         * Maximum matches (default 20, 0 for all)
+         */
+        limit?: number;
+        /**
+         * Skip this many matches
+         */
+        offset?: number;
+        /**
+         * Return only these comma-separated row fields
+         */
+        fields?: string;
+        /**
+         * Request full task records
+         */
+        verbose?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/tasks/find';
@@ -876,46 +1141,6 @@ export type QueryTasksFindResponses = {
 
 export type QueryTasksFindResponse = QueryTasksFindResponses[keyof QueryTasksFindResponses];
 
-export type QueryTasksTree2Data = {
-    body?: never;
-    path?: never;
-    query?: never;
-    url: '/v1/tasks/tree/query/2';
-};
-
-export type QueryTasksTree2Responses = {
-    /**
-     * Workgraph result — top-level keys: rootId, nodes, edges, pageInfo. Pointers are rooted at /data/<key>.
-     */
-    200: {
-        success: true;
-        data: {
-            rootId: {
-                [key: string]: unknown;
-            };
-            nodes: {
-                [key: string]: unknown;
-            };
-            edges: {
-                [key: string]: unknown;
-            };
-            pageInfo: {
-                [key: string]: unknown;
-            };
-            [key: string]: unknown;
-        };
-        /**
-         * LAFS response metadata.
-         */
-        meta: {
-            [key: string]: unknown;
-        };
-        [key: string]: unknown;
-    };
-};
-
-export type QueryTasksTree2Response = QueryTasksTree2Responses[keyof QueryTasksTree2Responses];
-
 export type QueryTasksBlockersData = {
     body?: never;
     path?: never;
@@ -945,7 +1170,24 @@ export type QueryTasksBlockersResponses = {
 export type QueryTasksBlockersResponse = QueryTasksBlockersResponses[keyof QueryTasksBlockersResponses];
 
 export type QueryTasksDependsData = {
-    body?: never;
+    body?: {
+        /**
+         * Task to analyze (omit with action overview|cycles)
+         */
+        taskId?: string;
+        /**
+         * Dependency direction (default both)
+         */
+        direction?: 'upstream' | 'downstream' | 'both';
+        /**
+         * Return the transitive dependency tree
+         */
+        tree?: boolean;
+        /**
+         * Project-wide analysis instead of one task
+         */
+        action?: 'overview' | 'cycles';
+    };
     path?: never;
     query?: never;
     url: '/v1/tasks/depends';
@@ -1349,6 +1591,18 @@ export type QueryTasksRelatesData = {
          * taskId parameter
          */
         taskId: string;
+        /**
+         * Relation direction: out (from taskId), in (to taskId) or both (default)
+         */
+        direction?: 'out' | 'in' | 'both';
+        /**
+         * Only return relations of this type
+         */
+        type?: string;
+        /**
+         * Also include depends edges
+         */
+        includeDependencies?: boolean;
     };
     path?: never;
     query?: never;
@@ -1507,7 +1761,12 @@ export type QueryTasksLabelListResponses = {
 export type QueryTasksLabelListResponse = QueryTasksLabelListResponses[keyof QueryTasksLabelListResponses];
 
 export type QuerySessionStatusData = {
-    body?: never;
+    body?: {
+        /**
+         * Session ID to inspect
+         */
+        sessionId?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/status';
@@ -1580,7 +1839,16 @@ export type QuerySessionListResponses = {
 export type QuerySessionListResponse = QuerySessionListResponses[keyof QuerySessionListResponses];
 
 export type QuerySessionShowData = {
-    body?: never;
+    body: {
+        /**
+         * Session id to show
+         */
+        sessionId: string;
+        /**
+         * Set to 'debrief' for the debrief instead of the raw session
+         */
+        include?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/show';
@@ -1664,7 +1932,12 @@ export type QuerySessionContextDriftResponses = {
 export type QuerySessionContextDriftResponse = QuerySessionContextDriftResponses[keyof QuerySessionContextDriftResponses];
 
 export type QuerySessionHandoffShowData = {
-    body?: never;
+    body?: {
+        /**
+         * 'global' or 'epic:<id>'
+         */
+        scope?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/handoff.show';
@@ -1691,8 +1964,188 @@ export type QuerySessionHandoffShowResponses = {
 
 export type QuerySessionHandoffShowResponse = QuerySessionHandoffShowResponses[keyof QuerySessionHandoffShowResponses];
 
+export type QuerySessionJobListData = {
+    body?: {
+        /**
+         * Registered job id
+         */
+        id?: string;
+        /**
+         * Only jobs whose process is gone, including held jobs
+         */
+        gone?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/job.list';
+};
+
+export type QuerySessionJobListResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionJobListResponse = QuerySessionJobListResponses[keyof QuerySessionJobListResponses];
+
+export type QuerySessionDirectiveListData = {
+    body?: {
+        /**
+         * Only this root task
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.list';
+};
+
+export type QuerySessionDirectiveListResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionDirectiveListResponse = QuerySessionDirectiveListResponses[keyof QuerySessionDirectiveListResponses];
+
+export type QuerySessionBoardData = {
+    body?: {
+        /**
+         * Filter the task page by board state
+         */
+        state?: 'active' | 'paused' | 'waiting-on-owner' | 'blocked' | 'ready' | 'proposed';
+        /**
+         * Page size, 1 to 500 for tasks and Git or 1 to 50 for jobs, default 50
+         */
+        limit?: number;
+        /**
+         * Continue tasks with tasks.coverage.nextCursor, read only epic rollups with epics.coverage.nextCursor or continue jobs with coverage.nextCursor
+         */
+        cursor?: string;
+        /**
+         * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.
+         */
+        lead?: boolean;
+        /**
+         * Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.
+         */
+        crashCheckpoint?: boolean;
+        /**
+         * What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.
+         */
+        resume?: boolean;
+        /**
+         * Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.
+         */
+        workers?: boolean;
+        /**
+         * Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.
+         */
+        jobs?: boolean;
+        /**
+         * Share repeated handoff text using $ref on the board or noteParts on lead checkpoints. Retain the entire result. Incompatible with jobs.
+         */
+        compact?: boolean;
+        /**
+         * Continue Git rows separately with git.coverage.nextCursor
+         */
+        gitCursor?: string;
+        /**
+         * Set false to skip the separate Git page and checkout status probes. Task branch evidence remains. Omit gitCursor when false.
+         */
+        gitPage?: boolean;
+        /**
+         * With lead, opt in to a fresh open PR head check. Otherwise read the GitHub merge queue by default. Set false to skip.
+         */
+        prs?: boolean;
+        /**
+         * Read project mailbox task context by default. Set false to skip.
+         */
+        mbx?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/board';
+};
+
+export type QuerySessionBoardResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionBoardResponse = QuerySessionBoardResponses[keyof QuerySessionBoardResponses];
+
 export type QuerySessionBriefingShowData = {
-    body?: never;
+    body?: {
+        /**
+         * Check PR states for saved actions
+         */
+        prs?: boolean;
+        /**
+         * Cap on next tasks
+         */
+        maxNextTasks?: number;
+        /**
+         * Cap on bugs
+         */
+        maxBugs?: number;
+        /**
+         * Cap on blocked tasks
+         */
+        maxBlocked?: number;
+        /**
+         * Cap on epics
+         */
+        maxEpics?: number;
+        /**
+         * Scope filter
+         */
+        scope?: string;
+        /**
+         * Fail on any contract violation
+         */
+        strict?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/briefing.show';
@@ -1720,7 +2173,24 @@ export type QuerySessionBriefingShowResponses = {
 export type QuerySessionBriefingShowResponse = QuerySessionBriefingShowResponses[keyof QuerySessionBriefingShowResponses];
 
 export type QuerySessionFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Filter by status
+         */
+        status?: string;
+        /**
+         * Filter by scope
+         */
+        scope?: string;
+        /**
+         * Match against the session name
+         */
+        query?: string;
+        /**
+         * Maximum sessions to return
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/session/find';
@@ -2131,9 +2601,49 @@ export type QueryOrchestrateUnblockOpportunitiesResponse = QueryOrchestrateUnblo
 export type QueryMemoryFindData = {
     body: {
         /**
+         * Search text
+         */
+        query: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+        /**
+         * Memory tables to search
+         */
+        tables?: Array<string>;
+        /**
+         * Include superseded entries
+         */
+        includeHistory?: boolean;
+        /**
+         * ISO date lower bound
+         */
+        dateStart?: string;
+        /**
+         * ISO date upper bound
+         */
+        dateEnd?: string;
+        /**
          * Filter results to observations produced by the named agent (T418 mental models)
          */
         agent?: string;
+        /**
+         * Lessons only
+         */
+        lessons?: boolean;
+        /**
+         * Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.
+         */
+        includePartial?: boolean;
+        /**
+         * Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall
+         */
+        allowIncomplete?: boolean;
+        /**
+         * Return each hit as id, type, title, date and its fetch command only
+         */
+        compact?: boolean;
     };
     path?: never;
     query?: never;
@@ -2197,9 +2707,9 @@ export type QueryMemoryTimelineResponse = QueryMemoryTimelineResponses[keyof Que
 export type QueryMemoryFetchData = {
     body: {
         /**
-         * ids parameter
+         * One or more BRAIN entry IDs, one per array item (e.g. ["O-1", "D-2"]).
          */
-        ids: string;
+        ids: Array<string>;
     };
     path?: never;
     query?: never;
@@ -2228,7 +2738,28 @@ export type QueryMemoryFetchResponses = {
 export type QueryMemoryFetchResponse = QueryMemoryFetchResponses[keyof QueryMemoryFetchResponses];
 
 export type QueryMemoryDecisionFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Decisions linked to this task
+         */
+        taskId?: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+        /**
+         * Include agent-dispatch decisions
+         */
+        includeAgentDispatch?: boolean;
+        /**
+         * Decisions linked to this epic or a task under it (T14930)
+         */
+        epicId?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/decision.find';
@@ -2255,8 +2786,66 @@ export type QueryMemoryDecisionFindResponses = {
 
 export type QueryMemoryDecisionFindResponse = QueryMemoryDecisionFindResponses[keyof QueryMemoryDecisionFindResponses];
 
+export type QueryMemoryDecisionGetData = {
+    body: {
+        /**
+         * Decision id (D###)
+         */
+        id: string;
+        /**
+         * Store to read: project (default) or global, the synced main brain
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/decision.get';
+};
+
+export type QueryMemoryDecisionGetResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryMemoryDecisionGetResponse = QueryMemoryDecisionGetResponses[keyof QueryMemoryDecisionGetResponses];
+
 export type QueryMemoryPatternFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Pattern type
+         */
+        type?: string;
+        /**
+         * Pattern impact
+         */
+        impact?: string;
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Minimum frequency
+         */
+        minFrequency?: number;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/pattern.find';
@@ -2284,7 +2873,28 @@ export type QueryMemoryPatternFindResponses = {
 export type QueryMemoryPatternFindResponse = QueryMemoryPatternFindResponses[keyof QueryMemoryPatternFindResponses];
 
 export type QueryMemoryLearningFindData = {
-    body?: never;
+    body?: {
+        /**
+         * Search text
+         */
+        query?: string;
+        /**
+         * Minimum confidence
+         */
+        minConfidence?: number;
+        /**
+         * Only actionable learnings
+         */
+        actionableOnly?: boolean;
+        /**
+         * Applicable type
+         */
+        applicableType?: string;
+        /**
+         * Maximum results
+         */
+        limit?: number;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/learning.find';
@@ -2604,7 +3214,16 @@ export type QueryMemorySearchHybridResponses = {
 export type QueryMemorySearchHybridResponse = QueryMemorySearchHybridResponses[keyof QueryMemorySearchHybridResponses];
 
 export type QueryPipelineStageValidateData = {
-    body?: never;
+    body: {
+        /**
+         * Epic (or task) whose lifecycle is checked
+         */
+        epicId: string;
+        /**
+         * Stage the epic wants to enter (prerequisites are validated)
+         */
+        targetStage: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.validate';
@@ -2632,7 +3251,12 @@ export type QueryPipelineStageValidateResponses = {
 export type QueryPipelineStageValidateResponse = QueryPipelineStageValidateResponses[keyof QueryPipelineStageValidateResponses];
 
 export type QueryPipelineStageStatusData = {
-    body?: never;
+    body: {
+        /**
+         * Epic (or task) whose lifecycle stage status is read
+         */
+        epicId: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.status';
@@ -2660,7 +3284,12 @@ export type QueryPipelineStageStatusResponses = {
 export type QueryPipelineStageStatusResponse = QueryPipelineStageStatusResponses[keyof QueryPipelineStageStatusResponses];
 
 export type QueryPipelineStageHistoryData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task whose stage transition history is read
+         */
+        taskId: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.history';
@@ -2688,7 +3317,20 @@ export type QueryPipelineStageHistoryResponses = {
 export type QueryPipelineStageHistoryResponse = QueryPipelineStageHistoryResponses[keyof QueryPipelineStageHistoryResponses];
 
 export type QueryPipelineStageGuidanceData = {
-    body?: never;
+    body?: {
+        /**
+         * Stage to fetch guidance for; defaults to the epic active stage
+         */
+        stage?: string;
+        /**
+         * Epic whose active stage is used when stage is omitted
+         */
+        epicId?: string;
+        /**
+         * Guidance shape: markdown prompt (default) or json
+         */
+        format?: 'markdown' | 'json';
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.guidance';
@@ -3154,6 +3796,153 @@ export type QueryCheckCoherenceResponses = {
 };
 
 export type QueryCheckCoherenceResponse = QueryCheckCoherenceResponses[keyof QueryCheckCoherenceResponses];
+
+export type QueryCheckReviewPacketData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task id
+         */
+        taskId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.packet';
+};
+
+export type QueryCheckReviewPacketResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryCheckReviewPacketResponse = QueryCheckReviewPacketResponses[keyof QueryCheckReviewPacketResponses];
+
+export type QueryCheckReviewCheckData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task ids, comma-separated
+         */
+        taskIds: string;
+        /**
+         * Only these criteria, comma-separated (default: the PR's Closes: line, else all)
+         */
+        acs?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.check';
+};
+
+export type QueryCheckReviewCheckResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryCheckReviewCheckResponse = QueryCheckReviewCheckResponses[keyof QueryCheckReviewCheckResponses];
+
+export type MutateCheckReviewVerdictData = {
+    body: {
+        /**
+         * PR number
+         */
+        prNumber: number;
+        /**
+         * Task id
+         */
+        taskId: string;
+        /**
+         * Criterion alias (AC1, AC2, ...)
+         */
+        ac: string;
+        /**
+         * met or unmet
+         */
+        verdict: 'met' | 'unmet';
+        /**
+         * What in the diff does or does not implement it
+         */
+        reason: string;
+        /**
+         * packetSha256 of the packet reviewed (from check.review.packet)
+         */
+        packetSha256: string;
+        /**
+         * With met: the id of the earlier unmet verdict on this head it answers
+         */
+        answers?: string;
+        /**
+         * Record a shadow verdict that never counts toward a merge
+         */
+        shadow?: boolean;
+        /**
+         * The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle
+         */
+        agent?: string;
+        /**
+         * Reject the verdict when its retained claim generation differs (task/v1 fencing)
+         */
+        expectedEpoch?: number;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/check/review.verdict';
+};
+
+export type MutateCheckReviewVerdictResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateCheckReviewVerdictResponse = MutateCheckReviewVerdictResponses[keyof MutateCheckReviewVerdictResponses];
 
 export type QueryCheckGateStatusData = {
     body: {
@@ -4782,8 +5571,10 @@ export type MutateTasksAddData = {
         kind?: 'work' | 'research' | 'experiment' | 'bug' | 'spike' | 'release';
         scope?: 'project' | 'feature' | 'unit';
         severity?: 'P0' | 'P1' | 'P2' | 'P3';
+        waitingOn?: 'owner' | 'person' | 'pr' | 'lab' | 'ci';
         forceDuplicate?: boolean;
         autoDecompose?: boolean;
+        idempotencyKey?: string;
     };
     path?: never;
     query?: never;
@@ -4849,7 +5640,7 @@ export type MutateTasksAddBatchData = {
             priority?: 'low' | 'medium' | 'high' | 'critical';
             labels?: Array<string>;
             type?: 'saga' | 'epic' | 'task' | 'subtask';
-            acceptance?: Array<string>;
+            acceptance?: Array<string> | string;
             phase?: string;
             size?: 'small' | 'medium' | 'large';
             notes?: string;
@@ -4861,6 +5652,7 @@ export type MutateTasksAddBatchData = {
             autoDecompose?: boolean;
         }>;
         defaultParent?: string;
+        expectedEpoch?: number;
         dryRun?: boolean;
     };
     path?: never;
@@ -4937,7 +5729,12 @@ export type MutateTasksUpdateData = {
         status?: 'pending' | 'active' | 'blocked' | 'done' | 'cancelled';
         priority?: 'low' | 'medium' | 'high' | 'critical';
         phase?: string;
-        notes?: string;
+        notes?: string | Array<string>;
+        checkpointPr?: number;
+        confirmDirection?: string;
+        checkpointTask?: string;
+        checkpointBlockers?: Array<string>;
+        retireHandoff?: boolean;
         labels?: Array<string>;
         addLabels?: Array<string>;
         removeLabels?: Array<string>;
@@ -4955,6 +5752,9 @@ export type MutateTasksUpdateData = {
         kind?: 'work' | 'research' | 'experiment' | 'bug' | 'spike' | 'release';
         scope?: 'project' | 'feature' | 'unit';
         severity?: 'P0' | 'P1' | 'P2' | 'P3';
+        waitingOn?: 'owner' | 'person' | 'pr' | 'lab' | 'ci' | 'none';
+        waitingFor?: string;
+        waitingUntil?: string;
         reason?: string;
         dependsWaiver?: string;
         blockedBy?: string;
@@ -4972,6 +5772,7 @@ export type MutateTasksUpdateData = {
         }>;
         removeRelates?: Array<string>;
         expectedUpdatedAt?: string;
+        expectedEpoch?: number;
     };
     path?: never;
     query?: never;
@@ -5013,6 +5814,10 @@ export type MutateTasksUpdateResponses = {
              * Post-mutation task status (add/update/complete).
              */
             status?: string;
+            /**
+             * What happened to the saved lead handoff: saved, kept, replaced or retired. Absent when the task has none.
+             */
+            handoff?: string;
             [key: string]: unknown;
         };
         /**
@@ -5034,9 +5839,21 @@ export type MutateTasksCompleteData = {
          */
         taskId: string;
         /**
+         * Optional completion note recorded on the task
+         */
+        notes?: string;
+        /**
+         * PR carrying the completion evidence
+         */
+        prNumber?: number;
+        /**
          * Optimistic-concurrency guard: fail with E_CONFLICT unless the task updatedAt still equals this value
          */
         expectedUpdatedAt?: string;
+        /**
+         * Reject completion when its retained claim generation differs (task/v1 fencing)
+         */
+        expectedEpoch?: number;
     };
     path?: never;
     query?: never;
@@ -5383,6 +6200,10 @@ export type MutateTasksReparentData = {
          * taskId parameter
          */
         taskId: string;
+        /**
+         * New parent task ID; omit or null to promote to top level
+         */
+        newParentId?: string;
     };
     path?: never;
     query?: never;
@@ -5649,6 +6470,14 @@ export type MutateTasksRelatesAddData = {
          * type parameter
          */
         type: string;
+        /**
+         * Target task ID of the relation (required by the handler; targetId is a legacy alias)
+         */
+        relatedId?: string;
+        /**
+         * Why the two tasks are related (audit)
+         */
+        reason?: string;
     };
     path?: never;
     query?: never;
@@ -6349,6 +7178,14 @@ export type MutateTasksClaimData = {
          * Take over another session's LIVE lease (audited)
          */
         forceClaim?: boolean;
+        /**
+         * Reject the claim when its retained generation differs (task/v1 fencing)
+         */
+        expectedEpoch?: number;
+        /**
+         * Optional progress note appended atomically with the claim renewal
+         */
+        note?: string;
     };
     path?: never;
     query?: never;
@@ -6405,6 +7242,39 @@ export type MutateTasksClaimResponses = {
 
 export type MutateTasksClaimResponse = MutateTasksClaimResponses[keyof MutateTasksClaimResponses];
 
+export type QueryTasksClaimShowData = {
+    body: {
+        /**
+         * Task whose lease to read
+         */
+        taskId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/tasks/claim.show';
+};
+
+export type QueryTasksClaimShowResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryTasksClaimShowResponse = QueryTasksClaimShowResponses[keyof QueryTasksClaimShowResponses];
+
 export type MutateTasksUnclaimData = {
     body: {
         /**
@@ -6415,6 +7285,22 @@ export type MutateTasksUnclaimData = {
          * Release another session's lease (audited)
          */
         forceClaim?: boolean;
+        /**
+         * Reject the release when its retained claim generation differs (task/v1 fencing)
+         */
+        expectedEpoch?: number;
+        /**
+         * Reserve the released task for one full target mailbox address (task/v1 handoff)
+         */
+        reserveFor?: string;
+        /**
+         * Reservation expiry, at most 15 minutes ahead and never past the intent horizon
+         */
+        reserveUntil?: string;
+        /**
+         * Handoff note appended atomically with the release
+         */
+        note?: string;
     };
     path?: never;
     query?: never;
@@ -6646,6 +7532,195 @@ export type MutateSessionRecordAssumptionResponses = {
 
 export type MutateSessionRecordAssumptionResponse = MutateSessionRecordAssumptionResponses[keyof MutateSessionRecordAssumptionResponses];
 
+export type MutateSessionJobHoldData = {
+    body: {
+        /**
+         * Registered job id
+         */
+        id: string;
+        /**
+         * Why to wait and what to verify before release, up to 300 characters
+         */
+        reason: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/job.hold';
+};
+
+export type MutateSessionJobHoldResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionJobHoldResponse = MutateSessionJobHoldResponses[keyof MutateSessionJobHoldResponses];
+
+export type MutateSessionJobReleaseData = {
+    body: {
+        /**
+         * Registered job id
+         */
+        id: string;
+        /**
+         * The current restartHold.id from session job list
+         */
+        holdId: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/job.release';
+};
+
+export type MutateSessionJobReleaseResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionJobReleaseResponse = MutateSessionJobReleaseResponses[keyof MutateSessionJobReleaseResponses];
+
+export type MutateSessionDirectiveAddData = {
+    body: {
+        /**
+         * The whole instruction
+         */
+        text: string;
+        /**
+         * Root task it stands on (default: the declared continuation root)
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.add';
+};
+
+export type MutateSessionDirectiveAddResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveAddResponse = MutateSessionDirectiveAddResponses[keyof MutateSessionDirectiveAddResponses];
+
+export type MutateSessionDirectiveReplaceData = {
+    body: {
+        /**
+         * Current directive id
+         */
+        id: string;
+        /**
+         * The whole new instruction
+         */
+        text: string;
+        /**
+         * Why it changed
+         */
+        reason?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.replace';
+};
+
+export type MutateSessionDirectiveReplaceResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveReplaceResponse = MutateSessionDirectiveReplaceResponses[keyof MutateSessionDirectiveReplaceResponses];
+
+export type MutateSessionDirectiveRetireData = {
+    body: {
+        /**
+         * Current directive id
+         */
+        id: string;
+        /**
+         * Why it no longer applies
+         */
+        reason: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.retire';
+};
+
+export type MutateSessionDirectiveRetireResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveRetireResponse = MutateSessionDirectiveRetireResponses[keyof MutateSessionDirectiveRetireResponses];
+
 export type MutateSessionAdoptData = {
     body?: {
         /**
@@ -6811,9 +7886,21 @@ export type MutateOrchestrateSpawnExecuteData = {
          */
         tier?: number;
         /**
+         * Verified AgentMBX mailbox for worker reports
+         */
+        leadMbx?: string;
+        /**
          * T14046: ref the task branch is created from instead of HEAD; a provisioning failure refuses the spawn
          */
         baseRef?: string;
+        /**
+         * T14805: bypass the lane session cap (orchestrate.maxPerLane) and the load queue; needs overrideReason and is audited
+         */
+        override?: boolean;
+        /**
+         * T14805: why the lane cap and load queue are bypassed (10+ characters)
+         */
+        overrideReason?: string;
     };
     path?: never;
     query?: never;
@@ -6955,14 +8042,67 @@ export type MutateOrchestrateParallelResponses = {
 
 export type MutateOrchestrateParallelResponse = MutateOrchestrateParallelResponses[keyof MutateOrchestrateParallelResponses];
 
+export type MutateMemoryUsageReportData = {
+    body: {
+        /**
+         * Existing memory ID
+         */
+        memoryId: string;
+        /**
+         * Existing task in the current project
+         */
+        taskId: string;
+        /**
+         * True if applied, false if explicitly unused
+         */
+        used: boolean;
+        /**
+         * project or global
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/usage.report';
+};
+
+export type MutateMemoryUsageReportResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryUsageReportResponse = MutateMemoryUsageReportResponses[keyof MutateMemoryUsageReportResponses];
+
 export type MutateMemoryObserveData = {
     body: {
         /**
-         * text parameter
+         * Observation text. For a lesson, explain why the rule applies.
          */
         text: string;
         /**
-         * Store to write: project (default) or global, the synced main brain (T13720)
+         * Observation category. Use lesson to save a reusable rule.
+         */
+        type?: string;
+        /**
+         * Short title. A lesson requires a one-line rule here.
+         */
+        title?: string;
+        /**
+         * Lessons default to global (owner memory across projects). Use project for project rules. Other observations default to project.
          */
         scope?: string;
     };
@@ -7201,7 +8341,12 @@ export type MutateMemoryGraphRemoveResponses = {
 export type MutateMemoryGraphRemoveResponse = MutateMemoryGraphRemoveResponses[keyof MutateMemoryGraphRemoveResponses];
 
 export type QueryMemoryQualityData = {
-    body?: never;
+    body?: {
+        /**
+         * project or global for owner memory use in this project
+         */
+        scope?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/memory/quality';
@@ -7780,6 +8925,92 @@ export type QueryMemoryLessonsResponses = {
 
 export type QueryMemoryLessonsResponse = QueryMemoryLessonsResponses[keyof QueryMemoryLessonsResponses];
 
+export type MutateMemoryLessonReplaceData = {
+    body: {
+        /**
+         * Current lesson to replace
+         */
+        id: string;
+        /**
+         * Why the new rule applies
+         */
+        text: string;
+        /**
+         * The new one-line rule
+         */
+        title: string;
+        /**
+         * Store holding the lesson: project or global (found by id when omitted)
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/lesson.replace';
+};
+
+export type MutateMemoryLessonReplaceResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryLessonReplaceResponse = MutateMemoryLessonReplaceResponses[keyof MutateMemoryLessonReplaceResponses];
+
+export type MutateMemoryLessonRetireData = {
+    body: {
+        /**
+         * Current lesson to retire
+         */
+        id: string;
+        /**
+         * Why it no longer applies; kept in the audit log
+         */
+        reason: string;
+        /**
+         * Store holding the lesson: project or global (found by id when omitted)
+         */
+        scope?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/memory/lesson.retire';
+};
+
+export type MutateMemoryLessonRetireResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateMemoryLessonRetireResponse = MutateMemoryLessonRetireResponses[keyof MutateMemoryLessonRetireResponses];
+
 export type QueryMemoryWatchData = {
     body?: {
         /**
@@ -8067,7 +9298,24 @@ export type MutateMemoryBackfillRollbackResponses = {
 export type MutateMemoryBackfillRollbackResponse = MutateMemoryBackfillRollbackResponses[keyof MutateMemoryBackfillRollbackResponses];
 
 export type MutatePipelineStageRecordData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to record
+         */
+        stage: string;
+        /**
+         * Stage status to record
+         */
+        status: string;
+        /**
+         * Notes for the stage record
+         */
+        notes?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.record';
@@ -8095,7 +9343,20 @@ export type MutatePipelineStageRecordResponses = {
 export type MutatePipelineStageRecordResponse = MutatePipelineStageRecordResponses[keyof MutatePipelineStageRecordResponses];
 
 export type MutatePipelineStageSkipData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to skip
+         */
+        stage: string;
+        /**
+         * Why the stage is skipped (audit)
+         */
+        reason: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.skip';
@@ -8123,7 +9384,20 @@ export type MutatePipelineStageSkipResponses = {
 export type MutatePipelineStageSkipResponse = MutatePipelineStageSkipResponses[keyof MutatePipelineStageSkipResponses];
 
 export type MutatePipelineStageResetData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Lifecycle stage to reset
+         */
+        stage: string;
+        /**
+         * Why the stage is reset (audit)
+         */
+        reason: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.reset';
@@ -8151,7 +9425,24 @@ export type MutatePipelineStageResetResponses = {
 export type MutatePipelineStageResetResponse = MutatePipelineStageResetResponses[keyof MutatePipelineStageResetResponses];
 
 export type MutatePipelineStageGatePassData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Name of the stage gate to pass
+         */
+        gateName: string;
+        /**
+         * Agent that performed the gate check (default system)
+         */
+        agent?: string;
+        /**
+         * Notes for the gate pass
+         */
+        notes?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.gate.pass';
@@ -8179,7 +9470,20 @@ export type MutatePipelineStageGatePassResponses = {
 export type MutatePipelineStageGatePassResponse = MutatePipelineStageGatePassResponses[keyof MutatePipelineStageGatePassResponses];
 
 export type MutatePipelineStageGateFailData = {
-    body?: never;
+    body: {
+        /**
+         * Epic or task ID
+         */
+        taskId: string;
+        /**
+         * Name of the stage gate to fail
+         */
+        gateName: string;
+        /**
+         * Why the gate failed
+         */
+        reason?: string;
+    };
     path?: never;
     query?: never;
     url: '/v1/pipeline/stage.gate.fail';
@@ -8566,7 +9870,60 @@ export type MutateCheckComplianceSyncResponses = {
 export type MutateCheckComplianceSyncResponse = MutateCheckComplianceSyncResponses[keyof MutateCheckComplianceSyncResponses];
 
 export type MutateCheckGateSetData = {
-    body?: never;
+    body: {
+        /**
+         * Task whose verification gates are set
+         */
+        taskId: string;
+        /**
+         * Gate name to set (e.g. implemented, testsPassed, qaPassed)
+         */
+        gate?: string;
+        /**
+         * Gate value (default true)
+         */
+        value?: boolean;
+        /**
+         * Agent recording the gate
+         */
+        agent?: string;
+        /**
+         * Set every gate
+         */
+        all?: boolean;
+        /**
+         * Reset gates to unset
+         */
+        reset?: boolean;
+        /**
+         * Evidence atoms (e.g. commit:<sha>;files:<path>;tool:<name>)
+         */
+        evidence?: string;
+        /**
+         * Session recording the gate
+         */
+        sessionId?: string;
+        /**
+         * Acknowledge evidence reuse across more than 3 tasks in one session
+         */
+        sharedEvidence?: boolean;
+        /**
+         * Serve typed gates from the result cache only; execute none
+         */
+        noRun?: boolean;
+        /**
+         * Execute uncached typed gates during this write (refused over cleo-rpc)
+         */
+        runTyped?: boolean;
+        /**
+         * Run and cache only these comma-separated typed-gate REQ-IDs
+         */
+        req?: string;
+        /**
+         * Record a per-criterion receipt from evidence instead of a gate
+         */
+        criterion?: boolean;
+    };
     path?: never;
     query?: never;
     url: '/v1/check/gate.set';
@@ -9436,6 +10793,43 @@ export type QueryToolsAdapterShowResponses = {
 
 export type QueryToolsAdapterShowResponse = QueryToolsAdapterShowResponses[keyof QueryToolsAdapterShowResponses];
 
+export type QueryToolsAdapterCapabilitiesData = {
+    body: {
+        /**
+         * Host ID from the host-plugin specification
+         */
+        id: string;
+        /**
+         * Return the full structured report without duplicate display text
+         */
+        compact?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/tools/adapter.capabilities';
+};
+
+export type QueryToolsAdapterCapabilitiesResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryToolsAdapterCapabilitiesResponse = QueryToolsAdapterCapabilitiesResponses[keyof QueryToolsAdapterCapabilitiesResponses];
+
 export type QueryToolsAdapterDetectData = {
     body?: never;
     path?: never;
@@ -10054,6 +11448,51 @@ export type QueryAdminHooksMatrixResponses = {
 };
 
 export type QueryAdminHooksMatrixResponse = QueryAdminHooksMatrixResponses[keyof QueryAdminHooksMatrixResponses];
+
+export type QueryAdminToolTreeData = {
+    body?: {
+        /**
+         * Keep only operations of this domain (and the CLI commands that dispatch to it)
+         */
+        domain?: string;
+        /**
+         * Select a CLI root with its operation links or a quoted path such as 'memory find' for just that subtree. Nested paths cannot be combined with domain or mcpOnly.
+         */
+        command?: string;
+        /**
+         * Keep only MCP-exposed operations and drop the CLI tree
+         */
+        mcpOnly?: boolean;
+        /**
+         * Detail level: full (default: descriptions, args, tiers, params, examples and CLI links), index (one-line descriptions and links) or names (paths, operation keys and MCP tool names only). Slice full with domain or command
+         */
+        detail?: 'names' | 'index' | 'full';
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/admin/tool-tree';
+};
+
+export type QueryAdminToolTreeResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryAdminToolTreeResponse = QueryAdminToolTreeResponses[keyof QueryAdminToolTreeResponses];
 
 export type QueryAdminMapData = {
     body?: {
@@ -10918,7 +12357,7 @@ export type QueryNexusTopEntriesResponse = QueryNexusTopEntriesResponses[keyof Q
 export type QueryNexusImpactData = {
     body: {
         /**
-         * Symbol name to analyze (case-insensitive substring match)
+         * Qualified symbol ID, exact name or case-insensitive substring
          */
         symbol: string;
         /**
@@ -10933,6 +12372,22 @@ export type QueryNexusImpactData = {
          * Override project ID (default: auto-detected from cwd)
          */
         projectId?: string;
+        /**
+         * Return all coverage reasons instead of a sample
+         */
+        coverageDetail?: boolean;
+        /**
+         * Read the existing graph without refreshing it
+         */
+        noRefresh?: boolean;
+        /**
+         * Allow an answer from a stale graph
+         */
+        allowStale?: boolean;
+        /**
+         * Refuse stale results with E_NEXUS_INDEX_STALE
+         */
+        requireFresh?: boolean;
     };
     path?: never;
     query?: never;
@@ -16004,6 +17459,100 @@ export type MutateWorktreePreserveReportsResponses = {
 };
 
 export type MutateWorktreePreserveReportsResponse = MutateWorktreePreserveReportsResponses[keyof MutateWorktreePreserveReportsResponses];
+
+export type MutateWorktreePublishData = {
+    body?: {
+        /**
+         * Task id; derived from the task/T#### branch when omitted
+         */
+        taskId?: string;
+        /**
+         * Task worktree; defaults to the current directory
+         */
+        path?: string;
+        /**
+         * PR base branch; defaults to origin default branch
+         */
+        base?: string;
+        /**
+         * PR title
+         */
+        title?: string;
+        /**
+         * Push only; open no PR
+         */
+        noPr?: boolean;
+        /**
+         * Report what would happen without pushing
+         */
+        dryRun?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/publish';
+};
+
+export type MutateWorktreePublishResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreePublishResponse = MutateWorktreePublishResponses[keyof MutateWorktreePublishResponses];
+
+export type MutateWorktreeSweepMergedData = {
+    body?: {
+        /**
+         * List what would be rescued and removed without touching anything
+         */
+        dryRun?: boolean;
+        /**
+         * Lane name for rescue branches (default: project folder name)
+         */
+        lane?: string;
+        /**
+         * Also delete merged task branches on origin (default true)
+         */
+        remote?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/sweepMerged';
+};
+
+export type MutateWorktreeSweepMergedResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreeSweepMergedResponse = MutateWorktreeSweepMergedResponses[keyof MutateWorktreeSweepMergedResponses];
 
 export type MutateWorktreeAdoptData = {
     body: {

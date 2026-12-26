@@ -11,7 +11,8 @@
  * @task T338 — updated for canonical CLI envelope (meta, data)
  */
 
-import { isMVILevel, applyFieldFilter as sdkApplyFieldFilter } from '@cleocode/lafs';
+import { applyFieldFilter as sdkApplyFieldFilter } from '@cleocode/lafs/fieldExtraction';
+import { isMVILevel } from '@cleocode/lafs/types';
 import type { _ProtoEnvelopeStub } from '../lib/proto-envelope.js';
 import type { DispatchRequest, DispatchResponse, Middleware } from '../types.js';
 

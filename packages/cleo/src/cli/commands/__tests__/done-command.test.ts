@@ -188,13 +188,65 @@ describe('cleo done', () => {
     expect(cliOutput).not.toHaveBeenCalled();
     const [message, code, details] = cliError.mock.calls[0] ?? [];
     expect([message, code]).toEqual(['no session', 'E_DONE_BLOCKED']);
-    expect(details.fix).toBe('cleo session start');
+    expect(details.fix).toBe(
+      'cd /p && CLEO_PROJECT_ROOT=/p CLEO_EVIDENCE_GIT_ROOT=/p cleo session start',
+    );
     expect(details.details).toMatchObject({
       blocker: 'completion-refused',
       cause: 'E_SESSION_REQUIRED',
       recordedGates: ['implemented'],
     });
     expect(process.exitCode).toBe(7);
+  });
+
+  it('routes completion-refused fallback commands through the task command context and keeps prose verbatim (T15244)', async () => {
+    const executionRoot = "/tmp/external code' worktree";
+    const recordedExternal = {
+      success: true,
+      data: {
+        taskId: 'T1',
+        recordedGates: ['implemented'],
+        plan: { changeSet: { executionRoot }, runFrom: executionRoot },
+      },
+    };
+    const { createTaskCommandContext } = await import('@cleocode/core/tasks/command-context.js');
+    const context = createTaskCommandContext('/p', executionRoot);
+
+    recordTaskDone.mockResolvedValue(recordedExternal);
+    dispatchRaw.mockResolvedValue({
+      success: false,
+      error: { code: 'E_LIFECYCLE_GATE_FAILED', message: 'refused', exitCode: 80 },
+    });
+    await runDone({ taskId: 'T1' });
+    expect(cliError.mock.calls[0]?.[2]).toMatchObject({
+      fix: context.cleo('cleo complete T1'),
+      details: {
+        blocker: 'completion-refused',
+        next: { command: context.cleo('cleo complete T1') },
+      },
+    });
+
+    cliError.mockReset();
+    await runDone({ taskId: 'T1', pr: '42' });
+    expect(cliError.mock.calls[0]?.[2]).toMatchObject({
+      fix: context.cleo('cleo done T1 --pr 42'),
+      details: {
+        blocker: 'completion-refused',
+        next: { command: context.cleo('cleo done T1 --pr 42') },
+      },
+    });
+
+    cliError.mockReset();
+    const prose = 'Either fix the CRITICAL symbols or pass --acknowledge-risk "<reason>"';
+    dispatchRaw.mockResolvedValue({
+      success: false,
+      error: { code: 'E_LIFECYCLE_GATE_FAILED', message: 'refused', exitCode: 80, fix: prose },
+    });
+    await runDone({ taskId: 'T1' });
+    expect(cliError.mock.calls[0]?.[2]).toMatchObject({
+      fix: prose,
+      details: { blocker: 'completion-refused', next: { command: prose } },
+    });
   });
 
   it('--field is never applied to the internal complete dispatch, only to the done envelope (T12839)', async () => {

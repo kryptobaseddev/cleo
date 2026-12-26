@@ -31,7 +31,9 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { LedgerActor, LedgerOp, type LedgerWireValue } from '@cleocode/contracts/ledger';
+import type * as Ledger from '@cleocode/contracts/ledger';
+import type { LedgerActor, LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
+import { lazyModule } from '../../lib/load-esm-sync.js';
 import {
   actorOpOf,
   type FieldStateSnapshot,
@@ -41,6 +43,9 @@ import {
 import { type RowMetaFull, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { canonicalJson } from './sealer-values.js';
+
+/** The ledger schemas, loaded (with zod) on first validation. */
+const ledger = lazyModule<typeof Ledger>('@cleocode/contracts/ledger');
 
 /** The foreign-touch index's bound (spec R7-6). */
 export const FOREIGN_TOUCH_MAX = 200_000;
@@ -319,6 +324,13 @@ export function markSequenced(
 
 /** One sealed, unsequenced local transaction, with its ops (a rebase's unit). */
 export interface UnsequencedTxn extends LocalTxn {
+  /**
+   * The transaction only journals rows as they already stood (T15089): a
+   * repair diff or rebind reconcile frame (`via` `repair` / `rebind`). An
+   * `fk_orphans` repair writes for real; before T15089 it was sealed as
+   * `via: 'repair'` too, and its actor tells it apart.
+   */
+  readonly journalOnly: boolean;
   /** The frame's actor (`LedgerActor`), when it was JSON. */
   readonly actor: LedgerActor | null;
   readonly actorOp: string | null;
@@ -326,26 +338,64 @@ export interface UnsequencedTxn extends LocalTxn {
 }
 
 /**
+ * The actor of an `fk_orphans` repair frame (T15089). Before T15089 the frame
+ * was a `repair` frame, sealed `via: 'repair'` like the journal-only repair
+ * diff; the actor tells those real writes apart from it.
+ */
+export const FK_ORPHANS_ACTOR = 'fk_orphans';
+
+/**
+ * Whether a transaction's `via` names a journal-only writer (T15089): the
+ * repair diff (`repair`) or the rebind reconcile (`rebind`). Their ops record
+ * rows as they already stand and change no value.
+ *
+ * @param via - The transaction's `via`.
+ * @returns True for `repair` and `rebind`.
+ */
+export function isJournalVia(via: string): boolean {
+  return via === 'repair' || via === 'rebind';
+}
+
+/**
  * Every sealed local transaction not yet sequenced, in local commit order.
  *
  * @param db - The store.
+ * @param parsed - Per-apply cache keyed by the complete body, so a rewritten op always misses.
  * @returns The transactions with their sealed ops.
  */
-export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
+export function unsequencedLocalTxns(
+  db: DatabaseSync,
+  parsed?: Map<string, LedgerOp>,
+): UnsequencedTxn[] {
   const txns = db
     .prepare(
-      `SELECT t.txn, t.frame, t.actor FROM _sync_txn t
+      `SELECT t.txn, t.frame, t.via, t.actor FROM _sync_txn t
         WHERE t.state IN ('sealed', 'segmented') AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = t.txn)
         ORDER BY t.local_seq`,
     )
-    .all() as Array<{ txn: string; frame: string | null; actor: string | null }>;
+    .all() as Array<{ txn: string; frame: string | null; via: string; actor: string | null }>;
   const ops = db.prepare('SELECT body FROM _sync_op WHERE txn = ? ORDER BY idx');
+  // Every frame's undo position in one pass (T15148): `_sync_undo` has no
+  // `txn_local` index, and a lookup per transaction scanned it each time.
+  const positions = new Map(
+    (
+      db
+        .prepare(
+          'SELECT txn_local AS frame, min(seq) AS p FROM _sync_undo WHERE txn_local IS NOT NULL GROUP BY txn_local',
+        )
+        .all() as Array<{ frame: string; p: number }>
+    ).map((r) => [r.frame, Number(r.p)]),
+  );
   return txns.map((t) => {
-    const local = unsequencedLocalTxn(db, t.txn) as LocalTxn;
+    const local: LocalTxn = {
+      txn: t.txn,
+      frame: t.frame,
+      position: t.frame === null ? null : (positions.get(t.frame) ?? null),
+    };
     let actor: LedgerActor | null = null;
     if (t.actor?.startsWith('{')) {
       try {
-        const parsed = LedgerActor.safeParse(JSON.parse(t.actor));
+        const parsed = ledger().LedgerActor.safeParse(JSON.parse(t.actor));
         if (parsed.success) actor = parsed.data;
       } catch {
         actor = null;
@@ -353,11 +403,17 @@ export function unsequencedLocalTxns(db: DatabaseSync): UnsequencedTxn[] {
     }
     return {
       ...local,
+      journalOnly: isJournalVia(t.via) && t.actor !== FK_ORPHANS_ACTOR,
       actor,
       actorOp: actorOpOf(t.actor),
-      ops: (ops.all(t.txn) as Array<{ body: string }>).map((o) =>
-        LedgerOp.parse(JSON.parse(o.body)),
-      ),
+      ops: (ops.all(t.txn) as Array<{ body: string }>).map(({ body }) => {
+        const cached = parsed?.get(body);
+        if (cached) return cached;
+        const op = ledger().LedgerOp.parse(JSON.parse(body));
+        // Keep small edits across pages without pinning large document bodies.
+        if (parsed && parsed.size < 16_384 && body.length <= 2048) parsed.set(body, op);
+        return op;
+      }),
     };
   });
 }

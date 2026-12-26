@@ -32,6 +32,7 @@ import {
   type ReviewDispatchDeps,
   runReviewDispatch,
 } from '../review-dispatch.js';
+import { recordReviewRequest } from '../review-request.js';
 import {
   buildReviewPacket,
   checkPrReviews,
@@ -78,7 +79,7 @@ function stub(pr: { head: string; files?: PrFileList; counted?: boolean }): Revi
     prFiles: async () => pr.files ?? ROUTINE,
     review: {
       prHead: async () => pr.head,
-      prDiff: async () => DIFF,
+      prDiff: async () => ({ diff: DIFF, mergeBaseSha: 'e'.repeat(40) }),
       prCommitMessages: async () => [],
     },
     countedEnabled: async () => pr.counted === true,
@@ -87,7 +88,7 @@ function stub(pr: { head: string; files?: PrFileList; counted?: boolean }): Revi
 
 const review = {
   prHead: async () => HEAD,
-  prDiff: async () => DIFF,
+  prDiff: async () => ({ diff: DIFF, mergeBaseSha: 'e'.repeat(40) }),
   prCommitMessages: async () => [],
 };
 
@@ -338,6 +339,25 @@ describe('runReviewDispatch (T14372)', () => {
     });
   });
 
+  it('a counted verdict carried to the new head (same net diff) is shown and not dispatched again (T14908)', async () => {
+    const lead = await bindTestSession(env, 'ses_20261110000000_d0d0d0');
+    actAs(lead, 'agent-lead');
+    const met = await verdict('AC1', 'met', false);
+    actAs('', '');
+    const same = { patchId: 'p'.repeat(40), contentSha256: 'c'.repeat(64) };
+    const gh = stub({ head: NEXT, counted: true });
+    gh.review = {
+      ...gh.review,
+      prPatchIds: async (_cwd, _pr, shas) => new Map(shas.map((s) => [s, same])),
+    };
+    const r = await runReviewDispatch(env.tempDir, { counted: true }, gh);
+    expect(r.decisions[0]).toMatchObject({ headSha: NEXT, action: 'dispatch' });
+    expect(r.decisions[0]?.dispatches?.[0]?.acs).toEqual(['AC2']);
+    expect(r.decisions[0]?.carried).toEqual([
+      { ac: 'AC1', verdictId: met.id, fromHeadSha: HEAD, toHeadSha: NEXT, patchId: same.patchId },
+    ]);
+  });
+
   it('a dry run decides the same and records nothing', async () => {
     const r = await runReviewDispatch(env.tempDir, {}, stub({ head: HEAD }));
     expect(r).toMatchObject({ dryRun: true, ran: true });
@@ -357,6 +377,21 @@ describe('runReviewDispatch (T14372)', () => {
       stub({ head: HEAD, files: odd }),
     );
     expect(u.decisions[0]?.action).toBe('lead');
+    expect(await dispatchRows()).toEqual([]);
+  });
+
+  it('compares dispatcher and proposed worker names with the same normalization as verdicts', async () => {
+    actAs(await bindTestSession(env), 'AGENT_author@mac');
+    const deps = stub({ head: HEAD });
+    const d = await runReviewDispatch(env.tempDir, { execute: true }, deps);
+    expect(d.decisions[0]?.reason).toMatch(/dispatcher is an author/);
+    actAs('', '');
+    deps.review = {
+      ...deps.review,
+      prCommitMessages: async () => ['fix\n\nCleo-Agent: Reviewer_Shadow_Pr7_aaaaaaa'],
+    };
+    const w = await runReviewDispatch(env.tempDir, { execute: true }, deps);
+    expect(w.decisions[0]?.reason).toMatch(/reviewer agent id .* is an author/);
     expect(await dispatchRows()).toEqual([]);
   });
 
@@ -391,7 +426,11 @@ describe('the dispatched reviewer (T14372)', () => {
     actAs(forger, 'reviewer-counted-pr7-aaaaaaa');
     await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
     actAs(session, 'agent-lead');
-    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
+    // T14852: the dispatch session carries its own reviewer handle, so another CLEO_AGENT_ID is
+    // refused as a disagreement before the dispatch is even looked up.
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(
+      /names a different agent than the bound session/,
+    );
   });
 
   it('a shadow-dispatched reviewer cannot record a counted verdict, and the lead cannot record shadow ones', async () => {
@@ -429,6 +468,114 @@ describe('the dispatched reviewer (T14372)', () => {
       { ac: 'AC1', lead: null, shadow: 'met', agree: false },
       { ac: 'AC2', lead: 'unmet', shadow: 'unmet', agree: true },
     ]);
+  });
+});
+
+describe('a reviewer named with cleo review request (T15055)', () => {
+  const LEAD = 'ses_20261217000000_1ead01';
+  const NAMED = 'reviewer-t001-pr7';
+
+  it('records counted verdicts under its own session, bound to the head, with no dispatch', async () => {
+    actAs(await bindTestSession(env, LEAD), 'agent-lead');
+    await recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: NAMED });
+    const own = await bindTestSession(env, 'ses_20261217000000_4e4e4e');
+    actAs(own, NAMED);
+    const v = await verdict('AC1', 'met', false);
+    expect(v).toMatchObject({ headSha: HEAD, reviewer: { sessionId: own, agentId: NAMED } });
+    expect(v.authors.sessionIds).toEqual(['ses_author']);
+    const [check] = await checkPrReviews(env.tempDir, 7, ['T001'], { deps: review });
+    expect(check?.met).toEqual(['AC1']);
+    // A shadow verdict still binds to a dispatch, even for a named reviewer.
+    await expect(verdict('AC2', 'met', true)).rejects.toThrow(/No dispatch of T001/);
+  });
+
+  it('an independent reviewer-* session can review without a dispatch, request or secret', async () => {
+    const own = await bindTestSession(env);
+    actAs(own, 'reviewer-t001-pr8');
+    const v = await verdict('AC2', 'met', false);
+    expect(v.reviewer).toEqual({ sessionId: own, agentId: 'reviewer-t001-pr8' });
+    expect(await dispatchRows()).toEqual([]);
+  });
+
+  it('self-review stays refused: an author under the named id, a request naming the author, a named dispatch id', async () => {
+    actAs(await bindTestSession(env, LEAD), 'agent-lead');
+    await recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: NAMED });
+    await expect(
+      recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: 'agent-author' }),
+    ).rejects.toThrow(/is an author of T001/);
+    await bindTestSession(env, 'ses_author');
+    actAs('ses_author', NAMED);
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/is an author of T001/);
+    // A request naming a dispatched reviewer id does not let a fresh session use it.
+    actAs('', '');
+    const { agent } = await dispatchAt(true);
+    actAs(LEAD, 'agent-lead');
+    await recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: agent });
+    actAs(await bindTestSession(env, 'ses_20261217000000_f0f0f1'), agent);
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/No dispatch of T001/);
+    expect(await dispatchRows()).toHaveLength(1);
+  });
+
+  it('an author cannot name its own reviewer: its request is refused and a PR-body name grants nothing', async () => {
+    await bindTestSession(env, 'ses_author');
+    actAs('ses_author', 'agent-author');
+    await expect(
+      recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: NAMED }),
+    ).rejects.toThrow(/requester .* is an author of T001/);
+    // The merge train stores a body-named reviewer, but that gives it no verdict path.
+    await recordReviewRequest(env.tempDir, {
+      taskId: 'T001',
+      prNumber: 7,
+      reviewer: NAMED,
+      source: 'pr-body',
+    });
+    actAs(await bindTestSession(env, 'ses_20261217000000_4e4e4f'), NAMED);
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(
+      /No current independent review request/,
+    );
+  });
+
+  it('re-review: only the newest request state counts; a PR-body name never revives a withdrawn CLI request', async () => {
+    actAs(await bindTestSession(env, LEAD), 'agent-lead');
+    await recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: NAMED });
+    await recordReviewRequest(env.tempDir, {
+      taskId: 'T001',
+      prNumber: 7,
+      reviewer: NAMED,
+      withdraw: true,
+      reason: 'reassigned',
+    });
+    await recordReviewRequest(env.tempDir, {
+      taskId: 'T001',
+      prNumber: 7,
+      reviewer: NAMED,
+      source: 'pr-body',
+    });
+    actAs(await bindTestSession(env, 'ses_20261217000000_4e4e51'), NAMED);
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(
+      /No current independent review request/,
+    );
+  });
+
+  it('a named reviewer whose agent ran a session that claimed the task is refused', async () => {
+    const used = 'ses_20261217000000_a0a0a0';
+    const now = new Date().toISOString();
+    await env.accessor.upsertSingleSession({
+      id: used,
+      name: 'named reviewer, earlier session',
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: now,
+      lastActivity: now,
+      agentHandle: NAMED,
+    });
+    await env.accessor.unclaimTask('T001', { sessionId: 'ses_author' });
+    await env.accessor.claimTask('T001', { sessionId: used, agentId: null, mode: 'acquire' });
+    actAs(await bindTestSession(env, LEAD), 'agent-lead');
+    await recordReviewRequest(env.tempDir, { taskId: 'T001', prNumber: 7, reviewer: NAMED });
+    actAs(await bindTestSession(env, 'ses_20261217000000_4e4e50'), NAMED);
+    await expect(verdict('AC1', 'met', false)).rejects.toThrow(/ran a session that authored T001/);
   });
 });
 

@@ -856,6 +856,10 @@ export interface NexusImpactParams {
   depth?: number;
   /** `--no-refresh` (T13523): answer from the index as it stands. */
   noRefresh?: boolean;
+  /** `--allow-stale` (T14008): answer from a stale index without requiring a refresh. */
+  allowStale?: boolean;
+  /** `--require-fresh` (T14868): refuse with `E_NEXUS_INDEX_STALE` rather than answer from a stale index. */
+  requireFresh?: boolean;
   /** `--coverage-detail` (T14365): return every coverage reason instead of a bounded sample. */
   coverageDetail?: boolean;
 }
@@ -1199,6 +1203,10 @@ export interface NexusContextParams {
   content?: boolean;
   /** `--no-refresh` (T13523): answer from the index as it stands. */
   noRefresh?: boolean;
+  /** `--allow-stale` (T14008): answer from a stale index without requiring a refresh. */
+  allowStale?: boolean;
+  /** `--require-fresh` (T14868): refuse with `E_NEXUS_INDEX_STALE` rather than answer from a stale index. */
+  requireFresh?: boolean;
 }
 /** A single caller or callee relationship from `nexus.context`. */
 export interface NexusContextRelation {
@@ -1956,6 +1964,19 @@ export interface NexusProjectsCleanResult {
    * (`foreign-root`). Absent when none.
    */
   otherHost?: NexusProjectsCleanOtherHost[];
+  /**
+   * Exact matched rows eligible for removal (uncapped, unlike the 10-entry
+   * `sample`). Returned on dry-run and applied runs so callers can require
+   * explicit exact-row confirmation before purging (T15340).
+   */
+  candidates?: NexusProjectsCleanRemoval[];
+  /**
+   * Matched rows that were NOT removed because their registered path is absent
+   * on disk or has non-live/divergent location history while
+   * `refuseMissingPaths` is enabled — a missing directory may have moved to an
+   * unscanned location or unmounted volume (T15340). Absent when none.
+   */
+  missingPaths?: NexusProjectsCleanRemoval[];
 }
 
 /** A registry row `nexus.projects.clean` kept because it belongs to another machine (T14013). */

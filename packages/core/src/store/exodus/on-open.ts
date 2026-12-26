@@ -63,12 +63,12 @@
  * @see packages/core/src/store/dual-scope-db.ts — the open chokepoint that calls this
  */
 
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { VerifyMigrationResult } from '@cleocode/contracts';
 import { getLogger } from '../../logger.js';
+import { allocateScratch, releaseScratch } from '../../paths.js';
 import type { DualScope, DualScopeDbHandle } from '../dual-scope-db.js';
 import { lockCompromiseTracker, withLock } from '../lock.js';
 import { EXODUS_LOCK_STALE_MS, exodusRunLockPath, whileExodusRunHeld } from './abort-events.js';
@@ -745,7 +745,10 @@ async function migrateOnOpen(
       );
 
       _exodusInProgress = true;
-      const bareScratch = mkdtempSync(join(tmpdir(), 'cleo-exodus-bare-'));
+      const bareScratch = allocateScratch({
+        owner: 'store/exodus/on-open',
+        purpose: 'bare-family',
+      });
       try {
         // 1. Run the migration engine (copies BOTH scopes; idempotent + journaled).
         // T12355: land every row where the RUNTIME reads it — the same targets
@@ -913,7 +916,7 @@ async function migrateOnOpen(
         };
       } finally {
         _exodusInProgress = false;
-        rmSync(bareScratch, { recursive: true, force: true });
+        releaseScratch(bareScratch);
       }
     }),
     // Tolerate a slow migration: a large fleet copy can take a while, so allow a

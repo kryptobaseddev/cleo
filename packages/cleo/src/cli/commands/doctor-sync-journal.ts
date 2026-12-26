@@ -1,6 +1,7 @@
 /**
- * `cleo doctor sync-journal` — the repair diff of the project store's suspect tables
- * (journal spec §4.4; S3d, T12987).
+ * `cleo doctor sync-journal` — the repair diff of the project (or, with
+ * `--scope global`, the global, T15146) store's suspect tables (journal spec
+ * §4.4; S3d, T12987).
  *
  * Read-only by default: plans each suspect table's repair (the I, U and D
  * ops it would emit) and writes nothing. `--repair` seals pending captures,
@@ -14,7 +15,7 @@
 import { runSyncRepair } from '@cleocode/core/doctor/sync-repair.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import { defineCommand } from '../lib/define-cli-command.js';
-import { cliOutput } from '../renderers/index.js';
+import { cliError, cliOutput } from '../renderers/index.js';
 
 /**
  * `cleo doctor sync-journal` subcommand. Exits non-zero when the repair was refused
@@ -26,7 +27,7 @@ export const doctorSyncJournalCommand = defineCommand({
   meta: {
     name: 'sync-journal',
     description:
-      "Plan the repair diff of the project store's suspect tables (rows written uncaptured). " +
+      "Plan the repair diff of the project (or --scope global) store's suspect tables (rows written uncaptured). " +
       '--repair emits the repair ops, seals them, verifies each table and clears its suspect mark.',
   },
   args: {
@@ -37,12 +38,26 @@ export const doctorSyncJournalCommand = defineCommand({
         'repair frame, seal them, verify (clean rescan, ledger equals count) and clear the ' +
         'suspect mark. Opens the store like any cleo command, so pending migrations are applied',
     },
+    scope: {
+      type: 'string',
+      description: "Which store: 'project' (default) or 'global' (runs outside a project too)",
+    },
     json: { type: 'boolean', description: 'Output as JSON' },
     human: { type: 'boolean', description: 'Force human-readable output' },
     quiet: { type: 'boolean', description: 'Suppress non-essential output' },
   },
   async run({ args }) {
-    const result = await runSyncRepair(getProjectRoot(), { repair: args.repair === true });
+    const scope = (args.scope as string | undefined) ?? 'project';
+    if (scope !== 'project' && scope !== 'global') {
+      cliError(`--scope must be 'project' or 'global' (received: ${scope})`, 'E_INVALID_INPUT', {
+        fix: "Run 'cleo doctor sync-journal --scope project' or 'cleo doctor sync-journal --scope global'.",
+      });
+      process.exitCode = 6;
+      return;
+    }
+    // The global store needs no project: never resolve one for it (T15146).
+    const root = scope === 'global' ? undefined : getProjectRoot();
+    const result = await runSyncRepair(root, { repair: args.repair === true, scope });
     cliOutput(result, { command: 'doctor', operation: 'doctor.sync-journal.run' });
     if (args.repair === true && (result.report.refused !== null || result.suspect.length > 0)) {
       process.exitCode = 1;

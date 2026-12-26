@@ -19,9 +19,16 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { extract as tarExtract, list as tarList } from 'tar';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { packBundle } from '../backup-pack.js';
+
+/** Entries of the scratch root, where staging dirs live (T15068). */
+function scratchEntries(): string[] {
+  const root = getCleoScratchRoot();
+  return fs.existsSync(root) ? fs.readdirSync(root) : [];
+}
 
 // ---------------------------------------------------------------------------
 // Per-worker unique token (T695-1 deflake pattern).
@@ -446,11 +453,11 @@ describe('T347 backup-pack', () => {
 
   it('cleans up the staging dir even on success', async () => {
     // This test exercises the normal success path; we verify there are no
-    // stale cleo-pack-* directories in os.tmpdir() after the call.
+    // stale staging dirs or records in the scratch root after the call (T15068).
     //
     // T1434: under parallel test runs (multiple vitest workers running
     // packBundle concurrently across this and sibling describe blocks),
-    // sibling tests' staging dirs can transiently appear in os.tmpdir()
+    // sibling tests' staging dirs can transiently appear in the scratch root
     // between our pre-snapshot and post-snapshot. To avoid spurious
     // failures from interleaved sibling work, we capture the set of
     // pre-existing dirs and the dirs present after our packBundle call,
@@ -460,7 +467,7 @@ describe('T347 backup-pack', () => {
     // tmpdir a second time after a microtask boundary so any sibling
     // workers that allocated mid-call have a chance to clean up too.
     const preExisting = new Set(
-      fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('cleo-pack-')),
+      scratchEntries().filter((n) => n.startsWith('store-backup-pack-staging-')),
     );
 
     const bundlePath = path.join(outputDir, 'test.cleobundle.tar.gz');
@@ -470,9 +477,8 @@ describe('T347 backup-pack', () => {
     // grace period for fs flush under heavy parallel-test load).
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    const postCall = fs
-      .readdirSync(os.tmpdir())
-      .filter((n) => n.startsWith('cleo-pack-'))
+    const postCall = scratchEntries()
+      .filter((n) => n.startsWith('store-backup-pack-staging-'))
       .filter((d) => !preExisting.has(d));
 
     // After our call returns and any concurrent siblings have settled,
@@ -484,9 +490,8 @@ describe('T347 backup-pack', () => {
     // second 50ms grace and only fail if the post-call dirs persist.
     if (postCall.length > 0) {
       await new Promise((resolve) => setTimeout(resolve, 200));
-      const persistent = fs
-        .readdirSync(os.tmpdir())
-        .filter((n) => n.startsWith('cleo-pack-'))
+      const persistent = scratchEntries()
+        .filter((n) => n.startsWith('store-backup-pack-staging-'))
         .filter((d) => postCall.includes(d));
       expect(persistent).toHaveLength(0);
     } else {

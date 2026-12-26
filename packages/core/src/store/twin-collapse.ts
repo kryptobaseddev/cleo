@@ -212,8 +212,9 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { CleoError } from '../errors.js';
+import { lazyZodSchema } from '../lib/load-esm-sync.js';
 import { getLogger } from '../logger.js';
 import { getCleoVersion } from '../scaffold/ensure-config.js';
 import {
@@ -228,6 +229,7 @@ import { blobFileForRow, pinBlob, restoreBlob } from './blob-keep.js';
 import { planMigrationSnapshot, writeMigrationSnapshot } from './pre-repair-snapshot.js';
 import { DRAINED_TWINS } from './row-identity-registry.js';
 import { transformColumnValue } from './schema/schema-utils.js';
+import { schemaObjectExists, schemaObjectSql } from './sqlite-native.js';
 import { withSuspectAccounting } from './sync/structural.js';
 
 const log = getLogger('twin-collapse');
@@ -443,10 +445,7 @@ const sha = (value: string): string => createHash('sha256').update(value).digest
 const ABSENT = sha('\u0000absent');
 
 function hasMainTable(db: DatabaseSync, name: string): boolean {
-  return (
-    db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?").get(name) !==
-    undefined
-  );
+  return schemaObjectExists(db, 'table', name);
 }
 
 function readKv(db: DatabaseSync, kvTable: string, key: string): string | undefined {
@@ -514,7 +513,7 @@ function archivedFromKeys(db: DatabaseSync, pair: TwinPair): string[] {
   try {
     if (pair.table === 'sticky_tags') {
       const rows = parseJson(readKv(db, pair.kvTable, STICKY_ARCHIVE_KEY) ?? '[]');
-      return StickyArchiveShape.safeParse(rows).success ? (rows as string[]) : [];
+      return isStickyArchive(rows) ? rows : [];
     }
     if (pair.table !== 'schema_meta') return [];
     return (
@@ -1199,6 +1198,12 @@ function readAliases(db: DatabaseSync): Record<string, string> {
 const trackTrigger = (table: string, op: string): string =>
   `t12535_track_${table}_${op.toLowerCase()}`;
 
+/** The complete owned change-trigger definition. */
+const docsTrackingSql = (table: string, op: string): string =>
+  `CREATE TRIGGER IF NOT EXISTS main.${trackTrigger(table, op)} AFTER ${op} ON ${table} BEGIN ` +
+  `INSERT OR IGNORE INTO tasks_schema_meta (key, value) VALUES ('${DOCS_CHANGE_SEQ_KEY}', '0'); ` +
+  `UPDATE tasks_schema_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = '${DOCS_CHANGE_SEQ_KEY}'; END`;
+
 /**
  * AFTER triggers on the bare docs tables that bump {@link DOCS_CHANGE_SEQ_KEY}.
  * They fire for every writer, the older build included, so an open detects an
@@ -1207,11 +1212,7 @@ const trackTrigger = (table: string, op: string): string =>
 function ensureDocsTracking(db: DatabaseSync): void {
   for (const table of DOCS_BARE) {
     for (const op of SHADOW_WRITE_OPS) {
-      db.exec(
-        `CREATE TRIGGER IF NOT EXISTS main.${trackTrigger(table, op)} AFTER ${op} ON ${table} BEGIN ` +
-          `INSERT OR IGNORE INTO tasks_schema_meta (key, value) VALUES ('${DOCS_CHANGE_SEQ_KEY}', '0'); ` +
-          `UPDATE tasks_schema_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = '${DOCS_CHANGE_SEQ_KEY}'; END`,
-      );
+      db.exec(docsTrackingSql(table, op));
     }
   }
 }
@@ -1348,10 +1349,7 @@ function ensureFreeze(db: DatabaseSync, spec: FreezeSpec): void {
       // A trigger with another text (an older message or version) is replaced.
       if (freezeSql(db, name) !== undefined && !freezeUpToDate(db, spec, table, op))
         db.exec(`DROP TRIGGER main.${name}`);
-      db.exec(
-        `CREATE TRIGGER IF NOT EXISTS main.${name} BEFORE ${op} ON ${table} ` +
-          `BEGIN ${freezeBody(db, spec)} END`,
-      );
+      db.exec(freezeTriggerSql(db, spec, table, op));
     }
   }
 }
@@ -1370,8 +1368,22 @@ const DOCS_FREEZE: FreezeSpec = {
 };
 
 /** The freeze trigger's body (it carries the message). */
-const freezeBody = (db: DatabaseSync, spec: FreezeSpec): string =>
-  `SELECT RAISE(ABORT, '${spec.message(frozenVersion(db, spec.byKey)).replace(/'/g, "''")}');`;
+const freezeBody = (
+  db: DatabaseSync,
+  spec: FreezeSpec,
+  version: string | null = frozenVersion(db, spec.byKey),
+): string => `SELECT RAISE(ABORT, '${spec.message(version).replace(/'/g, "''")}');`;
+
+/** The complete owned freeze-trigger definition, with an explicit snapshot version when supplied. */
+const freezeTriggerSql = (
+  db: DatabaseSync,
+  spec: FreezeSpec,
+  table: string,
+  op: string,
+  version: string | null = frozenVersion(db, spec.byKey),
+): string =>
+  `CREATE TRIGGER IF NOT EXISTS main.${freezeTrigger(table, op)} BEFORE ${op} ON ${table} ` +
+  `BEGIN ${freezeBody(db, spec, version)} END`;
 
 /** Whether every freeze trigger of `spec` exists with its current text. */
 function freezeIntact(db: DatabaseSync, spec: FreezeSpec): boolean {
@@ -1380,31 +1392,91 @@ function freezeIntact(db: DatabaseSync, spec: FreezeSpec): boolean {
 
 /** The stored SQL of a trigger, or `undefined` when it does not exist. */
 function freezeSql(db: DatabaseSync, name: string): string | undefined {
-  return (
-    db
-      .prepare("SELECT sql FROM main.sqlite_master WHERE type = 'trigger' AND name = ?")
-      .get(name) as { sql: string } | undefined
-  )?.sql;
+  return schemaObjectSql(db, 'trigger', name) ?? undefined;
 }
 
 /** Whether a freeze trigger exists with the current table, event and message. */
-function freezeUpToDate(db: DatabaseSync, spec: FreezeSpec, table: string, op: string): boolean {
-  const sql = freezeSql(db, freezeTrigger(table, op));
-  return sql?.includes(`BEFORE ${op} ON ${table} `) === true && sql.includes(freezeBody(db, spec));
+function freezeUpToDate(
+  db: DatabaseSync,
+  spec: FreezeSpec,
+  table: string,
+  op: string,
+  version: string | null = frozenVersion(db, spec.byKey),
+): boolean {
+  return ownedTriggerMatches(
+    db,
+    table,
+    freezeTrigger(table, op),
+    freezeTriggerSql(db, spec, table, op, version),
+  );
+}
+
+/** Exact stored SQL pins the owned table, event and body; SQLite strips creation-only qualifiers. */
+function ownedTriggerMatches(db: DatabaseSync, table: string, name: string, sql: string): boolean {
+  return (
+    schemaObjectExists(db, 'table', table) &&
+    freezeSql(db, name) === sql.replace('CREATE TRIGGER IF NOT EXISTS main.', 'CREATE TRIGGER ')
+  );
 }
 
 /** Whether every freeze and change trigger is in place. */
 function docsGuardsIntact(db: DatabaseSync): boolean {
+  return (
+    freezeIntact(db, DOCS_FREEZE) &&
+    DOCS_BARE.every((table) =>
+      SHADOW_WRITE_OPS.every((op) =>
+        ownedTriggerMatches(db, table, trackTrigger(table, op), docsTrackingSql(table, op)),
+      ),
+    )
+  );
+}
+
+/**
+ * Frozen docs compatibility history whose owned freeze and tracking guards
+ * are intact. A staged restore retains these rows with their file metadata;
+ * they are not machine-local runtime state. This function only reads.
+ *
+ * @param db - The staged project snapshot.
+ * Recognition uses the snapshot's recorded version, or canonical unversioned
+ * SQL, independently of the receiver's runtime guard-upgrade policy.
+ *
+ * @returns Immutable bare docs tables, or none for genuinely unfrozen history.
+ * @throws {CleoError} When existing freeze evidence has incomplete or noncanonical owned guards.
+ * @task T15115
+ */
+export function frozenDocsTables(db: DatabaseSync): readonly string[] {
   const names = docsGuardTriggers();
-  const present = (
-    db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM main.sqlite_master WHERE type = 'trigger' AND name IN (${names.map(() => '?').join(', ')})`,
-      )
-      .get(...names) as { n: number }
-  ).n;
-  if (present !== names.length) return false;
-  return freezeIntact(db, DOCS_FREEZE);
+  const guarded = names.some((name) => schemaObjectExists(db, 'trigger', name));
+  if (!guarded && !DOCS_BARE.some((table) => hasMainTable(db, table))) return [];
+  const hasMeta = hasMainTable(db, 'tasks_schema_meta');
+  const recorded = hasMeta ? readKv(db, 'tasks_schema_meta', DOCS_FROZEN_BY_KEY) : undefined;
+  const collapsed = hasMeta
+    ? readKv(db, 'tasks_schema_meta', `${TWIN_COLLAPSE_MARKER_PREFIX}attachments`)
+    : undefined;
+  if (!guarded && recorded === undefined && collapsed === undefined) return [];
+  const version = typeof recorded === 'string' ? recorded.replace(/[^0-9A-Za-z.+-]/g, '') : null;
+  const intact =
+    hasMeta &&
+    DOCS_BARE.every(
+      (table) =>
+        hasMainTable(db, table) &&
+        SHADOW_WRITE_OPS.every(
+          (op) =>
+            freezeUpToDate(db, DOCS_FREEZE, table, op, version) &&
+            ownedTriggerMatches(db, table, trackTrigger(table, op), docsTrackingSql(table, op)),
+        ),
+    );
+  if (!intact) {
+    // @sync-invariant none:input-shape staged snapshot guards must be canonical before any cleanup
+    throw new CleoError(
+      ExitCode.FILE_ERROR,
+      'Cannot restore a snapshot with ambiguous frozen docs guards; machine-state carry refused before cleanup.',
+      {
+        fix: 'Use a snapshot with intact canonical freeze and tracking guards; do not disable them.',
+      },
+    );
+  }
+  return DOCS_BARE;
 }
 
 /** Install the freeze and change triggers (idempotent). */
@@ -1416,13 +1488,7 @@ function ensureDocsGuards(db: DatabaseSync): void {
 /** The bare side's change counter, or `undefined` when a change trigger is missing. */
 function docsChangeSeq(db: DatabaseSync): string | undefined {
   const names = DOCS_BARE.flatMap((t) => SHADOW_WRITE_OPS.map((op) => trackTrigger(t, op)));
-  const present = (
-    db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM main.sqlite_master WHERE type = 'trigger' AND name IN (${names.map(() => '?').join(', ')})`,
-      )
-      .get(...names) as { n: number }
-  ).n;
+  const present = names.filter((name) => schemaObjectExists(db, 'trigger', name)).length;
   if (present !== names.length) return undefined;
   return readKv(db, 'tasks_schema_meta', DOCS_CHANGE_SEQ_KEY) ?? '0';
 }
@@ -3204,14 +3270,24 @@ export const E_TWIN_COLLAPSE_RECOVER = 'E_TWIN_COLLAPSE_RECOVER';
 const STICKY_ARCHIVE_KEY = `${TWIN_COLLAPSE_ARCHIVE_PREFIX}sticky_tags`;
 
 /** A JSON object whose `sessionNotes` is an array (other fields pass through). */
-const FocusNotesShape = z.object({ sessionNotes: z.array(z.unknown()) }).passthrough();
-/** The sticky archive: `sticky_id\ttag` rows. */
-const StickyArchiveShape = z.array(z.string());
+const FocusNotesShape = lazyZodSchema((z) =>
+  z.object({ sessionNotes: z.array(z.unknown()) }).passthrough(),
+);
+/**
+ * The sticky archive: `sticky_id\ttag` rows. Exported for the
+ * zod-equivalence test (T15077).
+ *
+ * @param value - A parsed archive value.
+ * @returns True when it is an array of strings.
+ */
+export function isStickyArchive(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((row) => typeof row === 'string');
+}
 
 /** Session notes of a `focus_state` value; `[]` when it has none or is not JSON. */
 function sessionNotesOf(value: string | undefined): unknown[] {
   if (value === undefined) return [];
-  const parsed = FocusNotesShape.safeParse(parseJson(value));
+  const parsed = FocusNotesShape().safeParse(parseJson(value));
   return parsed.success ? parsed.data.sessionNotes : [];
 }
 
@@ -3285,33 +3361,35 @@ interface RecoveryWrites {
 
 const recoveryWrites = new WeakMap<TwinCollapseRecoveryPlan, RecoveryWrites>();
 
-const RecoveryReceiptShape = z.object({
-  task: z.literal('T12727'),
-  id: z.string(),
-  recoveredAt: z.string(),
-  snapshot: z.string().nullable(),
-  archived: z.array(z.object({ key: z.string(), archiveKey: z.string(), sha: z.string() })),
-  focusNotesAdded: z.number(),
-  stickyArchived: z.array(z.string()),
-  stickyArchiveKey: z.string(),
-  before: z.object({ focusState: z.string().nullable(), stickyArchive: z.string().nullable() }),
-  after: z.object({ focusState: z.string().nullable(), stickyArchive: z.string().nullable() }),
-  rolledBackAt: z.string().nullable(),
-});
+const RecoveryReceiptShape = lazyZodSchema((z) =>
+  z.object({
+    task: z.literal('T12727'),
+    id: z.string(),
+    recoveredAt: z.string(),
+    snapshot: z.string().nullable(),
+    archived: z.array(z.object({ key: z.string(), archiveKey: z.string(), sha: z.string() })),
+    focusNotesAdded: z.number(),
+    stickyArchived: z.array(z.string()),
+    stickyArchiveKey: z.string(),
+    before: z.object({ focusState: z.string().nullable(), stickyArchive: z.string().nullable() }),
+    after: z.object({ focusState: z.string().nullable(), stickyArchive: z.string().nullable() }),
+    rolledBackAt: z.string().nullable(),
+  }),
+);
 
 /**
  * Receipt an apply records under `twin_collapse_recovery:<recoveredAt>`
  * (never over an earlier one). `before` holds the values the apply replaced,
  * `after` the sha256 of what it wrote, so `--rollback` can undo it.
  */
-export type TwinCollapseRecoveryReceipt = z.infer<typeof RecoveryReceiptShape>;
+export type TwinCollapseRecoveryReceipt = z.infer<ReturnType<typeof RecoveryReceiptShape>>;
 
 /** Parsed receipt rows, by key. */
 function recoveryReceipts(live: DatabaseSync): Map<string, TwinCollapseRecoveryReceipt> {
   const out = new Map<string, TwinCollapseRecoveryReceipt>();
   for (const [key, value] of kvRows(live, 'tasks_schema_meta')) {
     if (!key.startsWith(TWIN_COLLAPSE_RECOVERY_PREFIX)) continue;
-    const parsed = RecoveryReceiptShape.safeParse(parseJson(value));
+    const parsed = RecoveryReceiptShape().safeParse(parseJson(value));
     if (parsed.success) out.set(key, parsed.data);
   }
   return out;
@@ -3405,7 +3483,7 @@ export function planTwinCollapseRecovery(
         // bound sessions keep their focus under `focus_state:<sessionId>`
         // (T11345, T12501), and the next keyless one would adopt a live legacy
         // pointer months stale. The full value stays in the archive (T12771).
-        const parsed = FocusNotesShape.safeParse(parseJson(twinValue));
+        const parsed = FocusNotesShape().safeParse(parseJson(twinValue));
         if (parsed.success) {
           focusState = JSON.stringify({ ...parsed.data, currentTask: null });
           focusNotesAdded = parsed.data.sessionNotes.length;
@@ -3428,16 +3506,16 @@ export function planTwinCollapseRecovery(
   const stickyRaw = hasMainTable(live, 'brain_schema_meta')
     ? readKv(live, 'brain_schema_meta', STICKY_ARCHIVE_KEY)
     : undefined;
-  const stickyParsed = StickyArchiveShape.safeParse(parseJson(stickyRaw ?? '[]'));
   // A row that is not a list of tags is someone's data: never overwrite it.
-  const stickyArchiveKey = stickyParsed.success
+  const stickyIsArchive = isStickyArchive(parseJson(stickyRaw ?? '[]'));
+  const stickyArchiveKey = stickyIsArchive
     ? STICKY_ARCHIVE_KEY
     : `${STICKY_ARCHIVE_KEY}:${sha(stickyRaw ?? '').slice(0, 8)}`;
-  const previousRaw = stickyParsed.success
+  const previousRaw = stickyIsArchive
     ? stickyRaw
     : readKv(live, 'brain_schema_meta', stickyArchiveKey);
-  const previous = StickyArchiveShape.safeParse(parseJson(previousRaw ?? '[]'));
-  const archivedTags = new Set(previous.success ? previous.data : []);
+  const previous = parseJson(previousRaw ?? '[]');
+  const archivedTags = new Set(isStickyArchive(previous) ? previous : []);
   const stickyArchived: string[] = [];
   for (const [id, tags] of st) {
     const bare = new Set(sb.get(id) ?? []);
@@ -3729,7 +3807,7 @@ export function rollbackTwinCollapseRecovery(
         else writeKv(live, 'tasks_schema_meta', 'focus_state', receipt.before.focusState);
         focusState = 'restored';
       } else if (current !== undefined) {
-        const parsed = FocusNotesShape.safeParse(parseJson(current));
+        const parsed = FocusNotesShape().safeParse(parseJson(current));
         if (parsed.success) {
           const kept = parsed.data.sessionNotes.filter((n) => !addedNotes.has(noteKey(n)));
           notesRemoved = parsed.data.sessionNotes.length - kept.length;
@@ -3762,11 +3840,11 @@ export function rollbackTwinCollapseRecovery(
             receipt.before.stickyArchive,
           );
       } else if (current !== undefined) {
-        const parsed = StickyArchiveShape.safeParse(parseJson(current));
-        if (parsed.success) {
+        const parsed = parseJson(current);
+        if (isStickyArchive(parsed)) {
           const added = new Set(receipt.stickyArchived);
-          const kept = parsed.data.filter((r) => !added.has(r));
-          stickyRemoved = parsed.data.length - kept.length;
+          const kept = parsed.filter((r) => !added.has(r));
+          stickyRemoved = parsed.length - kept.length;
           writeKv(live, 'brain_schema_meta', receipt.stickyArchiveKey, JSON.stringify(kept));
         }
       }

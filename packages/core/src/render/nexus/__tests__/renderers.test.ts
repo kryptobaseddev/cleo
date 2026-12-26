@@ -407,6 +407,24 @@ describe('nexus status — human renderer', () => {
     expect(output).toContain('3 stale');
   });
 
+  it('never says up to date for an index stale by age (T15043)', () => {
+    const output = renderNexusStatus(
+      {
+        projectId: 'proj-123',
+        repoPath: '/my/repo',
+        indexed: true,
+        staleFileCount: 0,
+        freshness: { ageDays: 51, maxAgeDays: 7 },
+      },
+      false,
+    );
+    expect(output).not.toContain('up to date');
+    expect(output).toContain(
+      'Staleness:    stale: older than 7 day(s) (nexus.freshness.maxAgeDays)',
+    );
+    expect(output).toContain('Index age:    51 day(s)');
+  });
+
   it('shows commits behind the base ref and the index age (T14007)', () => {
     const output = renderNexusStatus(
       {

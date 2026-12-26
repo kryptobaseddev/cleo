@@ -53,11 +53,23 @@ import {
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
+import { tableColumns } from '../sqlite-native.js';
 import { classifyTable, retiredSyncColumns } from '../table-classification.js';
 import { readSyncFlags, setSyncFlag, syncSetTables } from './flags.js';
 import { mergeGroupsOf } from './merge/rules.js';
-import { ensureSyncSchema, hasTable, healSyncSchema } from './schema.js';
-import { canonicalizeStoreTimestamps, timestampColumns } from './timestamps.js';
+import {
+  ensureSyncSchema,
+  hasTable,
+  healSyncSchema,
+  putSyncMeta,
+  streamStarted,
+  syncSchemaPending,
+} from './schema.js';
+import {
+  canonicalizeStoreTimestamps,
+  settledTimestampCanon,
+  timestampColumns,
+} from './timestamps.js';
 import {
   atomicDdl,
   CAPTURE_TRIGGER_PREFIX,
@@ -168,11 +180,7 @@ export function captureTableDef(
   const spec = rowIdentitySpec(scope, table);
   const cls = classifyTable(scope, table);
   if (!spec || cls.kind !== 'entry' || !hasTable(db, table)) return undefined;
-  const info = db.prepare(`PRAGMA main.table_info(${q(table)})`).all() as Array<{
-    name: string;
-    type: string;
-    pk: number;
-  }>;
+  const info = tableColumns(db, table);
   const overrides = cls.entry.columns ?? [];
   const localOnly = new Set(overrides.filter((o) => o.class === 'local-only').map((o) => o.column));
   const localRowid = localRowidColumn(info, spec);
@@ -320,16 +328,28 @@ function fullImage(def: CaptureTableDef, row: string, liveIdentity: boolean): st
  *   before slot is JSON null because only the content hash was kept; a
  *   trigger's before is always an `enc()` text, so null marks a repair.
  *   Secret columns are left out (their `shash` is a follow-up). With
- *   `columns`, only those of them (the rebind reconcile's touched fields).
+ *   `columns`, only those of them (the rebind reconcile's touched fields),
+ *   each merge group they touch recorded whole (T15089), as the trigger
+ *   records it (T13222): a U carrying part of a group is refused by every
+ *   receiver, its own echo included.
  */
 export function repairImageSql(
   def: CaptureTableDef,
   row: string,
   columns?: ReadonlySet<string>,
 ): { readonly rk: string; readonly insert: string; readonly update: string } {
+  const wanted =
+    columns === undefined
+      ? undefined
+      : new Set([
+          ...columns,
+          ...mergeGroupsOf(def.table, def.columns).flatMap((g) =>
+            g.some((c) => columns.has(c)) ? g : [],
+          ),
+        ]);
   const updatable = def.columns.filter(
     (c) =>
-      !def.identity.includes(c) && !def.secret.has(c) && (columns === undefined || columns.has(c)),
+      !def.identity.includes(c) && !def.secret.has(c) && (wanted === undefined || wanted.has(c)),
   );
   return {
     rk: rkExpr(def, row),
@@ -566,14 +586,7 @@ export function captureRemints(db: DatabaseSync, scope: TableScope): Record<stri
     const img = chunkedObject(
       idCols.map((c) => [c, `json_array('NULL', ${enc(`x.${q(c)}`)})`] as const),
     );
-    const rows = db
-      .prepare(
-        `SELECT c.rk AS rk, x.rowid AS rid FROM _sync_capture c JOIN ${q(table)} x ON ${rkExpr(def, 'x')} = c.rk ` +
-          `WHERE c.tbl = ${lit(table)} AND c.op = 'K' AND c.state = 'live' ` +
-          `AND c.seq = (SELECT max(m.seq) FROM _sync_capture m WHERE m.tbl = c.tbl AND m.rk = c.rk AND m.op = 'K' AND m.state = 'live') ` +
-          `AND json_extract(c.img, '$.${UID_COLUMN}[1]') = 'NULL' AND x.${q(UID_COLUMN)} IS NOT NULL`,
-      )
-      .all() as Array<{ rk: string; rid: number }>;
+    const rows = remintRows(db, def);
     if (rows.length === 0) continue;
     const ins = db.prepare(
       `INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms) SELECT ${lit(table)}, 'K', ?, NULL, ${img}, ${AT_MS_SQL} FROM ${q(table)} x WHERE x.rowid = ?`,
@@ -588,6 +601,37 @@ export function captureRemints(db: DatabaseSync, scope: TableScope): Record<stri
     out[table] = rows.length;
   }
   return out;
+}
+
+/** Live rows whose latest K capture cleared their uid and that now carry one. */
+function remintRows(db: DatabaseSync, def: CaptureTableDef): Array<{ rk: string; rid: number }> {
+  const table = def.table;
+  return db
+    .prepare(
+      `SELECT c.rk AS rk, x.rowid AS rid FROM _sync_capture c JOIN ${q(table)} x ON ${rkExpr(def, 'x')} = c.rk ` +
+        `WHERE c.tbl = ${lit(table)} AND c.op = 'K' AND c.state = 'live' ` +
+        `AND c.seq = (SELECT max(m.seq) FROM _sync_capture m WHERE m.tbl = c.tbl AND m.rk = c.rk AND m.op = 'K' AND m.state = 'live') ` +
+        `AND json_extract(c.img, '$.${UID_COLUMN}[1]') = 'NULL' AND x.${q(UID_COLUMN)} IS NOT NULL`,
+    )
+    .all() as Array<{ rk: string; rid: number }>;
+}
+
+/**
+ * Whether {@link captureRemints} would write anything (T15073): the open pass
+ * skips its trigger-suspending bracket when no fill and no re-mint is due.
+ * Read-only.
+ *
+ * @param db - The store.
+ * @param scope - Its scope.
+ * @returns True when some table has a row to re-mint.
+ * @task T15073
+ */
+export function captureRemintsPending(db: DatabaseSync, scope: TableScope): boolean {
+  if (!hasTable(db, '_sync_capture')) return false;
+  return syncSetTables(scope).some((table) => {
+    const def = captureTableDef(db, scope, table);
+    return def !== undefined && hasUid(def) && remintRows(db, def).length > 0;
+  });
 }
 
 /**
@@ -698,6 +742,9 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
   const live = liveCaptureTriggers(db);
   const report: CaptureInstallReport = { installed: [], replaced: [], dropped: [] };
   const wanted = new Set(want.map((t) => t.name));
+  // Tables that already carried capture triggers before this pass: they were
+  // journaled all along, whatever `covered:` markers the store has (T13810).
+  const hadTriggers = new Set(want.filter((t) => live.has(t.name)).map((t) => t.table));
   for (const [name] of live) if (!wanted.has(name)) report.dropped.push(name);
   const changes = want.filter((t) => {
     const have = live.get(t.name);
@@ -705,7 +752,10 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
     (have === undefined ? report.installed : report.replaced).push(t.name);
     return true;
   });
-  if (report.dropped.length + changes.length === 0) return report;
+  if (report.dropped.length + changes.length === 0) {
+    noteCoveredTables(db, scope, hadTriggers);
+    return report;
+  }
   // Every capture trigger reads cleo_trigger_suspend (T13398): a store that
   // never ran the open pass's step 0 (a raw handle, or a global store from
   // before step 0 covered that scope) gets it before the triggers go in.
@@ -718,7 +768,72 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
       db.exec(t.sql);
     }
   });
+  noteCoveredTables(db, scope, hadTriggers);
   return report;
+}
+
+/** `_sync_meta` key prefix recording that a table has had capture triggers (T13810). */
+export const COVERED_KEY_PREFIX = 'covered:';
+
+/** Sync-set tables of this store with no `covered:` marker yet. Read-only. */
+function uncoveredTables(db: DatabaseSync, scope: TableScope): string[] {
+  if (!hasTable(db, '_sync_meta')) return [];
+  const have = new Set(
+    (
+      db
+        .prepare("SELECT substr(key, ?) AS t FROM _sync_meta WHERE key LIKE 'covered:%'")
+        .all(COVERED_KEY_PREFIX.length + 1) as Array<{ t: string }>
+    ).map((r) => r.t),
+  );
+  return syncSetTables(scope).filter(
+    (t) => !have.has(t) && hasTable(db, t) && captureTableDef(db, scope, t) !== undefined,
+  );
+}
+
+/**
+ * Notice a sync-set table that has capture triggers for the first time on a
+ * store whose stream already started (T13810): a table that joins the journal
+ * in a later release (exempt then declared, or newly created). Rows written
+ * before its triggers existed were never captured, so no op or row meta
+ * covers them and a push could refuse or lose them. Such a table is marked
+ * `suspect:`; the repair diff then journals those rows as inserts.
+ *
+ * Each table is recorded once under `covered:<table>`. A table that already
+ * had capture triggers before this pass was journaled all along, so on a
+ * store with no marker (every store from before this change) it is seeded as
+ * covered; a table whose triggers are new in this pass is not, so on the very
+ * release that adds it, a started stream marks it `suspect:` when it holds
+ * rows (the first upgrade is covered too). Before the stream starts nothing
+ * is marked, because the genesis cut carries every row. Writes only
+ * `_sync_meta` (through {@link putSyncMeta}), and only when a table is new.
+ *
+ * @param db - The store, capture triggers just installed.
+ * @param scope - Its scope.
+ * @param hadTriggers - Tables that carried capture triggers before this pass.
+ * @returns The tables marked suspect.
+ */
+export function noteCoveredTables(
+  db: DatabaseSync,
+  scope: TableScope,
+  hadTriggers: ReadonlySet<string> = new Set(),
+): string[] {
+  const fresh = uncoveredTables(db, scope);
+  if (fresh.length === 0) return [];
+  const started = streamStarted(db);
+  const stamp = new Date().toISOString();
+  const marked: string[] = [];
+  for (const t of fresh) {
+    putSyncMeta(db, `${COVERED_KEY_PREFIX}${t}`, stamp, stamp);
+    if (
+      started &&
+      !hadTriggers.has(t) &&
+      db.prepare(`SELECT 1 FROM "${t.replaceAll('"', '""')}" LIMIT 1`).get() !== undefined
+    ) {
+      putSyncMeta(db, `suspect:${t}`, stamp, stamp);
+      marked.push(t);
+    }
+  }
+  return marked;
 }
 
 /** Drop every capture trigger. Returns their names. */
@@ -898,17 +1013,31 @@ export type CaptureOpenResult =
   | { readonly capture: 'off'; readonly dropped: string[] }
   | { readonly capture: 'on'; readonly report: CaptureInstallReport; readonly conn: string };
 
+/** The outbox tables {@link syncCaptureOpenPass} re-creates when one is missing. */
+const CAPTURE_OUTBOX_TABLES = ['_sync_capture', '_sync_frame', '_sync_undo', '_sync_meta'];
+
 /**
- * Whether {@link syncCaptureOpenPass} would only read on this store: capture
- * is off and no capture trigger is present (T14210: the open-time at-head
- * read). Read-only.
+ * Whether {@link syncCaptureOpenPass} would only read on this store (T14210:
+ * the open-time at-head read). With capture off: no capture trigger is
+ * present. With it on (T15633), each step it runs has nothing to do: every
+ * sync schema folder is applied, every outbox table exists, the timestamp
+ * rewrite is settled, the live triggers equal the generated ones and every
+ * sync-set table is recorded as covered. Read-only.
  *
  * @param db - The store.
+ * @param scope - Its scope.
  * @returns True when the capture step writes nothing.
  * @task T14210
  */
-export function captureOpenPassReadOnly(db: DatabaseSync): boolean {
-  return !readSyncFlags(db)['sync.capture'] && liveCaptureTriggers(db).size === 0;
+export function captureOpenPassReadOnly(db: DatabaseSync, scope: TableScope): boolean {
+  if (!readSyncFlags(db)['sync.capture']) return liveCaptureTriggers(db).size === 0;
+  if (syncSchemaPending(db) || !CAPTURE_OUTBOX_TABLES.every((t) => hasTable(db, t))) return false;
+  if (settledTimestampCanon(db, scope) === null) return false;
+  const drift = captureTriggerDrift(db, scope);
+  return (
+    drift.missing.length + drift.differing.length + drift.extra.length === 0 &&
+    uncoveredTables(db, scope).length === 0
+  );
 }
 
 /**
@@ -930,9 +1059,7 @@ export function syncCaptureOpenPass(
   ensureSyncSchema(db, { root: options.schemaRoot });
   // §2.3a rule 9: a missing outbox table with triggers present breaks every
   // captured write; re-create it before anything else writes.
-  healSyncSchema(db, ['_sync_capture', '_sync_frame', '_sync_undo', '_sync_meta'], {
-    root: options.schemaRoot,
-  });
+  healSyncSchema(db, CAPTURE_OUTBOX_TABLES, { root: options.schemaRoot });
   // §1.8: a store whose capture went on before S3c gets its one-time
   // timestamp rewrite here, with capture suspended, before the reinstall.
   canonicalizeStoreTimestamps(db, scope);

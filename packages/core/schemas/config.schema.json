@@ -1130,6 +1130,16 @@
             "cli": { "type": "string", "description": "AgentMBX provider CLI the lead claims it from." }
           }
         },
+        "client": {
+          "type": "boolean",
+          "default": false,
+          "description": "Client or employer project: AgentMBX sends may only use the project's own mailbox namespace (lead mailbox, its slug prefix, clientNamespace); others are refused with E_CLIENT_ISOLATION."
+        },
+        "clientNamespace": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,39}$",
+          "description": "Mailbox-name prefix a client project owns; read only when client is true."
+        },
         "leadWorker": {
           "type": "object",
           "description": "Lead/worker split (epic T14351).",
@@ -1141,6 +1151,16 @@
               "description": "Leads spawn with write and network tools stripped; workers return a WorkerReport with proof."
             }
           }
+        },
+        "maxPerLane": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Live agent sessions one lane (project) may run; a spawn above it queues (T14805). Default 2."
+        },
+        "loadQueueThreshold": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "1-minute load average above which every spawn queues (T14805). Default 36."
         },
         "contextThresholds": {
           "type": "object",
@@ -1421,7 +1441,7 @@
               "type": "string",
               "enum": ["off", "shadow", "on"],
               "default": "shadow",
-              "description": "Readiness grill gate (`cleo classify`, sentient auto-promote) for a task with a `blockedBy` reason and no `owner-decision` label (T12494). One noul question: does the block need a human owner's decision? 300 ms budget. shadow = ask, audit next to the `owner`/`decision` substring rule, act on the rule. on = a confident (>= 0.6) yes ADDS the flag the substring rule missed; escalate-only, it never clears a flag the rule or the label raised. It only flags: a flagged task grills and goes to the owner through the ask tool. off = never ask. Always off when no provider is configured."
+              "description": "Readiness grill gate (`cleo classify`, sentient auto-promote) for a task with a `blockedBy` reason and no `owner-decision` label (T12494). One noul question: does the block need a human owner's decision? 300 ms budget. shadow = ask and audit; only the label flags (the `blockedBy` substring rule was deleted in T14302). on = a confident (>= 0.6) yes ADDS the flag the label did not raise; escalate-only, it never clears a flag the label raised. It only flags: a flagged task grills and goes to the owner through the ask tool. off = never ask. Always off when no provider is configured."
             }
           }
         },

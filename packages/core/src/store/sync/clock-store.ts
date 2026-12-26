@@ -11,7 +11,6 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { z } from 'zod';
 import {
   encodeHlc,
   genesisHlc,
@@ -46,7 +45,25 @@ export const SERVER_CLOCK_KEY = 'sync.server_clock';
 /** How long an observed server date bounds sealing (§1.3: "a server date from the last 24 h"). */
 export const SERVER_CLOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
-const ServerClockJson = z.object({ offsetMs: z.number(), atMs: z.number() }).strict();
+/** The stored server clock record: exactly `{offsetMs, atMs}`, both finite numbers. */
+export interface ServerClockJson {
+  readonly offsetMs: number;
+  readonly atMs: number;
+}
+
+/**
+ * Whether `value` is a {@link ServerClockJson} with no other keys. Exported
+ * for the zod-equivalence test (T15077).
+ *
+ * @param value - A parsed clock record.
+ * @returns True when it is exactly `{offsetMs, atMs}` with finite numbers.
+ */
+export function isServerClockJson(value: unknown): value is ServerClockJson {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  const record = value as Record<string, unknown>;
+  return keys.length === 2 && Number.isFinite(record.offsetMs) && Number.isFinite(record.atMs);
+}
 
 /**
  * The highest physical candidate a seal may use now (journal spec §1.3, local
@@ -70,11 +87,11 @@ export function sealWallCeiling(
     | { value: string }
     | undefined;
   if (row === undefined) return null;
-  let parsed: z.infer<typeof ServerClockJson>;
+  let parsed: ServerClockJson;
   try {
-    const r = ServerClockJson.safeParse(JSON.parse(row.value));
-    if (!r.success) return null;
-    parsed = r.data;
+    const r: unknown = JSON.parse(row.value);
+    if (!isServerClockJson(r)) return null;
+    parsed = r;
   } catch {
     return null;
   }
@@ -152,9 +169,55 @@ export function receiveClock(
 }
 
 /**
- * Heal a replica's clock to the largest HLC it is known to have issued: the
- * stored clock, or the maximum of {@link CLOCK_HEAL_SOURCES}. Caller holds
- * the transaction.
+ * A replica's stored clock and the largest HLC it is known to have issued:
+ * the stored clock, or the maximum of {@link CLOCK_HEAL_SOURCES}. Read-only.
+ *
+ * Only an HLC above the clock can move it, and encoded HLCs sort in clock
+ * order, so each source is read as an index range above the best so far: this
+ * runs on every store open (T15613).
+ */
+function issuedClock(
+  db: DatabaseSync,
+  replica: string,
+  sources: ReadonlyArray<{ table: string; column: string }>,
+): { stored: Hlc; best: Hlc } {
+  const stored = loadClock(db, replica);
+  let best = stored;
+  for (const { table, column } of sources) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(table) || !/^[a-z_][a-z0-9_]*$/.test(column)) {
+      // @sync-invariant none:local-only a heal source is a compiled-in identifier, not row data; the clock is per-store state
+      throw new Error(`invalid clock heal source ${table}.${column}`);
+    }
+    if (!hasTable(db, table)) continue;
+    const row = db
+      .prepare(
+        `SELECT MAX(${column}) AS h FROM ${table} WHERE ${column} > ? AND substr(${column}, ?) = ?`,
+      )
+      .get(encodeHlc(best), REPLICA_OFFSET + 1, replica) as { h: string | null } | undefined;
+    if (row?.h) best = maxHlc(best, { ...parseHlc(row.h), replica });
+  }
+  return { stored, best };
+}
+
+const clockBehind = (c: { stored: Hlc; best: Hlc }): boolean =>
+  c.best.phys !== c.stored.phys || c.best.ctr !== c.stored.ctr;
+
+/**
+ * Whether {@link healClock} would move the replica's clock. Read-only, needs
+ * no transaction; a seal committing between its reads can only answer true.
+ *
+ * @param db - The store.
+ * @param replica - The replica id.
+ * @returns True when the stored clock is behind an HLC the replica issued.
+ * @task T15633
+ */
+export function clockHealDue(db: DatabaseSync, replica: string): boolean {
+  return clockBehind(issuedClock(db, replica, CLOCK_HEAL_SOURCES));
+}
+
+/**
+ * Heal a replica's clock to the largest HLC it is known to have issued
+ * ({@link issuedClock}). Caller holds the transaction.
  *
  * @returns The healed clock.
  */
@@ -164,21 +227,9 @@ export function healClock(
   sources: ReadonlyArray<{ table: string; column: string }> = CLOCK_HEAL_SOURCES,
 ): Hlc {
   assertInTransaction(db, 'healClock');
-  let best = loadClock(db, replica);
-  for (const { table, column } of sources) {
-    if (!/^[a-z_][a-z0-9_]*$/.test(table) || !/^[a-z_][a-z0-9_]*$/.test(column)) {
-      // @sync-invariant none:local-only a heal source is a compiled-in identifier, not row data; the clock is per-store state
-      throw new Error(`invalid clock heal source ${table}.${column}`);
-    }
-    if (!hasTable(db, table)) continue;
-    const row = db
-      .prepare(`SELECT MAX(${column}) AS h FROM ${table} WHERE substr(${column}, ?) = ?`)
-      .get(REPLICA_OFFSET + 1, replica) as { h: string | null } | undefined;
-    if (row?.h) best = maxHlc(best, { ...parseHlc(row.h), replica });
-  }
-  const stored = loadClock(db, replica);
-  if (best.phys !== stored.phys || best.ctr !== stored.ctr) storeClock(db, best);
-  return best;
+  const clock = issuedClock(db, replica, sources);
+  if (clockBehind(clock)) storeClock(db, clock.best);
+  return clock.best;
 }
 
 /**

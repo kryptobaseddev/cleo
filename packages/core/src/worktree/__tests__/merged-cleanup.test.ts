@@ -12,6 +12,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -21,6 +22,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+});
 
 /** Tasks the fixture's store holds as still open; every other task is done. */
 const openTasks = new Set<string>();
@@ -42,7 +48,9 @@ vi.mock('@cleocode/worktree', async (importOriginal) => {
 });
 
 const { cleanupMergedWork } = await import('../merged-cleanup.js');
-const { isRegenerable, unprovenContent } = await import('@cleocode/worktree');
+const { createWorktreeDependentsScan, isRegenerable, unprovenContent } = await import(
+  '@cleocode/worktree'
+);
 const { computeProjectHash, resolveWorktreeRootForHash } = await import('@cleocode/paths');
 
 let tmp: string;
@@ -227,6 +235,81 @@ describe('cleanupMergedWork', () => {
     expect(existsSync(copy)).toBe(true);
   });
 
+  it('limits a merge preview to named copies and still finds cross-checkout links (T15532)', async () => {
+    const target = taskWorktree('T41');
+    mergeTask('T41');
+    const other = taskWorktree('T42');
+    const unrelated = join(other, 'unrelated');
+    const copy = join(unrelated, 'copy');
+    mkdirSync(unrelated);
+    // The local project also holds T42's unpushed tip. Only the bare origin
+    // gives this copy exclusively merged refs.
+    git(other, 'clone', '-q', join(tmp, 'origin.git'), copy);
+    const preview = () => ({ ...noOpenPrs, mergePreview: createWorktreeDependentsScan() });
+    const opts = { projectRoot: project, taskIds: ['T41'], dryRun: true };
+    const reads = vi.mocked(readdirSync);
+    reads.mockClear();
+    const clean = await cleanupMergedWork(opts, preview());
+    expect(clean.worktrees).toMatchObject([{ taskId: 'T41', removed: true }]);
+    expect(reads.mock.calls.some(([dir]) => dir === unrelated)).toBe(false);
+    expect(clean.nestedCopies).toEqual([]);
+
+    symlinkSync(target, join(other, 'node_modules'), 'dir');
+    const linked = await cleanupMergedWork(opts, preview());
+    expect(linked.worktrees).toMatchObject([{ taskId: 'T41', removed: false }]);
+    expect(reads.mock.calls.some(([dir]) => dir === unrelated)).toBe(false);
+    const namedOpts = { ...opts, taskIds: ['T42'] };
+    const named = await cleanupMergedWork(namedOpts, preview());
+    expect(named.nestedCopies).toMatchObject([{ target: copy, removed: true }]);
+    expect(reads.mock.calls.some(([dir]) => dir === unrelated)).toBe(true);
+    expect(named).toEqual(await cleanupMergedWork(namedOpts, noOpenPrs));
+    expect(existsSync(copy)).toBe(true);
+  });
+
+  it('limits a merge apply to named copies and rechecks links from other worktrees (T15567)', async () => {
+    const target = taskWorktree('T45');
+    mergeTask('T45');
+    const other = taskWorktree('T46');
+    const unrelated = join(other, 'unrelated');
+    const copy = join(unrelated, 'copy');
+    mkdirSync(unrelated);
+    git(other, 'clone', '-q', join(tmp, 'origin.git'), copy);
+    const opts = { projectRoot: project, taskIds: ['T45'], dryRun: false };
+    const preview = { ...noOpenPrs, mergePreview: createWorktreeDependentsScan() };
+    const before = await cleanupMergedWork({ ...opts, dryRun: true }, preview);
+    expect(before.worktrees).toMatchObject([{ taskId: 'T45', removed: true }]);
+
+    symlinkSync(target, join(other, 'node_modules'), 'dir');
+    const reads = vi.mocked(readdirSync);
+    reads.mockClear();
+    const apply = { ...noOpenPrs, mergeApply: true };
+    const linked = await cleanupMergedWork(opts, apply);
+    expect(linked.worktrees).toMatchObject([{ taskId: 'T45', removed: false }]);
+    expect(existsSync(target)).toBe(true);
+    expect(reads.mock.calls.some(([dir]) => dir === unrelated)).toBe(false);
+    expect(linked.nestedCopies).toEqual([]);
+    expect(existsSync(copy)).toBe(true);
+
+    const named = await cleanupMergedWork({ ...opts, taskIds: ['T46'] }, apply);
+    expect(named.nestedCopies).toMatchObject([{ target: copy, removed: true }]);
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  it('ignores a preview scan at apply time, including links added since the preview (T15532)', async () => {
+    const target = taskWorktree('T43');
+    mergeTask('T43');
+    const other = taskWorktree('T44');
+    const opts = { projectRoot: project, taskIds: ['T43'] };
+    const deps = { ...noOpenPrs, mergePreview: createWorktreeDependentsScan() };
+    const before = await cleanupMergedWork(opts, deps);
+    expect(before.worktrees).toMatchObject([{ removed: true }]);
+    expect(deps.mergePreview.linkScans).toBeGreaterThan(0);
+    symlinkSync(target, join(other, 'node_modules'), 'dir');
+    const applied = await cleanupMergedWork({ ...opts, dryRun: false }, deps);
+    expect(applied.worktrees).toMatchObject([{ removed: false }]);
+    expect(existsSync(target)).toBe(true);
+  });
+
   it('never follows a symlink out of the worktree root', async () => {
     symlinkSync(project, join(wtRoot, 'escape'));
     const host = join(wtRoot, 'T31');
@@ -276,6 +359,114 @@ describe('cleanupMergedWork', () => {
     expect(r.worktrees).toEqual([]);
     expect(r.localBranches).toEqual([]);
     expect(existsSync(path)).toBe(true);
+  });
+
+  it("with rescue, pushes a merged worktree's uncommitted work to rescue/<lane>/<task>, then removes it and its branch (T14803)", async () => {
+    const path = taskWorktree('T6');
+    mergeTask('T6');
+    writeFileSync(join(path, 'T6.txt'), 'work in progress'); // a tracked file
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T6'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.rescued).toEqual([{ taskId: 'T6', worktreePath: path, branch: 'rescue/project/T6' }]);
+    expect(r.worktrees[0]).toMatchObject({ taskId: 'T6', removed: true });
+    expect(existsSync(path)).toBe(false);
+    expect(git(project, 'branch', '--list', 'task/T6-x')).toBe('');
+    // The unsaved file survives on origin.
+    git(project, 'fetch', '-q', 'origin', 'rescue/project/T6');
+    expect(git(project, 'show', 'FETCH_HEAD:T6.txt')).toBe('work in progress');
+  });
+
+  it('with rescue, an untracked non-ignored file keeps the worktree and branch, pushes nothing and names the path (T14803)', async () => {
+    const path = taskWorktree('T9');
+    mergeTask('T9');
+    writeFileSync(join(path, 'T9.txt'), 'tracked edit');
+    writeFileSync(join(path, '.env.local'), 'TOP_SECRET=1');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T9'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.worktrees[0]).toMatchObject({ taskId: 'T9', removed: false });
+    expect(r.worktrees[0]?.reason).toMatch(/^kept, untracked files:.*\.env\.local/);
+    expect(JSON.stringify(r)).not.toContain('TOP_SECRET');
+    expect(r.rescued).toBeUndefined();
+    expect(existsSync(path)).toBe(true);
+    expect(readFileSync(join(path, '.env.local'), 'utf8')).toBe('TOP_SECRET=1');
+    // Not even the tracked edit was committed or pushed.
+    expect(git(path, 'status', '--porcelain')).toContain('T9.txt');
+    expect(git(project, 'ls-remote', '--heads', 'origin', 'rescue/project/T9')).toBe('');
+    expect(git(project, 'branch', '--list', 'task/T9-x')).not.toBe('');
+  });
+
+  it('with rescue, an untracked file covered by .gitignore does not block the rescue (T14803)', async () => {
+    const path = taskWorktree('T15');
+    mergeTask('T15');
+    writeFileSync(join(path, '.gitignore'), 'ignored.log' + String.fromCharCode(10));
+    git(path, 'add', '.gitignore');
+    git(path, 'commit', '-q', '-m', 'ignore noise');
+    writeFileSync(join(path, 'T15.txt'), 'tracked edit');
+    writeFileSync(join(path, 'ignored.log'), 'noise');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T15'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.rescued).toEqual([
+      { taskId: 'T15', worktreePath: path, branch: 'rescue/project/T15' },
+    ]);
+    // Ignored content is still the disposal rule's call (it may keep the tree); the rescue itself ran.
+    expect(r.worktrees[0]?.reason ?? '').not.toMatch(/untracked|rescue failed/);
+  });
+
+  it('with rescue, deleting a fully pushed local branch applies only to the named, finished tasks, never every T#### branch (T14803)', async () => {
+    taskWorktree('T20');
+    taskWorktree('T21');
+    taskWorktree('T22');
+    for (const id of ['T20', 'T21', 'T22'])
+      git(project, 'push', '-q', 'origin', 'task/' + id + '-x');
+    openTasks.add('T22'); // not done: out of scope even though it is named
+    // Free the branches so only the scope rule decides.
+    for (const id of ['T20', 'T21', 'T22'])
+      git(project, 'worktree', 'remove', '--force', join(wtRoot, id));
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T20', 'T22'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.localBranches.map((b) => b.target)).toEqual(['task/T20-x']);
+    expect(git(project, 'branch', '--list', 'task/T20-x')).toBe('');
+    expect(git(project, 'branch', '--list', 'task/T21-x')).not.toBe(''); // not named
+    expect(git(project, 'branch', '--list', 'task/T22-x')).not.toBe(''); // named but still open
+  });
+
+  it('with rescue, a dry run lists the rescue and touches nothing (T14803)', async () => {
+    const path = taskWorktree('T7');
+    mergeTask('T7');
+    writeFileSync(join(path, 'T7.txt'), 'x');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T7'], rescue: true },
+      noOpenPrs,
+    );
+    expect(r.worktrees[0]).toMatchObject({
+      removed: false,
+      reason: 'would rescue to rescue/project/T7 first',
+    });
+    expect(readFileSync(join(path, 'T7.txt'), 'utf8')).toBe('x');
+    expect(git(project, 'ls-remote', '--heads', 'origin', 'rescue/project/T7')).toBe('');
+  });
+
+  it('with rescue, removes a squash-merged worktree whose commits are all on origin (T14803)', async () => {
+    const path = taskWorktree('T8');
+    git(project, 'push', '-q', 'origin', 'task/T8-x');
+    const r = await cleanupMergedWork(
+      { projectRoot: project, taskIds: ['T8'], dryRun: false, rescue: true },
+      noOpenPrs,
+    );
+    expect(r.rescued).toBeUndefined();
+    expect(r.worktrees[0]).toMatchObject({ taskId: 'T8', removed: true });
+    expect(existsSync(path)).toBe(false);
+    expect(git(project, 'branch', '--list', 'task/T8-x')).toBe('');
+    // Not merged into main, so the branch on origin stays as the copy.
+    expect(git(project, 'ls-remote', '--heads', 'origin', 'task/T8-x')).not.toBe('');
   });
 
   it('keeps a dirty, a git-locked, a lock-held and an unmerged worktree', async () => {

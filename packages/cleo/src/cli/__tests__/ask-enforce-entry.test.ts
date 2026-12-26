@@ -7,10 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  type ASK_ENFORCE_PROVIDERS,
+  ASK_ENFORCE_PROVIDERS,
   type AskToolLookup,
   askEnforceHook,
   askEnforceMode,
+  mayBlockTurn,
   parseStopTurn,
   readTranscriptTail,
   scanTranscriptTail,
@@ -93,6 +94,25 @@ describe('askEnforceHook per provider (T13420)', () => {
   const run = (provider: (typeof ASK_ENFORCE_PROVIDERS)[number], payload: object, env = {}) =>
     askEnforceHook(provider, JSON.stringify(payload), env, LOOKUP);
 
+  it.each(
+    ASK_ENFORCE_PROVIDERS,
+  )('checks requests after a negated status for %s (T15272)', async (provider) => {
+    const payload = (text: string) =>
+      provider === 'gemini-cli' ? { prompt_response: text } : { last_assistant_message: text };
+    const silent = { stdout: '', stderr: '', exitCode: 0 };
+    expect(
+      await run(provider, payload('No decision needed from you; three things moved:')),
+    ).toEqual(silent);
+    for (const request of [
+      'but please choose a deployment target.',
+      'decision needed on release.',
+      'Should I merge it?',
+    ]) {
+      const answer = await run(provider, payload(`No decision needed on the patch, ${request}`));
+      expect(answer.stdout + answer.stderr).toContain('ask-enforce');
+    }
+  });
+
   it('blocks a prose question with each harness protocol', async () => {
     const msg = { last_assistant_message: QUESTION };
     expect(JSON.parse((await run('claude-code', msg)).stdout)).toMatchObject({
@@ -112,12 +132,12 @@ describe('askEnforceHook per provider (T13420)', () => {
     expect(kimi.stderr).toContain('`AskUserQuestion`');
   });
 
-  it('names the provider ask tool, or the hitl.request fallback', async () => {
+  it('names the provider ask tool, or parking with cleo ask (T14302)', async () => {
     const msg = { last_assistant_message: QUESTION };
     expect(JSON.parse((await run('claude-code', msg)).stdout).reason).toContain(
       '`AskUserQuestion`',
     );
-    expect(JSON.parse((await run('codex', msg)).stdout).reason).toContain('hitl.request');
+    expect(JSON.parse((await run('codex', msg)).stdout).reason).toContain('`cleo ask');
   });
 
   it('allows when the turn called an ask tool, on the second stop, and for cursor errors', async () => {
@@ -157,6 +177,25 @@ describe('askEnforceHook per provider (T13420)', () => {
 
   it('parses nothing from non-JSON stdin', () => {
     expect(parseStopTurn('not json')).toBeNull();
+  });
+});
+
+describe('mayBlockTurn (T15623)', () => {
+  const stop = (extra: object) => JSON.stringify({ last_assistant_message: QUESTION, ...extra });
+
+  it('is false whenever the hook would stay silent, without knowing any ask tool', async () => {
+    expect(await mayBlockTurn(stop({}), {})).toBe(true);
+    // An ask-tool call: only the full lookup can tell, so this pass must not decide.
+    expect(await mayBlockTurn(stop({ tool_calls: ['AskUserQuestion'] }), {})).toBe(true);
+    for (const [stdin, env] of [
+      [stop({ last_assistant_message: 'All tests pass.' }), {}],
+      [stop({ stop_hook_active: true }), {}],
+      [stop({}), { CLEO_ASK_ENFORCE: 'off' }],
+      ['}{', {}],
+    ] as const) {
+      expect(await mayBlockTurn(stdin, env), stdin).toBe(false);
+      expect((await askEnforceHook('claude-code', stdin, env, LOOKUP)).stdout).toBe('');
+    }
   });
 });
 

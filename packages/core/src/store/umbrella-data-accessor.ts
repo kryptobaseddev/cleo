@@ -24,16 +24,20 @@ import type {
   NexusAccessor,
   QueryTasksResult,
   Session,
+  SessionCountFilter,
   SessionLoadFilter,
   Task,
   TaskAuditLogQuery,
   TaskAuditLogRow,
   TaskClaim,
+  TaskClaimGeneration,
   TaskClaimRequest,
   TaskFieldUpdates,
   TaskInsertIdentity,
   TaskQueryFilters,
   TaskRowIdentity,
+  TaskStatus,
+  TaskText,
   TaskWriteGuard,
   TelemetryAccessor,
   TransactionAccessor,
@@ -193,6 +197,10 @@ export class UmbrellaDataAccessor implements DataAccessor {
     return (await this.tasks()).loadSessions(filter);
   }
 
+  async countSessions(filter?: SessionCountFilter): Promise<number> {
+    return (await this.tasks()).countSessions(filter);
+  }
+
   async saveSessions(sessions: Session[]): Promise<void> {
     return (await this.tasks()).saveSessions(sessions);
   }
@@ -255,6 +263,20 @@ export class UmbrellaDataAccessor implements DataAccessor {
 
   async loadSingleTask(taskId: string): Promise<Task | null> {
     return (await this.tasks()).loadSingleTask(taskId);
+  }
+
+  async findTaskByIdempotencyKey(key: string): Promise<Task | null> {
+    return (await (await this.tasks()).findTaskByIdempotencyKey?.(key)) ?? null;
+  }
+
+  async loadTaskStatus(taskId: string): Promise<TaskStatus | null> {
+    const tasks = await this.tasks();
+    if (tasks.loadTaskStatus) return tasks.loadTaskStatus(taskId);
+    return (await tasks.loadSingleTask(taskId))?.status ?? null;
+  }
+
+  async loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>> {
+    return (await this.tasks()).loadTaskText(taskIds);
   }
 
   async addRelation(
@@ -412,7 +434,7 @@ export class UmbrellaDataAccessor implements DataAccessor {
 
   async unclaimTask(
     taskId: string,
-    release: { sessionId: string | null; force?: boolean },
+    release: { sessionId: string | null; force?: boolean; expect?: TaskClaimGeneration },
   ): Promise<boolean> {
     return (await this.tasks()).unclaimTask(taskId, release);
   }

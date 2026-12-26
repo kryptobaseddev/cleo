@@ -26,13 +26,18 @@
 
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { LedgerOp, type LedgerWireValue } from '@cleocode/contracts/ledger';
+import type * as Ledger from '@cleocode/contracts/ledger';
+import type { LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
 import type { LAFSError } from '@cleocode/lafs';
 import { CleoError } from '../../errors.js';
+import { lazyModule } from '../../lib/load-esm-sync.js';
 import { getDualScopeNativeDb, openDualScopeDb } from '../dual-scope-db.js';
 import type { LocalDescendants } from './apply/write-api.js';
 import { type RowMetaFull, readRowMetaFull, restoreRowMeta } from './row-meta.js';
 import { hasTable } from './schema.js';
+
+/** The ledger schemas, loaded (with zod) on first validation. */
+const ledger = lazyModule<typeof Ledger>('@cleocode/contracts/ledger');
 
 /** What a rewound insert kept that the stream cannot bring back (R7-2). */
 export interface KeptRow {
@@ -381,7 +386,7 @@ export function findHeldInsert(
     body: string;
   }>;
   for (const r of rows) {
-    const op = LedgerOp.parse(JSON.parse(r.body));
+    const op = ledger().LedgerOp.parse(JSON.parse(r.body));
     if (op.a?.[column] !== value) continue;
     const values: Record<string, LedgerWireValue> = {};
     for (const [k, v] of Object.entries(op.a ?? {})) {

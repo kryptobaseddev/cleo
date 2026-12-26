@@ -55,7 +55,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
@@ -103,10 +102,15 @@ import { extract as tarExtract } from 'tar';
 import { z } from 'zod';
 import { discoveryEnv } from '../git/work-tree.js';
 import { currentDeviceId } from '../nexus/path-map.js';
-import { getCleoHome, resolveOrCwd } from '../paths.js';
-import { withLock } from '../store/lock.js';
+import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
+import { acquireLock, withLock } from '../store/lock.js';
 import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
-import { extractPortableBundle, importPortableBundle } from '../store/portable-bundle-import.js';
+import {
+  extractPortableBundle,
+  importPortableBundle,
+  preparePortablePlacement,
+  replacePortableFile as replaceFile,
+} from '../store/portable-bundle-import.js';
 import {
   integrityCheck,
   PROJECT_SECTION_RULES,
@@ -117,6 +121,12 @@ import {
 import { writeRestoreMarker } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
 import { FIRST_OPEN_LOCK_SUFFIX } from '../store/sqlite.js';
+import { setCaptureEnabled } from '../store/sync/capture.js';
+import {
+  clearSyncDisabled,
+  isSyncDisabledByOperator,
+  reenableSyncFlags,
+} from '../store/sync/disable.js';
 import { isSyncFlagOn, setSyncFlag, UNRELEASED_FLAGS } from '../store/sync/flags.js';
 import {
   completeGenesis,
@@ -144,6 +154,7 @@ import {
   type ReconcileCopyReport,
   reconcileCopy,
 } from '../store/sync/reconcile-copy.js';
+import { syncEnablePushCommand } from '../store/sync/repair.js';
 import { migrationJournalHash, replayPinOf } from '../store/sync/replay-pin.js';
 import {
   activeReplica,
@@ -265,6 +276,11 @@ export const VAULT_GLOBAL_EXCLUSIONS = {
     'decide/spend.json':
       "this machine's decision spend ledger (in-flight reservations); never in a vault snapshot",
     'decide/budget.json': "this machine's decision request token bucket; never in a vault snapshot",
+    // A pre-consolidation copy of a legacy store (`cleo-pre-cleo.db.bak`): its
+    // old schema holds credentials the redaction list does not name, and the
+    // live store already carries its data (T15088).
+    '*.db.bak':
+      'legacy store backup left by a migration (machine-local); never in a vault snapshot',
   },
 } as const;
 
@@ -1287,8 +1303,9 @@ function sectionScan(t: VaultTarget): {
   };
 }
 
+/** A registered scratch dir (T15068); callers remove it, and a sweep drops the stale record. */
 function tempDir(prefix: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return allocateScratch({ owner: 'cloud/nexus-vault', purpose: prefix });
 }
 
 /** `cleo cloud push`. */
@@ -1398,7 +1415,7 @@ async function appendCheckpoint(a: {
     }
     try {
       cp = await journal.pushCheckpoint({
-        bundle: fs.readFileSync(bundlePath),
+        bundlePath,
         manifest,
         cursor,
         parentCheckpointId: parent?.checkpointId ?? null,
@@ -1511,17 +1528,16 @@ async function parentLocalRows(
   signers: TrustedSigners,
   t: VaultTarget,
 ): Promise<Record<string, number>> {
-  const restored = await journal.restoreCheckpoint(parent.checkpointId, signers);
   const work = tempDir('cleo-vault-parent-');
   try {
     const bundlePath = path.join(work, 'parent.cleobundle.tar.gz');
-    fs.writeFileSync(bundlePath, restored.bundle);
+    await journal.restoreCheckpointTo(parent.checkpointId, signers, bundlePath);
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
     return (await snapshotManifest(extractDir, manifest, t)).localRows;
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -1635,7 +1651,7 @@ async function pushJournalCheckpoint(
   warnings: CloudWarning[],
 ): Promise<CloudPushResult> {
   for (let attempt = 0; ; attempt++) {
-    const synced0 = await syncOneStream({ conn, key }, opts, scope);
+    const synced0 = await syncOneStream({ conn, key }, opts, scope, 'checkpoint');
     if (synced0.status !== 'synced') {
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
@@ -1862,7 +1878,7 @@ async function pushJournalCheckpoint(
         let cp: Checkpoint;
         try {
           cp = await journal.pushCheckpoint({
-            bundle: fs.readFileSync(bundlePath),
+            bundlePath,
             manifest: {
               schemaVersion: SYNC_SCHEMA_VERSION,
               tables,
@@ -1929,7 +1945,7 @@ async function pushJournalCheckpoint(
         throw err;
       }
     } finally {
-      fs.rmSync(work, { recursive: true, force: true });
+      releaseScratch(work);
     }
   }
 }
@@ -1960,7 +1976,8 @@ async function pushNexusVaultImpl(
   // With sync.push on (and released), the snapshot checkpoints the journal (T12999); off, it stays refused.
   const pushReleased = !UNRELEASED_FLAGS.has('sync.push') || opts.allowUnreleased === true;
   if (cut !== undefined && pushReleased && (await journalPushOn(t))) {
-    return pushJournalCheckpoint(conn, key, opts, scope, warnings);
+    // The checkpoint syncs the stream first: one sync per machine (T15192).
+    return withCloudSyncLock(() => pushJournalCheckpoint(conn, key, opts, scope, warnings));
   }
   if (cut !== undefined) {
     throw streamUpgradedError(
@@ -2130,19 +2147,8 @@ async function pushNexusVaultImpl(
       throw err;
     }
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
-}
-
-/**
- * Replace `dest` atomically (tmp file, then rename): a crash leaves the old
- * file or the new one, never a truncated one.
- */
-function replaceFile(dest: string, from: { text: string } | { copyFrom: string }): void {
-  const tmp = `${dest}.${process.pid}.tmp`;
-  if ('text' in from) fs.writeFileSync(tmp, from.text);
-  else fs.copyFileSync(from.copyFrom, tmp);
-  fs.renameSync(tmp, dest);
 }
 
 /** Where a cut's genesis bundle waits until its checkpoint is stored: beside the store, per stream. */
@@ -2173,10 +2179,23 @@ const GenesisSaved = z.object({
   checkpointIds: z.array(z.string()).default([]),
 });
 
+/** Warning code: login or cloud restore left a store the operator disabled off (T14911). */
+export const W_SYNC_DISABLED_KEPT = 'W_SYNC_DISABLED_KEPT';
+
+const SYNC_DISABLED_KEPT_MESSAGE =
+  'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on';
+
+/** The warnings an automatic enable reports back to its caller's envelope (T14911). */
+export function keptOffWarnings(r: { warnings?: readonly CloudWarning[] }): CloudWarning[] {
+  return (r.warnings ?? []).filter((w) => w.code === W_SYNC_DISABLED_KEPT);
+}
+
 async function enableSyncPushImpl(
   opts: NexusVaultCommandOptions & {
     /** Enable the unreleased `sync.push` (tests and staging only). Never set from user input. */
     allowUnreleased?: boolean;
+    /** Automatic callers (login, cloud restore): do not turn back on a store the operator disabled. */
+    keepDisabled?: boolean;
   } = {},
 ): Promise<CloudSyncPushEnableResult> {
   if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) {
@@ -2204,6 +2223,26 @@ async function enableSyncPushImpl(
       ? await openDualScopeDbAtPath('global', t.dbPath)
       : await openDualScopeDbAtPath('project', t.dbPath),
   );
+  // T14911: a store the operator turned off with `cleo sync disable` stays off for the automatic
+  // callers (login, cloud restore), whatever its cut state; only an explicit enable turns it back on.
+  if (opts.keepDisabled === true && isSyncDisabledByOperator(db)) {
+    warnings.push({ code: W_SYNC_DISABLED_KEPT, message: SYNC_DISABLED_KEPT_MESSAGE });
+    return {
+      apiUrl: conn.apiUrl,
+      scope: t.scope,
+      streamId: t.streamId,
+      status: 'kept-off',
+      cut: genesisCutOf(db, t.streamId) ?? 0,
+      sealed: 0,
+      folded: 0,
+      baselined: {},
+      snapshot: null,
+      deltaSegmentSeq: null,
+      replicaSeqFloor: null,
+      warnings,
+    };
+  }
+  if (opts.keepDisabled !== true) clearSyncDisabled(db);
   // The cut seals as the store's bound replica; the stream knows it by the link's.
   const bound = activeReplica(db, tableScopeOf(t))?.replicaId ?? null;
   if (bound !== replicaId) {
@@ -2222,6 +2261,14 @@ async function enableSyncPushImpl(
   const resuming = pendingCut && fs.existsSync(saved.bundle) && fs.existsSync(saved.meta);
   const base = { apiUrl: conn.apiUrl, scope: t.scope, streamId: t.streamId };
   if (cutBefore !== undefined && !pendingCut) {
+    // T14905: a store taken off with `cleo sync disable` is turned back on here (seal, push, pull).
+    const reenabled = reenableSyncFlags(db).changed;
+    if (reenabled.length > 0) {
+      warnings.push({
+        code: 'W_SYNC_REENABLED',
+        message: 'turned sync back on: ' + reenabled.join(', '),
+      });
+    }
     return {
       ...base,
       status: 'already',
@@ -2278,6 +2325,7 @@ async function enableSyncPushImpl(
       });
       fs.rmSync(saved.bundle, { force: true });
       fs.rmSync(saved.meta, { force: true });
+      setSyncFlag(db, 'sync.pull', true);
       warnings.push(...conn.state.drainWarnings());
       return {
         ...base,
@@ -2316,7 +2364,7 @@ async function enableSyncPushImpl(
           throw vaultError(
             'E_NEXUS_SYNC_REFUSED',
             new MergeKeyCollisionError(collisions).message,
-            "nothing was joined or changed; give this store's row a key the stream does not hold, then run `cleo sync enable push` again",
+            `nothing was joined or changed; give this store's row a key the stream does not hold, then run \`${syncEnablePushCommand(tableScopeOf(t))}\` again`,
           );
         }
         // The merge decides field by field which side's value stays: keep the
@@ -2411,7 +2459,7 @@ async function enableSyncPushImpl(
       throw vaultError(
         'E_NEXUS_SYNC_STREAM_JOURNALED',
         `${t.streamId} already carries the change journal: its head snapshot ${parent.checkpointId} is a journal checkpoint this store has not restored`,
-        'nothing was cut; restore the journal checkpoint (`cleo cloud restore`), then join the stream with `cleo sync enable push`',
+        `nothing was cut; restore the journal checkpoint (\`cleo cloud restore${tableScopeOf(t) === 'global' ? ' --scope global' : ''}\`), then join the stream with \`${syncEnablePushCommand(tableScopeOf(t))}\``,
       );
     }
     // Unchanged since the restore: the rows match the checkpoint's manifest
@@ -2430,7 +2478,7 @@ async function enableSyncPushImpl(
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
         `this store changed since it restored ${parent.checkpointId} (${changed.slice(0, 8).join(', ')}); joining would lose those changes`,
-        'nothing was joined; restore the journal checkpoint again (`cleo cloud restore --force`, a safety backup is taken first), then `cleo sync enable push`',
+        `nothing was joined; restore the journal checkpoint again (\`cleo cloud restore --force${tableScopeOf(t) === 'global' ? ' --scope global' : ''}\`, a safety backup is taken first), then \`${syncEnablePushCommand(tableScopeOf(t))}\``,
       );
     }
     const joined = joinStream(db, {
@@ -2466,6 +2514,9 @@ async function enableSyncPushImpl(
   const git = gitTracking(t);
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
 
+  // T13549: a released push turns on the capture and sealing its cut needs.
+  if (!isSyncFlagOn(db, 'sync.capture')) setCaptureEnabled(db, tableScopeOf(t), true);
+  if (!isSyncFlagOn(db, 'sync.seal')) setSyncFlag(db, 'sync.seal', true);
   await acquireLease(conn, t, false, 'cleo sync enable push');
   try {
     let cut = cutBefore ?? 0;
@@ -2548,7 +2599,7 @@ async function enableSyncPushImpl(
         }
         throw err;
       } finally {
-        fs.rmSync(work, { recursive: true, force: true });
+        releaseScratch(work);
       }
     }
 
@@ -2617,6 +2668,8 @@ async function enableSyncPushImpl(
     fs.rmSync(saved.bundle, { force: true });
     fs.rmSync(saved.meta, { force: true });
     await releaseLeaseQuietly(conn, t);
+    // Pull rides with push (T13549): a store that pushes also receives.
+    setSyncFlag(db, 'sync.pull', true);
     warnings.push(...conn.state.drainWarnings());
     return {
       ...base,
@@ -2788,11 +2841,10 @@ async function withMergedScratch<T>(
       'nothing was pushed or pulled; restore the stream (`cleo cloud restore`) instead',
     );
   }
-  const restored = await journal.restoreCheckpoint(latest.checkpointId, key.signers);
   const work = tempDir('cleo-reconcile-');
   try {
     const bundlePath = path.join(work, 'checkpoint.cleobundle.tar.gz');
-    fs.writeFileSync(bundlePath, restored.bundle);
+    await journal.restoreCheckpointTo(latest.checkpointId, key.signers, bundlePath);
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
@@ -2810,9 +2862,8 @@ async function withMergedScratch<T>(
     if (cutCheckpoint === undefined || cutCheckpoint.checkpointId === latest.checkpointId) {
       fs.copyFileSync(path.join(extractDir, entry.bundlePath), baselinePath);
     } else {
-      const cutRestored = await journal.restoreCheckpoint(cutCheckpoint.checkpointId, key.signers);
       const cutBundle = path.join(work, 'cut.cleobundle.tar.gz');
-      fs.writeFileSync(cutBundle, cutRestored.bundle);
+      await journal.restoreCheckpointTo(cutCheckpoint.checkpointId, key.signers, cutBundle);
       const cutStaging = path.join(work, 'cut-staging');
       fs.mkdirSync(cutStaging);
       const cut = await extractPortableBundle(cutBundle, cutStaging);
@@ -2903,7 +2954,7 @@ async function withMergedScratch<T>(
       baselineHandle.close();
     }
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -3207,6 +3258,8 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     rebind: { dbPath: t.dbPath, mode: 'live' },
     // T13366: a retire counts only once the server confirms it.
     ...(serverRetirements !== undefined ? { serverRetirements } : {}),
+    // T15192: a bounded apply; the rest stays staged for the next sync.
+    apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
   });
   // Its server half at once, so this run's next push announces the retire.
   if (report.rebind !== null) await completeOwedRebinds(conn, t, db);
@@ -3318,6 +3371,7 @@ async function syncOneStream(
   shared: { readonly conn: NexusVaultConnection; readonly key: NexusAccountKey },
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean },
   scope: CloudVaultScope,
+  mode: 'sync' | 'checkpoint' = 'sync',
 ): Promise<CloudSyncStreamResult> {
   let session: StreamSession;
   try {
@@ -3377,6 +3431,10 @@ async function syncOneStream(
   const legs = classifySyncLegs(push, pull);
   const { skipped, refused } = legs;
   const apply = pull.apply;
+  // The checkpoint covers the pull cursor. Deferred transactions would be missing from it.
+  if (mode === 'checkpoint' && apply?.deferred) {
+    refused.push(`${apply.deferred} staged transactions still await apply`);
+  }
   return syncStreamResult(scope, {
     streamId,
     status: legs.disabled
@@ -3396,7 +3454,11 @@ async function syncOneStream(
     staged: pull.staged,
     redelivered: pull.redelivered,
     applied: apply?.applied ?? 0,
-    held: (apply?.pending ?? 0) + (apply?.heldSkew ?? 0) + (apply?.refusedSchema ?? 0),
+    held:
+      (apply?.pending ?? 0) +
+      (apply?.heldSkew ?? 0) +
+      (apply?.refusedSchema ?? 0) +
+      (apply?.deferred ?? 0),
     conflicts: apply?.conflict ?? 0,
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
@@ -3576,7 +3638,7 @@ async function safetyInventory(
     for (const d of section?.databases ?? []) out.set(d.relPath, null);
     return out;
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    releaseScratch(dir);
   }
 }
 
@@ -3734,11 +3796,14 @@ async function pullVaultOnlyEntries(a: {
               read.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash,
           )
       : [];
-  const restored = await journal.restoreCheckpoint(target.checkpointId, key.signers);
   const work = tempDir('cleo-vault-pull-');
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
-    fs.writeFileSync(bundlePath, restored.bundle);
+    const restored = await journal.restoreCheckpointTo(
+      target.checkpointId,
+      key.signers,
+      bundlePath,
+    );
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
@@ -3773,10 +3838,13 @@ async function pullVaultOnlyEntries(a: {
         'run `cleo cloud push --force` to keep them (a labelled fork), or `cleo cloud pull --force` to take the cloud copy (a safety backup is taken first)',
       );
     }
+    const original = t.scope === 'global' ? manifest.global?.home : manifest.projects[0];
+    if (!original)
+      throw vaultError('E_NEXUS_VAULT_VERIFY_FAILED', 'Missing verified snapshot section');
+    const { sectionRoot, primaryRel } = sectionScan(t);
+    const { section } = preparePortablePlacement(original, sectionRoot, t.scope === 'global');
     await assertStoreQuiescent(t);
     const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
-    const section = t.scope === 'global' ? manifest.global?.home : manifest.projects[0];
-    const { sectionRoot, primaryRel } = sectionScan(t);
     const globalConfig = t.scope === 'global' ? path.join(t.storeRoot, 'config.json') : null;
     const ownConfigKeys =
       globalConfig !== null && fs.existsSync(globalConfig)
@@ -3799,8 +3867,9 @@ async function pullVaultOnlyEntries(a: {
       if (d.relPath === primaryRel || !placeable(d.relPath, false)) continue;
       const dst = path.join(sectionRoot, d.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
-      for (const suffix of ['-wal', '-shm']) fs.rmSync(`${dst}${suffix}`, { force: true });
-      replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) });
+      replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) }, () => {
+        for (const suffix of ['-wal', '-shm']) fs.rmSync(`${dst}${suffix}`, { force: true });
+      });
     }
     if (globalConfig !== null && fs.existsSync(globalConfig)) {
       keepGlobalConfigLocalKeys(globalConfig, ownConfigKeys);
@@ -3825,7 +3894,7 @@ async function pullVaultOnlyEntries(a: {
       warnings: [...warnings, ...conn.state.drainWarnings()],
     };
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -3991,14 +4060,12 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
   // Local files this store never synced (no synced snapshot to judge them by)
   // are kept as they are without --force: never overwritten, never removed (T13020).
   const keepUnsynced = hasLocal && !force && !last;
-  const restored = await journal.restoreCheckpoint(target, key.signers, {
-    minCoversSeq: opts.checkpointId ? 0 : (synced?.lastCoversSeq ?? 0),
-  });
-
   const work = tempDir('cleo-vault-restore-');
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
-    fs.writeFileSync(bundlePath, restored.bundle);
+    const restored = await journal.restoreCheckpointTo(target, key.signers, bundlePath, {
+      minCoversSeq: opts.checkpointId ? 0 : (synced?.lastCoversSeq ?? 0),
+    });
     if (hasLocal) await assertStoreQuiescent(t);
     let safetyBackup: string | null = null;
     let safety: ReadonlyMap<string, string | null> = new Map();
@@ -4244,7 +4311,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
       warnings,
     };
   } finally {
-    fs.rmSync(work, { recursive: true, force: true });
+    releaseScratch(work);
   }
 }
 
@@ -4363,7 +4430,7 @@ async function deepVerify(
   for (const cp of picked.values()) {
     let problem: string | null = null;
     try {
-      await journal.restoreCheckpoint(cp.checkpointId, signers);
+      await journal.restoreCheckpointTo(cp.checkpointId, signers, null);
     } catch (err) {
       // A snapshot the server listed whose checkpoint or bundle then answers
       // 404 is unreadable: a finding about the cloud copy, not a transport
@@ -4696,7 +4763,7 @@ export function pushNexusVault(
  *   `E_NEXUS_VAULT_NOT_LINKED`, or a mapped API error.
  */
 export function enableSyncPush(
-  opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
+  opts: NexusVaultCommandOptions & { allowUnreleased?: boolean; keepDisabled?: boolean } = {},
 ): Promise<CloudSyncPushEnableResult> {
   return mapped(() => enableSyncPushImpl(opts));
 }
@@ -4751,12 +4818,65 @@ export function pullSyncStream(opts: NexusVaultCommandOptions = {}): Promise<Pul
 export function cloudSync(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
 ): Promise<CloudSyncResult> {
-  return mapped(() => cloudSyncImpl(opts));
+  return mapped(() => withCloudSyncLock(() => cloudSyncImpl(opts)));
+}
+
+/** How long one stream's apply may run in a `cloud sync` before the rest waits for the next (T15192). */
+export const CLOUD_SYNC_APPLY_BUDGET_MS = 30_000;
+
+/** A sync whose holder stopped refreshing its lock this long ago is gone (a sync blocks for seconds at most). */
+const CLOUD_SYNC_LOCK_STALE_MS = 5 * 60_000;
+
+/**
+ * Run `fn` under this machine's single-flight lock for syncing the change
+ * journal (T15192): a manual `cloud sync`, a journal `cloud push`, the command
+ * piggyback, session end and the sentient tick never run two syncs at once,
+ * each one competing with CLI writers for the store.
+ *
+ * @param fn - The sync.
+ * @returns What `fn` returns.
+ * @throws {NexusAccountError} `E_NEXUS_VAULT_STORE_BUSY` while another sync holds the lock;
+ *   any other failure to take it is thrown as it is.
+ */
+async function withCloudSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+  const release = await acquireCloudSyncLock();
+  try {
+    return await fn();
+  } finally {
+    await release().catch(() => undefined);
+  }
+}
+
+async function acquireCloudSyncLock(): Promise<() => Promise<void>> {
+  const lockFile = path.join(getCleoHome(), 'cloud-sync.lock');
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  // The lock needs its target to exist; appending nothing creates it.
+  fs.writeFileSync(lockFile, '', { flag: 'a' });
+  try {
+    return await acquireLock(lockFile, {
+      retries: 0,
+      stale: CLOUD_SYNC_LOCK_STALE_MS,
+      // A lock lost mid-sync (its refresh starved past `stale`) only loses
+      // single-flight; never crash the sync over it.
+      onCompromised: () => undefined,
+    });
+  } catch (err) {
+    // Only a lock another process holds is busy; an unwritable CLEO home is not.
+    const cause = err instanceof Error ? err.cause : undefined;
+    if (!(cause instanceof Error && 'code' in cause && cause.code === 'ELOCKED')) throw err;
+    // @sync-invariant none:local-only a refusal before any read or write: another sync holds the machine's sync lock
+    throw vaultError(
+      'E_NEXUS_VAULT_STORE_BUSY',
+      'another cloud sync is already running on this machine',
+      'wait for it to finish, then run `cleo cloud sync` again',
+    );
+  }
 }
 
 /**
  * `cleo cloud pull` / `cleo cloud restore`: verify and activate a snapshot.
- * A restore then turns sync on for the store and the home stream (T13718).
+ * A restore then turns sync on for the store it restored (T13718), never the
+ * other scope, and leaves a store disabled with `cleo sync disable` off (T14911).
  *
  * @param opts - Mode, snapshot, project and target overrides;
  *   `allowUnreleased` for tests and staging only.
@@ -4778,9 +4898,10 @@ export async function restoreNexusVault(
 
 /**
  * After a restore places a store on this device (`cleo cloud restore`, or the
- * login first run's restore), turn sync on for it and for the account's home
- * stream, the way login does once a project is linked, so a device that joins
- * by restore is syncing with no enable step (T13718). Inert while `sync.push`
+ * login first run's restore), turn sync on for that store only, so a device that
+ * joins by restore is syncing with no enable step (T13718); the other scope's sync
+ * state is not this restore's to change, and a store the operator disabled with
+ * `cleo sync disable` stays off with `W_SYNC_DISABLED_KEPT` (T14911). Inert while `sync.push`
  * is unreleased; skipped under a test runner or CI and by the opt-outs
  * `CLEO_DISABLE_AUTO_SYNC=1` or `cloud.autoSync: false`. A failure warns
  * `W_NEXUS_FIRST_RUN_SYNC`; the restore stands.
@@ -4800,12 +4921,16 @@ async function turnSyncOnAfterJoin(
   } catch {
     // An unreadable config is not an opt-out.
   }
-  const scopes: CloudVaultScope[] =
-    restored.scope === 'project' ? ['project', 'global'] : ['global'];
+  // Only the scope that was restored: the other store's sync state is not this restore's to change.
+  const scopes: CloudVaultScope[] = [restored.scope];
   const warnings: CloudWarning[] = [];
   for (const scope of scopes) {
     try {
-      await enableSyncPush({ ...opts, projectRoot, scope });
+      warnings.push(
+        ...keptOffWarnings(
+          await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true }),
+        ),
+      );
     } catch (err) {
       warnings.push({
         code: 'W_NEXUS_FIRST_RUN_SYNC',

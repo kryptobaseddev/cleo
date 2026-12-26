@@ -171,6 +171,22 @@ export interface TaskIdRemapResult {
   readonly undecided: SupersededStoreConflict | null;
   /** Path of the renumbered copy, or `null` when no copy was needed. */
   readonly remappedPath: string | null;
+  /**
+   * With `recoverNew: false` (T15013): legacy ids a different live task holds
+   * that no earlier run recovered. Left under their own id for the caller to
+   * list as conflicts, never renumbered.
+   */
+  readonly conflicting?: readonly string[];
+}
+
+/** Options of {@link remapCollidingTaskIds}. */
+export interface RemapCollidingOptions {
+  /**
+   * Whether a collision no earlier run recovered gets a fresh id (the
+   * default). `false` renumbers only earlier recoveries and returns the rest
+   * as {@link TaskIdRemapResult.conflicting} (T15013).
+   */
+  readonly recoverNew?: boolean;
 }
 
 /**
@@ -181,6 +197,7 @@ export interface TaskIdRemapResult {
  * @param sources - The project's legacy sources.
  * @param scratch - Directory the renumbered copy is written to.
  * @param cleoDir - The project's resolved `.cleo`, where earlier receipts live.
+ * @param options - `recoverNew: false` leaves new collisions unrenumbered.
  * @returns The sources (unchanged when nothing needs renumbering), the
  *   remaps, and any collision the run cannot decide.
  * @example
@@ -194,6 +211,7 @@ export function remapCollidingTaskIds(
   sources: readonly LegacyDbDescriptor[],
   scratch: string,
   cleoDir: string,
+  options: RemapCollidingOptions = {},
 ): TaskIdRemapResult {
   const unchanged = { sources: [...sources], remaps: [], undecided: null, remappedPath: null };
   const tasksSource = sources.find((s) => s.name === 'tasks');
@@ -211,8 +229,11 @@ export function remapCollidingTaskIds(
           reason: 'id-collision-undecided',
           ids: undecidedIds,
         };
-  const decided = collisions.filter((c) => c.decision === 'collision');
-  if (decided.length === 0) return { ...unchanged, undecided };
+  const collided = collisions.filter((c) => c.decision === 'collision');
+  const recoverNew = options.recoverNew !== false;
+  const decided = collided.filter((c) => recoverNew || c.recoveredAs !== null);
+  const conflicting = collided.filter((c) => !decided.includes(c)).map((c) => c.legacyId);
+  if (decided.length === 0) return { ...unchanged, undecided, conflicting };
 
   const remappedPath = `${scratch}/tasks.remapped.db`;
   const legacy = openCleoDbSnapshot(tasksSource.path, { readOnly: true });
@@ -289,6 +310,7 @@ export function remapCollidingTaskIds(
     remaps,
     undecided,
     remappedPath,
+    conflicting,
   };
 }
 

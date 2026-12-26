@@ -17,7 +17,7 @@ import { countUnmergedCommits, getGitRoot, gitSilent, gitSync } from './git.js';
 import {
   computeProjectHash,
   resolveTaskWorktreePath,
-  resolveWorktreeRootForHash,
+  resolveWorktreeRootsForHash,
 } from './paths.js';
 import { appendWorktreeAuditLog, removeWorktreeFromSentinelIndex } from './worktree-audit.js';
 import { disposeWorktree } from './worktree-dispose.js';
@@ -93,8 +93,9 @@ function resolveDestroyTarget(projectRoot: string, options: DestroyWorktreeOptio
         error: `${entry.path} is the main checkout, not a linked worktree; it is never destroyed.`,
       };
     }
-    const root = resolveWorktreeRootForHash(computeProjectHash(projectRoot));
-    if (!isUnder(root, entry.path)) {
+    const roots = resolveWorktreeRootsForHash(computeProjectHash(projectRoot));
+    const root = roots.join(' or ');
+    if (!roots.some((r) => isUnder(r, entry.path))) {
       return {
         error: `${entry.path} is not under this project's worktree root ${root}; destroy --path disposes only canonical worktrees.`,
       };

@@ -7,14 +7,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const adoptWorktreeMock = vi.hoisted(() => vi.fn());
 const recoverPartialWorktreeMock = vi.hoisted(() => vi.fn());
 
-vi.mock('@cleocode/core/internal', () => ({
-  adoptWorktree: adoptWorktreeMock,
+// T15074: the domain imports per-module subpaths, not the core barrel.
+vi.mock('@cleocode/core/worktree/worktree-adopt', () => ({ adoptWorktree: adoptWorktreeMock }));
+vi.mock('@cleocode/core/logger', () => ({ getLogger: vi.fn(() => ({ error: vi.fn() })) }));
+vi.mock('@cleocode/core/project-scope', () => ({ getProjectRoot: vi.fn(() => '/repo') }));
+vi.mock('@cleocode/core/worktree/force-unlock', () => ({ forceUnlockWorktree: vi.fn() }));
+vi.mock('@cleocode/core/worktree/list', () => ({ listWorktrees: vi.fn() }));
+vi.mock('@cleocode/core/worktree/prune', () => ({ pruneOrphanedWorktreesByStatus: vi.fn() }));
+vi.mock('@cleocode/worktree', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cleocode/worktree')>()),
   destroyWorktree: vi.fn(),
-  forceUnlockWorktree: vi.fn(),
-  getLogger: vi.fn(() => ({ error: vi.fn() })),
-  getProjectRoot: vi.fn(() => '/repo'),
-  listWorktrees: vi.fn(),
-  pruneOrphanedWorktreesByStatus: vi.fn(),
   recoverPartialWorktree: recoverPartialWorktreeMock,
 }));
 

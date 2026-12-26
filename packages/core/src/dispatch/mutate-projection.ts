@@ -175,6 +175,11 @@ export const MUTATE_PROJECTION_PLANS: Readonly<Record<string, MutateProjectionPl
       }
       if (data['duplicate'] === true) envelope['duplicate'] = true;
       if (data['dryRun'] === true) envelope['dryRun'] = true;
+      // T14871 — a retried add says it returned an existing task, and how it matched.
+      for (const field of ['idempotent', 'duplicateOf'] as const) {
+        const match = data[field];
+        if (match && typeof match === 'object') envelope[field] = match;
+      }
       // T089 — surface non-blocking validation warnings (e.g. duplicate-similar)
       // and the T10538 ancestor-reopen notice so `cleo add` callers see them.
       const warnings = data['warnings'];
@@ -302,6 +307,9 @@ export const MUTATE_PROJECTION_PLANS: Readonly<Record<string, MutateProjectionPl
       const envelope = makeEnvelope('updated', id ? [id] : []);
       const changes = data['changes'];
       if (Array.isArray(changes)) envelope['changes'] = changes;
+      // T15639: say whether the saved lead handoff was kept, replaced or retired.
+      const handoff = readString(data, 'handoff');
+      if (handoff) envelope['handoff'] = handoff;
       if (task && typeof task === 'object') {
         const status = (task as Record<string, unknown>)['status'];
         if (typeof status === 'string') envelope['status'] = status;

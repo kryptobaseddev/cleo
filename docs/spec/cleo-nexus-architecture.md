@@ -288,7 +288,9 @@ NEXUS errors use exit codes 70-79 (`packages/contracts/src/exit-codes.ts`):
 | 78 | `NEXUS_GRAPH_ERROR` |
 | 79 | `NEXUS_IMPACT_CRITICAL` |
 
-Code 111, `NEXUS_INDEX_STALE` (`E_NEXUS_INDEX_STALE`), refuses a graph answer when the index trails the checked-out HEAD by more than `nexus.freshness.maxCommitsBehind` commits, or when the queried symbol is missing from an index that is stale for this checkout. `error.fix` names the reindex command. `--allow-stale` (or `CLEO_NEXUS_ALLOW_STALE=1`) accepts the stale answer.
+When the index trails the checked-out HEAD by more than `nexus.freshness.maxCommitsBehind` commits, or the queried symbol is missing from an index that is stale for this checkout, `nexus impact` and `nexus context` no longer leave the retry to the caller (T14868). They refresh the index inline when the refresh is bounded, even when no cost was recorded. Otherwise they answer from the stale index with exit 0, a `W_NEXUS_INDEX_STALE` warning, the staleness facts in `freshness.staleAnswer`, and one detached single-flight background refresh (`cleo nexus auto-reindex`), so the next query is fresh. A target still missing after that attempt is a retryable not-found that names the stale index.
+
+Code 111, `NEXUS_INDEX_STALE` (`E_NEXUS_INDEX_STALE`), is returned only with `--require-fresh`, which keeps the old refusal. `error.fix` names the reindex command, or dropping `--require-fresh`. `--allow-stale` (or `CLEO_NEXUS_ALLOW_STALE=1`) accepts the stale answer; `--require-fresh` overrides it.
 
 ### 11.2 Orphans
 

@@ -302,17 +302,17 @@ describe('the agent-session budget is a lease count; only critical memory vetoes
       throw new Error('expected memory deferral');
     expect(taken.deferral.reason).toContain('99.0%) is at or above 90%');
     expect(taken.deferral.reason).toContain(criterion);
-    expect(taken.deferral.reason).toContain('ample headroom threshold 12.0 GiB');
+    expect(taken.deferral.reason).toContain('ample headroom threshold 6.0 GiB');
     expect(externalPressureFix(taken.externalPressure)).toContain(criterion);
     expect(liveAgentLeases()).toEqual([]);
   });
 
   it.each([
-    { reclaimableBytes: 12 * GIB, availableBytes: 64 * MB, admitted: true },
-    { reclaimableBytes: 12 * GIB - 1, availableBytes: 64 * MB, admitted: false },
-    { reclaimableBytes: null, availableBytes: 12 * GIB, admitted: true },
-    { reclaimableBytes: null, availableBytes: 12 * GIB - 1, admitted: false },
-  ])('normal-kernel swap exemption requires the headroom floor: $reclaimableBytes/$availableBytes', async ({
+    { reclaimableBytes: 6 * GIB, availableBytes: 64 * MB, admitted: true },
+    { reclaimableBytes: 6 * GIB - 1, availableBytes: 64 * MB, admitted: false },
+    { reclaimableBytes: null, availableBytes: 6 * GIB, admitted: true },
+    { reclaimableBytes: null, availableBytes: 6 * GIB - 1, admitted: false },
+  ])('normal-kernel swap exemption requires one spawn of headroom (T15060): $reclaimableBytes/$availableBytes', async ({
     reclaimableBytes,
     availableBytes,
     admitted,
@@ -329,6 +329,55 @@ describe('the agent-session budget is a lease count; only critical memory vetoes
     });
     expect('lease' in taken).toBe(admitted);
     expect(liveAgentLeases()).toHaveLength(admitted ? 1 : 0);
+  });
+
+  // 2026-12-18: macOS shrank the swap file to 14 GB after a 62 GB leak was killed (T15060).
+  const SHRUNK_SWAP: ResourceSample = {
+    ...SAMPLE,
+    memAvailableBytes: 14.5 * GB,
+    darwinMemory: {
+      pressureLevel: 1,
+      availablePercent: 23,
+      compressorBytes: 8 * GB,
+      reclaimableBytes: 14.5 * GB,
+      swapUsedBytes: 12.7 * GB,
+      swapTotalBytes: 14 * GB,
+      totalBytes: 64 * GB,
+    },
+  };
+
+  it('admits a worker on a shrunken, 90% full swap file with 14.5 GB reclaimable at normal kernel pressure (T15060)', async () => {
+    const topMemory = vi.fn(() => []);
+    const taken = await takeAgentSessionLease('T1', home, 60_000, {
+      ...OPTS,
+      sample: SHRUNK_SWAP,
+      topMemory,
+    });
+    expect('lease' in taken && taken.lease?.taskId).toBe('T1');
+    expect(topMemory).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { pressureLevel: 2, criterion: 'with kernel level warning' },
+    { pressureLevel: 4, criterion: 'kernel memory pressure level 4 (critical)' },
+  ])('a live leak at kernel level $pressureLevel still refuses, naming the values and holders (T15060)', async ({
+    pressureLevel,
+    criterion,
+  }) => {
+    if (!SHRUNK_SWAP.darwinMemory) throw new Error('expected darwin signals');
+    const taken = await takeAgentSessionLease('T1', home, 60_000, {
+      ...OPTS,
+      sample: {
+        ...SHRUNK_SWAP,
+        darwinMemory: { ...SHRUNK_SWAP.darwinMemory, pressureLevel, swapUsedBytes: 13.9 * GB },
+      },
+      topMemory: () => [{ pid: 4242, command: 'leaky', footprintBytes: 40 * GIB }],
+    });
+    if (!('deferral' in taken) || !taken.externalPressure)
+      throw new Error('expected memory deferral');
+    expect(taken.deferral.reason).toContain(criterion);
+    expect(taken.deferral.reason).toContain('leaky pid 4242 40.0 GiB');
+    expect(liveAgentLeases()).toEqual([]);
   });
 
   it.each([

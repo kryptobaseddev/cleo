@@ -33,11 +33,13 @@ import {
   mkdirSync,
   mkdtempSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { afterAll, afterEach, beforeEach, expect } from 'vitest';
+import { sanitizeInheritedCleoEnv } from './vitest.env-sanitize.ts';
 
 // Test forks must not inherit a live coordinator; offline fixtures opt in after setup.
 for (const key of ['ORCA_TERMINAL_HANDLE', 'ORCA_WORKTREE_ID', 'ORCA_WORKSPACE_ID', 'ORCA_RUNTIME_SOURCE_ID', 'ORCA_APP_VERSION']) {
@@ -80,6 +82,18 @@ function platformCleoDataDir(home: string): string {
     return join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'cleo', 'Data');
   }
   return join(process.env.XDG_DATA_HOME || join(home, '.local', 'share'), 'cleo');
+}
+
+/**
+ * The platform config dir for `cleo`, matching `env-paths` without importing
+ * it before HOME is sandboxed (T15338).
+ */
+function platformCleoConfigDir(home: string): string {
+  if (process.platform === 'darwin') return join(home, 'Library', 'Preferences', 'cleo');
+  if (process.platform === 'win32') {
+    return join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'cleo', 'Config');
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'cleo');
 }
 
 /**
@@ -149,21 +163,29 @@ function realHarnessRoots(home: string): string[] {
 if (!process.env[PROTECTED_ROOTS_ENV]) {
   const home = homedir();
   const inheritedCleoHome = process.env.CLEO_HOME?.trim();
+  const inheritedCleoConfigHome = process.env.CLEO_CONFIG_HOME?.trim();
   const roots = new Set<string>([
     // The platform default data dir...
     platformCleoDataDir(home),
+    // ...the platform default config dir (T15338)...
+    platformCleoConfigDir(home),
     // ...the `~/.cleo` convenience alias that links to it...
     join(home, '.cleo'),
     // ...the real harness skill and config dirs...
     ...realHarnessRoots(home),
   ]);
-  // ...and a data dir the parent shell selected with CLEO_HOME.
+  // ...and data/config dirs the parent shell selected with CLEO_HOME / CLEO_CONFIG_HOME.
   // Same expansion as @cleocode/paths `resolveHomeOverride`.
   if (inheritedCleoHome) roots.add(expandHome(inheritedCleoHome, home));
+  if (inheritedCleoConfigHome) roots.add(expandHome(inheritedCleoConfigHome, home));
   process.env[PROTECTED_ROOTS_ENV] = [...roots].map((r) => resolve(r)).join(delimiter);
 }
 // Captured above; with them gone, harness homes resolve under the sandbox HOME.
 for (const name of HARNESS_HOME_ENV) delete process.env[name];
+// T14856: drop every other inherited CLEO_* variable (a shell's CLEO_AGENT_ID or
+// CLEO_SESSION_ID bound every test to a live session and hid CI failures).
+// Harness controls (CLEO_TEST_*, CLEO_BIN, ...) stay; tests set what they need.
+sanitizeInheritedCleoEnv(process.env);
 
 // Capture the caller's selected filesystem before sanitizing inherited aliases.
 // Only choose a physical system-temp base, never the arbitrary inherited
@@ -207,6 +229,22 @@ const sandboxParent = (() => {
   return platformTemp;
 })();
 const sandbox = mkdtempSync(join(sandboxParent, 'cleo-vitest-fork-'));
+/**
+ * Remove this fork's sandbox (T15062: 8,824 were left behind). Vitest stops a
+ * fork with SIGTERM, so `exit` never fires there: the runner removes it in the
+ * last afterAll below, which runs after the file's own hooks, pass or fail. The
+ * `exit` hook covers a plain `node` import with no runner. A fork killed
+ * mid-file still leaks one; `cleo gc temp` prunes those by age
+ * (VITEST_FORK_SANDBOX_PREFIX in packages/core/src/gc/cleanup.ts).
+ */
+function removeSandbox(): void {
+  try {
+    rmSync(sandbox, { recursive: true, force: true });
+  } catch {
+    // Best effort: GC prunes what is left.
+  }
+}
+process.once('exit', removeSandbox);
 const isolatedRoots = {
   HOME: join(sandbox, 'home'),
   USERPROFILE: join(sandbox, 'home'),
@@ -736,7 +774,13 @@ function registerGuardHooks(): void {
     inTestBody = false;
     failOnRealDataWrites();
   });
-  afterAll(failOnRealDataWrites);
+  afterAll(() => {
+    try {
+      failOnRealDataWrites();
+    } finally {
+      removeSandbox();
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -756,6 +800,10 @@ const TERMINAL_KEY_ENV_VARS = [
   'CLAUDE_CODE_SESSION_ID',
   'CODEX_THREAD_ID',
   'GEMINI_SESSION_ID',
+  'CURSOR_CONVERSATION_ID',
+  'KIMI_CODE_SESSION_ID',
+  'OPENCODE_SESSION_ID',
+  'ANTIGRAVITY_CONVERSATION_ID',
   'TMUX_PANE',
   'ZELLIJ_PANE_ID',
   'WEZTERM_PANE',

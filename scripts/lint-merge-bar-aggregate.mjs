@@ -116,6 +116,8 @@ const ADVISORY_WORKFLOWS = {
     'runs after a PR merges and only posts the merge-close receipt (T14101), not a gate',
   '.github/workflows/pr-task-lines.yml':
     'flags a PR body with no or malformed Closes:/Refs: lines (T14143); it must re-run on body edits, which do not re-run CI, and a PR whose lines are wrong closes nothing at merge anyway (T14101), so it flags rather than gates',
+  '.github/workflows/perf-scorecard.yml':
+    'opt-in performance scorecard triggered only by workflow_dispatch or the perf-scorecard PR label (T15341); deliberately excluded from required CI so it never runs on every PR',
 };
 
 /**

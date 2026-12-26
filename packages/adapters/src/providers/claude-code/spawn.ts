@@ -25,15 +25,18 @@ import type {
 } from '@cleocode/contracts';
 import { getErrorMessage } from '@cleocode/contracts';
 import { E_LEAD_NO_OWNER_CHANNEL } from '@cleocode/contracts/operations/orchestrate.js';
+import { canSignalGroup } from '@cleocode/core/resources/safe-signal';
 import { findOnPath } from '@cleocode/paths';
 import { OrcaExecutionError } from '../../orca-execution.js';
 import { buildAgentSpawnArgs } from '../shared/agent-spawn-wrapper.js';
 import { leadDeniedTools } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
+import { createSpawnExecGate, mergeSanitizedChildEnv } from '../shared/signing-env.js';
 import {
   type LeadMcpSetup,
   orcaLeadEnv,
   prepareLeadMcp,
+  prepareWorkerMcp,
   requireLeadProjectTrust,
   runnerOnlyLeadMcp,
 } from './lead-mcp.js';
@@ -104,6 +107,7 @@ interface TrackedProcess {
  * @param promptFile - Path of the prompt file passed as the final argument.
  * @param settingsArgs - Extra `--settings <file>` args (a tracked worker's exit hook, T14359).
  * @param leadMcp - A lead's MCP setup (from `prepareLeadMcp`). @defaultValue the runner alone, inline
+ * @param workerMcpArgs - A worker's MCP profile args (from `prepareWorkerMcp`, T15065). @defaultValue none: every configured server
  * @returns Argument list for the `claude` binary.
  * @task T14357
  */
@@ -112,6 +116,7 @@ export function buildClaudeArgs(
   promptFile: string,
   settingsArgs: readonly string[] = [],
   leadMcp: LeadMcpSetup = runnerOnlyLeadMcp(),
+  workerMcpArgs: readonly string[] = [],
 ): string[] {
   const denied = leadDeniedTools(context);
   if (denied === null) {
@@ -121,6 +126,7 @@ export function buildClaudeArgs(
       '--output-format',
       'json',
       ...settingsArgs,
+      ...workerMcpArgs,
       promptFile,
     ];
   }
@@ -185,7 +191,7 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
     const claudeJsonPath = isLead
       ? requireLeadProjectTrust(
           context.workingDirectory ?? process.cwd(),
-          orcaEnv?.env ?? { ...process.env, ...envStrings(context.options) },
+          orcaEnv?.env ?? mergeSanitizedChildEnv(process.env, envStrings(context.options)),
         )
       : undefined;
     // T14359: a tracked worker keeps the instance id its record was stored under.
@@ -283,7 +289,14 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
               env: orcaEnv.env,
               unsetEnv: orcaEnv.unset,
             },
-            context.onLeadStarted,
+            async (pid: number) => {
+              context.onLeadStarted?.(pid);
+              // T15383: register the Orca lead's root PID on leadBroker BEFORE
+              // startLead releases its startup gate.
+              if (context.onProcessStarted) {
+                await context.onProcessStarted(pid);
+              }
+            },
           );
           return {
             instanceId,
@@ -297,15 +310,18 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
           };
         }
         if (leadModeOf(context.options) === 'interactive') {
-          // T14363: the owner's terminal — stdio inherited, awaited, not detached.
+          // T14363 + T15383: the owner's terminal — stdio inherited, awaited,
+          // not detached, with parent signing secrets always scrubbed.
           const env = envStrings(context.options);
           const exit = await runInteractiveLead(
             'claude',
             buildClaudeArgs(context, tmpFile, settingsArgs, leadMcp),
             {
               ...(context.workingDirectory ? { cwd: context.workingDirectory } : {}),
-              ...(Object.keys(env).length > 0 ? { env: { ...process.env, ...env } } : {}),
+              env: mergeSanitizedChildEnv(process.env, env),
               ...(context.onLeadStarted ? { onStart: context.onLeadStarted } : {}),
+              ...(context.onProcessStarted ? { onBeforeExec: context.onProcessStarted } : {}),
+              ...(context.scratch ? { scratch: context.scratch } : {}),
             },
           );
           await removeSpawnPromptFile(tmpFile);
@@ -321,8 +337,18 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
           };
         }
       }
+      // T15065: a worker starts only the MCP servers its profile names.
+      const workerMcp =
+        leadMcp === undefined && context.workerMcpServers
+          ? await prepareWorkerMcp(
+              dirname(tmpFile),
+              context.workingDirectory ?? process.cwd(),
+              context.workerMcpServers,
+              mergeSanitizedChildEnv(process.env, envStrings(context.options)),
+            )
+          : undefined;
       // --settings: a tracked worker's exit hook, or a lead's session hooks
-      const claudeArgs = buildClaudeArgs(context, tmpFile, settingsArgs, leadMcp);
+      const claudeArgs = buildClaudeArgs(context, tmpFile, settingsArgs, leadMcp, workerMcp?.args);
 
       // T11998: Build the argv with per-session containment.
       // On Linux with systemd, this wraps 'claude' inside a transient
@@ -349,21 +375,65 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
         spawnOpts.cwd = context.workingDirectory;
       }
 
-      // T1759: Merge isolation env vars (from options.env) into the spawn
-      // environment so CLEO_WORKTREE_ROOT, CLEO_AGENT_ROLE, CLEO_WORKTREE_BRANCH,
-      // and CLEO_PROJECT_HASH are visible to the spawned agent process.
-      // Per-call options.env overrides win over process.env.
+      // T1759 + T15383: ALWAYS scrub parent signing secrets from process.env
+      // before merging per-call options.env, even when options.env is empty.
       const optionsEnv = context.options?.env as Record<string, string> | undefined;
-      if (optionsEnv !== undefined && Object.keys(optionsEnv).length > 0) {
-        spawnOpts.env = { ...process.env, ...optionsEnv };
-      }
+      spawnOpts.env = mergeSanitizedChildEnv(process.env, optionsEnv);
 
-      const child = nodeSpawn(spawnBuild.command, spawnBuild.args, spawnOpts);
-      // unref() so the parent process can exit without waiting for the child.
-      // The containment scope/pgid ensures the child tree can still be reaped.
-      child.unref();
-      // T14363: a detached lead's record names its own pid.
-      if (leadMcp !== undefined && child.pid !== undefined) context.onLeadStarted?.(child.pid);
+      // T15383: pre-register before exec. When a signing broker registration
+      // callback (`onProcessStarted`) is supplied on POSIX, spawn the child
+      // behind a pre-exec release-file gate (preserving PID + startTime across
+      // `exec "$@"`), register the root PID first, then release; on failure,
+      // SIGKILL the child and fail the spawn without swallowing the error.
+      const execGate =
+        context.onProcessStarted && process.platform !== 'win32'
+          ? createSpawnExecGate(spawnBuild.command, spawnBuild.args, context.scratch)
+          : null;
+      const launchCommand = execGate ? execGate.command : spawnBuild.command;
+      const launchArgs = execGate ? execGate.args : spawnBuild.args;
+
+      let child: ReturnType<typeof nodeSpawn> | undefined;
+      let gateReleased = false;
+      try {
+        child = nodeSpawn(launchCommand, launchArgs, spawnOpts);
+        // unref() so the parent process can exit without waiting for the child.
+        // The containment scope/pgid ensures the child tree can still be reaped.
+        child.unref();
+
+        if (child.pid === undefined) {
+          throw new Error('Failed to obtain spawned child PID before broker registration.');
+        }
+
+        if (leadMcp !== undefined) context.onLeadStarted?.(child.pid);
+        if (context.onProcessStarted) {
+          await context.onProcessStarted(child.pid);
+        }
+        if (execGate) {
+          await execGate.release();
+          gateReleased = true;
+        }
+      } catch (regErr) {
+        if (child?.pid !== undefined) {
+          try {
+            if (!isSystemd && canSignalGroup(child.pid)) {
+              process.kill(-child.pid, 'SIGKILL');
+            } else {
+              child.kill('SIGKILL');
+            }
+          } catch {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              // Child already exited.
+            }
+          }
+        }
+        throw regErr;
+      } finally {
+        if (!gateReleased) {
+          execGate?.cleanup();
+        }
+      }
 
       // Resolve the ownership handle: for the pgid path the pgid is the same
       // as the pid when detached:true (Node sets the child as the group leader).
@@ -386,8 +456,10 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       }
 
       const capturedTmpFile = tmpFile;
+      const capturedGate = execGate;
       child.on('exit', async () => {
         this.processMap.delete(instanceId);
+        capturedGate?.cleanup();
         await removeSpawnPromptFile(capturedTmpFile);
       });
 
@@ -401,6 +473,7 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
         // persist it or pass it to reapAgentSuite on session end.
         ownership,
         ...(leadMcp ? { leadMcp: leadMcp.report, leadTempDir: dirname(tmpFile) } : {}),
+        ...(workerMcp ? { workerMcp: workerMcp.report } : {}),
       };
     } catch (error) {
       if (tmpFile) {

@@ -112,7 +112,10 @@ export interface ProtocolResponse {
     exitCode?: number;
     message: string;
     details?: Record<string, unknown>;
-    fix?: string;
+    /** Exact next command; `null` when none is known (T14867). */
+    fix?: string | null;
+    /** Whether repeating the same request unchanged can succeed (T14867). */
+    retryable?: boolean;
     alternatives?: Array<{ action: string; command: string }>;
   };
 }

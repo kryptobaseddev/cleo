@@ -84,17 +84,16 @@ interface TaskWorktree {
 /** Resolve the task worktree `cwd` lies in, or `null` when it is in none. */
 async function taskWorktreeOf(cwd: string): Promise<TaskWorktree | null> {
   const { realpathSync } = await import('node:fs');
-  const { isAbsolute, relative, sep } = await import('node:path');
-  const { getCleoWorktreesRoot } = await import('@cleocode/paths');
-  let inside: string;
+  const { worktreeOwnerFromPath } = await import('@cleocode/paths');
+  let resolved: string;
   try {
-    inside = relative(realpathSync(getCleoWorktreesRoot()), realpathSync(cwd));
+    resolved = realpathSync(cwd);
   } catch {
-    return null; // no worktrees root, or a directory that is gone
+    return null; // a directory that is gone
   }
-  if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) return null;
-  const [projectHash, taskId] = inside.split(sep);
-  return projectHash && taskId ? { projectHash, taskId } : null;
+  // T14803: either base, ~/Worktrees.noindex/<project>/ or <cleoHome>/worktrees/<hash>/.
+  const owner = worktreeOwnerFromPath(resolved) ?? worktreeOwnerFromPath(cwd);
+  return owner ? { projectHash: owner.projectHash, taskId: owner.taskId } : null;
 }
 
 /**

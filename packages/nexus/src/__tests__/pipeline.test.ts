@@ -549,7 +549,8 @@ describe('streamed parse results (T13325)', () => {
     expect(caught?.message).toContain('1600 MiB of its 1728 MiB');
     expect(caught?.message).toContain('4000 of 5357 files');
     expect(caught?.message).toContain('a full collection did not free it');
-    expect(caught?.message).toContain('CLEO_MAX_OLD_SPACE_MB=<MiB> (for example 3456)');
+    expect(caught?.message).toContain('CLEO sizes its own heap from available RAM');
+    expect(caught?.message).not.toContain('CLEO_MAX_OLD_SPACE_MB');
     expect(caught?.message).toContain('previous graph is retained');
     const live = createParentHeapGuard();
     expect(() => live.check(1, 1)).not.toThrow();

@@ -28,8 +28,8 @@ const CODEX_EVENT_MAP = PROVIDER_NATIVE_EVENT_MAPS['codex'] ?? {};
 /**
  * Hook provider for Codex CLI.
  *
- * Codex CLI registers hooks via its configuration system at
- * the project-local .codex/hooks.json. Hook handlers are shell commands or script paths that
+ * Codex CLI registers hooks via its configuration system; CLEO's live in the
+ * user-global $CODEX_HOME/hooks.json (T14999). Hook handlers are shell commands or script paths that
  * execute when the corresponding event fires.
  *
  * Since hooks are registered through the config system (managed by

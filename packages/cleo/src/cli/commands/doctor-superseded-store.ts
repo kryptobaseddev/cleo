@@ -82,9 +82,10 @@ export const doctorSupersededStoreCommand = defineCommand({
       type: 'boolean',
       description:
         'With --reconcile, for a project already running on cleo.db: copy the bare legacy rows ' +
-        'of cleo.db itself that its prefixed tables lack (a task whose id a newer task took is ' +
-        'recovered under a new id). Never overwrites a live row; skips and lists rows that are, ' +
-        'or point at, a deleted task or one that exists nowhere. Plans only unless --apply.',
+        'of cleo.db itself that its prefixed tables lack. A bare task with the title of the live ' +
+        'task of its id is an older copy (live wins); one whose id a different task took is ' +
+        'listed as a conflict, never renumbered. Never overwrites a live row; skips and lists ' +
+        'rows that are, or point at, a deleted task or one that exists nowhere. Plans only unless --apply.',
     },
     apply: {
       type: 'boolean',

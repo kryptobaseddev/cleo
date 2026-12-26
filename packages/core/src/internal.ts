@@ -710,6 +710,7 @@ export {
   memoryBrainStats,
   memoryContradictions,
   memoryDecisionFind,
+  memoryDecisionGet,
   memoryDecisionStore,
   memoryFetch,
   memoryFind,
@@ -1233,10 +1234,13 @@ export {
   WORKTREE_PATH_SEGMENT,
   writeSessionOverrideCount,
 } from './security/override-cap.js';
-// Owner override cap setting (T13787)
+// Owner override cap setting and authority root (T13787, T15381)
 export type {
+  DefaultBranchHistoryNode,
+  DefaultBranchOwnerAnchor,
   OverrideCapResolution,
   OverrideCapSetResult,
+  OwnerAuthorityKeyCheck,
   OwnerCaller,
   OwnerEnrollmentStatus,
   OwnerEnrollResult,
@@ -1244,12 +1248,23 @@ export type {
 export {
   confirmOwnerEnrollment,
   enrollOwner,
+  judgeOwnerState,
   OWNER_ENROLL_COMMAND,
   ownerEnrollmentStatus,
+  readDefaultBranchOwnerSettings,
   refuseOverrideCapWrite,
   resolveOverrideCap,
   setOwnerOverrideCap,
+  verifyOwnerAuthorityKey,
 } from './security/override-cap-setting.js';
+// T14928: owner-signed approval a lead redeems per task and gate
+export {
+  grantOwnerApproval,
+  listOwnerApprovals,
+  redeemOwnerApproval,
+} from './security/owner-approval.js';
+// Out-of-band T15381 owner caller context (T15383)
+export { getAmbientOwnerCaller, withOwnerCaller } from './security/owner-caller-context.js';
 // Owner-override auth (T1118 L4)
 export type { OverrideValidationResult } from './security/owner-override-auth.js';
 export {
@@ -2410,6 +2425,7 @@ export {
 // Tools engine ops — ENG-MIG-8 / T1575
 export {
   toolsAdapterActivate,
+  toolsAdapterCapabilities,
   toolsAdapterDetect,
   toolsAdapterDispose,
   toolsAdapterHealth,
@@ -2811,9 +2827,24 @@ export { forceUnlockWorktree } from './worktree/force-unlock.js';
 export { worktreeProcessUse } from './worktree/in-use-probe.js';
 // Worktree listing — structured enumeration with status classification (T9546 / T9515)
 export { listWorktrees } from './worktree/list.js';
+/**
+ * Merged-work cleanup (T14142, T14803). Loaded on first call: a static re-export
+ * would add the sweep's modules to every CLI command's startup graph.
+ */
+export async function cleanupMergedWork(
+  ...args: Parameters<typeof import('./worktree/merged-cleanup.js').cleanupMergedWork>
+): ReturnType<typeof import('./worktree/merged-cleanup.js').cleanupMergedWork> {
+  const { cleanupMergedWork: run } = await import('./worktree/merged-cleanup.js');
+  return run(...args);
+}
 // Preserve stray worker reports as task attachments (T14694)
 export { preserveWorkerReports } from './worktree/preserve-reports.js';
 export { pruneOrphanedWorktreesByStatus } from './worktree/prune.js';
+export type {
+  PublishTaskBranchOpts,
+  PublishTaskBranchResult,
+} from './worktree/publish.js';
+export { PublishError, publishTaskBranch, publishTaskBranchOp } from './worktree/publish.js';
 export type { SentinelWorktreeEntry, SentinelWorktreeSource } from './worktree/sentinel-index.js';
 // Worktree sentinel index — in-project worktrees.json tracking (T9804 / D009)
 export {
@@ -2830,7 +2861,7 @@ export { adoptWorktree } from './worktree/worktree-adopt.js';
 // Test helpers (used by cleo test files)
 // ---------------------------------------------------------------------------
 
-// GC cleanup utilities — exposed for cleo gc --worktrees and cleo gc --temp (T9043)
+// GC cleanup utilities — exposed for cleo gc worktrees and cleo gc temp (T9043)
 export {
   CLEO_TEMP_PREFIXES,
   DEFAULT_TEMP_MAX_AGE_MS,
@@ -2839,6 +2870,19 @@ export {
   pruneOrphanTempDirs,
   pruneOrphanWorktrees,
 } from './gc/cleanup.js';
+// T15068 — scratch API: every CLEO temp dir, with owner, purpose and expiry.
+export {
+  type AllocateScratchOptions,
+  allocateScratch,
+  DEFAULT_SCRATCH_TTL_MS,
+  releaseScratch,
+  SCRATCH_ORPHAN_GRACE_MS,
+  type ScratchRecord,
+  type ScratchRemovalReason,
+  type SweepScratchOptions,
+  type SweepScratchResult,
+  sweepScratch,
+} from './paths.js';
 // T11568 — coordinated CLI teardown: terminates the brain-writer worker thread
 // + log file + DB handles so short-lived commands exit rc:0 instead
 // of hanging on a live MessagePort.

@@ -7,6 +7,7 @@
  *   - checkInjection(): injection health checks (markers, refs, etc.)
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -147,6 +148,63 @@ describe('checkInjection', () => {
       expect(result.status).toBe('passed');
     }
     // If the file doesn't exist on the test machine, skip gracefully
+  });
+
+  // T15040: an embedded protocol copy whose source moved on is a second, older
+  // protocol version loaded beside the current one.
+  const stampedBlock = (source: string, digest: string): string =>
+    `<!-- CAAMP:START -->\n<!-- CAAMP:SOURCE ${encodeURIComponent(source)} ${digest} -->\n# CLEO Protocol\n\nVersion: 2.7.0\n<!-- CAAMP:END -->\n`;
+  const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+  it('flags an embedded AGENTS.md block whose stamped source is gone (T15040)', async () => {
+    const gone = '/home/someone/.local/share/cleo/templates/CLEO-INJECTION.md';
+    await writeFile(join(tempDir, 'AGENTS.md'), stampedBlock(gone, '0'.repeat(64)));
+
+    const result = checkInjection(tempDir);
+    expect(result.status).toBe('warning');
+    expect(result.message).toContain('AGENTS.md has a stale CAAMP-managed protocol block');
+    expect(result.details['staleSources']).toEqual([gone]);
+    expect(result.fix).toBe('cleo doctor --fix');
+  });
+
+  it('flags an embedded AGENTS.md block whose stamped source changed (T15040)', async () => {
+    const source = join(tempDir, 'CLEO-INJECTION.md');
+    await writeFile(source, 'Version: 2.38.0');
+    await writeFile(join(tempDir, 'AGENTS.md'), stampedBlock(source, sha('Version: 2.7.0')));
+
+    const result = checkInjection(tempDir);
+    expect(result.status).toBe('warning');
+    expect(result.details['staleSources']).toEqual([source]);
+  });
+
+  it('passes an embedded AGENTS.md block whose stamps match their sources (T15040)', async () => {
+    const source = join(tempDir, 'CLEO-INJECTION.md');
+    await writeFile(source, 'Version: 2.38.0');
+    await writeFile(join(tempDir, 'AGENTS.md'), stampedBlock(source, sha('Version: 2.38.0')));
+
+    expect(checkInjection(tempDir).status).toBe('passed');
+  });
+
+  it('reports a stale CLAUDE.md block even when AGENTS.md is missing (T15040)', async () => {
+    await writeFile(join(tempDir, 'CLAUDE.md'), stampedBlock('/gone/AGENTS.md', '0'.repeat(64)));
+
+    const result = checkInjection(tempDir);
+    expect(result.message).toContain('AGENTS.md not found');
+    expect(result.message).toContain('CLAUDE.md has a stale CAAMP-managed protocol block');
+    expect(result.details['claudeStaleSources']).toEqual(['/gone/AGENTS.md']);
+  });
+
+  it('flags a stale embedded block in CLAUDE.md (T15040)', async () => {
+    await writeFile(join(tempDir, 'ref.md'), 'content');
+    await writeFile(
+      join(tempDir, 'AGENTS.md'),
+      '<!-- CAAMP:START -->\n@ref.md\n<!-- CAAMP:END -->\n',
+    );
+    await writeFile(join(tempDir, 'CLAUDE.md'), stampedBlock('/gone/AGENTS.md', '0'.repeat(64)));
+
+    const result = checkInjection(tempDir);
+    expect(result.status).toBe('warning');
+    expect(result.message).toContain('CLAUDE.md has a stale CAAMP-managed protocol block');
   });
 
   it('returns warning when CLAUDE.md has unbalanced CAAMP markers', async () => {

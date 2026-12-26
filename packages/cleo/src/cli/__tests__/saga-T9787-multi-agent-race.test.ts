@@ -11,18 +11,21 @@
  *   4. Completion times overlap within 100 ms — i.e. they actually ran
  *      in parallel, not serialised by some upstream mutex.
  *
- * Pre-state: `cleo` binary must be built, the live project DB must contain
- * the slug `adr-073-above-epic-naming` (T9791 import is the pre-state).
+ * Pre-state: `cleo` binary must be built. The test seeds its own doc into a
+ * sandbox project (T15087): it once read the live project store from the
+ * worktree, and that open rebound the live store's sync replica.
  *
  * @epic T9787 — SG-DOCS-CANON-CLOSURE
  * @task T9797 — E-DOCS-REAL-WORLD-VALIDATION
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const REPO_ROOT = resolve(fileURLToPath(import.meta.url), '../../../../../..');
 const CLEO_BIN = `${REPO_ROOT}/packages/cleo/bin/cleo.js`;
@@ -37,26 +40,31 @@ interface FetchOutcome {
   sha256?: string;
 }
 
+/** The sandbox project both fetches read (T15087: never the live store). */
+let projectRoot: string;
+
+/**
+ * The child environment: the fork's sandbox CLEO home (inherited from
+ * vitest.setup.ts) and this test's own project, pinned three ways so no
+ * path resolution walks up to a real checkout.
+ */
+function childEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    CLEO_ROOT: projectRoot,
+    CLEO_PROJECT_ROOT: projectRoot,
+    CLEO_DIR: join(projectRoot, '.cleo'),
+    CLEO_OUTPUT_FORMAT: 'json',
+  };
+}
+
 /** Spawn one `cleo docs fetch <slug>` process. Returns its outcome. */
 function fetchInBackground(slug: string): Promise<FetchOutcome> {
   return new Promise((resolveFn) => {
     const startMs = Date.now();
-    // Pin cwd to REPO_ROOT (the worktree). DON'T set CLEO_PROJECT_ROOT —
-    // when `cleo` runs from a worktree, its `getProjectRoot` walks the
-    // `.git` gitlink up to the MAIN repo where the SSoT DB lives.
-    //
-    // CLEO_TEST_ALLOW_PROJECT_DB=true is required because this is an
-    // integration test that DOES need to read the live project DB to
-    // exercise the concurrency-safety contract end-to-end. The guard
-    // (packages/core/src/store/sqlite-native.ts) was added after T9001
-    // leaked fixtures into prod tasks.db — this test is read-only
-    // (`docs fetch`) so the guard's concern doesn't apply.
-    const childEnv = { ...process.env, CLEO_TEST_ALLOW_PROJECT_DB: 'true' };
-    delete childEnv.CLEO_PROJECT_ROOT;
-    delete childEnv.CLEO_ROOT;
     const proc = spawn('node', [CLEO_BIN, 'docs', 'fetch', slug], {
-      env: childEnv,
-      cwd: REPO_ROOT,
+      env: childEnv(),
+      cwd: projectRoot,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -105,9 +113,26 @@ function fetchInBackground(slug: string): Promise<FetchOutcome> {
 }
 
 describe('Saga T9787 multi-agent race (T9797)', () => {
-  // ADR-073 is one of the imported docs from T9791 — guaranteed to be
-  // present in the SSoT after the pre-state migrations.
-  const TARGET_SLUG = 'adr-073-above-epic-naming';
+  const TARGET_SLUG = 'race-fixture-adr';
+
+  beforeAll(() => {
+    projectRoot = mkdtempSync(join(tmpdir(), 'cleo-T9787-race-'));
+    mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
+    const doc = join(projectRoot, `${TARGET_SLUG}.md`);
+    writeFileSync(doc, '# Race fixture\n\nTwo parallel fetches must return these bytes.\n');
+    const added = spawnSync(
+      'node',
+      [CLEO_BIN, 'docs', 'add', 'T99999', doc, '--slug', TARGET_SLUG, '--type', 'adr', '--json'],
+      { env: childEnv(), cwd: projectRoot, encoding: 'utf-8', timeout: 120_000 },
+    );
+    if (added.status !== 0) {
+      throw new Error(`seeding ${TARGET_SLUG} failed: ${added.stdout}${added.stderr}`);
+    }
+  }, 150_000);
+
+  afterAll(() => {
+    rmSync(projectRoot, { recursive: true, force: true });
+  });
 
   it('two parallel fetches return identical bytes without lock errors', async () => {
     const [a, b] = await Promise.all([
@@ -115,17 +140,14 @@ describe('Saga T9787 multi-agent race (T9797)', () => {
       fetchInBackground(TARGET_SLUG),
     ]);
 
-    // 1. Both succeeded. If the slug is missing (T9791 import did not run
-    //    against this repo), surface a CLEAR diagnostic so the human can
-    //    decide whether to re-run after the migration completes.
+    // 1. Both succeeded; on failure, name both outputs and the fixture.
     if (a.exitCode !== 0 || b.exitCode !== 0) {
       const aMsg = a.stdout.slice(0, 300) || a.stderr.slice(0, 300) || '(no output)';
       const bMsg = b.stdout.slice(0, 300) || b.stderr.slice(0, 300) || '(no output)';
       throw new Error(
         `process A exit=${a.exitCode}, output=${aMsg}\n` +
           `process B exit=${b.exitCode}, output=${bMsg}\n` +
-          'Pre-state: T9791 imported all 2,388 docs into the SSoT. If this slug is missing, ' +
-          'run `cleo docs import <legacy-dir>` to re-seed.',
+          `Both fetch ${TARGET_SLUG} from the sandbox project ${projectRoot}, seeded in beforeAll.`,
       );
     }
     expect(a.exitCode).toBe(0);

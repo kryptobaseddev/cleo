@@ -17,12 +17,15 @@ import {
 } from '../doctor/cleo-runtime-tracking.js';
 import { checkCloudSyncedProject } from '../doctor/cloud-sync-folder.js';
 import { rowIdentityDoctorCheck } from '../doctor/row-identity.js';
+import { stuckProcessesDoctorCheck } from '../doctor/stuck-processes.js';
 import { syncSealerDoctorCheck } from '../doctor/sync-sealer.js';
 import { syncTriggersDoctorCheck } from '../doctor/sync-triggers.js';
 import { twinCollapseDoctorCheck } from '../doctor/twin-collapse.js';
 import { checkGitHooks, type HookCheckResult } from '../hooks.js';
 import { checkCaampBinary, checkGlobalInstructionDelivery, checkInjection } from '../injection.js';
 import { findActiveLogFile, resolveLoggerConfig } from '../logger.js';
+import type { MbxRunner } from '../orchestrate/agentmbx.js';
+import type { HostStepRunner } from '../orchestrate/agentmbx-host.js';
 import {
   getAgentsHome,
   getCleoHome,
@@ -254,6 +257,33 @@ export interface DiagnosticsResult {
 }
 
 // SSoT-EXEMPT:engine-migration-T1571
+/**
+ * Count the tasks the store actually serves. Since E6-L1 (T11521) task reads and
+ * writes use tasks_tasks. The legacy bare tasks table is dead for them, but it is
+ * NOT always empty: stores that began as a copy of a pre-consolidation tasks.db
+ * keep stale rows there (cleocode had 117, llmtxt 848). So when tasks_tasks
+ * exists its count alone decides, and the legacy table is read only when
+ * tasks_tasks does not exist. Taking the larger of the two would let stale
+ * legacy rows hide a wiped tasks_tasks (T14858).
+ */
+export function countStoredTasks(db: {
+  prepare(sql: string): { get(...args: unknown[]): unknown };
+}): number {
+  const count = (table: 'tasks_tasks' | 'tasks'): number | null => {
+    const exists = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+      .get(table) as { name?: string } | undefined;
+    if (!exists?.name) return null;
+    const row = db.prepare('SELECT COUNT(*) as cnt FROM ' + table).get() as
+      | { cnt?: number }
+      | undefined;
+    return row?.cnt ?? 0;
+  };
+  const live = count('tasks_tasks');
+  if (live !== null) return live;
+  return count('tasks') ?? 0;
+}
+
 /** Run system health checks (SQLite-first per ADR-006). */
 export async function getSystemHealth(
   projectRoot: string,
@@ -275,6 +305,8 @@ export async function getSystemHealth(
   // E6-L1 (T11521): the tasks domain now lives in the consolidated `cleo.db`
   // (opened via openDualScopeDb('project')), not the legacy `tasks.db`.
   const dbPath = join(cleoDir, 'cleo.db');
+  // T14751: the maintenance check reads attempt rows only from a store this probe passed.
+  let storeProbeOk = false;
   {
     const { probeDb } = await import('./project-health.js');
     const probe = await probeDb(dbPath);
@@ -295,6 +327,7 @@ export async function getSystemHealth(
     } else if (probe.sizeBytes === 0) {
       checks.push({ name: 'tasks_db', status: 'warn', message: 'tasks.db exists but is empty' });
     } else {
+      storeProbeOk = true;
       checks.push({
         name: 'tasks_db',
         status: 'pass',
@@ -307,6 +340,9 @@ export async function getSystemHealth(
     checks.push(checkAuditLogAvailability(dbPath));
     const cycles = checkDependencyCycles(dbPath);
     if (cycles) checks.push(cycles);
+    // T14856: flag a bloated store before it aborts a command (read-only).
+    const { storeSizeHealthCheck } = await import('./store-size-check.js');
+    checks.push(await storeSizeHealthCheck(projectRoot));
   }
 
   // T724 safeguard: detect tasks.db wipe — zero tasks but backups exist indicates
@@ -318,15 +354,7 @@ export async function getSystemHealth(
       const tasksDb = new databaseSyncCtor(dbPath, { readOnly: true });
       let taskCount = 0;
       try {
-        const tableExists = tasksDb
-          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'")
-          .get() as { name?: string } | undefined;
-        if (tableExists?.name) {
-          const countRow = tasksDb.prepare('SELECT COUNT(*) as cnt FROM tasks').get() as
-            | { cnt?: number }
-            | undefined;
-          taskCount = countRow?.cnt ?? 0;
-        }
+        taskCount = countStoredTasks(tasksDb);
       } finally {
         tasksDb.close();
       }
@@ -482,6 +510,25 @@ export async function getSystemHealth(
     });
   }
 
+  // T15350: macOS Spotlight indexing on CLEO worktree/home roots (read-only).
+  if (process.platform === 'darwin') {
+    const { checkSpotlightWorktreeRoots } = await import('../doctor/spotlight.js');
+    const spotlight = await checkSpotlightWorktreeRoots();
+    const incomplete = spotlight.status === 'info' && spotlight.details['incomplete'] === true;
+    checks.push({
+      name: spotlight.id,
+      status: incomplete
+        ? 'info'
+        : spotlight.status === 'passed'
+          ? 'pass'
+          : spotlight.status === 'warning'
+            ? 'warn'
+            : 'fail',
+      message: spotlight.fix ? `${spotlight.message}. Fix: ${spotlight.fix}` : spotlight.message,
+      details: spotlight.details,
+    });
+  }
+
   // T13125: is tool:test evidence scoped to the affected packages, or does
   // every verify run the whole workspace suite? An `info` proposal (a derived
   // affectedCommand to pin) passes; a workspace with no scope at all warns.
@@ -561,6 +608,45 @@ export async function getSystemHealth(
     });
   }
 
+  // T14751: BRAIN maintenance overdue age, last attempt and last failure,
+  // with the fix command. Never-maintained stores are overdue. Read-only: the
+  // rows are read only after the store probe above passed; otherwise the
+  // check reports that there is no store to maintain, and opens nothing.
+  if (existsSync(cleoDir)) {
+    try {
+      const { readMaintainHealth, readProjectMaintainHealth, maintainHealthLine } = await import(
+        '../memory/maintain-health.js'
+      );
+      const maintenance = storeProbeOk
+        ? await readProjectMaintainHealth(projectRoot)
+        : readMaintainHealth(null, cleoDir, {}, `no readable project store at ${dbPath}`);
+      // The scheduler unit is the steward unit's own report (T14750): quiet
+      // when installed or for a dev checkout.
+      const { stewardUnitBriefingLine } = await import('../memory/steward-unit.js');
+      const unit = stewardUnitBriefingLine();
+      checks.push({
+        name: 'brain_maintenance',
+        status:
+          maintenance.state === 'no-store'
+            ? 'info'
+            : maintenance.state !== 'healthy' || unit !== null
+              ? 'warn'
+              : 'pass',
+        message: [
+          maintainHealthLine(maintenance) ?? `BRAIN maintenance ran ${maintenance.lastSuccessAt}`,
+          ...(unit === null ? [] : [unit]),
+        ].join('. '),
+        details: { ...maintenance, unit },
+      });
+    } catch (error) {
+      checks.push({
+        name: 'brain_maintenance',
+        status: 'info',
+        message: `maintenance health unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
   // T13787: the owner enrollment behind evidence.overrideCapPerSession —
   // fingerprint, when, which session and terminal — so the owner can spot an
   // enrollment an agent made, and any tampered or unanchored owner settings.
@@ -568,7 +654,8 @@ export async function getSystemHealth(
     const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
     const owner = await ownerEnrollmentStatus(projectRoot);
     const { countLegacyOwnerTokens } = await import('../store/session-store.js');
-    const legacy = await countLegacyOwnerTokens(projectRoot).catch(() => 0);
+    // T14751: getDb would create a missing store; read only one the probe passed.
+    const legacy = storeProbeOk ? await countLegacyOwnerTokens(projectRoot).catch(() => 0) : 0;
     if (legacy > 0)
       owner.warnings.push(
         `${legacy} session(s) still hold a legacy HMAC owner-auth token (a cheap offline password oracle); the next \`cleo session start\` clears them`,
@@ -590,6 +677,17 @@ export async function getSystemHealth(
   } catch {
     // An unreadable enrollment must not break doctor; resolveOverrideCap audits it.
   }
+
+  // T15040: a stale CAAMP-managed protocol block in the project's AGENTS.md or
+  // CLAUDE.md loads a second, older protocol version; `cleo doctor --fix` refreshes it.
+  const injection = checkInjection(projectRoot);
+  checks.push({
+    name: 'injection_health',
+    status:
+      injection.status === 'passed' ? 'pass' : injection.status === 'failed' ? 'fail' : 'warn',
+    message: injection.fix ? `${injection.message}. Run: ${injection.fix}` : injection.message,
+    details: injection.details,
+  });
 
   // T14141: standing release authorizations an agent's `cleo release cut --yes`
   // may use, so the owner sees what is active and anything tampered.
@@ -1005,14 +1103,46 @@ export async function checkHeavyCommandHooks(projectRoot: string): Promise<Docto
  * runtime, so a missing bin is informational (`ok`) unless an opted-in npm
  * lookup found the package.
  *
+ * @remarks
+ * When gate writes require signing, the check also authenticates with the
+ * local broker so an agent can diagnose a refused goal close without a write.
+ *
  * @param projectRoot - absolute project root (cwd of `cleo-goal status --json`)
  * @param options - `checkUpdates` asks npm for the latest version (network)
  * @returns the `goal_runtime` check
+ * @example
+ * ```ts
+ * const check = await checkGoalRuntime(process.cwd(), { checkUpdates: false });
+ * if (check.status === 'warning') process.stderr.write(check.message);
+ * ```
  * @task T13819
  */
 export async function checkGoalRuntime(
   projectRoot: string,
   options: { readonly checkUpdates?: boolean } = {},
+): Promise<DoctorCheck> {
+  const runtime = await checkGoalBin(projectRoot, options);
+  if (
+    !process.env['CLEO_AGENT_ROLE']?.trim() &&
+    !process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim() &&
+    process.env['CLEO_REQUIRE_ATTESTATION'] !== '1'
+  )
+    return runtime;
+  const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
+  const broker = resolveBrokerClientFromEnv(process.env, { allowDefaultSocket: true });
+  if (await broker?.whoami().catch(() => null)) return runtime;
+  const { GOAL_SIGNING_FIX } = await import('../goal/runtime.js');
+  return {
+    ...runtime,
+    status: 'warning',
+    message: `${runtime.message}. Goal close cannot authenticate this process with a signing broker.`,
+    fix: [runtime.fix, GOAL_SIGNING_FIX].filter(Boolean).join(' '),
+  };
+}
+
+async function checkGoalBin(
+  projectRoot: string,
+  options: { readonly checkUpdates?: boolean },
 ): Promise<DoctorCheck> {
   const { GOAL_INSTALL_COMMAND, GOAL_PACKAGE, inspectGoalRuntime, readGoalStatus } = await import(
     '../goal/runtime.js'
@@ -1035,7 +1165,7 @@ export async function checkGoalRuntime(
     };
   }
   // Bounded like --version: a slow machine reports the goal as unknown, not a slow doctor.
-  const status = readGoalStatus(projectRoot, process.env, 2000);
+  const status = await readGoalStatus(projectRoot, process.env, 2000);
   const details = {
     bin: s.bin,
     version: s.version,
@@ -1068,6 +1198,109 @@ export async function checkGoalRuntime(
     message: `${head}, goal ${status.data.goal ?? 'none'} (${status.data.status})${s.updateAvailable ? ', update available' : ''}`,
     details,
     ...(s.updateAvailable ? { fix: GOAL_INSTALL_COMMAND } : {}),
+  };
+}
+
+/**
+ * The host's AgentMBX install (ADR-100 sections 2.1 and 2.2; D11258): found
+ * through `agentmbx version --json`, compared with CLEO's tested range, and
+ * its `agentmbx doctor --json` document embedded as reported in
+ * `details.agentmbxDoctor`. Read-only: it never edits mailbox state and never
+ * runs a check's `fix_command`. CLEO works without AgentMBX, so a host with
+ * none is informational (`ok`).
+ *
+ * @param runner - Process runner (tests); default the real agentmbx CLI,
+ *   absent when `CLEO_AGENTMBX_DISABLE=1`.
+ * @param stepRunner - Runs `npm prefix -g` (tests).
+ * @returns the `agentmbx` check
+ * @task T14980
+ */
+export async function checkAgentMbxHost(
+  runner?: MbxRunner,
+  stepRunner?: HostStepRunner,
+): Promise<DoctorCheck> {
+  const { planHostAgentMbxAdoption, probeAgentMbxHost, readAgentMbxDoctor, AGENTMBX_TESTED_RANGE } =
+    await import('../orchestrate/agentmbx-host.js');
+  const probe = await probeAgentMbxHost(runner);
+  const plan = await planHostAgentMbxAdoption(probe, stepRunner);
+  if (probe.state === 'absent') {
+    return { check: 'agentmbx', status: 'ok', message: plan.reason, details: { plan } };
+  }
+  const needsUpgrade = plan.action === 'upgrade' || plan.action === 'upgrade-manually';
+  const second =
+    plan.secondInstalls.length > 0
+      ? `; a second install was found at ${plan.secondInstalls.join(', ')}: keep one`
+      : '';
+  const doctor = probe.state === 'found' ? await readAgentMbxDoctor(runner) : null;
+  const report = doctor?.ok === true ? doctor.report : null;
+  const failing = (report?.checks ?? []).filter(
+    (c) => c.severity === 'warn' || c.severity === 'fail',
+  );
+  const doctorLine =
+    doctor === null
+      ? ''
+      : report === null
+        ? `; ${doctor.ok ? '' : doctor.warning}`
+        : `; agentmbx doctor: ${report.status}${failing.length > 0 ? ` (${failing.map((c) => `${c.id}${c.subject ? `:${c.subject}` : ''}`).join(', ')})` : ''}`;
+  // An exit with no agentmbx.doctor/v1 document is an error, never a warning.
+  const noDocument = doctor !== null && report === null;
+  const warn = needsUpgrade || second !== '' || (report !== null && report.status !== 'ok');
+  const fix = needsUpgrade
+    ? plan.action === 'upgrade'
+      ? 'cleo upgrade agentmbx'
+      : `upgrade agentmbx to ${AGENTMBX_TESTED_RANGE} where it was installed`
+    : failing.find((c) => c.fix !== undefined)?.fix;
+  return {
+    check: 'agentmbx',
+    status: noDocument ? 'error' : warn ? 'warning' : 'ok',
+    message: `${plan.reason}${second}${doctorLine}`,
+    details: { plan, agentmbxDoctor: report },
+    ...((warn || noDocument) && fix !== undefined ? { fix } : {}),
+  };
+}
+
+/**
+ * Whether this signed-in host's AgentMBX is linked to its Cleo Nexus account
+ * (T15015): the AgentMBX account (`cloud.account`) and the Nexus presence
+ * link. Read-only and local (no Nexus request). `ok` when there is nothing to
+ * link (not signed in, no agentmbx); a `warning` with the repair
+ * `cleo doctor --fix` otherwise, which the CLI `doctor --fix` runs (the link
+ * itself is not on the `admin.health` repair path: it needs the Nexus client).
+ *
+ * @returns the `agentmbx_link` check
+ * @task T15015
+ */
+export async function checkAgentMbxLink(): Promise<DoctorCheck> {
+  const { readAgentMbxLinkStatus, AGENTMBX_LINK_FIX } = await import(
+    '../cloud/agentmbx-link-status.js'
+  );
+  const s = await readAgentMbxLinkStatus();
+  if (s === null) {
+    return {
+      check: 'agentmbx_link',
+      status: 'ok',
+      message: 'AgentMBX link: nothing to link (not signed in to Cleo Nexus, or no agentmbx)',
+    };
+  }
+  if (s.warning === null) {
+    return {
+      check: 'agentmbx_link',
+      status: 'ok',
+      message: `AgentMBX is linked to the Cleo Nexus account at ${s.apiUrl} (account and presence)`,
+      details: { apiUrl: s.apiUrl, account: s.account, presence: s.presence },
+    };
+  }
+  return {
+    check: 'agentmbx_link',
+    status: 'warning',
+    message: s.warning.message,
+    details: {
+      apiUrl: s.apiUrl,
+      account: s.account,
+      presence: s.presence,
+      lastAttempt: s.lastAttempt,
+    },
+    fix: AGENTMBX_LINK_FIX,
   };
 }
 
@@ -1128,6 +1361,47 @@ async function checkAdapterHealth(projectRoot: string): Promise<DoctorCheck[]> {
   return results;
 }
 
+/**
+ * True when the project declares deploys (T14877): `evidence.deploySatisfies`
+ * lists a gate or `release.deployCommands` names a command. `deploy:` evidence
+ * is refused unless `deploySatisfies` lists a gate, so a project declaring
+ * neither has no deployment to compare.
+ */
+function projectDeclaresDeploys(projectRoot: string): boolean {
+  try {
+    const context = JSON.parse(
+      readFileSync(join(projectRoot, '.cleo', 'project-context.json'), 'utf-8'),
+    ) as { evidence?: { deploySatisfies?: unknown }; release?: { deployCommands?: unknown } };
+    const satisfies = context.evidence?.deploySatisfies;
+    const commands = context.release?.deployCommands;
+    return (
+      (Array.isArray(satisfies) && satisfies.length > 0) ||
+      (typeof commands === 'object' && commands !== null && Object.keys(commands).length > 0)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The `deploy_drift` check (T14877). Its module loads only for a project that
+ * declares deploys, so `cleo doctor` everywhere else stays within its startup
+ * module budget (arch gate 39); the rest get the same `passed` result the
+ * module gives a project with no deployment.
+ */
+async function deployDriftCheck(projectRoot: string): Promise<CheckResult> {
+  if (projectDeclaresDeploys(projectRoot))
+    return (await import('../release/deploy-drift.js')).checkDeployDrift(projectRoot);
+  return {
+    id: 'deploy_drift',
+    category: 'release',
+    status: 'passed',
+    message:
+      'no deployed environment: the project records no deploy: evidence and declares no deploy',
+    details: { environments: [] },
+    fix: null,
+  };
+}
 /**
  * Run comprehensive doctor diagnostics combining dependency checks,
  * directory checks, data file checks, gitignore checks, and environment info.
@@ -1241,6 +1515,11 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
     } catch {
       // SQLite integrity check is best-effort
     }
+
+    // T14856: flag a bloated store before it aborts a command, with the
+    // reversible archive as the fix.
+    const { checkStoreSize } = await import('./store-size-check.js');
+    checks.push(await checkStoreSize(projectRoot));
   }
 
   const configPath = join(cleoDir, 'config.json');
@@ -1298,6 +1577,11 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(mapCheckResult(checkTrackedCleoRuntime(projectRoot)));
   checks.push(mapCheckResult(checkRuntimeFileHistory(projectRoot)));
   checks.push(mapCheckResult(checkCloudSyncedProject(projectRoot)));
+  // T15350: macOS Spotlight indexing on CLEO worktree/home roots (read-only).
+  if (process.platform === 'darwin') {
+    const { checkSpotlightWorktreeRoots } = await import('../doctor/spotlight.js');
+    checks.push(mapCheckResult(await checkSpotlightWorktreeRoots()));
+  }
   checks.push(mapCheckResult(checkCoreFilesNotIgnored(projectRoot)));
   checks.push(mapCheckResult(checkLegacyAgentOutputs(projectRoot)));
   // ADR-045: canonical RCASD paths (T708)
@@ -1337,6 +1621,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(mapCheckResult(checkAffectedTestScope(projectRoot)));
   // T13096: GitHub workflows but no evidence.ciSatisfies, with the block to add.
   checks.push(mapCheckResult(await checkCiSatisfies(projectRoot)));
+  // T14877: a deployed environment whose SHA trails origin/main, or is unknown.
+  checks.push(mapCheckResult(await deployDriftCheck(projectRoot)));
 
   checks.push(mapCheckResult(checkInjection(projectRoot)));
 
@@ -1351,6 +1637,10 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(...(await checkHeavyCommandHooks(projectRoot)));
   // T13819: the optional CLEO Goal runtime (installed, version, update available).
   checks.push(await checkGoalRuntime(projectRoot));
+  // T14980: the host's one AgentMBX install and its doctor report (read-only).
+  checks.push(await checkAgentMbxHost());
+  // T15015: a signed-in host's AgentMBX account and Nexus presence link (CLI --fix links).
+  checks.push(await checkAgentMbxLink());
 
   // Contributor project channel check (ADR-029)
   checks.push(checkContributorChannel(projectRoot));
@@ -1366,6 +1656,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(syncTriggersDoctorCheck(projectRoot));
   // T13036: the sealer's backlog head and quarantine (read-only).
   checks.push(syncSealerDoctorCheck(projectRoot));
+  // T14876: CLEO-owned processes that look stuck, with a stop command (read-only).
+  checks.push(await stuckProcessesDoctorCheck(projectRoot));
 
   // Agent definition presence check
   const agentDefPath = join(getAgentsHome(), 'agents', 'cleo-subagent');
@@ -1522,6 +1814,36 @@ async function repairCaampMarkers(projectRoot: string): Promise<FixResult> {
   }
 }
 
+/**
+ * The `injection_health` fixer behind `cleo doctor --fix`: heal damaged or
+ * duplicated CAAMP markers, then refresh the project's existing managed blocks
+ * the way `cleo upgrade` does, which also replaces a stale embedded protocol
+ * copy (T15040). Text outside the markers is left byte-identical.
+ *
+ * @param projectRoot - Project whose instruction files are repaired.
+ * @returns What the repair did; `skipped` when every block was current.
+ *
+ * @example
+ * ```typescript
+ * const result = await fixInjectionHealth('/path/to/project');
+ * ```
+ */
+export async function fixInjectionHealth(projectRoot: string): Promise<FixResult> {
+  const { ensureInjection } = await import('../injection.js');
+  // Heal damaged/duplicated markers BEFORE re-injecting. `ensureInjection`
+  // alone cannot repair a damaged marker — re-running injection is what
+  // produced the duplicate blocks in the first place (T12051).
+  const repair = await repairCaampMarkers(projectRoot);
+  // T13409: a repair refreshes existing managed blocks only, keeping their form.
+  const r = await ensureInjection(projectRoot, { mode: 'upgrade' });
+  const details = r.details ?? r.action;
+  return {
+    check: 'injection_health',
+    action: r.action === 'skipped' && repair.action !== 'fixed' ? 'skipped' : 'fixed',
+    message: repair.action === 'fixed' ? `${repair.message}; ${details}` : details,
+  };
+}
+
 // SSoT-EXEMPT:engine-migration-T1571
 export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> {
   const {
@@ -1536,7 +1858,6 @@ export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> 
   } = await import('../scaffold.js');
   const { ensureGitHooks } = await import('../hooks.js');
   const { ensureGlobalSchemas } = await import('../schema-management.js');
-  const { ensureInjection } = await import('../injection.js');
 
   const report = await coreDoctorReport(projectRoot);
   const failedChecks = report.checks.filter((c) => c.status !== 'ok');
@@ -1618,20 +1939,7 @@ export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> 
         message: msg,
       };
     },
-    injection_health: async () => {
-      // Heal damaged/duplicated markers BEFORE re-injecting. `ensureInjection`
-      // alone cannot repair a damaged marker — re-running injection is what
-      // produced the duplicate blocks in the first place (T12051).
-      const repair = await repairCaampMarkers(projectRoot);
-      // T13409: a repair refreshes existing managed blocks only, keeping their form.
-      const r = await ensureInjection(projectRoot, { mode: 'upgrade' });
-      const details = r.details ?? r.action;
-      return {
-        check: 'injection_health',
-        action: r.action === 'skipped' && repair.action !== 'fixed' ? 'skipped' : 'fixed',
-        message: repair.action === 'fixed' ? `${repair.message}; ${details}` : details,
-      };
-    },
+    injection_health: () => fixInjectionHealth(projectRoot),
     cleo_structure: async () => {
       const r = await ensureCleoStructure(projectRoot);
       return {

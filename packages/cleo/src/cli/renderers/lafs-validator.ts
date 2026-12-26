@@ -27,6 +27,7 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { resolveErrorRecovery } from '@cleocode/core/errors';
 
 /**
  * Shape violation report for a canonical CLI envelope.
@@ -201,6 +202,8 @@ export function emitLafsViolation(err: LafsViolationError): void {
       code: ExitCode.LAFS_VIOLATION,
       codeName: 'E_LAFS_VIOLATION',
       message: err.message,
+      // T14867 AC1: the same recovery block every error envelope carries.
+      ...resolveErrorRecovery({ codeName: 'E_LAFS_VIOLATION', exitCode: ExitCode.LAFS_VIOLATION }),
       details: {
         report: err.report,
       },

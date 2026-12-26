@@ -12,12 +12,15 @@ import { formatProjectManifest } from '@cleocode/paths';
 import { describe, expect, it } from 'vitest';
 import {
   _resetTopMemoryForTest,
+  aggregateMemoryConsumers,
   memoryPressureCause,
   parseLsofCwd,
   parsePsMemory,
   parseTopMemory,
   processCwds,
   projectOfDir,
+  TOP_MEMORY_COOLDOWN_MS,
+  TOP_MEMORY_TIMEOUT_MS,
   topMemoryConsumers,
   withProjects,
 } from '../top-memory.js';
@@ -187,5 +190,91 @@ describe('the project each memory user runs in (T14206)', () => {
     } finally {
       rmSync(t.root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('top-memory timeout, cooldown and multi-process aggregation (T15243)', () => {
+  it('uses a >=5s timeout and recovers from a transient top timeout after cooldown', () => {
+    expect(TOP_MEMORY_TIMEOUT_MS).toBeGreaterThanOrEqual(5_000);
+    expect(TOP_MEMORY_COOLDOWN_MS).toBeGreaterThan(0);
+
+    _resetTopMemoryForTest();
+    let nowMs = 1_000_000;
+    let topShouldFail = true;
+    const calls: string[] = [];
+    const run = (cmd: string): string => {
+      calls.push(cmd);
+      if (cmd.endsWith('top')) {
+        if (topShouldFail) throw new Error('ETIMEDOUT');
+        return 'PID MEM COMMAND\n83406 3227M RobloxStudio\n';
+      }
+      return ' 109 1553408 fseventsd\n';
+    };
+
+    try {
+      // First call fails top and falls back to ps.
+      const first = topMemoryConsumers(3, 'darwin', run, () => nowMs);
+      expect(first?.[0]?.command).toBe('fseventsd');
+      expect(calls).toEqual(['/usr/bin/top', '/bin/ps']);
+
+      // Inside cooldown: skips top and uses ps directly.
+      nowMs += TOP_MEMORY_COOLDOWN_MS - 1_000;
+      topShouldFail = false;
+      topMemoryConsumers(3, 'darwin', run, () => nowMs);
+      expect(calls).toEqual(['/usr/bin/top', '/bin/ps', '/bin/ps']);
+
+      // Past cooldown: retries top and recovers macOS footprint attribution.
+      nowMs += 2_000;
+      const recovered = topMemoryConsumers(3, 'darwin', run, () => nowMs);
+      expect(calls).toEqual(['/usr/bin/top', '/bin/ps', '/bin/ps', '/usr/bin/top']);
+      expect(recovered).toEqual([
+        { pid: 83406, command: 'RobloxStudio', footprintBytes: 3227 * 1024 ** 2 },
+      ]);
+    } finally {
+      _resetTopMemoryForTest();
+    }
+  });
+
+  it('aggregates multi-process apps accurately by command name and formats them in cause', () => {
+    const raw = [
+      { pid: 83406, command: 'RobloxStudio', footprintBytes: Math.round(3.15 * GIB) },
+      { pid: 91990, command: 'RobloxStudio', footprintBytes: Math.round(3.11 * GIB) },
+      { pid: 87392, command: 'RobloxStudio', footprintBytes: Math.round(3.1 * GIB) },
+      { pid: 100, command: 'loginwindow', footprintBytes: Math.round(2.13 * GIB) },
+      { pid: 200, command: '/usr/local/bin/codex', footprintBytes: Math.round(1.83 * GIB) },
+    ];
+    const aggregated = aggregateMemoryConsumers(raw, 3);
+    expect(aggregated).toHaveLength(3);
+    expect(aggregated[0]).toEqual({
+      pid: 83406,
+      command: 'RobloxStudio',
+      footprintBytes: raw[0]!.footprintBytes + raw[1]!.footprintBytes + raw[2]!.footprintBytes,
+      count: 3,
+      pids: [83406, 91990, 87392],
+    });
+    expect(aggregated[1]).toEqual({
+      pid: 100,
+      command: 'loginwindow',
+      footprintBytes: raw[3]!.footprintBytes,
+    });
+    expect(aggregated[2]).toEqual({
+      pid: 200,
+      command: '/usr/local/bin/codex',
+      footprintBytes: raw[4]!.footprintBytes,
+    });
+
+    const reading: MemoryPressureReading = {
+      score: 40,
+      fullStall: 0,
+      refuseAbove: 25,
+      resumeAtOrBelow: 15,
+      latched: false,
+      memAvailableBytes: null,
+      summary: 'kernel level warning',
+      topConsumers: { sampledAtMs: 0, processes: aggregated },
+    };
+    const cause = memoryPressureCause(reading);
+    expect(cause).toContain('RobloxStudio × 3: 9.4 GiB (pids 83406, 91990, 87392)');
+    expect(cause).toContain('loginwindow pid 100 2.1 GiB');
   });
 });

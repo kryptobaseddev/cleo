@@ -494,9 +494,10 @@ describe('project hook delivery', () => {
   it('keeps the existing heavy-hook classifier eligible without altering its generated entry', async () => {
     const opts = await options();
     await syncProjectHookProviders(opts);
-    const { codexHooksSharedReason } = await import(
+    const { planCodexProjectHookMigration } = await import(
       '../providers/shared/heavy-command-hook-install.js'
     );
-    expect(codexHooksSharedReason(opts.projectRoot, false)).toBeNull();
+    // Project-hook entries are not the heavy-command hooks Codex now reads globally (T14999).
+    expect(planCodexProjectHookMigration(opts.projectRoot)).toEqual([]);
   });
 });
