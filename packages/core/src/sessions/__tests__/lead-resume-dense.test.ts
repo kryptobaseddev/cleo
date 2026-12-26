@@ -5,10 +5,11 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Task } from '@cleocode/contracts';
+import type { Session, Task } from '@cleocode/contracts';
 import { formatProjectManifest } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTaskAccessor } from '../../store/data-accessor.js';
+import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
@@ -196,6 +197,62 @@ describe('long notes (T15916)', () => {
     );
     expect(bytes(view)).toBeLessThanOrEqual(8192);
   });
+});
+
+it('shows the action, every hold and the crashed sessions of a dense project together (T15916, T15912)', async () => {
+  const accessor = await getTaskAccessor(root);
+  const at = new Date(Date.now() - 10 * 60_000).toISOString();
+  const ids = ['T91', 'T92'].map((taskId) => ({ taskId, sessionId: `ses_20261226100001_${taskId}` }));
+  for (const { taskId, sessionId } of ids) {
+    const session: Session = {
+      id: sessionId,
+      name: sessionId,
+      status: 'active',
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: at,
+      lastActivity: at,
+    };
+    await accessor.upsertSingleSession(session);
+    const provider = `env:CLAUDE_CODE_SESSION_ID=${sessionId}`;
+    // A process that no longer runs: this pid started long before the machine did.
+    await bindTerminalToSession(sessionId, root, [
+      { key: provider, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
+      {
+        key: `harness:claude:900001@Thu Jan 1 00:00:00 1970|${provider}`,
+        source: 'process',
+        kind: 'harness',
+      },
+    ]);
+    const task: Task = {
+      id: taskId,
+      title: `Work ${taskId}`,
+      description: 'Fixture',
+      status: 'pending',
+      type: 'task',
+      priority: 'high',
+      createdAt: at,
+      updatedAt: at,
+    };
+    await accessor.upsertSingleTask(task);
+    await accessor.claimTask(taskId, { sessionId, agentId: null, mode: 'acquire' });
+  }
+  for (const size of [40, 420, 12_000]) {
+    fill(size, 'Δ');
+    await save();
+    for (const heads of [HEADS, [HEADS[0]!, MOVED[1]!, HEADS[2]!]]) {
+      github(heads);
+      const view = await resume();
+      expect(view, String(size)).toMatchObject({ savedNextAction: ACTION, blockers: BLOCKERS });
+      expect(view?.holds.some(({ text }) => text.includes('STOP'))).toBe(true);
+      expect(view?.crashedSessions?.count).toBe(2);
+      const shown = view?.crashedSessions?.sessions ?? [];
+      expect(shown.length).toBeGreaterThan(0);
+      for (const { sessionId, adopt } of shown) expect(adopt).toBe(`cleo claim adopt ${sessionId}`);
+      if (heads !== HEADS) expect(view?.statusReason).toContain('PR #335 moved since the checkpoint');
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+    }
+  }
 });
 
 describe('PRs that changed after the checkpoint (T15916)', () => {
