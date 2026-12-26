@@ -4,14 +4,21 @@
  * @task T15869
  */
 
+import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { GoalTimerWait, GoalWaitOutcome } from '@cleocode/contracts/goal-wait.js';
+import { promisify } from 'node:util';
+import type {
+  GoalExternalWait,
+  GoalTimerWait,
+  GoalWaitOutcome,
+} from '@cleocode/contracts/goal-wait.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeDb } from '../../store/sqlite.js';
 import {
   getGoalWait,
+  getGoalWaitSnapshot,
   listDueGoalWaits,
   recordGoalWait,
   recordGoalWaitOutcome,
@@ -19,23 +26,25 @@ import {
 } from '../wait-store.js';
 
 let projectRoot: string;
+const T0 = 1_798_000_000_000;
+const execFileAsync = promisify(execFile);
 
 const WAIT: GoalTimerWait = {
   version: 1,
   waitId: 'wait-1',
   generation: 4,
   holder: { goalSlug: 'goal-a', runId: 'run-a', taskId: 'T15869' },
-  createdAt: 1_000,
+  createdAt: T0,
   checks: 0,
-  nextCheckAt: 2_000,
-  expiresAt: 5_000,
+  nextCheckAt: T0 + 1_000,
+  expiresAt: T0 + 4_000,
   cadence: { minIntervalMs: 10, maxIntervalMs: 100, factor: 2 },
   evaluation: 'host',
   wake: 'poll',
   onIdentityChange: 'supersede',
   reason: 'wait for the host condition',
   kind: 'timer',
-  until: 2_000,
+  until: T0 + 1_000,
 };
 
 const OUTCOME: GoalWaitOutcome = {
@@ -43,9 +52,17 @@ const OUTCOME: GoalWaitOutcome = {
   waitId: WAIT.waitId,
   generation: WAIT.generation,
   outcome: 'resolved',
-  observedAt: 3_000,
+  observedAt: T0 + 2_000,
   evidence: ['test-run:goal-wait'],
 };
+
+function malformedWait(value: object): GoalExternalWait {
+  return JSON.parse(JSON.stringify(value)) as GoalExternalWait;
+}
+
+function malformedOutcome(value: object): GoalWaitOutcome {
+  return JSON.parse(JSON.stringify(value)) as GoalWaitOutcome;
+}
 
 beforeEach(() => {
   vi.stubEnv('CLEO_ROOT', undefined);
@@ -75,9 +92,9 @@ describe('goal wait store', () => {
     closeDb();
 
     expect(await getGoalWait(WAIT.waitId, projectRoot)).toEqual(WAIT);
-    expect(await listDueGoalWaits(WAIT.holder, 1_999, projectRoot)).toEqual([]);
-    expect(await listDueGoalWaits(WAIT.holder, 2_000, projectRoot)).toEqual([WAIT]);
-    expect(await listDueGoalWaits({ goalSlug: 'goal-a' }, 2_000, projectRoot)).toHaveLength(2);
+    expect(await listDueGoalWaits(WAIT.holder, T0 + 999, projectRoot)).toEqual([]);
+    expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([WAIT]);
+    expect(await listDueGoalWaits({ goalSlug: 'goal-a' }, T0 + 1_000, projectRoot)).toHaveLength(2);
   });
 
   it('survives a crash after the outcome and resumes the exact holder once', async () => {
@@ -97,6 +114,10 @@ describe('goal wait store', () => {
       holder: WAIT.holder,
       outcome: OUTCOME,
     });
+    expect(await getGoalWait(WAIT.waitId, projectRoot)).toEqual({
+      ...WAIT,
+      generation: WAIT.generation + 1,
+    });
     expect(
       await resumeGoalWait(
         { version: 1, waitId: WAIT.waitId, generation: WAIT.generation },
@@ -104,9 +125,9 @@ describe('goal wait store', () => {
       ),
     ).toEqual({
       ok: false,
-      refusal: { code: 'E_WAIT_ALREADY_RESUMED', currentGeneration: WAIT.generation + 1 },
+      refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: WAIT.generation + 1 },
     });
-    expect(await listDueGoalWaits(WAIT.holder, 3_000, projectRoot)).toEqual([]);
+    expect(await listDueGoalWaits(WAIT.holder, T0 + 2_000, projectRoot)).toEqual([]);
   });
 
   it('refuses non-terminal resume, stale writers and stale continuations', async () => {
@@ -127,8 +148,14 @@ describe('goal wait store', () => {
 
     await recordGoalWaitOutcome(OUTCOME, projectRoot);
     await expect(
-      recordGoalWaitOutcome({ ...OUTCOME, observedAt: 3_001, evidence: ['retry'] }, projectRoot),
+      recordGoalWaitOutcome({ ...OUTCOME, observedAt: T0 + 2_001 }, projectRoot),
     ).resolves.toEqual(OUTCOME);
+    await expect(
+      recordGoalWaitOutcome(
+        { ...OUTCOME, observedAt: T0 + 2_001, evidence: ['retry'] },
+        projectRoot,
+      ),
+    ).rejects.toMatchObject({ code: 'E_WAIT_ALREADY_RESOLVED' });
     expect(
       await resumeGoalWait(
         { version: 1, waitId: WAIT.waitId, generation: WAIT.generation - 1 },
@@ -138,5 +165,163 @@ describe('goal wait store', () => {
       ok: false,
       refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: WAIT.generation },
     });
+  });
+
+  it('refuses conflicting retries, holder-busy writes and stale superseding generations', async () => {
+    await recordGoalWait(WAIT, projectRoot);
+    await expect(
+      recordGoalWait({ ...WAIT, reason: 'a different condition' }, projectRoot),
+    ).rejects.toMatchObject({ code: 'E_WAIT_CONFLICT' });
+    await expect(
+      recordGoalWait({ ...WAIT, waitId: 'wait-busy', generation: 5 }, projectRoot),
+    ).rejects.toMatchObject({ code: 'E_WAIT_HOLDER_BUSY' });
+    await expect(
+      recordGoalWait(
+        { ...WAIT, waitId: 'wait-stale', generation: 3, supersedesWaitId: WAIT.waitId },
+        projectRoot,
+      ),
+    ).rejects.toMatchObject({ code: 'E_WAIT_STALE_GENERATION' });
+    expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([WAIT]);
+  });
+
+  it('supersedes a waiting row atomically and points its stale resume at the successor', async () => {
+    const successor: GoalTimerWait = {
+      ...WAIT,
+      waitId: 'wait-2',
+      generation: WAIT.generation + 1,
+      supersedesWaitId: WAIT.waitId,
+    };
+    await recordGoalWait(WAIT, projectRoot);
+    await recordGoalWait(successor, projectRoot);
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toMatchObject({
+      outcome: { outcome: 'superseded', successorWaitId: successor.waitId },
+    });
+    expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([successor]);
+    expect(
+      await resumeGoalWait(
+        { version: 1, waitId: WAIT.waitId, generation: WAIT.generation },
+        projectRoot,
+      ),
+    ).toEqual({
+      ok: false,
+      refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: successor.generation },
+    });
+  });
+
+  it('keeps terminal outcomes intact and advances the holder fence after resume', async () => {
+    await recordGoalWait(WAIT, projectRoot);
+    await recordGoalWaitOutcome(OUTCOME, projectRoot);
+    await expect(
+      recordGoalWait(
+        {
+          ...WAIT,
+          waitId: 'wait-terminal-successor',
+          generation: 5,
+          supersedesWaitId: WAIT.waitId,
+        },
+        projectRoot,
+      ),
+    ).rejects.toMatchObject({ code: 'E_WAIT_HOLDER_BUSY' });
+    expect(
+      await resumeGoalWait(
+        { version: 1, waitId: WAIT.waitId, generation: WAIT.generation },
+        projectRoot,
+      ),
+    ).toMatchObject({ ok: true, generation: 5, outcome: OUTCOME });
+    await expect(
+      recordGoalWait(
+        { ...WAIT, waitId: 'wait-after-resume', generation: 5, supersedesWaitId: WAIT.waitId },
+        projectRoot,
+      ),
+    ).rejects.toMatchObject({ code: 'E_WAIT_STALE_GENERATION' });
+    const next: GoalTimerWait = {
+      ...WAIT,
+      waitId: 'wait-after-resume',
+      generation: 6,
+      supersedesWaitId: WAIT.waitId,
+    };
+    expect(await recordGoalWait(next, projectRoot)).toEqual(next);
+  });
+
+  it.each([
+    { descriptor: { ...WAIT, holder: undefined }, code: 'E_WAIT_HOLDER_INVALID' },
+    { descriptor: { ...WAIT, kind: 'future-condition' }, code: 'E_WAIT_KIND_UNSUPPORTED' },
+    {
+      descriptor: {
+        ...WAIT,
+        kind: 'ci',
+        ref: 'run-1',
+        repository: 'owner/repo',
+        workflow: 'CI',
+        headSha: 'a'.repeat(40),
+        awaits: '',
+      },
+      code: 'E_WAIT_EMPTY_TARGET',
+    },
+    { descriptor: { ...WAIT, createdAt: 1_798_000_000 }, code: 'E_WAIT_TIMESTAMP_INVALID' },
+  ])('refuses a malformed descriptor with $code and a fix', async ({ descriptor, code }) => {
+    await expect(recordGoalWait(malformedWait(descriptor), projectRoot)).rejects.toMatchObject({
+      code,
+      fix: expect.stringContaining('cleo goal wait'),
+    });
+  });
+
+  it.each([
+    {
+      outcome: { ...OUTCOME, outcome: 'superseded', successorWaitId: undefined },
+      code: 'E_WAIT_INPUT_INVALID',
+    },
+    { outcome: { ...OUTCOME, outcome: 'unexpected' }, code: 'E_WAIT_INPUT_INVALID' },
+    {
+      outcome: { ...OUTCOME, outcome: 'failed', evidence: undefined },
+      code: 'E_WAIT_EVIDENCE_REQUIRED',
+    },
+    {
+      outcome: { ...OUTCOME, observedAt: 1_798_000_000 },
+      code: 'E_WAIT_TIMESTAMP_INVALID',
+    },
+  ])('refuses a malformed outcome with $code', async ({ outcome, code }) => {
+    await recordGoalWait(WAIT, projectRoot);
+    await expect(
+      recordGoalWaitOutcome(malformedOutcome(outcome), projectRoot),
+    ).rejects.toMatchObject({ code, fix: expect.stringContaining('cleo goal wait') });
+  });
+
+  it('lets exactly one competing record win a holder', async () => {
+    const results = await Promise.allSettled([
+      recordGoalWait({ ...WAIT, waitId: 'race-a' }, projectRoot),
+      recordGoalWait({ ...WAIT, waitId: 'race-b', generation: 5 }, projectRoot),
+    ]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find((result) => result.status === 'rejected');
+    expect(rejected).toMatchObject({ reason: { code: 'E_WAIT_HOLDER_BUSY' } });
+  });
+
+  it('gives one winner and one typed stale loser in a real two-process resume race', async () => {
+    await recordGoalWait(WAIT, projectRoot);
+    await recordGoalWaitOutcome(OUTCOME, projectRoot);
+    closeDb();
+    const moduleUrl = new URL('../../../dist/goal/wait-store.js', import.meta.url).href;
+    const source =
+      `const { resumeGoalWait } = await import(${JSON.stringify(moduleUrl)});\n` +
+      `const result = await resumeGoalWait(${JSON.stringify({ version: 1, waitId: WAIT.waitId, generation: WAIT.generation })}, ${JSON.stringify(projectRoot)});\n` +
+      'process.stdout.write(JSON.stringify(result));';
+    const run = () =>
+      execFileAsync(process.execPath, ['--input-type=module', '--eval', source], {
+        cwd: projectRoot,
+        env: { ...process.env, CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1' },
+        timeout: 30_000,
+      });
+    const runs = await Promise.all([run(), run()]);
+    const results = runs.map(
+      ({ stdout }) => JSON.parse(stdout) as Awaited<ReturnType<typeof resumeGoalWait>>,
+    );
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    expect(results.filter((result) => !result.ok)).toEqual([
+      {
+        ok: false,
+        refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: WAIT.generation + 1 },
+      },
+    ]);
   });
 });

@@ -25,6 +25,11 @@ CREATE INDEX IF NOT EXISTS `idx_tasks_goal_wait_due`
   ON `tasks_goal_wait` (`goal_slug`, `run_id`, `status`, `next_check_at`);
 --> statement-breakpoint
 
+CREATE UNIQUE INDEX IF NOT EXISTS `idx_tasks_goal_wait_holder_live`
+  ON `tasks_goal_wait` (`goal_slug`, `run_id`)
+  WHERE `status` IN ('waiting', 'outcome');
+--> statement-breakpoint
+
 CREATE UNIQUE INDEX IF NOT EXISTS `idx_tasks_goal_wait_uid`
   ON `tasks_goal_wait` (`uid`);
 --> statement-breakpoint

@@ -20,21 +20,22 @@ vi.mock('@cleocode/core/paths.js', async (importOriginal) => {
   return { ...actual, getProjectRoot: () => state.root };
 });
 
+const T0 = 1_798_000_000_000;
 const WAIT: GoalTimerWait = {
   version: 1,
   waitId: 'wait-cli',
   generation: 4,
   holder: { goalSlug: 'goal-a', runId: 'run-a', taskId: 'T15869' },
-  createdAt: 1_000,
+  createdAt: T0,
   checks: 0,
-  nextCheckAt: 2_000,
+  nextCheckAt: T0 + 1_000,
   cadence: { minIntervalMs: 10, maxIntervalMs: 100, factor: 2 },
   evaluation: 'host',
   wake: 'poll',
   onIdentityChange: 'supersede',
   reason: 'CLI integration',
   kind: 'timer',
-  until: 2_000,
+  until: T0 + 1_000,
 };
 
 const OUTCOME: GoalWaitOutcome = {
@@ -42,7 +43,7 @@ const OUTCOME: GoalWaitOutcome = {
   waitId: WAIT.waitId,
   generation: WAIT.generation,
   outcome: 'resolved',
-  observedAt: 3_000,
+  observedAt: T0 + 2_000,
 };
 
 const format = getFormatContext();
@@ -79,13 +80,13 @@ async function runWait(verb: WaitVerb, args: Record<string, unknown>): Promise<v
 function envelope(): {
   success: boolean;
   data?: Record<string, unknown>;
-  error?: { code: string; details?: { currentGeneration?: number } };
+  error?: { code: string; fix?: string | null; details?: { currentGeneration?: number } };
 } {
   const call = out.mock.calls.at(-1)?.[0];
   return JSON.parse(String(call)) as {
     success: boolean;
     data?: Record<string, unknown>;
-    error?: { code: string; details?: { currentGeneration?: number } };
+    error?: { code: string; fix?: string | null; details?: { currentGeneration?: number } };
   };
 }
 
@@ -98,7 +99,7 @@ describe('cleo goal wait', () => {
     await runWait('show', { _: [WAIT.waitId], waitId: WAIT.waitId });
     expect(envelope()).toMatchObject({ success: true, data: { wait: WAIT } });
 
-    await runWait('due', { goal: 'goal-a', run: 'run-a', now: '2000' });
+    await runWait('due', { goal: 'goal-a', run: 'run-a', now: String(T0 + 1_000) });
     expect(envelope()).toMatchObject({ success: true, data: { waits: [WAIT] } });
 
     await runWait('outcome', { outcome: JSON.stringify(OUTCOME) });
@@ -110,11 +111,17 @@ describe('cleo goal wait', () => {
       data: { holder: WAIT.holder, outcome: OUTCOME, generation: 5 },
     });
 
+    await runWait('show', { _: [WAIT.waitId], waitId: WAIT.waitId });
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: { wait: { ...WAIT, generation: 5 }, outcome: OUTCOME },
+    });
+
     await runWait('resume', { wait: WAIT.waitId, generation: '4' });
     expect(process.exitCode).toBe(1);
     expect(envelope()).toMatchObject({
       success: false,
-      error: { code: 'E_WAIT_ALREADY_RESUMED', details: { currentGeneration: 5 } },
+      error: { code: 'E_WAIT_STALE_GENERATION', details: { currentGeneration: 5 } },
     });
   });
 
@@ -129,9 +136,38 @@ describe('cleo goal wait', () => {
       descriptor: { ...WAIT, kind: 'task', ref: 'T15869', awaits: [] },
       code: 'E_WAIT_EMPTY_TARGET',
     },
+    {
+      name: 'empty CI targets',
+      descriptor: {
+        ...WAIT,
+        kind: 'ci',
+        ref: 'run-1',
+        repository: 'owner/repo',
+        workflow: 'CI',
+        headSha: 'a'.repeat(40),
+        awaits: '',
+      },
+      code: 'E_WAIT_EMPTY_TARGET',
+    },
+    {
+      name: 'unknown kinds',
+      descriptor: { ...WAIT, kind: 'future-condition' },
+      code: 'E_WAIT_KIND_UNSUPPORTED',
+    },
+    {
+      name: 'missing holders',
+      descriptor: { ...WAIT, holder: undefined },
+      code: 'E_WAIT_HOLDER_INVALID',
+    },
+    {
+      name: 'seconds-scale timestamps',
+      descriptor: { ...WAIT, createdAt: 1_798_000_000 },
+      code: 'E_WAIT_TIMESTAMP_INVALID',
+    },
   ])('refuses $name through an error envelope', async ({ descriptor, code }) => {
     await runWait('record', { descriptor: JSON.stringify(descriptor) });
     expect(process.exitCode).toBe(1);
     expect(envelope()).toMatchObject({ success: false, error: { code } });
+    expect(envelope().error?.fix).toContain('cleo goal wait');
   });
 });

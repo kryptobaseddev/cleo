@@ -130,7 +130,7 @@ export const tasksGoalWait = sqliteTable(
     kind: text('kind').notNull(),
     /** Full versioned descriptor, read through `json(descriptor)`. */
     descriptor: jsonb<GoalExternalWait>('descriptor').notNull(),
-    /** Lifecycle state: `waiting`, `outcome`, or `resumed`. */
+    /** Lifecycle state: `waiting`, `outcome`, `superseded`, or `resumed`. */
     status: text('status').notNull().default('waiting'),
     /** Current terminal outcome once observed, read through `json(outcome)`. */
     outcome: jsonb<GoalWaitOutcome>('outcome'),
@@ -153,6 +153,9 @@ export const tasksGoalWait = sqliteTable(
       table.nextCheckAt,
     ),
     uniqueIndex('idx_tasks_goal_wait_uid').on(table.uid),
+    uniqueIndex('idx_tasks_goal_wait_holder_live')
+      .on(table.goalSlug, table.runId)
+      .where(sql`status IN ('waiting', 'outcome')`),
   ],
 );
 

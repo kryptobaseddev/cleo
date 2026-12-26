@@ -33,11 +33,21 @@ import { cliError, cliOutput, humanWarn } from '../renderers/index.js';
 
 function failGoalWait(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
+  const coded =
+    error instanceof Error
+      ? (error as Error & { code?: unknown; codeName?: unknown; fix?: unknown })
+      : null;
   const code =
-    error instanceof Error && 'code' in error && typeof error.code === 'string'
-      ? error.code
-      : 'E_GOAL_WAIT';
-  cliError(message, code);
+    typeof coded?.codeName === 'string'
+      ? coded.codeName
+      : typeof coded?.code === 'string'
+        ? coded.code
+        : 'E_GOAL_WAIT';
+  const fix =
+    typeof coded?.fix === 'string' && coded.fix.trim()
+      ? coded.fix
+      : 'Run `cleo goal wait --help`, correct the input, and retry.';
+  cliError(message, code, { fix });
   process.exitCode = 1;
 }
 
@@ -381,6 +391,7 @@ const waitResumeCommand = defineCommand({
       if (!result.ok) {
         cliError(`Goal wait resume refused: ${result.refusal.code}`, result.refusal.code, {
           details: { currentGeneration: result.refusal.currentGeneration },
+          fix: `Run \`cleo goal wait show ${String(args.wait ?? '')}\` and retry with its current generation.`,
         });
         process.exitCode = 1;
         return;
