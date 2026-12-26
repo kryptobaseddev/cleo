@@ -78,6 +78,7 @@ import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
+import { failOnLeaseRefusal } from '../store/writer-lease.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
 import { OWNER_DECISION_LABEL, openOwnerQuestionIds } from '../tasks/owner-ask.js';
@@ -3302,6 +3303,14 @@ export async function computeLeadContinuity(
   projectRoot: string,
   options: Pick<ResumeBoardOptions, 'prs' | 'mbx' | 'reconcile' | 'reconcileOptions'> = {},
 ): Promise<ResumeLeadView | null> {
+  return failOnLeaseRefusal(() => readLeadContinuity(projectRoot, options));
+}
+
+/** Read the lead view for {@link computeLeadContinuity}. */
+async function readLeadContinuity(
+  projectRoot: string,
+  options: Pick<ResumeBoardOptions, 'prs' | 'mbx' | 'reconcile' | 'reconcileOptions'>,
+): Promise<ResumeLeadView | null> {
   const { prs = true, mbx = true } = options;
   await getTaskAccessor(projectRoot);
   // Look before recovering or calling GitHub: without a handoff the full board does both itself.
@@ -4875,7 +4884,7 @@ export async function computeResumeBoard(
   projectRoot: string,
   options: ResumeBoardOptions = {},
 ): Promise<ResumeBoard> {
-  return (await readResumeBoardSnapshot(projectRoot, options)).board;
+  return (await failOnLeaseRefusal(() => readResumeBoardSnapshot(projectRoot, options))).board;
 }
 
 /** Read one consistent board and retain the task keys needed to resize its page. */
@@ -5569,11 +5578,8 @@ export async function computeFittedResumeBoard(
     options.limit === undefined &&
     !options.cursor &&
     !options.gitCursor;
-  const { board, rows, more, revision, assess, refreshWarnings } = await readResumeBoardSnapshot(
-    projectRoot,
-    options,
-    budget,
-    prioritizeRecovery,
+  const { board, rows, more, revision, assess, refreshWarnings } = await failOnLeaseRefusal(() =>
+    readResumeBoardSnapshot(projectRoot, options, budget, prioritizeRecovery),
   );
   const { resizeResumeGitPage, attachResumePrs, unassessedResumeGit } = await import(
     './resume-git.js'

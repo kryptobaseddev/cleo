@@ -76,6 +76,7 @@ import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
+import { pushWarning } from '../output.js';
 import { observeOperation } from './background-ops.js';
 import {
   getDualScopeNativeDb,
@@ -260,6 +261,7 @@ export function _resetWriterLeaseStateForTest(): void {
   _grantMemo.clear();
   _inflightAcquire.clear();
   _blockedSince.clear();
+  _warnedHolders.clear();
   _nativeDbResolver = defaultNativeDbResolver;
   _dbPathResolver = resolveDualScopeDbPath;
 }
@@ -721,14 +723,19 @@ function couldBeCleo(pid: number): boolean {
   }
 }
 
+/**
+ * What is known of a contended holder: gone, not provably gone, or (`at-ttl`)
+ * not found here, but perhaps running elsewhere until its TTL passes.
+ */
+type HolderVerdict = boolean | 'at-ttl';
+
 /** Whether the process now using a live `pid` is provably not the row's holder. */
-async function isPidReused(row: ActiveLeaseRow, silentMs: number): Promise<boolean> {
+async function isPidReused(row: ActiveLeaseRow, silentMs: number): Promise<HolderVerdict> {
   const own = ownOrigin();
   const holder = parseOrigin(row);
-  const expired = silentMs > row.ttl_ms;
   if (own && holder && process.platform === 'linux') {
     // Another boot (or machine): nothing running here can be the holder.
-    if (holder.boot !== own.boot) return expired;
+    if (holder.boot !== own.boot) return 'at-ttl';
     if (holder.namespace === own.namespace) {
       try {
         const ticks = procStatStartTicks(readFileSync(`/proc/${row.holder_pid}/stat`, 'utf-8'));
@@ -738,13 +745,14 @@ async function isPidReused(row: ActiveLeaseRow, silentMs: number): Promise<boole
       }
     }
   } else if (own && holder) {
-    if (holder.boot !== own.boot && !expired) return false;
     // Both are wall times stamped when a process began, so a later clock step moves neither.
     const start = await processStartMs(row.holder_pid);
-    return start !== null && start > holder.start + START_MARGIN_MS;
+    if (start === null || start <= holder.start + START_MARGIN_MS) return false;
+    return holder.boot === own.boot || 'at-ttl';
   }
   // The wall clock may have been wrong at the grant, so it never decides alone.
-  if (!expired || silentMs <= UNPROVEN_SILENCE_MS || couldBeCleo(row.holder_pid)) return false;
+  if (silentMs <= Math.max(row.ttl_ms, UNPROVEN_SILENCE_MS) || couldBeCleo(row.holder_pid))
+    return false;
   const start = await processStartMs(row.holder_pid);
   return start !== null && start > row.acquired_at + UNPROVEN_START_MARGIN_MS;
 }
@@ -767,28 +775,109 @@ function blockedSince(row: ActiveLeaseRow): number {
 /**
  * Whether the holder of an active row provably no longer runs (T15932). A
  * holder from this host and pid namespace is gone as soon as the kernel does
- * not know its pid. Any other holder must also have outlived its TTL, because
- * its pid may name a live process in another container. Doubt answers false.
+ * not know its pid. So is one without an origin (an older CLEO), except on
+ * Linux, where such a pid may name a live process in another container and no
+ * reading of the row or of this host tells: that one must also outlive its TTL,
+ * as must a holder known to be from elsewhere. Doubt answers false.
  *
  * @param row - The active row another holder owns.
  * @param judged - This acquire's earlier answers for live pids, so a wait probes a holder once.
  */
-async function isHolderGone(row: ActiveLeaseRow, judged: Map<string, boolean>): Promise<boolean> {
+async function isHolderGone(
+  row: ActiveLeaseRow,
+  judged: Map<string, HolderVerdict>,
+): Promise<HolderVerdict> {
   const silentMs = Date.now() - row.heartbeat_at;
   const liveness = probePidLiveness(row.holder_pid);
   if (liveness === 'unknown') return false;
   if (liveness === 'gone') {
     const own = ownOrigin();
     const holder = parseOrigin(row);
-    const here = own !== null && holder?.boot === own.boot && holder.namespace === own.namespace;
-    return here || silentMs > row.ttl_ms;
+    const here = holder
+      ? holder.boot === own?.boot && holder.namespace === own.namespace
+      : process.platform !== 'linux';
+    return here || silentMs > row.ttl_ms || 'at-ttl';
   }
   const key = `${row.holder_id}:${row.epoch}`;
-  const known = judged.get(key);
-  if (known !== undefined) return known;
-  const reused = await isPidReused(row, silentMs);
+  const reused = judged.get(key) ?? (await isPidReused(row, silentMs));
   judged.set(key, reused);
-  return reused;
+  return reused === 'at-ttl' && silentMs > row.ttl_ms ? true : reused;
+}
+
+/** Slack that lets the first check after a TTL has passed run before the wait ends. */
+const TTL_WAIT_SLACK_MS = 1_000;
+
+/**
+ * When a wait for the holder of `row` ends: `windowMs` after this process first
+ * met it, or after `begun` if sooner. A holder that is gone once its TTL passes
+ * is waited for until then, so the wait ends in a grant and not in a refusal.
+ */
+function waitDeadline(
+  row: ActiveLeaseRow,
+  verdict: HolderVerdict,
+  begun: number,
+  windowMs: number,
+): number {
+  const since = blockedSince(row);
+  const window = Math.min(since, begun) + windowMs;
+  if (verdict !== 'at-ttl') return window;
+  return Math.max(window, Math.min(row.heartbeat_at, since) + row.ttl_ms + TTL_WAIT_SLACK_MS);
+}
+
+/** Refusals by a holder inside the current {@link failOnLeaseRefusal} call. */
+const _refusals = new AsyncLocalStorage<LeaseUnavailableError[]>();
+
+/** Holders this process has already warned about. */
+const _warnedHolders = new Set<string>();
+
+/**
+ * The refusal for a lease that `row`'s holder kept. It is also a coded warning
+ * on the command's envelope, so a caller that goes on without the refused read
+ * never reports a plain success.
+ */
+function refusedBy(
+  scope: LeaseScope,
+  lane: LeaseLane,
+  row: ActiveLeaseRow,
+  reason: string,
+): LeaseUnavailableError {
+  const error = new LeaseUnavailableError(scope, lane, reason, row.holder_pid);
+  _refusals.getStore()?.push(error);
+  const key = `${row.holder_id}:${row.epoch}`;
+  if (!_warnedHolders.has(key)) {
+    _warnedHolders.add(key);
+    pushWarning({
+      code: 'W_LEASE_UNAVAILABLE',
+      severity: 'warn',
+      message: `Parts of this answer may be missing: the ${scope} store was busy. ${error.fix}`,
+    });
+  }
+  return error;
+}
+
+/**
+ * Run a composite read whose sections survive their own failures, and fail it
+ * when a lease holder kept any section from being read, so an answer with data
+ * missing for that reason is never returned as complete (T15932).
+ *
+ * @param run - The composite read.
+ * @returns Its result, when no lease was refused.
+ * @throws {LeaseUnavailableError} The first refusal, naming the holder and what to do.
+ *
+ * @example
+ * ```ts
+ * const board = await failOnLeaseRefusal(() => readBoard(projectRoot));
+ * ```
+ */
+export async function failOnLeaseRefusal<T>(run: () => Promise<T>): Promise<T> {
+  const refused: LeaseUnavailableError[] = [];
+  try {
+    const result = await _refusals.run(refused, run);
+    if (refused[0]) throw refused[0];
+    return result;
+  } catch (error) {
+    throw refused[0] ?? error;
+  }
 }
 
 interface ActiveLeaseRow {
@@ -1397,14 +1486,15 @@ async function performFirstAcquire(
   // not block for a grant longer than the lease itself would live. busy_timeout on
   // the IMMEDIATE lock still backstops every individual claim attempt.
   const acquireWindowMs = Math.min(ACQUIRE_DEADLINE_MS, Math.max(1, ttlMs));
-  const limit = Math.min(Date.now() + acquireWindowMs, opts?.execution?.deadlineAt ?? Infinity);
-  const judged = new Map<string, boolean>();
+  const begun = Date.now();
+  const judged = new Map<string, HolderVerdict>();
   let enqueued = false;
   try {
     for (;;) {
       opts?.execution?.assertActive();
       let claim = tryClaimOnce(native, scope, lane, holderId, ttlMs, opts?.execution);
-      if (typeof claim !== 'number' && (await isHolderGone(claim, judged)))
+      const verdict = typeof claim === 'number' || (await isHolderGone(claim, judged));
+      if (typeof claim !== 'number' && verdict === true)
         claim = tryClaimOnce(native, scope, lane, holderId, ttlMs, opts?.execution, claim);
       if (typeof claim === 'number') {
         const epoch = claim;
@@ -1435,16 +1525,19 @@ async function performFirstAcquire(
         enqueued = true;
       }
 
-      const deadline = Math.min(blockedSince(claim) + acquireWindowMs, limit);
+      const deadline = Math.min(
+        waitDeadline(claim, verdict, begun, acquireWindowMs),
+        opts?.execution?.deadlineAt ?? Infinity,
+      );
       if (Date.now() >= deadline) {
         if (enqueued) dequeueWaiter(native, scope, lane, holderId, opts?.execution !== undefined);
         opts?.execution?.assertActive();
         if (mode === 'require' || opts?.execution) {
-          throw new LeaseUnavailableError(
+          throw refusedBy(
             scope,
             lane,
+            claim,
             `live holder (pid ${claim.holder_pid}) did not release within deadline`,
-            claim.holder_pid,
           );
         }
         // local: degrade to today's behaviour — proceed without a lease. busy_timeout
@@ -2143,15 +2236,16 @@ async function runColdOpenLease<T>(
   // Bounded acquire window — never wait longer than the lease TTL. busy_timeout on
   // the IMMEDIATE lock backstops every individual claim attempt.
   const acquireWindowMs = Math.min(ACQUIRE_DEADLINE_MS, Math.max(1, ttlMs));
-  const limit = Math.min(Date.now() + acquireWindowMs, opts?.execution?.deadlineAt ?? Infinity);
-  const judged = new Map<string, boolean>();
+  const begun = Date.now();
+  const judged = new Map<string, HolderVerdict>();
   let enqueued = false;
   let epoch: number | null = null;
   try {
     for (;;) {
       opts?.execution?.assertActive();
       let claim = tryClaimOnce(nativeDb, scope, lane, holderId, ttlMs, opts?.execution);
-      if (typeof claim !== 'number' && (await isHolderGone(claim, judged)))
+      const verdict = typeof claim === 'number' || (await isHolderGone(claim, judged));
+      if (typeof claim !== 'number' && verdict === true)
         claim = tryClaimOnce(nativeDb, scope, lane, holderId, ttlMs, opts?.execution, claim);
       if (typeof claim === 'number') {
         epoch = claim;
@@ -2163,16 +2257,19 @@ async function runColdOpenLease<T>(
         enqueueWaiter(nativeDb, scope, lane, holderId, priority, ttlMs);
         enqueued = true;
       }
-      const deadline = Math.min(blockedSince(claim) + acquireWindowMs, limit);
+      const deadline = Math.min(
+        waitDeadline(claim, verdict, begun, acquireWindowMs),
+        opts?.execution?.deadlineAt ?? Infinity,
+      );
       if (Date.now() >= deadline) {
         if (enqueued) dequeueWaiter(nativeDb, scope, lane, holderId, opts?.execution !== undefined);
         opts?.execution?.assertActive();
         if (mode === 'require' || opts?.execution) {
-          throw new LeaseUnavailableError(
+          throw refusedBy(
             scope,
             lane,
+            claim,
             `cold-open: live holder (pid ${claim.holder_pid}) did not release within deadline`,
-            claim.holder_pid,
           );
         }
         // local/supervisor: degrade to today's behaviour — run the cold-open under

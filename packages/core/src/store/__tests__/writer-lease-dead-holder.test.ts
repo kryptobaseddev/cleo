@@ -22,6 +22,7 @@ import {
   _resetWriterLeaseStateForTest,
   _setNativeDbResolverForTest,
   acquireWriterLease,
+  failOnLeaseRefusal,
   LeaseUnavailableError,
   withColdOpenLease,
 } from '../writer-lease.js';
@@ -321,9 +322,38 @@ describe.skipIf(process.platform === 'win32')('T15932: dead and reused lease hol
     const { epoch } = row();
     await kill(dead);
     setId(/\.\d+\.(\d+)$/, '.987654321.$1');
-    await expectKept();
-    shiftTimes(-61_000);
-    expect(await claim()).toBe(epoch + 1);
+    // 2 s before its TTL, with a 1 s window of our own: the wait outlasts the TTL.
+    shiftTimes(-58_000);
+    const begun = performance.now();
+    expect(await claim(1_000)).toBe(epoch + 1);
+    expect(performance.now() - begun).toBeGreaterThan(1_000);
+  });
+
+  it('replaces a SIGKILLed 2026.12.19 holder with its 60 s TTL, at default settings', async () => {
+    const dead = await holder();
+    const { epoch } = row();
+    await kill(dead);
+    setId(/@.*$/, ''); // 2026.12.19 writes `pid-<pid>:<lane>:<8 hex>`
+    expect(row().holder_id).toMatch(/^pid-\d+:tasks:[0-9a-f]{8}$/);
+    // On Linux the pid may belong to another container, so the TTL decides: leave
+    // more of it than the 30 s window, which is where the first read gave up.
+    const linux = process.platform === 'linux';
+    if (linux) shiftTimes(-26_000);
+    const begun = performance.now();
+    expect(await withColdOpenLease('project', db, async () => row().epoch)).toBe(epoch + 1);
+    expect(performance.now() - begun).toBeLessThan(linux ? 40_000 : 5_000);
+  }, 60_000);
+
+  it('fails a composite read that went on without a refused section', async () => {
+    await holder();
+    const read = async (): Promise<string> => {
+      await claim(300).catch(() => undefined);
+      return 'an answer without that section';
+    };
+    await expect(failOnLeaseRefusal(read)).rejects.toMatchObject({
+      codeName: 'E_LEASE_UNAVAILABLE',
+    });
+    expect(await failOnLeaseRefusal(async () => 'complete')).toBe('complete');
   });
 
   it('gives one of two racing processes the dead lease, and the fence refuses the old holder', async () => {
