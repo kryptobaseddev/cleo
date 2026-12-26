@@ -309,10 +309,19 @@ export async function startGoal(
     const needsVerifier =
       checks.some((c) => c.check.kind === 'verifier') ||
       (contract.verification.mode === 'strict' && checks.some((c) => isHostCheck(c.check)));
+    // With --session the gap is the target's harness, which the caller's own cannot stand in for.
+    const aboutTarget = (message: string) =>
+      delegated
+        ? `This is about the harness of the --session target ${session} (${provider ?? 'not in CLEO records'}), not this session's: ${message}`
+        : message;
     const capabilityFix = () => {
       // open-goal reports only the first gap. A delegated verifier still cannot approve for the owner.
       const missingVerifier = needsVerifier && provider !== 'claude-code' && provider !== 'codex';
       const steps: string[] = [];
+      if (delegated && provider === undefined)
+        steps.push(
+          `${GOAL_TICK_PROVIDER_ENV} does not set the target's harness; CLEO reads it from its records. To record it, run env -u CLEO_SESSION_ID cleo session resume <its CLEO session id> inside the target session, then start again.`,
+        );
       if (missingVerifier) {
         steps.push(
           provider === 'antigravity' || provider === 'kimi'
@@ -348,8 +357,15 @@ export async function startGoal(
       const { code, message, fix } = wired.error;
       refuse(code, message);
       // OpenCode's fix is complete; the generic routes would contradict it.
-      if (code !== 'E_CAPABILITY' || provider === 'opencode') return wired;
-      return { ...wired, error: { ...wired.error, fix: `${fix} ${capabilityFix()}` } };
+      if (code !== 'E_CAPABILITY') return wired;
+      return {
+        ...wired,
+        error: {
+          ...wired.error,
+          message: aboutTarget(message),
+          fix: provider === 'opencode' ? fix : `${fix} ${capabilityFix()}`,
+        },
+      };
     }
     const wiring = wired.data;
     const review = [
@@ -447,16 +463,17 @@ export async function startGoal(
     };
     if (refused?.success) {
       refuse(refused.data.code, refused.data.reason);
+      const incapable = refused.data.code === 'E_CAPABILITY';
+      const reason = incapable ? aboutTarget(refused.data.reason) : refused.data.reason;
       // @sync-invariant none:local-only admission refusal from the external runtime
-      return engineError(refused.data.code, refused.data.reason, {
+      return engineError(refused.data.code, reason, {
         exitCode: ExitCode.GENERAL_ERROR,
-        fix:
-          refused.data.code === 'E_CAPABILITY'
-            ? capabilityFix()
-            : (
-                refusalFixes[refused.data.code] ??
-                'Check cleo goal status and resolve the refusal before retrying.'
-              ).replaceAll('<slug>', slug),
+        fix: incapable
+          ? capabilityFix()
+          : (
+              refusalFixes[refused.data.code] ??
+              'Check cleo goal status and resolve the refusal before retrying.'
+            ).replaceAll('<slug>', slug),
         details,
       });
     }

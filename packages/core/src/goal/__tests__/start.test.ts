@@ -405,7 +405,16 @@ describe('goal harness and independent verifier routing (T15744)', () => {
     for (const id of ['unbound', 'shared']) {
       expect(await startAs(LEAD, slug, id)).toMatchObject({
         success: false,
-        error: { code: 'E_CAPABILITY' },
+        error: {
+          code: 'E_CAPABILITY',
+          message: expect.stringContaining(
+            `--session target ${id} (not in CLEO records), not this`,
+          ),
+          // The caller exported CLEO_HOOK_PROVIDER above, and it changed nothing.
+          fix: expect.stringMatching(
+            /CLEO_HOOK_PROVIDER does not set .*env -u CLEO_SESSION_ID cleo session resume/,
+          ),
+        },
       });
     }
     expect(existsSync(runFile())).toBe(false);
