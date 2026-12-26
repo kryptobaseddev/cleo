@@ -277,12 +277,39 @@ describe('unbound callers (T12500)', () => {
     }
   });
 
-  it('T15876: long idle bindings need explicit selection', async () => {
+  it('T15876: a terminal-less script can write only through its own explicit start', async () => {
+    const id = await startIn({}, 'script');
+    await startIn(TERMINAL_A, 'peer');
+    await inTerminal({}, async () => {
+      expect(await resolveBoundSessionId(tempDir)).toBe(id);
+      expect((await requireBoundSession('write', tempDir))?.id).toBe(id);
+    });
+    await expect(
+      inTerminal(TERMINAL_C, () => requireBoundSession('write', tempDir)),
+    ).rejects.toMatchObject({
+      code: ExitCode.SESSION_UNBOUND,
+    });
+  });
+
+  it('T15876: the owning conversation retains status and write access after an idle hour', async () => {
     const id = await startIn(TERMINAL_A, 'agent-a');
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
-      vi.setSystemTime(Date.now() + 6 * 60 * 60 * 1000);
-      expect(await inTerminal(TERMINAL_A, () => resolveBoundSessionId(tempDir))).toBeNull();
+      vi.setSystemTime(Date.now() + 61 * 60 * 1000);
+      const other = { CLAUDE_CODE_SESSION_ID: 'claude-bbbb' };
+      expect(await inTerminal(other, () => resolveBoundSessionId(tempDir))).toBeNull();
+      await expect(
+        inTerminal(other, () => requireBoundSession('write', tempDir)),
+      ).rejects.toMatchObject({
+        code: ExitCode.SESSION_UNBOUND,
+      });
+      expect((await inTerminal(TERMINAL_A, () => sessionStatus(tempDir))).data).toMatchObject({
+        session: { id },
+        bindingSource: 'conversation',
+      });
+      expect((await inTerminal(TERMINAL_A, () => requireBoundSession('write', tempDir)))?.id).toBe(
+        id,
+      );
       expect(
         await inTerminal({ ...TERMINAL_A, CLEO_SESSION_ID: id }, () =>
           resolveBoundSessionId(tempDir),

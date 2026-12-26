@@ -250,6 +250,20 @@ describe('worktree-bound session resolution (T14869)', () => {
     expect(await resolveFrom(wtA, { ...LEAD, CLEO_SESSION_ID: b.id })).toBe(b.id);
   });
 
+  it('T15876: an idle teammate keeps its own worktree session under a shared conversation', async () => {
+    await startFrom(null, LEAD, 'lead');
+    const worker = await startFrom(wtA, LEAD, 'worker');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 61 * 60 * 1000);
+      expect(await resolveFrom(wtA, LEAD)).toBe(worker.id);
+      expect(await resolveFrom(wtA, { CLAUDE_CODE_SESSION_ID: 'other' })).toBeNull();
+      expect(await resolveFrom(wtA, {})).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('T15876: a worktree cannot override a different conversation', async () => {
     const a = await startFrom(null, LEAD, 'a', 'agent-a');
     const b = await startFrom(wtA, { CLAUDE_CODE_SESSION_ID: 'b' }, 'b', 'agent-b');

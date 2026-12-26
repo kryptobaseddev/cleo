@@ -89,7 +89,7 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
   bindCallingTerminalKinds,
-  checkSessionResume,
+  checkSessionSelection,
   commitSessionEnd,
   findNewestEndedSession,
   findSessionStartConflicts,
@@ -571,7 +571,7 @@ function sessionStartConflictError(
       `Agent '${agentHandle}' already has an active session (${conflictId}).`,
       {
         fix:
-          `If it is yours, run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
+          `From the original conversation, run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
           `run 'cleo session end --session ${conflictId}', then 'cleo session start --agent ${agentHandle}'. ` +
           'If another agent runs under that name, start with a different --agent name.',
         details: { activeSessionId: conflictId, ...counts },
@@ -865,7 +865,10 @@ export async function sessionStart(
     const deliveryPromise = refreshGlobalInstructionDelivery();
     if (params.briefing) {
       try {
-        briefing = await computeBriefing(projectRoot, { scope: scopeInput });
+        briefing = await computeBriefing(projectRoot, {
+          scope: scopeInput,
+          activeSessionId: sessionId,
+        });
       } catch {
         // Best-effort — briefing failure should not fail session start
       }
@@ -875,21 +878,23 @@ export async function sessionStart(
     const { trackedCleoRuntimeWarning } = await import('../doctor/cleo-runtime-tracking.js');
     const storeSafetyWarning = trackedCleoRuntimeWarning(projectRoot);
 
-    // Load predecessor debrief/handoff and mark consumed
+    // The latest debrief is available on request. Only the linked successor consumes it.
     let previousHandoff: HandoffData | null = null;
-    if (previousSessionId && params.briefing) {
+    if (predecessor && params.briefing) {
       try {
-        const sessions2 = await accessor.loadSessions({ id: previousSessionId });
-        const pred = sessions2.find((s: Session) => s.id === previousSessionId);
+        const sessions2 = await accessor.loadSessions({ id: predecessor });
+        const pred = sessions2.find((s: Session) => s.id === predecessor);
         if (pred) {
           if (pred.debriefJson) {
             previousDebrief = parseHistoricalDebrief(pred.debriefJson as string);
           } else if (pred.handoffJson) {
             previousHandoff = historicalAction(JSON.parse(pred.handoffJson));
           }
-          pred.handoffConsumedAt = new Date().toISOString();
-          pred.handoffConsumedBy = sessionId;
-          await accessor.upsertSingleSession(pred);
+          if (previousSessionId) {
+            pred.handoffConsumedAt = new Date().toISOString();
+            pred.handoffConsumedBy = sessionId;
+            await accessor.upsertSingleSession(pred);
+          }
         }
       } catch {
         // Best-effort
@@ -987,10 +992,13 @@ export async function sessionEnd(
           { fix: "Use 'cleo session list --all' to see available sessions." },
         );
       }
+      await checkSessionSelection(activeSession, projectRoot, 'end');
     } else {
       // T12500 — the caller's BOUND session only. The newest active row is
       // another agent's session whenever this terminal never bound one.
-      const bound = await resolveBoundSession(projectRoot);
+      const bound = await resolveBoundSession(projectRoot, undefined, {
+        writeOperation: 'end the session',
+      });
       if (bound?.adopted) {
         // An agent working in a session a human started in its tab may not
         // end it (and strip every other adopter's binding) implicitly.
@@ -1434,7 +1442,7 @@ export async function sessionResume(
       return engineError('E_NOT_FOUND', `Session '${sessionId}' not found`);
     }
 
-    await checkSessionResume(session, projectRoot);
+    await checkSessionSelection(session, projectRoot, 'resume');
     const { resumeAsHolder } = await import('../sessions/role-guard.js');
     if (session.status === 'active') {
       // T12500: resuming an already-active session is how a new terminal

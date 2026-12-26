@@ -78,8 +78,49 @@ async function fixture(
 }
 
 describe('AgentMBX MBXRPC1 client', () => {
+  it('T15876: a missing daemon supplies no session evidence', async () => {
+    const client = createMbxRpcClient({ socketPath: join(tmpdir(), 'absent-mbx', 'missing.sock') });
+    expect(await joinMbxSession(client, 'claude', 'a', 'mine')).toBe(true);
+  });
+
+  it('T15876: revision 4 refuses only a conflicting session, including a typed mismatch', async () => {
+    const mine = 'ses_20261226085042_abcdef';
+    const other = 'ses_20261226085042_123456';
+    const failures = [
+      { message: 'no mbx server for this harness session' },
+      { message: 'no peer available', code: 'E_RPC_PEER' },
+      { message: 'already joined', details: { cleo_session_id: mine } },
+      { message: 'already joined', details: { cleo_session_id: other } },
+      { message: `already joined to CLEO session ${other}` },
+    ];
+    const server = await fixture(
+      (request) => ({
+        v: 1,
+        id: request['id'],
+        ...(request['verb'] === 'version'
+          ? {
+              ok: true,
+              data: { agentmbx: 'fixture', rpc: [1], rpc_revision: 4, verbs: ['session.join'] },
+            }
+          : {
+              ok: false,
+              error: { code: 'E_SESSION_MISMATCH', outcome: 'none', ...failures.shift() },
+            }),
+      }),
+      true,
+    );
+    try {
+      for (const allowed of [true, true, true, false, false]) {
+        expect(await joinMbxSession(server.client, 'claude', 'a', mine)).toBe(allowed);
+      }
+      expect(failures).toHaveLength(0);
+    } finally {
+      await server.close();
+    }
+  });
+
   it.each([
-    3, 4,
+    3, 4, 5,
   ])('T15876: verifies both session ids only on supporting revision %i peers', async (revision) => {
     const args = { cli: 'claude', harness_session_id: 'a', cleo_session_id: 'mine' };
     const server = await fixture(
@@ -103,7 +144,7 @@ describe('AgentMBX MBXRPC1 client', () => {
       expect(await joinMbxSession(server.client, 'claude', 'a', 'mine')).toBe(true);
       expect(await joinMbxSession(server.client, 'claude', 'b', 'mine')).toBe(revision < 4);
       expect(await joinMbxSession(server.client, 'claude', 'a', 'other')).toBe(revision < 4);
-      if (revision === 4)
+      if (revision >= 4)
         expect(server.requests[1]).toMatchObject({ v: 1, verb: 'session.join', args });
       else expect(server.requests).toHaveLength(1);
     } finally {

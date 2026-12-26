@@ -30,7 +30,7 @@ import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
-  checkSessionResume,
+  checkSessionSelection,
   findSessionStartConflicts,
   getSession,
   requireOwnedSessionForEnd,
@@ -368,6 +368,7 @@ export async function endSession(projectRoot: string, params: SessionEndParams):
   let session: Session | undefined;
   if (params.sessionId) {
     session = (await loadById(params.sessionId)).find((s: Session) => s.id === params.sessionId);
+    if (session) await checkSessionSelection(session, projectRoot, 'end');
   } else {
     // Adopters (an agent in a human's tab session) may not end it implicitly.
     const bound = await requireOwnedSessionForEnd(projectRoot);
@@ -574,7 +575,7 @@ export async function resumeSession(
     });
   }
 
-  await checkSessionResume(session, projectRoot);
+  await checkSessionSelection(session, projectRoot, 'resume');
   if (session.status === 'active' || session.status === 'orphaned' || session.status === 'ended') {
     const { resumeAsHolder } = await import('./role-guard.js');
     await resumeAsHolder(projectRoot, accessor, session.id, async () => {

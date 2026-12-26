@@ -36,7 +36,10 @@ import {
 } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
-import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
+import {
+  getCurrentConnectionSessionId,
+  isServingConnection,
+} from '../sessions/connection-session-handle.js';
 import { generateSessionId, resolveSessionIdFromEnv } from '../sessions/session-id.js';
 import {
   bindingProcess,
@@ -46,6 +49,7 @@ import {
   isResumableProviderKey,
   parentTerminalKeys,
   resolveTerminalKeys,
+  sessionProcessKey,
   TERMINAL_KEY_SOURCES,
   type TerminalKey,
   type TerminalKeyKind,
@@ -1326,6 +1330,14 @@ export async function bindCallingTerminal(sessionId: string, cwd?: string): Prom
   return (await bindCallingTerminalKinds(sessionId, cwd)).length > 0;
 }
 
+/** A script can return to its own explicit start, never to an arbitrary active row. */
+function sessionKeys(): TerminalKey[] {
+  const keys = resolveTerminalKeys();
+  if (keys.length || isServingConnection() || process.env['CLEO_AGENT_ID']?.trim()) return keys;
+  const processKey = sessionProcessKey();
+  return processKey ? [processKey] : [];
+}
+
 /**
  * {@link bindCallingTerminal}, reporting WHAT was bound (T14869): the kinds of
  * the keys now naming the session (`worktree`, `provider`, `terminal`, …),
@@ -1348,7 +1360,7 @@ export async function bindCallingTerminalKinds(
     // naming an ended row must not stop the new session from being bound —
     // unbound, it would block every terminal's start as unclaimed.
     if (envId !== null && (await getSession(envId, cwd))?.status === 'active') return [];
-    const bound = await bindTerminalToSession(sessionId, cwd);
+    const bound = await bindTerminalToSession(sessionId, cwd, sessionKeys());
     return [...new Set(bound.map((k) => k.kind))];
   } catch {
     // Best-effort — without a binding, mutations from this terminal are
@@ -1581,9 +1593,9 @@ async function matchesCaller(
   });
 }
 
-function refuseUnbound(operation: string): never {
+function refuseUnbound(operation: string, reason = sessionUnboundMessage(operation)): never {
   // @sync-invariant none:local-only the caller cannot prove ownership of the local session
-  throw new CleoError(ExitCode.SESSION_UNBOUND, sessionUnboundMessage(operation), {
+  throw new CleoError(ExitCode.SESSION_UNBOUND, reason, {
     fix: SESSION_UNBOUND_FIX,
     alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
   });
@@ -1598,28 +1610,43 @@ async function checkSessionJoin(
   const cli = TERMINAL_KEY_SOURCES.find((s) => s.envVar === provider.source)?.mailboxCli;
   const conversation = process.env[provider.source];
   if (!cli || !conversation || provider.key !== `env:${provider.source}=${conversation}`) return;
-  const { createMbxRpcClient, joinMbxSession, MbxRpcTransportError } = await import(
-    '../orchestrate/agentmbx-rpc.js'
-  );
+  const { createMbxRpcClient, joinMbxSession } = await import('../orchestrate/agentmbx-rpc.js');
   const rpc = createMbxRpcClient();
   try {
     if (!(await joinMbxSession(rpc, cli, conversation, sessionId)))
       refuseUnbound('join the session');
-  } catch (error) {
-    if (!(error instanceof MbxRpcTransportError)) throw error;
   } finally {
     await rpc.close?.();
   }
 }
 
-/** Verify an explicit resume before changing the session or its terminal bindings. */
-export async function checkSessionResume(session: Session, root: string): Promise<void> {
+/** Verify an explicitly selected session before a resume or end can change it. */
+export async function checkSessionSelection(
+  session: Session,
+  root: string,
+  operation: 'resume' | 'end',
+): Promise<void> {
+  const connection = getCurrentConnectionSessionId();
+  if (connection) {
+    if (connection !== session.id) refuseUnbound(`${operation} the session`);
+    return;
+  }
   const keys = resolveTerminalKeys();
   if (!(await matchesCaller(session, root, keys, process.env['CLEO_AGENT_ID']?.trim()))) {
-    refuseUnbound('resume the session');
+    // Preserve the duplicate-holder diagnostic for an explicitly requested resume.
+    if (operation === 'resume') {
+      const { assertSessionHolder } = await import('../sessions/role-guard.js');
+      try {
+        await assertSessionHolder(root, session.id);
+      } catch (err) {
+        if (err instanceof CleoError && err.code === ExitCode.SESSION_AMBIGUOUS)
+          refuseUnbound(operation, err.message);
+        throw err;
+      }
+    }
+    refuseUnbound(`${operation} session ${session.id}`);
   }
   await checkSessionJoin(session.id, splitTerminalKeys(keys).provider);
-  if (session.status === 'active') await touchSessionActivity(session.id, root);
 }
 
 /** A name may outlive a provider id. Never choose among namesakes by recency. */
@@ -1769,12 +1796,12 @@ async function lookupTerminalBinding(
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
-    const activeSession = async (id: string): Promise<Session | null> => {
+    const activeSession = async (id: string, direct = false): Promise<Session | null> => {
       const session = await getSession(id, scope.worktreeRoot);
       if (
         !session ||
         session.status !== 'active' ||
-        sessionLastSeenMs(session) <= Date.now() - unownedThresholdMs()
+        (!direct && sessionLastSeenMs(session) <= Date.now() - unownedThresholdMs())
       )
         return null;
       return (await matchesCaller(session, scope.worktreeRoot, keys)) ? session : null;
@@ -1800,7 +1827,7 @@ async function lookupTerminalBinding(
         // through to the shared harness session (the bug: teammates acting in,
         // and releasing claims of, one session).
         const own = await readBinding(db, agent);
-        const session = own ? await activeSession(own.sessionId) : null;
+        const session = own ? await activeSession(own.sessionId, true) : null;
         if (session) await recordHarness(session.id);
         return session ? { session, adopted: false, bindingSource: 'agent' } : null;
       }
@@ -1808,7 +1835,10 @@ async function lookupTerminalBinding(
         // T14869: the session started, resumed or spawned in this worktree.
         // Unbound or ended, resolution continues with the shared keys.
         const row = await readBinding(db, worktree);
-        const session = row ? await activeSession(row.sessionId) : null;
+        // A matching conversation keeps its own worktree ahead of a shared lead binding.
+        const session = row
+          ? await activeSession(row.sessionId, !!provider && row.boundByProvider)
+          : null;
         // T14996: a session proven gone (every process it recorded is dead)
         // no longer names this worktree's caller; resolution continues, so a
         // new harness recovers the crash instead of silently acting in it.
@@ -1824,7 +1854,7 @@ async function lookupTerminalBinding(
       if (provider) {
         const own = await readBinding(db, provider);
         if (own) {
-          const session = await activeSession(own.sessionId);
+          const session = await activeSession(own.sessionId, own.boundByProvider);
           if (session && own.boundByProvider) {
             // T14996: a provider id whose recorded harness is proven dead is
             // revived only by a resume of that conversation (same harness kind,
@@ -1854,7 +1884,8 @@ async function lookupTerminalBinding(
       const row = await readBinding(db, coarse);
       if (!row) return null;
       if (provider && row.boundByProvider) return null;
-      const session = await activeSession(row.sessionId);
+      // A human's own tab or pane remains usable, including by its adopters.
+      const session = await activeSession(row.sessionId, !row.boundByProvider);
       if (!session) return null;
       if (provider && !readOnly) {
         try {
@@ -2226,11 +2257,7 @@ export async function ensureAgentSession(
     const existing = await readBinding(db, agent);
     const own = existing ? await getSession(existing.sessionId, scope.worktreeRoot) : null;
     if (own?.status === 'active') {
-      if (
-        sessionLastSeenMs(own) <= Date.now() - unownedThresholdMs() ||
-        !(await matchesCaller(own, scope.worktreeRoot, keys, agentId))
-      )
-        return null;
+      if (!(await matchesCaller(own, scope.worktreeRoot, keys, agentId))) return null;
       if (explicit && own.parentSessionId !== explicit.id) return null;
       return own.id;
     }
@@ -2784,17 +2811,16 @@ export async function resolveBoundSession(
     // EACCES / EROFS where the caller may not write. Real faults in an EXISTING
     // store still surface from the reads below.
     if (!existsSync(getDbPath(scope.worktreeRoot))) return null;
-    const agentId = (env ?? process.env)['CLEO_AGENT_ID']?.trim();
-    const keys = env === undefined ? resolveTerminalKeys() : resolveTerminalKeys({ env });
     const connId = getCurrentConnectionSessionId();
     if (connId) {
+      // The connection identifies the remote caller. The daemon's environment belongs to the host.
       const byConn = await getSession(connId, scope.worktreeRoot);
-      if (byConn)
-        return (await matchesCaller(byConn, scope.worktreeRoot, keys, agentId))
-          ? { session: byConn, via: 'connection' as const }
-          : null;
+      if (byConn) return { session: byConn, via: 'connection' as const };
       // connection named a session with no row yet — fall through to env.
     }
+    const agentId = (env ?? process.env)['CLEO_AGENT_ID']?.trim();
+    const keys =
+      env === undefined || env === process.env ? sessionKeys() : resolveTerminalKeys({ env });
     const envId = resolveSessionIdFromEnv(env);
     if (envId) {
       const byEnv = await getSession(envId, scope.worktreeRoot);
@@ -2806,9 +2832,11 @@ export async function resolveBoundSession(
           if (own?.session.parentSessionId === envId && own.session.agentHandle === agentId)
             return { ...own, via: 'terminal' as const };
         }
-        return (await matchesCaller(byEnv, scope.worktreeRoot, keys, agentId))
-          ? { session: byEnv, via: 'env' as const }
-          : null;
+        if (await matchesCaller(byEnv, scope.worktreeRoot, keys, agentId))
+          return { session: byEnv, via: 'env' as const };
+        // A crossed explicit ID remains a conflict even past the live-session TTL.
+        if (options.writeOperation) refuseUnbound(`${options.writeOperation} as ${envId}`);
+        return null;
       }
       // env id named a session that does not exist — fall through to the binding.
     }
@@ -2849,6 +2877,8 @@ export async function resolveBoundSessionId(
 
 /** Options for session resolution (T14863). */
 export interface SessionResolveOptions {
+  /** Refuse an explicit identity conflict on a write. Reads report no binding. */
+  readonly writeOperation?: string;
   /** Explicit inspection must not depend on resolving an ambiguous restart. */
   readonly skipRestart?: boolean;
   /**
@@ -3108,9 +3138,30 @@ export async function requireBoundSession(
     if (!existsSync(getDbPath(scope.worktreeRoot))) return null;
     const keys = resolveTerminalKeys();
     await ensureAgentSession(scope.worktreeRoot, keys, process.env, undefined, operation);
-    const bound = await resolveBoundSession(scope.worktreeRoot);
+    let bound = await resolveBoundSession(scope.worktreeRoot, undefined, {
+      writeOperation: operation,
+    });
+    const { provider, harnessProcess, pane, agent, worktree } = splitTerminalKeys(keys);
+    // A nested harness has its own process and discarded an outer provider id.
+    // It can start its own session, never borrow the parent's.
+    if (
+      !bound &&
+      !agent &&
+      !worktree &&
+      !resolveSessionIdFromEnv() &&
+      !isServingConnection() &&
+      (harnessProcess || pane?.kind === 'harness') &&
+      TERMINAL_KEY_SOURCES.some(
+        (s) =>
+          s.kind === 'provider' && s.envVar !== provider?.source && process.env[s.envVar]?.trim(),
+      )
+    ) {
+      const { startImplicitSession } = await import('../sessions/orphan-recovery.js');
+      await startImplicitSession(scope.worktreeRoot, { keys });
+      bound = await resolveBoundSession(scope.worktreeRoot);
+    }
     if (bound?.session.status === 'active') {
-      await checkSessionJoin(bound.session.id, splitTerminalKeys(keys).provider);
+      if (bound.via !== 'connection') await checkSessionJoin(bound.session.id, provider);
       return bound.session;
     }
     if (!bound && !(await hasActiveSession(scope.worktreeRoot))) return null;

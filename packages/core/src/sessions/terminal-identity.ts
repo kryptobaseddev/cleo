@@ -31,8 +31,9 @@
  * harness process ({@link KNOWN_HARNESSES}: Kimi, aider, …). Such harnesses run every tool call in a fresh `bash -c`, so the
  * immediate parent changes on each call; the harness process does not. Any
  * other process (a node / python host that may run several agents, a daemon
- * spawning `cleo` directly) identifies nobody unless `CLEO_AGENT_ID` names the
- * agent. Pid 1 / launchd / systemd / init, an unreadable shell command line or
+ * spawning `cleo` directly) is never an implicit identity. A script that
+ * explicitly starts a session can return to it via {@link sessionProcessKey}.
+ * Pid 1 / launchd / systemd / init, an unreadable shell command line or
  * depth exhaustion also yield no key: the caller keeps the single-session guard.
  *
  * Env tab keys are inherited by every descendant, so when a harness (or a
@@ -52,6 +53,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { uptime } from 'node:os';
 import { join } from 'node:path';
 import { PS_STABLE_ENV } from '@cleocode/contracts/process-probe.js';
@@ -973,6 +975,8 @@ export interface AncestorAnchor {
 
 /** What {@link resolveAncestor} cannot read from the process table (T15661, T15662). */
 export interface AncestorContext {
+  /** Include the script runtime only for a session explicitly started by that process. */
+  readonly includeScript?: boolean;
   /** Pids of CLEO's own launcher shells ({@link LAUNCHER_PIDS_ENV}). */
   readonly launcherPids?: ReadonlySet<number>;
   /** A provider key names the agent, so a server it shares may be recorded as its process. */
@@ -1034,7 +1038,12 @@ export function resolveAncestor(
       if (KNOWN_HARNESSES.has(program) && (context.hasProvider || !isSharedServer(program, args))) {
         return { entry, program, type: 'harness' };
       }
-      return agentId ? { entry, program, type: 'host' } : null;
+      return agentId ||
+        (context.includeScript &&
+          !KNOWN_HARNESSES.has(program) &&
+          RUNTIME_PATTERN.test(entry.command))
+        ? { entry, program, type: 'host' }
+        : null;
     }
     pid = entry.ppid;
   }
@@ -1104,6 +1113,10 @@ export function isBindingProcessLive(
 ): boolean {
   const proc = bindingProcess(key);
   if (!proc || !isAlive(proc.pid)) return false;
+  if (proc.startedAt.startsWith('native:')) {
+    const current = nativeStartTime(proc.pid);
+    return !current || proc.startedAt === current;
+  }
   const entry = readEntry(proc.pid);
   return entry === null || entry.startedAt === proc.startedAt;
 }
@@ -1389,6 +1402,42 @@ function memoLive<T>(memo: LiveMemo<T>, key: string, compute: () => T): T {
 /** {@link readProcessRow}, at most once per pid for the live caller. */
 function readLiveRow(pid: number): ProcessRow | null {
   return memoLive(liveRows, String(pid), () => readProcessRow(pid));
+}
+
+/** Keep the native worktree loader off the normal CLI startup path. */
+function nativeStartTime(pid: number): string | null {
+  const { readProcessNodeInfoSync } = createRequire(import.meta.url)(
+    '@cleocode/core/identity/peer-credentials',
+  ) as typeof import('../identity/peer-credentials.js');
+  const node = readProcessNodeInfoSync(pid);
+  return node ? `native:${node.startTime}` : null;
+}
+
+/**
+ * Identify an explicit, terminal-less start by the SDK process or the script
+ * invoking the CLI. Never use this fallback to start a session implicitly.
+ */
+export function sessionProcessKey(): TerminalKey | null {
+  const pid = callerDirectory === null ? process.pid : process.ppid;
+  if (pid <= 1) return null;
+  // Restricted scripts may forbid spawning ps. Never bind by a recyclable PID alone.
+  if (!readLiveRow(pid)) {
+    const start = nativeStartTime(pid);
+    return start ? { key: `proc:${pid}@${start}`, source: 'process', kind: 'process' } : null;
+  }
+  const entry =
+    callerDirectory === null
+      ? readLiveRow(pid)?.entry
+      : resolveAncestor(
+          pid,
+          (pid) => readLiveRow(pid)?.entry ?? null,
+          (pid) => readLiveRow(pid)?.args ?? null,
+          null,
+          { includeScript: true, launcherPids: launcherPidsOf(process.env) },
+        )?.entry;
+  return entry
+    ? { key: `proc:${entry.pid}@${entry.startedAt}`, source: 'process', kind: 'process' }
+    : null;
 }
 
 /** Whether `options` inject no process reader, so the live process table is read. */

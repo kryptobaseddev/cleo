@@ -70,7 +70,7 @@ import {
   startImplicitSession,
 } from '../orphan-recovery.js';
 import { computeResumeBoard, readResumeLead } from '../resume-board.js';
-import { readProcessEntry, type TerminalKey } from '../terminal-identity.js';
+import { readProcessEntry, TERMINAL_KEY_SOURCES, type TerminalKey } from '../terminal-identity.js';
 
 vi.mock('../../injection.js', () => ({
   refreshStaleGlobalInstructions: vi.fn().mockResolvedValue({
@@ -162,6 +162,10 @@ describe('crash-safe sessions (T14996)', () => {
     vi.stubEnv('CLEO_SESSION_ID', '');
     vi.stubEnv('CLEO_AGENT_ID', '');
     vi.stubEnv('CLEO_IMPLICIT_SESSION', '');
+    // Explicit clean ends must not run as an unrelated conversation inherited from Vitest.
+    for (const source of TERMINAL_KEY_SOURCES) {
+      if (source.kind === 'provider') vi.stubEnv(source.envVar, undefined);
+    }
     await seedTasks(env.accessor, TASKS);
   });
 

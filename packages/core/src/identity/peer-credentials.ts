@@ -209,6 +209,11 @@ function readMacOsProcessNode(pid: number): ProcessNodeInfo | null {
  * @task T15383
  */
 export async function readProcessNodeInfo(pid: number): Promise<ProcessNodeInfo | null> {
+  return readProcessNodeInfoSync(pid);
+}
+
+/** Kernel process identity for synchronous session probes when spawning ps is forbidden. */
+export function readProcessNodeInfoSync(pid: number): ProcessNodeInfo | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   if (process.platform === 'linux') {
     return readLinuxProcessNodeFromProc(pid);

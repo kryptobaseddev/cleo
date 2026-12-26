@@ -327,7 +327,7 @@ export function createCliGatewayHandler(): GatewayHandler {
  * @task T12500
  */
 export async function lookupCliSession(
-  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
+  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation' | 'params'>,
 ): Promise<string | null> {
   try {
     const { requireBoundSession, resolveBoundSessionId, takeCrashResumeNotices } = await import(
@@ -336,6 +336,20 @@ export async function lookupCliSession(
     // T14863: a pure-read claim op resolves its caller without writing a binding row.
     const status = req?.domain === 'session' && req.operation === 'status';
     const readOnly = status || (req !== undefined && isPureReadClaimOp(req));
+    // The role guard needs the actual caller, even when end names a different target.
+    const selected =
+      req?.domain === 'session' && req.operation === 'end' && req.params?.['sessionId'];
+    if (typeof selected === 'string' && selected) {
+      const options = { readOnly: true, skipRestart: true };
+      const caller = await resolveBoundSessionId(undefined, undefined, options);
+      if (caller) return caller;
+      const target = await resolveBoundSessionId(
+        undefined,
+        { ...process.env, CLEO_SESSION_ID: selected },
+        options,
+      );
+      return target === selected ? target : null;
+    }
     const binding =
       req?.domain === 'session' && (req.operation === 'start' || req.operation === 'resume');
     const id =

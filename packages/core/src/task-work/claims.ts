@@ -83,7 +83,7 @@ export interface ClaimOverrideFlags {
 export async function resolveClaimant(cwd?: string, agentId?: string | null): Promise<Claimant> {
   // T14269: an agent in a shared harness session claims as its own session.
   await ensureAgentSession(cwd);
-  const bound = await resolveBoundSession(cwd);
+  const bound = await resolveBoundSession(cwd, undefined, { writeOperation: 'claim work' });
   const session = bound?.session;
   if (session) {
     const { assertSessionHolder } = await import('../sessions/role-guard.js');
