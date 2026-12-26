@@ -306,13 +306,20 @@ describe('session end (T15648)', () => {
       },
     });
     const handoff = { note: NOTE, nextAction: 'Read the board', claimedTaskIdsAtEnd: ['T001'] };
-    expect(freshProcess()).toMatchObject({
+    const stored = freshProcess();
+    expect(stored).toMatchObject({
       status: 'ended',
       handoff,
       debrief: { sessionId: SID, handoff },
       claims: 0,
       saved: 0,
     });
+    // T15618: session end must not persist knowledgeCoverage in debriefJson or handoffJson.
+    expect('knowledgeCoverage' in (stored.handoff as Record<string, unknown>)).toBe(false);
+    expect(
+      'knowledgeCoverage' in
+        ((stored.debrief as { handoff: Record<string, unknown> }).handoff ?? {}),
+    ).toBe(false);
   });
 
   it.each([

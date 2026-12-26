@@ -28,9 +28,13 @@ import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
 import { readBriefingRecoverySection } from '../briefing-recovery.js';
 import {
   computeHandoff,
+  debriefForStorage,
   getLastHandoff,
   getProjectHandoff,
+  parseHistoricalDebrief,
+  readDebriefHandoff,
   selectHandoffWorkstreams,
+  stripStoredKnowledgeCoverage,
 } from '../handoff.js';
 import { queryTasksFromFixture } from './helpers/task-query-fixture.js';
 
@@ -828,5 +832,106 @@ describe('getLastHandoff', () => {
     const result = await getLastHandoff('/fake/project');
     expect(result).not.toBeNull();
     expect(result!.sessionId).toBe('session-good');
+  });
+
+  it('T15618: debriefForStorage and computeHandoff(includeKnowledgeCoverage: false) omit knowledgeCoverage', async () => {
+    const session = makeSession({ id: 'session-lean', status: 'active' });
+    setupMockAccessor([session]);
+
+    const leanHandoff = await computeHandoff('/fake/project', {
+      sessionId: 'session-lean',
+      note: 'clean end',
+      includeKnowledgeCoverage: false,
+    });
+    expect('knowledgeCoverage' in leanHandoff).toBe(false);
+    expect(leanHandoff.note).toBe('clean end');
+
+    const bloated = {
+      ...leanHandoff,
+      knowledgeCoverage: {
+        status: 'stale' as const,
+        projectId: 'proj-1',
+        assessedRevision: 'abc',
+        indexedRevision: 'def',
+        assessedAt: '2026-12-23T00:00:00.000Z',
+        reasons: Array.from({ length: 500 }, (_, i) => `file-${i} changed since index`),
+        evidence: [],
+        limitations: ['Static analysis cannot prove all runtime callers.'],
+      },
+    };
+    const storedHandoff = stripStoredKnowledgeCoverage(bloated);
+    expect('knowledgeCoverage' in storedHandoff).toBe(false);
+    const storedDebrief = debriefForStorage({
+      handoff: bloated,
+      sessionId: 'session-lean',
+      agentIdentifier: null,
+      startedAt: '2026-12-23T00:00:00.000Z',
+      endedAt: '2026-12-23T00:05:00.000Z',
+      durationMinutes: 5,
+      decisions: [],
+      gitState: null,
+      chainPosition: 1,
+      chainLength: 1,
+    });
+    expect('knowledgeCoverage' in storedDebrief.handoff).toBe(false);
+    expect(storedDebrief.handoff.note).toBe('clean end');
+    expect(JSON.stringify(storedDebrief).length).toBeLessThan(JSON.stringify(bloated).length / 10);
+  });
+
+  it('T15618: legacy debriefJson rows carrying a full knowledgeCoverage payload still parse cleanly', async () => {
+    const legacyCoverage = {
+      status: 'partial' as const,
+      projectId: 'proj-legacy',
+      assessedRevision: 'aaa',
+      indexedRevision: 'bbb',
+      assessedAt: '2026-12-20T00:00:00.000Z',
+      reasons: ['src/a.ts modified', 'src/b.ts modified'],
+      evidence: [],
+      limitations: ['Static analysis cannot prove all runtime callers.'],
+    };
+    const legacyDebrief = {
+      sessionId: 'session-legacy',
+      agentIdentifier: 'agent-1',
+      startedAt: '2026-12-20T00:00:00.000Z',
+      endedAt: '2026-12-20T01:00:00.000Z',
+      durationMinutes: 60,
+      decisions: [],
+      gitState: null,
+      chainPosition: 1,
+      chainLength: 1,
+      handoff: {
+        knowledgeCoverage: legacyCoverage,
+        lastTask: 'T999',
+        tasksCompleted: ['T998'],
+        tasksCreated: [],
+        decisionsRecorded: 0,
+        nextSuggested: ['T999'],
+        openBlockers: [],
+        openBugs: [],
+        note: 'legacy debrief note',
+        noteChars: 19,
+        nextAction: null,
+        nextActionChars: 0,
+        continuation: null,
+      },
+    };
+    const raw = JSON.stringify(legacyDebrief);
+    const parsed = parseHistoricalDebrief(raw);
+    expect(parsed.handoff.knowledgeCoverage).toEqual(legacyCoverage);
+    expect(parsed.handoff.note).toBe('legacy debrief note');
+
+    const legacySession = makeSession({
+      id: 'session-legacy',
+      status: 'ended',
+      endedAt: '2026-12-20T01:00:00.000Z',
+      debriefJson: raw,
+    });
+    expect(readDebriefHandoff(legacySession)?.knowledgeCoverage).toEqual(legacyCoverage);
+
+    setupMockAccessor([legacySession]);
+    const last = await getLastHandoff('/fake/project');
+    expect(last?.sessionId).toBe('session-legacy');
+    expect(last?.handoff.knowledgeCoverage).toEqual(legacyCoverage);
+    expect(last?.handoff.note).toBe('legacy debrief note');
   });
 });

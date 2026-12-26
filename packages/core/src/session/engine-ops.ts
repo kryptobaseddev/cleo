@@ -48,9 +48,11 @@ import {
   writeFocusState,
 } from '../sessions/focus-state-store.js';
 import {
+  debriefForStorage,
   historicalAction,
   parseHistoricalDebrief,
   readSessionHandoff,
+  stripStoredKnowledgeCoverage,
 } from '../sessions/handoff.js';
 import {
   archiveSessions,
@@ -1182,6 +1184,9 @@ async function endResolvedSession(
       agentIdentifier: session.agentIdentifier ?? null,
       startedAt: session.startedAt,
       endedAt,
+      // T15618: no reader of stored debriefJson/handoffJson needs knowledgeCoverage;
+      // live briefing/focus compute fresh coverage on demand.
+      includeKnowledgeCoverage: false,
     });
     // Stored actions are already clipped, so the disclosure has to travel with them.
     if (kept?.nextActionTruncation) {
@@ -1251,9 +1256,11 @@ async function endResolvedSession(
           savedKey,
           serialize: (claimedTaskIds) => {
             if (claimedTaskIds.length > 0) debrief.handoff.claimedTaskIdsAtEnd = claimedTaskIds;
+            const storedHandoff = stripStoredKnowledgeCoverage(debrief.handoff);
+            const storedDebrief = debriefForStorage(debrief);
             return {
-              handoffJson: JSON.stringify(debrief.handoff),
-              debriefJson: JSON.stringify(debrief),
+              handoffJson: JSON.stringify(storedHandoff),
+              debriefJson: JSON.stringify(storedDebrief),
             };
           },
         },

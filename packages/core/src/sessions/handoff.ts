@@ -123,6 +123,12 @@ export interface ComputeHandoffOptions {
   nextAction?: string;
   /** Optional structured continuation (T14959); normalized before it is stored. */
   continuation?: Partial<SessionContinuation>;
+  /**
+   * Include compact `knowledgeCoverage` on the computed handoff. Defaults to
+   * `true` for interactive callers; `sessionEnd` passes `false` so stored
+   * `handoffJson`/`debriefJson` rows never persist unused coverage blobs (T15618).
+   */
+  includeKnowledgeCoverage?: boolean;
 }
 
 /** Most items kept per continuation list. */
@@ -253,15 +259,18 @@ export async function computeHandoff(
   // Compute handoff data
   const lastTaskId = session.taskWork?.taskId ?? null;
   const claims = session.stats?.claimsAtEnd;
-  const { compactKnowledgeCoverage } = await import('../doctor/knowledge-summary.js');
+  const knowledgeCoverage =
+    options.includeKnowledgeCoverage === false
+      ? undefined
+      : (await import('../doctor/knowledge-summary.js')).compactKnowledgeCoverage(
+          await assessKnowledgeCoverage(projectRoot),
+        );
   const clipped: { step: number; originalChars: number }[] = [];
   const continuation = normalizeContinuation(options.continuation, clipped);
   const first = clipped[0];
   const nextAction = continuation?.nextActions[0] ?? options.nextAction ?? null;
   const handoff: HandoffData = {
-    // Compact, as every other caller stores it: the full report put 2.5 MB in
-    // each handoff of a project with a large index (T15476).
-    knowledgeCoverage: compactKnowledgeCoverage(await assessKnowledgeCoverage(projectRoot)),
+    ...(knowledgeCoverage !== undefined ? { knowledgeCoverage } : {}),
     lastTask: lastTaskId,
     ...((session.status === 'ended' || session.status === 'orphaned') &&
       claims &&
@@ -430,6 +439,35 @@ export function historicalAction(handoff: HandoffData): HandoffData {
   if (handoff.nextAction || handoff.continuation?.nextActions?.length)
     handoff.actionPrStatus = 'unknown';
   return handoff;
+}
+
+/**
+ * Return a copy of `handoff` without `knowledgeCoverage` for durable storage
+ * (`handoff_json` / `debrief_json`), since no stored-session reader uses it and
+ * live orientation commands compute fresh coverage (T15618).
+ *
+ * @param handoff - Computed handoff payload.
+ * @returns Shallow copy without `knowledgeCoverage`.
+ * @task T15618
+ */
+export function stripStoredKnowledgeCoverage(handoff: HandoffData): HandoffData {
+  if (!('knowledgeCoverage' in handoff)) return handoff;
+  const { knowledgeCoverage: _omitted, ...rest } = handoff;
+  return rest;
+}
+
+/**
+ * Return a copy of `debrief` without `handoff.knowledgeCoverage` for durable
+ * storage in `debrief_json` (T15618). Legacy rows that still carry a full
+ * `knowledgeCoverage` payload continue to parse through {@link parseHistoricalDebrief}.
+ *
+ * @param debrief - Computed debrief payload.
+ * @returns Debrief suitable for persisting in `debrief_json`.
+ * @task T15618
+ */
+export function debriefForStorage(debrief: DebriefData): DebriefData {
+  const handoff = stripStoredKnowledgeCoverage(debrief.handoff);
+  return handoff === debrief.handoff ? debrief : { ...debrief, handoff };
 }
 
 /** Parse a fresh copy, keeping historical debrief fields and clearing stale PR evidence. */
