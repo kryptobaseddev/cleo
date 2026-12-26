@@ -164,7 +164,7 @@ describe('goalStatus (T13821)', () => {
     if (!r.success) throw new Error(r.error.message);
     expect(r.data).toMatchObject({
       runtime: 'not-installed',
-      install: ['npm i -g @cleocode/goal@latest', 'cleo goal install --harness opencode'],
+      install: ['npm i -g @cleocode/goal@latest'],
       live: null,
     });
     expect(r.data.goals).toHaveLength(2);

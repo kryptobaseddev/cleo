@@ -900,6 +900,7 @@ export type {
   GoalStartRecord,
   GoalStartRefusalRecord,
   GoalStartRole,
+  GoalStartWiring,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Durable external goal waits (T15869) ===

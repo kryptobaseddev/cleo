@@ -3,14 +3,14 @@
  * Decide which operating systems CI builds and tests on, and how the unit
  * tests shard on each (T13143).
  *
- * macOS shards take 32–42 min at 4 shards and are 10x the runner cost, so
+ * The five macOS runners are shared across workflows, so
  * they stay off ordinary pull requests (T12177, 2026-09-29). This script is
  * the one place that decides when they run:
  *
  * - `merge_group`: macOS always. Scheduled macOS runs live in macos-main.yml
  *   (T14104), which also files a `macos-regression` issue when it fails, so
  *   ci.yml's `schedule` run is Linux only and nothing runs macOS twice.
- * - `pull_request`: a reduced macOS set ({@link MACOS_PR_SHARDS} shards) only
+ * - `pull_request`: macOS only
  *   when the pull request carries the {@link MACOS_LABEL} label (T14367, owner
  *   D11238). A darwin-specific change gets the label added by this run (the
  *   `changes` job, from `add_macos_label`) and runs the macOS legs at once;
@@ -28,13 +28,6 @@
  *     `macos-latest`), or adds or removes a platform check that is not only a
  *     `'win32'` comparison (see {@link touchesMacos}).
  * - Anything else (`push`, `schedule`, `workflow_dispatch`): Linux only.
- *
- * The free plan runs at most 5 macOS jobs at once, shared by pull requests
- * and scheduled runs, so the full {@link MACOS_SHARDS}-shard set is
- * kept for the merge-group runs (and macos-main.yml); a labelled
- * pull request runs {@link MACOS_PR_SHARDS} shards, which start after its
- * macOS `build` and share the pool with `Build & Verify` only: one wave
- * (T13198, T14104).
  *
  * Usage (the `changes` job):
  *
@@ -72,21 +65,10 @@ import { pathToFileURL } from 'node:url';
 export const LINUX_SHARDS = 8;
 
 /**
- * macOS unit-test shards in merge groups and in macos-main.yml. Also
- * 8: the free plan runs at most 5 macOS jobs at once, so more shards would
- * only add waves and setup.
+ * T12768: macOS run 51714927069 spent 304 minutes in Vitest. Ten shards
+ * give two waves on five runners and room for setup under 40 minutes.
  */
-export const MACOS_SHARDS = 8;
-
-/**
- * macOS unit-test shards on a darwin-specific pull request (T13198). The
- * shards start after the macOS `build` job, so they share the 5-job macOS
- * pool with `Build & Verify` only: four shards plus that job fit one wave.
- * T14104: two shards (half the suite each) hit ci.yml's 90-minute ceiling
- * on 2026-10-28 while still passing; four split the work instead. ci.yml
- * keeps these legs at 90 minutes.
- */
-export const MACOS_PR_SHARDS = 4;
+export const MACOS_SHARDS = 10;
 
 /** The root `engines.node` floor CI runs on everywhere (gate 8 checks it against root). */
 export const NODE_FLOOR = '24.16.0';
@@ -256,8 +238,7 @@ export function detectDarwin(paths, patch) {
  *
  * @param {string} event - `github.event_name`.
  * @param {boolean} runMacos - Whether a pull request runs the macOS legs
- *   ({@link macosDecision}). Such a pull request gets {@link MACOS_PR_SHARDS}
- *   macOS shards; the merge-group runs get {@link MACOS_SHARDS}.
+ *   ({@link macosDecision}).
  * @returns {{ buildOs: string[], testMatrix: Array<{ os: string, shard: number, total: number, node: string }> }}
  */
 export function platformMatrix(event, runMacos) {
@@ -267,13 +248,7 @@ export function platformMatrix(event, runMacos) {
     Array.from({ length: total }, (_, i) => ({ os, shard: i + 1, total, node }));
   const testMatrix = [
     ...nodeVersions(event).flatMap((node) => shards('ubuntu-latest', LINUX_SHARDS, node)),
-    ...(macos
-      ? shards(
-          'macos-latest',
-          event === 'pull_request' ? MACOS_PR_SHARDS : MACOS_SHARDS,
-          NODE_FLOOR,
-        )
-      : []),
+    ...(macos ? shards('macos-latest', MACOS_SHARDS, NODE_FLOOR) : []),
   ];
   return { buildOs, testMatrix };
 }
