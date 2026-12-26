@@ -18,7 +18,6 @@ import {
   hasMacosLabel,
   LINUX_SHARDS,
   MACOS_LABEL,
-  MACOS_PR_SHARDS,
   MACOS_SHARDS,
   macosDecision,
   NODE_FLOOR,
@@ -56,24 +55,12 @@ describe('platformMatrix', () => {
     }
   });
 
-  it(`a labelled pull request runs a reduced ${MACOS_PR_SHARDS}-shard macOS set (T13198)`, () => {
+  it('splits labelled PRs like main across two waves of five macOS runners (T12768)', () => {
     const macos = (event) =>
       platformMatrix(event, true).testMatrix.filter((j) => j.os === 'macos-latest');
-    expect(MACOS_PR_SHARDS).toBe(4);
-    expect(macos('pull_request')).toEqual(
-      [1, 2, 3, 4].map((shard) => ({ os: 'macos-latest', shard, total: 4, node: NODE_FLOOR })),
-    );
-    // Linux is unchanged, and the merge-group runs keep all 8.
-    expect(
-      platformMatrix('pull_request', true).testMatrix.filter(
-        (j) => j.os === 'ubuntu-latest' && j.node === NODE_FLOOR,
-      ),
-    ).toHaveLength(LINUX_SHARDS);
+    expect(MACOS_SHARDS).toBe(10);
+    expect(macos('pull_request')).toEqual(macos('merge_group'));
     expect(macos('schedule')).toHaveLength(0);
-    expect(macos('merge_group')).toHaveLength(MACOS_SHARDS);
-    // The shards start after the macOS build (needs: build); only Build &
-    // Verify runs beside them, so they fit the free plan's 5-job pool.
-    expect(MACOS_PR_SHARDS + 1).toBeLessThanOrEqual(5);
   });
 });
 
@@ -278,7 +265,7 @@ describe('the script on a real diff', () => {
     expect(out.darwin).toBe('true');
     expect(out.add_macos_label).toBe('true');
     expect(JSON.parse(out.build_os)).toEqual(['ubuntu-latest', 'macos-latest']);
-    expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS + MACOS_PR_SHARDS);
+    expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS + MACOS_SHARDS);
     expect(JSON.parse(out.node_versions)).toEqual([NODE_FLOOR]);
     expect(out.stdout).toContain(`CI adds the '${MACOS_LABEL}' label`);
     // Already labelled: macOS runs, nothing is added.
@@ -303,7 +290,7 @@ describe('the script on a real diff', () => {
     const out = run('pull_request', '["macos"]');
     expect(out.darwin).toBe('false');
     expect(JSON.parse(out.build_os)).toEqual(['ubuntu-latest', 'macos-latest']);
-    expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS + MACOS_PR_SHARDS);
+    expect(JSON.parse(out.test_matrix)).toHaveLength(LINUX_SHARDS + MACOS_SHARDS);
     expect(out.add_macos_label).toBe('false');
     expect(out.stdout).not.toContain('::notice');
     // A label on a push event means nothing.
@@ -347,7 +334,14 @@ describe('ci.yml wiring (T13143)', () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
     const buildOs = '${{ fromJson(needs.changes.outputs.build_os) }}';
     expect(ci.jobs.build.strategy.matrix.os).toBe(buildOs);
-    expect(ci.jobs['build-verify'].strategy.matrix.os).toBe(buildOs);
+    // T15793: Linux verifies the shared build. Only the selected macOS leg
+    // still needs an independent cold build.
+    const verify = ci.jobs['build-verify'];
+    expect(verify['runs-on']).toBe('macos-latest');
+    expect(verify.if).toContain(
+      "contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')",
+    );
+    expect(verify.if).toContain("needs.changes.outputs.code == 'true'");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
     const testMatrix = '${{ fromJson(needs.changes.outputs.test_matrix) }}';
     expect(ci.jobs['unit-tests'].strategy.matrix.include).toBe(testMatrix);
@@ -386,14 +380,31 @@ describe('ci.yml wiring (T13143)', () => {
     expect(JSON.stringify(ci)).not.toMatch(/matrix\.shard \}\}\/4/);
   });
 
-  it('the reduced macOS pull-request legs get a longer timeout (T13198)', () => {
-    expect(ci.jobs['unit-tests']['timeout-minutes']).toBe(
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
-      "${{ matrix.os == 'macos-latest' && matrix.total <= 4 && 90 || 55 }}",
+  it('keeps the existing step and job timeout ceilings on each platform', () => {
+    const job = ci.jobs['unit-tests'];
+    const step = job.steps.find((s) => s.name?.startsWith('Run unit tests'));
+    const pr = "${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && ";
+    expect(job['timeout-minutes']).toBe(pr + '90 || 55 }}');
+    expect(step['timeout-minutes']).toBe(pr + '85 || 45 }}');
+  });
+
+  it('shares one timing snapshot per OS across all shards (T12768)', () => {
+    const steps = ci.jobs.changes.steps;
+    const fetch = steps.find((s) => s.run?.includes('ci-duration-shards.mjs'));
+    expect(fetch.run).toContain('fetch --out "$RUNNER_TEMP/shard-timings/ubuntu-latest.json"');
+    expect(fetch.run).toContain(
+      'fetch --macos --out "$RUNNER_TEMP/shard-timings/macos-latest.json"',
     );
-    expect(MACOS_PR_SHARDS).toBeLessThanOrEqual(4);
-    // The merge-group legs (8 shards) stay on 55.
-    expect(MACOS_SHARDS).toBeGreaterThan(4);
+    expect(fetch.env.MACOS).toContain(
+      "contains(fromJSON(steps.platform.outputs.build_os), 'macos-latest')",
+    );
+    const upload = steps.find((s) => s.with?.name === 'shard-timings');
+    expect(upload.with.path).toMatch(/\/shard-timings$/);
+    const run = ci.jobs['unit-tests'].steps.find((s) => s.name?.startsWith('Run unit tests'));
+    expect(run.env.VITEST_SHARD_TIMINGS).toBe(
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal GitHub Actions expression
+      '${{ runner.temp }}/shard-timings/${{ matrix.os }}.json',
+    );
   });
 });
 
@@ -448,6 +459,29 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
     }
   });
 
+  it('fetches once in the shared build and saves measured macOS timings for the next run', () => {
+    const build = wf.jobs.build;
+    expect(build.permissions.actions).toBe('read');
+    const fetch = build.steps.find((s) => s.run?.includes('ci-duration-shards.mjs'));
+    expect(fetch.run).toContain(
+      'fetch --macos --out "$RUNNER_TEMP/build-output/shard-timings.json"',
+    );
+    const upload = build.steps.find((s) => s.with?.name === 'build-output-macos-main');
+    expect(upload.with.path).toMatch(/\/build-output$/);
+    const job = wf.jobs['unit-tests'];
+    const run = job.steps.find((s) => s.name?.startsWith('Run unit tests'));
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal GitHub Actions expression
+    expect(run.env.VITEST_SHARD_TIMINGS).toBe('${{ runner.temp }}/build-output/shard-timings.json');
+    expect(run.run).toContain('--timings "$RUNNER_TEMP/test-timings.json"');
+    const timings = job.steps.find((s) => s.with?.name?.startsWith('test-timings-'));
+    expect(timings.if).toBe('always()');
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal GitHub Actions expression
+    expect(timings.with.name).toBe('test-timings-macos-latest-${{ matrix.shard }}');
+    expect(timings.with.path).toMatch(/\/test-timings\.json$/);
+    expect(run['timeout-minutes']).toBe(45);
+    expect(job['timeout-minutes']).toBe(55);
+  });
+
   it('keeps required checks and PR evidence independent of the macOS schedule', () => {
     expect(ci.jobs.ci.needs).toEqual(
       expect.arrayContaining(['contracts-dep-lint', 'biome', 'typecheck', 'unit-tests']),
@@ -475,10 +509,7 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
 describe('Build & Verify timeout (T13205)', () => {
   const ci = parseYaml(readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8'));
 
-  it('gives the macOS cold build 20 minutes and keeps Linux at 10', () => {
-    expect(ci.jobs['build-verify']['timeout-minutes']).toBe(
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression, matched literally in ci.yml
-      "${{ matrix.os == 'macos-latest' && 20 || 10 }}",
-    );
+  it('keeps the independent macOS cold build at 20 minutes', () => {
+    expect(ci.jobs['build-verify']['timeout-minutes']).toBe(20);
   });
 });

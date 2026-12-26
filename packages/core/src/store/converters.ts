@@ -217,11 +217,23 @@ function isStoredAcceptance(value: unknown): value is NonNullable<Task['acceptan
   return Array.isArray(value) && value.every(isStoredAcceptanceItem);
 }
 
-/** The free-text columns of a task row (T15079). */
-type TaskTextRow = Pick<
+/** The free-text columns of a task row (T15079); omitted columns on summary rows read as empty (T15805). */
+type TaskTextRow = Pick<TaskRow, 'id'> &
+  Partial<
+    Pick<TaskRow, 'description' | 'notesJson' | 'acceptanceJson' | 'filesJson' | 'verificationJson'>
+  >;
+
+/**
+ * Full or summary database task row accepted by {@link rowToTask} (T15805).
+ * Summary projections omit large text columns without allocating a merged copy per row.
+ */
+export type SummaryTaskRow = Omit<
   TaskRow,
-  'id' | 'description' | 'notesJson' | 'acceptanceJson' | 'filesJson' | 'verificationJson'
->;
+  'description' | 'notesJson' | 'acceptanceJson' | 'filesJson' | 'verificationJson'
+> &
+  Partial<
+    Pick<TaskRow, 'description' | 'notesJson' | 'acceptanceJson' | 'filesJson' | 'verificationJson'>
+  >;
 
 /** Read stored acceptance without repairing or normalizing historical evidence. */
 function readStoredAcceptance(row: TaskTextRow): Task['acceptance'] {
@@ -241,7 +253,7 @@ function readStoredAcceptance(row: TaskTextRow): Task['acceptance'] {
 }
 
 /** The `claim` entry of a task record: `{ claim }` when leased, else `{}` (T12502). */
-function claimEntry(row: TaskRow): Pick<Task, 'claim'> {
+function claimEntry(row: SummaryTaskRow): Pick<Task, 'claim'> {
   const claim = claimFromColumns(row);
   return claim ? { claim } : {};
 }
@@ -252,7 +264,7 @@ function claimEntry(row: TaskRow): Pick<Task, 'claim'> {
  * lease, and `pending` otherwise, whatever the column says. Stored `active`
  * is retired: an older peer may still sync it, and it reads by the lease.
  */
-function derivedStatus(row: TaskRow): TaskStatus {
+function derivedStatus(row: SummaryTaskRow): TaskStatus {
   const stored = row.status as TaskStatus;
   if (stored !== 'pending' && stored !== 'active') return stored;
   return isLiveClaim(claimFromColumns(row)) ? 'active' : 'pending';
@@ -275,8 +287,8 @@ export function taskTextFromRow(row: TaskTextRow): TaskText {
   };
 }
 
-/** Convert a database TaskRow to a domain Task object. */
-export function rowToTask(row: TaskRow): Task {
+/** Convert a database TaskRow or summary projection row to a domain Task object. */
+export function rowToTask(row: SummaryTaskRow): Task {
   const text = taskTextFromRow(row);
   return {
     id: row.id,

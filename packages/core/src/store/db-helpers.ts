@@ -878,33 +878,53 @@ export async function loadDependenciesForTasks(
   }
 }
 
+const RELATIONS_QUERY_CHUNK = 500;
+
+/**
+ * Batch-load `task_relations` entries for a set of task IDs, keyed by task ID.
+ * Chunked so callers never exceed SQLite's bind-parameter limit (T15805).
+ */
+export async function loadRelationsMapForTaskIds(
+  db: DrizzleDb,
+  taskIds: readonly string[],
+): Promise<Map<string, NonNullable<Task['relates']>>> {
+  const relMap = new Map<string, NonNullable<Task['relates']>>();
+  if (taskIds.length === 0) return relMap;
+
+  for (let i = 0; i < taskIds.length; i += RELATIONS_QUERY_CHUNK) {
+    const chunk = taskIds.slice(i, i + RELATIONS_QUERY_CHUNK);
+    const rows = await db
+      .select()
+      .from(schema.taskRelations)
+      .where(inArray(schema.taskRelations.taskId, chunk))
+      .all();
+
+    for (const rel of rows) {
+      let arr = relMap.get(rel.taskId);
+      if (!arr) {
+        arr = [];
+        relMap.set(rel.taskId, arr);
+      }
+      arr.push({
+        taskId: rel.relatedTo,
+        type: rel.relationType,
+        reason: rel.reason ?? undefined,
+      });
+    }
+  }
+  return relMap;
+}
+
 /**
  * Batch-load relations for a list of tasks and apply them in-place.
  * Mirrors loadDependenciesForTasks pattern for task_relations table (T5168).
  */
 export async function loadRelationsForTasks(db: DrizzleDb, tasks: Task[]): Promise<void> {
   if (tasks.length === 0) return;
-  const taskIds = tasks.map((t) => t.id);
-
-  const allRels = await db
-    .select()
-    .from(schema.taskRelations)
-    .where(inArray(schema.taskRelations.taskId, taskIds))
-    .all();
-
-  const relMap = new Map<string, Array<{ taskId: string; type: string; reason?: string }>>();
-  for (const rel of allRels) {
-    let arr = relMap.get(rel.taskId);
-    if (!arr) {
-      arr = [];
-      relMap.set(rel.taskId, arr);
-    }
-    arr.push({
-      taskId: rel.relatedTo,
-      type: rel.relationType,
-      reason: rel.reason ?? undefined,
-    });
-  }
+  const relMap = await loadRelationsMapForTaskIds(
+    db,
+    tasks.map((t) => t.id),
+  );
 
   for (const task of tasks) {
     const relations = relMap.get(task.id);

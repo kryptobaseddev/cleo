@@ -311,6 +311,7 @@ function build(
       moreDuplicates: source.moreDuplicates,
     }),
     ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
       historicalContext: {
         ...source.historicalContext,
@@ -460,9 +461,10 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   }
 
   const limit = RESUME_LEAD_MAX_BYTES;
-  // Give up the recheck cursor and field projections before a queue read
-  // can force a STOP onto another page. Keep every exact note selector.
-  const compactReads = !!source.prs.savedPrQueue || !!source.ambiguousDirection;
+  // Give up the recheck cursor and field projections before queue evidence
+  // or an outage diagnostic displaces a STOP. Keep every exact note selector.
+  const compactReads =
+    !!source.prs.savedPrQueue || !!source.ambiguousDirection || source.prs.state === 'unavailable';
   const guarded = { ...whole, step: BARE, compactReads, directives: false };
   if (fits(guarded, limit)) return withJobs(guarded, limit);
 
@@ -570,6 +572,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.clipped) gaps.add('action text');
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
+  if (view.pendingQuestions?.count === null) gaps.add('owner questions');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');
   const { governed } = view.workers;
