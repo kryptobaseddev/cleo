@@ -39,13 +39,7 @@ import type {
   TaskWriteGuard,
   TransactionAccessor,
 } from './data-accessor.js';
-import {
-  type SafetyOptions,
-  safeAppendLog,
-  safeSaveArchive,
-  safeSaveSessions,
-  safeSingleTaskWrite,
-} from './data-safety-central.js';
+import type { SafetyOptions } from './data-safety-central.js';
 import type { ArchiveFields } from './db-helpers.js';
 
 const log = getLogger('data-safety');
@@ -150,16 +144,19 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async saveSessions(data: Session[]): Promise<void> {
     this.logVerbose(`Saving sessions with ${data.length} sessions`);
+    const { safeSaveSessions } = await import('./data-safety-central.js');
     await safeSaveSessions(this.inner, data, this.cwd, this.getSafetyOptions());
   }
 
   async saveArchive(data: ArchiveFile): Promise<void> {
     this.logVerbose(`Saving ArchiveFile with ${data.archivedTasks?.length ?? 0} tasks`);
+    const { safeSaveArchive } = await import('./data-safety-central.js');
     await safeSaveArchive(this.inner, data, this.cwd, this.getSafetyOptions());
   }
 
   async appendLog(entry: Record<string, unknown>): Promise<void> {
     this.logVerbose('Appending log entry');
+    const { safeAppendLog } = await import('./data-safety-central.js');
     await safeAppendLog(this.inner, entry, this.cwd, this.getSafetyOptions());
   }
 
@@ -167,6 +164,7 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async upsertSingleTask(task: Task): Promise<void> {
     this.logVerbose(`Upserting single task ${task.id}`);
+    const { safeSingleTaskWrite } = await import('./data-safety-central.js');
     await safeSingleTaskWrite(
       this.inner,
       task.id,
@@ -178,6 +176,7 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async insertNewTask(task: Task, identity?: TaskInsertIdentity): Promise<void> {
     this.logVerbose(`Inserting new task ${task.id}`);
+    const { safeSingleTaskWrite } = await import('./data-safety-central.js');
     await safeSingleTaskWrite(
       this.inner,
       task.id,
@@ -189,6 +188,7 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async archiveSingleTask(taskId: string, fields: ArchiveFields): Promise<void> {
     this.logVerbose(`Archiving single task ${taskId}`);
+    const { safeSingleTaskWrite } = await import('./data-safety-central.js');
     await safeSingleTaskWrite(
       this.inner,
       taskId,
@@ -200,6 +200,7 @@ export class SafetyDataAccessor implements DataAccessor {
 
   async removeSingleTask(taskId: string): Promise<void> {
     this.logVerbose(`Removing single task ${taskId}`);
+    const { safeSingleTaskWrite } = await import('./data-safety-central.js');
     await safeSingleTaskWrite(
       this.inner,
       taskId,
@@ -351,6 +352,7 @@ export class SafetyDataAccessor implements DataAccessor {
     guard?: TaskWriteGuard,
   ): Promise<void> {
     this.logVerbose(`Updating fields on task ${taskId}`);
+    const { safeSingleTaskWrite } = await import('./data-safety-central.js');
     await safeSingleTaskWrite(
       this.inner,
       taskId,

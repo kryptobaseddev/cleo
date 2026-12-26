@@ -8,7 +8,12 @@
 
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { armRowUidTriggers, registerRowUidFunction } from '../row-identity.js';
+import {
+  armRowUidTriggers,
+  prepareRowIdentity,
+  type RowIdentityWriters,
+  registerRowUidFunction,
+} from '../row-identity.js';
 import { getDbPath } from '../sqlite.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
 
@@ -100,6 +105,67 @@ describe('lazily created uid triggers (T15073)', () => {
       expect(row.uid).toBeTruthy();
     } finally {
       fresh.close();
+    }
+  });
+
+  it('T15131 AC2: fails loudly instead of writing a NULL uid when trigger creation fails, and recovers on retry', () => {
+    const broken = new DatabaseSync(getDbPath(env.tempDir));
+    try {
+      registerRowUidFunction(broken, 'project');
+      const protoExec = DatabaseSync.prototype.exec;
+      let failTriggers = true;
+      broken.exec = ((sql: string) => {
+        if (failTriggers && sql.includes('CREATE TEMP TRIGGER')) {
+          throw new Error('simulated temp trigger failure');
+        }
+        protoExec.call(broken, sql);
+      }) as DatabaseSync['exec'];
+      armRowUidTriggers(broken, 'project');
+
+      expect(() => broken.prepare(INSERT_TASK).run('T960')).toThrow(
+        'simulated temp trigger failure',
+      );
+      expect(broken.prepare("SELECT id FROM tasks_tasks WHERE id = 'T960'").get()).toBeUndefined();
+
+      // A transient failure must not permanently settle the arm; once cleared,
+      // the next write installs triggers and populates a non-NULL uid.
+      failTriggers = false;
+      broken.prepare(INSERT_TASK).run('T961');
+      const row = broken.prepare("SELECT uid FROM tasks_tasks WHERE id = 'T961'").get() as {
+        uid: string | null;
+      };
+      expect(row.uid).toBeTruthy();
+    } finally {
+      broken.close();
+    }
+  });
+
+  it('T15131 AC2: a failed open-time prepareRowIdentity still arms triggers so later inserts never write a NULL uid', () => {
+    const conn = new DatabaseSync(getDbPath(env.tempDir));
+    try {
+      // Force the open-time fill path to run and fail inside its try/catch.
+      conn.prepare("UPDATE tasks_tasks SET uid = NULL WHERE id = 'T001'").run();
+      const fail = (): never => {
+        throw new Error('simulated busy fill writer');
+      };
+      const failingWriters: RowIdentityWriters = {
+        relinkAcUidNative: fail,
+        clearAcUidGraveyardNative: fail,
+        writeRowIdentityMetaNative: fail,
+        fillIdentityColumnNative: fail,
+        clearBirthFpNative: fail,
+        clearIdentityColumnsNative: fail,
+      };
+      const report = prepareRowIdentity(conn, 'project', { writers: failingWriters });
+      expect(report).toBeNull();
+
+      conn.prepare(INSERT_TASK).run('T970');
+      const row = conn.prepare("SELECT uid FROM tasks_tasks WHERE id = 'T970'").get() as {
+        uid: string | null;
+      };
+      expect(row.uid).toBeTruthy();
+    } finally {
+      conn.close();
     }
   });
 });
