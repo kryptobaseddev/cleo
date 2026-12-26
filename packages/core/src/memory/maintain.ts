@@ -74,6 +74,9 @@ export const MAINTAIN_FAIL_STALE = 'E_MAINTAIN_STALE';
 /** Lease of an attempt row; renewed every third of it, less often than the lock refresh. */
 export const MAINTAIN_LEASE_MS = DREAM_LOCK_TTL_MS;
 
+/** Skip code: opening the store would migrate it. */
+export const MAINTAIN_SKIP_MIGRATION = 'E_MAINTAIN_MIGRATION_PENDING';
+
 /** Budget of one maintain pass. */
 export interface MaintainBudget {
   /** Wall-clock budget of the pass; checked between consolidation steps. */
@@ -196,6 +199,36 @@ function recordNoRowFailure(cleoDir: string, report: MaintainProjectReport): voi
     );
   } catch {
     // The returned report names the failure; the record is for the watchdog only.
+  }
+}
+
+/**
+ * Whether opening the store would migrate it: it is legacy-only, or it holds
+ * tables and a lineage that ran in it is behind this CLI. Read-only. A pass nobody started
+ * leaves that to the next command run in the project (T15926). An empty store
+ * has nothing to migrate.
+ */
+async function wouldMigrate(cleoDir: string): Promise<boolean> {
+  const dbPath = join(cleoDir, 'cleo.db');
+  if (!existsSync(dbPath)) return true;
+  const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const { readMigrationFilesCached } = await import('../store/migration-files.js');
+  const { pendingMigrations } = await import('../store/worktree-build-guard.js');
+  const { resolveCorePackageMigrationsFolder } = await import(
+    '../store/resolve-migrations-folder.js'
+  );
+  const snapshot = openCleoDbSnapshot(dbPath);
+  try {
+    const { db } = snapshot;
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get()) return false;
+    return ['drizzle-cleo-project', 'drizzle-tasks', 'drizzle-brain'].some((lineage) => {
+      const local = readMigrationFilesCached(resolveCorePackageMigrationsFolder(lineage));
+      const pending = pendingMigrations(db, local).length;
+      // A lineage that never ran here only creates its tables.
+      return pending > 0 && pending < local.length;
+    });
+  } finally {
+    snapshot.close();
   }
 }
 
@@ -325,6 +358,22 @@ export async function maintainProject(
     return failed;
   }
 
+  try {
+    if (await wouldMigrate(cleoDir)) {
+      return report('skipped', {
+        code: MAINTAIN_SKIP_MIGRATION,
+        message: `the store at ${cleoDir} needs a migration; the next cleo command run in that project does it`,
+      });
+    }
+  } catch (err) {
+    const failed = report('failed', {
+      code: MAINTAIN_FAIL_STORE,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    recordNoRowFailure(cleoDir, failed);
+    return failed;
+  }
+
   const { tryAcquireDreamLock, stopOnLockLoss } = await import('./dream-lock.js');
   const lock = await tryAcquireDreamLock(target.path);
   if (!lock) {
@@ -383,6 +432,7 @@ export async function maintainProject(
       const { runConsolidation } = await import('./brain-lifecycle.js');
       result = await runConsolidation(target.path, null, 'maintenance', {
         includeGlobalSteps: false,
+        callModels: false,
         shouldStop: stopOnLockLoss(lock, context.budgetStop),
       });
     } catch (err) {

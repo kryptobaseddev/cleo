@@ -21,7 +21,7 @@
 
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,7 +40,7 @@ vi.mock('../sleep-consolidation.js', () => ({
   }),
 }));
 
-type StandInOptions = { shouldStop?: () => string | null };
+type StandInOptions = { shouldStop?: () => string | null; callModels?: boolean };
 type StandInResult = { stoppedBefore?: { step: string; reason: string } };
 const lifecycle = vi.hoisted(() => ({
   standIn: null as
@@ -445,5 +445,50 @@ describe('cleo maintain core (T14749)', () => {
     } finally {
       cwd.mockRestore();
     }
+  });
+
+  it('MT-11: a pass never lets the consolidation call a model (T15926)', async () => {
+    const target = await makeProject('no-model');
+    const seen: Array<boolean | undefined> = [];
+    lifecycle.standIn = async (_root, options) => {
+      seen.push(options.callModels);
+    };
+    const { runMaintain } = await import('../maintain.js');
+    await runMaintain({ targets: [target] });
+    expect(seen).toEqual([false]);
+  });
+
+  it('MT-12: a store that opening would migrate is skipped untouched (T15926)', async () => {
+    const target = await makeProject('behind');
+    const { maintainProject, MAINTAIN_SKIP_MIGRATION } = await import('../maintain.js');
+    const { closeAllDatabases, getDb } = await import('../../store/sqlite.js');
+    const { getBrainDb } = await import('../../store/memory-sqlite.js');
+    await getDb(target.path);
+    await getBrainDb(target.path);
+    await closeAllDatabases();
+    // A current store is maintained.
+    expect((await maintainProject(target)).status).toBe('succeeded');
+    await closeAllDatabases();
+
+    // Forget the newest brain migration, as in a store an older CLI last opened.
+    const { readMigrationFilesCached } = await import('../../store/migration-files.js');
+    const { resolveBrainMigrationsFolder } = await import('../../store/memory-sqlite.js');
+    const newest = readMigrationFilesCached(resolveBrainMigrationsFolder()).at(-1);
+    const dbPath = join(target.path, '.cleo', 'cleo.db');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const db = new DatabaseSync(dbPath);
+    expect(
+      db.prepare('DELETE FROM __drizzle_migrations WHERE hash = ?').run(newest?.hash ?? '').changes,
+    ).toBe(1);
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    db.close();
+    const before = await readFile(dbPath);
+    expect(await maintainProject(target)).toMatchObject({
+      status: 'skipped',
+      code: MAINTAIN_SKIP_MIGRATION,
+    });
+    expect((await readFile(dbPath)).equals(before)).toBe(true);
   });
 });
