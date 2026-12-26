@@ -1192,7 +1192,8 @@ async function readLeadBoard(
     );
     if (Buffer.byteLength(JSON.stringify(linked)) <= limit) return linked;
     // Pay for the read with generic hints. If needed, re-fit the same session holds with their cursor.
-    const terse = { ...linked, localOrca: undefined, guidance: undefined, mcp: undefined };
+    // Keep next and mcp in the fit. The job count replaces both on a full page.
+    const terse = { ...linked, localOrca: undefined, guidance: undefined };
     if (Buffer.byteLength(JSON.stringify(terse)) <= limit) return terse;
     return withSessionHolds(
       {
@@ -1202,8 +1203,6 @@ async function readLeadBoard(
         prCheck: board.prCheck,
         localOrca: undefined,
         guidance: undefined,
-        mcp: undefined,
-        next: undefined,
         withheldRead: undefined,
         roots: source.roots.map((row) => ({ ...row, title: undefined })),
       },

@@ -1052,6 +1052,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       const view = await read();
       const board = await readResumeLead(root, false, true);
       expect(bytes(board)).toBeLessThanOrEqual(8192);
+      if (board.prCheck.state === 'live' && board.prCheck.headsOmitted)
+        expect(board.headsRead).toMatch(/^cleo session board --lead --cursor heads\.0\./);
       expect(view?.cursor).toBe(board.recheckCursor);
       return {
         jobs: Boolean(board.harnessJobs) || board.next === '3 jobs: cleo session job list',
