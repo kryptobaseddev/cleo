@@ -1069,8 +1069,6 @@ export interface ResumeLeadView extends DuplicateSessionReport {
           mergeCloseOmitted?: boolean;
         }
       | { omitted: true };
-    /** Saved PRs no longer at their saved head, even when the saved record cannot be verified (T15916). */
-    moved?: { number: number; oldSha: string; newSha: string }[];
     /** Saved dispositions and reviews apply to oldSha alone. No permission to act on newSha. */
     headChanges?: {
       state: 'head-moved';

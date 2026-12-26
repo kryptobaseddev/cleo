@@ -3381,49 +3381,35 @@ async function leadResumeView(
       declaredQueueHeads(pages.get(saved.sourceTaskIds[1])?.note),
     );
     const { revision = 'unknown', newSha: currentHead } = rows[0] ?? {};
+    const [five = '', one = '', none = ''] = movedPrs(rows);
     const { budget, ...body } = view;
     const checkpoint = {
       ...view.checkpoint,
       pr: { ...pr, revision, ...(currentHead && { currentHead }) },
     };
-    const moved = rows.flatMap(({ number, oldSha, newSha }) =>
-      newSha ? [{ number, oldSha, newSha }] : [],
-    );
-    // Which PR moved, and where to, outranks note previews, then task rows, then the head list.
-    // Each stays counted with its read. A hold, blocker or action never gives way.
-    type Body = typeof body;
-    const drop = (base: Body, section: 'directives' | 'tasks' | 'prHeads', read: string): Body => {
-      const shown = { directives: base.directives, tasks: base.inFlight, prHeads: base.prs.heads };
-      const count = shown[section]?.length ?? 0;
-      if (!count) return base;
-      const before = base.omitted?.find((item) => item.section === section);
-      return {
-        ...base,
-        ...(section === 'directives' && { directives: [] }),
-        ...(section === 'tasks' && { inFlight: [] }),
-        ...(section === 'prHeads' && { prs: { ...base.prs, heads: undefined } }),
-        omitted: [
-          ...(base.omitted ?? []).filter((item) => item !== before),
-          { section, count: count + (before?.count ?? 0), read },
-        ],
-      };
-    };
-    const lead = body.more.lead ?? 'cleo session board --lead';
-    const noNotes = drop(body, 'directives', lead);
-    const noTasks = drop(noNotes, 'tasks', body.more.board);
-    const bases = [body, noNotes, noTasks, drop(noTasks, 'prHeads', source.headsRead ?? lead)];
-    const said = (count: number, base: Body): Body => ({
+    // Previews of ordinary notes are optional. They make way for which PR moved, and where to.
+    const previews = body.directives.length;
+    const brief: typeof body = previews
+      ? {
+          ...body,
+          directives: [],
+          omitted: [
+            ...(body.omitted ?? []).filter((item) => item.section !== 'directives'),
+            {
+              section: 'directives' as const,
+              count:
+                previews +
+                (body.omitted?.find((item) => item.section === 'directives')?.count ?? 0),
+              read: body.more.lead ?? 'cleo session board --lead',
+            },
+          ],
+        }
+      : body;
+    const said = (moved: string, base: typeof body = body) => ({
       ...base,
       checkpoint,
-      ...(count && { prs: { ...base.prs, moved: moved.slice(0, count) } }),
       statusReason: [
-        count
-          ? `PR ${moved
-              .slice(0, count)
-              .map(({ number }) => `#${number}`)
-              .join(', ')} moved since the checkpoint (prs.moved).`
-          : '',
-        moved.length > count && `${moved.length - count} more PR(s) moved.`,
+        moved,
         'Recheck with cleo session board --lead --prs before acting.',
         body.statusReason,
       ]
@@ -3433,9 +3419,7 @@ async function leadResumeView(
     const marked = fitLeadAddition(
       body,
       8192 - 48,
-      ...(moved.length
-        ? [...[5, 1].flatMap((count) => bases.map((base) => said(count, base))), said(0, body)]
-        : []),
+      ...(five ? [said(five), said(five, brief), said(one, brief), said(none)] : []),
       { ...body, checkpoint },
     );
     const bytes = Buffer.byteLength(JSON.stringify(marked));
@@ -3457,12 +3441,7 @@ async function leadResumeView(
     };
     if (!handoff.success && read.headChanges && !superseded) {
       const { budget: _, ...body } = view;
-      const prs = { ...body.prs, headChanges: read.headChanges };
-      const covered = (prs.moved ?? []).length <= read.headChanges.rows.length;
-      view =
-        fit({ ...body, prs }) ??
-        (covered ? fit({ ...body, prs: { ...prs, moved: undefined } }) : undefined) ??
-        view;
+      view = fit({ ...body, prs: { ...body.prs, headChanges: read.headChanges } }) ?? view;
     }
     if (!handoff.success && view.statusReason && !view.clipped) {
       const hint = leadPrMismatch(saved, live.nodes);

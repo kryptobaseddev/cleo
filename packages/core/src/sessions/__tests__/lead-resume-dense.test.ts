@@ -262,11 +262,10 @@ describe('PRs that changed after the checkpoint (T15916)', () => {
     });
     expect(view?.checkpoint.pr?.currentHead).toBe(heads[0] === HEADS[0] ? undefined : heads[0]);
     expect(view?.statusReason).toContain(`Recheck with ${recheck} before acting.`);
-    for (const n of moved) expect(view?.statusReason).toMatch(new RegExp(`#${n}\\b.* moved since`));
-    const rows = moved.map((number) =>
-      expect.objectContaining({ number, oldSha: HEADS[number - 334], newSha: heads[number - 334] }),
-    );
-    expect(view?.prs.moved ?? view?.prs.headChanges?.rows).toEqual(rows);
+    for (const n of moved)
+      expect(view?.statusReason).toContain(
+        `PR #${n} moved since the checkpoint: saved ${HEADS[n - 334]}, now ${heads[n - 334]}.`,
+      );
     expect(view?.holds.some(({ text }) => text.includes('STOP'))).toBe(true);
   });
 
@@ -387,17 +386,15 @@ describe('an old direction that names no verifiable target (T15916)', () => {
       const page = await board();
       const view = await resume();
       expect(page.handoff.success).toBe(false);
-      const said = page.handoff.success ? '' : page.handoff.error.message;
-      if (heads === HEADS) {
-        expect(`${said} ${view?.statusReason}`).not.toMatch(/moved|drift/i);
-        expect(view?.prs.moved).toBeUndefined();
-      } else {
-        expect(said).toContain(
-          `PR #335 moved since the checkpoint: saved ${HEADS[1]}, now ${MOVED[1]}.`,
-        );
-        expect(said).not.toMatch(/PR #33[46] moved/);
-        expect(view?.statusReason).toContain('PR #335 moved since the checkpoint');
-        expect(view?.prs.moved).toEqual([{ number: 335, oldSha: HEADS[1], newSha: MOVED[1] }]);
+      const said = [page.handoff.success ? '' : page.handoff.error.message, view?.statusReason];
+      for (const text of said) {
+        if (heads === HEADS) expect(text).not.toMatch(/moved|drift/i);
+        else {
+          expect(text).toContain(
+            `PR #335 moved since the checkpoint: saved ${HEADS[1]}, now ${MOVED[1]}.`,
+          );
+          expect(text).not.toMatch(/PR #33[46] moved/);
+        }
       }
       expect(bytes(page)).toBeLessThanOrEqual(8192);
     }
