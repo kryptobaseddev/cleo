@@ -2331,6 +2331,7 @@ async function projectLeadSnapshot(
   /** Say why the read is refused. Without room for that, the size stays the reason. */
   const refuse = (error: EngineErrorPayload) => {
     const before = result.handoff;
+    // @sync-invariant none:local-only A passive read says why it refuses.
     result.handoff = { success: false, error };
     if (!fitNotes()) result.handoff = before;
   };
