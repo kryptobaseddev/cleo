@@ -1476,26 +1476,32 @@ fn native_stop_never_acts_on_a_session_the_caller_does_not_own() {
         assert!(out.stdout.is_empty(), "{env:?}");
         assert_eq!(std::fs::read(&db_path).unwrap(), before, "{env:?}");
         // The refresh is detached: give one that was started time to report itself.
+        // The shell creates the file before it writes the line, so wait for the whole line.
         for _ in 0..40 {
-            if started.exists() {
+            if std::fs::read_to_string(&started).is_ok_and(|line| line.ends_with('\n')) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        std::fs::read_to_string(&started).unwrap_or_default()
+        // `None`: never started. `Some("")`: started, but wrote nothing in time.
+        std::fs::read_to_string(&started).ok()
     };
     let refresh = "hook stop --provider claude-code --refresh-lead-checkpoint env=";
 
     // The owner, and callers whose claim to the session native cannot prove: Node decides.
     let owner = ("CLAUDE_CODE_SESSION_ID", "owner");
-    assert_eq!(stop(&[owner]), format!("{refresh}\n"));
+    assert_eq!(stop(&[owner]), Some(format!("{refresh}\n")));
     for env in [
         vec![("CLAUDE_CODE_SESSION_ID", "other")],
         vec![owner, ("CLEO_AGENT_ID", "worker")],
     ] {
         let pinned = [env.as_slice(), &[("CLEO_SESSION_ID", "ses_owned")]].concat();
-        assert_eq!(stop(&pinned), format!("{refresh}ses_owned\n"), "{pinned:?}");
+        assert_eq!(
+            stop(&pinned),
+            Some(format!("{refresh}ses_owned\n")),
+            "{pinned:?}"
+        );
         // Without the id, neither holds a session: nothing is started.
-        assert_eq!(stop(&env), "", "{env:?}");
+        assert_eq!(stop(&env), None, "{env:?}");
     }
 }
