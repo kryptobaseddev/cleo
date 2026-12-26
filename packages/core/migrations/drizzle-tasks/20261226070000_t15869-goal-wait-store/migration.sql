@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS `tasks_goal_wait` (
   `descriptor` blob NOT NULL,
   `status` text DEFAULT 'waiting' NOT NULL,
   `outcome` blob,
+  `abandonment_reason` text,
   `next_check_at` integer NOT NULL,
   `created_at` integer NOT NULL,
   `updated_at` integer NOT NULL,

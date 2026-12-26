@@ -15,8 +15,9 @@ import type {
   GoalWaitOutcome,
 } from '@cleocode/contracts/goal-wait.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { closeDb } from '../../store/sqlite.js';
+import { closeDb, getNativeDb } from '../../store/sqlite.js';
 import {
+  cancelGoalWait,
   getGoalWait,
   getGoalWaitSnapshot,
   listDueGoalWaits,
@@ -184,6 +185,13 @@ describe('goal wait store', () => {
     expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([WAIT]);
   });
 
+  it('refuses a successor that names a missing predecessor', async () => {
+    await expect(
+      recordGoalWait({ ...WAIT, supersedesWaitId: 'wait-ghost' }, projectRoot),
+    ).rejects.toMatchObject({ code: 'E_WAIT_SUPERSEDES_NOT_FOUND' });
+    expect(await getGoalWait(WAIT.waitId, projectRoot)).toBeNull();
+  });
+
   it('supersedes a waiting row atomically and points its stale resume at the successor', async () => {
     const successor: GoalTimerWait = {
       ...WAIT,
@@ -208,20 +216,38 @@ describe('goal wait store', () => {
     });
   });
 
-  it('keeps terminal outcomes intact and advances the holder fence after resume', async () => {
+  it('abandons a terminal wait for a named successor without changing its outcome', async () => {
     await recordGoalWait(WAIT, projectRoot);
     await recordGoalWaitOutcome(OUTCOME, projectRoot);
     await expect(
-      recordGoalWait(
-        {
-          ...WAIT,
-          waitId: 'wait-terminal-successor',
-          generation: 5,
-          supersedesWaitId: WAIT.waitId,
-        },
+      recordGoalWait({ ...WAIT, waitId: 'wait-terminal-busy', generation: 5 }, projectRoot),
+    ).rejects.toMatchObject({ code: 'E_WAIT_HOLDER_BUSY' });
+    const successor: GoalTimerWait = {
+      ...WAIT,
+      waitId: 'wait-terminal-successor',
+      generation: 5,
+      supersedesWaitId: WAIT.waitId,
+    };
+    await recordGoalWait(successor, projectRoot);
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      wait: WAIT,
+      outcome: OUTCOME,
+    });
+    expect(
+      await resumeGoalWait(
+        { version: 1, waitId: WAIT.waitId, generation: WAIT.generation },
         projectRoot,
       ),
-    ).rejects.toMatchObject({ code: 'E_WAIT_HOLDER_BUSY' });
+    ).toEqual({
+      ok: false,
+      refusal: { code: 'E_WAIT_ABANDONED', currentGeneration: successor.generation },
+    });
+    expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([successor]);
+  });
+
+  it('advances the holder fence after resume', async () => {
+    await recordGoalWait(WAIT, projectRoot);
+    await recordGoalWaitOutcome(OUTCOME, projectRoot);
     expect(
       await resumeGoalWait(
         { version: 1, waitId: WAIT.waitId, generation: WAIT.generation },
@@ -241,6 +267,72 @@ describe('goal wait store', () => {
       supersedesWaitId: WAIT.waitId,
     };
     expect(await recordGoalWait(next, projectRoot)).toEqual(next);
+  });
+
+  it('cancels a waiting row idempotently', async () => {
+    const request = { version: 1 as const, waitId: WAIT.waitId, generation: WAIT.generation };
+    await recordGoalWait(WAIT, projectRoot);
+    const cancelled = await cancelGoalWait(request, projectRoot);
+    expect(cancelled).toMatchObject({
+      ok: true,
+      status: 'cancelled',
+      outcome: { outcome: 'cancelled' },
+    });
+    expect(await cancelGoalWait(request, projectRoot)).toEqual(cancelled);
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toMatchObject({
+      outcome: { outcome: 'cancelled' },
+    });
+  });
+
+  it('rolls back a cancellation outcome when the wait update is lost', async () => {
+    const request = { version: 1 as const, waitId: WAIT.waitId, generation: WAIT.generation };
+    await recordGoalWait(WAIT, projectRoot);
+    const native = getNativeDb(projectRoot);
+    if (!native) throw new Error('Goal wait test store did not open');
+    native.exec(
+      "CREATE TRIGGER ignore_wait_cancel BEFORE UPDATE ON tasks_goal_wait WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(IGNORE); END;",
+    );
+
+    await expect(cancelGoalWait(request, projectRoot)).rejects.toMatchObject({
+      code: 'E_WAIT_STALE_GENERATION',
+    });
+    native.exec('DROP TRIGGER ignore_wait_cancel;');
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({ wait: WAIT });
+    expect(await listDueGoalWaits(WAIT.holder, T0 + 1_000, projectRoot)).toEqual([WAIT]);
+  });
+
+  it('requires a durable reason to abandon a terminal row without a successor', async () => {
+    const request = { version: 1 as const, waitId: WAIT.waitId, generation: WAIT.generation };
+    await recordGoalWait(WAIT, projectRoot);
+    await recordGoalWaitOutcome(OUTCOME, projectRoot);
+    await expect(cancelGoalWait(request, projectRoot)).rejects.toMatchObject({
+      code: 'E_WAIT_ABANDON_REASON_REQUIRED',
+    });
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      wait: WAIT,
+      outcome: OUTCOME,
+    });
+    const abandoned = await cancelGoalWait(
+      { ...request, reason: 'Goal closed by the owner' },
+      projectRoot,
+    );
+    expect(abandoned).toEqual({
+      ok: true,
+      waitId: WAIT.waitId,
+      generation: WAIT.generation,
+      status: 'abandoned',
+      outcome: OUTCOME,
+      abandonmentReason: 'Goal closed by the owner',
+    });
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({
+      wait: WAIT,
+      outcome: OUTCOME,
+      abandonmentReason: 'Goal closed by the owner',
+    });
+    expect(await resumeGoalWait(request, projectRoot)).toEqual({
+      ok: false,
+      refusal: { code: 'E_WAIT_ABANDONED', currentGeneration: WAIT.generation },
+    });
   });
 
   it.each([

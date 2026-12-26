@@ -8,7 +8,6 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { GoalTimerWait, GoalWaitOutcome } from '@cleocode/contracts/goal-wait.js';
-import { closeDb } from '@cleocode/core/store/sqlite.js';
 import type { MockInstance } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { goalCommand } from '../commands/goal.js';
@@ -58,7 +57,8 @@ beforeEach(() => {
   process.exitCode = undefined;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  const { closeDb } = await import('@cleocode/core/internal');
   closeDb();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -67,7 +67,7 @@ afterEach(() => {
   process.exitCode = undefined;
 });
 
-type WaitVerb = 'record' | 'show' | 'due' | 'outcome' | 'resume';
+type WaitVerb = 'record' | 'show' | 'due' | 'outcome' | 'resume' | 'cancel';
 
 async function runWait(verb: WaitVerb, args: Record<string, unknown>): Promise<void> {
   const wait = goalCommand.subCommands?.wait;
@@ -91,7 +91,77 @@ function envelope(): {
 }
 
 describe('cleo goal wait', () => {
-  it('records, shows, lists, resolves and resumes through LAFS envelopes', async () => {
+  it('cancels, records, shows, lists, resolves and resumes through LAFS envelopes', async () => {
+    const cancelWait: GoalTimerWait = {
+      ...WAIT,
+      waitId: 'wait-cli-cancel',
+      holder: { ...WAIT.holder, runId: 'run-cancel' },
+    };
+    await runWait('record', { descriptor: JSON.stringify(cancelWait) });
+    expect(envelope().error).toBeUndefined();
+    await runWait('cancel', {
+      wait: cancelWait.waitId,
+      generation: String(cancelWait.generation),
+    });
+    expect(envelope().error).toBeUndefined();
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: {
+        waitId: cancelWait.waitId,
+        generation: cancelWait.generation,
+        status: 'cancelled',
+        outcome: { outcome: 'cancelled' },
+      },
+    });
+    await runWait('show', { _: [cancelWait.waitId], waitId: cancelWait.waitId });
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: { wait: cancelWait, outcome: { outcome: 'cancelled' } },
+    });
+
+    const terminalWait: GoalTimerWait = {
+      ...WAIT,
+      waitId: 'wait-cli-terminal',
+      holder: { ...WAIT.holder, runId: 'run-terminal' },
+    };
+    const terminalOutcome: GoalWaitOutcome = { ...OUTCOME, waitId: terminalWait.waitId };
+    await runWait('record', { descriptor: JSON.stringify(terminalWait) });
+    await runWait('outcome', { outcome: JSON.stringify(terminalOutcome) });
+    await runWait('cancel', {
+      wait: terminalWait.waitId,
+      generation: String(terminalWait.generation),
+    });
+    expect(envelope()).toMatchObject({
+      success: false,
+      error: { code: 'E_WAIT_ABANDON_REASON_REQUIRED' },
+    });
+    process.exitCode = undefined;
+    await runWait('cancel', {
+      wait: terminalWait.waitId,
+      generation: String(terminalWait.generation),
+      reason: 'Goal closed by the owner',
+    });
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: { status: 'abandoned', abandonmentReason: 'Goal closed by the owner' },
+    });
+    await runWait('show', { _: [terminalWait.waitId], waitId: terminalWait.waitId });
+    expect(envelope()).toMatchObject({
+      success: true,
+      data: { outcome: terminalOutcome, abandonmentReason: 'Goal closed by the owner' },
+    });
+    await runWait('resume', {
+      wait: terminalWait.waitId,
+      generation: String(terminalWait.generation),
+    });
+    expect(envelope()).toMatchObject({
+      success: false,
+      error: { code: 'E_WAIT_ABANDONED' },
+    });
+    expect(envelope().error?.fix).toContain('will not resume');
+    expect(envelope().error?.fix).not.toContain('retry with its current generation');
+    process.exitCode = undefined;
+
     await runWait('record', { descriptor: JSON.stringify(WAIT) });
     expect(envelope().error).toBeUndefined();
     expect(envelope()).toMatchObject({ success: true, data: { wait: WAIT } });
@@ -123,6 +193,15 @@ describe('cleo goal wait', () => {
       success: false,
       error: { code: 'E_WAIT_STALE_GENERATION', details: { currentGeneration: 5 } },
     });
+  });
+
+  it('returns a typed error for an unreadable @file', async () => {
+    await runWait('record', { descriptor: '@missing-goal-wait.json' });
+    expect(envelope()).toMatchObject({
+      success: false,
+      error: { code: 'E_WAIT_INPUT_FILE_UNREADABLE' },
+    });
+    expect(envelope().error?.fix).toContain('inline JSON');
   });
 
   it.each([

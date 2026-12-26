@@ -12,12 +12,19 @@ import { safeParseJson } from '../store/parsers.js';
 import { GoalWaitStoreError } from './wait-store.js';
 
 function readInput<T>(input: string, projectRoot: string, label: string): T {
-  const text = input.startsWith('@')
-    ? readFileSync(
-        isAbsolute(input.slice(1)) ? input.slice(1) : resolve(projectRoot, input.slice(1)),
-        'utf8',
-      )
-    : input;
+  let text = input;
+  if (input.startsWith('@')) {
+    const path = isAbsolute(input.slice(1)) ? input.slice(1) : resolve(projectRoot, input.slice(1));
+    try {
+      text = readFileSync(path, 'utf8');
+    } catch {
+      throw new GoalWaitStoreError(
+        'E_WAIT_INPUT_FILE_UNREADABLE',
+        `${label} file could not be read: ${path}`,
+        `Create ${path} or pass the ${label.toLowerCase()} as inline JSON.`,
+      );
+    }
+  }
   const value = safeParseJson<T>(text);
   if (!value || typeof value !== 'object') {
     throw new GoalWaitStoreError('E_WAIT_INPUT_INVALID', `${label} must be a JSON object.`);

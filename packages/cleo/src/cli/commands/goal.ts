@@ -16,7 +16,7 @@
  *     harness for this project (T13820).
  *   - `cleo goal status [--task T123]` — the drafted goals and the live run
  *     from `cleo-goal status --json`, read-only (T13821).
- *   - `cleo goal wait record|show|due|outcome|resume` — durable external waits
+ *   - `cleo goal wait record|show|due|outcome|resume|cancel` — durable external waits
  *     evaluated by OpenGoal without model-turn polling (T15869).
  *
  * Handlers are thin: the logic lives in `@cleocode/core/goal/*`.
@@ -391,7 +391,10 @@ const waitResumeCommand = defineCommand({
       if (!result.ok) {
         cliError(`Goal wait resume refused: ${result.refusal.code}`, result.refusal.code, {
           details: { currentGeneration: result.refusal.currentGeneration },
-          fix: `Run \`cleo goal wait show ${String(args.wait ?? '')}\` and retry with its current generation.`,
+          fix:
+            result.refusal.code === 'E_WAIT_ABANDONED'
+              ? `This wait was abandoned; retrying its generation will not resume it. Run \`cleo goal wait show ${String(args.wait ?? '')}\`, then resume its named successor or record a new wait with a higher generation.`
+              : `Run \`cleo goal wait show ${String(args.wait ?? '')}\` and retry with its current generation.`,
         });
         process.exitCode = 1;
         return;
@@ -410,6 +413,65 @@ const waitResumeCommand = defineCommand({
   },
 });
 
+const waitCancelCommand = defineCommand({
+  meta: {
+    name: 'cancel',
+    description:
+      'Cancel a waiting condition or abandon a terminal wait without losing its outcome.',
+  },
+  args: {
+    wait: { type: 'string', description: 'Stable wait identity', required: true },
+    generation: { type: 'string', description: 'Expected generation', required: true },
+    reason: {
+      type: 'string',
+      description: 'Owner-visible reason required to abandon a terminal wait without a successor',
+    },
+  },
+  async run({ args }) {
+    try {
+      const { GoalWaitStoreError, cancelGoalWait } = await import(
+        '@cleocode/core/goal/wait-store.js'
+      );
+      const generation = Number(args.generation);
+      if (!Number.isInteger(generation) || generation < 0) {
+        throw new GoalWaitStoreError(
+          'E_WAIT_INPUT_INVALID',
+          '--generation must be a non-negative integer.',
+        );
+      }
+      const result = await cancelGoalWait(
+        {
+          version: 1,
+          waitId: String(args.wait ?? ''),
+          generation,
+          ...(typeof args.reason === 'string' ? { reason: args.reason } : {}),
+        },
+        getProjectRoot(),
+      );
+      if (!result.ok) {
+        cliError(`Goal wait cancel refused: ${result.refusal.code}`, result.refusal.code, {
+          details: { currentGeneration: result.refusal.currentGeneration },
+          fix: `Run \`cleo goal wait show ${String(args.wait ?? '')}\` and retry with its current generation.`,
+        });
+        process.exitCode = 1;
+        return;
+      }
+      cliOutput(
+        {
+          waitId: result.waitId,
+          generation: result.generation,
+          status: result.status,
+          outcome: result.outcome,
+          ...(result.abandonmentReason ? { abandonmentReason: result.abandonmentReason } : {}),
+        },
+        { command: 'goal wait cancel', operation: 'goal.wait.cancel' },
+      );
+    } catch (error) {
+      failGoalWait(error);
+    }
+  },
+});
+
 const waitCommand = defineCommand({
   meta: {
     name: 'wait',
@@ -421,6 +483,7 @@ const waitCommand = defineCommand({
     due: waitDueCommand,
     outcome: waitOutcomeCommand,
     resume: waitResumeCommand,
+    cancel: waitCancelCommand,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((arg) => !arg.startsWith('-'));

@@ -27,6 +27,10 @@ export {
   updateGoal,
 } from './store.js';
 export {
+  cancelGoalWait,
+  type GoalWaitCancelRequest,
+  type GoalWaitCancelResult,
+  type GoalWaitCancelSuccess,
   type GoalWaitDueFilter,
   type GoalWaitResumeFailure,
   type GoalWaitResumeResult,

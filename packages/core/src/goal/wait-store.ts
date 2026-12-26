@@ -66,6 +66,31 @@ export interface GoalWaitResumeFailure {
   refusal: GoalWaitResumeRefusal;
 }
 
+/** Successful cancellation or abandonment of a durable wait. */
+export interface GoalWaitCancelRequest extends GoalWaitResumeRequest {
+  /** Owner-visible reason required to abandon a terminal wait without a successor. */
+  reason?: string;
+}
+
+/** Successful cancellation or abandonment of a durable wait. */
+export interface GoalWaitCancelSuccess {
+  /** Discriminates a successful cancellation. */
+  ok: true;
+  /** Cancelled wait identity. */
+  waitId: string;
+  /** Unchanged generation fence. */
+  generation: number;
+  /** Final state selected from the prior row state. */
+  status: 'cancelled' | 'abandoned';
+  /** New cancellation outcome or retained terminal outcome. */
+  outcome: GoalWaitOutcome;
+  /** Durable owner-visible reason when abandonment had no successor. */
+  abandonmentReason?: string;
+}
+
+/** Result of a generation-checked cancellation attempt. */
+export type GoalWaitCancelResult = GoalWaitCancelSuccess | GoalWaitResumeFailure;
+
 /** Result of an atomic durable-wait resume attempt. */
 export type GoalWaitResumeResult = GoalWaitResumeSuccess | GoalWaitResumeFailure;
 
@@ -83,6 +108,8 @@ export interface GoalWaitSnapshot {
   wait: GoalExternalWait;
   /** Terminal outcome, absent while the wait is unresolved. */
   outcome?: GoalWaitOutcome;
+  /** Durable owner-visible reason when abandonment had no successor. */
+  abandonmentReason?: string;
 }
 
 interface GoalWaitSelectRow {
@@ -90,6 +117,7 @@ interface GoalWaitSelectRow {
   generation: number;
   status: string;
   outcome: GoalWaitOutcome | null;
+  abandonmentReason: string | null;
 }
 
 const GOAL_WAIT_SELECTION = {
@@ -97,6 +125,7 @@ const GOAL_WAIT_SELECTION = {
   generation: tasksGoalWait.generation,
   status: tasksGoalWait.status,
   outcome: jsonbText<GoalWaitOutcome | null>(sql`${tasksGoalWait.outcome}`),
+  abandonmentReason: tasksGoalWait.abandonmentReason,
 };
 
 function getWaitRow(db: NodeSQLiteDatabase, waitId: string): GoalWaitSelectRow | null {
@@ -118,6 +147,16 @@ function getHolderWaitRows(
     .from(tasksGoalWait)
     .where(and(eq(tasksGoalWait.goalSlug, goalSlug), eq(tasksGoalWait.runId, runId)))
     .all() as GoalWaitSelectRow[];
+}
+
+function getSuccessorWait(
+  db: NodeSQLiteDatabase,
+  current: GoalWaitSelectRow,
+): GoalWaitSelectRow | undefined {
+  const wait = current.descriptor;
+  return getHolderWaitRows(db, wait.holder.goalSlug, wait.holder.runId).find(
+    (row) => row.descriptor.supersedesWaitId === wait.waitId && row.generation > current.generation,
+  );
 }
 
 /** JSON with sorted object keys, so an exact retry does not depend on key order. */
@@ -367,17 +406,21 @@ export async function recordGoalWait(
           `Goal wait ${wait.waitId} already stores a different descriptor.`,
         );
       }
+      if (wait.supersedesWaitId && !getWaitRow(tx, wait.supersedesWaitId)) {
+        // @sync-invariant none:input-shape a successor must name a stored predecessor
+        throw new GoalWaitStoreError(
+          'E_WAIT_SUPERSEDES_NOT_FOUND',
+          `Goal wait ${wait.waitId} supersedes missing wait ${wait.supersedesWaitId}.`,
+          `Record ${wait.supersedesWaitId} first with \`cleo goal wait record\`, then retry.`,
+        );
+      }
       const holderRows = getHolderWaitRows(tx, wait.holder.goalSlug, wait.holder.runId);
       const highest = holderRows.reduce((value, row) => Math.max(value, row.generation), 0);
       const live = holderRows.filter((row) => row.status === 'waiting' || row.status === 'outcome');
       const current = live[0];
       if (current) {
-        if (
-          live.length !== 1 ||
-          wait.supersedesWaitId !== current.descriptor.waitId ||
-          current.outcome
-        ) {
-          // @sync-invariant none:input-shape a holder has one unresolved wait, superseded only by its named successor
+        if (live.length !== 1 || wait.supersedesWaitId !== current.descriptor.waitId) {
+          // @sync-invariant none:input-shape a holder has one live wait, replaced only by its named successor
           throw new GoalWaitStoreError(
             'E_WAIT_HOLDER_BUSY',
             `Goal run ${wait.holder.goalSlug}/${wait.holder.runId} already has a live wait.`,
@@ -390,40 +433,49 @@ export async function recordGoalWait(
             `Goal run ${wait.holder.goalSlug}/${wait.holder.runId} is at generation ${highest}.`,
           );
         }
-        const superseded: GoalWaitOutcome = {
-          version: 1,
-          waitId: current.descriptor.waitId,
-          generation: current.generation,
-          outcome: 'superseded',
-          observedAt: Date.now(),
-          successorWaitId: wait.waitId,
-        };
-        tx.insert(tasksGoalWaitOutcome)
-          .values({
-            eventId: `${current.descriptor.waitId}:${current.generation}`,
-            waitId: current.descriptor.waitId,
-            generation: current.generation,
-            outcomeKind: 'superseded',
-            observedAt: superseded.observedAt,
-            payload: superseded,
-          })
-          .run();
+        const changedAt = Date.now();
+        const superseded: GoalWaitOutcome | null = current.outcome
+          ? null
+          : {
+              version: 1,
+              waitId: current.descriptor.waitId,
+              generation: current.generation,
+              outcome: 'superseded',
+              observedAt: changedAt,
+              successorWaitId: wait.waitId,
+            };
+        if (superseded) {
+          tx.insert(tasksGoalWaitOutcome)
+            .values({
+              eventId: `${current.descriptor.waitId}:${current.generation}`,
+              waitId: current.descriptor.waitId,
+              generation: current.generation,
+              outcomeKind: 'superseded',
+              observedAt: superseded.observedAt,
+              payload: superseded,
+            })
+            .run();
+        }
         const supersededUpdate = tx
           .update(tasksGoalWait)
-          .set({ status: 'superseded', outcome: superseded, updatedAt: superseded.observedAt })
+          .set({
+            status: current.outcome ? 'abandoned' : 'superseded',
+            ...(superseded ? { outcome: superseded } : {}),
+            updatedAt: changedAt,
+          })
           .where(
             and(
               eq(tasksGoalWait.waitId, current.descriptor.waitId),
               eq(tasksGoalWait.generation, current.generation),
-              eq(tasksGoalWait.status, 'waiting'),
+              eq(tasksGoalWait.status, current.outcome ? 'outcome' : 'waiting'),
             ),
           )
           .run();
         if (Number(supersededUpdate.changes) !== 1) {
-          // @sync-invariant none:input-shape supersession cannot overwrite a concurrently changed wait
+          // @sync-invariant none:input-shape replacement cannot overwrite a concurrently changed wait
           throw new GoalWaitStoreError(
             'E_WAIT_STALE_GENERATION',
-            `Goal wait ${current.descriptor.waitId} changed during supersession.`,
+            `Goal wait ${current.descriptor.waitId} changed during replacement.`,
           );
         }
       } else if (wait.generation <= highest) {
@@ -497,7 +549,11 @@ export async function getGoalWaitSnapshot(
   const db = await getDb(cwd);
   const row = getWaitRow(db, waitId);
   if (!row) return null;
-  return { wait: row.descriptor, ...(row.outcome ? { outcome: row.outcome } : {}) };
+  return {
+    wait: row.descriptor,
+    ...(row.outcome ? { outcome: row.outcome } : {}),
+    ...(row.abandonmentReason ? { abandonmentReason: row.abandonmentReason } : {}),
+  };
 }
 
 /**
@@ -605,6 +661,126 @@ export async function recordGoalWaitOutcome(
 }
 
 /**
+ * Cancel a waiting row or abandon a terminal row without replacing its outcome.
+ *
+ * @param request - Versioned wait identity and expected generation.
+ * @param cwd - Project root override.
+ * @returns The final state and its new or retained terminal outcome.
+ */
+export async function cancelGoalWait(
+  request: GoalWaitCancelRequest,
+  cwd?: string,
+): Promise<GoalWaitCancelResult> {
+  if (request.version !== 1) {
+    // @sync-invariant none:input-shape only the reviewed cancellation request version is accepted
+    throw new GoalWaitStoreError(
+      'E_WAIT_VERSION_UNSUPPORTED',
+      'Goal wait cancel version is invalid.',
+    );
+  }
+  const db = await getDb(cwd);
+  return db.transaction(
+    (tx) => {
+      const current = getWaitRow(tx, request.waitId);
+      if (!current) {
+        // @sync-invariant none:input-shape a cancel cannot mutate a wait that does not exist
+        throw new GoalWaitStoreError(
+          'E_WAIT_NOT_FOUND',
+          `Goal wait ${request.waitId} does not exist.`,
+        );
+      }
+      const refuse = (code: GoalWaitResumeRefusal['code']): GoalWaitResumeFailure => ({
+        ok: false,
+        refusal: { code, currentGeneration: current.generation },
+      });
+      // @sync-invariant none:input-shape a stale generation cannot cancel the current wait
+      if (current.generation !== request.generation) return refuse('E_WAIT_STALE_GENERATION');
+      // @sync-invariant none:input-shape a resumed wait cannot be cancelled
+      if (current.status === 'resumed') return refuse('E_WAIT_ALREADY_RESUMED');
+      if ((current.status === 'cancelled' || current.status === 'abandoned') && current.outcome) {
+        return {
+          ok: true,
+          waitId: current.descriptor.waitId,
+          generation: current.generation,
+          status: current.status,
+          outcome: current.outcome,
+          ...(current.abandonmentReason ? { abandonmentReason: current.abandonmentReason } : {}),
+        };
+      }
+      const waiting = current.status === 'waiting' && !current.outcome;
+      if (!waiting && (current.status !== 'outcome' || !current.outcome)) {
+        // @sync-invariant none:input-shape only waiting or terminal rows can be cancelled
+        return refuse('E_WAIT_NOT_TERMINAL');
+      }
+      const successor = waiting ? undefined : getSuccessorWait(tx, current);
+      const abandonmentReason = !waiting && !successor ? request.reason?.trim() : undefined;
+      if (!waiting && !successor && !abandonmentReason) {
+        // @sync-invariant none:input-shape terminal abandonment needs a successor or an explicit durable reason
+        throw new GoalWaitStoreError(
+          'E_WAIT_ABANDON_REASON_REQUIRED',
+          `Abandoning terminal goal wait ${request.waitId} requires a successor or --reason.`,
+          `Retry \`cleo goal wait cancel --wait ${request.waitId} --generation ${request.generation} --reason <reason>\`.`,
+        );
+      }
+      const observedAt = Date.now();
+      const outcome: GoalWaitOutcome = waiting
+        ? {
+            version: 1,
+            waitId: current.descriptor.waitId,
+            generation: current.generation,
+            outcome: 'cancelled',
+            observedAt,
+          }
+        : current.outcome!;
+      if (waiting) {
+        tx.insert(tasksGoalWaitOutcome)
+          .values({
+            eventId: `${current.descriptor.waitId}:${current.generation}`,
+            waitId: current.descriptor.waitId,
+            generation: current.generation,
+            outcomeKind: 'cancelled',
+            observedAt,
+            payload: outcome,
+          })
+          .run();
+      }
+      const updated = tx
+        .update(tasksGoalWait)
+        .set({
+          status: waiting ? 'cancelled' : 'abandoned',
+          ...(waiting ? { outcome } : {}),
+          ...(abandonmentReason ? { abandonmentReason } : {}),
+          updatedAt: observedAt,
+        })
+        .where(
+          and(
+            eq(tasksGoalWait.waitId, current.descriptor.waitId),
+            eq(tasksGoalWait.generation, current.generation),
+            eq(tasksGoalWait.status, waiting ? 'waiting' : 'outcome'),
+          ),
+        )
+        .run();
+      if (Number(updated.changes) !== 1) {
+        // @sync-invariant none:input-shape a lost cancellation rolls back its outcome
+        throw new GoalWaitStoreError(
+          'E_WAIT_STALE_GENERATION',
+          `Goal wait ${request.waitId} changed during cancellation.`,
+        );
+      }
+      return {
+        ok: true,
+        waitId: current.descriptor.waitId,
+        generation: current.generation,
+        status: waiting ? 'cancelled' : 'abandoned',
+        outcome,
+        ...(abandonmentReason ? { abandonmentReason } : {}),
+      };
+    },
+    { behavior: 'immediate' },
+  );
+}
+
+/**
  * Resume a terminal wait through a per-holder compare-and-swap fence.
  * The winner increments generation; replayed and competing attempts are refused.
  *
@@ -638,6 +814,16 @@ export async function resumeGoalWait(
           ok: false,
           refusal: {
             code: 'E_WAIT_STALE_GENERATION', // @sync-invariant none:input-shape superseded continuation is stale
+            currentGeneration: successor?.generation ?? current.generation,
+          },
+        };
+      }
+      if (current.status === 'abandoned') {
+        const successor = getSuccessorWait(tx, current);
+        return {
+          ok: false,
+          refusal: {
+            code: 'E_WAIT_ABANDONED', // @sync-invariant none:input-shape abandoned continuation must use a successor or a new wait
             currentGeneration: successor?.generation ?? current.generation,
           },
         };

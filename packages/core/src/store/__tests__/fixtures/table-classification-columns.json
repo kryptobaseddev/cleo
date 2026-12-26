@@ -1789,6 +1789,7 @@
       "updated_at"
     ],
     "tasks_goal_wait": [
+      "abandonment_reason",
       "birth_fp",
       "created_at",
       "descriptor",

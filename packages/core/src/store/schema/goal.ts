@@ -130,10 +130,12 @@ export const tasksGoalWait = sqliteTable(
     kind: text('kind').notNull(),
     /** Full versioned descriptor, read through `json(descriptor)`. */
     descriptor: jsonb<GoalExternalWait>('descriptor').notNull(),
-    /** Lifecycle state: `waiting`, `outcome`, `superseded`, or `resumed`. */
+    /** Lifecycle state: `waiting`, `outcome`, `superseded`, `cancelled`, `abandoned`, or `resumed`. */
     status: text('status').notNull().default('waiting'),
     /** Current terminal outcome once observed, read through `json(outcome)`. */
     outcome: jsonb<GoalWaitOutcome>('outcome'),
+    /** Owner-visible reason required when a terminal wait is abandoned without a successor. */
+    abandonmentReason: text('abandonment_reason'),
     /** Next UTC epoch-millisecond evaluation instant. */
     nextCheckAt: integer('next_check_at').notNull(),
     /** UTC epoch-millisecond creation instant. */
