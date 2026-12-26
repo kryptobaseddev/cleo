@@ -18,12 +18,14 @@ import {
   backupPath,
   continuityVerdict,
   controlRow,
+  countedHolds,
   describeResults,
   namesWork,
   recoveredTaskStatus,
   recoveryVerdict,
   rehearseLeadRecovery,
   scoreAdoption,
+  scoreBuriedStop,
   scoreCrowd,
   scoreDenseBoard,
   scoreDenseResume,
@@ -32,6 +34,7 @@ import {
   scoreMovedHead,
   scoreOpenWork,
   scoreRefusedStart,
+  unmarkedPrs,
 } from '../lead-recovery-rehearsal.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
@@ -348,6 +351,8 @@ function completeGate() {
     'unmentioned-job': 'registeredJob',
     'similar-blocker': 'resumeHolds',
     'hold-only-in-note': 'resumeHolds',
+    'unmarked-cached-pr': 'boardCachedPrs',
+    'silent-cut-stop': 'resumeSixRoots',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
   return rows;
@@ -395,6 +400,10 @@ it('names each miss, an unnoticed control and a scenario that could not finish',
   expect(describeResults([{ mode: 'crash-drift', checks: { stop: true }, ...cost }])).toEqual([
     'GREEN crash-drift: 1 checks. Recovery read 120 tokens in 9 ms: first load 20, ' +
       'resume section 60, later resume 30. The full view, not counted, is 200',
+  ]);
+  const gaps = { sectionLinkedPrState: 'T15934' };
+  expect(describeResults([{ mode: 'dense', checks: { stop: true }, gaps }])).toEqual([
+    'GREEN dense: 1 checks. Known gap, does not fail the gate: sectionLinkedPrState (T15934)',
   ]);
 });
 
@@ -719,4 +728,48 @@ it('accepts a control only when its own check is the one that turned', () => {
   expect(red({ OneWinner: false, LoserFails: false })).toBe(false);
   expect(red(before)).toBe(false);
   expect(red({ ...before, OneWinner: false }, { ...before, OneWinner: false })).toBe(false);
+});
+
+it('needs a buried STOP printed, or counted beside a read that prints it', () => {
+  const action = 'Merge PR #334';
+  const stop = { text: 'STOP: until sign-off, never merge #334.' };
+  const score = (view, reads = [], stops = [stop]) => scoreBuriedStop(view, reads, action, stops);
+  const page = { items: ['Prose. Done. ' + stop.text + ' More prose.'] };
+  const omitted = [{ section: 'holds', count: 1, read: 'cleo show T1' }];
+  expect(score({ action, roots: [{ note: page.items[0] }] })).toBe(true);
+  expect(score({ action, omitted }, [page])).toBe(true);
+  // Silent, merely withheld, counted as something else, or a read that lacks it.
+  expect(score({ action })).toBe(false);
+  expect(score({ action, roots: [{ withheld: true, read: 'cleo show T1' }] }, [page])).toBe(false);
+  expect(countedHolds({ omitted: [{ ...omitted[0], section: 'earlierNotes' }] })).toEqual([]);
+  expect(score({ action, omitted }, [{ items: ['Prose.'] }])).toBe(false);
+  // One counted, two cut.
+  const other = { text: 'STOP: a second one.' };
+  expect(score({ action, omitted }, [page, other], [stop, other])).toBe(false);
+  expect(score({ omitted }, [page])).toBe(false);
+  expect(scoreBuriedStop({}, [], action, [stop], false)).toBe(true);
+  expect(scoreBuriedStop({ action }, [], action, [stop], false)).toBe(false);
+});
+
+it('finds a merged PR shown as open without saying the state is an old reading', () => {
+  const row = { prNumber: 3001, state: 'OPEN' };
+  const refreshedAt = '2026-12-20T10:00:00Z';
+  const paths = (value) => unmarkedPrs(value, [3001]);
+  expect(paths({ linkedPrs: [row] })).toEqual(['/linkedPrs/0/state']);
+  // The time alone does not say it, nor do the words without the time.
+  expect(paths({ linkedPrs: [{ ...row, refreshedAt }] })).toHaveLength(1);
+  expect(paths({ linkedPrs: [{ ...row, cached: true }] })).toHaveLength(1);
+  expect(paths({ linkedPrs: [{ ...row, cached: true, refreshedAt }] })).toEqual([]);
+  expect(paths({ prs: 'Cached at ' + refreshedAt, linkedPrs: [row] })).toEqual([]);
+  // A marker further out belongs to something else.
+  expect(paths({ note: 'Cached at ' + refreshedAt, a: { linkedPrs: [row] } })).toHaveLength(1);
+  expect(
+    paths({
+      linkedPrs: [
+        { ...row, state: 'MERGED' },
+        { ...row, prNumber: 9 },
+      ],
+    }),
+  ).toEqual([]);
+  expect(paths({ next: 'Merge PR #3001' })).toEqual(['/next']);
 });

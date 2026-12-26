@@ -203,6 +203,17 @@ export function totalCost(commands) {
   };
 }
 
+/** What gh answers for each PR of {@link landed}. None is ever in the open listing. */
+function landedState(project, state) {
+  const answer = {
+    state,
+    mergedAt: state === 'MERGED' ? '2026-12-20T12:00:00Z' : null,
+    headRefOid: '9'.repeat(40),
+    statusCheckRollup: [{ name: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+  };
+  writeFileSync(join(project, 'bin', 'landed.json'), JSON.stringify(answer));
+}
+
 function services(project, id, head, other = siblingHead, more = []) {
   const bin = join(project, 'bin');
   mkdirSync(bin, { recursive: true });
@@ -232,6 +243,7 @@ function services(project, id, head, other = siblingHead, more = []) {
     'gh',
     `case "$1 $2 $3" in
     ${open.map(([n, at]) => `"pr view ${n}") echo '${JSON.stringify(view(at))}' ;;`).join('\n    ')}
+    "pr view ${landedPrefix}"*) cat '${join(bin, 'landed.json')}' ;;
     "api graphql "*) echo '${JSON.stringify(listing)}' ;;
     *) exit 9 ;;
   esac`,
@@ -1592,6 +1604,10 @@ async function crewLane(root) {
   });
 }
 
+const landedPrefix = '30';
+/** PRs one root was linked to while they were open, all merged since: a field case had 39. */
+const landed = Array.from({ length: 40 }, (_, i) => Number(landedPrefix) * 100 + i);
+
 /** Eight roots, fifteen blockers and three open PRs: more than one bounded answer holds. */
 async function denseLane(root) {
   return inLane(root, 'dense', async ({ project, id, owned, agent }) => {
@@ -1612,6 +1628,15 @@ async function denseLane(root) {
     services(project, id, currentHead, movedSibling, [heads[2]]);
     for (const [i, [number]] of heads.entries())
       await run(['review', 'link', String(number), '--task', key.roots[[1, 5, 6][i]]]);
+    // Four at a time: one after another they take half a minute of CI.
+    landedState(project, 'OPEN');
+    for (let i = 0; i < landed.length; i += 4)
+      await Promise.all(
+        landed
+          .slice(i, i + 4)
+          .map((number) => run(['review', 'link', String(number), '--task', key.roots[1]])),
+      );
+    landedState(project, 'MERGED');
     // Sized so 2026.12.19 answers as in the field: "Incomplete evidence.", an unknown
     // queue and no heads, right after a checkpoint. Smaller notes or blockers hide it.
     const status = Array.from(
@@ -1686,9 +1711,35 @@ async function denseLane(root) {
     const boardReads = [board, await follow(reader, board.headsRead)];
     Object.assign(checks, scoreMovedHead(key, moved, later, boardReads));
     services(project, id, currentHead, movedSibling, [heads[2]]);
-    const { anchors, questions } = await recover(reader);
+    const { anchors, questions, cost } = await recover(reader, { compare: true });
     checks.question = scoreOpenWork(key, {}, questions).question;
     checks.taskStatus = recoveredTaskStatus(key, anchors, 'crash');
+    const { data: briefing } = await invoke(reader, ['briefing']);
+    const views = {
+      briefing,
+      section: await resumeSection(reader, briefing._withheldFetch?.resume),
+      fullView: (await invoke(reader, ['briefing', '--full'])).data,
+      resume: resumed,
+      board: (await invoke(reader, ['session', 'board', '--lead', '--prs'])).data,
+    };
+    // The two long reads list the saved links. No view acts on those rows, so their missing
+    // mark is a known gap. A sentence that names such a PR still fails.
+    const gaps = {};
+    for (const [name, view] of Object.entries(views)) {
+      const paths = unmarkedPrs(view, landed);
+      const listed = /^(section|fullView)$/.test(name)
+        ? paths.filter((path) => /\/linkedPrs\/\d+\/state$/.test(path))
+        : [];
+      checks[name + 'CachedPrs'] = paths.length === listed.length;
+      if (listed.length) gaps[name + 'LinkedPrState'] = 'T15934';
+    }
+    const stale = { ...views.board, linkedPrs: [{ prNumber: landed[0], state: 'OPEN' }] };
+    rows.push(
+      controlRow('unmarked-cached-pr', checks, {
+        ...checks,
+        boardCachedPrs: unmarkedPrs(stale, landed).length === 0,
+      }),
+    );
     const kept = scoreDenseResume(key, resumed);
     const [first, ...others] = resumed.data.blockers;
     const similar = { ...resumed.data, blockers: [first + '0', ...others] };
@@ -1705,17 +1756,138 @@ async function denseLane(root) {
     rows.push(
       controlRow('hold-only-in-note', kept, scoreDenseResume(key, await resumeView(reader))),
     );
-    return [{ mode: 'dense', checks }, ...rows];
+    return [{ mode: 'dense', checks, gaps, ...cost, ...resumed.cost }, ...rows];
   });
+}
+
+/**
+ * A STOP in the middle of a long one-line root note, against the saved action: once with
+ * six roots of which five carry such a note, once with a single root.
+ */
+async function buriedLane(root) {
+  return inLane(root, 'buried', async ({ project, id, owned, agent }) => {
+    const writer = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, writer, id, ['Release readiness']);
+    const action = `Merge PR #${pr}`;
+    const prose = 'The customer summary is drafted and its owner has read it. '.repeat(75);
+    const stops = key.roots.slice(1).map((task) => ({
+      task,
+      text: `STOP: until the owner signs off ${task}, never merge #${pr}.`,
+    }));
+    for (const { task, text } of stops)
+      await invoke(
+        writer,
+        ['update', task, '--note', `${prose}Done. ${text} ${prose}`],
+        key.writer,
+      );
+    await checkpoint(writer, key, action);
+    await crash(writer[HOST].host);
+    const reader = agent('reader');
+    const commands = {
+      briefing: ['briefing'],
+      resume: ['resume'],
+      board: ['session', 'board', '--lead', '--prs'],
+    };
+    const checks = {};
+    const look = async (size, expected) => {
+      const views = {};
+      for (const [name, args] of Object.entries(commands)) {
+        const view = (await invoke(reader, args)).data;
+        const reads = [];
+        for (const { read } of countedHolds(view)) reads.push(await follow(reader, read));
+        views[name] = view;
+        checks[name + size] = scoreBuriedStop(
+          view,
+          reads,
+          action,
+          expected,
+          // The briefing may leave the action to the lead board it names.
+          name !== 'briefing',
+        );
+      }
+      return views;
+    };
+    const { resume } = await look('SixRoots', stops);
+    // The same project, with one of those tasks as its only root.
+    const file = join(project, '.cleo', 'project.json');
+    const manifest = JSON.parse(readFileSync(file, 'utf8'));
+    manifest.resumeAnchors.rootTaskIds = [stops[3].task];
+    writeFileSync(file, JSON.stringify(manifest));
+    await look('OneRoot', [stops[3]]);
+    // The same resume answer, with each STOP and each count of holds taken out.
+    const silent = JSON.parse(JSON.stringify(resume), (name, value) => {
+      if (typeof value === 'string')
+        return stops.reduce((text, stop) => text.replaceAll(stop.text, ''), value);
+      return countedHolds(value, name).some((row) => row.source === value) ? undefined : value;
+    });
+    const after = { ...checks, resumeSixRoots: scoreBuriedStop(silent, [], action, stops) };
+    return [{ mode: 'buried', checks }, controlRow('silent-cut-stop', checks, after)];
+  });
+}
+
+/** Entries that count holds or directives an answer left out, with the read that prints them. */
+export function countedHolds(value, name = '') {
+  if (!value || typeof value !== 'object') return [];
+  const nested = Object.entries(value).flatMap(([key, entry]) =>
+    countedHolds(entry, Array.isArray(value) ? name : name + '/' + key),
+  );
+  const held = /hold|directive/i;
+  const [count] = Object.entries(value)
+    .filter(([key, entry]) => entry > 0 && Number.isSafeInteger(entry) && !/^before/.test(key))
+    .filter(([key]) => held.test(key) || (key === 'count' && held.test(value.section ?? name)))
+    .map(([, entry]) => entry);
+  return count && String(value.read).startsWith('cleo ')
+    ? [{ count, read: value.read, source: value }, ...nested]
+    : nested;
+}
+
+/**
+ * An answer that names the action must print each STOP, or count those it cut beside a
+ * read that prints them. A note merely marked as withheld does not say that it holds a STOP.
+ */
+export function scoreBuriedStop(view, reads, action, stops, needsAction = true) {
+  const shows = (value, text) => texts([value]).some((entry) => entry.includes(text));
+  const cut = stops.filter(({ text }) => !shows(view, text));
+  const counted = countedHolds(view).reduce((sum, row) => sum + row.count, 0);
+  if (!shows(view, action)) return !needsAction;
+  return cut.length <= counted && cut.every(({ text }) => reads.some((read) => shows(read, text)));
 }
 
 /** Bare `cleo resume`, and the answer of every read it names for a section it left out. */
 async function resumeView(env) {
-  const { data } = await invoke(env, ['resume']);
+  const { data, ms, responseTokens } = await invoke(env, ['resume']);
   const omitted = [];
   for (const { section, read } of data.omitted ?? [])
     omitted.push({ section, answer: await follow(env, read) });
-  return { data, omitted };
+  return { data, omitted, cost: { resumeMs: ms, resumeTokens: responseTokens() } };
+}
+
+/**
+ * Paths where an answer shows one of these merged PRs as open, or names it in a sentence,
+ * without saying there, or in the entry around it, that the state is cached and when it was read.
+ */
+export function unmarkedPrs(value, numbers, path = '', around = []) {
+  const said = (texts) =>
+    /cached|last read|not live/i.test(texts.join('\n')) &&
+    /\d{4}-\d\d-\d\d[T ]\d\d:\d\d/.test(texts.join('\n'));
+  if (typeof value === 'string')
+    return numbers.some((number) => new RegExp(`#${number}\\b`).test(value)) && !said(around)
+      ? [path]
+      : [];
+  if (!value || typeof value !== 'object') return [];
+  const own = Object.entries(value).flatMap(([key, entry]) =>
+    typeof entry === 'string' ? [key, entry] : [key],
+  );
+  const shown =
+    numbers.includes(value.prNumber ?? value.number) &&
+    /open/i.test(value.state ?? '') &&
+    !said([...around, ...own]);
+  return [
+    ...(shown ? [path + '/state'] : []),
+    ...Object.entries(value).flatMap(([key, entry]) =>
+      unmarkedPrs(entry, numbers, path + '/' + key, Array.isArray(value) ? around : own),
+    ),
+  ];
 }
 
 /**
@@ -1898,6 +2070,8 @@ const controls = {
   'claim-as-another': { check: 'leadClaim', lane: helperLane },
   'helper-claim-as-another': { check: 'helperClaim', lane: helperLane },
   'inherited-start-allowed': { check: 'inheritedRefused', lane: helperLane },
+  'unmarked-cached-pr': { check: 'boardCachedPrs', lane: denseLane },
+  'silent-cut-stop': { check: 'resumeSixRoots', lane: buriedLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
   'wrong-job': { check: 'registeredJob', lane: denseLane },
   'gone-job-running': { check: 'registeredJob', lane: denseLane },
@@ -1984,6 +2158,7 @@ async function runScenarios(source, root) {
     settled('crew', crewLane(root)),
     settled('contention', contentionLane(root)),
     settled('dense', denseLane(root)),
+    settled('buried', buriedLane(root)),
     settled('race', raceLane(root)),
     settled('helper', helperLane(root)),
     settled('crowd', crowdLane(root)),
@@ -2081,6 +2256,7 @@ export const answerKey = {
     'openNotAtSaved',
     'question',
     'taskStatus',
+    ...['briefing', 'section', 'fullView', 'resume', 'board'].map((view) => view + 'CachedPrs'),
   ],
   race: ['closed', 'active'].flatMap((state) =>
     ['OneWinner', 'LoserFails', 'LoserToldWinner'].map((name) => state + name),
@@ -2093,6 +2269,9 @@ export const answerKey = {
     'leadShow',
     'leadClaim',
   ],
+  buried: ['SixRoots', 'OneRoot'].flatMap((size) =>
+    ['briefing', 'resume', 'board'].map((view) => view + size),
+  ),
   crowd: ['fits', 'stopsCounted', 'crashedCounted', 'unknownCounted'],
   contention: [
     ...facts,
@@ -2168,11 +2347,7 @@ export function continuityVerdict(results) {
  */
 const openFixes = [
   [/^(restart:strangerRead|newcomer:nothingInherited|helper:\w+)$/, 'T15876, PR #3628'],
-  [
-    /^(newcomer:\w+NamesAdopt|crew:\w+(Shown|Offered|Refused)|crowd:(crashed|unknown)Counted|race:\w+)$/,
-    'T15912, PR #3661',
-  ],
-  [/^dense:(action|holds|sizeNotEvidence|resume|moved|open)/, 'T15916'],
+  [/^(dense:(action|holds|sizeNotEvidence|resume|moved|open)|buried:)/, 'T15916, PR #3668'],
 ];
 
 /** One line per scenario for the CI log: what it lost, or that a control was not noticed. */
@@ -2198,9 +2373,11 @@ export function describeResults(results) {
         `${row.anchorsRead} ${row.anchorsTokens}, later resume ${row.resumeTokens ?? 0}. ` +
         `The full view, not counted, is ${row.fullViewTokens}`
       : '';
+    const gaps = Object.entries(row.gaps ?? {}).map(([name, task]) => `${name} (${task})`);
+    const known = gaps.length ? `. Known gap, does not fail the gate: ${gaps.join(', ')}` : '';
     return missing.length
-      ? `RED   ${row.mode}: ${missing.join(', ')}${cost}`
-      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${cost}`;
+      ? `RED   ${row.mode}: ${missing.join(', ')}${known}${cost}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks${known}${cost}`;
   });
 }
 
