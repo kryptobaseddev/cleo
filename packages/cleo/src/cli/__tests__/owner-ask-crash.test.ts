@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import * as mbx from '@cleocode/core/orchestrate/agentmbx.js';
 import { computeFittedResumeBoard, readResumeLead } from '@cleocode/core/sessions/resume-board.js';
 import {
@@ -14,12 +15,14 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '@cleocode/core/store/__tests__/test-db-helper';
+import { BrainDataAccessor } from '@cleocode/core/store/memory-accessor.js';
 import { bindTerminalToSession } from '@cleocode/core/store/session-store.js';
 import { closeAllDatabases } from '@cleocode/core/store/sqlite.js';
 import {
   answerOwner,
   askOwner,
   listOpenOwnerQuestions,
+  parkAskToolQuestions,
   showOwnerQuestion,
 } from '@cleocode/core/tasks/owner-ask.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -196,6 +199,29 @@ it('T15872 reuses an explicit park, stores each additional question once and ref
   expect(await listOpenOwnerQuestions(root)).toEqual(open);
 });
 
+it.each([
+  ['missing tool input', undefined, 0],
+  ['missing questions', {}, 0],
+  ['no questions', { questions: [] }, 0],
+  ['a malformed list', { questions: 'PRIVATE' }, 2],
+  ['a malformed question', { questions: [question, { question: 'PRIVATE' }] }, 2],
+] as const)('handles %s on a bound main session without a partial park', async (_, tool_input, expected) => {
+  const stderr: string[] = [];
+  const stdout: string[] = [];
+  const code = await runHookCli(['ask-enforce', '--park'], {
+    cwd: fixture.tempDir,
+    env: process.env,
+    readStdin: async () => JSON.stringify({ ...nativeCall(), tool_input }),
+    writeStdout: (s) => stdout.push(s),
+    writeStderr: (s) => stderr.push(s),
+  });
+  expect(code).toBe(expected);
+  expect(stdout).toEqual([]);
+  expect(stderr).toEqual([expect.stringMatching(expected === 0 ? /warning/ : /could not save/)]);
+  expect(stderr[0]).not.toContain('PRIVATE');
+  expect(await listOpenOwnerQuestions(fixture.tempDir)).toEqual([]);
+});
+
 it('warns and allows a main session with no CLEO binding without writing a decision', async () => {
   vi.stubEnv('CLEO_SESSION_ID', undefined);
   const result = await runDialog('PreToolUse');
@@ -246,6 +272,9 @@ it('refuses stale calls, other questions, changed options and loose or private t
   expect(await preToolUse()).toBe(0);
   const open = await listOpenOwnerQuestions(root);
   expect(await postToolUse(exact, [question], 'old')).toMatch(/pending/);
+  expect(await preToolUse([], 'no-questions')).toBe(0);
+  expect(await postToolUse(exact)).toMatch(/pending/);
+  expect(await preToolUse()).toBe(0);
   expect(
     await postToolUse(exact, [{ ...question, options: [...question.options].reverse() }]),
   ).toMatch(/pending/);
@@ -292,7 +321,24 @@ it('serializes concurrent native parks within a session without reusing another 
   const open = await listOpenOwnerQuestions(root);
   expect(open).toHaveLength(1);
   await bindTestSession(fixture, 'ses_20261225000001_123def');
-  expect(await preToolUse()).toBe(0);
+  // Force a competing writer into the lookup/insert gap regardless of child scheduling.
+  const find = BrainDataAccessor.prototype.findDecisions;
+  const lookup = vi
+    .spyOn(BrainDataAccessor.prototype, 'findDecisions')
+    .mockImplementationOnce(async function (this: BrainDataAccessor, params) {
+      const rows = await find.call(this, params);
+      const contender = new DatabaseSync(resolve(fixture.cleoDir, 'cleo.db'));
+      try {
+        contender.exec('PRAGMA busy_timeout = 0');
+        expect(() => contender.exec('BEGIN IMMEDIATE')).toThrow(/locked|busy/i);
+      } finally {
+        contender.close();
+      }
+      return rows;
+    });
+  const { tool_use_id, tool_input } = nativeCall();
+  expect(await parkAskToolQuestions(root, process.env, tool_use_id, tool_input)).toBe(true);
+  expect(lookup).toHaveBeenCalled();
   expect(await listOpenOwnerQuestions(root)).toHaveLength(2);
   expect(await postToolUse({ [question.question]: 'Wait' })).toBe('');
   expect(await listOpenOwnerQuestions(root)).toEqual(open);

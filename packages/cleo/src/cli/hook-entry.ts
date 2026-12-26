@@ -1333,8 +1333,10 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
   );
   if (event === 'PreToolUse') {
     try {
-      if (!(await parkAskToolQuestions(cwd, io.env, input.tool_use_id, input.tool_input)))
-        return 'unbound';
+      const saved = await parkAskToolQuestions(cwd, io.env, input.tool_use_id, input.tool_input);
+      if (!saved) return 'unbound';
+      if (saved === 'empty')
+        io.writeStderr('CLEO warning: no owner questions supplied. Opening without saving.\n');
     } catch {
       io.writeStderr(
         'CLEO could not save the owner question. Check the request with cleo ask before retrying.\n',

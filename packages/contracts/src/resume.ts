@@ -922,8 +922,6 @@ export interface ResumeLeadChecks {
  * the lead role.
  */
 export interface ResumeLeadView {
-  /** Open decisions across sessions. A failed read has a null count. */
-  pendingQuestions?: { count: number | null; read: string };
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /**
@@ -933,6 +931,8 @@ export interface ResumeLeadView {
   notice?: string;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
+  /** Open decisions across sessions. A failed read has a null count. */
+  pendingQuestions?: { count: number | null; read: string };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
   /** Unverified legacy text, preserved without shortening or executing it. */
@@ -1484,8 +1484,6 @@ export interface ResumeHarnessJobs {
 
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
-  /** Preserve the recovery command if the budget cuts ownerInput. */
-  pendingQuestions?: ResumeLeadView['pendingQuestions'];
   /** When it was computed. */
   generatedAt: string;
   /** First page only. Latest current project lesson, for review alongside the cited evidence. */
@@ -1554,6 +1552,8 @@ export interface ResumeBoard {
   mergeQueue: ResumeMergeQueue;
   /** Open owner questions. */
   ownerInput: ResumeOwnerItem[];
+  /** Preserve the recovery command if the budget cuts ownerInput. */
+  pendingQuestions?: ResumeLeadView['pendingQuestions'];
   /** Preview of jobs needing inspection. Expired leases are counted in sections.backgroundJobs. */
   backgroundJobs: ResumeBackgroundJob[];
   /**

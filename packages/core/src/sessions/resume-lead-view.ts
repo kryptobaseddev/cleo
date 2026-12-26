@@ -288,8 +288,8 @@ function build(
   );
   return {
     ...(source.notice && { notice: source.notice }),
-    ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
       historicalContext: {
         ...source.historicalContext,

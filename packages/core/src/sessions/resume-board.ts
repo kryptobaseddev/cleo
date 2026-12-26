@@ -1624,9 +1624,9 @@ async function leadInputs(
     a,
     continuation,
     pages,
+    questions,
     target,
     observation: seat.incumbent,
-    questions,
     waitSeat,
     live,
     ...checkpointEvidence(bindings, live),
@@ -2696,7 +2696,6 @@ async function leadResumeView(
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const source: Parameters<typeof fitLeadView>[0] = {
     ...(notice && { notice }),
-    ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
     ...(ambiguous
       ? { ambiguousDirection: ambiguous }
       : {
@@ -2706,6 +2705,7 @@ async function leadResumeView(
               ? undefined
               : saved.savedNextAction,
         }),
+    ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
     status: ambiguous

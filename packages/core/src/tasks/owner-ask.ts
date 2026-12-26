@@ -297,6 +297,7 @@ export async function askOwnerUnparked(
   return { decisionId: stored.id };
 }
 
+const emptyAskToolInput = z.object({ questions: z.tuple([]).optional() }).nullish();
 const nativeQuestions = z.object({
   questions: z
     .array(
@@ -376,7 +377,7 @@ function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
  * @param env - Native and CLEO session bindings.
  * @param callId - Provider tool invocation ID.
  * @param input - The question tool input.
- * @returns False for an unbound main session. Failed writes throw.
+ * @returns True for a park, 'empty' for a lifecycle event without questions, false if unbound.
  * @remarks The transaction reuses only exact pending questions from the same session.
  * @example
  * ```ts
@@ -384,6 +385,11 @@ function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
  * ```
  */
 export async function parkAskToolQuestions(cwd: string, env: Env, callId: string, input: unknown) {
+  if (emptyAskToolInput.safeParse(input).success) {
+    // Even a lifecycle-only call supersedes the previous dialog's callback.
+    await finishAskToolQuestions(cwd, env);
+    return 'empty' as const;
+  }
   const context = await askToolContext(cwd, env, callId);
   if (!context) return false;
   const { root, sessionId, accessor, key, call } = context;
