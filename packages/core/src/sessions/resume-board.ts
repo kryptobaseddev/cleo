@@ -859,6 +859,44 @@ function checkSummaries(ci: ResumeLeadChecks) {
 
 type LeadSnapshot = Awaited<ReturnType<typeof projectLeadSnapshot>>;
 
+type LeadHeads = NonNullable<
+  Awaited<ReturnType<typeof import('./resume-lead.js').readLeadPrHeads>>
+>;
+
+// Bind every page to the same checkout, repository and complete ordered listing.
+function headCursor(root: string, live: LeadHeads, offset: number) {
+  const stamp = hash('sha256', JSON.stringify([root, live.id, live.nodes, offset]), 'base64url');
+  return `heads.${offset}.${stamp}`;
+}
+
+const headRead = (root: string, live: LeadHeads, offset: number) =>
+  `cleo session board --lead --cursor ${headCursor(root, live, offset)}`;
+
+/** Recheck only the omitted revisions. Never replay a saved action or inspect the lead's seat. */
+export async function readLeadHeadPage(root: string, cursor: string) {
+  const match = /^heads\.(0|[1-9]\d{0,8})\.[A-Za-z0-9_-]{43}$/.exec(cursor);
+  if (!match) return null;
+  const offset = Number(match[1]);
+  const { readLeadPrHeads } = await import('./resume-lead.js');
+  const live = await readLeadPrHeads(root);
+  if (
+    !live ||
+    (offset > 0 && offset >= live.nodes.length) ||
+    cursor !== headCursor(root, live, offset)
+  )
+    return null;
+  const rows = live.nodes.slice(offset);
+  // All 100 ordinary GitHub revisions fit once. Even 64-digit revisions fit 64 per page.
+  const openPrHeads = Buffer.byteLength(JSON.stringify(rows)) <= 7900 ? rows : rows.slice(0, 64);
+  return {
+    authority: 'evidence-only' as const,
+    openPrHeads,
+    ...(openPrHeads.length < rows.length && {
+      next: headRead(root, live, offset + openPrHeads.length),
+    }),
+  };
+}
+
 /**
  * Passive lead board. Each projection adds or omits evidence to fit the byte limit.
  * Keep one shape so declaration emit need not enumerate every combination.
@@ -880,6 +918,7 @@ export interface ResumeLeadBoard
   checkpointAge?: ResumeLeadCheckpointAge;
   ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
   omittedFields?: string[];
+  headsRead?: string;
 }
 
 /**
@@ -947,6 +986,8 @@ export async function readResumeLead(
       result = fitLeadAddition(result, pageLimit, {
         ...result,
         prCheck: { ...result.prCheck, headsOmitted: undefined },
+        headsRead: undefined,
+        omittedFields: undefined,
         openPrHeads: live.nodes,
         ambiguousDirection: { ...direction, read: readNote(first.id, first.beforeNote) },
         roots: [{ ...first, note: undefined, withheld: true as const }, ...result.roots.slice(1)],
@@ -972,7 +1013,7 @@ export async function readResumeLead(
       const terse = {
         ...counted,
         guidance: undefined,
-        omittedFields: ['guidance', 'roots.title'],
+        omittedFields: [...(result.omittedFields ?? []), 'guidance', 'roots.title'],
         roots: result.roots.map((row) => ({ ...row, title: undefined })),
       };
       if (Buffer.byteLength(JSON.stringify(terse)) <= ceiling) return terse;
@@ -1138,6 +1179,37 @@ async function readLeadBoard(
     registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
     readGovernedRuns(projectRoot, registry),
   ]);
+  const attachHolds = (source: LeadSnapshot): ResumeLeadBoard => {
+    const board = withSessionHolds(source, holds);
+    if (!input.live || board.prCheck.state !== 'live' || !board.prCheck.headsOmitted) return board;
+    const omitted = {
+      omittedFields: ['openPrHeads'],
+      headsRead: headRead(projectRoot, input.live, 0),
+    };
+    const linked = { ...board, ...omitted };
+    const limit = leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    if (Buffer.byteLength(JSON.stringify(linked)) <= limit) return linked;
+    // Pay for the read with generic hints. If needed, re-fit the same session holds with their cursor.
+    const terse = { ...linked, localOrca: undefined, guidance: undefined, mcp: undefined };
+    if (Buffer.byteLength(JSON.stringify(terse)) <= limit) return terse;
+    return withSessionHolds(
+      {
+        ...source,
+        ...omitted,
+        openPrHeads: undefined,
+        prCheck: board.prCheck,
+        localOrca: undefined,
+        guidance: undefined,
+        mcp: undefined,
+        next: undefined,
+        withheldRead: undefined,
+        roots: source.roots.map((row) => ({ ...row, title: undefined })),
+      },
+      holds,
+    );
+  };
   const render = async (directives?: ResumeDirectives, lean = false): Promise<ResumeLeadBoard> => {
     // Fit the complete set of holds before spending any bytes on an optional
     // queue copy. Both projections use this same immutable observation.
@@ -1145,14 +1217,14 @@ async function readLeadBoard(
     const project = (queueReference: boolean) =>
       projectLeadSnapshot(input, compact, refresh, queueReference, evidence, directives, lean);
     const original = await project(false);
-    let board = withSessionHolds(original, holds);
+    let board = attachHolds(original);
     // A saved queue duplicates the declared source or records a listing without
     // dispositions. Spend space on that copy only after all holds and the cursor.
     // Reuse the same observations. Never replace a refusal with an unchecked read.
     if (!board.recheckCursor || !board.handoff.success) {
       const note = input.continuation && input.pages.get(input.continuation)?.note;
       if (note?.includes(',"savedPrQueue":')) {
-        const referenced = withSessionHolds(await project(true), holds);
+        const referenced = attachHolds(await project(true));
         const previousHolds = 'recentSessionHolds' in board ? board.recentSessionHolds : undefined;
         const previousCount = Array.isArray(previousHolds) ? previousHolds.length : 0;
         const nextHolds =
@@ -1182,14 +1254,11 @@ async function readLeadBoard(
           // A smaller first row can admit an earlier source that crowds out
           // a later STOP. Retry the session page with the original roots fixed.
           const [first, ...rest] = original.roots;
-          const fixed = withSessionHolds(
-            {
-              ...original,
-              recheckCursor: null,
-              roots: [{ ...first, note: undefined, queueRead: evidence.read }, ...rest],
-            },
-            holds,
-          );
+          const fixed = attachHolds({
+            ...original,
+            recheckCursor: null,
+            roots: [{ ...first, note: undefined, queueRead: evidence.read }, ...rest],
+          });
           if (
             'recentSessionHolds' in fixed &&
             Array.isArray(fixed.recentSessionHolds) &&
@@ -1392,7 +1461,7 @@ async function fitLeadDirectives(
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
-function withSessionHolds(board: LeadSnapshot, page: SessionHoldPage | null): ResumeLeadBoard {
+function withSessionHolds(board: ResumeLeadBoard, page: SessionHoldPage | null): ResumeLeadBoard {
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
   if (page) {
     const { holds, nextCursor, unscannedSessions } = page;

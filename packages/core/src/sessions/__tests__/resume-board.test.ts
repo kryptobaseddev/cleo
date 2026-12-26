@@ -73,6 +73,7 @@ import {
   fitResumeBoard,
   RESUME_SECTION_LIMIT,
   RESUME_TOKEN_CEILING,
+  readLeadHeadPage,
   readMergeQueue,
   readResumeEpicPage,
   readResumeJobs,
@@ -4975,6 +4976,8 @@ describe('project anchors beyond recent sessions', () => {
           recheckCursor: cold.recheckCursor,
         });
         expect(changed).not.toHaveProperty('openPrHeads');
+        expect(changed.omittedFields).toContain('openPrHeads');
+        expect(changed.headsRead).toMatch(/^cleo session board --lead --cursor heads\./);
         expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         nodes[39]!.headRefOid = 'c'.repeat(40);
         const drift = await refresh();
@@ -5042,7 +5045,7 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
-    it('T15477 T15776 binds all 100 heads when there is no room for the list', async () => {
+    it('T15865 T15477 T15776 binds and recovers all 100 heads when there is no room for the list', async () => {
       const train = await import('../../tasks/merge-train.js');
       const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, headRefOid: head }));
       note('T9001', 'x'.repeat(3500));
@@ -5069,6 +5072,31 @@ describe('project anchors beyond recent sessions', () => {
         expect(first).not.toHaveProperty('openPrHeads');
         expect(first.roots[0]?.note).toHaveLength(3500);
         expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(8192);
+        expect(first.omittedFields).toContain('openPrHeads');
+        const cursor = (read?: string) => {
+          expect(read).toMatch(/^cleo session board --lead --cursor heads\./);
+          return read!.split(' ').at(-1)!;
+        };
+        const one = await readLeadHeadPage(root, cursor(first.headsRead));
+        expect(one?.openPrHeads).toEqual(nodes);
+        expect(one?.next).toBeUndefined();
+        expect(gh.mock.calls.at(-1)?.[0].join(' ')).not.toMatch(/statusCheckRollup|body/);
+        const wide = nodes.map((row) => ({ ...row, headRefOid: 'a'.repeat(64) }));
+        nodes.splice(0, nodes.length, ...wide);
+        expect(await readLeadHeadPage(root, cursor(first.headsRead))).toBeNull();
+        const large = await readResumeLead(root, false, true);
+        const page = await readLeadHeadPage(root, cursor(large.headsRead));
+        const next = cursor(page?.next);
+        const last = await readLeadHeadPage(root, next);
+        expect(last?.next).toBeUndefined();
+        expect([...(page?.openPrHeads ?? []), ...(last?.openPrHeads ?? [])]).toEqual(nodes);
+        for (const part of [large, page, last]) {
+          expect(Buffer.byteLength(JSON.stringify(part))).toBeLessThanOrEqual(8192);
+          expect(part?.authority).toBe('evidence-only');
+          expect(part).not.toHaveProperty('savedNextAction');
+        }
+        nodes[0]!.headRefOid = 'b'.repeat(64);
+        expect(await readLeadHeadPage(root, next)).toBeNull();
         nodes[99]!.headRefOid = 'c'.repeat(40);
         expect((await readResumeLead(root, false, true)).recheckCursor).not.toBe(
           first.recheckCursor,

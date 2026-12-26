@@ -163,6 +163,7 @@ async function sessionBoardOp(
   const {
     computeFittedResumeBoard,
     computeLeadContinuity,
+    readLeadHeadPage,
     readLeadCheckpointRecovery,
     readResumeEpicPage,
     readResumeJobs,
@@ -297,6 +298,22 @@ async function sessionBoardOp(
       return invalid(
         'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
       );
+    if (cursor?.startsWith('heads.')) {
+      if (prs === false) return invalid('A PR head cursor requires a live PR read');
+      const page = await readLeadHeadPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : {
+            success: false as const,
+            error: {
+              // @sync-invariant none:local-only A read cannot validate a changed listing.
+              code: 'E_CURSOR_STALE',
+              exitCode: 6,
+              message: 'PR heads changed or could not be verified. Discard the retained listing.',
+              fix: 'Run cleo session board --lead --prs or cleo_session_board with lead=true, prs=true and no cursor.',
+            },
+          };
+    }
     if (cursor?.startsWith('holds.')) {
       const { readSessionHoldPage } = await import('@cleocode/core/sessions/handoff.js');
       const page = await readSessionHoldPage(getProjectRoot(), cursor);
@@ -364,6 +381,7 @@ async function sessionBoardOp(
         projectId: board.projectId,
         incumbent: board.incumbent,
         prCheck: board.prCheck,
+        ...(board.headsRead && { headsRead: board.headsRead, omittedFields: board.omittedFields }),
         actionPrStatus: board.actionPrStatus,
         ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
       },
