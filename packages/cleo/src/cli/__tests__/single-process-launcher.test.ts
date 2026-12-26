@@ -107,6 +107,17 @@ if [ "$1" = --version ]; then echo '{"data":{"version":"1"}}'; else echo native;
     // and falls back to Node when CLEO_NATIVE=0 (with CLEO_WARM=0).
     expect(exec(bin, ['show', 'T1'], { CLEO_WARM: '0', CI: 'true' }).stdout).toBe('native\n');
     expect(exec(bin, ['show', 'T1'], { CLEO_WARM: '0', CLEO_NATIVE: '0' }).stdout).toBe('node');
+    // T15742: `hook stop` routes through the native front door unless CLEO_NATIVE=0;
+    // other hooks stay on the Node path directly (bin/cleo.js loads dist/cli/hook-entry.js).
+    writeFileSync(
+      join(pkg, 'dist', 'cli', 'hook-entry.js'),
+      "export function runHookCli() { process.stdout.write('hook-node'); return 0; }\n",
+    );
+    expect(exec(bin, ['hook', 'stop'], { CLEO_WARM: '0', CI: 'true' }).stdout).toBe('native\n');
+    expect(exec(bin, ['hook', 'stop'], { CLEO_WARM: '0', CLEO_NATIVE: '0' }).stdout).toBe(
+      'hook-node',
+    );
+    expect(exec(bin, ['hook', 'heavy-command'], { CLEO_WARM: '0' }).stdout).toBe('hook-node');
     expect(exec(bin, ['add'], { CLEO_WARM: '1' }).stdout).toBe('node');
     // Unloadable / broken binary fails the probe and is dropped so Node handles everything.
     writeFileSync(join(native, 'cleo-warm'), 'NOT_AN_EXECUTABLE_BINARY');
