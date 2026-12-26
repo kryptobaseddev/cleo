@@ -57,6 +57,23 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('T15865 retains only an exact first-page command while flagging missing revisions', async () => {
+    const command = 'cleo session board --lead --cursor heads.0.' + 'a'.repeat(43);
+    for (const headsRead of [command, command + ' extra']) {
+      const response = ok({
+        ...full,
+        openPrHeads: undefined,
+        prCheck: { ...status.prCheck, headsOmitted: true },
+        headsRead,
+      });
+      const result = await createLeadStartup(async () => response)(project);
+      expect(result.incomplete).toContain('PR heads');
+      expect(result.board?.headsRead).toBe(headsRead === command ? command : undefined);
+      expect(result.board?.roots).toEqual(full.roots);
+      expect(result.transferAuthorized).toBe(false);
+    }
+  });
+
   const counts = { active: 2, waiting: 1, historical: 0, unknown: 0, unregistered: 0 };
   const lookup = {
     cli: 'cleo session board --workers',

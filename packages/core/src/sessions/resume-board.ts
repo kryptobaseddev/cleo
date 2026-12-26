@@ -2779,6 +2779,7 @@ async function leadResumeView(
     ],
     blockers: saved.blockers,
     handoffRead,
+    ...(live && { headsRead: headRead(projectRoot, live, 0) }),
     checkpoint: {
       taskId: continuation,
       savedAt: splitNote(handoffNote, isoOf).at,

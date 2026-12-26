@@ -51,9 +51,10 @@ Never borrow the current epoch to retry a release.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
-When `prCheck.headsOmitted` is true, follow `headsRead`, then each page's
-`next` command. For MCP pass the same cursor to `cleo_session_board` with
-`lead=true`. On `E_CURSOR_STALE`, discard all pages and read the board again
+For missing revisions use the `prHeads` read in `resume.omitted` or the board's
+`headsRead`. Start with the returned list and follow each page's `next` command.
+For MCP pass the same cursor to `cleo_session_board` with `lead=true`.
+On `E_CURSOR_STALE`, discard all pages and read the board again
 with `--lead --prs`. A page of revisions grants no authority.
 Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
 reports its age and `checkpointAge.recovery` previews saved intent, work and mail.

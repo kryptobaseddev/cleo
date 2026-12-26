@@ -48,6 +48,8 @@ export interface LeadViewSource
   more: { lead: string; board: string };
   /** The command that prints the handoff note whole. */
   handoffRead: string;
+  /** Re-read the same open revisions when only a prefix fits. */
+  headsRead?: string;
   /** Most important first: the last ones are the first left out. */
   holds: LeadHoldSource[];
   directives: (LeadNoteSource & { taskId: string })[];
@@ -273,11 +275,7 @@ function build(
     hidden.length,
     hidden.length > SHOW_IDS ? `${source.more.board} --limit 500` : `cleo show ${hidden.join(' ')}`,
   );
-  omit(
-    'prHeads',
-    heads.length - kept.heads,
-    `gh pr list${kept.compactReads ? ' -L' : ' --state open --limit'} ${heads.length} --json number,headRefOid`,
-  );
+  omit('prHeads', heads.length - kept.heads, source.headsRead ?? source.more.lead);
   // Each adoption or release is one audit row, and this call wrote the newest ones.
   const log = (action: string, count: number) => `cleo log --operation ${action} --limit ${count}`;
   const [adopted, released] = [recovery?.adopted ?? [], recovery?.released ?? []];
