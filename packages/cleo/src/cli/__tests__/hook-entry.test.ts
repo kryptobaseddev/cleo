@@ -24,6 +24,9 @@ import { join } from 'node:path';
 import type { HeavyCommandPlan, ShellToolInput } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const recordWait = vi.hoisted(() => vi.fn(async () => true));
+vi.mock('@cleocode/core/sessions/owner-wait.js', () => ({ recordOwnerWait: recordWait }));
+
 const pressure = vi.hoisted(() => ({ line: null as string | null }));
 vi.mock('@cleocode/core/resources/heavy-command.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('@cleocode/core/resources/heavy-command.js')>();
@@ -566,6 +569,93 @@ describe('runHookCli', () => {
     };
     return { io, out, err };
   };
+
+  it.each([
+    ['PreToolUse', 'pending'],
+    ['PostToolUse', 'returned'],
+    ['PostToolUseFailure', 'interrupted'],
+    ['PermissionDenied', 'failed'],
+  ])('T15699 observes %s silently and never retains the owner payload', async (hook_event_name, phase) => {
+    recordWait.mockClear();
+    const event = {
+      hook_event_name,
+      tool_name: 'AskUserQuestion',
+      tool_use_id: 'toolu_1',
+      session_id: 'fixture',
+      tool_input: { questions: ['PRIVATE'] },
+      tool_response: { answers: 'PRIVATE' },
+      is_interrupt: hook_event_name === 'PostToolUseFailure',
+    };
+    const ctx = capture(JSON.stringify(event), { CLAUDE_CODE_SESSION_ID: 'fixture' });
+    expect(await runHookCli(['ask-enforce', '--provider', 'claude-code'], ctx.io)).toBe(0);
+    expect(recordWait).toHaveBeenCalledWith(dir, ctx.io.env, {
+      provider: 'claude-code',
+      callId: 'toolu_1',
+      phase,
+    });
+    expect([ctx.out, ctx.err]).toEqual([[], []]);
+    for (const override of [
+      { session_id: 'other' },
+      { tool_name: 'Read' },
+      { agent_id: 'child' },
+      { tool_use_id: null },
+    ]) {
+      const c = capture(JSON.stringify({ ...event, ...override }), {
+        CLAUDE_CODE_SESSION_ID: 'fixture',
+      });
+      expect(await runHookCli(['ask-enforce'], c.io)).toBe(0);
+      expect([c.out, c.err]).toEqual([[], []]);
+    }
+    const inherited = capture(JSON.stringify(event), { CLEO_SESSION_ID: 'inherited' });
+    expect(await runHookCli(['ask-enforce'], inherited.io)).toBe(0);
+    expect(recordWait).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'Interrupt',
+    'UserPromptSubmit',
+  ])('T15699 closes only the same native session on %s', async (hook_event_name) => {
+    recordWait.mockClear();
+    const event = { hook_event_name, session_id: 'fixture', prompt: 'PRIVATE' };
+    for (const input of [
+      event,
+      { ...event, session_id: 'other' },
+      { ...event, agent_id: 'worker' },
+    ]) {
+      const ctx = capture(JSON.stringify(input), { CLAUDE_CODE_SESSION_ID: 'fixture' });
+      expect(await runHookCli(['ask-enforce'], ctx.io)).toBe(0);
+      expect([ctx.out, ctx.err]).toEqual([[], []]);
+    }
+    expect(recordWait).toHaveBeenCalledExactlyOnceWith(dir, expect.any(Object), {
+      provider: 'claude-code',
+      phase: 'interrupted',
+    });
+  });
+
+  it('T15699 Stop reconciles a missing marker only for the bound main session and still dispatches', async () => {
+    const stop = await import('../stop-dispatch-entry.js');
+    const dispatch = vi.spyOn(stop, 'stopDispatch').mockResolvedValue({ stdout: '' });
+    recordWait.mockClear();
+    try {
+      for (const input of [
+        { session_id: 'fixture' },
+        { session_id: 'other' },
+        { session_id: 'fixture', agent_id: 'child' },
+      ]) {
+        const ctx = capture(JSON.stringify({ hook_event_name: 'Stop', ...input }), {
+          CLAUDE_CODE_SESSION_ID: 'fixture',
+        });
+        expect(await runHookCli(['stop', '--provider', 'claude-code'], ctx.io)).toBe(0);
+      }
+      expect(dispatch).toHaveBeenCalledTimes(3);
+      expect(recordWait).toHaveBeenCalledExactlyOnceWith(dir, expect.any(Object), {
+        provider: 'claude-code',
+        phase: 'interrupted',
+      });
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
 
   it('rejects an unknown hook or provider with exit 1', async () => {
     const a = capture('');
