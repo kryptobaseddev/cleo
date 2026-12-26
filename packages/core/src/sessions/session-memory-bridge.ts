@@ -11,7 +11,6 @@
  */
 
 import { createHash } from 'node:crypto';
-import { computeObservationQuality } from '../memory/quality-scoring.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 
 /** Session data needed to create a memory bridge observation. */
@@ -103,6 +102,7 @@ export async function bridgeSessionToMemory(
   const id = `O-ses-${Date.now().toString(36)}`;
 
   try {
+    const { computeObservationQuality } = await import('../memory/quality-scoring.js');
     const accessor = await getBrainAccessor(projectRoot);
 
     // Write the session-summary observation
