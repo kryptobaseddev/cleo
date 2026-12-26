@@ -648,7 +648,9 @@ export const PROBES = Object.freeze([
     // T14909: +1, resources/safe-signal.js (the shared group-kill guard; see nexus-status).
     // T14876: +2 for the stuck_processes check: doctor/stuck-processes.js and the
     // ps reader it shares with `cleo doctor system`, doctor/system-health.js.
-    maxModules: 1023,
+    // T15529: +1, sessions/owner-history.js (shared bounded object-inventory proof
+    // for settingsHistory, replacing the unbounded `git log --all --reflog` walk).
+    maxModules: 1024,
     maxRssMb: 310,
   },
   {

@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setConfigValue } from '../../config.js';
 import { AgentIdentity, signAuditLine } from '../../identity/cleo-identity.js';
 import { checkAndIncrementOverrideCap, OVERRIDE_CAP_SETTING } from '../override-cap.js';
@@ -538,5 +538,23 @@ describe('cleo doctor checks the project file is tracked in git', () => {
     writeFileSync(join(root, '.cleo', '.gitignore'), '*\n');
     await enrollOwner(root, owner());
     expect((await ownerEnrollmentStatus(root)).warnings.join(' ')).toMatch(/git-ignored/);
+  });
+
+  it('T15529: treats a settingsHistory timeout (unavailable) as history-unavailable rather than none', async () => {
+    git('init', '-q', '-b', 'main');
+    git('commit', '-q', '--allow-empty', '-m', 'init');
+    const ownerHistoryMod = await import('../../sessions/owner-history.js');
+    const spy = vi
+      .spyOn(ownerHistoryMod, 'proveOwnerSettingsHistorySync')
+      .mockReturnValue('unavailable');
+    try {
+      const enrolled = await enrollOwner(root, owner());
+      expect(enrolled).toMatchObject({ ok: true, unconfirmed: true });
+      const status = await ownerEnrollmentStatus(root);
+      expect(status.status).toBe('unconfirmed');
+      expect(status.message).toMatch(/history-unavailable/);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

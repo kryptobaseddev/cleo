@@ -335,3 +335,142 @@ function walk(root: string, tips: string[]): Promise<boolean | 'unknown'> {
     );
   });
 }
+
+/** Result of a synchronous, live bounded history proof (T15529). */
+export type OwnerHistoryProof = 'none' | 'present' | 'unavailable';
+
+function walkSync(root: string, tips: string[]): OwnerHistoryProof {
+  const result = spawnSync(
+    'git',
+    [...git, '--no-lazy-fetch', 'log', ...tips, '-n', '1', '--format=%H', '--', settings],
+    boundedExecOptions({
+      ...options(root),
+      maxBuffer: maxBytes,
+      timeout: walkBudgetMs,
+    }),
+  );
+  if (result.error || result.signal !== null || result.status !== 0 || result.stderr) {
+    return 'unavailable';
+  }
+  return result.stdout.trim() === '' ? 'none' : 'present';
+}
+
+/**
+ * Authoritative synchronous check of whether git history ever recorded
+ * `.cleo/owner-settings.json`, using the bounded object-inventory proof
+ * instead of an unbounded `git log --all --reflog` walk (T15529).
+ *
+ * Unlike {@link hasOwnerHistory}, this never trusts the advisory disk cache:
+ * it proves absence live from the local object inventory (`cat-file
+ * --batch-all-objects` + `log --stdin`, bounded by {@link walkBudgetMs}), and
+ * falls back to a bounded refs-then-reflog walk only when unsupported storage
+ * (alternates, grafts, promisors, or >8192 loose objects) prevents inventory
+ * coverage. Any timeout, signal, or git error returns `'unavailable'` — never
+ * `'none'`.
+ *
+ * @param root - Project root directory to inspect.
+ * @returns `'present'` when any commit touched `.cleo/owner-settings.json`,
+ *   `'none'` only when provably absent or outside a git work tree, or
+ *   `'unavailable'` when history could not be proven within the bound.
+ */
+export function proveOwnerSettingsHistorySync(root: string): OwnerHistoryProof {
+  const inside = spawnSync(
+    'git',
+    [...git, '--no-lazy-fetch', 'rev-parse', '--is-inside-work-tree'],
+    boundedExecOptions({
+      ...options(root),
+      maxBuffer: maxBytes,
+      timeout: walkBudgetMs,
+    }),
+  );
+  if (inside.error || inside.signal !== null) return 'unavailable';
+  if (inside.status !== 0) {
+    return /not a git repository/i.test(inside.stderr) ? 'none' : 'unavailable';
+  }
+  if (inside.stdout.trim() !== 'true') return 'none';
+
+  const location = probe(root, [
+    'rev-parse',
+    '--is-shallow-repository',
+    '--path-format=absolute',
+    '--git-common-dir',
+    '--git-path',
+    'objects',
+  ]);
+  if (location === undefined) return 'unavailable';
+  const [shallow, common, objects, end, extra] = location.split('\n');
+  if (
+    shallow !== 'false' ||
+    !common ||
+    !isAbsolute(common) ||
+    !objects ||
+    !isAbsolute(objects) ||
+    end !== '' ||
+    extra !== undefined
+  ) {
+    return 'unavailable';
+  }
+
+  let before: Inventory | undefined;
+  try {
+    before = inventory(common, objects);
+  } catch {
+    before = undefined;
+  }
+  if (before) {
+    const rawObjects = probe(root, [
+      'cat-file',
+      '--batch-all-objects',
+      '--unordered',
+      '--buffer',
+      '--batch-check=%(objecttype) %(objectname)',
+    ]);
+    if (rawObjects === undefined) return 'unavailable';
+    if (rawObjects === '') {
+      try {
+        return covered(before, inventory(common, objects)) ? 'none' : 'unavailable';
+      } catch {
+        return 'unavailable';
+      }
+    }
+    if (!rawObjects.endsWith('\n')) return 'unavailable';
+    const commits: string[] = [];
+    for (const line of rawObjects.trimEnd().split('\n')) {
+      if (!/^(commit|tag|tree|blob) (?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(line)) {
+        return 'unavailable';
+      }
+      if (line.startsWith('commit ')) commits.push(line.slice(7));
+    }
+    if (commits.length > 0) {
+      const log = probe(
+        root,
+        [
+          'log',
+          '--stdin',
+          '--all',
+          '--full-history',
+          '--root',
+          '-n',
+          '1',
+          '--format=%H',
+          '--',
+          settings,
+        ],
+        `${commits.join('\n')}\n`,
+      );
+      if (log === undefined) return 'unavailable';
+      if (log.trim() !== '') return 'present';
+    }
+    try {
+      return covered(before, inventory(common, objects)) ? 'none' : 'unavailable';
+    } catch {
+      return 'unavailable';
+    }
+  }
+
+  // Unsupported storage (alternates/grafts/promisors/>8192 loose objects):
+  // bounded refs walk first, then bounded reflog walk only if refs were provably clear.
+  const onRefs = walkSync(root, ['--all', '--full-history']);
+  if (onRefs !== 'none') return onRefs;
+  return walkSync(root, ['--all', '--reflog', '--full-history']);
+}
