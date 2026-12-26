@@ -764,6 +764,36 @@ export interface ResumeLeadHandoff {
   readonly savedNextAction: string;
   /** Read-only prose separated from a legacy PR instruction after checking the original note. */
   readonly historicalContext?: string;
+  /** Subsequent directions, separate from both the action and verified PR evidence. */
+  readonly nextQueue?: LeadQueueItem[];
+}
+
+/** One subsequent PR mentioned in prose. A reported short head is never a verified revision. */
+export interface LeadQueueItem {
+  prNumber: number;
+  head?: string;
+  /** Original entry, including punctuation and conditions. */
+  text: string;
+}
+
+/** Original direction for inspection only. No inferred PR is authorized by this record. */
+export interface AmbiguousDirection {
+  /** Verbatim unless clipped, in which case read returns the complete original note. */
+  text: string;
+  /** The direction exceeded the response budget and only a preview is shown. */
+  clipped?: true;
+  boundPr: number;
+  /** Revision recorded on the checkpoint, even if the live head has moved. */
+  boundHead: string;
+  namedPrs: number[];
+  /** Candidate instruction, never an executable action. */
+  actionText?: string;
+  queue?: Pick<LeadQueueItem, 'prNumber' | 'head'>[];
+  constraints?: string[];
+  /** Original note selector when the direction or its derived details did not fit. */
+  read?: string;
+  /** Omitted while another lead holds the seat. */
+  confirmCommand?: string;
 }
 
 /**
@@ -905,6 +935,10 @@ export interface ResumeLeadView {
   savedNextAction?: string;
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
+  /** Unverified legacy text, preserved without shortening or executing it. */
+  ambiguousDirection?: AmbiguousDirection;
+  /** Later PRs in the order the lead named them. */
+  nextQueue?: LeadQueueItem[];
   /**
    * `checked`: the saved evidence still matches. `partial`: read the omitted
    * holds or blockers before acting. `superseded`: it is held or
@@ -931,6 +965,8 @@ export interface ResumeLeadView {
     taskId: string;
     /** When it was saved (ISO-8601). */
     savedAt: string | null;
+    /** Native tool lifecycle for the last recorded lead. Never approval. */
+    ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
     /** The checkpoint PR with its saved head and live state, for a PR handoff. */
     pr?: { number: number; head: string; state: ActionPrStatus };
     /** The checkpoint task and its saved status, for a task handoff. */
@@ -1299,6 +1335,25 @@ export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   externalMinutes: number | null;
   /** Human-readable external-fact age. */
   externalText: string | null;
+  /** A tool returning says nothing about approval. No observer means unknown. */
+  ownerWait?:
+    | { state: 'unknown'; read?: 'cleo session board --lead --crash-checkpoint' }
+    | {
+        state: 'unknown';
+        reason: 'unverified-start';
+        provider: string;
+        sessionId: string;
+        since: string;
+        read?: 'cleo session board --lead --crash-checkpoint';
+      }
+    | { state: 'pending'; provider: string; sessionId: string; since: string; count: number }
+    | { state: 'interrupted'; provider: string; sessionId: string; since: string }
+    | {
+        state: 'returned' | 'interrupted' | 'failed';
+        provider: string;
+        sessionId: string;
+        at: string;
+      };
   /** Seat transfer that made the current holder, when one happened. */
   transfer?: { from: string; to: string; reason: 'session-ended' | 'process-dead'; at: string };
   /** Bounded saved intent and recovery-item preview; only its read when the board has no room. */

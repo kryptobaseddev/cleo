@@ -66,11 +66,11 @@ function childScript(index: number): string {
   return `
     const fs = require('node:fs');
     const path = require('node:path');
-    fs.writeFileSync(path.join(process.env.READY_DIR, String(process.pid)), '');
     const tick = (res) => (fs.existsSync(process.env.GO_FILE) ? res() : setTimeout(() => tick(res), 2));
     const log = (line) => fs.appendFileSync(process.env.LOG, line + ' ' + process.hrtime.bigint() + '\\n');
-    new Promise(tick).then(async () => {
-      const { admit } = await import(${JSON.stringify(pathToFileURL(LEDGER_DIST).href)});
+    import(${JSON.stringify(pathToFileURL(LEDGER_DIST).href)}).then(async ({ admit }) => {
+      fs.writeFileSync(path.join(process.env.READY_DIR, String(process.pid)), '');
+      await new Promise(tick);
       for (let c = 0; c < ${CYCLES}; c++) {
         const out = await admit(
           { label: 'tool:t${index}', footprintBytes: ${GIB}, command: 't${index}', cwd: null },
@@ -95,6 +95,12 @@ function childScript(index: number): string {
         }
         log('out ${index}');
         await out.grant.release();
+        // A contended release can defer removal to an unref'ed retry. Keep its owner alive.
+        const deadline = Date.now() + 10_000;
+        while (present()) {
+          if (Date.now() >= deadline) throw new Error('release did not retire ' + out.grant.id);
+          await new Promise((r) => setTimeout(r, 25));
+        }
       }
       process.exit(0);
     }).catch((err) => { console.error(String(err && err.stack || err)); process.exit(4); });

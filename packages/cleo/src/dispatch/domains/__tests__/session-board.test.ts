@@ -38,12 +38,12 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   ...(await original<typeof import('@cleocode/core/sessions/resume-board.js')>()),
   computeFittedResumeBoard: read,
   readResumeLead: leadRead,
+  readLeadCheckpointRecovery: crashRead,
   computeLeadContinuity: leadResume,
   readResumeEpicPage: epicRead,
 }));
 
 vi.mock('@cleocode/core/sessions/lead-checkpoint.js', () => ({
-  readLeadCrashCheckpoint: crashRead,
   readLeadCheckpointItems: itemsRead,
 }));
 
@@ -306,13 +306,9 @@ describe('session.board is a read-only project query (T15277)', () => {
         success: true,
         data: { intent: { savedNextAction: 'Recover' }, mail: [] },
       });
-      expect(crashRead).toHaveBeenCalledExactlyOnceWith(
-        '/local-project',
-        expect.any(Number),
-        false,
-      );
+      expect(crashRead).toHaveBeenCalledExactlyOnceWith('/local-project', false);
       await handler.query('board', { ...params, cursor: 'previous' });
-      expect(crashRead).toHaveBeenLastCalledWith('/local-project', expect.any(Number), true);
+      expect(crashRead).toHaveBeenLastCalledWith('/local-project', true);
       for (const section of ['tasks', 'workers']) {
         itemsRead.mockResolvedValueOnce({ section, total: 0, items: [] });
         expect(await handler.query('board', { ...params, cursor: section })).toMatchObject({

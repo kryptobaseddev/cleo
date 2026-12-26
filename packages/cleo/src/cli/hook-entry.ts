@@ -1247,8 +1247,8 @@ export function claudePreApprovalVerdict(
 
 const USAGE =
   'usage: cleo hook heavy-command [--provider claude-code|codex|kimi|opencode] < hook-input.json\n' +
-  '       cleo hook ask-enforce [--provider claude-code|codex|copilot-cli|gemini-cli|cursor|opencode|kimi] < stop-input.json\n' +
-  '       cleo hook stop [--provider claude-code|codex|kimi] < stop-input.json\n' +
+  '       cleo hook ask-enforce [--provider claude-code|codex|copilot-cli|gemini-cli|cursor|opencode|kimi|antigravity] < stop-input.json\n' +
+  '       cleo hook stop [--provider claude-code|codex|kimi|antigravity] < stop-input.json\n' +
   '       cleo hook session-end [--provider claude-code]\n' +
   '       cleo hook subagent-start [--provider claude-code] < subagent-start-input.json\n';
 
@@ -1279,6 +1279,59 @@ function providerArg(rest: readonly string[]): string | undefined {
   return flag === -1 ? 'claude-code' : (rest[flag]?.split('=')[1] ?? rest[flag + 1]);
 }
 
+// A native question is observable before Stop. Only a matching tool from
+// a bound harness is eligible. Never read an identity from stdin.
+async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
+  if (!stdin.includes('"hook_event_name"')) return false;
+  let input: Record<string, unknown>;
+  try {
+    input = JSON.parse(stdin);
+  } catch {
+    return false;
+  }
+  const event = input?.hook_event_name;
+  if (atStop && event !== 'Stop') return false;
+  const boundary = atStop || event === 'Interrupt' || event === 'UserPromptSubmit';
+  if (
+    typeof event !== 'string' ||
+    (!boundary &&
+      !['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied'].includes(event))
+  )
+    return false;
+  if (
+    input.agent_id ||
+    !io.env.CLAUDE_CODE_SESSION_ID ||
+    input.session_id !== io.env.CLAUDE_CODE_SESSION_ID
+  )
+    return true;
+  if (boundary) {
+    // No tool id in these events. Only the bound main conversation can close a wait.
+    const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
+    await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd, io.env, {
+      provider: 'claude-code',
+      phase: 'interrupted',
+    });
+    return true;
+  }
+  const entry = await import('./ask-enforce-entry.js');
+  const tool = (await entry.caampAskToolLookup()).toolFor('claude-code');
+  if (!tool || input.tool_name !== tool || typeof input.tool_use_id !== 'string') return true;
+  const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
+  await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd, io.env, {
+    provider: 'claude-code',
+    callId: input.tool_use_id,
+    phase:
+      input.hook_event_name === 'PreToolUse'
+        ? 'pending'
+        : input.hook_event_name === 'PostToolUse'
+          ? 'returned'
+          : input.is_interrupt === true
+            ? 'interrupted'
+            : 'failed',
+  }).catch(() => undefined);
+  return true;
+}
+
 /**
  * `cleo hook ask-enforce` (T13420): the Stop hook in `./ask-enforce-entry.ts`.
  * Fail-open like every hook: any error exits 0 with nothing on stdout.
@@ -1292,8 +1345,10 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
     return 1;
   }
   try {
+    const stdin = await io.readStdin();
+    if (provider === 'claude-code' && (await observeQuestion(stdin, io))) return 0;
     const lookup = await entry.caampAskToolLookup();
-    const answer = await entry.askEnforceHook(provider, await io.readStdin(), io.env, lookup);
+    const answer = await entry.askEnforceHook(provider, stdin, io.env, lookup);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
     if (answer.stderr !== '') io.writeStderr(answer.stderr);
     return answer.exitCode;
@@ -1343,7 +1398,11 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
   }
   const deps = entry.processStopDispatchDeps(provider, io.env);
   try {
-    const answer = await entry.stopDispatch(await io.readStdin(), io.env, deps);
+    const stdin = await io.readStdin();
+    // Stop runs independently of the prompt marker. A lost hint must not
+    // leave an escaped question pending or prevent goal/ask enforcement.
+    if (provider === 'claude-code') await observeQuestion(stdin, io, true).catch(() => undefined);
+    const answer = await entry.stopDispatch(stdin, io.env, deps);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
     // T15563: an overrun in-process tick would hold the hook open; leave once stdout is flushed.
     if (answer.tickAbandoned) process.stdout.write('', () => process.exit(0)); // stdout-discipline-allowed: flushes the hook answer above, writes nothing // stdout-write-allowed: flushes the hook answer above, writes nothing

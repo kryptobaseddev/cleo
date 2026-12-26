@@ -343,14 +343,17 @@ export async function recordWorker(
     parentAgentId: null,
   };
   const db = await getDb(cwd);
-  try {
-    reserveWorkerRow(db, worker, row, predecessor, now);
-  } catch (err) {
-    if (predecessor && isSqliteWriteConflict(err)) {
-      // @sync-invariant none:local-only another process wrote after this reservation read; its retry owns the predecessor
+  for (const behavior of ['deferred', 'immediate'] as const) {
+    try {
+      reserveWorkerRow(db, worker, row, predecessor, now, behavior);
+      break;
+    } catch (err) {
+      if (!predecessor || !isSqliteWriteConflict(err)) throw err;
+      // An unrelated WAL commit can invalidate both readers. Recheck custody once under the writer lock.
+      if (behavior === 'deferred') continue;
+      // @sync-invariant none:local-only contention cannot authorize a launch without a committed reservation
       throw new Error('Orca retry reservation lost; no new launch is authorized.', { cause: err });
     }
-    throw err;
   }
   return toWorkerRecord(row, metadata);
 }
@@ -389,10 +392,8 @@ function isSqliteWriteConflict(err: unknown): boolean {
 /**
  * Insert one worker row in a single transaction, retiring the exact predecessor
  * first when this is a retry.
- * @remarks Runs as a deferred transaction: a process that loses the write to
- * another after its read is refused by SQLite with `SQLITE_BUSY` or
- * `SQLITE_BUSY_SNAPSHOT`, which {@link recordWorker} reports as a lost
- * reservation.
+ * @remarks The immediate retry repeats every predecessor check before writing.
+ * The external launch follows a committed reservation and is never retried here.
  */
 function reserveWorkerRow(
   db: Awaited<ReturnType<typeof getDb>>,
@@ -400,78 +401,86 @@ function reserveWorkerRow(
   row: AgentInstanceRow,
   predecessor: WorkerRecord | undefined,
   now: string,
+  behavior: 'deferred' | 'immediate',
 ): void {
-  db.transaction((tx) => {
-    const open = tx
-      .select()
-      .from(tasksAgentInstances)
-      .where(eq(tasksAgentInstances.taskId, worker.taskId))
-      .all()
-      .filter((existing) => {
-        const meta = parseWorkerMetadata(existing);
-        if (meta && isUnlaunchedRefusal(meta.execution)) {
-          // An unsent start left open by an interrupted legacy write owns nothing: close it here.
-          if (existing.stoppedAt === null)
-            tx.update(tasksAgentInstances)
-              .set({ stoppedAt: now, status: 'stopped' })
-              .where(
-                and(
-                  eq(tasksAgentInstances.id, existing.id),
-                  eq(tasksAgentInstances.metadataJson, existing.metadataJson ?? '{}'),
-                  isNull(tasksAgentInstances.stoppedAt),
-                ),
-              )
-              .run();
-          return false;
+  db.transaction(
+    (tx) => {
+      const open = tx
+        .select()
+        .from(tasksAgentInstances)
+        .where(eq(tasksAgentInstances.taskId, worker.taskId))
+        .all()
+        .filter((existing) => {
+          const meta = parseWorkerMetadata(existing);
+          if (meta && isUnlaunchedRefusal(meta.execution)) {
+            // An unsent start left open by an interrupted legacy write owns nothing: close it here.
+            if (existing.stoppedAt === null)
+              tx.update(tasksAgentInstances)
+                .set({ stoppedAt: now, status: 'stopped' })
+                .where(
+                  and(
+                    eq(tasksAgentInstances.id, existing.id),
+                    eq(tasksAgentInstances.metadataJson, existing.metadataJson ?? '{}'),
+                    isNull(tasksAgentInstances.stoppedAt),
+                  ),
+                )
+                .run();
+            return false;
+          }
+          return (
+            existing.stoppedAt === null ||
+            (meta !== null && isCurrentOrcaWorker(toWorkerRecord(existing, meta)))
+          );
+        });
+      if (predecessor) {
+        const previous = open.find((existing) => existing.id === predecessor.recordId);
+        if (
+          open.length !== 1 ||
+          !previous ||
+          JSON.stringify(parseWorkerMetadata(previous)?.execution) !==
+            JSON.stringify(predecessor.execution)
+        ) {
+          // @sync-invariant none:local-only a concurrent retry or observation invalidates this replacement reservation
+          throw new Error(
+            behavior === 'immediate'
+              ? 'Orca retry reservation lost; no new launch is authorized.'
+              : 'Orca predecessor changed; reload its exact worker record before retry.',
+          );
         }
-        return (
-          existing.stoppedAt === null ||
-          (meta !== null && isCurrentOrcaWorker(toWorkerRecord(existing, meta)))
-        );
-      });
-    if (predecessor) {
-      const previous = open.find((existing) => existing.id === predecessor.recordId);
-      if (
-        open.length !== 1 ||
-        !previous ||
-        JSON.stringify(parseWorkerMetadata(previous)?.execution) !==
-          JSON.stringify(predecessor.execution)
+        if (behavior === 'deferred') retryReservationProbe?.();
+        const retired = tx
+          .update(tasksAgentInstances)
+          .set({
+            status: 'stopped',
+            stoppedAt: previous.stoppedAt ?? now,
+            metadataJson: JSON.stringify({ ...parseWorkerMetadata(previous), retiredAt: now }),
+          })
+          .where(
+            and(
+              eq(tasksAgentInstances.id, predecessor.recordId),
+              eq(tasksAgentInstances.metadataJson, previous.metadataJson ?? '{}'),
+              previous.stoppedAt === null
+                ? isNull(tasksAgentInstances.stoppedAt)
+                : eq(tasksAgentInstances.stoppedAt, previous.stoppedAt),
+            ),
+          )
+          .run();
+        if (Number(retired.changes) !== 1) {
+          // @sync-invariant none:local-only only one successor may acquire this exact predecessor's custody
+          throw new Error('Orca retry reservation lost; no new launch is authorized.');
+        }
+      } else if (
+        open.some((existing) => worker.execution || parseWorkerMetadata(existing)?.execution)
       ) {
-        // @sync-invariant none:local-only a concurrent retry or observation invalidates this replacement reservation
-        throw new Error('Orca predecessor changed; reload its exact worker record before retry.');
+        // @sync-invariant none:local-only duplicate local execution custody cannot start another editor
+        throw new Error(
+          `Execution custody already exists for ${worker.taskId}; inspect its worker record before recovery.`,
+        );
       }
-      retryReservationProbe?.();
-      const retired = tx
-        .update(tasksAgentInstances)
-        .set({
-          status: 'stopped',
-          stoppedAt: previous.stoppedAt ?? now,
-          metadataJson: JSON.stringify({ ...parseWorkerMetadata(previous), retiredAt: now }),
-        })
-        .where(
-          and(
-            eq(tasksAgentInstances.id, predecessor.recordId),
-            eq(tasksAgentInstances.metadataJson, previous.metadataJson ?? '{}'),
-            previous.stoppedAt === null
-              ? isNull(tasksAgentInstances.stoppedAt)
-              : eq(tasksAgentInstances.stoppedAt, previous.stoppedAt),
-          ),
-        )
-        .run();
-      if (Number(retired.changes) !== 1) {
-        // @sync-invariant none:local-only only one successor may acquire this exact predecessor's custody
-        throw new Error('Orca retry reservation lost; no new launch is authorized.');
-      }
-    } else if (
-      open.some((existing) => worker.execution || parseWorkerMetadata(existing)?.execution)
-    ) {
-      // @sync-invariant none:local-only duplicate local execution custody cannot start another editor
-      throw new Error(
-        `Execution custody already exists for ${worker.taskId}; inspect its worker record before recovery.`,
-      );
-    }
-    tx.insert(tasksAgentInstances).values(row).run();
-  });
+      tx.insert(tasksAgentInstances).values(row).run();
+    },
+    { behavior },
+  );
 }
 
 /**

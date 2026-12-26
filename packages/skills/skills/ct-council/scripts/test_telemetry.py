@@ -89,6 +89,16 @@ class TestTelemetryExtractValidFixture(unittest.TestCase):
         self.assertTrue(self.payload["chairman"]["recommendation_present"])
         self.assertTrue(self.payload["chairman"]["next_action_present"])
 
+    def test_chairman_counts_numbered_open_questions(self):
+        md = self.md + (
+            "\n\n### Open questions for the owner\n"
+            "1. **Food rule.** Recommended: one shared cap.\n"
+            "2. **First pet.** Recommended: everyone starts with Pip.\n"
+            "3. **Visiting scope.** Recommended: visit your own pets.\n"
+        )
+        record = telemetry.extract_record(md)
+        self.assertEqual(record.chairman["open_questions_count"], 3)
+
 
 class TestTelemetryExtractWithLlmtxt(unittest.TestCase):
     def test_llmtxt_flag_set_when_evidence_pack_uses_it(self):

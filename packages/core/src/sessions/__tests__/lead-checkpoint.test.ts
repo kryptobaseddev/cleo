@@ -223,6 +223,15 @@ describe('lead crash checkpoint (T15649)', () => {
       continuation: { kind: 'task', id: 'T1' },
     });
     seat(LEAD_HARNESS);
+    // Checkpoint saves in both this process and the crash child read the open heads.
+    const nodes = [430, 431, 432, 433].map((number) => ({ number, headRefOid: HEAD }));
+    const pullRequests = { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes };
+    writeFileSync(
+      join(env.tempDir, 'gh'),
+      `#!/bin/sh\necho '${JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } })}'\n`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('PATH', env.tempDir + ':' + process.env.PATH);
     await seedTasks(env.accessor, [
       { id: 'T1', title: 'Continuation', status: 'pending' },
       { id: 'T2', title: 'PR root', status: 'pending' },
@@ -571,18 +580,27 @@ echo '${JSON.stringify({ data: { repository } })}'
   });
 
   it('T15778 never calls an offline or skipped PR check fresh and distinguishes zero merges', async () => {
+    const gh = vi
+      .spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh')
+      .mockRejectedValue(new Error('offline'));
     await updateTask(
       { taskId: 'T1', notes: 'Wait for PR #430', checkpointPr: 430 },
       env.tempDir,
       env.accessor,
     );
-    const gh = vi
-      .spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh')
-      .mockRejectedValue(new Error('offline'));
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect((await readLeadCrashCheckpoint(env.tempDir))?.intent?.note).toContain(
+      '"headsUnverified":true',
+    );
+    gh.mockClear();
     expect(
       (await computeLeadContinuity(env.tempDir, { mbx: false, prs: false }))?.checkpoint,
     ).toMatchObject({ freshness: 'unknown' });
-    expect((await computeBriefing(env.tempDir)).resume?.leadCheckpoint?.freshness).toBe('unknown');
+    const briefing = await computeBriefing(env.tempDir);
+    expect(briefing.resume?.leadCheckpoint?.freshness).toBe('unknown');
+    const latest = briefing.resume?.projectAnchors.continuation?.latestNote;
+    expect(latest?.text).toContain('Unverified PR #430');
+    expect(latest?.handoffState).not.toBe('current');
     expect((await computeResumeSummary(env.tempDir)).leadCheckpoint?.freshness).toBe('unknown');
     expect(gh).not.toHaveBeenCalled();
     expect((await computeResumeSummary(env.tempDir, true)).leadCheckpoint).toMatchObject({
@@ -613,6 +631,28 @@ echo '${JSON.stringify({ data: { repository } })}'
     expect((await computeResumeSummary(env.tempDir, true)).leadCheckpoint).toMatchObject({
       freshness: 'fresh',
       mergesToMainSince: 0,
+    });
+  });
+
+  it('T15816 preserves the separate queue and holds across a crash checkpoint refresh', async () => {
+    const action = 'Review PR #430.';
+    const later = '#431 at e6e427b4 after approval.';
+    const hold = 'STOP: no deployment.';
+    await updateTask(
+      { taskId: 'T1', notes: `${action} Then ${later} Holds: ${hold}`, checkpointPr: 430 },
+      env.tempDir,
+      env.accessor,
+    );
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { force: true });
+    expect((await readLeadCrashCheckpoint(env.tempDir))?.intent).toMatchObject({
+      savedNextAction: action,
+      nextQueue: [{ prNumber: 431, head: 'e6e427b4', text: later }],
+      blockers: [hold],
+    });
+    expect(await readResumeLead(env.tempDir, false)).toMatchObject({
+      handoffState: 'held',
+      handoff: { success: false },
+      holds: { notes: [{ text: hold }] },
     });
   });
 
@@ -1650,7 +1690,11 @@ echo '${JSON.stringify({ data: { repository } })}'
     const without = await readResumeLead(env.tempDir, false);
     await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, checkpoint);
     const { checkpointAge, ...rest } = { checkpointAge: undefined, ...board };
-    expect(rest).toEqual(without);
+    // The same wait lives in the checkpoint when it fits and on the board otherwise.
+    const unknown = { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' };
+    expect(without).toMatchObject({ ownerWait: unknown });
+    if (checkpointAge) expect(checkpointAge.ownerWait).toEqual(unknown);
+    expect(checkpointAge ? { ...rest, ownerWait: checkpointAge.ownerWait } : rest).toEqual(without);
     expect(board.handoff.success).toBe(true);
     expect(board.recheckCursor).toMatch(/^lead\./);
     expect(JSON.stringify(checkpointAge) ?? '').not.toContain('x'.repeat(40));

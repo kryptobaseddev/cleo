@@ -19,7 +19,7 @@
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { updateJsonConfigFile } from '@cleocode/caamp';
+import { getProviderAskTool, updateJsonConfigFile } from '@cleocode/caamp';
 import { PROVIDER_NATIVE_EVENT_MAPS } from '@cleocode/caamp/hooks';
 import type { AdapterHookProvider } from '@cleocode/contracts';
 import {
@@ -58,9 +58,62 @@ export const NATIVE_OBSERVE_HOOK_COMMAND =
 export const NATIVE_NEXUS_HOOK_COMMAND =
   'cleo nexus analyze --incremental --json > /dev/null 2>&1 && cleo observe "NEXUS re-indexed after $TOOL_NAME on $TOOL_INPUT_file_path" --title "nexus-post-check" --quiet # cleo-hook';
 
+// A passive observer. Never pass a hook response back to the tool permission
+// channel, even on a machine still running an older CLEO.
+export const NATIVE_OWNER_WAIT_COMMAND =
+  'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null 2>&1; exit 0 # cleo-owner-wait';
+
+/** Skip even the Node launcher on ordinary Claude prompts. A marker only requests a checked read. */
+export const NATIVE_PROMPT_WAIT_COMMAND =
+  'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || exit 0 ;; esac; ' +
+  NATIVE_OWNER_WAIT_COMMAND;
+
+function installQuestionObservers(hooks: Record<string, unknown>) {
+  const tool = getProviderAskTool(PROVIDER_ID).toolName;
+  if (!tool) return false;
+  let changed = false;
+  for (const event of [
+    'PreToolUse',
+    'PostToolUse',
+    'PostToolUseFailure',
+    'PermissionDenied',
+    'Interrupt',
+    'UserPromptSubmit',
+  ]) {
+    const matcher = event === 'Interrupt' || event === 'UserPromptSubmit' ? undefined : tool;
+    const command =
+      event === 'UserPromptSubmit' ? NATIVE_PROMPT_WAIT_COMMAND : NATIVE_OWNER_WAIT_COMMAND;
+    const entries = hooks[event];
+    let installed = false;
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (!isPlainObject(entry) || entry.matcher !== matcher || !Array.isArray(entry.hooks))
+          continue;
+        for (const item of entry.hooks) {
+          if (!isPlainObject(item)) continue;
+          if (event === 'UserPromptSubmit' && item.command === NATIVE_OWNER_WAIT_COMMAND) {
+            item.command = command;
+            changed = true;
+          }
+          if (item.command === command) installed = true;
+        }
+      }
+    }
+    if (installed) continue;
+    appendHookEntry(hooks, event, {
+      ...(matcher && { matcher }),
+      hooks: [{ type: 'command', command, timeout: 5 }],
+    });
+    changed = true;
+  }
+  return changed;
+}
+
 /** Every command {@link ClaudeCodeHookProvider.registerNativeHooks} writes, and alone may remove. */
 const NATIVE_HOOK_COMMANDS: ReadonlySet<string> = new Set([
   NATIVE_STOP_HOOK_COMMAND,
+  NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
@@ -225,15 +278,18 @@ export class ClaudeCodeHookProvider implements AdapterHookProvider {
       // T13796: one Stop hook, folding in the separate ask-enforce and old session-end hooks.
       const stopChanged = applyStopDispatch(hooks, 'claude-code', true);
       const endChanged = applySessionEndHook(hooks, true);
-      if (!fresh) return stopChanged || endChanged;
-      appendHookEntry(hooks, 'PostToolUse', {
-        matcher: 'Write|Edit',
-        hooks: [
-          { type: 'command', command: NATIVE_OBSERVE_HOOK_COMMAND },
-          { type: 'command', command: NATIVE_NEXUS_HOOK_COMMAND },
-        ],
-      });
-      return true;
+      if (fresh) {
+        appendHookEntry(hooks, 'PostToolUse', {
+          matcher: 'Write|Edit',
+          hooks: [
+            { type: 'command', command: NATIVE_OBSERVE_HOOK_COMMAND },
+            { type: 'command', command: NATIVE_NEXUS_HOOK_COMMAND },
+          ],
+        });
+      }
+      // Both fresh installs and upgrades append after the existing file hooks.
+      const waitChanged = installQuestionObservers(hooks);
+      return fresh || stopChanged || endChanged || waitChanged;
     });
     if (wrote) excludeLocalSettingsFromGit(projectDir);
   }

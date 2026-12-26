@@ -214,6 +214,7 @@ it('recovers the .19 stamped note and queue after a lead disappears before sessi
     success: true,
     data: {
       source: 'continuation-note',
+      ownerWait: { state: 'unknown' },
       reason: expect.stringMatching(/no crash checkpoint/i),
       at,
       taskId: 'T1',
@@ -230,7 +231,9 @@ it('recovers the .19 stamped note and queue after a lead disappears before sessi
     expect(JSON.stringify(lead)).toContain(value);
   const accessor = await getTaskAccessor(root);
   expect(await accessor.getMetaValue(LEAD_CHECKPOINT_KEY)).toBeNull();
-  expect(await board({ ...crash, cursor: 'previous' })).toMatchObject({
+  const previous = await board({ ...crash, cursor: 'previous' });
+  expect(previous).not.toHaveProperty('data.ownerWait');
+  expect(previous).toMatchObject({
     data: { reason: expect.stringMatching(/previous/i), fix: expect.stringContaining('cleo ') },
   });
 
@@ -258,6 +261,8 @@ it('explains an absent or unreadable checkpoint and gives an executable recovery
   const accessor = await getTaskAccessor(root);
   expect(await board(crash)).toMatchObject({
     data: {
+      checkpoint: null,
+      ownerWait: { state: 'unknown' },
       reason: expect.stringMatching(/no crash checkpoint/i),
       fix: expect.stringContaining('cleo '),
     },

@@ -75,12 +75,11 @@
  * @task T12965
  */
 
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import type { EvidenceAtom } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
 import { TARGETED_RUN_COVERAGE } from '../release/ci-evidence.js';
 import {
@@ -221,7 +220,7 @@ function mtimeOf(path: string): number | null {
 /** Read-only git in `root`; null on any failure. */
 function git(root: string, args: readonly string[]): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
