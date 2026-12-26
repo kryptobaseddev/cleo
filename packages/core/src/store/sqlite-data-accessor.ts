@@ -3134,6 +3134,16 @@ async function createOwnedSqliteDataAccessor(
         // BEGIN IMMEDIATE keeps this proof stable through both the guard and the SQL compare-and-set.
         if (claimGuard?.mode === 'take-over' && holder && isClosedClaimHolder(holder.status)) {
           allowedHolders.push(holder.id);
+        } else if (
+          claimGuard?.mode === 'acquire' &&
+          holder?.status === 'ended' &&
+          claimGuard.sessionId &&
+          claimGuard.sessionId !== holder.id &&
+          fields.claimedBySession === claimGuard.sessionId &&
+          Date.parse(current.leaseExpiresAt ?? '') <= Date.parse(claimGuard.now)
+        ) {
+          // A restored lease can outlive the end trigger. Only a new bound acquisition may replace it.
+          allowedHolders.push(holder.id);
         }
         if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders, holder);
         const expected = guard?.expectedUpdatedAt;
