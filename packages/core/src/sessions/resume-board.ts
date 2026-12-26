@@ -69,6 +69,7 @@ import type {
   ResumeProjectAnchorReference,
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
+  ResumeUnknownHolders,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
 import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
@@ -89,10 +90,10 @@ import {
   readSessionHoldPage,
   selectHandoffWorkstreams,
 } from './handoff.js';
-import type { OrphanProbeOptions } from './orphan-recovery.js';
+import type { HeldWork, OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { WaitSeat } from './resume-lead.js';
-import type { LeadHoldSource } from './resume-lead-view.js';
+import type { LeadHoldSource, LeadViewSource } from './resume-lead-view.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
@@ -917,7 +918,7 @@ export interface ResumeLeadBoard
   unscannedSessions?: number;
   omittedSessionHolds?: number;
   localOrca?: typeof workerLookup;
-  governed?: ResumeLeadView['workers']['governed'];
+  governed?: NonNullable<ResumeLeadView['workers']>['governed'];
   reviewChildTasks?: ResumeLeadView['reviewChildTasks'];
   checkpointAge?: ResumeLeadCheckpointAge;
   ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
@@ -2740,6 +2741,120 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
 }
 
 /**
+ * Fit the lead view with as many crashed sessions as there is room for (T15912).
+ * They displace notes, tasks and PR heads, which stay counted, but never the action,
+ * a hold or a blocker. Their count and the command that lists them always stay.
+ * Holders of unknown liveness may still be working, so they go in only while the
+ * action, holds, blockers, directives and status stay exactly as they are and the
+ * owner wait, added later, keeps its room. {@link countUnknownHolders} covers the rest.
+ */
+async function fitHeldWork(
+  projectRoot: string,
+  uncut: LeadViewSource,
+  liveLead: string | undefined,
+  ownerWait: ResumeLeadCheckpointAge['ownerWait'],
+  fitLeadView: (source: LeadViewSource) => ResumeLeadView,
+) {
+  const { readHeldWork, previewHeldWork, leadDecidesLine } = await import('./orphan-recovery.js');
+  const all = await readHeldWork(projectRoot);
+  if (liveLead) markLiveLead(all, leadDecidesLine(liveLead));
+  const { crashedSessions, unknownHolders } = all;
+  const fit = (source: LeadViewSource) => ({ source, floor: fitLeadView(source) });
+  const crashed = (rows: number) =>
+    fit({ ...uncut, ...previewHeldWork({ crashedSessions }, rows) });
+  let best = crashed(0);
+  if (crashedSessions) {
+    const bare = best.floor;
+    for (const rows of [5, 3, 1]) {
+      const page = crashed(rows);
+      if (
+        page.floor.savedNextAction === bare.savedNextAction &&
+        page.floor.holds.length === bare.holds.length &&
+        page.floor.blockers.length === bare.blockers.length &&
+        page.floor.budget.bytes + 48 <= 8192
+      ) {
+        best = page;
+        break;
+      }
+    }
+  }
+  if (!unknownHolders) return { ...best, unknownHolders };
+  const firm = (view: ResumeLeadView) =>
+    JSON.stringify([
+      view.savedNextAction,
+      view.status,
+      view.holds,
+      view.blockers,
+      view.directives.length,
+      view.cursor === null,
+    ]);
+  // Whether the view still takes the owner wait without giving anything up.
+  const waitFits = ({ source, floor }: ReturnType<typeof fit>) => {
+    const next = fitLeadView({ ...source, checkpoint: { ...source.checkpoint, ownerWait } });
+    return (
+      firm(next) === firm(floor) &&
+      next.budget.limitBytes <= floor.budget.limitBytes &&
+      next.budget.bytes + 48 <= 8192
+    );
+  };
+  const waitFitted = waitFits(best);
+  for (const rows of [3, 1, 0]) {
+    const page = fit({ ...best.source, ...previewHeldWork({ unknownHolders }, rows) });
+    if (
+      firm(page.floor) === firm(best.floor) &&
+      page.floor.budget.bytes + 48 <= 8192 &&
+      (!waitFitted || waitFits(page))
+    )
+      return { ...page, unknownHolders };
+  }
+  return { ...best, unknownHolders };
+}
+
+/**
+ * Add the holders of unknown liveness to a fitted view that had no place for them
+ * (T15912): rows if they fit, else the count and the command that lists them. Nothing
+ * already shown gives way except a worker count of zero. The count is never dropped,
+ * so like the count of jobs it may pass the ceiling, by its own few bytes.
+ */
+async function countUnknownHolders(
+  view: ResumeLeadView,
+  unknownHolders: ResumeUnknownHolders | undefined,
+  spareWorkers: boolean,
+): Promise<ResumeLeadView> {
+  if (!unknownHolders || view.unknownHolders) return view;
+  const { previewHeldWork } = await import('./orphan-recovery.js');
+  const { budget, ...body } = view;
+  const { workers, ...rest } = body;
+  const { count, leadDecides } = unknownHolders;
+  const short = { count, holders: [], read: 'cleo briefing' };
+  const pages = [
+    ...[3, 1, 0].map((rows) => ({ ...body, ...previewHeldWork({ unknownHolders }, rows) })),
+    ...(leadDecides ? [{ ...body, unknownHolders: { ...short, leadDecides } }] : []),
+    { ...body, unknownHolders: short },
+  ];
+  const last =
+    spareWorkers && workers?.recorded === 0
+      ? { ...rest, unknownHolders: short }
+      : { ...body, unknownHolders: short };
+  const size = (page: object) => Buffer.byteLength(JSON.stringify(page));
+  const page = pages.find((next) => size(next) + 48 <= 8192) ?? last;
+  const bytes = size(page);
+  const limitBytes =
+    bytes + 48 <= budget.limitBytes ? budget.limitBytes : Math.max(8192, bytes + 48);
+  return { ...page, budget: { bytes, limitBytes } };
+}
+
+/** The other session that leads now, as `agent@host`. A lapsed or unproven seat decides nothing. */
+export function liveLeadName(
+  incumbent: { state: string; head?: { agent: string; host: string } | null },
+  another: boolean,
+): string | undefined {
+  return incumbent.state === 'live' && another && incumbent.head
+    ? `${incumbent.head.agent}@${incumbent.head.host}`
+    : undefined;
+}
+
+/**
  * Shape a lead board into the handoff-first view (T15646). Uses the board's own
  * checks and the sources it read, so the two surfaces never disagree. What the board
  * itself had to leave out is taken from those sources, never lost.
@@ -2928,7 +3043,7 @@ async function leadResumeView(
   const context = contextOnly
     ? saved.savedNextAction
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
-  const source: Parameters<typeof fitLeadView>[0] = {
+  const uncut: LeadViewSource = {
     ...(notice && { notice }),
     ...(board.duplicateSessions && {
       duplicateSessions: board.duplicateSessions,
@@ -3073,7 +3188,13 @@ async function leadResumeView(
     }
     return fallback ?? view;
   };
-  const floor = fitLeadView(source);
+  const { source, floor, unknownHolders } = await fitHeldWork(
+    projectRoot,
+    uncut,
+    liveLeadName(incumbent, !!notice),
+    read.wait,
+    fitLeadView,
+  );
   // The no-wait view decides which holds, directives, and tasks are shown.
   // Recount the exact UTF-8 bytes including any cursor change. Do not spend
   // the job count exception (above 8 KiB) on optional metadata.
@@ -3118,13 +3239,17 @@ async function leadResumeView(
       view.blockers.every((row, i) => alternate.blockers[i] === row) &&
       view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
     )
-      return explain(alternate);
+      return countUnknownHolders(explain(alternate), unknownHolders, !read.governed);
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return explain({
-    ...fitted,
-    budget: { bytes, limitBytes: budget.limitBytes },
-  });
+  return countUnknownHolders(
+    explain({
+      ...fitted,
+      budget: { bytes, limitBytes: budget.limitBytes },
+    }),
+    unknownHolders,
+    !read.governed,
+  );
 }
 
 function finishLeadView(
@@ -3199,7 +3324,8 @@ export async function computeLeadContinuity(
         held: false,
         waitSeat: null,
       };
-  // A live incumbent elsewhere or a lost lead mailbox makes this read-only.
+  // A live incumbent elsewhere or a lost lead mailbox makes this read-only. The seat selects
+  // the view, never whether there is one: that lead decides who adopts crashed work.
   const { incumbent } = seat;
   const notice =
     'head' in incumbent && incumbent.state === 'live' && !seat.held
@@ -3225,7 +3351,7 @@ export async function computeLeadContinuity(
   const { budget, ...base } = view;
   let expanded = {
     ...base,
-    ...(read.governed && { workers: { ...view.workers, governed: read.governed } }),
+    ...(read.governed && view.workers && { workers: { ...view.workers, governed: read.governed } }),
     ...(read.reviewChildTasks && { reviewChildTasks: read.reviewChildTasks }),
   };
   let bytes = Buffer.byteLength(JSON.stringify(expanded));
@@ -3507,6 +3633,26 @@ function checkpointEvidence(
   return { ...result, age };
 }
 
+/**
+ * Whether any session could have left work behind: a claim is held, or
+ * one was closed as an orphan. When neither exists, recovery is never loaded (T15912).
+ */
+function mayHoldWork(db: DatabaseSync): boolean {
+  try {
+    const row = db
+      .prepare(
+        `SELECT EXISTS (SELECT 1 FROM tasks_tasks WHERE claimed_by_session IS NOT NULL)
+         OR EXISTS (SELECT 1 FROM tasks_sessions
+           WHERE status = 'ended' AND handoff_json GLOB '*"[oO][rR][pP][hH][aA][nN]":{*') AS found`,
+      )
+      .get();
+    return row?.['found'] !== 0;
+  } catch {
+    // The full check reports the failure as an unknown count, never as none.
+    return true;
+  }
+}
+
 async function summarize(
   projectRoot: string,
   db: DatabaseSync,
@@ -3536,7 +3682,11 @@ async function summarize(
   const found: AnchorEvidence = {};
   const anchors = await readProjectAnchors(projectRoot, db, now, undefined, found);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found);
+  const held = mayHoldWork(db)
+    ? await (await import('./orphan-recovery.js')).readHeldWork(projectRoot)
+    : {};
   const summary: ResumeSummary = {
+    ...held,
     projectAnchors: {
       ...anchors,
       ...(directives && { directives }),
@@ -3597,7 +3747,28 @@ export async function computeResumeSummary(
       : undefined;
   summary.leadCheckpoint = checkpointEvidence(bindings, live, summary, true).age;
   if (jobs.registeredJobs) summary.registeredJobs = jobs.registeredJobs;
+  if (summary.crashedSessions || summary.unknownHolders) await nameLiveLead(projectRoot, summary);
   return summary;
+}
+
+/** Put the live lead's line on each group. */
+function markLiveLead(held: HeldWork, line: string): void {
+  if (held.crashedSessions) held.crashedSessions.leadDecides = line;
+  if (held.unknownHolders) held.unknownHolders.leadDecides = line;
+}
+
+/** Say that another live session leads, read by the same rule as the lead view (T15912). */
+async function nameLiveLead(projectRoot: string, held: HeldWork): Promise<void> {
+  const [{ observeLeadSeat }, { leadDecidesLine }] = await Promise.all([
+    import('./resume-lead.js'),
+    import('./orphan-recovery.js'),
+  ]);
+  const { incumbent, held: mine } = await observeLeadSeat(
+    projectRoot,
+    readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
+  );
+  const lead = liveLeadName(incumbent, !mine);
+  if (lead) markLiveLead(held, leadDecidesLine(lead));
 }
 
 async function readRegisteredJobs(projectRoot: string, warnings: string[], harnessBudget?: number) {
@@ -5000,6 +5171,11 @@ async function readResumeBoardSnapshot(
       rollupEpics(db, accessor, now, project),
     ]);
   const { summary, bindings } = local;
+  if (summary.crashedSessions || summary.unknownHolders) {
+    if (options.mbx !== false) await nameLiveLead(projectRoot, summary);
+    const { previewHeldWork } = await import('./orphan-recovery.js');
+    Object.assign(summary, previewHeldWork(summary, 5));
+  }
   const workstreams = selectHandoffWorkstreams(
     projectHandoff.workstreams,
     RESUME_SECTION_LIMIT,
