@@ -14,6 +14,10 @@ import {
   bindCallingTerminalKinds,
   isSessionProvenGone,
   resolveBoundSession,
+  SESSION_LIVE_TTL_MS,
+  sessionLastSeenMs,
+  sessionsHeldByBindings,
+  touchSessionActivity,
 } from '../store/session-store.js';
 import { getDb, getDbPath } from '../store/sqlite.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
@@ -23,7 +27,8 @@ import { bindingProcess, isBindingProcessLive, resolveTerminalKeys } from './ter
 
 /**
  * Inspect narrow identity columns only. An inactive target (explicit resume or a
- * stale env id) always comes after incumbents. Activity and retries never vote.
+ * stale env id) always comes after incumbents. Heartbeats affect eligibility,
+ * never the order of eligible holders.
  */
 async function conflicts(root: string, target?: string) {
   const db = await getDb(root);
@@ -31,6 +36,9 @@ async function conflicts(root: string, target?: string) {
   const rows = db
     .select({
       id: sessions.id,
+      status: sessions.status,
+      startedAt: sessions.startedAt,
+      lastActivity: sessions.lastActivity,
       handle: sessions.agentHandle,
       identifier: sessions.agentIdentifier,
       agent: sessions.agent,
@@ -51,7 +59,10 @@ async function conflicts(root: string, target?: string) {
       ? (await import('./lead-checkpoint.js')).parseCheckpoint(stored)
       : null;
   const roles = new Map<string, Set<string>>();
+  const cutoff = Date.now() - SESSION_LIVE_TTL_MS;
+  const expired = new Set<string>();
   for (const row of rows) {
+    if (row.status === 'active' && sessionLastSeenMs(row) < cutoff) expired.add(row.id);
     const keys = roles.get(row.id) ?? new Set<string>();
     for (const name of [row.handle, row.identifier, row.agent, row.owner]) {
       if (name?.trim()) keys.add(`agent:${name.trim()}`);
@@ -80,7 +91,10 @@ async function conflicts(root: string, target?: string) {
     // The checkpoint wins while active. A dead session being resumed never displaces a live one.
     const live: string[] = [];
     for (const id of ids) {
-      if (await isSessionProvenGone(id, root)) continue;
+      // Expiry releases only the role. A live process still holds it even while idle.
+      if (expired.has(id)) {
+        if ((await sessionsHeldByBindings([id], root)).get(id) !== 'live-harness') continue;
+      } else if (await isSessionProvenGone(id, root)) continue;
       if (id === seat?.sessionId) live.unshift(id);
       else live.push(id);
     }
@@ -163,13 +177,14 @@ export function resumeAsHolder(
     accessor.transaction(async () => {
       await assertSessionHolder(root, sessionId);
       await activate?.();
+      await touchSessionActivity(sessionId, root, Date.now(), 'resume');
       return bindCallingTerminalKinds(sessionId, root);
     }),
   );
 }
 
 /**
- * List local active copies, excluding sessions proven gone.
+ * List local active copies, excluding dead processes and expired unbound holders.
  * @remarks The default report reserves space for other evidence on the lead board.
  * @param root - Project directory.
  * @param all - Include every copy for the detailed worker inventory.
@@ -209,6 +224,7 @@ export async function duplicateSessions(
  * @remarks A missing project or unbound caller has no local role to check.
  * @param root - Project directory, defaulting to the caller's project.
  * @param sessionId - Resolved session ID, or omit to resolve without rebinding.
+ * @param releasingSelf - Permit ending or suspending this session, unless another harness owns it.
  * @throws CleoError naming the holder when another conversation owns the seat.
  * @example
  * ```typescript
@@ -218,13 +234,16 @@ export async function duplicateSessions(
 export async function assertSessionHolder(
   root = getProjectRoot(),
   sessionId?: string,
+  releasingSelf = false,
 ): Promise<void> {
   if (!existsSync(getDbPath(root))) return;
   const id =
     sessionId ??
     (await resolveBoundSession(root, undefined, { readOnly: true, skipRestart: true }))?.session.id;
   if (!id) return;
-  const conflict = (await conflicts(root, id)).find((row) => row.duplicate === id);
+  const conflict = (await conflicts(root, id)).find(
+    (row) => row.duplicate === id && (!releasingSelf || row.holder === id),
+  );
   if (!conflict) return;
   const { role, holder, holderBinding } = conflict;
   // @sync-invariant none:local-only duplicate resumed callers cannot act under a held identity
@@ -233,7 +252,9 @@ export async function assertSessionHolder(
     `Session ${id} is a duplicate. ${holder}${holderBinding ? ` (${holderBinding})` : ''} holds ${role}. Stop this copy.`,
     {
       details: { field: 'sessionId', ...conflict },
-      fix: 'Inspect cleo session board --lead. Stop the duplicate conversation and continue only in the holder.',
+      fix: holderBinding
+        ? 'Inspect cleo session board --lead. Stop this conversation without ending the shared session.'
+        : `Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat, or end the stale holder from another session with cleo session end --session ${holder}.`,
     },
   );
 }

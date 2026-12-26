@@ -87,7 +87,14 @@ export function createSessionResolver(
       if (req.gateway === 'mutate' && req.sessionId) {
         const { assertSessionHolder } = await import('@cleocode/core/sessions/role-guard.js');
         try {
-          await assertSessionHolder(undefined, req.sessionId);
+          const target = req.params?.sessionId;
+          const releasingSelf =
+            req.domain === 'session' &&
+            ((req.operation === 'end' &&
+              req.params?.stale === undefined &&
+              (target === undefined || target === req.sessionId)) ||
+              (req.operation === 'suspend' && target === req.sessionId));
+          await assertSessionHolder(undefined, req.sessionId, releasingSelf);
         } catch (error) {
           if (error instanceof CleoError) return ambiguousSession(req, error);
           throw error;

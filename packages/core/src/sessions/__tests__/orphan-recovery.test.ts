@@ -196,6 +196,33 @@ describe('crash-safe sessions (T14996)', () => {
     expect((await env.accessor.loadSingleTask('T002'))?.claim).toBeUndefined();
   });
 
+  it('T15875: a fresh heartbeat protects an unbound holder until expiry, then resume renews the winner', async () => {
+    const other = 'ses_20261216100001_crash2';
+    const expired = now - sessionStore.SESSION_LIVE_TTL_MS - MINUTE;
+    const incumbent = { ...session(CRASHED, expired), agentHandle: 'secretary' };
+    await env.accessor.upsertSingleSession({
+      ...incumbent,
+      lastActivity: new Date(now).toISOString(),
+    });
+    await env.accessor.upsertSingleSession({
+      ...session(other, expired),
+      agentHandle: 'secretary',
+    });
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    const refused = await sessionResume(env.tempDir, other);
+    expect(refused.error?.message).toContain(CRASHED);
+    expect(refused.error?.fix).toContain(`cleo session resume ${other}`);
+
+    await env.accessor.upsertSingleSession(incumbent);
+    expect((await sessionResume(env.tempDir, other)).success).toBe(true);
+    const winner = await getSession(other, env.tempDir);
+    expect(Date.parse(winner?.lastActivity ?? '')).toBeGreaterThanOrEqual(now);
+    expect((await taskClaim(env.tempDir, { taskId: 'T001' })).success).toBe(true);
+    vi.stubEnv('CLEO_SESSION_ID', CRASHED);
+    expect((await sessionResume(env.tempDir, CRASHED)).error?.message).toContain(other);
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+  });
+
   it('T15875: a pre-existing copy stays visible but cannot claim, send, review or execute a merge', async () => {
     const other = 'ses_20261216100001_crash2';
     await env.accessor.upsertSingleSession({
@@ -1288,6 +1315,20 @@ describe('crash-safe sessions (T14996)', () => {
         .from(auditLog)
         .where(eq(auditLog.action, 'session_crash_resumed'))
         .all();
+
+    it('T15875: heartbeat expiry never displaces a live harness', async () => {
+      const agentHandle = 'secretary';
+      await env.accessor.upsertSingleSession({
+        ...session(RESUMED, now - sessionStore.SESSION_LIVE_TTL_MS - MINUTE),
+        agentHandle,
+      });
+      await bindTerminalToSession(RESUMED, env.tempDir, [
+        provider,
+        harness('claude', process.pid, liveStart()),
+      ]);
+      await env.accessor.upsertSingleSession({ ...session(CRASHED, now), agentHandle });
+      expect((await sessionResume(env.tempDir, CRASHED)).error?.message).toContain(RESUMED);
+    });
 
     it('T15875: two provider conversations cannot adopt a role when no process identity is available', async () => {
       await env.accessor.upsertSingleSession({ ...session(RESUMED, now), agentHandle: 'helpdesk' });
