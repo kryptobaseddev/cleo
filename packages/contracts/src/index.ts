@@ -2647,6 +2647,7 @@ export type {
   ResumeBudgetFit,
   ResumeClaim,
   ResumeCoverage,
+  ResumeCrashedSessions,
   ResumeDirectives,
   ResumeEpicRollup,
   ResumeEvidence,

@@ -7,10 +7,12 @@
  * last evidence, branch or PR head, blocking dependency and waiting-on flag;
  * whole-store counts and epic rollups; the merge queue with heads, review and
  * CI state; owner questions; background jobs to restart; agents to respawn;
- * and the `cleo orchestrate spawn` commands that continue the work. Before it
- * reads, it closes orphaned sessions with a derived continuation, continues
- * the caller's crashed session (same harness and worktree) and releases
- * claims of agents offline past the threshold (T14996).
+ * and the `cleo orchestrate spawn` commands that continue the work. With
+ * `--board` or a page option it first closes orphaned sessions with a derived
+ * continuation, continues the caller's crashed session (same harness and
+ * worktree) and releases claims of agents offline past the threshold (T14996).
+ * Bare `cleo resume` only reads: it names crashed sessions, their unfinished
+ * tasks and the command that adopts them (T15912).
  *
  * Thin glue over `@cleocode/core/sessions/resume-board.js`.
  *
@@ -184,7 +186,6 @@ export const resumeCommand = defineCommand({
       const view = await computeLeadContinuity(getProjectRoot(), {
         prs: !negatedFlag(args, 'prs'),
         mbx: !negatedFlag(args, 'mbx'),
-        reconcile: true,
       });
       if (view) {
         cliOutput(view, { command: 'resume', operation: RESUME_BOARD_OPERATION });
@@ -205,7 +206,8 @@ export const resumeCommand = defineCommand({
       ...(skipGitPage ? { gitPage: false } : {}),
       prs: !negatedFlag(args, 'prs'),
       mbx: !negatedFlag(args, 'mbx'),
-      reconcile: true,
+      // T15912: bare `cleo resume` only reads. It names crashed sessions and how to adopt them.
+      reconcile: wantsBoard,
     }).catch((error: unknown) => {
       if (!(error instanceof ResumeCursorStaleError)) throw error;
       cliError(error.message, 6, { name: error.code, fix: error.restartFix(!!args.compact) });

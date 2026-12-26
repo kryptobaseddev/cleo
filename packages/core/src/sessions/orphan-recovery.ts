@@ -28,6 +28,7 @@
 import type {
   ImplicitSessionStart,
   OrphanCloseReason,
+  ResumeCrashedSessions,
   ResumeFailedClose,
   ResumeKeptSession,
   ResumeOrphanSession,
@@ -815,7 +816,10 @@ function orphanTailClaims(tail: Uint8Array): string[] | undefined {
 }
 
 /** Recently closed orphans never adopted whose claimed tasks are still adoptable, newest first. */
-async function orphanRecords(projectRoot: string): Promise<OrphanRecord[]> {
+async function orphanRecords(
+  projectRoot: string,
+  limit = ORPHAN_LIST_LIMIT,
+): Promise<OrphanRecord[]> {
   const { and, desc, eq, inArray, isNull, lte, sql } = await import('drizzle-orm');
   const { getDb } = await import('../store/sqlite.js');
   const { sessions } = await import('../store/tasks-schema.js');
@@ -901,7 +905,7 @@ async function orphanRecords(projectRoot: string): Promise<OrphanRecord[]> {
             adopt: adoptCommand(row.id),
           },
         });
-        if (out.length >= ORPHAN_LIST_LIMIT) return out;
+        if (out.length >= limit) return out;
       }
     }
     // The extra row is the inclusive start of the next page. A row-value
@@ -930,6 +934,79 @@ async function orphanRecords(projectRoot: string): Promise<OrphanRecord[]> {
  */
 export async function listOrphanSessions(projectRoot: string): Promise<ResumeOrphanSession[]> {
   return (await orphanRecords(projectRoot)).map((r) => r.view);
+}
+
+/** Most tasks a preview names per crashed session. */
+const CRASHED_TASKS_SHOWN = 20;
+
+/**
+ * Every session proven gone that left unfinished tasks (T15912), newest first:
+ * those still open, which `cleo claim adopt` closes itself, then those CLEO
+ * closed and nobody adopted. The caller's own session, a live one and one of
+ * unknown liveness are never included. Read-only: nothing is closed, claimed
+ * or adopted.
+ *
+ * @param projectRoot - Project root.
+ * @param probes - Clock and liveness probes (tests).
+ * @returns The sessions, undefined when there are none, or a null count when the check failed.
+ * @task T15912
+ */
+export async function readCrashedSessions(
+  projectRoot: string,
+  probes: Pick<OrphanProbeOptions, 'now' | 'isHarnessLive' | 'isAlive'> = {},
+): Promise<ResumeCrashedSessions | undefined> {
+  const read = 'cleo briefing inject --section resume --full';
+  try {
+    const bound = await resolveBoundSession(projectRoot, undefined, {
+      readOnly: true,
+      skipRestart: true,
+    });
+    // `explicit` skips the grace window, as the adopt command offered here does.
+    const { candidates } = await findOrphanedSessions(
+      projectRoot,
+      { ...probes, callerSessionId: bound?.session.id, explicit: true },
+      null,
+    );
+    const open = candidates
+      .map(({ session }) => session)
+      .sort((a, b) => sessionLastSeenMs(b) - sessionLastSeenMs(a));
+    const tasks = new Map<string, string[]>(open.map(({ id }) => [id, []]));
+    if (open.length > 0) {
+      for (const { holder, id } of await heldBySessions(projectRoot, [...tasks.keys()]))
+        if (holder) tasks.get(holder)?.push(id);
+    }
+    for (const { view } of await orphanRecords(projectRoot, Number.POSITIVE_INFINITY))
+      tasks.set(view.sessionId, view.claims);
+    const sessions = [...tasks].flatMap(([sessionId, ids]) =>
+      ids.length ? [{ sessionId, tasks: ids, adopt: adoptCommand(sessionId) }] : [],
+    );
+    return sessions.length ? { count: sessions.length, sessions, read } : undefined;
+  } catch {
+    return { count: null, sessions: [], read };
+  }
+}
+
+/**
+ * Cut crashed sessions to `rows`. The count and the command that prints the
+ * rest always stay (T15912).
+ *
+ * @param all - What {@link readCrashedSessions} returned.
+ * @param rows - Sessions to keep.
+ * @returns The preview.
+ * @task T15912
+ */
+export function previewCrashedSessions(
+  all: ResumeCrashedSessions,
+  rows: number,
+): ResumeCrashedSessions {
+  return {
+    ...all,
+    sessions: all.sessions.slice(0, rows).map(({ tasks, ...session }) => ({
+      ...session,
+      tasks: tasks.slice(0, CRASHED_TASKS_SHOWN),
+      ...(tasks.length > CRASHED_TASKS_SHOWN && { moreTasks: tasks.length - CRASHED_TASKS_SHOWN }),
+    })),
+  };
 }
 
 /** Result of {@link adoptOrphanClaims}. */

@@ -587,6 +587,28 @@ export interface ResumeOrphanSession {
 }
 
 /**
+ * Sessions proven gone that still have unfinished tasks to adopt (T15912),
+ * whether or not CLEO closed them yet. A live session, or one nothing proves
+ * gone, is never listed. Reading this adopts, ends and claims nothing.
+ */
+export interface ResumeCrashedSessions {
+  /** All of them, however many `sessions` shows. Null when the check failed. */
+  count: number | null;
+  /** Newest first, cut to what the surface has room for. */
+  sessions: {
+    sessionId: string;
+    /** Unfinished tasks it left. */
+    tasks: string[];
+    /** Tasks beyond the ones shown. */
+    moreTasks?: number;
+    /** The command that claims them for the caller. Absent while another live session leads. */
+    adopt?: string;
+  }[];
+  /** The read-only command that prints every session and task. */
+  read: string;
+}
+
+/**
  * A session CLEO left open although it looks orphaned (T14996): nothing
  * proves it gone (a binding such as a Claude Code or Codex session id records
  * no process), so it is never closed automatically, as `session end --stale`
@@ -950,6 +972,8 @@ export interface ResumeLeadView extends DuplicateSessionReport {
    * read-only. Every command in the view is then a read.
    */
   notice?: string;
+  /** Crashed sessions whose unfinished tasks wait to be adopted, whoever leads (T15912). */
+  crashedSessions?: ResumeCrashedSessions;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
@@ -1403,6 +1427,8 @@ export interface ResumeSummary {
   leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */
   registeredJobs?: SessionRegisteredJobs;
+  /** Crashed sessions whose unfinished tasks wait to be adopted, when any (T15912). */
+  crashedSessions?: ResumeCrashedSessions;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
   projectAnchors: ResumeProjectAnchors;
   /** Every task by lease-derived status (archived included), uncapped. */

@@ -310,6 +310,7 @@ function build(
       duplicateSessions: source.duplicateSessions,
       moreDuplicates: source.moreDuplicates,
     }),
+    ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
     ...(kept.action && { savedNextAction: kept.action }),
     ...(source.historicalContext && {
       historicalContext: {
@@ -555,6 +556,37 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
   }
   addHolds(true);
   return withJobs(kept, limit);
+}
+
+/**
+ * {@link fitLeadView} with as many crashed sessions as fit (T15912). They displace
+ * notes, tasks and PR heads, which stay counted, but never the action, a hold or a
+ * blocker. Their count and the command that lists them are always kept.
+ *
+ * @param source - The uncut view.
+ * @param previews - The crashed sessions from most rows to none.
+ * @returns The source to refit from and its view.
+ */
+export function fitCrashedSessions(
+  source: LeadViewSource,
+  previews: readonly NonNullable<ResumeLeadView['crashedSessions']>[],
+): { source: LeadViewSource; view: ResumeLeadView } {
+  const fit = (crashedSessions: ResumeLeadView['crashedSessions']) => {
+    const next = { ...source, ...(crashedSessions && { crashedSessions }) };
+    return { source: next, view: fitLeadView(next) };
+  };
+  const bare = fit(previews.at(-1));
+  for (const preview of previews.slice(0, -1)) {
+    const page = fit(preview);
+    if (
+      page.view.savedNextAction === bare.view.savedNextAction &&
+      page.view.holds.length === bare.view.holds.length &&
+      page.view.blockers.length === bare.view.blockers.length &&
+      page.view.budget.bytes + 48 <= RESUME_LEAD_MAX_BYTES
+    )
+      return page;
+  }
+  return bare;
 }
 
 /**

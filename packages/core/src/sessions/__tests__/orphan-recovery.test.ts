@@ -1115,7 +1115,7 @@ describe('crash-safe sessions (T14996)', () => {
     // Sections excluded from the equality, each asserted on its own below:
     // - generatedAt and the end/close stamps: wall clock of two separate runs;
     // - recovery: only the crash path has something to recover (the close it did);
-    // - orphans: only a crash leaves claims to adopt (a clean end gave them up);
+    // - orphans and summary.crashedSessions: only a crash leaves claims to adopt (a clean end gave them up);
     // - continuity[].continuation, its PR label and projectHandoff: a clean end with no note
     //   records none; a crash derives one (AC2), so the crash board holds MORE.
     // - anchor source identity: each fixture's actual identity is checked above.
@@ -1139,6 +1139,7 @@ describe('crash-safe sessions (T14996)', () => {
           ),
           summary: {
             ...board.summary,
+            crashedSessions: undefined,
             projectAnchors: {
               ...board.summary.projectAnchors,
               projectRoot: '<fixture-root>',

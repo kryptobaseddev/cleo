@@ -889,6 +889,8 @@ function reserveResume(
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
   // Keep holds, counts and the registry lookup together, including in the minimal fallback.
   if (isRecord(summary['registeredJobs'])) paths.push(prefix + '/registeredJobs');
+  // T15912: crashed work never disappears with a cut section.
+  if (isRecord(summary['crashedSessions'])) paths.push(prefix + '/crashedSessions');
   // Leave room for the cut marker and native section commands.
   const allowance = cap - 1024;
   if (jsonBytes(summary) <= allowance) return { paths };
@@ -1326,6 +1328,9 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       jobs['preview'] = [];
       jobs['truncated'] = true;
     }
+    // The count and the command that lists the rest stay.
+    const crashed = summary['crashedSessions'];
+    if (isRecord(crashed) && jsonBytes(minimal) > capBytes) crashed['sessions'] = [];
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }
   return { data: result, capped: true, originalBytes, bytes: jsonBytes(result) };

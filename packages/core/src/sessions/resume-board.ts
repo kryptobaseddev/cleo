@@ -2654,7 +2654,7 @@ async function leadResumeView(
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
   const [
-    { fitLeadView, noteOmission, compactNoteRead },
+    { fitLeadView, fitCrashedSessions, noteOmission, compactNoteRead },
     { isoOf, noteIntent },
     { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix, ambiguousDirection },
   ] = await Promise.all([
@@ -2814,7 +2814,7 @@ async function leadResumeView(
   const context = contextOnly
     ? saved.savedNextAction
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
-  const source: Parameters<typeof fitLeadView>[0] = {
+  const uncut: Parameters<typeof fitLeadView>[0] = {
     ...(notice && { notice }),
     ...(board.duplicateSessions && {
       duplicateSessions: board.duplicateSessions,
@@ -2958,7 +2958,10 @@ async function leadResumeView(
     }
     return fallback ?? view;
   };
-  const floor = fitLeadView(source);
+  const { source, view: floor } = fitCrashedSessions(
+    uncut,
+    await crashedPreviews(projectRoot, !!notice && incumbent.state === 'live'),
+  );
   // The no-wait view decides which holds, directives, and tasks are shown.
   // Recount the exact UTF-8 bytes including any cursor change. Do not spend
   // the job count exception (above 8 KiB) on optional metadata.
@@ -3010,6 +3013,18 @@ async function leadResumeView(
     ...fitted,
     budget: { bytes, limitBytes: budget.limitBytes },
   });
+}
+
+/** Crashed sessions for the lead view, from most rows to the count alone (T15912). */
+async function crashedPreviews(projectRoot: string, readOnly: boolean) {
+  const { readCrashedSessions, previewCrashedSessions } = await import('./orphan-recovery.js');
+  const found = await readCrashedSessions(projectRoot);
+  if (!found) return [];
+  // While another live session leads, the view names no command that writes.
+  const all = readOnly
+    ? { ...found, sessions: found.sessions.map(({ adopt: _, ...session }) => session) }
+    : found;
+  return [5, 3, 1, 0].map((rows) => previewCrashedSessions(all, rows));
 }
 
 function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
@@ -3394,7 +3409,10 @@ async function summarize(
   const found: AnchorEvidence = {};
   const anchors = await readProjectAnchors(projectRoot, db, now, undefined, found);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found);
+  const { readCrashedSessions } = await import('./orphan-recovery.js');
+  const crashedSessions = await readCrashedSessions(projectRoot);
   const summary: ResumeSummary = {
+    ...(crashedSessions && { crashedSessions }),
     projectAnchors: {
       ...anchors,
       ...(directives && { directives }),
@@ -4858,6 +4876,10 @@ async function readResumeBoardSnapshot(
       rollupEpics(db, accessor, now, project),
     ]);
   const { summary, bindings } = local;
+  if (summary.crashedSessions) {
+    const { previewCrashedSessions } = await import('./orphan-recovery.js');
+    summary.crashedSessions = previewCrashedSessions(summary.crashedSessions, 5);
+  }
   const workstreams = selectHandoffWorkstreams(
     projectHandoff.workstreams,
     RESUME_SECTION_LIMIT,

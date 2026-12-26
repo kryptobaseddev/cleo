@@ -75,11 +75,8 @@ describe('session.board is a read-only project query (T15277)', () => {
       view,
       expect.objectContaining({ operation: 'resume.board' }),
     );
-    expect(leadResume).toHaveBeenLastCalledWith('/local-project', {
-      prs: false,
-      mbx: true,
-      reconcile: true,
-    });
+    // T15912: the bare read adopts, ends and claims nothing.
+    expect(leadResume).toHaveBeenLastCalledWith('/local-project', { prs: false, mbx: true });
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {
       await runCommand(sessionCommand, { rawArgs: ['board', '--resume', '--no-prs'] });
