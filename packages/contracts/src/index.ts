@@ -902,6 +902,18 @@ export type {
   GoalStartRole,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
+// === Durable external goal waits (T15869) ===
+export type {
+  GoalCiWait,
+  GoalExternalWait,
+  GoalExternalWaitKind,
+  GoalIssueWait,
+  GoalPrWait,
+  GoalTaskWait,
+  GoalTimerWait,
+  GoalWaitBase,
+  GoalWaitContractVersion,
+} from './goal-wait.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
 export type {
   AmbiguousProvenance,
