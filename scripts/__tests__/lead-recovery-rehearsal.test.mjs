@@ -23,6 +23,7 @@ import {
   rehearseLeadRecovery,
   scoreDenseBoard,
   scoreLeadRecovery,
+  scoreMovedHead,
   scoreOpenWork,
 } from '../lead-recovery-rehearsal.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
@@ -360,7 +361,7 @@ it('names each miss, an unnoticed control and a scenario that could not finish',
       { mode: 'dense', checks: {}, error: 'update 6 E_VALIDATION' },
     ]),
   ).toEqual([
-    'RED   restart: strangerRead',
+    'RED   restart: strangerRead (needs T15876, PR #3628)',
     'RED   control:stale-job: registeredJob did not go red',
     'RED   dense: update 6 E_VALIDATION',
   ]);
@@ -436,6 +437,29 @@ it('scores a dense board through the reads it names, never by a refresh hint', (
     sizeNotEvidence: false,
     authority: true,
   });
+});
+
+it('requires a moved PR to be marked and never shown as open at the saved head', () => {
+  const dense = { ...key, blockers: ['Waiting 1', 'Waiting 2'] };
+  const moved = { number: 3335, saved: 'b'.repeat(40), current: 'f'.repeat(40) };
+  const row = { number: 3335, oldSha: moved.saved, newSha: moved.current };
+  const resume = {
+    savedNextAction: key.action,
+    blockers: ['Waiting 1'],
+    holds: [{ text: key.stop }, { text: key.sessionStop }, { text: key.directive }],
+    checkpoint: { pr: { number: 3335, head: moved.saved, state: 'head-moved' } },
+    prs: { headChanges: { rows: [row] } },
+  };
+  // The second blocker is in a section the view left out and named a read for.
+  const view = [resume, ['Waiting 2']];
+  const board = [{ prCheck: { headsOmitted: true } }, { headChanges: { rows: [row] } }];
+  const score = (reads = view) => scoreMovedHead(dense, moved, reads, board);
+  expect(Object.values(score()).every(Boolean)).toBe(true);
+  expect(score([resume])).toMatchObject({ movedAction: true, movedHolds: false });
+  resume.checkpoint.pr.state = 'verified-open';
+  expect(score()).toMatchObject({ movedMarked: true, openNotAtSaved: false });
+  row.newSha = moved.saved;
+  expect(score()).toMatchObject({ movedMarked: false, movedMarkedOnBoard: false });
 });
 
 it('does not substitute the task STOP, another session, or stale worker details', () => {

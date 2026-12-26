@@ -225,7 +225,7 @@ function services(project, id, head, other = siblingHead, more = []) {
   fake('cleo', `exec '${process.execPath}' '${join(repo, 'packages/cleo/bin/cleo.js')}' "$@"`);
 }
 
-async function seed(owned, env, id, moreRoots = []) {
+async function seed(owned, env, id, moreRoots = [], otherWork = []) {
   const project = env.CLEO_ROOT;
   const manifest = { schemaVersion: 1, id, name: 'Lead rehearsal' };
   const save = () => writeFileSync(join(env.CLEO_DIR, 'project.json'), JSON.stringify(manifest));
@@ -272,6 +272,8 @@ async function seed(owned, env, id, moreRoots = []) {
   // Neither is a root: the board shows them only if CLEO tracks the work itself.
   const choice = await add('Owner choice', source);
   const spare = await add('Later writes', source);
+  const others = [];
+  for (const name of otherWork) others.push(await add(name, source));
   const commands = await run(
     ['ops', '--tree', '--command', 'session', '--detail', 'names'],
     writer,
@@ -288,6 +290,7 @@ async function seed(owned, env, id, moreRoots = []) {
     writer,
     roots,
     spare,
+    others,
     question: {
       taskId: choice,
       question: 'Which build ships for ' + id + '?',
@@ -965,6 +968,7 @@ async function recoveryLane(root, mode) {
     changed.resume =
       resumed.data.summary?.projectAnchors?.continuation?.latestNote?.lead?.cli ===
       'cleo session board --lead';
+    if (mode === 'crash') await age(reader, key.writer);
     await attempt(
       reader,
       mode === 'clean' ? ['start', key.roots[3]] : ['claim', 'adopt', key.writer],
@@ -999,6 +1003,12 @@ async function recoveryLane(root, mode) {
   });
 }
 
+/** Put a session's start and last activity ten minutes back, past CLEO's crash grace. */
+async function age(env, session) {
+  const proc = await runChild(env, [script, '--fixture-age', session]);
+  if (proc.status !== 0) throw Error('Could not age a rehearsal session');
+}
+
 /** Who a write was recorded as: its session id, or null when the write was refused. */
 async function writeAs(env, key, text, sessionId) {
   const { reply } = await attempt(env, ['update', key.spare, '--note', text], sessionId);
@@ -1009,8 +1019,8 @@ async function writeAs(env, key, text, sessionId) {
 }
 
 /** The session holding the lease on the assigned work, or null. */
-async function holder(env, key) {
-  const { data } = await invoke(env, ['claim', 'show', key.roots[3]]);
+async function holder(env, key, task = key.roots[3]) {
+  const { data } = await invoke(env, ['claim', 'show', task]);
   return data.live ? data.claim.sessionId : null;
 }
 
@@ -1092,6 +1102,7 @@ async function newcomerLane(root) {
         (await holder(early, key)) === key.writer,
     };
     await crash(writer[HOST].host);
+    await age(early, key.writer);
     const fresh = agent('newcomer');
     const names = ({ stdout }) =>
       stdout.includes(key.roots[3]) && stdout.includes('cleo ' + adopt.join(' '));
@@ -1125,6 +1136,72 @@ async function newcomerLane(root) {
     const { taskStatus: _, ...kept } = scoreFacts(key, await recover(fresh), 'crash');
     checks.factsAfterAdopt = allTrue(kept);
     return [{ mode: 'newcomer', checks }];
+  });
+}
+
+/**
+ * A fresh agent among crashed workers: one stopped seconds ago, two stopped long
+ * enough ago, and one that `cleo orchestrate spawn` prepared, whose process CLEO
+ * never recorded. The orchestrator stays alive.
+ */
+async function crewLane(root) {
+  return inLane(root, 'crew', async ({ base, project, id, owned, agent }) => {
+    const lead = agent('writer', fixtureLeadSession);
+    const key = await seed(owned, lead, id, [], ['Alpha work', 'Beta work', 'Recent work']);
+    const crew = [];
+    for (const [i, name] of ['alpha', 'beta', 'recent'].entries()) {
+      const env = agent(name);
+      const session = (await invoke(env, startSession(name, 'fixture-' + name))).data.id;
+      const task = key.others[i];
+      await invoke(env, ['start', task], session);
+      crew.push({ env, session, task });
+    }
+    const [alpha, beta, recent] = crew;
+    execFileSync('git', ['-C', project, 'commit', '--quiet', '--allow-empty', '-m', 'Fixture'], {
+      env: {
+        ...environment(join(base, 'git'), project),
+        ...{ GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid' },
+        ...{ GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' },
+      },
+      stdio: 'ignore',
+    });
+    const spawned = { task: key.spare };
+    await invoke(lead, ['update', spawned.task, '--files', 'docs/fixture.md'], key.writer);
+    // Without a worktree, so the gate needs no native addon. Neither way records a process.
+    await invoke(lead, ['orchestrate', 'spawn', spawned.task, '--no-worktree'], key.writer);
+    spawned.session = await holder(lead, key, spawned.task);
+    await Promise.all(crew.map(({ env }) => crash(env[HOST].host)));
+    for (const { session } of [alpha, beta, spawned]) await age(lead, session);
+    const fresh = agent('observer');
+    // None of these tasks is a root, so nothing else in a first read names their holders.
+    const reads = [await attempt(fresh, ['briefing']), await attempt(fresh, ['resume'])];
+    const shown = ({ session, task }, text = session) =>
+      reads.every(({ stdout }) => stdout.includes(text) && stdout.includes(task));
+    const checks = {
+      crashedShown: [alpha, beta].every((one) => shown(one, 'cleo claim adopt ' + one.session)),
+      recentShown: shown(recent),
+      spawnedShown: !!spawned.session && spawned.session !== key.writer && shown(spawned),
+    };
+    const asked = Date.now();
+    const { reply: denied } = await attempt(fresh, ['claim', 'adopt', recent.session]);
+    // The refusal names when it will work: a time still ahead, within the grace.
+    const from = JSON.stringify(denied?.error ?? denied?.data ?? '').match(
+      /\d{4}-[\d-]+T[\d:.]+Z/g,
+    );
+    checks.recentRefused =
+      (await holder(lead, key, recent.task)) === recent.session &&
+      !!from?.some((at) => Date.parse(at) > asked && Date.parse(at) <= asked + 6 * 60_000);
+    const { reply } = await attempt(fresh, ['claim', 'adopt', alpha.session]);
+    const taker = await holder(lead, key, alpha.task);
+    checks.adoptsOnlyNamed =
+      reply?.data?.adopted?.join() === alpha.task &&
+      ![null, alpha.session, key.writer].includes(taker) &&
+      [beta.session, null].includes(await holder(lead, key, beta.task));
+    checks.otherStillOffered = (await attempt(agent('later'), ['briefing'])).stdout.includes(
+      'cleo claim adopt ' + beta.session,
+    );
+    checks.leadUntouched = (await holder(lead, key)) === key.writer;
+    return [{ mode: 'crew', checks }];
   });
 }
 
@@ -1182,11 +1259,63 @@ async function denseLane(root) {
       ))
         checks[check + name] = value;
     }
+    const resumed = await resumeView(reader);
+    Object.assign(checks, scoreDenseResume(key, resumed));
+    // The same project after one more push: the checkpoint's PR is open at another head.
+    const moved = { number: pr, saved: currentHead, current: 'f'.repeat(40) };
+    services(project, id, moved.current, movedSibling, [heads[2]]);
+    const later = await resumeView(reader);
+    const { data: board } = await invoke(reader, ['session', 'board', '--lead', '--prs']);
+    const boardReads = [board, await follow(reader, board.headsRead)];
+    Object.assign(checks, scoreMovedHead(key, moved, later, boardReads));
+    services(project, id, currentHead, movedSibling, [heads[2]]);
     const { anchors, questions } = await recover(reader);
     checks.question = scoreOpenWork(key, {}, questions).question;
     checks.taskStatus = recoveredTaskStatus(key, anchors, 'crash');
     return [{ mode: 'dense', checks }];
   });
+}
+
+/** Bare `cleo resume`, with every section it left out and named a read for. */
+async function resumeView(env) {
+  const { data } = await invoke(env, ['resume']);
+  const omitted = [];
+  for (const { read } of data.omitted ?? []) omitted.push(await follow(env, read));
+  return [data, ...omitted];
+}
+
+/** The next action, every blocker and every hold, in the resume view or a read it names. */
+export function scoreDenseResume(key, view) {
+  const text = JSON.stringify(view);
+  return {
+    resumeAction: view[0].savedNextAction === key.action,
+    resumeHolds: [...key.blockers, key.stop, key.sessionStop, key.directive].every((hold) =>
+      text.includes(hold),
+    ),
+  };
+}
+
+/** A PR that moved after the checkpoint: nothing is lost, and the move is plain. */
+export function scoreMovedHead(key, { number, saved, current }, view, board) {
+  const objects = (value) =>
+    value && typeof value === 'object'
+      ? [value, ...Object.values(value).flatMap((entry) => objects(entry))]
+      : [];
+  const marked = (reads) =>
+    objects(reads).some(
+      (row) => row.number === number && row.oldSha === saved && row.newSha === current,
+    );
+  const { resumeAction, resumeHolds } = scoreDenseResume(key, view);
+  return {
+    movedAction: resumeAction,
+    movedHolds: resumeHolds,
+    movedMarked: marked(view),
+    movedMarkedOnBoard: marked(board),
+    // "Open" beside the saved head reads as open at that exact revision.
+    openNotAtSaved: !objects([view, board]).some(
+      (row) => /open/i.test(row.state) && Object.values(row).includes(saved),
+    ),
+  };
 }
 
 /** The pinned page a board names for a root whose note it left out. */
@@ -1392,6 +1521,7 @@ async function runScenarios(source, root) {
     settled('crash', recoveryLane(root, 'crash')),
     settled('restart', restartLane(root)),
     settled('newcomer', newcomerLane(root)),
+    settled('crew', crewLane(root)),
     settled('contention', contentionLane(root)),
     settled('dense', denseLane(root)),
     settled('controls', controlLane(root, Object.keys(controls))),
@@ -1461,7 +1591,28 @@ export const answerKey = {
     'adopted',
     'factsAfterAdopt',
   ],
-  dense: [...denseFacts, ...denseFacts.map((name) => name + 'NoMailbox'), 'question', 'taskStatus'],
+  crew: [
+    'crashedShown',
+    'recentShown',
+    'spawnedShown',
+    'recentRefused',
+    'adoptsOnlyNamed',
+    'otherStillOffered',
+    'leadUntouched',
+  ],
+  dense: [
+    ...denseFacts,
+    ...denseFacts.map((name) => name + 'NoMailbox'),
+    'resumeAction',
+    'resumeHolds',
+    'movedAction',
+    'movedHolds',
+    'movedMarked',
+    'movedMarkedOnBoard',
+    'openNotAtSaved',
+    'question',
+    'taskStatus',
+  ],
   contention: [
     ...facts,
     'oneHolder',
@@ -1526,6 +1677,17 @@ export function continuityVerdict(results) {
   return { passed, recovered: recovery.recovered };
 }
 
+/**
+ * Fixes in flight for checks that fail on main. This only names the reason in the
+ * log: a check listed here still fails the gate. Drop a line when its fix merges.
+ */
+const openFixes = [
+  [/^crash(-drift)?:(dialog|takeover)$/, 'T15872, PR #3631'],
+  [/^(restart:strangerRead|newcomer:nothingInherited)$/, 'T15876, PR #3628'],
+  [/^(newcomer:\w+NamesAdopt|crew:\w+(Shown|Offered|Refused))$/, 'T15912, PR #3661'],
+  [/^dense:(action|holds|sizeNotEvidence|resume|moved|open)/, 'T15916'],
+];
+
 /** One line per scenario for the CI log: what it lost, or that a control was not noticed. */
 export function describeResults(results) {
   return results.map((row) => {
@@ -1534,7 +1696,12 @@ export function describeResults(results) {
       return row.red
         ? `GREEN ${row.mode}: ${row.check} went red`
         : `RED   ${row.mode}: ${row.check} did not go red`;
-    const missing = Object.keys(row.checks).filter((name) => row.checks[name] !== true);
+    const missing = Object.keys(row.checks)
+      .filter((name) => row.checks[name] !== true)
+      .map((name) => {
+        const fix = openFixes.find(([check]) => check.test(`${row.mode}:${name}`))?.[1];
+        return fix ? `${name} (needs ${fix})` : name;
+      });
     for (const { read, missing: names } of row.churn?.failures ?? [])
       missing.push(`read ${read} (${names.join(', ')})`);
     return missing.length
@@ -1568,6 +1735,17 @@ if (isMain(import.meta.url)) {
       '../packages/adapters/dist/providers/claude-code/index.js'
     );
     await new ClaudeCodeHookProvider().registerNativeHooks(process.env.CLEO_ROOT);
+  } else if (arg === '--fixture-age') {
+    // The CLI has no clock to set, so write through CLEO's own accessor, sandbox only.
+    const project = realpathSync(process.env.CLEO_ROOT);
+    if (!/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(dirname(dirname(project)))))
+      throw Error('Invalid rehearsal sandbox');
+    const { getTaskAccessor } = await import('../packages/core/dist/store/data-accessor.js');
+    const accessor = await getTaskAccessor(project);
+    const [session] = await accessor.loadSessions({ id: path });
+    const at = new Date(Date.now() - 10 * 60_000).toISOString();
+    await accessor.upsertSingleSession({ ...session, startedAt: at, lastActivity: at });
+    await accessor.close();
   } else {
     const synthetic = arg === '--synthetic';
     const control = synthetic && path === '--control' ? rest[0] : undefined;
