@@ -32,6 +32,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const CHILD = `
   import { DatabaseSync } from 'node:sqlite';
   import { withColdOpenLease } from '../writer-lease.ts';
+  process.title = 'worker'; // a rewritten title must not hide that this is Node
   const [, , mode, path, ttl, busyMs] = process.argv;
   const db = new DatabaseSync(path, { timeout: 30000 });
   const next = () => new Promise((go) => process.once('message', go));
@@ -260,6 +261,19 @@ describe.skipIf(process.platform === 'win32')('T15932: dead and reused lease hol
     expect(await claim()).toBe(epoch + 1);
   });
 
+  it('keeps the lease of a paused older CLEO whose clock was behind when it was granted', async () => {
+    const live = await holder();
+    const id = row().holder_id;
+    setId(/@.*$/, '');
+    shiftTimes(-2 * 3_600_000);
+    live.kill('SIGSTOP');
+    await expectKept();
+    db.prepare('UPDATE _writer_leases SET holder_id = ? WHERE active = 1').run(id);
+    live.kill('SIGCONT');
+    live.send('done');
+    expect(await message(live)).toEqual({ kept: true });
+  });
+
   it('never takes the lease of a live holder that is silent past its TTL', async () => {
     const live = await holder(300, 2_500);
     await sleep(600);
@@ -282,10 +296,13 @@ describe.skipIf(process.platform === 'win32')('T15932: dead and reused lease hol
     const live = await holder();
     await expectKept();
     const begun = performance.now();
-    await expect(claim(1_000)).rejects.toMatchObject({
+    const refusal = await claim(1_000).catch((error: unknown) => error);
+    expect(refusal).toMatchObject({
       codeName: 'E_LEASE_UNAVAILABLE',
-      fix: expect.stringContaining(`ps -p ${live.pid}`),
+      fix: expect.stringMatching(new RegExp(`could not prove.*[Ww]ait.*retry.*ps -p ${live.pid}`)),
     });
+    // The pid may be an unrelated program, so the fix never suggests ending it.
+    expect((refusal as LeaseUnavailableError).fix).not.toMatch(/\b(stop|kill|terminate|quit)\b/i);
     expect(performance.now() - begun).toBeLessThan(500);
   });
 

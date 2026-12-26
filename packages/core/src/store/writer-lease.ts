@@ -64,6 +64,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
@@ -72,6 +73,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { LeaseLane, LeaseScope } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
+import { boundedExecOptions } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { observeOperation } from './background-ops.js';
@@ -677,7 +679,7 @@ const START_MARGIN_MS = 2_000;
 
 /**
  * How long a holder must be silent, and how much later than its claim the pid's
- * process must have started, before the wall clock alone proves a pid reused.
+ * process must have started, before a pid that is not CLEO's counts as reused.
  * Applies to rows without a usable origin; wide, because a clock step moves both.
  */
 const UNPROVEN_SILENCE_MS = 3_600_000;
@@ -692,6 +694,31 @@ async function processStartMs(pid: number): Promise<number | null> {
   const { readProcessEntry } = await import('../sessions/terminal-identity.js');
   const start = Date.parse(`${readProcessEntry(pid)?.startedAt} UTC`);
   return Number.isFinite(start) ? start : null;
+}
+
+/**
+ * Whether a live `pid` could be a CLEO process: its executable or command line
+ * names CLEO or a JavaScript runtime, or cannot be read. The executable is read
+ * from the kernel, since a process can rewrite its own title.
+ */
+function couldBeCleo(pid: number): boolean {
+  try {
+    const program =
+      process.platform === 'linux'
+        ? readlinkSync(`/proc/${pid}/exe`) + readFileSync(`/proc/${pid}/cmdline`, 'utf-8')
+        : execFileSync(
+            'ps',
+            ['-o', 'ucomm=', '-o', 'args=', '-p', String(pid)],
+            boundedExecOptions({
+              encoding: 'utf8',
+              timeout: 1000,
+              stdio: ['ignore', 'pipe', 'ignore'],
+            }),
+          );
+    return program.trim() === '' || /node|bun|deno|electron|cleo/i.test(program);
+  } catch {
+    return true;
+  }
 }
 
 /** Whether the process now using a live `pid` is provably not the row's holder. */
@@ -716,7 +743,8 @@ async function isPidReused(row: ActiveLeaseRow, silentMs: number): Promise<boole
     const start = await processStartMs(row.holder_pid);
     return start !== null && start > holder.start + START_MARGIN_MS;
   }
-  if (!expired || silentMs <= UNPROVEN_SILENCE_MS) return false;
+  // The wall clock may have been wrong at the grant, so it never decides alone.
+  if (!expired || silentMs <= UNPROVEN_SILENCE_MS || couldBeCleo(row.holder_pid)) return false;
   const start = await processStartMs(row.holder_pid);
   return start !== null && start > row.acquired_at + UNPROVEN_START_MARGIN_MS;
 }
@@ -952,7 +980,12 @@ export class LeaseUnavailableError extends CleoError {
       holderPid === undefined
         ? undefined
         : {
-            fix: `Process ${holderPid} holds the ${scope} store's writer lease. Check it with: ps -p ${holderPid}. Retry this command once that process finishes; if it is stuck, stop it and retry.`,
+            fix:
+              `Process ${holderPid} is recorded as holding the ${scope} store's writer lease, and CLEO could not prove that its holder has ended. ` +
+              `Wait and retry this command; the lease clears by itself once that process ends. It may be a program unrelated to CLEO, so leave it running. To see what it is: ` +
+              (process.platform === 'win32'
+                ? `tasklist /FI "PID eq ${holderPid}"`
+                : `ps -p ${holderPid} -o pid,lstart,command`),
             details: { field: 'holderPid', actual: holderPid },
           },
     );
