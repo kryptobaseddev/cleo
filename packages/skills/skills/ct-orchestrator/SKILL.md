@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.42.0
+  version: 4.44.0
   tier: core
   install: harness
   covers:
@@ -453,7 +453,9 @@ worktree disposal treats the files as regenerable only when they hold CLEO's exa
 peers through AgentMBX (`mbx_*` tools; the `agentmbx` CLI can only send without the
 session's MCP lease). Spawn prompts carry an `## Agent Coordination (AgentMBX)` section and
 no CONDUIT subscription; `cleo orchestrate spawn <taskId> --lead-mbx <you>` names your
-mailbox in it. Tier-0 prompts stay minimal and have no such section; with
+mailbox in it. Without an address, tier 1 and 2 workers check
+`cleo show <taskId> --recent-notes 3 --field /data/task/notePage` and report the gap if it remains.
+Tier-0 prompts stay minimal and have no such section; with
 `orchestrate.leadWorker.v1` on and `--lead-mbx` given, they carry one line naming your mailbox
 and asking for a report of at most 100 words (conclusion, blocker, proof) (T14429). The conduit messaging verbs, including the `conduit-*` sub-commands of
 orchestrate, were removed (T13955).
@@ -586,13 +588,15 @@ reviewers. Use a decision tool (`ct-council`, `ct-consensus-voter`, a non-author
 review or the goal engine, `cleo goal`), record the rationale
 (`cleo memory decision-store` or a task note) and proceed.
 
+For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision.
+
 Ask the owner ONLY for this closed list:
 
 - money or spend;
 - irreversible harm or data loss on ANY data, the owner's own included (force or
   destructive operations, deletions without a backup, public posts as the owner);
 - secrets or credentials;
-- owner-reserved items: force/takeOver grants (never self-issued), branch-protection or
+- owner-reserved items: branch-protection or
   deploy bypasses, kind:human goal criteria that name the owner, and anything the owner
   explicitly reserved.
 
@@ -638,7 +642,7 @@ When operating without continuous HITL oversight, additional constraints apply: 
 
 **Autonomous scope**: task execution, dependency resolution, manifest writes, wave-order spawning, advancing a new epic to implementation before its children exist (when the stage gate is on).
 
-**Decide and record**: architecture, scope changes, cross-epic work, breaking changes, retries, blocked work. **Requires HITL**: only the closed list in Asking the Owner, which includes force or destructive operations and owner-reserved items (force/takeOver grants, branch-protection or deploy bypasses). Never push to main directly; open a PR.
+**Decide and record**: architecture, scope changes, cross-epic work, breaking changes, retries, blocked work. **Requires HITL**: only the closed list in Asking the Owner, which includes force or destructive operations and owner-reserved items (branch-protection or deploy bypasses). Never push to main directly; open a PR.
 
 > Full autonomous constraints and injection templates: `references/autonomous-operation.md`
 

@@ -253,6 +253,145 @@ describe('typed requirement persistence', () => {
       expect(JSON.parse(audit[0]!.before_json).gate).toEqual(old);
     });
 
+    it('names the stored AC4 after an ordinal gap and keeps its history and stale evidence (T15785)', async () => {
+      const { req: _req, ...old } = gate();
+      await reqAdd(root, 'T121', old, accessor);
+      const target = (await accessor.getAcRows('T121'))[2]!;
+      expect(target.uid).toBeTruthy();
+      await accessor.transaction(async (tx) => {
+        // Removing an earlier criterion can leave AC4 third in the acceptance array.
+        await tx.updateAcRows([{ ...target, ordinal: 4 }]);
+        await tx.insertAcBindings([
+          { id: 'proof', acId: target.id, evidenceAtomId: 'tool:test', bindingType: 'direct' },
+        ]);
+      });
+      await reqAdd(root, 'T121', gate('OTHER-1'), accessor);
+      const before = await accessor.getAcRows('T121');
+      const next = relative('NEW-1');
+      await expect(reqReplace(root, 'T121', 'AC3', next, { accessor })).rejects.toThrow(/AC3/);
+      const out = await reqReplace(root, 'T121', 'AC4', next, { accessor });
+      expect(out).toMatchObject({ index: 2, req: 'NEW-1', changed: true, superseded: old });
+      expect(out.task.acceptance).toEqual([...original, next, gate('OTHER-1')]);
+      const after = await accessor.getAcRows('T121');
+      expect(after.filter((r) => r.ordinal !== 4)).toEqual(before.filter((r) => r.ordinal !== 4));
+      const named = after[2]!;
+      expect(named).toMatchObject({
+        ordinal: 4,
+        uid: target.uid,
+        birthFp: target.birthFp,
+        sourceKey: 'evidence:NEW-1',
+      });
+      expect(await accessor.getAcBindings([named.id])).toMatchObject([
+        { id: 'proof', acId: named.id, stale: true },
+      ]);
+      expect(
+        JSON.parse(
+          persisted(
+            root,
+            'SELECT ac_uid,previous_text,reason FROM tasks_task_acceptance_criteria_history',
+          ),
+        ),
+      ).toEqual([{ ac_uid: target.uid, previous_text: target.text, reason: 'replace' }]);
+      expect((await reqReplace(root, 'T121', 'NEW-1', next, { accessor })).changed).toBe(false);
+      expect((await reqReplace(root, 'T121', 'NEW-1', gate('NEW-1'), { accessor })).index).toBe(2);
+    });
+
+    it('refuses missing or occupied IDs, text, renames and reserved ordinals without a write', async () => {
+      const { req: _req, ...unnamed } = gate();
+      await reqAdd(root, 'T121', unnamed, accessor);
+      await reqAdd(root, 'T121', gate('OTHER-1'), accessor);
+      const before = await accessor.getAcRows('T121');
+      for (const candidate of [unnamed, gate(''), gate('  '), gate('OTHER-1')]) {
+        await expect(reqReplace(root, 'T121', 'AC3', candidate, { accessor })).rejects.toThrow(
+          /REQ-ID/,
+        );
+      }
+      for (const name of ['AC4', 'ac4', 'Ac03', 'AC0']) {
+        await expect(reqAdd(root, 'T121', gate(name), accessor)).rejects.toThrow(/reserved/);
+        await expect(reqReplace(root, 'T121', 'AC3', gate(name), { accessor })).rejects.toThrow(
+          /reserved/,
+        );
+      }
+      for (const selector of ['AC1', 'AC4']) {
+        await expect(
+          reqReplace(root, 'T121', selector, gate('NEW-1'), { accessor }),
+        ).rejects.toThrow(/unnamed/);
+      }
+      expect(await accessor.getAcRows('T121')).toEqual(before);
+      expect((await accessor.loadSingleTask('T121'))?.acceptance).toEqual([
+        ...original,
+        unnamed,
+        gate('OTHER-1'),
+      ]);
+    });
+
+    it('requires an explicit matching REQ-ID for a legacy name that shadows another AC', async () => {
+      const { req: _req, ...unnamed } = gate();
+      const task = (await accessor.loadSingleTask('T121'))!;
+      const acceptance = [...original, gate('AC4'), unnamed];
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, id: 'T122', acceptance });
+        await tx.insertAcRows(buildFreshAcRows('T122', acceptance));
+      });
+      const before = await accessor.getAcRows('T122');
+      for (const selector of ['AC4', 'ac4']) {
+        for (const candidate of [unnamed, gate('NEW-1')]) {
+          await expect(reqReplace(root, 'T122', selector, candidate, { accessor })).rejects.toThrow(
+            /Ambiguous/,
+          );
+        }
+      }
+      expect(await accessor.getAcRows('T122')).toEqual(before);
+      const out = await reqReplace(root, 'T122', 'AC4', relative('AC4'), { accessor });
+      expect(out.index).toBe(2);
+      expect(out.task.acceptance[3]).toEqual(unnamed);
+    });
+
+    it.each([
+      ['HOOK-1035', 'test/hook-connection.test.ts', 12],
+      ['SEAT-1036', 'test/identity-seat-epoch.test.ts', 8],
+    ] as const)('repairs and runs the AgentMBX %s shell assignment at AC4', async (req, file, minCount) => {
+      await verificationFixture('noop.mjs', 'process.exit(0);');
+      await mkdir(join(root, 'test'));
+      await writeFile(
+        join(root, file),
+        `
+        import { test } from 'node:test';
+        import assert from 'node:assert/strict';
+        for (let i = 0; i < ${minCount}; i++) {
+          test('environment ' + i, () => assert.equal(process.env.AGENTMBX_DEV, '1'));
+        }
+      `,
+      );
+      const old = {
+        kind: 'test',
+        command: `AGENTMBX_DEV=1 node --test ${file}`,
+        expect: 'pass',
+        description: 'Verify recovery',
+      } as const;
+      await reqAdd(root, 'T121', old, accessor);
+      const repaired = {
+        ...old,
+        req,
+        command: 'node',
+        args: [
+          '--test',
+          '--test-reporter=tap',
+          '--test-concurrency=1',
+          '--test-timeout=240000',
+          '--test-force-exit',
+          file,
+        ],
+        env: { AGENTMBX_DEV: '1' },
+        minCount,
+      };
+      const out = await reqReplace(root, 'T121', 'ac4', repaired, { accessor });
+      expect(out.superseded).toEqual(old);
+      expect((await accessor.loadSingleTask('T121'))?.acceptance?.[3]).toEqual(repaired);
+      const preview = await previewTaskGates(root, { taskId: 'T121', req });
+      expect(preview.results).toMatchObject([{ req, result: 'pass' }]);
+    });
+
     it('is a no-op for an identical gate', async () => {
       await reqAdd(root, 'T121', gate(), accessor);
       const before = persisted(root, 'SELECT acceptance_json,updated_at FROM tasks_tasks');

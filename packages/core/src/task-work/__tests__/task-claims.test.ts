@@ -37,6 +37,7 @@ import {
 } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CleoError } from '../../errors.js';
+import { pivotTask } from '../../orchestrate/pivot.js';
 import {
   CLAIM_KEEPALIVE_MS,
   renewClaimsOfHookProcess,
@@ -60,6 +61,9 @@ import {
 } from '../index.js';
 
 const ENV_KEYS = [
+  'CLEO_ROOT',
+  'CLEO_PROJECT_ROOT',
+  'CLEO_DIR',
   'CLEO_SESSION_ID',
   'CLEO_SESSION',
   'CLAUDE_SESSION_ID',
@@ -239,6 +243,71 @@ describe('leased task claims (T12502)', () => {
     expect(audit).toHaveLength(1);
     expect(JSON.parse(audit[0]?.beforeJson ?? '{}')).toMatchObject({ sessionId: SES_A });
     expect(JSON.parse(audit[0]?.detailsJson ?? '{}')).toMatchObject({ leaseExpired: true });
+  });
+
+  it.each([
+    ['active', true, true],
+    ['ended', false, true],
+    ['orphaned', false, true],
+    ['active', false, false],
+    ['suspended', false, false],
+    ['missing', false, false],
+  ] as const)('claim, start and pivot explain holder status %s (expired=%s, takeover=%s)', async (status, expired, takeover) => {
+    // Simulate a restored claim after the session-end trigger already ran.
+    const missing = status === 'missing';
+    const sessionId = missing ? SES_C : SES_A;
+    if (!missing) await env.accessor.upsertSingleSession({ ...session(SES_A), status });
+    const leaseExpiresAt = new Date(Date.now() + (expired ? -60_000 : 600_000)).toISOString();
+    await env.accessor.updateTaskFields('T001', { claimedBySession: sessionId, leaseExpiresAt });
+    await start(SES_B, 'T002');
+    const claim = await as(SES_B, () => taskClaim(env.tempDir, { taskId: 'T001' }));
+    const startError = await rejection(start(SES_B));
+    const pivotError = await rejection(
+      as(SES_B, () =>
+        pivotTask('T002', 'T001', {
+          reason: 'switch',
+          projectRoot: env.tempDir,
+          accessor: env.accessor,
+        }),
+      ),
+    );
+    for (const error of [claim.error, startError, pivotError]) {
+      expect(
+        error instanceof CleoError ? error.toLAFSError().code : error?.code,
+        error?.message,
+      ).toBe('E_TASK_CLAIMED');
+      expect(error?.details).toMatchObject({
+        expired,
+        holder: {
+          sessionId,
+          sessionName: missing ? null : session(sessionId).name,
+          sessionStatus: missing ? null : status,
+          leaseExpiresAt,
+        },
+        override: takeover ? '--take-over' : '--force-claim',
+      });
+      if (takeover) {
+        expect(error?.fix).toContain('cleo claim T001 --take-over');
+        expect(error?.fix).not.toMatch(/owner|--force-claim/i);
+      } else {
+        expect(error?.fix).not.toContain('--take-over');
+        expect(error?.fix).toContain('owner');
+      }
+    }
+    expect((await readFocusState(env.accessor, SES_B))?.currentTask).toBe('T002');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.leaseExpiresAt).toBe(leaseExpiresAt);
+    const result = await as(SES_B, () =>
+      taskClaim(env.tempDir, { taskId: 'T001', takeOver: true }),
+    );
+    expect(result.success).toBe(takeover);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(
+      takeover ? SES_B : sessionId,
+    );
+    const audit = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: ['task_claim_takeover'],
+    });
+    expect(audit).toHaveLength(takeover ? 1 : 0);
   });
 
   it('--take-over does not take a LIVE lease; --force-claim does, audited', async () => {

@@ -313,6 +313,46 @@ describe('judgeProbe', () => {
     }
   });
 
+  it.each([
+    'docs-fetch',
+    'docs-list',
+    'next',
+    'worktree-list',
+  ])('keeps unrelated registrations off %s (T15800)', (name) => {
+    const probe = PROBES.find((entry) => entry.name === name);
+    const urls = ['file:///repo/packages/core/dist/registrations.js'];
+    const reasons = judgeProbe(probe, {
+      modules: 1,
+      maxRssMb: 60,
+      urls,
+      exitCode: probe.expectExit,
+    });
+    expect(reasons.join(' ')).toContain('forbidden module');
+  });
+
+  it.each([
+    'docs-fetch',
+    'docs-list',
+  ])('keeps parsers and write handlers off %s (T15800)', (name) => {
+    const probe = PROBES.find((entry) => entry.name === name);
+    for (const url of [
+      'file:///repo/packages/contracts/dist/index.js',
+      'file:///repo/node_modules/yaml/dist/index.js',
+      'file:///repo/node_modules/js-yaml/index.js',
+      'file:///repo/node_modules/gray-matter/index.js',
+      'file:///repo/packages/core/dist/docs/docs-update.js',
+      'file:///repo/packages/core/dist/docs/projection.js',
+    ]) {
+      const reasons = judgeProbe(probe, {
+        modules: 1,
+        maxRssMb: 60,
+        urls: [url],
+        exitCode: probe.expectExit,
+      });
+      expect(reasons.join(' '), url).toContain('forbidden module');
+    }
+  });
+
   it('guards plain update --note against resume-lead, lead-checkpoint, and CORE barrel (T15739)', () => {
     const probe = PROBES.find((entry) => entry.name === 'update-note');
     expect(probe?.args.slice(0, 3)).toEqual(['update', 'T600001', '--note']);
@@ -355,6 +395,24 @@ describe('judgeProbe', () => {
     expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
     expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
+  });
+
+  it('guards complete gate-fail against CORE/contracts/MCP barrels and model SDKs (T15740)', () => {
+    const probe = PROBES.find((entry) => entry.name === 'complete-gate-fail');
+    expect(probe?.args).toEqual(['complete', 'T001']);
+    expect(probe?.session).toBe(true);
+    expect(probe?.expectExit).toBe(45);
+    expect(probe?.env).toEqual({ PATH: '' });
+    for (const url of [
+      'file:///repo/packages/core/dist/index.js',
+      'file:///repo/packages/contracts/dist/index.js',
+      'file:///repo/packages/runtime/dist/gateway/mcp/index.js',
+      'file:///repo/node_modules/@anthropic-ai/sdk/index.mjs',
+    ]) {
+      const reasons = judgeProbe(probe, { modules: 1, maxRssMb: 60, urls: [url], exitCode: 45 });
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).toContain('forbidden');
+    }
   });
 });
 

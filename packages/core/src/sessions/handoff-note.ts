@@ -83,6 +83,8 @@ export interface ParsedLeadCheckpointNote {
   queueDigest?: string;
   /** Optional SHA-256 digest of open PR heads. */
   headsDigest?: string;
+  /** The save could not confirm the recorded revisions with GitHub. */
+  headsUnverified?: true;
   /** Validated typed handoff payload. */
   leadHandoff: ParsedPrLeadHandoff | ParsedTaskLeadHandoff;
 }
@@ -300,11 +302,13 @@ export function parseLeadCheckpointValue(value: unknown): ParsedLeadCheckpointNo
     if (typeof value.headsDigest !== 'string' || !DIGEST_RE.test(value.headsDigest)) return null;
     headsDigest = value.headsDigest;
   }
+  if (value.headsUnverified !== undefined && value.headsUnverified !== true) return null;
   const rootNotes = parseRootNotes(value.rootNotes);
   return {
     ...(rootNotes !== undefined ? { rootNotes } : {}),
     ...(queueDigest !== undefined ? { queueDigest } : {}),
     ...(headsDigest !== undefined ? { headsDigest } : {}),
+    ...(value.headsUnverified === true ? { headsUnverified: true } : {}),
     leadHandoff,
   };
 }

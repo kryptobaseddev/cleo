@@ -226,6 +226,21 @@ describe('runUpgrade never writes user-global files (T13409 AC1)', () => {
 });
 
 describe('runUpgrade preserves user-owned project text (T13409 AC2/AC4)', () => {
+  it('refreshes stale claim guidance in the installed template and embedded instructions (T15810)', async () => {
+    vi.stubEnv('CLEO_HOME', join(home, '.cleo'));
+    await runUpgrade({ cwd: project });
+    for (const file of [
+      join(home, '.cleo', 'templates', 'CLEO-INJECTION.md'),
+      join(project, 'AGENTS.md'),
+      join(project, 'CLAUDE.md'),
+    ]) {
+      const text = readFileSync(file, 'utf8');
+      expect(text, file).toContain('cleo claim <id> --take-over');
+      expect(text, file).toContain('without asking the owner');
+      expect(text, file).not.toContain('force/takeOver');
+    }
+  });
+
   it('embeds only inside the markers; text outside them stays byte-identical', async () => {
     const result = await runUpgrade({ cwd: project });
     // The refresh ran (a failed delivery would skip the files and pass vacuously).
