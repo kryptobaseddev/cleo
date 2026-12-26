@@ -500,7 +500,7 @@ export function taskClaimedError(
   }
   const fix =
     otherWorker && !expired
-      ? `The holder session is ${session?.status ?? 'unknown'}. Coordinate with ${holder.agentId} or wait until ${holder.leaseExpiresAt}.`
+      ? `The holder session is ${session?.status ?? 'unknown'}. Coordinate with ${holder.agentId} or wait until ${holder.leaseExpiresAt}. After that, if the lease is still expired, a lead or orchestrator can run cleo claim ${taskId} --take-over (audited).`
       : takeover
         ? `${expired ? 'The lease expired' : 'The holder session is ' + session?.status}. Leads and orchestrators can run cleo claim ${taskId} --take-over (audited) and record why.`
         : `Coordinate with the holder or wait until ${holder.leaseExpiresAt}. Only with an owner decision, run cleo ${verb} ${taskId} --force-claim (audited).`;

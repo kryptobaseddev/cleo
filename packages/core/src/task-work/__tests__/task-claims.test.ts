@@ -478,7 +478,10 @@ describe('leased task claims (T12502)', () => {
       override: '--force-claim',
     });
     expect(live.fix).toMatch(/active.*coordinate.*wait/i);
-    expect(live.fix).not.toMatch(/undefined|--take-over|--force-claim/);
+    expect(live.fix).toMatch(
+      /wait until .*after that, if the lease is still expired, .*cleo claim T001 --take-over/i,
+    );
+    expect(live.fix).not.toMatch(/undefined|--force-claim/);
     expect((await rejection(takeOver())).code).toBe(ExitCode.TASK_CLAIMED);
     expect((await env.accessor.loadSingleTask('T001'))?.claim?.agentId).toBe('agent-aaaaaa');
 
