@@ -1582,6 +1582,35 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15872 binds pending questions to the lead cursor even without a live seat', async () => {
+      const { askOwnerUnparked, answerOwner } = await import('../../tasks/owner-ask.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const env = { CLEO_SESSION_ID: 'ses_live', CLAUDE_CODE_SESSION_ID: 'lead' };
+      const request = {
+        question: 'Ship now?',
+        options: [
+          { label: 'Wait', description: 'Keep the hold.' },
+          { label: 'Ship', description: 'Restart workers now.' },
+        ],
+        recommended: 'Wait',
+      };
+      const before = await read();
+      const { decisionId } = await askOwnerUnparked(root, 'ask-tool', request, env);
+      const pendingQuestions = { count: 1, read: `cleo ask show ${decisionId}` };
+      const waiting = await read();
+      expect(waiting).toMatchObject({ pendingQuestions });
+      expect(waiting.recheckCursor).toBeTruthy();
+      expect(waiting.recheckCursor).not.toBe(before.recheckCursor);
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(view).toMatchObject({ pendingQuestions, transferAuthorized: false });
+      expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+      await answerOwner(root, { decisionId, via: 'ask-tool', option: 'Wait' }, env);
+      expect((await read()).recheckCursor).not.toBe(waiting.recheckCursor);
+      expect(await computeLeadContinuity(root, { mbx: false, prs: false })).not.toHaveProperty(
+        'pendingQuestions',
+      );
+    });
+
     it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
       const local = await import('../resume-governed.js');
       const { computeLeadContinuity } = await import('../resume-board.js');

@@ -16,7 +16,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
+import type { Session, TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
 import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
 import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
 import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
@@ -65,6 +65,26 @@ export interface ClaimOverrideFlags {
 }
 
 /**
+ * Resolve the same worker identity for read-only inspection and claim writes.
+ *
+ * @param session - Caller's bound session, if any.
+ * @param agentId - Explicit agent override.
+ * @returns The worker identity or null for an unnamed caller.
+ */
+export function resolveClaimAgent(
+  session: Session | undefined,
+  agentId?: string | null,
+): string | null {
+  return (
+    agentId ||
+    session?.agentIdentifier ||
+    session?.agentHandle ||
+    process.env['CLEO_AGENT_ID'] ||
+    null
+  );
+}
+
+/**
  * Resolve the claimant for the calling process.
  *
  * The session is the caller's BOUND session (connection, `CLEO_SESSION_ID`
@@ -93,12 +113,7 @@ export async function resolveClaimant(cwd?: string, agentId?: string | null): Pr
   if (session && !bound?.adopted) await bindCallerWorktreeIfFree(session.id, cwd);
   return {
     sessionId: session?.id ?? null,
-    agentId:
-      agentId ||
-      session?.agentIdentifier ||
-      session?.agentHandle ||
-      process.env['CLEO_AGENT_ID'] ||
-      null,
+    agentId: resolveClaimAgent(session, agentId),
   };
 }
 

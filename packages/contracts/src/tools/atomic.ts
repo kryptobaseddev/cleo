@@ -113,6 +113,8 @@ export interface WriteFileInput {
   readonly content: string | Uint8Array;
   /** Create parent directories if missing. Defaults to `true`. */
   readonly createDirs?: boolean;
+  /** Permission bits of the written file; the temp file is never more open. Default: the umask's. */
+  readonly mode?: number;
 }
 
 /** Result of a file write. */

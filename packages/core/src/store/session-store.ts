@@ -665,6 +665,30 @@ export async function readProviderBinding(key: string, cwd?: string): Promise<st
 }
 
 /**
+ * Every session recorded to a provider key, whatever its status (T15908): the key's own
+ * row, and the qualified `<key>|agent:<id>` rows of agents that share the harness.
+ *
+ * @param key - The provider's binding key.
+ * @param cwd - Project root.
+ * @returns The session ids.
+ * @task T15908
+ */
+export async function listProviderSessions(key: string, cwd?: string): Promise<string[]> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const db = await getDb(scope.worktreeRoot);
+    const { bindingKey, sessionId } = sessionTerminalBindings;
+    const prefix = `${key}|`;
+    return db
+      .select({ sessionId })
+      .from(sessionTerminalBindings)
+      .where(or(eq(bindingKey, key), sql`substr(${bindingKey}, 1, length(${prefix})) = ${prefix}`))
+      .all()
+      .map((row) => row.sessionId);
+  });
+}
+
+/**
  * Every terminal key recorded to a session (T15648).
  *
  * @param sessionId - The session.
