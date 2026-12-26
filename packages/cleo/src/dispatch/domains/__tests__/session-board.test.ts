@@ -381,13 +381,15 @@ describe('session.board is a read-only project query (T15277)', () => {
         const params = dispatch.mock.calls.at(-1)![3];
         expect(params).toEqual({ lead: true, mbx: false, prs: active, cursor });
         const prCheck = active ? { state: 'live', open: 0 } : { state: 'unchecked' };
+        const cloud = 'Restore unverified. Last transfer 61m ago. Check cleo cloud status.';
         leadRead.mockResolvedValueOnce({
           recheckCursor: cursor,
           prCheck,
+          cloud,
           roots: [{ note: 'PRIVATE' }],
         });
         const checked = await handler.query('board', params);
-        expect(checked).toMatchObject({ success: true, data: { unchanged: true, prCheck } });
+        expect(checked).toMatchObject({ success: true, data: { unchanged: true, prCheck, cloud } });
         expect(JSON.stringify(checked)).not.toContain('PRIVATE');
         expect(leadRead).toHaveBeenCalledWith('/local-project', false, active, false, false);
         leadRead.mockResolvedValueOnce({ recheckCursor: null });
