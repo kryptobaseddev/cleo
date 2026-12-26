@@ -55,7 +55,9 @@ describe('spawn prompt HITL line (T12482)', () => {
     ['kimi', 'AskUserQuestion'],
     ['cursor', 'AskQuestion'],
   ])('names the orchestrator ask tool for %s', (id, tool) => {
-    expect(hitlLine({ askProviderId: id })).toContain(`the orchestrator asks via \`${tool}\``);
+    expect(hitlLine({ askProviderId: id })).toContain(
+      `the orchestrator asks via \`${tool}\` after \`cleo ask\``,
+    );
   });
 
   it('names the right tool (or the fallback) for every CAAMP provider', () => {
