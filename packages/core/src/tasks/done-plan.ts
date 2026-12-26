@@ -164,6 +164,7 @@ const DONE_PLAN_BLOCKER_ORDER: readonly DonePlanBlockerCode[] = [
   'epic-rollup',
   'cancelled-child-waiver',
   'evidence-refused',
+  'review-required',
   'completion-refused',
 ];
 
@@ -1785,6 +1786,15 @@ export async function deriveTaskEvidence(
   ]);
   const cleared = blockerCodesClearedBy(waivedGates);
   const blockers = planBlockers.filter((b) => !cleared.has(b.code));
+  if (policy.lifecycleMode === 'strict' && task.status !== 'done' && task.status !== 'cancelled') {
+    const { localReviewBlocker } = await import('./review-verdict.js');
+    const review = await localReviewBlocker(storeRoot, accessor, task, rows, changeSet);
+    if (review) {
+      // Record pending gates first so the reviewer sees the evidence that will be judged.
+      if (!allPassed) review.next.command = retry;
+      blockers.push(bindChangeSetBlocker(review, context));
+    }
+  }
   const commands = additionalImplemented.map((ev) =>
     context.cleo(`cleo verify ${taskId} --gate implemented --evidence ${shellQuote(ev)}`),
   );

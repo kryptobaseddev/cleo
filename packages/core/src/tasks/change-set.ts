@@ -1495,6 +1495,8 @@ async function deriveOnePr(
 
   cs.source = 'pr';
   cs.mergeCommitSha = pr.mergeCommitSha;
+  const head = pr.headRefOid ?? detail?.headRefOid;
+  if (head) cs.prHeadSha = head;
   // T14850: one `git fetch origin` before blocking; both checks below share its result.
   const mergeCommitLocal = hasCommitAfterFetch(root, pr.mergeCommitSha, deps);
   if (mergeCommitLocal && detail && !isOwnBranch(detail.headRefName, task.id)) {

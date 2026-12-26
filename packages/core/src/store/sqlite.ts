@@ -53,6 +53,7 @@ import {
   ensureColumns,
   isSqliteBusy,
   migrateWithRetry,
+  prefetchTableColumns,
   reconcileJournal,
   requiredColumnsPresent,
   tableExists,
@@ -706,6 +707,10 @@ export function seedTasksMeta(nativeDb: DatabaseSync): void {
 export function tasksSchemaAtHead(nativeDb: DatabaseSync): boolean {
   try {
     if (!tableExists(nativeDb, 'tasks_schema_meta')) return false;
+    // T15807: prefetch only the 4 tables inspected by the tasks at-head and
+    // establish checks so the tasks bind never triggers a full-database
+    // pragma_table_info scan across unrelated tables and views.
+    prefetchTableColumns(nativeDb, ['__drizzle_migrations', 'sessions', 'tasks', 'attachments']);
     return (
       lineageAtHead(nativeDb, resolveMigrationsFolder()) &&
       requiredColumnsPresent(nativeDb, 'sessions', REQUIRED_SESSION_COLUMNS) &&
@@ -818,6 +823,7 @@ function runMigrations(
   cwd: string | undefined,
 ): void {
   const migrationsFolder = resolveMigrationsFolder();
+  prefetchTableColumns(nativeDb, ['__drizzle_migrations', 'sessions', 'tasks', 'attachments']);
 
   // Safety backup before any migration work. `dbPath` is passed explicitly
   // (T12037) — it used to be read from the module-global `_dbPath`, which was

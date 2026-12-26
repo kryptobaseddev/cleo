@@ -42,6 +42,7 @@ vi.mock('@cleocode/core/tasks/review-request.js', () => ({
   namedReviewersFor: async () => [],
 }));
 vi.mock('@cleocode/core/tasks/review-verdict.js', () => ({
+  LOCAL_REVIEW: 0,
   buildReviewPacket: vi.fn(),
   checkPrReviews: vi.fn(),
   recordReviewVerdict,
@@ -153,6 +154,33 @@ describe('review verdict and request refresh their own PR (T14817)', () => {
     reason: 'the diff delivers it',
     packet: 'x'.repeat(64),
   };
+
+  it('records local evidence verdicts without refreshing a PR', async () => {
+    const { reviewCommand } = await import('../review.js');
+    const { buildReviewPacket } = await import('@cleocode/core/tasks/review-verdict.js');
+    await runCommand(reviewCommand, { rawArgs: ['packet', 'local', '--task', 'T1'] });
+    expect(buildReviewPacket).toHaveBeenCalledWith('/proj', 0, 'T1');
+    await runCommand(reviewCommand, {
+      rawArgs: [
+        'verdict',
+        'local',
+        '--task',
+        'T1',
+        '--ac',
+        'AC1',
+        '--met',
+        '--reason',
+        'verified',
+        '--packet',
+        verdictArgs.packet,
+      ],
+    });
+    expect(recordReviewVerdict).toHaveBeenCalledWith(
+      '/proj',
+      expect.objectContaining({ prNumber: 0, taskId: 'T1' }),
+    );
+    expect(startMergeSweep).not.toHaveBeenCalled();
+  });
 
   it('a counted verdict starts an immediate refresh of that PR only', async () => {
     await (await sub('verdict'))({ args: verdictArgs });

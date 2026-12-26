@@ -402,7 +402,7 @@ describe('judgeProbe', () => {
     expect(probe?.args).toEqual(['complete', 'T001']);
     expect(probe?.session).toBe(true);
     expect(probe?.expectExit).toBe(45);
-    expect(probe?.env).toEqual({ PATH: '' });
+    expect(probe?.env).toEqual({ PATH: '', CLEO_LIFECYCLE_MODE: 'advisory' });
     for (const url of [
       'file:///repo/packages/core/dist/index.js',
       'file:///repo/packages/contracts/dist/index.js',
