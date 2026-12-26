@@ -28,7 +28,11 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
+import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
+import { getSession } from '@cleocode/core/store/session-store';
+import { closeAllDatabases } from '@cleocode/core/store/sqlite';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { installLauncher } from '../../../bin/install-launcher.js';
 
 const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -48,6 +52,7 @@ const HARNESS_SOURCE = `require('node:readline').createInterface({ input: proces
 /** The envelope fields these tests read. */
 interface Envelope {
   success: boolean;
+  error?: { code?: number; codeName?: string; message?: string; fix?: string };
   data?: {
     sessionId?: string;
     created?: string[];
@@ -142,6 +147,40 @@ async function lead(
   return { session, task };
 }
 
+/** Run `work` on the sandbox store from this process, with every CLEO path in the sandbox. */
+async function onStore<T>(work: () => Promise<T>): Promise<T> {
+  for (const key of ['HOME', 'CLEO_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'])
+    vi.stubEnv(key, env[key]);
+  vi.stubEnv('CLEO_ROOT', project);
+  vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+  try {
+    return await work();
+  } finally {
+    await awaitBackgroundOps();
+    await closeAllDatabases();
+    vi.unstubAllEnvs();
+  }
+}
+
+/** The session that holds `task`. */
+const holder = (task: string) =>
+  onStore(
+    async () => (await (await getTaskAccessor(project)).loadSingleTask(task))?.claim?.sessionId,
+  );
+
+/** Make the last activity of `id` older than the five-minute grace of a dead harness. */
+const ageSession = (id: string) =>
+  onStore(async () => {
+    const session = await getSession(id, project);
+    if (!session) throw new Error(`no session ${id}`);
+    const at = new Date(Date.now() - 6 * 60_000).toISOString();
+    await (await getTaskAccessor(project)).upsertSingleSession({
+      ...session,
+      startedAt: at,
+      lastActivity: at,
+    });
+  });
+
 describe.runIf(runnable)('session identity through the installed launcher', () => {
   beforeAll(async () => {
     sandbox = mkdtempSync(join(tmpdir(), 'cleo-t15661-'));
@@ -217,14 +256,30 @@ describe.runIf(runnable)('session identity through the installed launcher', () =
     ['agy', { ANTIGRAVITY_CONVERSATION_ID: 'agy-1' }],
     ['opencode', { OPENCODE_SESSION_ID: 'ses_oc1' }],
   ])(
-    'a dead %s lead is provably dead and adoptable',
+    'a dead %s lead is provably dead, and adoptable once its last activity is past the grace',
     async (name, harnessEnv) => {
       const dying = harness(name, harnessEnv);
       const { session, task } = await lead(dying);
       await dying.kill();
       const successor = harness('codex', { CODEX_THREAD_ID: `successor-of-${name}` });
+      // Its work may outlive the harness, so a just-active session keeps its task (T15912).
+      const early = await successor.cleo(`claim adopt ${session}`);
+      expect(early, JSON.stringify(early)).toMatchObject({
+        success: false,
+        error: {
+          code: 35,
+          codeName: 'E_TASK_CLAIMED',
+          message: expect.stringContaining('Its harness is gone'),
+          fix: expect.stringContaining(`cleo claim adopt ${session}`),
+        },
+      });
+      expect(await holder(task)).toBe(session);
+      await ageSession(session);
       const adopt = await successor.cleo(`claim adopt ${session}`);
       expect(adopt.data?.adopted, JSON.stringify(adopt)).toEqual([task]);
+      const taker = await holder(task);
+      expect(taker).toBeTruthy();
+      expect(taker).not.toBe(session);
     },
     120_000,
   );
