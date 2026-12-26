@@ -5391,6 +5391,54 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it.each([
+      'T9001',
+      'T9002',
+    ])('T15888 keeps inline STOPs on %s when the PR check fails', async (id) => {
+      const train = await import('../../tasks/merge-train.js');
+      const { addLeadDirective } = await import('../../store/lead-directives.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const hold = 'STOP hold Δ '.padEnd(900, 'h');
+      const directive = 'STOP owner directive 界 '.padEnd(700, 'd');
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_adv', 'ended'),
+        endedAt: '2026-12-21T12:00:01.000Z',
+        handoffJson: JSON.stringify({ note: hold }),
+      });
+      await addLeadDirective(root, { text: directive });
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
+      try {
+        for (const size of [5600, 6400]) {
+          const stop = ('STOP root Δ ' + size + ' ').padEnd(size, 'x');
+          if (id === 'T9001') note(id, stamp + JSON.stringify({ leadHandoff: saved }), stop);
+          else note(id, stop);
+          const local = await computeLeadContinuity(root, { mbx: false, prs: false });
+          const offline = await computeLeadContinuity(root, { mbx: false, prs: true });
+          if (!local || !offline) throw new Error('Missing typed handoff');
+          expect(offline).toMatchObject({
+            status: id === 'T9001' ? 'superseded' : 'unconfirmed',
+            prs: { state: 'unavailable' },
+            transferAuthorized: false,
+            cursor: null,
+          });
+          const texts = local.holds.map((h) => h.text);
+          expect(texts).toContain(directive);
+          if (id === 'T9002') {
+            expect(texts).toContain(stop);
+            if (size === 5600) expect(texts).toContain(hold);
+          }
+          const shown = offline.holds.map((h) => h.text);
+          for (const text of texts) {
+            expect.soft(shown.includes(text), size + ' ' + text.slice(0, 16)).toBe(true);
+          }
+          expect(Buffer.byteLength(JSON.stringify(offline))).toBeLessThanOrEqual(8192);
+        }
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
     it('T15477 never treats failed, partial, duplicate or malformed live results as an empty queue', async () => {
       const train = await import('../../tasks/merge-train.js');
       const gh = vi.spyOn(train, 'runMergeTrainGh');
