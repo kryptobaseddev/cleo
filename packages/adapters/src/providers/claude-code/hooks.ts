@@ -58,9 +58,22 @@ export const NATIVE_OBSERVE_HOOK_COMMAND =
 export const NATIVE_NEXUS_HOOK_COMMAND =
   'cleo nexus analyze --incremental --json > /dev/null 2>&1 && cleo observe "NEXUS re-indexed after $TOOL_NAME on $TOOL_INPUT_file_path" --title "nexus-post-check" --quiet # cleo-hook';
 
+const LEGACY_OWNER_PARK_COMMAND =
+  'cleo hook ask-enforce --provider claude-code --park >/dev/null || exit 2 # cleo-owner-park';
+
+/** With no CLI, permit only a main dialog and make the lack of recovery visible. */
+export const MISSING_OWNER_CLI =
+  'case "$CLEO_AGENT_ROLE" in worker|subagent) exit 2 ;; esac; ' +
+  `/usr/bin/grep -Eq '"agent_id"[[:space:]]*:[[:space:]]*"[^"]+' && exit 2; ` +
+  'echo "CLEO warning: cleo unavailable. Opening without saving the owner question." >&2; exit 0';
+
 /** A failed write blocks display. Never pipe a permission decision to the harness. */
 export const NATIVE_OWNER_PARK_COMMAND =
-  'cleo hook ask-enforce --provider claude-code --park >/dev/null || exit 2 # cleo-owner-park';
+  `command -v cleo >/dev/null 2>&1 || { ${MISSING_OWNER_CLI}; }; ` + LEGACY_OWNER_PARK_COMMAND;
+
+/** Keep diagnostics visible when an answer could not be recorded. */
+export const NATIVE_OWNER_ANSWER_COMMAND =
+  'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null; exit 0 # cleo-owner-answer';
 
 /** Passive lifecycle notifications after the dialog never affect permissions. */
 export const NATIVE_OWNER_WAIT_COMMAND =
@@ -87,9 +100,11 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
     const command =
       event === 'PreToolUse'
         ? NATIVE_OWNER_PARK_COMMAND
-        : event === 'UserPromptSubmit'
-          ? NATIVE_PROMPT_WAIT_COMMAND
-          : NATIVE_OWNER_WAIT_COMMAND;
+        : event === 'PostToolUse'
+          ? NATIVE_OWNER_ANSWER_COMMAND
+          : event === 'UserPromptSubmit'
+            ? NATIVE_PROMPT_WAIT_COMMAND
+            : NATIVE_OWNER_WAIT_COMMAND;
     const entries = hooks[event];
     let installed = false;
     if (Array.isArray(entries)) {
@@ -98,9 +113,12 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
           continue;
         for (const item of entry.hooks) {
           if (!isPlainObject(item)) continue;
-          if (command !== NATIVE_OWNER_WAIT_COMMAND && item.command === NATIVE_OWNER_WAIT_COMMAND) {
+          if (
+            (command !== NATIVE_OWNER_WAIT_COMMAND && item.command === NATIVE_OWNER_WAIT_COMMAND) ||
+            (event === 'PreToolUse' && item.command === LEGACY_OWNER_PARK_COMMAND)
+          ) {
             item.command = command;
-            if (event === 'PreToolUse') delete item.timeout;
+            if (event === 'PreToolUse' || event === 'PostToolUse') delete item.timeout;
             changed = true;
           }
           if (item.command === command) installed = true;
@@ -110,7 +128,13 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
     if (installed) continue;
     appendHookEntry(hooks, event, {
       ...(matcher && { matcher }),
-      hooks: [{ type: 'command', command, ...(event !== 'PreToolUse' && { timeout: 5 }) }],
+      hooks: [
+        {
+          type: 'command',
+          command,
+          ...(event !== 'PreToolUse' && event !== 'PostToolUse' && { timeout: 5 }),
+        },
+      ],
     });
     changed = true;
   }
@@ -120,7 +144,9 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
 /** Every command {@link ClaudeCodeHookProvider.registerNativeHooks} writes, and alone may remove. */
 const NATIVE_HOOK_COMMANDS: ReadonlySet<string> = new Set([
   NATIVE_STOP_HOOK_COMMAND,
+  LEGACY_OWNER_PARK_COMMAND,
   NATIVE_OWNER_PARK_COMMAND,
+  NATIVE_OWNER_ANSWER_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
   NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,

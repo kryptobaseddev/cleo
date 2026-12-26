@@ -15,7 +15,7 @@
  * @task T14423
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -916,7 +916,19 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
         matcher: 'AskUserQuestion',
         hooks: [
           {
-            command: `'${join(bin, 'cleo')}' hook ask-enforce --provider claude-code --park >/dev/null || exit 2`,
+            command: expect.stringContaining(
+              `'${join(bin, 'cleo')}' hook ask-enforce --provider claude-code --park >/dev/null || exit 2`,
+            ),
+          },
+        ],
+      },
+    ]);
+    expect(settings.hooks.PostToolUse).toMatchObject([
+      {
+        matcher: 'AskUserQuestion',
+        hooks: [
+          {
+            command: `CLEO_AGENT_ROLE=lead '${join(bin, 'cleo')}' hook ask-enforce --provider claude-code >/dev/null; exit 0`,
           },
         ],
       },
@@ -945,7 +957,7 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
     ).toThrow();
   });
 
-  it('T15872 blocks the owner dialog when the restricted lead has no trusted CLI', () => {
+  it('T15872 warns and allows the owner dialog when the restricted lead has no trusted CLI', () => {
     const { hooks } = JSON.parse(
       leadSessionSettings({
         dir: spawnDir,
@@ -954,7 +966,14 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
       }),
     );
     expect(hooks.PreToolUse[0].matcher).toBe('AskUserQuestion');
-    expect(hooks.PreToolUse[0].hooks[0].command).toMatch(/exit 2$/);
+    const result = spawnSync('/bin/sh', ['-c', hooks.PreToolUse[0].hooks[0].command], {
+      input: '{}',
+      encoding: 'utf8',
+      env: { PATH: bin },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toMatch(/warning/);
+    expect(hooks.PostToolUse).toBeUndefined();
   });
 
   it('cleo and agentmbx resolve from absolute PATH entries only, never a relative (project) entry', () => {

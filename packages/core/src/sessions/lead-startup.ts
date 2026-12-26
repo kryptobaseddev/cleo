@@ -85,16 +85,6 @@ const runs = z
   })
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
-  pendingQuestions: z
-    .object({
-      count: count.nullable(),
-      read: z.union([
-        z.string().regex(/^cleo ask show D[0-9]+$/),
-        z.literal('cleo briefing --field /data/openQuestions'),
-      ]),
-    })
-    .optional()
-    .catch({ count: null, read: 'cleo briefing --field /data/openQuestions' }),
   governed: runs.nullish().catch(null),
   reviewChildTasks: z
     .object({
@@ -107,6 +97,16 @@ const board = observation.extend({
     .or(z.literal('incomplete'))
     .optional()
     .catch('incomplete'),
+  pendingQuestions: z
+    .object({
+      count: count.nullable(),
+      read: z.union([
+        z.string().regex(/^cleo ask show D[0-9]+$/),
+        z.literal('cleo briefing --field /data/openQuestions'),
+      ]),
+    })
+    .optional()
+    .catch({ count: null, read: 'cleo briefing --field /data/openQuestions' }),
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),

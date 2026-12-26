@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-25
+  lastReviewed: 2026-12-26
   stability: stable
 ---
 
@@ -676,9 +676,11 @@ CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-comma
 (SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
 Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
-must save the question or find its existing decision before the dialog opens. A failed save blocks
-that dialog. After a crash, follow `pendingQuestions.read` on the lead board and verify the real
-answer before continuing. On other providers, run `cleo ask` before invoking the ask tool.
+saves the question or finds its existing decision before display. A failed write or a subagent
+blocks the dialog. Without a bound main session or available CLI, the hook warns and allows
+display without recovery. PostToolUse records only exact choices for that call. Check unmatched
+answers with `cleo ask show <decisionId>`. After a crash, follow `pendingQuestions.read` on the
+lead board. On other providers, run `cleo ask` before invoking the ask tool.
 
 Codex's PreToolUse and Stop hooks live in the user-global `$CODEX_HOME/hooks.json` (default
 `~/.codex/hooks.json`, T14999): Codex keys hook trust by the declaring file's path, so a project

@@ -174,7 +174,7 @@ const askEnforceSubcommand = defineCommand({
   args: {
     park: {
       type: 'boolean',
-      description: 'Block Claude Code PreToolUse unless the owner question is saved.',
+      description: 'Save before display in bound main sessions. Block subagents and failed writes.',
     },
     provider: {
       type: 'string',

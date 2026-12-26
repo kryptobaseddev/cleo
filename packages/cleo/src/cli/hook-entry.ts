@@ -1300,33 +1300,59 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
     return false;
   if (
     input.agent_id ||
-    !io.env.CLAUDE_CODE_SESSION_ID ||
-    input.session_id !== io.env.CLAUDE_CODE_SESSION_ID
+    io.env.CLEO_AGENT_ROLE === 'worker' ||
+    io.env.CLEO_AGENT_ROLE === 'subagent'
   )
-    return true;
+    return event === 'PreToolUse' ? 'child' : true;
+  if (!io.env.CLAUDE_CODE_SESSION_ID || input.session_id !== io.env.CLAUDE_CODE_SESSION_ID)
+    return 'unbound';
+  const cwd = io.env.CLAUDE_PROJECT_DIR || io.cwd;
   if (boundary) {
     // No tool id in these events. Only the bound main conversation can close a wait.
     const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
-    await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd, io.env, {
+    const { finishAskToolQuestions } = await import('@cleocode/core/tasks/owner-ask.js');
+    await finishAskToolQuestions(cwd, io.env).catch(() => undefined);
+    await recordOwnerWait(cwd, io.env, {
       provider: 'claude-code',
       phase: 'interrupted',
     });
     return true;
   }
   const entry = await import('./ask-enforce-entry.js');
-  const tool = (await entry.caampAskToolLookup()).toolFor('claude-code');
-  if (!tool || input.tool_name !== tool || typeof input.tool_use_id !== 'string') return true;
-  const cwd = io.env.CLAUDE_PROJECT_DIR || io.cwd;
+  const lookup = await entry.caampAskToolLookup().catch(() => null);
+  const tool = lookup?.toolFor('claude-code');
+  if (
+    !tool ||
+    input.tool_name !== tool ||
+    typeof input.tool_use_id !== 'string' ||
+    !input.tool_use_id.trim()
+  )
+    return 'unbound';
+  const { parkAskToolQuestions, finishAskToolQuestions } = await import(
+    '@cleocode/core/tasks/owner-ask.js'
+  );
   if (event === 'PreToolUse') {
     try {
-      const { parkAskToolQuestions } = await import('@cleocode/core/tasks/owner-ask.js');
-      await parkAskToolQuestions(cwd, io.env, input.tool_input);
+      if (!(await parkAskToolQuestions(cwd, io.env, input.tool_use_id, input.tool_input)))
+        return 'unbound';
     } catch {
       io.writeStderr(
-        'CLEO could not save the owner question. Bind a main session and check the request with cleo ask before retrying.\n',
+        'CLEO could not save the owner question. Check the request with cleo ask before retrying.\n',
       );
       return 'blocked';
     }
+  } else {
+    const answered = await finishAskToolQuestions(
+      cwd,
+      io.env,
+      input.tool_use_id,
+      input.tool_input,
+      event === 'PostToolUse' ? input.tool_response : undefined,
+    ).catch(() => false);
+    if (event === 'PostToolUse' && !answered)
+      io.writeStderr(
+        'CLEO could not match or record an owner answer. Check pending questions with cleo briefing.\n',
+      );
   }
   const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
   await recordOwnerWait(cwd, io.env, {
@@ -1360,7 +1386,17 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
     const stdin = await io.readStdin();
     if (provider === 'claude-code') {
       const observed = await observeQuestion(stdin, io);
-      if (rest.includes('--park')) return observed === 'parked' ? 0 : 2;
+      if (rest.includes('--park')) {
+        if (observed === 'unbound') {
+          io.writeStderr(
+            'CLEO warning: main session or ask tool unavailable. Opening without saving the question.\n',
+          );
+          return 0;
+        }
+        if (observed === 'child')
+          io.writeStderr('Subagents must relay owner questions to the main session.\n');
+        return observed === 'parked' ? 0 : 2;
+      }
       if (observed) return observed === 'blocked' ? 2 : 0;
     }
     const lookup = await entry.caampAskToolLookup();

@@ -71,7 +71,6 @@ import type {
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
-import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -79,7 +78,7 @@ import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
-import { OWNER_DECISION_LABEL, OWNER_QUESTION_PHASE } from '../tasks/owner-ask.js';
+import { OWNER_DECISION_LABEL, openOwnerQuestionIds } from '../tasks/owner-ask.js';
 import {
   aggregateProjectHandoff,
   handoffCuts,
@@ -1556,20 +1555,6 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
 
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
-
-// The passive board must not initialize the memory domain or read question text.
-function openOwnerQuestionIds(db: DatabaseSync) {
-  try {
-    return db
-      .prepare(`SELECT id FROM main.brain_decisions WHERE context_phase = ?
-      AND confirmation_state = 'proposed' AND decision_category != 'agent_dispatch'
-      ${memoryEligibilityClause('decisions')} ORDER BY id`)
-      .all(OWNER_QUESTION_PHASE)
-      .map((row) => String(row.id));
-  } catch {
-    return null;
-  }
-}
 
 function pendingOwnerQuestions(ids: string[] | null) {
   if (ids?.length === 0) return undefined;

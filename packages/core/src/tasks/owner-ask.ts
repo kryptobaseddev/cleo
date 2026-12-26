@@ -22,10 +22,14 @@
  * @task T14302
  */
 
+import { hash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { toIsoUtc } from '../memory/brain-dates.js';
+import { memoryEligibilityClause } from '../memory/eligibility.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
@@ -293,62 +297,190 @@ export async function askOwnerUnparked(
   return { decisionId: stored.id };
 }
 
-/**
- * Save a native ask before the harness displays it. The dialog carries no task
- * identity. Reuse an exact explicit park or retry, never guess a task to block.
- * Only question text and ordered choices enter the decision store.
- */
-export async function parkAskToolQuestions(cwd: string, env: Env, input: unknown): Promise<void> {
+const nativeQuestions = z.object({
+  questions: z
+    .array(
+      z.object({
+        question: z.string(),
+        options: z.array(z.object({ label: z.string(), description: z.string() })),
+      }),
+    )
+    .min(1)
+    .max(4),
+});
+
+async function askToolContext(cwd: string, env: Env, callId?: string) {
   const { getProjectRoot } = await import('../paths.js');
-  const root = getProjectRoot(cwd);
-  const { resolveBoundSession } = await import('../store/session-store.js');
-  const bound = await resolveBoundSession(root, env, { readOnly: true });
-  const session = bound?.session;
+  let root: string;
+  try {
+    root = getProjectRoot(cwd);
+  } catch (error) {
+    if (
+      error instanceof CleoError &&
+      (error.code === ExitCode.NOT_FOUND || error.code === ExitCode.CONFIG_ERROR)
+    )
+      return null;
+    throw error;
+  }
+  const { resolveBoundSession, isChildSession } = await import('../store/session-store.js');
+  const session = (await resolveBoundSession(root, env, { readOnly: true }))?.session;
   if (
-    !session ||
-    session.status !== 'active' ||
-    (session.spawnedBySessionId && env.CLEO_AGENT_ROLE !== 'lead') ||
-    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session.id) ||
+    (session && isChildSession(session) && env.CLEO_AGENT_ROLE !== 'lead') ||
     env.CLEO_AGENT_ROLE === 'worker' ||
     env.CLEO_AGENT_ROLE === 'subagent'
   ) {
-    // @sync-invariant none:local-only an unbound or child harness cannot park an owner question
-    throw new CleoError(ExitCode.SESSION_UNBOUND, 'Owner questions require a bound main session');
+    // @sync-invariant none:local-only only a main session may put a question to the owner
+    throw new CleoError(ExitCode.AUTONOMOUS_BOUNDARY, 'Subagents must relay owner questions');
   }
-  const { z } = await import('zod');
-  const { questions } = z
-    .object({
-      questions: z
-        .array(
-          z.object({
-            question: z.string().trim(),
-            options: z.array(
-              z.object({ label: z.string().trim(), description: z.string().trim() }),
-            ),
-          }),
-        )
-        .min(1)
-        .max(4),
-    })
-    .parse(input);
-  const requests = questions.map(({ question, options }) => ({
-    question,
-    options,
-    recommended: options[0]?.label ?? '',
+  if (
+    !session ||
+    session.status !== 'active' ||
+    !env.CLAUDE_CODE_SESSION_ID ||
+    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session.id)
+  )
+    return null;
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  // A cold brain bind can require its own schema lease before BEGIN IMMEDIATE.
+  if (callId) await getBrainAccessor(root);
+  // Claude asks serially. A new call or resumed session invalidates the old callback.
+  const key =
+    'owner_ask:' + hash('sha256', JSON.stringify([session.id, env.CLAUDE_CODE_SESSION_ID]));
+  const call = hash('sha256', JSON.stringify([session.resumeCount ?? 0, callId]));
+  return { root, key, call, sessionId: session.id, accessor: await getTaskAccessor(root) };
+}
+
+function matchesQuestion(row: BrainDecisionRow, sessionId: string, request: OwnerQuestionRequest) {
+  return (
+    row.recorderSessionId === sessionId &&
+    row.contextPhase === OWNER_QUESTION_PHASE &&
+    row.confirmationState === 'proposed' &&
+    questionText(row) === request.question &&
+    isDeepStrictEqual(parseOptions(row), request.options)
+  );
+}
+
+function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
+  return questions.map(({ question, options }) => ({
+    question: question.trim(),
+    options: options.map(({ label, description }) => ({
+      label: label.trim(),
+      description: description.trim(),
+    })),
+    recommended: options[0]?.label.trim() ?? '',
   }));
+}
+
+/**
+ * Save the ordered decision IDs with the native call before display.
+ * @param cwd - Project directory.
+ * @param env - Native and CLEO session bindings.
+ * @param callId - Provider tool invocation ID.
+ * @param input - The question tool input.
+ * @returns False for an unbound main session. Failed writes throw.
+ * @remarks The transaction reuses only exact pending questions from the same session.
+ * @example
+ * ```ts
+ * await parkAskToolQuestions(cwd, process.env, event.tool_use_id, event.tool_input);
+ * ```
+ */
+export async function parkAskToolQuestions(cwd: string, env: Env, callId: string, input: unknown) {
+  const context = await askToolContext(cwd, env, callId);
+  if (!context) return false;
+  const { root, sessionId, accessor, key, call } = context;
+  const dialog = nativeQuestions.parse(input);
+  const requests = askToolRequests(dialog);
   for (const request of requests) validateRequest(request);
-  const pending = await openQuestions(root);
-  for (const request of requests) {
+  // Tasks and decisions share the project connection. BEGIN IMMEDIATE covers lookup and insert.
+  await accessor.transaction(async (tx) => {
+    const pending = await openQuestions(root);
+    const ids: string[] = [];
+    for (const request of requests) {
+      const matches = pending.filter((row) => matchesQuestion(row, sessionId, request));
+      if (matches.length > 1) {
+        // @sync-invariant none:input-shape identical task parks cannot be disambiguated by a native call
+        throw new CleoError(ExitCode.VALIDATION_ERROR, 'Ambiguous owner question');
+      }
+      const row = matches[0] ?? (await storeOwnerQuestion(root, 'ask-tool', null, request, env));
+      if (!matches.length) pending.push(row);
+      ids.push(row.id);
+    }
+    await tx.setMetaValue(key, { call, ids, dialog: hash('sha256', JSON.stringify(dialog)) });
+  });
+  return true;
+}
+
+/**
+ * Consume only the current call. Cancellation or an unrecognized answer leaves
+ * the decision proposed. Never store the response, annotations or free text.
+ * @param cwd - Project directory.
+ * @param env - Native and CLEO session bindings.
+ * @param callId - Provider invocation ID, omitted on an interrupt or turn boundary.
+ * @param input - The original question tool input.
+ * @param response - The structured return value, omitted on cancellation.
+ * @returns True when every question received an exact answer.
+ * @remarks Only a matching call can close the original decision through the ask-tool relay.
+ * @example
+ * ```ts
+ * await finishAskToolQuestions(cwd, process.env, event.tool_use_id, event.tool_input, event.tool_response);
+ * ```
+ */
+export async function finishAskToolQuestions(
+  cwd: string,
+  env: Env,
+  callId?: string,
+  input?: unknown,
+  response?: unknown,
+) {
+  const context = await askToolContext(cwd, env, callId);
+  if (!context) return false;
+  const { root, sessionId, accessor, key, call } = context;
+  // Ordinary Stop events should never acquire a write lock.
+  if (!callId && !(await accessor.getMetaValue(key))) return false;
+  return accessor.transaction(async (tx) => {
+    const saved = z
+      .object({ call: z.string(), ids: z.array(z.string()), dialog: z.string() })
+      .safeParse(await accessor.getMetaValue(key));
+    if (!saved.success || (callId && saved.data.call !== call)) return false;
+    await tx.setMetaValue(key, null);
+    if (!callId || !response) return false;
+    const result = z.object({ answers: z.record(z.string(), z.string()) }).safeParse(response);
+    const posted = nativeQuestions.safeParse(input);
     if (
-      pending.some(
-        (row) =>
-          questionText(row) === request.question &&
-          isDeepStrictEqual(parseOptions(row), request.options),
-      )
+      !result.success ||
+      !posted.success ||
+      hash('sha256', JSON.stringify(posted.data)) !== saved.data.dialog
     )
-      continue;
-    pending.push(await storeOwnerQuestion(root, 'ask-tool', null, request, env));
-  }
+      return false;
+    if (typeof response === 'object' && 'questions' in response) {
+      const echoed = nativeQuestions.safeParse(response);
+      if (!echoed.success || !isDeepStrictEqual(echoed.data, posted.data)) return false;
+    }
+    const { ids } = saved.data;
+    const requests = askToolRequests(posted.data);
+    if (
+      ids.length !== requests.length ||
+      new Set(requests.map((r) => r.question)).size !== ids.length
+    )
+      return false;
+    const brain = await getBrainAccessor(root);
+    let complete = true;
+    for (const [index, request] of requests.entries()) {
+      const decisionId = ids[index]!;
+      const asked = await brain.getDecision(decisionId);
+      const option = result.data.answers[posted.data.questions[index]!.question];
+      if (
+        !asked ||
+        !matchesQuestion(asked, sessionId, request) ||
+        !option ||
+        !request.options.some((o) => o.label === option)
+      ) {
+        complete = false;
+        continue;
+      }
+      await answerOwner(root, { decisionId, option, via: 'ask-tool' }, env);
+    }
+    return complete;
+  });
 }
 
 /**
@@ -767,6 +899,29 @@ export async function showOwnerQuestion(
     answeredAt: row !== null && chosen !== undefined ? toIsoUtc(row.createdAt) : null,
     sessionId: row !== null && chosen !== undefined ? row.recorderSessionId : null,
   };
+}
+
+/**
+ * Read only pending decision IDs for the passive lead board.
+ * @param db - The existing project connection, without initializing the memory domain.
+ * @returns Ordered IDs or null when the store cannot be read.
+ * @remarks A null result prevents reuse of a lead cursor when question coverage is unknown.
+ * @example
+ * ```ts
+ * const ids = openOwnerQuestionIds(db);
+ * ```
+ */
+export function openOwnerQuestionIds(db: DatabaseSync) {
+  try {
+    return db
+      .prepare(`SELECT id FROM main.brain_decisions WHERE context_phase = ?
+      AND confirmation_state = 'proposed' AND decision_category != 'agent_dispatch'
+      ${memoryEligibilityClause('decisions')} ORDER BY id`)
+      .all(OWNER_QUESTION_PHASE)
+      .map((row) => String(row.id));
+  } catch {
+    return null;
+  }
 }
 
 async function openQuestions(projectRoot: string) {

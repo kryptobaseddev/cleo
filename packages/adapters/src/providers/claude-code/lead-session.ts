@@ -29,6 +29,7 @@ import {
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { findOnPath, pathDelimiterFor, pathEnvKey, splitPathEnv } from '@cleocode/paths';
 import { createSpawnExecGate, type SpawnScratchAllocator } from '../shared/signing-env.js';
+import { MISSING_OWNER_CLI } from './hooks.js';
 import { type LeadMcpSetup, leadAllowedTools } from './lead-mcp.js';
 
 /** The first user turn of a lead: its instructions are the appended system prompt. */
@@ -100,7 +101,7 @@ export interface LeadBinaries {
  * - `SessionStart` deletes the MCP config file: Claude Code has read it, and
  *   it may hold the mbx server's env secrets. It then requests passive lead
  *   evidence from the resolved Cleo binary before the first response.
- * - `PreToolUse` saves the owner question before the dialog opens.
+ * - `PreToolUse` saves the owner question and `PostToolUse` records its answer.
  * - `Stop` refreshes the lead's crash checkpoint at each turn end, in the
  *   background so it never delays the turn (T15649).
  * - `SessionEnd` removes the spawn's temp directory, ends the lead's CLEO
@@ -136,9 +137,11 @@ export function leadSessionSettings(input: {
   const hook = (command: string, matcher?: string) => [
     { ...(matcher && { matcher }), hooks: [{ type: 'command', command }] },
   ];
-  const park = input.binaries.cleo
-    ? `${shellQuote(input.binaries.cleo)} hook ask-enforce --provider claude-code --park >/dev/null || exit 2`
-    : 'echo "No trusted cleo binary to save the owner question" >&2; exit 2';
+  const cli = input.binaries.cleo && shellQuote(input.binaries.cleo);
+  const ask = `CLEO_AGENT_ROLE=lead ${cli} hook ask-enforce --provider claude-code`;
+  const park = cli
+    ? `[ -x ${cli} ] || { ${MISSING_OWNER_CLI}; }; ${ask} --park >/dev/null || exit 2`
+    : MISSING_OWNER_CLI;
   const refresh = input.binaries.cleo
     ? `CLEO_AGENT_ROLE=lead ${shellQuote(input.binaries.cleo)} hook stop --provider claude-code --refresh-lead-checkpoint </dev/null >/dev/null 2>&1 &`
     : null;
@@ -146,6 +149,7 @@ export function leadSessionSettings(input: {
     hooks: {
       SessionStart: hook(start.join(' && ')),
       PreToolUse: hook(park, LEAD_ASK_TOOL),
+      ...(cli && { PostToolUse: hook(`${ask} >/dev/null; exit 0`, LEAD_ASK_TOOL) }),
       ...(refresh && { Stop: hook(refresh) }),
       SessionEnd: hook(`${end.join('; ')}; true`),
     },
