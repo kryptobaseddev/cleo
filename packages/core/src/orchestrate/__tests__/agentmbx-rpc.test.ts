@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { createAgentMbxClient, type MbxRunner } from '../agentmbx.js';
 import {
   createMbxRpcClient,
+  joinMbxSession,
   type MbxRpcCall,
   type MbxRpcClient,
   type MbxRpcResult,
@@ -77,6 +78,39 @@ async function fixture(
 }
 
 describe('AgentMBX MBXRPC1 client', () => {
+  it.each([
+    3, 4,
+  ])('T15876: verifies both session ids only on supporting revision %i peers', async (revision) => {
+    const args = { cli: 'claude', harness_session_id: 'a', cleo_session_id: 'mine' };
+    const server = await fixture(
+      (request) => ({
+        v: 1,
+        id: request['id'],
+        ok: true,
+        data:
+          request['verb'] === 'version'
+            ? {
+                agentmbx: 'fixture',
+                rpc: [1],
+                rpc_revision: revision,
+                verbs: ['version', 'session.join'],
+              }
+            : { ...args, mailbox: null, seat_epoch: null },
+      }),
+      true,
+    );
+    try {
+      expect(await joinMbxSession(server.client, 'claude', 'a', 'mine')).toBe(true);
+      expect(await joinMbxSession(server.client, 'claude', 'b', 'mine')).toBe(revision < 4);
+      expect(await joinMbxSession(server.client, 'claude', 'a', 'other')).toBe(revision < 4);
+      if (revision === 4)
+        expect(server.requests[1]).toMatchObject({ v: 1, verb: 'session.join', args });
+      else expect(server.requests).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('caches capabilities and preserves CLI-shaped arguments and response data', async () => {
     const server = await fixture((request) => ({
       v: 1,

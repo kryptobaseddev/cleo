@@ -89,16 +89,17 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
   bindCallingTerminalKinds,
+  checkSessionResume,
   commitSessionEnd,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
   leadSessionFix,
+  linkSessionSuccessor,
   readSessionEnd,
   refuseAmbiguousHarness,
   resolveBoundSession,
   resolveHarnessParent,
-  resolveSessionForRead,
   SESSION_UNBOUND_ALTERNATIVES,
   SESSION_UNBOUND_FIX,
   type SessionBindingSource,
@@ -516,24 +517,6 @@ export async function taskWorkHistory(
 // Session lifecycle ops
 // ---------------------------------------------------------------------------
 
-/**
- * Whether a READ-ONLY surface is showing a session the caller is not bound to
- * (T12500). `false` when an explicit session id was supplied, when the caller
- * is bound, when no session is active, or when the store cannot be read.
- *
- * @param projectRoot - Project root for DB resolution.
- * @param explicitSessionId - A session id the caller named explicitly.
- * @returns `true` only when the session on display is a newest-active guess.
- */
-async function isCallerUnbound(projectRoot: string, explicitSessionId?: string): Promise<boolean> {
-  if (explicitSessionId) return false;
-  try {
-    return (await resolveSessionForRead(projectRoot)).unbound;
-  } catch {
-    return false;
-  }
-}
-
 /** Wording of the identity that holds the caller's session, per binding tier (T12530). */
 const HELD_VIA_LABEL: Readonly<Record<SessionBindingSource, string>> = {
   terminal: 'This terminal',
@@ -748,7 +731,7 @@ export async function sessionStart(
     }
 
     // T4959: Chain linking — find most recent ended session for same scope
-    const previousSessionId = await findNewestEndedSession(
+    const predecessor = await findNewestEndedSession(
       accessor,
       { scopeType: scope.type },
       (s: Session) =>
@@ -837,10 +820,6 @@ export async function sessionStart(
     currentMeta.generation = ((currentMeta.generation as number) || 0) + 1;
     await accessor.setMetaValue('file_meta', currentMeta);
 
-    // T4959: Set chain fields on new session
-    if (previousSessionId) {
-      newSession.previousSessionId = previousSessionId;
-    }
     if (agentIdentifier) {
       newSession.agentIdentifier = agentIdentifier;
     }
@@ -848,9 +827,14 @@ export async function sessionStart(
     // Insert new session FIRST — FK constraints require the target row to exist
     // before predecessor.nextSessionId can reference it.
     await accessor.upsertSingleSession(newSession);
+    const previousSessionId =
+      predecessor && (await linkSessionSuccessor(predecessor, sessionId, projectRoot))
+        ? predecessor
+        : null;
+    if (previousSessionId) newSession.previousSessionId = previousSessionId;
 
     // T12499: bind this terminal / harness to the new session so its later
-    // short-lived `cleo` calls resolve it before any newest-active fallback.
+    // short-lived `cleo` calls resolve it.
     // Runs before grade mode below exports CLEO_SESSION_ID into this process.
     // T14869: report what binds the caller; an env export is needed only
     // when nothing does.
@@ -863,16 +847,6 @@ export async function sessionStart(
         { sessionId, agentId: agentIdentifier },
         supersededFrom,
       );
-    }
-
-    // Now update predecessor's nextSessionId
-    if (previousSessionId) {
-      const sessions = await accessor.loadSessions({ id: previousSessionId });
-      const pred = sessions.find((s: Session) => s.id === previousSessionId);
-      if (pred) {
-        pred.nextSessionId = sessionId;
-        await accessor.upsertSingleSession(pred);
-      }
     }
 
     // Enable grade mode
@@ -1460,6 +1434,7 @@ export async function sessionResume(
       return engineError('E_NOT_FOUND', `Session '${sessionId}' not found`);
     }
 
+    await checkSessionResume(session, projectRoot);
     const { resumeAsHolder } = await import('../sessions/role-guard.js');
     if (session.status === 'active') {
       // T12500: resuming an already-active session is how a new terminal
@@ -2093,13 +2068,12 @@ export async function sessionBriefing(
     const resolvedSessionId =
       options?.sessionId ?? (await resolveFocusSessionId(projectRoot)) ?? undefined;
 
-    const [briefing, instructionDelivery, unbound] = await Promise.all([
+    const [briefing, instructionDelivery] = await Promise.all([
       computeBriefing(projectRoot, {
         ...options,
         ...(resolvedSessionId ? { activeSessionId: resolvedSessionId } : {}),
       }),
       refreshGlobalInstructionDelivery(),
-      isCallerUnbound(projectRoot, options?.sessionId),
     ]);
     // T12684: a stale focus pointer is a coded warning on the envelope too.
     if (briefing.staleFocus) {
@@ -2115,13 +2089,11 @@ export async function sessionBriefing(
     }
     // T14327: a bound session records the protocol version its briefing
     // delivered (best-effort; a failed write never fails the briefing).
-    if (resolvedSessionId && !unbound) await recordInjectionVersion(projectRoot, resolvedSessionId);
-    // T12500 — read-only: the briefing may describe the newest active session
-    // for an unbound caller, but says so.
+    if (resolvedSessionId) await recordInjectionVersion(projectRoot, resolvedSessionId);
     return engineSuccess({
       ...briefing,
       instructionDelivery,
-      ...(unbound ? { unbound: true as const } : {}),
+      ...(!resolvedSessionId ? { unbound: true as const } : {}),
     });
   } catch (err: unknown) {
     return toEngineError(err, 'E_INTERNAL', 'Failed to compute briefing');

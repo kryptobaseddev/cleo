@@ -330,26 +330,27 @@ export async function lookupCliSession(
   req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
 ): Promise<string | null> {
   try {
-    const { resolveBoundSessionId, takeCrashResumeNotices } = await import(
+    const { requireBoundSession, resolveBoundSessionId, takeCrashResumeNotices } = await import(
       '@cleocode/core/store/session-store'
     );
     // T14863: a pure-read claim op resolves its caller without writing a binding row.
     const status = req?.domain === 'session' && req.operation === 'status';
     const readOnly = status || (req !== undefined && isPureReadClaimOp(req));
-    const id = await resolveBoundSessionId(
-      undefined,
-      undefined,
-      readOnly ? { readOnly } : undefined,
-    );
+    const binding =
+      req?.domain === 'session' && (req.operation === 'start' || req.operation === 'resume');
+    const id =
+      req?.gateway === 'mutate' && !binding
+        ? ((await requireBoundSession(`run ${req.domain}.${req.operation}`))?.id ?? null)
+        : await resolveBoundSessionId(undefined, undefined, { readOnly });
     // T14996: a session resumed after a crash under the same provider id is reported once.
     for (const notice of takeCrashResumeNotices()) reportSessionNotice(req, notice);
     return id;
   } catch (error) {
     if (
       req?.gateway === 'mutate' &&
-      req.domain !== 'session' &&
       error instanceof CleoError &&
-      error.code === ExitCode.SESSION_AMBIGUOUS
+      (error.code === ExitCode.SESSION_UNBOUND ||
+        (req.domain !== 'session' && error.code === ExitCode.SESSION_AMBIGUOUS))
     )
       throw error;
     return null;

@@ -365,7 +365,7 @@ describe('crash-safe sessions (T14996)', () => {
     const { closed } = await closeOrphanedSessions(env.tempDir, {
       now,
       isHarnessLive: DEAD,
-      keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'new', 900003, '/w/T1'),
+      keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900003, '/w/T1'),
     });
 
     expect(closed).toHaveLength(1);
@@ -483,7 +483,7 @@ describe('crash-safe sessions (T14996)', () => {
     expect(second.error?.code).toBe('E_SESSION_CONFLICT');
   });
 
-  it('AC5: the same harness and worktree continues the crash silently; another harness adopts explicitly', async () => {
+  it('AC5: only the same conversation in the same worktree continues a closed crash', async () => {
     await crash(env, now);
     const elsewhere = await startImplicitSession(env.tempDir, {
       now,
@@ -494,12 +494,10 @@ describe('crash-safe sessions (T14996)', () => {
     expect(elsewhere?.closed).toEqual([]);
     expect(elsewhere?.continuedFrom).toBeNull();
 
-    const same = await startImplicitSession(env.tempDir, {
-      now,
-      isHarnessLive: DEAD,
-      keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'new', 900005, '/w/T1'),
-    });
-    expect(same?.closed).toEqual([CRASHED]);
+    const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900005, '/w/T1');
+    const { closed } = await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    expect(closed.map((row) => row.sessionId)).toEqual([CRASHED]);
+    const same = await startImplicitSession(env.tempDir, { now, isHarnessLive: DEAD, keys });
     expect(same?.continuedFrom).toBe(CRASHED);
     expect(same?.adopted).toEqual(['T001', 'T002']);
     expect(same?.notice).toBe(`resumed orphan ${CRASHED}, adopted claims T001, T002`);
@@ -818,13 +816,19 @@ describe('crash-safe sessions (T14996)', () => {
       worktree: 'worktree:/w/T1',
       harness: 'claude',
       agent: null,
+      conversation: expect.stringMatching(/^[a-f0-9]{32}$/),
     });
     expect(
       harnessSignature([
         { key: 'env:CLAUDE_CODE_SESSION_ID=a|agent:worker-1', kind: 'agent' },
         { key: 'env:CLAUDE_CODE_SESSION_ID=a', kind: 'provider' },
       ]),
-    ).toEqual({ worktree: null, harness: 'CLAUDE_CODE_SESSION_ID', agent: 'worker-1' });
+    ).toEqual({
+      worktree: null,
+      harness: 'CLAUDE_CODE_SESSION_ID',
+      agent: 'worker-1',
+      conversation: expect.stringMatching(/^[a-f0-9]{32}$/),
+    });
   });
   // ── Review of e9097c46 (safety before coverage) ─────────────────────────
 
@@ -994,14 +998,15 @@ describe('crash-safe sessions (T14996)', () => {
     expect(again?.adopted).toEqual([]);
   });
 
-  it('review 6: a crashed worktree binding no longer captures a new harness; same harness continues, another adopts', async () => {
+  it('T15876: a new conversation in the same harness and worktree cannot inherit a crash', async () => {
     await crash(env, now);
     const sameHarness = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'fresh', 900012, '/w/T1');
     // The worktree still names the crashed session, but it is proven gone.
     expect(await resolveTerminalBinding(env.tempDir, sameHarness)).toBeNull();
     const same = await startImplicitSession(env.tempDir, { now, keys: sameHarness });
-    expect(same?.continuedFrom).toBe(CRASHED);
-    expect(same?.notice).toBe(`resumed orphan ${CRASHED}, adopted claims T001, T002`);
+    expect(same?.continuedFrom).toBeNull();
+    expect(same?.adopted).toEqual([]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
     expect((await resolveTerminalBinding(env.tempDir, sameHarness))?.session.id).toBe(
       same?.sessionId,
     );

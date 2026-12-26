@@ -838,24 +838,13 @@ export async function computeBriefing(
   try {
     const { buildRetrievalBundle } = await import('../memory/brain-retrieval.js');
 
-    // T9975/T11640: Resolve the CALLER's session via explicit param → identity
-    // resolution (connection-handle → CLEO_SESSION_ID → most-recent-active).
-    // `resolveCurrentSession` honours the env-named session in the engine layer
-    // before calling computeBriefing; here we prefer whatever
-    // `params.activeSessionId` was passed down, then fall back to the resolver.
-    let activeSessionObj = params.activeSessionId
+    const activeSessionObj = params.activeSessionId
       ? await (async () => {
           const sessions = await accessor.loadSessions({ id: params.activeSessionId });
           return sessions.find((s) => s.id === params.activeSessionId) ?? null;
         })()
       : await accessor.resolveCurrentSession();
-    // Display fallback (SCAN-meaning): if the resolved/pinned session is
-    // ended/missing, revert to the most-recent ACTIVE row so the briefing still
-    // surfaces *a* live session rather than an ended one.
-    if (!activeSessionObj || activeSessionObj.status !== 'active') {
-      activeSessionObj = await accessor.getActiveSession(); // get-active-session-allowed: read-only display fallback; sessionBriefing labels it `unbound` (T12500)
-    }
-    const activeSessionId = activeSessionObj?.id ?? '';
+    const activeSessionId = activeSessionObj?.status === 'active' ? activeSessionObj.id : '';
     const activePeerId =
       ((activeSessionObj as Record<string, unknown> | null)?.['activePeerId'] as
         | string

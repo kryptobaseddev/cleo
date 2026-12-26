@@ -505,10 +505,10 @@ describe('provider ids inherited from an outer harness (T15661)', () => {
 });
 
 describe('restart in another Orca profile (T15777)', () => {
-  async function profile(pid: number, agent?: string) {
+  async function profile(pid: number, agent?: string, conversation = pid) {
     const dir = join(root, 'orca', String(pid));
     await mkdir(dir, { recursive: true });
-    sim.env = { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_SESSION_ID: `thread-${pid}` };
+    sim.env = { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_SESSION_ID: `thread-${conversation}` };
     if (agent) sim.env.CLEO_AGENT_ID = agent;
     vi.stubEnv('CLEO_AGENT_ID', agent);
     vi.stubEnv('CLEO_AGENT_ROLE', undefined);
@@ -540,7 +540,7 @@ describe('restart in another Orca profile (T15777)', () => {
       startedAt: new Date().toISOString(),
       notes: [IMPLICIT_SESSION_NOTE],
     });
-    await profile(900002, 'axiom-lead');
+    await profile(900002, 'axiom-lead', 900001);
     expect(await sessionStatus(root)).toMatchObject({
       success: true,
       data: { bindingSource: 'agent', session: { id }, taskWork: { currentTask: 'T1' } },
@@ -549,6 +549,16 @@ describe('restart in another Orca profile (T15777)', () => {
     expect((await startImplicitSession(root))?.sessionId).toBe(id);
     expect((await acc.loadSingleTask('T1'))?.claim?.sessionId).toBe(id);
     expect(await listSessions({}, root)).toHaveLength(2);
+  });
+
+  it('T15876: an agent name is insufficient to resume a different conversation', async () => {
+    const id = await crash();
+    await profile(900002, 'axiom-lead');
+    expect(await sessionStatus(root)).toMatchObject({
+      data: { unbound: true, session: null, hasActiveSession: false },
+    });
+    expect(await resolveBoundSessionId(root)).toBeNull();
+    expect((await (await getTaskAccessor(root)).loadSingleTask('T1'))?.claim?.sessionId).toBe(id);
   });
 
   it('does not give a crashed Claude session to a Codex agent with the same name', async () => {
@@ -601,7 +611,7 @@ describe('restart in another Orca profile (T15777)', () => {
     }
   });
 
-  it('recovers a bare caller from its project mailbox, then resolves the new provider key', async () => {
+  it('T15876: even a verified mailbox cannot override a different conversation', async () => {
     const id = await crash();
     await profile(900002);
     const holder = { cli: 'claude', session_id: 'another-thread' };
@@ -632,14 +642,15 @@ describe('restart in another Orca profile (T15777)', () => {
       vi.stubEnv('CLEO_AGENT_ROLE', undefined);
       expect(await sessionStatus(root)).toMatchObject({
         success: true,
-        data: { bindingSource: 'mailbox', session: { id } },
+        data: { unbound: true, hasActiveSession: false, session: null },
       });
     } finally {
       vi.useRealTimers();
       spy.mockRestore();
       vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
     }
-    expect(await resolveBoundSessionId(root)).toBe(id);
+    expect(await resolveBoundSessionId(root)).toBeNull();
+    expect((await getSession(id, root))?.status).toBe('active');
   });
 
   it('refuses both reads and implicit starts before changing either candidate', async () => {

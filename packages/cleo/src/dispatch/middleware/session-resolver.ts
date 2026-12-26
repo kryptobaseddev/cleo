@@ -130,7 +130,10 @@ export function createSessionResolver(
           return next();
         }
       } catch (error) {
-        if (error instanceof CleoError && error.code === ExitCode.SESSION_AMBIGUOUS)
+        if (
+          error instanceof CleoError &&
+          (error.code === ExitCode.SESSION_AMBIGUOUS || error.code === ExitCode.SESSION_UNBOUND)
+        )
           return ambiguousSession(req, error);
         // Silent failure — many CLI commands don't need a session
       }
@@ -173,7 +176,10 @@ export function createSessionResolver(
       try {
         started = startImplicit ? await startImplicit(req) : null;
       } catch (error) {
-        if (error instanceof CleoError && error.code === ExitCode.SESSION_AMBIGUOUS)
+        if (
+          error instanceof CleoError &&
+          (error.code === ExitCode.SESSION_AMBIGUOUS || error.code === ExitCode.SESSION_UNBOUND)
+        )
           return ambiguousSession(req, error);
         // An implicit start that fails leaves the call unbound, as before.
       }

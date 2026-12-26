@@ -48,6 +48,31 @@ export const TASK_CLAIM_DISPATCH_ACTION = 'task_claim_dispatch';
  */
 export const DISPATCH_TAKEOVER_WINDOW_MS = 10 * 60 * 1000;
 
+/** Default silence, in minutes, after which a claim holder counts as offline. */
+export const DEFAULT_UNOWNED_AFTER_MINUTES = 60;
+
+/** Environment variable overriding {@link DEFAULT_UNOWNED_AFTER_MINUTES}. */
+export const UNOWNED_AFTER_ENV = 'CLEO_UNOWNED_AFTER_MINUTES';
+
+/**
+ * The offline threshold in milliseconds: `minutes` when given, else
+ * `CLEO_UNOWNED_AFTER_MINUTES`, else {@link DEFAULT_UNOWNED_AFTER_MINUTES}.
+ * A value that is not a positive number falls back to the default.
+ *
+ * @param minutes - Explicit threshold in minutes (`--offline-minutes`).
+ * @returns The threshold in milliseconds.
+ * @example
+ * ```ts
+ * unownedThresholdMs(90); // 5_400_000
+ * ```
+ */
+export function unownedThresholdMs(minutes?: number): number {
+  const env = Number(process.env[UNOWNED_AFTER_ENV]);
+  const chosen = minutes ?? (Number.isFinite(env) && env > 0 ? env : undefined);
+  const valid = chosen !== undefined && Number.isFinite(chosen) && chosen > 0;
+  return (valid ? chosen : DEFAULT_UNOWNED_AFTER_MINUTES) * 60_000;
+}
+
 /** Default claim lease: 30 minutes, renewed by the holder's activity. */
 export const DEFAULT_TASK_CLAIM_LEASE_MS = 30 * 60 * 1000;
 

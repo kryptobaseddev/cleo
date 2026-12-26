@@ -9,8 +9,7 @@
  *     binds the caller, and the mutation then proceeds on THAT session.
  *  3. With no active session at all there is nothing ambiguous: the existing
  *     `E_SESSION_NOT_FOUND` behaviour is kept.
- *  4. Read-only status still shows the newest session to an unbound caller but
- *     labels it `unbound: true`; a bound caller sees its own session unlabelled.
+ *  4. Read-only status never presents another agent’s session to an unbound caller.
  *  5. Safestop and switch from an unbound terminal end / suspend nothing.
  *  6. Spawn allocates the child's own session, never the orchestrator's, and
  *     refuses (E_SESSION_UNBOUND) rather than inheriting it when allocation fails.
@@ -66,6 +65,7 @@ optOutOfForeignKeys();
 
 /** Every env var the resolvers read — cleared so the host terminal cannot leak in. */
 const IDENTITY_ENV_VARS: readonly string[] = [
+  'CLEO_AGENT_ID',
   ...SESSION_ENV_KEY_PRECEDENCE,
   ...TERMINAL_KEY_SOURCES.flatMap((s) =>
     s.qualifierEnvVar ? [s.envVar, s.qualifierEnvVar] : [s.envVar],
@@ -96,6 +96,7 @@ describe('unbound callers (T12500)', () => {
   let tempDir: string;
 
   beforeEach(async () => {
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     vi.stubEnv('CLEO_ROOT', undefined);
     vi.stubEnv('CLEO_DIR', undefined);
     clearIdentityEnv();
@@ -113,6 +114,7 @@ describe('unbound callers (T12500)', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     try {
       const { closeAllDatabases } = await import('../../store/sqlite.js');
@@ -223,21 +225,82 @@ describe('unbound callers (T12500)', () => {
     expect(res.error?.code).toBe('E_SESSION_NOT_FOUND');
   });
 
-  it('read-only status shows the newest session to an unbound caller, labelled unbound', async () => {
+  it('T15876: a resumed conversation A never sees or writes as the newest live conversation B', async () => {
+    const b = { CLAUDE_CODE_SESSION_ID: 'claude-bbbb' };
+    const sessionB = await startIn(b, 'agent-b');
+    await inTerminal(TERMINAL_A, async () => {
+      const status = await sessionStatus(tempDir);
+      expect(status.data).toMatchObject({
+        unbound: true,
+        hasActiveSession: false,
+        session: null,
+        fix: expect.stringContaining('cleo session start'),
+      });
+      expect(JSON.stringify(status)).not.toContain(sessionB);
+      expect(await resolveSessionForRead(tempDir)).toEqual({ unbound: true, session: null });
+      await expect(requireBoundSession('write', tempDir)).rejects.toMatchObject({
+        code: ExitCode.SESSION_UNBOUND,
+        fix: expect.stringContaining('CLEO_SESSION_ID'),
+      });
+    });
     const sessionA = await startIn(TERMINAL_A, 'agent-a');
-    const sessionB = await startIn(TERMINAL_B, 'agent-b');
+    await startIn(TERMINAL_B, 'pane');
+    expect((await inTerminal(TERMINAL_A, () => sessionStatus(tempDir))).data).toMatchObject({
+      session: { id: sessionA },
+      bindingSource: 'conversation',
+    });
+    expect(await inTerminal(TERMINAL_A, () => resolveBoundSessionId(tempDir))).toBe(sessionA);
+    expect((await inTerminal(TERMINAL_B, () => sessionStatus(tempDir))).data?.bindingSource).toBe(
+      'pane',
+    );
+    expect(await statusOf(sessionB)).toBe('active');
+  });
 
-    const unbound = await inTerminal(TERMINAL_C, () => sessionStatus(tempDir));
-    expect(unbound.success).toBe(true);
-    expect(unbound.data?.session?.id).toBe(sessionB);
-    expect(unbound.data?.unbound).toBe(true);
+  it('T15876: rejects a crossed agent or conversation even with an explicit session id', async () => {
+    const id = await startIn(TERMINAL_A, 'agent-a');
+    const own = { ...TERMINAL_A, CLEO_SESSION_ID: id, CLEO_AGENT_ID: 'agent-a' };
+    expect((await inTerminal(own, () => sessionStatus(tempDir))).data?.bindingSource).toBe('env');
+    for (const vars of [
+      { ...TERMINAL_A, CLEO_AGENT_ID: 'agent-b' },
+      { CLAUDE_CODE_SESSION_ID: 'claude-bbbb', CLEO_AGENT_ID: 'agent-b' },
+      { ...own, CLEO_AGENT_ID: 'agent-b' },
+      { ...own, CLAUDE_CODE_SESSION_ID: 'claude-bbbb' },
+    ]) {
+      await inTerminal(vars, async () => {
+        expect(await resolveBoundSessionId(tempDir)).toBeNull();
+        await expect(requireBoundSession('write', tempDir)).rejects.toMatchObject({
+          code: ExitCode.SESSION_UNBOUND,
+          fix: expect.stringContaining('cleo session start'),
+        });
+        expect((await sessionStatus(tempDir, id)).data?.callerSessionId).toBeNull();
+      });
+    }
+  });
 
-    const bound = await inTerminal(TERMINAL_A, () => sessionStatus(tempDir));
-    expect(bound.data?.session?.id).toBe(sessionA);
-    expect(bound.data).not.toHaveProperty('unbound');
+  it('T15876: long idle bindings need explicit selection', async () => {
+    const id = await startIn(TERMINAL_A, 'agent-a');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 6 * 60 * 60 * 1000);
+      expect(await inTerminal(TERMINAL_A, () => resolveBoundSessionId(tempDir))).toBeNull();
+      expect(
+        await inTerminal({ ...TERMINAL_A, CLEO_SESSION_ID: id }, () =>
+          resolveBoundSessionId(tempDir),
+        ),
+      ).toBe(id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
-    const read = await inTerminal(TERMINAL_C, () => resolveSessionForRead(tempDir));
-    expect(read).toMatchObject({ unbound: true });
+  it('T15876: an ended session can have only one successor', async () => {
+    const id = await startIn(TERMINAL_A, 'agent-a');
+    await inTerminal(TERMINAL_A, () => sessionEnd(tempDir));
+    const first = await startIn(TERMINAL_A, 'agent-a');
+    const second = await startIn(TERMINAL_B, 'agent-b');
+    expect((await getSession(first, tempDir))?.previousSessionId).toBe(id);
+    expect((await getSession(second, tempDir))?.previousSessionId).toBeFalsy();
+    expect((await getSession(id, tempDir))?.nextSessionId).toBe(first);
   });
 
   it('safestop and switch from an unbound terminal end or suspend nobody', async () => {
@@ -258,6 +321,7 @@ describe('binding specificity, SDK end, harness env ids, stale sessions (T12500 
   let tempDir: string;
 
   beforeEach(async () => {
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     vi.stubEnv('CLEO_ROOT', undefined);
     vi.stubEnv('CLEO_DIR', undefined);
     clearIdentityEnv();
@@ -275,6 +339,7 @@ describe('binding specificity, SDK end, harness env ids, stale sessions (T12500 
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     try {
       const { closeAllDatabases } = await import('../../store/sqlite.js');
@@ -460,6 +525,7 @@ describe('spawn session allocation (T12500)', () => {
   let tempDir: string;
 
   beforeEach(async () => {
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     vi.stubEnv('CLEO_ROOT', undefined);
     vi.stubEnv('CLEO_DIR', undefined);
     clearIdentityEnv();
@@ -476,6 +542,7 @@ describe('spawn session allocation (T12500)', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     try {
       const { closeAllDatabases } = await import('../../store/sqlite.js');

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 /** AgentMBX daemon verbs supported by MBXRPC1. */
 export const MBX_RPC_VERBS = [
   'version',
+  'session.join',
   'send',
   'inbox',
   'status',
@@ -122,6 +123,27 @@ function normalizeTimeout(value: number): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Ask a capable peer to corroborate an already verified local binding. */
+export async function joinMbxSession(
+  rpc: MbxRpcClient,
+  cli: string,
+  harnessId: string,
+  sessionId: string,
+): Promise<boolean> {
+  const caps = await rpc.capabilities();
+  if (!caps || caps.rpcRevision < 4 || !caps.verbs.includes('session.join')) return true;
+  const result = await rpc.call({
+    verb: 'session.join',
+    args: { cli, harness_session_id: harnessId, cleo_session_id: sessionId },
+  });
+  return (
+    result.ok &&
+    isRecord(result.data) &&
+    result.data['harness_session_id'] === harnessId &&
+    result.data['cleo_session_id'] === sessionId
+  );
 }
 
 function isOutcome(value: unknown): value is MbxRpcOutcome {

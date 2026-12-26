@@ -30,6 +30,7 @@ import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   bindCallingTerminal,
+  checkSessionResume,
   findSessionStartConflicts,
   getSession,
   requireOwnedSessionForEnd,
@@ -549,26 +550,8 @@ export async function sessionStatus(
       ? getSession(params.sessionId, projectRoot)
       : null;
   }
-  // T12500: the caller's BOUND session first. Only when unbound does this fall
-  // back to the newest active row — acceptable here because every caller is
-  // read-only (SDK `sessions.status()`, `status`) or an existence check
-  // (session enforcement: "is ANY session active?"). Mutations never use it.
   const bound = (await resolveBoundSession(projectRoot))?.session;
-  if (bound?.status === 'active') return bound;
-  // T14853: only the active rows. This runs on EVERY mutation through session
-  // enforcement; the old whole-table read pulled every ended session's
-  // debrief/handoff JSON (780 MB on one store) and aborted `cleo add` with a
-  // V8 OOM (exit 134) before it could report its validation error.
-  const accessor = await getTaskAccessor(projectRoot);
-  const sessions = await accessor.loadSessions({ status: 'active' });
-  const active = sessions
-    .filter((s: Session) => s.status === 'active')
-    // get-active-session-allowed: read-only / existence fallback for an UNBOUND caller (see above)
-    .sort(
-      (a: Session, b: Session) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
-    )[0];
-
-  return active ?? null;
+  return bound?.status === 'active' ? bound : null;
 }
 
 /**
@@ -591,6 +574,7 @@ export async function resumeSession(
     });
   }
 
+  await checkSessionResume(session, projectRoot);
   if (session.status === 'active' || session.status === 'orphaned' || session.status === 'ended') {
     const { resumeAsHolder } = await import('./role-guard.js');
     await resumeAsHolder(projectRoot, accessor, session.id, async () => {
