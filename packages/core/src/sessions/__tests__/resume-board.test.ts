@@ -3686,7 +3686,9 @@ describe('project anchors beyond recent sessions', () => {
                   const board = await readResumeLead(root, false, true, compact);
                   check(board, boardMin[older / 5]!, true);
                   if (board.prCheck.state === 'live' && board.prCheck.headsOmitted)
-                    expect(board.headsRead).toMatch(/^cleo session board --lead --cursor heads\.0\./);
+                    expect(board.headsRead).toMatch(
+                      /^cleo session board --lead --cursor heads\.0\./,
+                    );
                   expect(board.roots.map((row) => row.id)).toEqual(['T9001', 'T9002', 'T9003']);
                   if ((moved || !compact) && older / 5 < threeNotes)
                     expect(board.roots.every((row) => row.note)).toBe(true);
