@@ -17,6 +17,7 @@
  */
 
 import type { DoneBlockedDetails } from '@cleocode/contracts';
+import { withQueryCache } from '@cleocode/paths';
 import { dispatchRaw } from '../../dispatch/adapters/cli.js';
 import { withoutOutputPointer } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
@@ -60,7 +61,9 @@ async function runBatchDone(
 ): Promise<void> {
   if (plan) {
     const { planTaskDone } = await import('@cleocode/core/tasks/done-plan.js');
-    const plans = await Promise.all(taskIds.map((id) => planTaskDone(id, options)));
+    const plans = await withQueryCache(() =>
+      Promise.all(taskIds.map((id) => planTaskDone(id, options))),
+    );
     const data = { plans: plans.map((p, i) => ({ taskId: taskIds[i], ...p })) };
     return cliOutput(data, { command: 'done', operation: 'tasks.done.plan' });
   }

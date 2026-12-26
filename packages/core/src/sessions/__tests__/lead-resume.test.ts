@@ -15,6 +15,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
   captureSessionHolds,
+  listLeadDirectives,
   retireLeadDirective,
 } from '../../store/lead-directives.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
@@ -22,6 +23,7 @@ import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { updateTask } from '../../tasks/update.js';
+import { parseLeadCheckpointNote } from '../handoff-note.js';
 import { readLeadStartup } from '../lead-startup.js';
 import {
   computeFittedResumeBoard,
@@ -238,6 +240,90 @@ afterEach(async () => {
 });
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
+  it.each([
+    'single',
+    'multiple',
+    'receipt only',
+  ])('T15814 Axiom T4009/132–133 refuses a moved head and marks an offline save (%s)', async (source) => {
+    const link = await linkTaskPr(
+      root,
+      { taskId: 'T4010', prNumber: 430 },
+      { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+    );
+    const rows = [{ number: 430, head: HEAD, receiptId: link.id }];
+    const other = { number: 431, head: 'c'.repeat(40), disposition: 'Await review' };
+    const openPRs = source === 'multiple' ? [other, ...rows] : rows;
+    note('T4010', source === 'receipt only' ? DIRECTIVE : JSON.stringify({ openPRs }));
+    note('T4009', ...Array.from({ length: 131 }, (_, i) => `Progress ${i}`));
+    const save = () =>
+      updateTask(
+        {
+          taskId: 'T4009',
+          notes: 'Review PR #430',
+          checkpointPr: 430,
+          checkpointBlockers: BLOCKERS,
+        },
+        root,
+      );
+    const nodes = openPRs.map(({ number, head }) => ({ number, headRefOid: head }));
+    const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+      JSON.stringify({
+        data: {
+          repository: {
+            id: 'repo',
+            p430: { number: 430, state: 'OPEN' },
+            pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+          },
+        },
+      }),
+    );
+    gh.mockClear();
+    const first = await save();
+    expect(first.task.notes).toHaveLength(132);
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect(first.task.notes?.at(-1)).not.toContain('headsUnverified');
+    expect(await read()).toMatchObject({ status: 'checked' });
+
+    // gh pr update-branch moves the head without changing the local receipt or root.
+    const target = nodes.find((row) => row.number === 430)!;
+    target.headRefOid = 'b'.repeat(40);
+    gh.mockClear();
+    await expect(save()).rejects.toMatchObject({
+      message: expect.stringContaining('#430'),
+      fix: expect.stringContaining('cleo review refresh --task T4010'),
+    });
+    expect(gh).toHaveBeenCalledTimes(1);
+    const accessor = await getTaskAccessor(root);
+    expect((await accessor.loadSingleTask('T4009'))?.notes).toEqual(first.task.notes);
+
+    gh.mockClear()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('offline'));
+    const next = await save();
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect(next.task.notes).toHaveLength(133);
+    const stored = next.task.notes?.at(-1) ?? '';
+    expect(parseLeadCheckpointNote(stored)).toMatchObject({
+      headsUnverified: true,
+      leadHandoff: { revisionSha: HEAD, receiptId: link.id, blockers: BLOCKERS },
+    });
+    for (const prs of [true, false]) {
+      expect(await read(prs)).toMatchObject({
+        status: 'unconfirmed',
+        checkpoint: { freshness: 'unknown', pr: { number: 430, head: HEAD, state: 'unknown' } },
+        blockers: BLOCKERS,
+      });
+    }
+    expect(await read()).toMatchObject({
+      status: 'unconfirmed',
+      checkpoint: { freshness: 'stale', prChanges: { headMoved: [430] } },
+    });
+    target.headRefOid = HEAD;
+    expect((await read())?.status).toBe(source === 'receipt only' ? 'unconfirmed' : 'checked');
+    note('T4009', stored.replace(',"headsUnverified":true', ''));
+    expect((await read(false))?.statusReason).toContain('Checkpoint source changed.');
+  });
+
   it.each([
     334, 400,
   ])('T15799 recovers the pre-T15589 handoff at /128 naming PR #%i', async (pr) => {
@@ -524,6 +610,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it('shows 45 STOPs whole on the lead board with --prs and a matching handoff (T15642)', async () => {
     await addStops(0, 45);
+    const directives = await listLeadDirectives(root);
+    expect(new Set(directives.map((d) => d.createdAt)).size).toBe(45);
     const board = await readResumeLead(root, false, true);
     expect(bytes(board)).toBeLessThanOrEqual(8192);
     expect(board.directives?.current.map((d) => d.text)).toEqual(
@@ -630,14 +718,31 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     // The named read returns the rule itself.
     const page = await taskShowOperation(root, { taskId: 'T4009', recentNotes: 1, beforeNote: 1 });
     expect(page).toMatchObject({ data: { task: { notePage: { items: [rule] } } } });
-    // One note page holds 20, so a longer history names the whole list.
-    note('T4010', ...Array.from({ length: 30 }, (_, i) => `Rule ${i}`));
+    // Long histories must remain reachable without fetching every note at once.
+    const rules = Array.from({ length: 30 }, (_, i) => `Rule ${i}`);
+    note('T4010', ...rules);
     expect((await read())?.omitted).toContainEqual({
       section: 'earlierNotes',
       count: 29,
-      read: 'cleo show T4010 --field /data/task/notes',
-      warning,
+      read: 'cleo show T4010 --recent-notes 20 --before-note 29 --field /data/task/notePage',
+      warning: `${warning} Follow nextBeforeNote through note 1.`,
     });
+    const first = await taskShowOperation(root, {
+      taskId: 'T4010',
+      recentNotes: 20,
+      beforeNote: 29,
+    });
+    if (!first.success) throw new Error(first.error.message);
+    expect(first.data.task.notePage).toMatchObject({
+      items: rules.slice(9, 29),
+      nextBeforeNote: 9,
+    });
+    const older = await taskShowOperation(root, {
+      taskId: 'T4010',
+      recentNotes: 20,
+      beforeNote: 9,
+    });
+    expect(older).toMatchObject({ data: { task: { notePage: { items: rules.slice(0, 9) } } } });
   });
 
   it('review 8: only a valid checkpoint on its own root retires a hold, and it says how many', async () => {
@@ -1294,6 +1399,86 @@ describe('fitLeadView', () => {
     expect(bytes(view)).toBeLessThanOrEqual(8192);
   });
 
+  it.each([
+    [false, 1610],
+    [true, 1610],
+    [false, 1695],
+  ] as const)('T15817 keeps all nine blockers ahead of root previews (queue %s, hold bytes %i)', (declared, holdBytes) => {
+    const heads = Array.from({ length: 4 }, (_, i) => ({
+      number: 334 + i,
+      headRefOid: String(i + 1).repeat(40),
+    }));
+    const blockers = [
+      'T4015 STOP. Keep the incumbent.',
+      'Wait for green main before deploying.',
+      'T4279 HOLD until cleared by name.',
+      'Keep all pending reports held.',
+      'Owner decisions D962, D963, D964 are parked.',
+      'Do not send announcements.',
+      'T4061 has the active workers. Do not redispatch.',
+      'Keep the open PR cap.',
+      'CI pending.',
+    ].map((text) => text.padEnd(80, ' '));
+    const holds = [1, 2, 3, 4].map((i) => ({
+      taskId: 'T4010',
+      at: AT,
+      noteNumber: 5 - i,
+      text: `STOP ${i}. `.padEnd(i === 4 ? 9000 : holdBytes, 'x'),
+    }));
+    const input = source({
+      status: 'unconfirmed',
+      statusReason: 'PR queue not verified.',
+      holds,
+      blockers,
+      prs: {
+        state: 'live',
+        heads,
+        savedQueue: 'unknown',
+        ...(declared && { savedPrQueue: { source: 'declared', entries: [[334, HEAD, 'HOLD']] } }),
+      },
+      omitted: Array.from({ length: 6 }, (_, i) => ({
+        section: 'earlierNotes',
+        count: 12,
+        read: `cleo show T${i + 1} --recent-notes 12 --before-note 12 --field /data/task/notePage`,
+        warning: 'May hold standing rules.',
+      })),
+    });
+    const view = fitLeadView(input);
+    expect(view).toMatchObject({
+      status: 'unconfirmed',
+      partial: true,
+      transferAuthorized: false,
+      savedNextAction: ACTION,
+      blockers,
+      prs: { heads },
+    });
+    expect(view.holds.map((h) => h.text)).toEqual(holds.slice(0, 3).map((h) => h.text));
+    if (!declared) {
+      for (const hold of view.holds) expect(hold).toMatchObject({ taskId: 'T4010', at: AT });
+    }
+    expect(view.omitted).toContainEqual({
+      section: 'directives',
+      count: input.directives.length,
+      read: input.more.lead,
+    });
+    expect(view.omitted?.find((row) => row.section === 'holds')?.read).toContain(
+      'cleo show T4010 --recent-notes 1 --before-note 1',
+    );
+    expect(view.omitted?.some((row) => row.section === 'blockers')).toBe(false);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+
+    // An oversized last entry must not bring the previews back at the expense of the others.
+    const partial = fitLeadView({ ...input, blockers: [...blockers, 'x'.repeat(9000)] });
+    expect(partial.blockers).toEqual(blockers);
+    expect(partial.omitted).toContainEqual({
+      section: 'blockers',
+      count: 1,
+      read: input.handoffRead,
+    });
+    expect(partial.holds).toEqual(view.holds);
+    expect(bytes(partial)).toBeLessThanOrEqual(8192);
+  });
+
   it('review 6: keeps whole holds ahead of blockers and counts the holds that cannot fit', () => {
     const holds = Array.from({ length: 30 }, (_, i) => ({
       taskId: 'T4010',
@@ -1312,11 +1497,8 @@ describe('fitLeadView', () => {
     expect(view.omitted).toContainEqual({
       section: 'holds',
       count: last,
-      // One page holds 20 notes, so 21 or more need the whole list.
-      read:
-        last > 20
-          ? 'cleo show T4010 --field /data/task/notes'
-          : `cleo show T4010 --recent-notes ${last} --before-note ${last} --field /data/task/notePage`,
+      read: `cleo show T4010 --recent-notes ${Math.min(last, 20)} --before-note ${last} --field /data/task/notePage`,
+      ...(last > 20 && { warning: 'Follow nextBeforeNote through note 1.' }),
     });
   });
 

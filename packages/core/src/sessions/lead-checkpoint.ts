@@ -10,6 +10,7 @@
 
 import type { DataAccessor, Session, TransactionAccessor } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { desc, isNotNull } from 'drizzle-orm';
 import { z } from 'zod';
@@ -29,6 +30,7 @@ import {
 import { getDb } from '../store/sqlite.js';
 import { tryCompareAndSetMetaValue } from '../store/sqlite-data-accessor.js';
 import { tasks } from '../store/tasks-schema.js';
+import { isLeadQueue } from './handoff-note.js';
 import type { WaitSeat } from './resume-lead.js';
 
 /** Schema-metadata key holding the latest machine-local lead checkpoint. */
@@ -88,6 +90,7 @@ const checkpointSchema = z.object({
       note: text.nullable(),
       noteOmitted: z.literal(true).optional(),
       savedNextAction: text,
+      nextQueue: z.custom<LeadQueueItem[]>(isLeadQueue).optional(),
       blockers: z.array(text),
     })
     .nullable(),
@@ -764,6 +767,7 @@ export async function prepareLeadCrashCheckpoint(
         intent: {
           note,
           savedNextAction: parsed.leadHandoff.savedNextAction,
+          ...('nextQueue' in parsed.leadHandoff && { nextQueue: parsed.leadHandoff.nextQueue }),
           blockers: parsed.leadHandoff.blockers,
         },
         ...local.facts,

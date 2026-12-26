@@ -77,6 +77,10 @@ async function checkRecovery(kind: 'pr' | 'task' | 'prose' | 'linked' | 'roundtr
     vi.stubEnv('CLEO_HOME', home);
     vi.stubEnv('CLEO_SESSION_ID', undefined);
     vi.stubEnv('CLEO_AGENT_ID', undefined);
+    // Match the fresh CLI process. A second provider identity correctly denies the simulated lead seat.
+    vi.stubEnv('CLEO_AGENT_ROLE', undefined);
+    for (const { kind, envVar } of TERMINAL_KEY_SOURCES)
+      if (kind === 'provider') vi.stubEnv(envVar, undefined);
     vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
     const projectId = 'cold-recovery-project';
     const resumeAnchors: ProjectResumeAnchors = {
@@ -784,6 +788,42 @@ esac
         expect(refusal).not.toHaveProperty('data');
         expect(JSON.stringify(refusal)).not.toContain('Separate release hold');
       }
+      // A worker changed a child of the second declared root. Neither the PRs nor the checkpoint moved.
+      const child: Task = {
+        id: 'T804',
+        title: 'Assigned follow-up',
+        description: 'Fixture',
+        parentId: 'T802',
+        type: 'subtask',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: updatedAt,
+        updatedAt: new Date().toISOString(),
+        notes: ['worker report stays on the task'],
+      };
+      await (await getTaskAccessor(root)).upsertSingleTask(child);
+      const reviewChildTasks = { ids: [child.id] };
+      const revised = await read(refresh);
+      expect(revised).toMatchObject({ success: true, data: { ...captured, reviewChildTasks } });
+      expect(revised.data.recheckCursor).toBeTruthy();
+      expect(revised.data.recheckCursor).not.toBe(first.data.recheckCursor);
+      expect(cli(['session', 'board', '--lead', '--no-mbx', '--prs'])).toEqual(revised.data);
+      const resumed = cli(['session', 'board', '--resume', '--no-mbx', '--prs']);
+      const mcp = await callTool(gateway, 'cleo_session_board', {
+        resume: true,
+        mbx: false,
+        prs: true,
+      });
+      expect(JSON.parse(mcp.content[0]!.text)).toEqual(
+        expect.objectContaining({ success: true, data: resumed }),
+      );
+      expect(resumed).toMatchObject({
+        reviewChildTasks,
+        transferAuthorized: false,
+        savedNextAction: leadHandoff.savedNextAction,
+      });
+      expect(JSON.stringify(resumed)).not.toContain('worker report stays on the task');
+
       renderGitHub('c'.repeat(40));
       const changed = {
         leadTransfer,

@@ -174,17 +174,15 @@ function nativeDb(projectRoot: string): DatabaseSync {
 }
 
 /**
- * SQL for the open board, one row per open task: `id`, `state`, `srank`,
+ * SQL for the open board, one row per open task: `id`, `state`, `waiting_on`,
  * `prio`, `pos`, `created`. `now` is validated as an ISO instant before it is
  * inlined.
  */
-function boardCte(now: string): string {
+function boardCte(now: string, materialize = false): string {
   derivedStatusSqlAt('t', now); // throws on a malformed instant
   const [before, after] = liveClaimSqlParts('t');
   const live = `${before}'${now}'${after}`;
-  const rank = RESUME_STATE_ORDER.map((s, i) => `WHEN '${s}' THEN ${i}`).join(' ');
-  return `board AS (
-    SELECT id, state, CASE state ${rank} END AS srank, prio, pos, created FROM (
+  return `board AS ${materialize ? 'MATERIALIZED ' : ''}(
       SELECT t.id AS id,
         CASE
           WHEN t.status = 'proposed' THEN 'proposed'
@@ -203,9 +201,9 @@ function boardCte(now: string): string {
         CASE t.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
           WHEN 'low' THEN 3 ELSE 4 END AS prio,
         COALESCE(t.position, 2147483647) AS pos,
-        COALESCE(t.created_at, '') AS created
+        COALESCE(t.created_at, '') AS created, t.waiting_on
       FROM tasks_tasks t
-      WHERE t.status NOT IN ('done', 'cancelled', 'archived')))`;
+      WHERE t.status NOT IN ('done', 'cancelled', 'archived'))`;
 }
 
 /** Placeholders for `n` bound values. */
@@ -346,62 +344,15 @@ function decodeCursor(cursor: string, options: ResumeBoardOptions): BoardKey {
 
 const stampedConnections = new WeakSet<DatabaseSync>();
 
-/**
- * Fold a fixed-size digest into the existing count pass for paged reads.
- * Counts and update times alone miss swaps. Hash only the ordering fields,
- * including the id, in a deterministic order independent of the query plan.
- * Summary-only calls pay no hashing cost.
- */
-function stateCounts(
-  db: DatabaseSync,
-  now: string,
-  scope?: { project: string; state?: ResumeStateClass },
-) {
-  if (scope && !stampedConnections.has(db)) {
-    db.aggregate<string>('cleo_resume_revision', {
-      directOnly: true,
-      start: '',
-      step: (digest, row) => hash('sha256', digest + String(row), 'base64url'),
-    });
-    stampedConnections.add(db);
-  }
+/** Fill absent state classes with zero, including on an empty board. */
+function stateCounts(rows: SqlRow[]): ResumeStateCounts {
   const open = zeroCounts();
-  const filter = scope?.state ? ' FILTER (WHERE state = ?)' : '';
-  const stamp = scope
-    ? `, cleo_resume_revision(json_array(id, prio, pos, created) ORDER BY id)${filter} AS stamp`
-    : '';
-  const rows = db
-    .prepare(
-      `WITH ${boardCte(now)} SELECT state, COUNT(*) AS n ${stamp} FROM board GROUP BY state ORDER BY state`,
-    )
-    .all(...(scope?.state ? [scope.state] : []));
   for (const row of rows) open[oneOf(row, 'state', RESUME_STATE_ORDER, 'ready')] = num(row, 'n');
-  const revision = scope
-    ? JSON.stringify([
-        scope.project,
-        scope.state,
-        scope.state ? rows.filter((row) => row.state === scope.state) : rows,
-      ])
-    : '';
-  return { open, revision };
+  return open;
 }
 
-/** Ids of one class in board order, at most `max`. */
-function topIds(db: DatabaseSync, now: string, state: ResumeStateClass, max: number): string[] {
-  return db
-    .prepare(
-      `WITH ${boardCte(now)} SELECT id FROM board WHERE state = ?
-         ORDER BY prio, pos, created, id LIMIT ?`,
-    )
-    .all(state, max)
-    .map((row) => text(row, 'id'));
-}
-
-/**
- * Open tasks grouped by their stored `waiting_on` (T14921): each value's count
- * and up to `max` ids in board order, read with window aggregates.
- */
-function waitingOnGroups(db: DatabaseSync, now: string, max: number): ResumeWaitingOnGroups {
+/** Open tasks grouped by stored waiting_on, with a bounded prefix of each group. */
+function waitingOnGroups(rows: SqlRow[]): ResumeWaitingOnGroups {
   const empty = (): { count: number; ids: string[] } => ({ count: 0, ids: [] });
   const groups: ResumeWaitingOnGroups = {
     owner: empty(),
@@ -410,21 +361,8 @@ function waitingOnGroups(db: DatabaseSync, now: string, max: number): ResumeWait
     lab: empty(),
     ci: empty(),
   };
-  const rows = db
-    .prepare(
-      `WITH ${boardCte(now)}
-       SELECT w, id, n FROM (
-         SELECT t.waiting_on AS w, b.id AS id,
-           ROW_NUMBER() OVER (PARTITION BY t.waiting_on
-             ORDER BY b.srank, b.prio, b.pos, b.created, b.id) AS rn,
-           COUNT(*) OVER (PARTITION BY t.waiting_on) AS n
-         FROM board b JOIN tasks_tasks t ON t.id = b.id
-         WHERE t.waiting_on IS NOT NULL)
-       WHERE rn <= ? ORDER BY w, rn`,
-    )
-    .all(max);
   for (const row of rows) {
-    const key = WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'w'));
+    const key = WAITING_ON_VALUES.find((value) => value === textOrNull(row, 'waiting_on'));
     if (!key) continue;
     groups[key].count = num(row, 'n');
     groups[key].ids.push(text(row, 'id'));
@@ -822,7 +760,12 @@ export async function prepareLeadCheckpoint(
   projectRoot: string,
   input: Pick<
     TasksUpdateQueryParams,
-    'taskId' | 'notes' | 'checkpointPr' | 'checkpointTask' | 'checkpointBlockers'
+    | 'taskId'
+    | 'notes'
+    | 'checkpointPr'
+    | 'checkpointTask'
+    | 'checkpointBlockers'
+    | 'confirmDirection'
   >,
 ) {
   const pages = new Map<string, LeadPage | null>();
@@ -852,7 +795,40 @@ export async function prepareLeadCheckpoint(
         : `The declared continuation is ${continuation}. Only that task can receive the checkpoint.`,
     );
   }
-  const { linkedCheckpointNote } = await import('./resume-lead.js');
+  const { linkedCheckpointNote, ambiguousDirection, parseLeadCheckpointNote } = await import(
+    './resume-lead.js'
+  );
+  if (input.confirmDirection !== undefined) {
+    const note = sources.notes.get(continuation) ?? '';
+    const saved = parseLeadCheckpointNote(note)?.leadHandoff;
+    if (
+      !saved ||
+      saved.sourceTaskIds[0] !== continuation ||
+      hash('sha256', note, 'hex') !== input.confirmDirection ||
+      !ambiguousDirection(saved, note)
+    ) {
+      return refuse(
+        'The pinned direction changed or is no longer ambiguous.',
+        'Run cleo resume and review the current direction.',
+      );
+    }
+    // Replacing a checkpoint retires its root holds. Carry them forward, even on a rebind.
+    const { holds } = await rootHolds(
+      storedNotes(nativeDb(projectRoot), [...sources.notes.keys()]),
+    );
+    input = {
+      ...input,
+      checkpointBlockers: [
+        ...new Set([
+          ...saved.blockers,
+          ...holds.map((row) => row.text),
+          saved.savedNextAction,
+          ...(input.checkpointBlockers ?? []),
+        ]),
+      ],
+    };
+  }
+  const page = input.confirmDirection && pages.get(continuation);
   return linkedCheckpointNote(
     projectRoot,
     input.taskId,
@@ -861,6 +837,7 @@ export async function prepareLeadCheckpoint(
     input,
     sources.totals,
     input.checkpointPr === undefined ? undefined : refuse,
+    page ? readNote(continuation, page.checkpointBeforeNote ?? page.beforeNote) : undefined,
   );
 }
 
@@ -880,6 +857,31 @@ function checkSummaries(ci: ResumeLeadChecks) {
   ];
 }
 
+type LeadSnapshot = Awaited<ReturnType<typeof projectLeadSnapshot>>;
+
+/**
+ * Passive lead board. Each projection adds or omits evidence to fit the byte limit.
+ * Keep one shape so declaration emit need not enumerate every combination.
+ */
+export interface ResumeLeadBoard
+  extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck'> {
+  mcp?: string;
+  next?: LeadSnapshot['next'];
+  withheldRead?: string;
+  prCheck: LeadSnapshot['prCheck'] & Pick<ResumeLeadView['prs'], 'ci' | 'savedPrQueue'>;
+  openPrHeads?: Awaited<ReturnType<typeof import('./resume-lead.js').remainingLeadHeads>>;
+  recentSessionHolds?: SessionHoldPage['holds'] | string;
+  sessionHoldsIncomplete?: string;
+  unscannedSessions?: number;
+  omittedSessionHolds?: number;
+  localOrca?: typeof workerLookup;
+  governed?: ResumeLeadView['workers']['governed'];
+  reviewChildTasks?: ResumeLeadView['reviewChildTasks'];
+  checkpointAge?: ResumeLeadCheckpointAge;
+  ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
+  omittedFields?: string[];
+}
+
 /**
  * Opt-in passive lead view. One bounded read of declared roots, never a guess
  * from titles, the newest worker or mailbox text. No recovery or transfers.
@@ -894,7 +896,7 @@ export async function readResumeLead(
   prs = false,
   compact = false,
   refresh = false,
-) {
+): Promise<ResumeLeadBoard> {
   const { board, live, saved, wait } = await readLeadWithWait(
     projectRoot,
     mbx,
@@ -909,11 +911,7 @@ export async function readResumeLead(
     board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
   );
   const limit = pageLimit - 144;
-  const explain = async <
-    T extends Pick<typeof board, 'handoff' | 'prCheck' | 'roots' | 'continuation'>,
-  >(
-    page: T,
-  ) => {
+  const explain = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     if (page.handoff.success || !live || page.prCheck.state !== 'live') return page;
     const first = page.roots[0];
     const note = first?.history?.historicalCheckpoint ?? first?.note;
@@ -930,14 +928,7 @@ export async function readResumeLead(
     };
     return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
   };
-  const finish = async <
-    T extends Pick<
-      typeof board,
-      'handoff' | 'prCheck' | 'roots' | 'continuation' | 'recheckCursor' | 'projectId'
-    >,
-  >(
-    page: T,
-  ) => {
+  const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const result = await explain(page);
     if (live?.ci && result.prCheck.state === 'live') {
       // The dispatcher adds at least 114 bytes for refreshCursor and leaves 24
@@ -951,7 +942,10 @@ export async function readResumeLead(
         const expanded = { ...result, prCheck: { ...result.prCheck, ci } };
         if (Buffer.byteLength(JSON.stringify(expanded)) <= ceiling) return expanded;
       }
-      const counted = { ...result, prCheck: { ...result.prCheck, ci: { omitted: true } } };
+      const counted: ResumeLeadBoard = {
+        ...result,
+        prCheck: { ...result.prCheck, ci: { omitted: true } },
+      };
       if (Buffer.byteLength(JSON.stringify(counted)) <= ceiling) return counted;
       const terse = {
         ...counted,
@@ -980,8 +974,9 @@ export async function readResumeLead(
     }
     // The dispatcher may still add its refresh cursor (under 144 bytes). Leave it room.
     const pointer = { ...age, recovery: { read: recovery.read } };
-    // A held action is never followed, so the preview does not repeat it.
-    const held = board.handoffState === 'held' || board.handoffState === 'partial';
+    // A held or ambiguous action must never appear as a preview.
+    const held =
+      board.ambiguousDirection || board.handoffState === 'held' || board.handoffState === 'partial';
     for (const entry of held ? [pointer] : [checkpointAge, pointer]) {
       const placed = { ...board, checkpointAge: entry };
       if (Buffer.byteLength(JSON.stringify(placed)) <= limit) return finish(placed);
@@ -1059,6 +1054,40 @@ const workerLookup = {
   params: { workers: true },
 } as const;
 
+/** T15798. Only stored parent links select reports. Child text never becomes a directive. */
+async function childReports({
+  projectRoot,
+  a,
+  pages,
+  continuation,
+}: Awaited<ReturnType<typeof leadInputs>>) {
+  if (!continuation) return;
+  const sources = openLeadSources(a, pages);
+  const note = sources?.notes.get(continuation);
+  if (!sources || !note) return;
+  const { parseLeadCheckpointNote } = await import('./resume-lead.js');
+  if (parseLeadCheckpointNote(note)?.leadHandoff.sourceTaskIds[0] !== continuation) return;
+  const { isoOf } = await import('./resume-intent.js');
+  const at = splitNote(note, isoOf).at;
+  const gap = { reviewChildTasks: 'incomplete' as const, digest: null };
+  try {
+    const { recentDescendantReports } = await import('../store/tasks-sqlite.js');
+    const limit = 8;
+    const rows = recentDescendantReports(projectRoot, [...sources.notes.keys()], at, limit + 1);
+    if (!rows) return gap;
+    if (!rows.length) return;
+    const children = rows.slice(0, limit).map((row) => text(row, 'id'));
+    if (!children.every((id) => /^[A-Za-z0-9_-]{1,80}$/.test(id))) return gap;
+    const more = rows.length > children.length;
+    return {
+      reviewChildTasks: { ids: children, ...(more && { more: true as const }) },
+      digest: more ? null : hash('sha256', JSON.stringify(rows), 'base64url'),
+    };
+  } catch {
+    return gap;
+  }
+}
+
 /** The passive lead view with the uncut sources behind it, for a caller that fits them itself. */
 async function readLeadBoard(
   projectRoot: string,
@@ -1087,7 +1116,7 @@ async function readLeadBoard(
     registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
     readGovernedRuns(projectRoot, registry),
   ]);
-  const render = async (directives?: ResumeDirectives, lean = false) => {
+  const render = async (directives?: ResumeDirectives, lean = false): Promise<ResumeLeadBoard> => {
     // Fit the complete set of holds before spending any bytes on an optional
     // queue copy. Both projections use this same immutable observation.
     const evidence: QueueEvidence = {};
@@ -1185,7 +1214,7 @@ async function readLeadBoard(
   // Bare resume fits standing directives independently, against the same sources.
   const plain = async () => (all.length ? render() : board);
   /** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
-  async function withRegisteredJobs() {
+  async function withRegisteredJobs(): Promise<ResumeLeadBoard> {
     if (!jobs) return board;
     const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
     const limit = leadByteLimit(
@@ -1226,7 +1255,7 @@ async function readLeadBoard(
   // Never trade a STOP, note, PR head or job for a count. Rechecks
   // cover the actual attempts even when only the count is shown.
   const settled = await withRegisteredJobs();
-  function withRuns() {
+  function withRuns(): ResumeLeadBoard {
     if (!governed) return settled;
     const recheckCursor =
       governed.reusable && settled.recheckCursor
@@ -1248,8 +1277,34 @@ async function readLeadBoard(
     // Omitted evidence cannot authorize an unchanged response.
     return { ...settled, recheckCursor: null };
   }
+  const current = withRuns();
+  const reports = await childReports(input);
+  function withChildReports(): ResumeLeadBoard {
+    if (!reports) return current;
+    const limit = leadByteLimit(
+      current.incumbent.state === 'live' ? current.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    const fits = (page: object) => Buffer.byteLength(JSON.stringify(page)) <= limit;
+    const recheckCursor =
+      current.recheckCursor &&
+      reports.digest &&
+      'lead.' +
+        hash('sha256', JSON.stringify([current.recheckCursor, reports.digest]), 'base64url');
+    const expanded = { ...current, reviewChildTasks: reports.reviewChildTasks, recheckCursor };
+    if (fits(expanded)) return expanded;
+    const terse = { ...expanded, guidance: undefined };
+    if (fits(terse)) return terse;
+    // The CLI pointer still names the same board when the optional MCP hint does not fit.
+    const linked = { ...terse, mcp: undefined };
+    if (fits(linked)) return linked;
+    const gap = { ...linked, reviewChildTasks: 'incomplete' as const, recheckCursor: null };
+    if (fits(gap)) return gap;
+    // Keep the refusal and the incumbent record. The shorter reason pays for the gap.
+    return { ...gap, leadTransfer: { ...gap.leadTransfer, reason: 'No takeover.' } };
+  }
   return {
-    board: withRuns(),
+    board: withChildReports(),
+    reviewChildTasks: reports?.reviewChildTasks,
     anchors: input.a,
     governed: governed?.summary,
     plain,
@@ -1268,26 +1323,21 @@ async function readLeadBoard(
  * their source, then their id, then the other directives go, all before one hold text does.
  * If the texts alone pass the board's limit, the newest that fit stay and the rest are counted.
  */
-async function fitLeadDirectives<
-  Board extends Pick<
-    ReturnType<typeof withSessionHolds>,
-    'directives' | 'incumbent' | 'recheckCursor' | 'prCheck'
-  > & { roots: readonly { withheld?: boolean }[]; omittedSessionHolds?: number },
->(
+async function fitLeadDirectives(
   project: (fit: {
     holdBytes: number;
     otherBytes?: number;
     detail?: 'full' | 'id' | 'text';
-  }) => Promise<Board>,
+  }) => Promise<ResumeLeadBoard>,
 ) {
   const all = Number.POSITIVE_INFINITY;
-  const fits = (board: Board) =>
+  const fits = (board: ResumeLeadBoard) =>
     Buffer.byteLength(JSON.stringify(board)) <=
     leadByteLimit(
       board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
     );
   // What each attempt leaves out, worst first.
-  const gaps = (board: Board): number[] => [
+  const gaps = (board: ResumeLeadBoard): number[] => [
     board.directives?.omitted?.others ?? 0,
     board.omittedSessionHolds ?? 0,
     Number('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string'),
@@ -1295,7 +1345,7 @@ async function fitLeadDirectives<
     board.roots.filter((row) => row.withheld).length,
     Number(board.prCheck.state === 'live' && Boolean(board.prCheck.headsOmitted)),
   ];
-  let best: { board: Board; gaps: number[] } | undefined;
+  let best: { board: ResumeLeadBoard; gaps: number[] } | undefined;
   for (const detail of ['full', 'id', 'text'] as const) {
     const board = await project({ holdBytes: all, detail });
     if (!fits(board)) continue;
@@ -1320,10 +1370,7 @@ async function fitLeadDirectives<
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
-function withSessionHolds(
-  board: Awaited<ReturnType<typeof projectLeadSnapshot>>,
-  page: SessionHoldPage | null,
-) {
+function withSessionHolds(board: LeadSnapshot, page: SessionHoldPage | null): ResumeLeadBoard {
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
   if (page) {
     const { holds, nextCursor, unscannedSessions } = page;
@@ -1474,7 +1521,7 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
       (stamp && isoOf(stamp) === `${stamp.replace(' ', 'T')}.000Z`)) &&
     suffix &&
     ((compact && suffix === '}') ||
-      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}")?(?:,"rootNotes":\{[^{}]*\})?(?:,"unverified":true)?\}$/.test(
+      /^,"queueDigest":"[a-f0-9]{64}"(?:,"headsDigest":"[a-f0-9]{64}"|,"headsUnverified":true)?(?:,"rootNotes":\{[^{}]*\})?(?:,"unverified":true)?\}$/.test(
         suffix,
       )) &&
     !more.length
@@ -1483,6 +1530,9 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
   }
   return undefined;
 }
+
+const readNote = (id: string, before: number) =>
+  `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
 async function leadInputs(
@@ -1495,16 +1545,28 @@ async function leadInputs(
   const now = claimClockNow();
   const pages = new Map<string, LeadPage | null>();
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId ?? null;
-  const { observeLeadSeat, readLeadPrHeads, leadActionNumber } = await import('./resume-lead.js');
+  const {
+    observeLeadSeat,
+    readLeadPrHeads,
+    leadActionNumber,
+    parseLeadCheckpointNote,
+    ambiguousDirection,
+  } = await import('./resume-lead.js');
   const found: AnchorEvidence = {};
   const a = await readProjectAnchors(projectRoot, db, now, pages, found);
   const continuation =
     a.continuation?.reference.kind === 'task' ? a.continuation.reference.id : null;
   const lead = continuation ? pages.get(continuation) : undefined;
-  const target = prs ? leadActionNumber(lead?.checkpoint ?? lead?.note) : undefined;
+  const note = lead?.checkpoint ?? lead?.note ?? '';
+  const target = prs ? leadActionNumber(note) : undefined;
+  const saved = note && parseLeadCheckpointNote(note)?.leadHandoff;
+  const handoffRead =
+    lead && continuation
+      ? readNote(continuation, lead.checkpointBeforeNote ?? lead.beforeNote)
+      : undefined;
   const seat = mbx
     ? await observeLeadSeat(projectRoot, projectId)
-    : { incumbent: { state: 'skipped' as const }, waitSeat: null };
+    : { incumbent: { state: 'skipped' as const }, held: false, waitSeat: null };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
   const live = prs
@@ -1516,6 +1578,10 @@ async function leadInputs(
         bindings.heads.size ? (found.savedAt ?? bindings.checkpoint?.at) : undefined,
       )
     : undefined;
+  const ambiguous =
+    saved && saved.sourceTaskIds[0] === continuation
+      ? ambiguousDirection(saved, note, handoffRead, seat.incumbent.state === 'live' && !seat.held)
+      : undefined;
   return {
     projectRoot,
     projectId,
@@ -1527,8 +1593,14 @@ async function leadInputs(
     waitSeat,
     live,
     ...checkpointEvidence(bindings, live),
-    open: stateCounts(db, now).open,
+    open: stateCounts(
+      db
+        .prepare(`WITH ${boardCte(now)} SELECT state, COUNT(*) AS n FROM board GROUP BY state`)
+        .all(),
+    ),
     holds: found.holds,
+    ...(ambiguous &&
+      saved && { ambiguousDirection: ambiguous, historicalBlockers: saved.blockers, handoffRead }),
   };
 }
 
@@ -1629,6 +1701,11 @@ async function projectLeadSnapshot(
   const result = {
     // A HOLD or STOP outranks the saved action, whatever its evidence says.
     ...(holds && { holds: { ...holds } }),
+    ...(input.ambiguousDirection && {
+      status: 'unconfirmed' as const,
+      ambiguousDirection: input.ambiguousDirection,
+      historicalBlockers: input.historicalBlockers,
+    }),
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
@@ -1709,6 +1786,13 @@ async function projectLeadSnapshot(
     for (const row of roots) row.title = undefined;
     return true;
   };
+  if (result.ambiguousDirection && input.handoffRead && !fitNotes()) {
+    const { pageAmbiguousDirection } = await import('./resume-lead-view.js');
+    result.ambiguousDirection = pageAmbiguousDirection(
+      result.ambiguousDirection,
+      input.handoffRead,
+    );
+  }
   // The total stays exact when an older quote does not fit.
   while (result.holds && result.holds.notes.length > 1 && !fits(result))
     result.holds.notes = result.holds.notes.slice(0, -1);
@@ -1817,7 +1901,8 @@ async function projectLeadSnapshot(
       projectRoot,
       sources.manifest,
     );
-    if (!checked.success || 'kind' in checked.data) return incomplete();
+    if (!checked.success || 'kind' in checked.data)
+      return result.ambiguousDirection ? listIfFits(incomplete()) : incomplete();
     if (live && prCheck.state === 'live')
       prCheck.savedQueue = compareLeadQueue(sources.notes, live, continuation);
     const { savedPrQueue, savedNextAction, blockers } = checked.data;
@@ -1900,13 +1985,28 @@ async function projectLeadSnapshot(
     const page = pages.get(task.id);
     notes.set(task.id, page?.checkpoint ?? page?.note ?? '');
   }
-  const { unboundQueue, drifted, ...typed } = await readLeadHandoff(
+  const {
+    unboundQueue,
+    drifted,
+    headsUnverified,
+    status: _status,
+    historicalBlockers: _blockers,
+    ambiguousDirection: _ambiguous,
+    ...typed
+  } = await readLeadHandoff(
     continuation,
     notes,
     projectRoot,
     a.sha256,
     result.actionPrStatus === 'merged' && prCheck.state === 'live' ? target : undefined,
   );
+  if (headsUnverified && !live && !holds) {
+    // @sync-invariant none:local-only An offline save needs a live check before use.
+    result.handoff = engineError('E_VALIDATION', 'PR heads were unverified at save time.', {
+      fix: 'Run cleo session board --lead --prs to check the saved heads.',
+    });
+    return incomplete();
+  }
   if (!holds && (typed.success || drifted))
     result.handoffState = typed.success ? 'current' : 'drifted';
   if (live && prCheck.state === 'live') {
@@ -1972,7 +2072,10 @@ async function projectLeadSnapshot(
     // Without a valid handoff the cursor only detects changes to a passive
     // board. There is no previously accepted action to invalidate.
     const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
-    const recheckCursor = partial || drift ? null : `lead.${hash('sha256', snapshot, 'base64url')}`;
+    const recheckCursor =
+      partial || drift || result.ambiguousDirection
+        ? null
+        : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
   };
   // An optional discovery hint must never evict a note, PR head or cursor.
@@ -2000,6 +2103,9 @@ async function projectLeadSnapshot(
   };
   if (holds) {
     showLater();
+    // Keep the held state and every hold, but don't hide a failed receipt check behind them.
+    if (result.ambiguousDirection && !typed.success && typed.error.details !== 'context-only')
+      return fit(typed) ?? incomplete();
     return fit(result.handoff) ?? incomplete();
   }
   if (live && typed.success) {
@@ -2224,10 +2330,12 @@ async function handoffHolds(
   const found = await savedHandoff(continuation, histories.get(continuation));
   if (!found) return;
   const { isoOf, holdQuote } = await import('./resume-intent.js');
+  const { ambiguousDirection } = await import('./resume-lead.js');
+  const ambiguous = ambiguousDirection(found.saved, found.note);
   const savedAt = splitNote(found.note, isoOf).at;
   const notes = new Map([...histories].map(([id, json]) => [id, parseNotes(json) ?? []]));
   const holds = (await rootHolds(notes)).holds.filter(({ taskId, noteNumber, at }) => {
-    if (taskId === continuation) return true;
+    if (taskId === continuation || ambiguous) return true;
     // Notes are append-only, so the count recorded at the save orders another root exactly.
     const seen = found.rootNotes?.[taskId];
     if (seen !== undefined && seen <= (notes.get(taskId)?.length ?? 0)) return noteNumber > seen;
@@ -2290,7 +2398,13 @@ async function rootHolds(notes: ReadonlyMap<string, readonly unknown[]>) {
       // Read the checkpoint's own fields, never its JSON as prose.
       const texts =
         found && noteNumber === checkpoint
-          ? [found.saved.savedNextAction, ...found.saved.blockers]
+          ? [
+              found.saved.savedNextAction,
+              ...found.saved.blockers,
+              ...('nextQueue' in found.saved
+                ? (found.saved.nextQueue?.map((row) => row.text) ?? [])
+                : []),
+            ]
           : [body];
       for (const hold of texts.filter(isSessionHold)) {
         if (noteNumber < checkpoint) replaced.push(noteNumber);
@@ -2367,7 +2481,7 @@ async function leadResumeView(
   projectRoot: string,
   read: Awaited<ReturnType<typeof readLeadWithWait>>,
   prs: boolean,
-  incumbent: Awaited<ReturnType<typeof readResumeLead>>['incumbent'],
+  incumbent: ResumeLeadBoard['incumbent'],
   notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
@@ -2379,9 +2493,9 @@ async function leadResumeView(
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
   const [
-    { fitLeadView, notesRead, compactNoteRead },
+    { fitLeadView, noteOmission, compactNoteRead },
     { isoOf, noteIntent },
-    { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix },
+    { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix, ambiguousDirection },
   ] = await Promise.all([
     import('./resume-lead-view.js'),
     import('./resume-intent.js'),
@@ -2393,8 +2507,6 @@ async function leadResumeView(
   const found = newestLeadHandoff(continuation, notes.get(continuation) ?? []);
   if (!found) return null;
   const { saved, note: handoffNote, noteNumber: savedAt } = found;
-  const readNote = (id: string, before: number) =>
-    `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
   const newest = pages.get(continuation);
   const superseded = newest?.beforeNote !== savedAt;
   const { listLeadDirectives } = await import('../store/lead-directives.js');
@@ -2447,25 +2559,8 @@ async function leadResumeView(
       shown.has(index + 1) || (typeof note === 'string' && !note.trim()) ? [] : [index + 1],
     );
     return [
-      ...(replaced.length
-        ? [
-            {
-              section: 'retiredHolds' as const,
-              count: replaced.length,
-              read: notesRead(id, replaced),
-            },
-          ]
-        : []),
-      ...(others.length
-        ? [
-            {
-              section: 'earlierNotes' as const,
-              count: others.length,
-              read: notesRead(id, others),
-              warning: 'May hold standing rules.',
-            },
-          ]
-        : []),
+      ...(replaced.length ? [noteOmission('retiredHolds', id, replaced)] : []),
+      ...(others.length ? [noteOmission('earlierNotes', id, others)] : []),
     ];
   });
   const rootsWithoutNote = board.roots.flatMap(({ id, status }) => {
@@ -2548,6 +2643,7 @@ async function leadResumeView(
       recovery.released.length ||
       recovery.failed.length);
   const handoffRead = readNote(continuation, savedAt);
+  const ambiguous = ambiguousDirection(saved, handoffNote, handoffRead, !!notice);
   // Drift or a newer hold can refuse the checkpoint before the target check.
   const namedPr =
     !handoff.success && 'prNumber' in saved && leadActionNumber(saved.savedNextAction);
@@ -2559,19 +2655,26 @@ async function leadResumeView(
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const source: Parameters<typeof fitLeadView>[0] = {
     ...(notice && { notice }),
-    savedNextAction: handoff.success
-      ? handoff.data.savedNextAction
-      : contextOnly
-        ? undefined
-        : saved.savedNextAction,
-    ...(context && { historicalContext: { text: context, read: handoffRead } }),
-    status: handoff.success
-      ? missingSessions
-        ? 'partial'
-        : 'checked'
-      : superseded
-        ? 'superseded'
-        : 'unconfirmed',
+    ...(ambiguous
+      ? { ambiguousDirection: ambiguous }
+      : {
+          savedNextAction: handoff.success
+            ? handoff.data.savedNextAction
+            : contextOnly
+              ? undefined
+              : saved.savedNextAction,
+        }),
+    ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
+    ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
+    status: ambiguous
+      ? 'unconfirmed'
+      : handoff.success
+        ? missingSessions
+          ? 'partial'
+          : 'checked'
+        : superseded
+          ? 'superseded'
+          : 'unconfirmed',
     ...(reason && { statusReason: reason }),
     ...(handoff.success &&
       missingSessions && {
@@ -2629,7 +2732,7 @@ async function leadResumeView(
     workers: { recorded: workers, read: 'cleo session board --workers' },
     harnessJobs: jobs,
     omitted: [...unshown, ...fromSessions.omitted],
-    cursor: read.board.recheckCursor,
+    cursor: ambiguous ? null : read.board.recheckCursor,
     more: {
       // The flags the cursor was bound to.
       lead: `cleo session board --lead${prs ? ' --prs' : ''} --no-mbx`,
@@ -2796,12 +2899,40 @@ export async function computeLeadContinuity(
   }
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
   const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
-  if (!view || !read.governed) return view;
-  // The short view always carries the worker lookup. Only add counts
-  // after fitting the original evidence and measure the final JSON.
+  if (!view || (!read.governed && !read.reviewChildTasks)) return view;
+  // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
-  const workers = { ...view.workers, governed: read.governed };
-  const bytes = Buffer.byteLength(JSON.stringify({ ...base, workers }));
+  let expanded = {
+    ...base,
+    ...(read.governed && { workers: { ...view.workers, governed: read.governed } }),
+    ...(read.reviewChildTasks && { reviewChildTasks: read.reviewChildTasks }),
+  };
+  let bytes = Buffer.byteLength(JSON.stringify(expanded));
+  if (bytes + 48 > 8192 && read.reviewChildTasks && base.omitted) {
+    // Keep each exact note selector. Its optional field projection costs 28 bytes per read.
+    expanded = {
+      ...expanded,
+      omitted: base.omitted.map((item) => ({
+        ...item,
+        read: item.read.replace(/ --field \/data\/task\/notePage$/, ''),
+      })),
+    };
+    bytes = Buffer.byteLength(JSON.stringify(expanded));
+  }
+  if (bytes + 48 > 8192 && read.reviewChildTasks) {
+    expanded = { ...expanded, reviewChildTasks: 'incomplete', cursor: null };
+    bytes = Buffer.byteLength(JSON.stringify(expanded));
+    if (bytes + 48 > 8192) {
+      // The unbound recheck link costs more than the gap. Keep the full board read.
+      const gap = {
+        ...base,
+        reviewChildTasks: 'incomplete' as const,
+        cursor: null,
+        more: { board: base.more.board },
+      };
+      return { ...gap, budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify(gap)) } };
+    }
+  }
   if (bytes + 48 > 8192)
     return {
       ...view,
@@ -2809,8 +2940,7 @@ export async function computeLeadContinuity(
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
   return {
-    ...base,
-    workers,
+    ...expanded,
     budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
   };
 }
@@ -3057,9 +3187,7 @@ async function summarize(
   projectRoot: string,
   db: DatabaseSync,
   now: string,
-  open = stateCounts(db, now).open,
-  ready = open.ready ? topIds(db, now, 'ready', 10) : [],
-  paused = pausedPreview(db, now, open.paused),
+  { open, ready, paused, waitingOn, waitingOnOwner } = readPage(db, now),
   incomplete?: 'deadline' | 'failed',
   holdBytes?: number,
 ) {
@@ -3098,8 +3226,8 @@ async function summarize(
         commands: checks.length ? checks : ['cleo unclaim --unowned --dry-run'],
       },
     }),
-    waitingOn: waitingOnGroups(db, now, 20),
-    waitingOnOwner: open['waiting-on-owner'] ? topIds(db, now, 'waiting-on-owner', 20) : [],
+    waitingOn,
+    waitingOnOwner,
     ready: ready.slice(0, 10),
     next: RESUME_COMMAND,
   };
@@ -3251,39 +3379,108 @@ function toPageRow(row: SqlRow): PageRow {
   };
 }
 
+interface BoardPageScope {
+  project: string;
+  state?: ResumeStateClass;
+  after?: BoardKey;
+  limit: number;
+}
+
 /**
- * One keyset page of the board: at most `limit` rows after `after`, in board
- * order, optionally one state class. Reads one row past the page to tell
- * whether more follow.
+ * Materialize only the open keys for this statement. SQLite can otherwise inline
+ * the state CASE at every reference, repeating the claim and dependency probes.
+ * Counts, previews and the optional cursor page all use the same snapshot.
  */
-function readPage(
-  db: DatabaseSync,
-  now: string,
-  opts: { state?: ResumeStateClass; after?: BoardKey; limit: number; evidence: boolean },
-): { rows: PageRow[]; more: boolean } {
+function readPage(db: DatabaseSync, now: string, scope?: BoardPageScope) {
+  if (scope && !stampedConnections.has(db)) {
+    db.aggregate<string>('cleo_resume_revision', {
+      directOnly: true,
+      start: '',
+      step: (digest, row) => hash('sha256', digest + String(row), 'base64url'),
+    });
+    stampedConnections.add(db);
+  }
+  // Count-only summaries skip hashing. Paged reads retain the original per-state digest.
+  const filter = scope?.state ? ' FILTER (WHERE state = ?)' : '';
+  const stamp = scope
+    ? `cleo_resume_revision(json_array(id, prio, pos, created) ORDER BY id)${filter}`
+    : 'NULL';
+  const rank = RESUME_STATE_ORDER.map((s, i) => `WHEN '${s}' THEN ${i}`).join(' ');
+  const order = 'srank, prio, pos, created, id';
+  const preview = (state: ResumeStateClass, limit: number) =>
+    `UNION ALL SELECT 'preview', NULL, NULL, * FROM (
+       SELECT * FROM ranked WHERE state = '${state}' ORDER BY prio, pos, created, id LIMIT ${limit})`;
+  const page = scope
+    ? `UNION ALL SELECT 'page', NULL, NULL, * FROM (
+         SELECT * FROM ranked WHERE (? IS NULL OR state = ?)
+           AND (${order}) > (?, ?, ?, ?, ?) ORDER BY ${order} LIMIT ?)`
+    : '';
   const [before, after] = liveClaimSqlParts('t');
-  const after5 = opts.after ?? [-1, -1, -1, '', ''];
-  const rows = db
+  const result = db
     .prepare(
-      `WITH ${boardCte(now)}
-       SELECT b.id, b.state, b.srank, b.prio, b.pos, b.created, t.title, t.type, t.priority,
+      `WITH ${boardCte(now, true)},
+       ranked AS (SELECT id, state, prio, pos, created, waiting_on, CASE state ${rank} END AS srank FROM board),
+       picks AS (
+         SELECT 'count' AS part, COUNT(*) AS n, ${stamp} AS stamp,
+           NULL AS id, state, NULL AS prio, NULL AS pos, NULL AS created, NULL AS waiting_on, NULL AS srank
+         FROM board GROUP BY state
+         ${preview('ready', scope ? 20 : 10)}
+         ${preview('paused', 20)}
+         ${preview('waiting-on-owner', 20)}
+         UNION ALL SELECT 'wait', n, NULL, id, state, prio, pos, created, waiting_on, srank FROM (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY waiting_on ORDER BY ${order}) AS rn,
+             COUNT(*) OVER (PARTITION BY waiting_on) AS n
+           FROM ranked WHERE waiting_on IS NOT NULL)
+         WHERE rn <= 20
+         ${page})
+       SELECT b.*, t.title, t.type, t.priority,
          ${derivedStatusSqlAt('t', now)} AS status, t.parent_id, t.blocked_by,
-         t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.waiting_on,
-         t.waiting_for, t.waiting_until,
+         t.claimed_by_session, t.claimed_by_agent, t.lease_expires_at, t.waiting_for, t.waiting_until,
          CASE WHEN ${before}'${now}'${after} THEN 1 ELSE 0 END AS live,
          CASE WHEN b.state = 'paused' AND EXISTS (SELECT 1 FROM tasks_sessions s
            WHERE s.id = t.claimed_by_session AND s.status = 'ended') THEN 1 ELSE 0 END AS ended,
-         ${opts.evidence ? 't.verification_json' : 'NULL'} AS verification_json,
-         ${opts.evidence ? 't.notes_json' : 'NULL'} AS notes_json
-       FROM board b JOIN tasks_tasks t ON t.id = b.id
-       WHERE (? IS NULL OR b.state = ?)
-         AND (b.srank, b.prio, b.pos, b.created, b.id) > (?, ?, ?, ?, ?)
-       ORDER BY b.srank, b.prio, b.pos, b.created, b.id
-       LIMIT ?`,
+         CASE WHEN b.part = 'page' THEN t.verification_json END AS verification_json,
+         CASE WHEN b.part = 'page' THEN t.notes_json END AS notes_json
+       FROM picks b LEFT JOIN tasks_tasks t ON t.id = b.id
+         AND (b.part = 'page' OR (b.part = 'preview' AND b.state = 'paused'))
+       ORDER BY CASE WHEN b.part = 'count' THEN b.state END, b.srank, b.prio, b.pos, b.created, b.id`,
     )
-    .all(opts.state ?? null, opts.state ?? null, ...after5, opts.limit + 1)
-    .map(toPageRow);
-  return { rows: rows.slice(0, opts.limit), more: rows.length > opts.limit };
+    .all(
+      ...(scope?.state ? [scope.state] : []),
+      ...(scope
+        ? [
+            scope.state ?? null,
+            scope.state ?? null,
+            ...(scope.after ?? [-1, -1, -1, '', '']),
+            scope.limit + 1,
+          ]
+        : []),
+    );
+  const counts = result.filter((row) => row.part === 'count');
+  const open = stateCounts(counts);
+  const revision = scope
+    ? JSON.stringify([
+        scope.project,
+        scope.state,
+        counts
+          .filter((row) => !scope.state || row.state === scope.state)
+          .map(({ state, n, stamp }) => ({ state, n, stamp })),
+      ])
+    : '';
+  const ids = (state: ResumeStateClass) =>
+    result.filter((r) => r.part === 'preview' && r.state === state).map((r) => text(r, 'id'));
+  const rows = result.filter((r) => r.part === 'page').map(toPageRow);
+  const limit = scope?.limit ?? 0;
+  return {
+    open,
+    revision,
+    rows: rows.slice(0, limit),
+    more: rows.length > limit,
+    paused: result.filter((r) => r.part === 'preview' && r.state === 'paused').map(toPageRow),
+    ready: ids('ready'),
+    waitingOnOwner: ids('waiting-on-owner'),
+    waitingOn: waitingOnGroups(result.filter((r) => r.part === 'wait')),
+  };
 }
 
 /** Unfinished dependencies of the page's tasks: ids and statuses only. */
@@ -4062,11 +4259,6 @@ function parseVerification(json: string | null): TaskVerification | null {
   }
 }
 
-/** One prefix serves both the briefing and the board. No per-claim session reads. */
-function pausedPreview(db: DatabaseSync, now: string, count: number): PageRow[] {
-  return count ? readPage(db, now, { state: 'paused', limit: 20, evidence: false }).rows : [];
-}
-
 /** A lease can lapse while a worker is still running. */
 function expired(lease: string | null, now: string): boolean {
   if (!lease) return false;
@@ -4304,23 +4496,12 @@ async function readResumeBoardSnapshot(
   let now = claimClockNow();
   const project = readDeclaredProjectIdentity(projectRoot)?.projectId ?? projectRoot;
   function loadPage() {
-    // Keep counts, cursor validation and keyset rows on one SQLite snapshot.
-    // Release before any await, including reconciliation and external reads.
-    db.exec('SAVEPOINT resume_page');
-    try {
-      const { open, revision } = stateCounts(db, now, { project, state: options.state });
-      if (after && encodeCursor(after, revision) !== options.cursor) {
-        // @sync-invariant none:input-shape no continuation across different task orders
-        throw new ResumeCursorStaleError(options);
-      }
-      const result = readPage(db, now, { state: options.state, after, limit, evidence: true });
-      // One prefix supplies both summary.ready and the longer spawn list.
-      const ready = open.ready ? topIds(db, now, 'ready', 20) : [];
-      const paused = pausedPreview(db, now, open.paused);
-      return { ...result, open, revision, ready, paused };
-    } finally {
-      db.exec('RELEASE resume_page');
+    const result = readPage(db, now, { project, state: options.state, after, limit });
+    if (after && encodeCursor(after, result.revision) !== options.cursor) {
+      // @sync-invariant none:input-shape no continuation across different task orders
+      throw new ResumeCursorStaleError(options);
     }
+    return result;
   }
   let page = loadPage();
   let ids = page.rows.map((row) => row.id);
@@ -4442,16 +4623,7 @@ async function readResumeBoardSnapshot(
   );
   const [local, owner, projectHandoff, orphans, registered, unowned, { epics: epicRollups }] =
     await Promise.all([
-      summarize(
-        projectRoot,
-        db,
-        now,
-        page.open,
-        page.ready,
-        page.paused,
-        incomplete,
-        BOARD_HOLD_BYTES,
-      ),
+      summarize(projectRoot, db, now, page, incomplete, BOARD_HOLD_BYTES),
       guarded<ResumeOwnerItem[]>(
         warnings,
         'owner questions',

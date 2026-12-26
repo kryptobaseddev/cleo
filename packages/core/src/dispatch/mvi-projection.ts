@@ -569,6 +569,20 @@ export function applyProjectionPlan(
   if (mode === 'full') return data;
   const plan = PROJECTION_PLANS[operation];
   if (!plan) return data;
+  // A note read must also withhold unrequested siblings such as AC rows and runbooks.
+  if (
+    operation === 'tasks.show' &&
+    isRecord(data) &&
+    isRecord(data.task) &&
+    isRecord(data.task.notePage)
+  ) {
+    const { id, title, status, notePage } = data.task;
+    return discloseProjection(data, {
+      task: discloseProjection(data.task, { id, title, status, notePage }),
+      ...('history' in data && { history: data.history }),
+      ...('relations' in data && { relations: data.relations }),
+    });
+  }
   let projected = applySinglePlan(data, plan);
   for (const sibling of plan.also ?? []) projected = applySinglePlan(projected, sibling);
   return projected;

@@ -38,6 +38,7 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import type { HostPresenceAgent } from '@cleocode/core/cloud/nexus-host-presence.js';
+import type { AgentMbxCoreMailbox } from '@cleocode/core/orchestrate/agentmbx';
 import type { CleoRpcListenerLogRecord } from '@cleocode/runtime/gateway/mcp';
 import {
   type AgentMbxRelayModule,
@@ -55,6 +56,7 @@ import {
   createNexusHostGrantSource,
   createNexusOrgSenderPolicy,
   createRelayDirectRpcMailbox,
+  createTaskV1ResultReporter,
   createTaskV1RpcAdapter,
   describeListenerError,
   exposedOperations,
@@ -493,9 +495,11 @@ async function loadAgentMbxRelay(): Promise<AgentMbxRelayModule> {
 
 /** The part of the `agentmbx/core` module the listener uses. */
 interface AgentMbxCoreModule extends AgentMbxTaskModule {
-  openMailbox(opts: { as?: string; cli?: string; session?: string }): AgentMbxRpcCoreMailbox & {
-    close(): void;
-  };
+  taskAddress(task: string): string;
+  openMailbox(opts: { as?: string; cli?: string; session?: string }): AgentMbxRpcCoreMailbox &
+    AgentMbxCoreMailbox & {
+      close(): void;
+    };
 }
 
 /** Load `agentmbx/core` (`openMailbox`). */
@@ -712,6 +716,16 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
       }),
   });
 
+  const reportResult = core
+    ? createTaskV1ResultReporter({
+        as: cfg.as,
+        codec: taskV1CodecFrom(core),
+        taskAddress: (task) => core.taskAddress(task),
+        transport: (
+          await import('@cleocode/core/orchestrate/agentmbx')
+        ).createAgentMbxCoreTransport(core.openMailbox),
+      })
+    : undefined;
   const taskHandler = taskModule
     ? createTaskV1RpcAdapter({
         codec: taskV1CodecFrom(taskModule),
@@ -728,6 +742,7 @@ export async function runCloudListen(args: Args): Promise<Record<string, unknown
         allowedSenderKeyIds: wiring.allowedSenderKeyIds,
         verifyMutationGrant: nexus.verifyMutationGrant,
         ...(taskReplayStore ? { replayStore: taskReplayStore } : {}),
+        ...(reportResult ? { reportResult } : {}),
       })
     : undefined;
 

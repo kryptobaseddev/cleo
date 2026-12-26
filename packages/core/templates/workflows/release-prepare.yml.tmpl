@@ -398,11 +398,10 @@ jobs:
         # could not be prepared from a release-ready commit.
         timeout-minutes: 55
 
-  # T14104: no macOS job. Release never waits on GitHub macOS runners (five
-  # concurrent jobs on the free plan; ~75 min per release). macOS is validated
-  # on main by macos-main.yml (every push, nightly, on demand; a failure files a
-  # macos-regression issue) and on the owner's Mac by
-  # scripts/release-mac-smoke.mjs.
+  # T14104: keep macOS unit shards off the release path. macos-main.yml
+  # checks main every six hours and on demand. The release branch still
+  # dispatches the native macOS prebuild, and scripts/release-mac-smoke.mjs
+  # checks the release commit on the owner's Mac.
   preflight-build:
     name: Preflight (build)
     runs-on: ubuntu-latest

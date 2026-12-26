@@ -17,12 +17,9 @@ on:
   # trigger lets `release-prepare` dispatch CI for the branch explicitly; the
   # resulting check runs attach to the branch-tip SHA, which IS the PR head, so
   # protection is satisfied without a human pushing a commit.
-  workflow_dispatch: # Nightly full run on main. This is where the macOS unit-test and
+  workflow_dispatch:
 
-  # Build & Verify matrix runs (see the `os:` expressions below): macOS no
-  # longer runs on every push to main, because its runner pool was the CI
-  # bottleneck and its 2-shard layout outgrew `timeout-minutes`. Release
-  # preparation keeps its own macOS preflight.
+  # Nightly Linux matrix. macos-main.yml schedules the macOS unit suite.
   schedule:
     - cron: '17 7 * * *'
 
@@ -129,9 +126,9 @@ jobs:
       # T13143: the runners Build, Build & Verify and Unit Tests use, and the
       # unit-test shards per runner (scripts/ci-platform-matrix.mjs). macOS
       # runs in merge groups and on a pull request labelled `macos`, which CI
-      # adds to a darwin-specific one (T14367, owner D11238; macos-main.yml
-      # runs it on main pushes and nightly); Linux shards 8 ways, macOS 8
-      # ways in merge groups and 4 ways on a pull request (T13198, T14104).
+      # adds to a darwin-specific one (T14367, owner D11238).
+      # Linux uses 8 shards. macOS uses 8 in merge groups and 4 on a pull
+      # request (T13198, T14104).
       darwin: ${{ steps.platform.outputs.darwin }}
       build_os: ${{ steps.platform.outputs.build_os }}
       test_matrix: ${{ steps.platform.outputs.test_matrix }}
@@ -1798,6 +1795,22 @@ jobs:
 
           if [[ $RC -ne 0 ]]; then exit $RC; fi
           exit $ARC
+      - name: "Task/v1 Harness Conformance (T15475): Check out pinned AgentMBX"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: kryptobaseddev/agentmbx
+          ref: 0c6a20d6d70e3572cd47953e3adb3cbcd372a240
+          path: .agentmbx-conformance
+      - name: "Task/v1 Harness Conformance (T15475): Build the real provider fixture"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        working-directory: .agentmbx-conformance
+        run: npm ci && npm run build
+      - name: "Task/v1 Harness Conformance (T15475): Run all provider MCP paths"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        env:
+          CLEO_TEST_AGENTMBX_BIN: ${{ github.workspace }}/.agentmbx-conformance/bin/agentmbx.js
+        run: pnpm exec vitest run packages/runtime/src/gateway/mcp/__tests__/task-v1-harness-conformance.test.ts
       # T14670: the BUILT `cleo review verdict` (stub gh, sandbox store) must exit
       # in bounded time and leave no defunct children, inline and with the BRAIN
       # writer thread.
@@ -1941,8 +1954,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       matrix:
-        # Same OS set as unit-tests (see the rationale there): macOS only on
-        # the nightly schedule and merge_group.
+        # Same OS set as unit-tests, selected by scripts/ci-platform-matrix.mjs.
         os: ${{ fromJson(needs.changes.outputs.build_os) }}
       fail-fast: false
     steps:
@@ -2100,18 +2112,12 @@ jobs:
         # The tradeoff this accepts: a macOS-only regression now lands on main
         # before it is detected, instead of blocking the PR.
         #
-        # 2026-09-29 (owner-approved): macOS moved again, from every push to
-        # main to the NIGHTLY `schedule` run (plus release preparation, which
-        # has its own macOS preflight). On push the macOS shards hit
-        # `timeout-minutes: 55` (build 575 s + 42 min of vitest over 2 shards),
-        # so main went red/cancelled on a timeout, not a failure. A macOS-only
-        # regression is now detected by the next nightly run instead.
         # T13143: `{os, shard, total}` per job from the `changes` job: 8 Linux
         # shards always (the repo is public, so runners are free); 8 macOS
         # shards in merge groups, 4 on a darwin-specific pull request
         # (T13198, T14104: the free plan's 5-job macOS pool) — see
-        # scripts/ci-platform-matrix.mjs. Main pushes run macOS in
-        # macos-main.yml.
+        # scripts/ci-platform-matrix.mjs. T15791: macos-main.yml now
+        # checks main every six hours and on demand.
         # 2026-09-29: 4 shards (was 2). Shard 1 of 2 was the whole PR critical
         # path at ~33 min (~4 min setup + 27-30 min vitest); `--shard` splits
         # by file count, not duration, so halving the files per shard is the
@@ -2396,12 +2402,8 @@ jobs:
         # The tradeoff this accepts: a macOS-only regression now lands on main
         # before it is detected, instead of blocking the PR.
         #
-        # 2026-09-29 (owner-approved): macOS moved again, from every push to
-        # main to the NIGHTLY `schedule` run (plus release preparation, which
-        # has its own macOS preflight). On push the macOS shards hit
-        # `timeout-minutes: 55` (build 575 s + 42 min of vitest over 2 shards),
-        # so main went red/cancelled on a timeout, not a failure. A macOS-only
-        # regression is now detected by the next nightly run instead.
+        # T15791: the main macOS unit suite runs separately in macos-main.yml.
+        # This matrix follows the same PR and merge group rules as unit-tests.
         os: ${{ fromJson(needs.changes.outputs.build_os) }}
       fail-fast: false
     steps:

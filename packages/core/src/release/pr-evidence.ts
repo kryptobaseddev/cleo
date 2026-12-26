@@ -38,7 +38,6 @@
  * @saga T9758
  */
 
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -61,7 +60,7 @@ import {
   PR_REQUIRED_WORKFLOWS_CONTEXT_KEY,
   PR_REQUIRED_WORKFLOWS_ENV_VAR,
 } from '@cleocode/contracts/release/evidence-atoms.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import {
   describeUnusableEvidenceGitRoot,
   discoveryEnv,
@@ -193,7 +192,7 @@ export function prRepoIdentity(executionRoot: string): string {
 export function originRepoSlug(root: string): string | null {
   let url: string;
   try {
-    url = execFileSync(
+    url = execQuerySync(
       'git',
       ['remote', 'get-url', 'origin'],
       boundedExecOptions({
@@ -424,7 +423,7 @@ export const defaultFetchGhPrPayload: FetchGhPrPayload = async (
     };
   }
   try {
-    const stdout = execFileSync(
+    const stdout = execQuerySync(
       'gh',
       [
         'pr',
@@ -536,7 +535,7 @@ export const defaultFetchGhPrFilesPage: FetchGhPrFilesPage = async (
   }
   let stdout: string;
   try {
-    stdout = execFileSync(
+    stdout = execQuerySync(
       'gh',
       [
         'api',
@@ -953,7 +952,7 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
   }
   try {
     const target = ghRepo(cwd);
-    const repoStdout = execFileSync(
+    const repoStdout = execQuerySync(
       'gh',
       ['repo', 'view', ...(target ? [target] : []), '--json', 'nameWithOwner,defaultBranchRef'],
       boundedExecOptions({
@@ -975,7 +974,7 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
       typeof repoInfo.defaultBranchRef?.name === 'string' && repoInfo.defaultBranchRef.name !== ''
         ? repoInfo.defaultBranchRef.name
         : 'main';
-    const stdout = execFileSync(
+    const stdout = execQuerySync(
       'gh',
       ['api', `repos/${repo}/branches/${branch}/protection/required_status_checks`],
       boundedExecOptions({
@@ -1510,7 +1509,7 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
   const repo = ghRepo(cwd) ?? '{owner}/{repo}';
   let stdout: string;
   try {
-    stdout = execFileSync(
+    stdout = execQuerySync(
       'gh',
       [
         'api',
@@ -1550,7 +1549,7 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
   // never appear as missing (T15241 AC3).
   let wfStdout: string;
   try {
-    wfStdout = execFileSync(
+    wfStdout = execQuerySync(
       'gh',
       [
         'api',

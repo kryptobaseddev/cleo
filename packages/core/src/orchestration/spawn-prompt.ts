@@ -1725,7 +1725,7 @@ function buildAgentCoordinationBlock(
     : "1. Identity first: `mbx_whoami`. If it shows no identity, claim one with `mbx_identity` before any other mbx tool. Claude Code Agent-tool subagents share their parent session's identity.";
   const lead = leadMailbox
     ? `Your lead's mailbox: \`${leadMailbox}\`. Native workers send reports and completion messages there.`
-    : `No lead mailbox was given at spawn: look for it in the task notes (\`cleo show ${taskId} --full\`), otherwise name the gap in your return.`;
+    : `No lead mailbox was given at spawn. Check \`cleo show ${taskId} --recent-notes 3 --field /data/task/notePage\` for the address. If it is missing, report the gap in your return.`;
   return [
     '## Agent Coordination (AgentMBX)',
     '',
