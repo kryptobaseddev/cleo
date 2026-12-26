@@ -1710,6 +1710,21 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
   return undefined;
 }
 
+const readNote = (id: string, before: number) =>
+  `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
+
+function pendingOwnerQuestions(ids: string[] | null) {
+  if (ids?.length === 0) return undefined;
+  const only = ids?.length === 1 ? ids[0] : undefined;
+  return {
+    count: ids?.length ?? null,
+    read:
+      only && /^D[0-9]+$/.test(only)
+        ? `cleo ask show ${only}`
+        : 'cleo briefing --field /data/openQuestions',
+  };
+}
+
 /**
  * A root row without its note: the exact read, and each STOP or HOLD line cut to `bytes`.
  * A note no longer than that pointer stays whole.
@@ -1935,21 +1950,6 @@ function leadSourceGap(
       return `${id} has no saved handoff. Its lead saves one with cleo update ${id} --checkpoint-pr or --checkpoint-task.`;
   }
   return undefined;
-}
-
-const readNote = (id: string, before: number) =>
-  `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
-
-function pendingOwnerQuestions(ids: string[] | null) {
-  if (ids?.length === 0) return undefined;
-  const only = ids?.length === 1 ? ids[0] : undefined;
-  return {
-    count: ids?.length ?? null,
-    read:
-      only && /^D[0-9]+$/.test(only)
-        ? `cleo ask show ${only}`
-        : 'cleo briefing --field /data/openQuestions',
-  };
 }
 
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
