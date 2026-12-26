@@ -66,6 +66,7 @@ afterEach(() => {
 });
 
 interface Registered {
+  sessionId?: string;
   ceilingBytes?: number;
   ttlMs?: number;
   taskId?: string | null;
@@ -80,7 +81,7 @@ async function register(o: Registered = {}): Promise<string> {
     command: STUBBORN.join(' '),
     purpose: 'test server',
     restartHint: 'cleo run --class server -- node',
-    sessionId: 'ses_test',
+    sessionId: o.sessionId ?? 'ses_test',
     ...(o.pid !== undefined ? { pid: o.pid } : {}),
     server: {
       argv: STUBBORN,
@@ -386,6 +387,16 @@ describe('stops by recorded pid and start time (T15059)', () => {
     expect(await stopDispatchServers(root, 'T9')).toEqual([id]);
     // The stubborn stand-in ignores SIGTERM: the signal was delivered, nothing else killed.
     expect(await listBackgroundJobs(root)).toEqual([]);
+  });
+
+  it('T15886 leaves the next worker and a sibling task running on delayed cleanup', async () => {
+    const finished = await register({ taskId: 'T9' });
+    const next = await register({ taskId: 'T9', sessionId: 'ses_next' });
+    const sibling = await register({ taskId: 'T8' });
+    expect(await stopDispatchServers(root, 'T9', 'ses_test')).toEqual([finished]);
+    expect((await listBackgroundJobs(root)).map((j) => j.id).sort()).toEqual(
+      [next, sibling].sort(),
+    );
   });
 
   it('signals nothing when a recorded pid now belongs to another process', async () => {

@@ -50,7 +50,7 @@ import { requireSpawnSession } from '../../spawn/agent-identity.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { tasksAgentInstances } from '../../store/schema/cleo-project/runtime.js';
 import { getSession, setSessionSpawnedBy } from '../../store/session-store.js';
-import { getDb } from '../../store/sqlite.js';
+import { getDb, getNativeTasksDb } from '../../store/sqlite.js';
 import { isLiveClaim, setClaimClock } from '../../store/task-claim.js';
 import { releaseOwnClaim, renewTaskClaim } from '../../task-work/claims.js';
 import { ingestedWorkerReports } from '../../worktree/in-use-probe.js';
@@ -162,14 +162,16 @@ describe('Orca canonical worker report ingress', () => {
     );
   }
 
-  async function expectCustody(): Promise<void> {
+  async function expectCustody(grant: 'held' | 'released' = 'held'): Promise<void> {
     const task = await env.accessor.loadSingleTask('T001');
-    expect(task?.status).toBe('active');
+    expect(task?.status).toBe(grant === 'held' ? 'active' : 'pending');
     expect(task?.verification?.gates?.implemented).not.toBe(true);
-    expect(task?.claim).toMatchObject({
-      sessionId: launch.workerSessionId,
-      agentId: launch.agentId,
-    });
+    if (grant === 'released') expect(task?.claim).toBeUndefined();
+    else
+      expect(task?.claim).toMatchObject({
+        sessionId: launch.workerSessionId,
+        agentId: launch.agentId,
+      });
     expect(readWorktreeTaskLock(launch.projectHash, 'T001')?.token).toBe(launch.lockToken);
     expect(readFileSync(join(launch.worktreePath, 'dirty.txt'), 'utf8')).toBe('owner work');
     const [stored] = await listWorkerRecords(env.tempDir);
@@ -187,7 +189,74 @@ describe('Orca canonical worker report ingress', () => {
     ).toBe(true);
   }
 
-  it('preserves the checked report, manifest and transport separately without accepting or releasing work', async () => {
+  it('T15886 releases the completed dispatch once so round two can claim immediately', async () => {
+    const { taskClaim } = await import('../../tasks/engine-wrap-ops.js');
+    const second = await requireSpawnSession(env.tempDir, 'T002');
+    if (!second.ok) throw new Error(second.message);
+    const before = (await env.accessor.loadSingleTask('T001'))?.claim;
+    fixtureMail.failBefore = true;
+    expect((await ingest()).reportDelivery?.state).toBe('pending');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+    vi.stubEnv('CLEO_SESSION_ID', second.identity.sessionId);
+    vi.stubEnv('CLEO_AGENT_ID', second.identity.agentId);
+    const acquired = await taskClaim(env.tempDir, { taskId: 'T001' });
+    expect(acquired.success).toBe(true);
+    const next = (await env.accessor.loadSingleTask('T001'))?.claim;
+    expect(next?.sessionId).toBe(second.identity.sessionId);
+    expect(next?.epoch).toBeGreaterThan(before?.epoch ?? 0);
+    fixtureMail.failBefore = false;
+    expect((await ingest()).reportDelivery?.state).toBe('delivered');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toEqual(next);
+    const audit = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: ['orca_worker_claim_released'],
+    });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]?.sessionId).toBe(launch.workerSessionId);
+    expect(JSON.parse(audit[0]?.detailsJson ?? '{}')).toMatchObject({
+      dispatchId: 'ctx_fixture',
+      epoch: before?.epoch,
+    });
+    expect(readWorktreeTaskLock(launch.projectHash, 'T001')?.token).toBe(launch.lockToken);
+    expect(readFileSync(join(launch.worktreePath, 'dirty.txt'), 'utf8')).toBe('owner work');
+  });
+
+  it('T15886 refuses a delayed report for a later grant to the same session and agent', async () => {
+    await releaseOwnClaim(env.accessor, 'T001', launch.workerSessionId, launch.agentId);
+    const replacement = await env.accessor.claimTask('T001', {
+      sessionId: launch.workerSessionId,
+      agentId: launch.agentId,
+      mode: 'acquire',
+    });
+    await expect(ingest()).rejects.toThrow(/claim/);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toEqual(replacement);
+    expect((await listWorkerRecords(env.tempDir))[0]?.report).toBeUndefined();
+    expect(fixtureMail.bodies.size).toBe(0);
+  });
+
+  it('T15886 retains the original claim when a legacy dispatch has no epoch', async () => {
+    (await getDb(env.tempDir))
+      .update(tasksAgentInstances)
+      .set({
+        metadataJson: sql`json_remove(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch')`,
+      })
+      .where(eq(tasksAgentInstances.id, record.recordId))
+      .run();
+    expect((await ingest()).report?.event.outcome).toBe('succeeded');
+    await expectCustody();
+  });
+
+  it('T15886 rolls the claim, report and delivery back together on audit failure', async () => {
+    getNativeTasksDb(env.tempDir)!.exec(
+      "CREATE TRIGGER reject_release BEFORE INSERT ON tasks_audit_log WHEN NEW.action='orca_worker_claim_released' BEGIN SELECT RAISE(ABORT,'fixture audit failure'); END",
+    );
+    await expect(ingest()).rejects.toThrow(/fixture audit failure|insert into .*tasks_audit_log/i);
+    expect((await listWorkerRecords(env.tempDir))[0]?.report).toBeUndefined();
+    expect(fixtureMail.bodies.size).toBe(0);
+    await expectCustody();
+  });
+
+  it('keeps report and resource evidence separate from task acceptance', async () => {
     const stop = vi.spyOn(hooks, 'dispatch');
     const settled = await ingest();
     expect(settled.report).toMatchObject({
@@ -210,7 +279,7 @@ describe('Orca canonical worker report ingress', () => {
     ).toMatchObject({ emitted: false });
     expect(await reconcileWorkerExits(env.tempDir, () => false)).toEqual([]);
     expect(stop).not.toHaveBeenCalledWith('SubagentStop', expect.anything());
-    await expectCustody();
+    await expectCustody('released');
   });
 
   it('names only an ingested report digest for worktree disposal (T14688)', async () => {
@@ -252,7 +321,7 @@ describe('Orca canonical worker report ingress', () => {
     expect(inboxCalls.map(([, args]) => args[args.indexOf('--limit') + 1])).toEqual(
       newerMessages < 200 ? ['200'] : newerMessages < 400 ? ['200', '400'] : ['200', '400', '800'],
     );
-    await expectCustody();
+    await expectCustody('released');
   });
 
   it('exhausts history before refusing a message id that is absent', async () => {
@@ -302,7 +371,7 @@ describe('Orca canonical worker report ingress', () => {
       code: 'E_ORCA_REPORT_SOURCE',
       message: expect.stringContaining('body'),
     });
-    await expectCustody();
+    await expectCustody('released');
   });
 
   it.each([
@@ -492,7 +561,7 @@ describe('Orca canonical worker report ingress', () => {
       ),
     ).rejects.toThrow('different worker report');
     expect((await listWorkerRecords(env.tempDir))[0]?.report).toEqual(first.report);
-    await expectCustody();
+    await expectCustody('released');
   });
 
   it.each([
@@ -549,7 +618,7 @@ describe('Orca canonical worker report ingress', () => {
       REPORT.replace('report-fixture', 'multi-task-report'),
     );
     expect((await ingest()).report?.manifestId).toBe('multi-task-report');
-    await expectCustody();
+    await expectCustody('released');
   });
 
   it.each([
@@ -633,10 +702,8 @@ describe('Orca canonical worker report ingress', () => {
       status: 'partial',
       metadata: { pid: null, backend: 'orca', dispatchId: 'ctx_fixture' },
     });
-    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('active');
-    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(
-      launch.workerSessionId,
-    );
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
     expect(readWorktreeTaskLock(launch.projectHash, 'T001')?.token).toBe(launch.lockToken);
     expect(readFileSync(join(launch.worktreePath, 'dirty.txt'), 'utf8')).toBe('owner work');
     expect(fixtureMail.bodies.size).toBe(1);
@@ -698,6 +765,16 @@ describe('Orca canonical worker report ingress', () => {
     expect(retry.reportDelivery).toBeUndefined();
   });
 
+  async function reopenForReview() {
+    await ingest();
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+    await env.accessor.claimTask('T001', {
+      sessionId: launch.workerSessionId,
+      agentId: launch.agentId,
+      mode: 'acquire',
+    });
+  }
+
   it('retires a settled Orca session only after release, report and claim release (T14690 AC1)', async () => {
     const session = launch.workerSessionId;
     await setSessionSpawnedBy(session, 'ses_fixture_coordinator', env.tempDir);
@@ -708,7 +785,7 @@ describe('Orca canonical worker report ingress', () => {
         { callerSessionId: null, now: Date.now() + days * 86_400_000 },
       );
     // Unreleased custody: never retired, and never swept however idle.
-    await ingest();
+    await reopenForReview();
     expect((await sweep(10)).orphaned).toEqual([]);
     orcaFixture.show = fixtureReleasedShow();
     const backend = new OrcaExecutionBackend(fixtureRunner);
@@ -729,7 +806,7 @@ describe('Orca canonical worker report ingress', () => {
   it('keeps a done worker whose lease expired so a follow-up can renew and retry (T14690 AC1)', async () => {
     const session = launch.workerSessionId;
     await setSessionSpawnedBy(session, 'ses_fixture_coordinator', env.tempDir);
-    await ingest();
+    await reopenForReview();
     orcaFixture.show = fixtureReleasedShow();
     const backend = new OrcaExecutionBackend(fixtureRunner);
     await observeOrcaWorker(record.recordId, env.tempDir, backend);
@@ -756,7 +833,7 @@ describe('Orca canonical worker report ingress', () => {
   it('never retires an Orca session that a retry successor shares (T14690 AC1)', async () => {
     const session = launch.workerSessionId;
     await setSessionSpawnedBy(session, 'ses_fixture_coordinator', env.tempDir);
-    await ingest();
+    await reopenForReview();
     orcaFixture.show = fixtureReleasedShow();
     const backend = new OrcaExecutionBackend(fixtureRunner);
     await observeOrcaWorker(record.recordId, env.tempDir, backend);
@@ -829,7 +906,7 @@ describe('Orca canonical worker report ingress', () => {
     const args = fixtureMbxRunner.mock.calls[0]?.[0];
     expect(args).toContain(key);
     expect(args?.slice(0, 5)).toEqual(['send', '--as', 'fixture-lead', '--to', 'fixture-lead']);
-    await expectCustody();
+    await expectCustody('released');
   });
 
   it.each([
@@ -886,11 +963,12 @@ describe('Orca canonical worker report ingress', () => {
       const { createAgentMbxClient } = await import(${JSON.stringify(new URL('../agentmbx.ts', import.meta.url).href)});
       let sending = false;
       if (process.env.REPORT_OUTBOX === 'missing') {
-        const { getDb } = await import(${JSON.stringify(new URL('../../store/sqlite.ts', import.meta.url).href)});
-        const db = await getDb(process.env.REPORT_PROJECT);
-        const transaction = db.transaction.bind(db);
-        db.transaction = (...args) => {
-          if (!sending) {
+        const { getDb, getNativeTasksDb } = await import(${JSON.stringify(new URL('../../store/sqlite.ts', import.meta.url).href)});
+        await getDb(process.env.REPORT_PROJECT);
+        const db = getNativeTasksDb(process.env.REPORT_PROJECT);
+        const prepare = db.prepare.bind(db);
+        db.prepare = (statement, ...args) => {
+          if (!sending && statement === 'BEGIN IMMEDIATE') {
             // Both relays must reach recordWorkerReport before either transaction begins.
             writeFileSync(join(process.env.REPORT_RESERVATIONS, String(process.pid)), '');
             const deadline = Date.now() + 15000;
@@ -899,7 +977,7 @@ describe('Orca canonical worker report ingress', () => {
               Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
             }
           }
-          return transaction(...args);
+          return prepare(statement, ...args);
         };
       }
       const runner = async (args) => {
@@ -978,7 +1056,7 @@ describe('Orca canonical worker report ingress', () => {
       id: stored?.reportDelivery?.messageId,
       body: REPORT,
     });
-    await expectCustody();
+    await expectCustody('released');
   });
 
   it.each([

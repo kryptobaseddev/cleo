@@ -134,6 +134,8 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   leadMailbox?: string | null;
   exitStatus?: WorkerExitStatus;
   execution?: OrcaAttempt;
+  /** Grant this exact dispatch may release. Absent on legacy records and leads. */
+  dispatchClaimEpoch?: number;
   report?: OrcaWorkerReport;
 }
 
@@ -345,7 +347,7 @@ export async function recordWorker(
   const db = await getDb(cwd);
   for (const behavior of ['deferred', 'immediate'] as const) {
     try {
-      reserveWorkerRow(db, worker, row, predecessor, now, behavior);
+      reserveWorkerRow(db, worker, row, metadata, predecessor, now, behavior);
       break;
     } catch (err) {
       if (!predecessor || !isSqliteWriteConflict(err)) throw err;
@@ -399,6 +401,7 @@ function reserveWorkerRow(
   db: Awaited<ReturnType<typeof getDb>>,
   worker: NewWorkerRecord,
   row: AgentInstanceRow,
+  metadata: WorkerMetadata,
   predecessor: WorkerRecord | undefined,
   now: string,
   behavior: 'deferred' | 'immediate',
@@ -477,7 +480,28 @@ function reserveWorkerRow(
           `Execution custody already exists for ${worker.taskId}; inspect its worker record before recovery.`,
         );
       }
-      tx.insert(tasksAgentInstances).values(row).run();
+      // Bind inside the reservation. A later grant can reuse both the session and agent.
+      let insert = row;
+      if (metadata.execution?.launch.role === 'worker' && worker.sessionId) {
+        const grant = tx
+          .select({ epoch: tasksTasks.claimEpoch })
+          .from(tasksTasks)
+          .where(
+            and(
+              eq(tasksTasks.id, worker.taskId),
+              eq(tasksTasks.claimedBySession, worker.sessionId),
+              eq(tasksTasks.claimedByAgent, worker.agentId),
+            ),
+          )
+          .get();
+        if (grant && grant.epoch > 0) {
+          insert = {
+            ...row,
+            metadataJson: JSON.stringify({ ...metadata, dispatchClaimEpoch: grant.epoch }),
+          };
+        }
+      }
+      tx.insert(tasksAgentInstances).values(insert).run();
     },
     { behavior },
   );
@@ -575,14 +599,14 @@ export async function updateWorkerExecution(
 }
 
 /**
- * Persist one validated logical report on its exact worker without releasing custody.
+ * Persist the first validated report and release its exact task grant, retaining resource custody.
  * @param record - Current worker and expected execution revision.
  * @param report - Original report bytes, transport identity and validated manifest link.
  * @param cwd - Owning project root.
  * @returns The stored record; identical duplicate reports retain the first receipt.
  * @throws When identity, content or a concurrent custody change conflicts.
- * @remarks Uses the existing local-only worker metadata transaction; no acceptance or resource hook is emitted.
- * An immediate transaction serializes report and outbox reservations before reading their current metadata.
+ * @remarks The accessor's immediate transaction covers the report, outbox, release and audit.
+ * No task acceptance or resource hook is emitted. A replay can only restore the outbox.
  * @example
  * ```ts
  * const settled = await recordWorkerReport(record, validatedReport, projectRoot);
@@ -597,6 +621,9 @@ export async function recordWorkerReport(
   const execution = record.execution;
   if (
     !execution ||
+    execution.launch.taskId !== record.taskId ||
+    execution.launch.workerSessionId !== record.sessionId ||
+    execution.launch.agentId !== record.agentId ||
     receipt.event.runtimeId !== execution.context.runtimeId ||
     receipt.event.runId !== execution.runId ||
     receipt.event.orcaTaskId !== execution.orcaTaskId ||
@@ -606,88 +633,111 @@ export async function recordWorkerReport(
     // @sync-invariant none:local-only a report cannot change its exact worker identity or original bytes
     throw new Error('Worker report identity or digest does not match its record.');
   }
-  const db = await getDb(cwd);
-  return db.transaction(
-    (tx) => {
-      const row = tx
-        .select()
-        .from(tasksAgentInstances)
-        .where(eq(tasksAgentInstances.id, record.recordId))
-        .get();
-      const meta = row ? parseWorkerMetadata(row) : null;
+  const accessor = await getTaskAccessor(cwd);
+  const tx = await getDb(cwd);
+  return accessor.transaction(async () => {
+    const row = tx
+      .select()
+      .from(tasksAgentInstances)
+      .where(eq(tasksAgentInstances.id, record.recordId))
+      .get();
+    const meta = row ? parseWorkerMetadata(row) : null;
+    if (
+      !row ||
+      !meta ||
+      !isCurrentOrcaWorker(toWorkerRecord(row, meta)) ||
+      row.taskId !== record.taskId ||
+      row.sessionId !== record.sessionId ||
+      meta.agentId !== record.agentId ||
+      JSON.stringify(meta.execution) !== JSON.stringify(execution)
+    ) {
+      // @sync-invariant none:local-only retired or concurrently changed custody cannot receive a stale report
+      throw new Error('Worker execution changed; reload the exact record before report ingestion.');
+    }
+    if (meta.report) {
       if (
-        !row ||
-        !meta ||
-        !isCurrentOrcaWorker(toWorkerRecord(row, meta)) ||
-        JSON.stringify(meta.execution) !== JSON.stringify(execution)
+        meta.report.reportDigest !== receipt.reportDigest ||
+        meta.report.manifestId !== receipt.manifestId ||
+        meta.report.manifestDigest !== receipt.manifestDigest
       ) {
-        // @sync-invariant none:local-only retired or concurrently changed custody cannot receive a stale report
-        throw new Error(
-          'Worker execution changed; reload the exact record before report ingestion.',
-        );
+        // @sync-invariant none:local-only a second delivery cannot replace the settled logical report
+        throw new Error('A different worker report is already settled for this Dispatch.');
       }
-      if (meta.report) {
-        if (
-          meta.report.reportDigest !== receipt.reportDigest ||
-          meta.report.manifestId !== receipt.manifestId ||
-          meta.report.manifestDigest !== receipt.manifestDigest
-        ) {
-          // @sync-invariant none:local-only a second delivery cannot replace the settled logical report
-          throw new Error('A different worker report is already settled for this Dispatch.');
-        }
-        if (meta.reportDelivery) return toWorkerRecord(row, meta);
+      if (meta.reportDelivery) return toWorkerRecord(row, meta);
+    }
+    if (!meta.report) {
+      const task = tx.select().from(tasksTasks).where(eq(tasksTasks.id, record.taskId)).get();
+      const claim = task ? claimFromColumns(task) : undefined;
+      if (
+        !claim ||
+        !isLiveClaim(claim) ||
+        claim.sessionId !== record.sessionId ||
+        claim.agentId !== record.agentId ||
+        (meta.dispatchClaimEpoch !== undefined && claim.epoch !== meta.dispatchClaimEpoch)
+      ) {
+        // @sync-invariant none:local-only report settlement must still own the exact claim at commit time
+        throw new Error('Worker task claim changed before report settlement.');
       }
-      if (!meta.report) {
-        const task = tx.select().from(tasksTasks).where(eq(tasksTasks.id, record.taskId)).get();
-        const claim = task ? claimFromColumns(task) : undefined;
-        if (
-          !isLiveClaim(claim) ||
-          claim?.sessionId !== record.sessionId ||
-          claim?.agentId !== record.agentId
-        ) {
-          // @sync-invariant none:local-only report settlement must still own the exact claim at commit time
-          throw new Error('Worker task claim changed before report settlement.');
-        }
+      if (
+        receipt.event.outcome === 'succeeded' &&
+        execution.launch.role === 'worker' &&
+        meta.dispatchClaimEpoch !== undefined
+      ) {
+        // @sync-side-effect task.claim.stale-epoch release only this validated worker_done grant
+        const released = await accessor.unclaimTask(record.taskId, {
+          sessionId: claim.sessionId,
+          expect: claim,
+        });
+        // @sync-invariant task.claim.stale-epoch a lost grant rolls back the report and outbox
+        if (!released) throw new Error('Worker task claim changed before report settlement.');
+        await accessor.appendLog({
+          action: 'orca_worker_claim_released',
+          taskId: record.taskId,
+          actor: record.agentId,
+          sessionId: claim.sessionId,
+          details: {
+            dispatchId: receipt.event.dispatchId,
+            recordId: record.recordId,
+            epoch: claim.epoch,
+          },
+        });
       }
-      const canonical = meta.report ?? receipt;
-      const event = canonical.event;
-      const metadata: WorkerMetadata = {
-        ...meta,
-        report: canonical,
-        reportDelivery: {
-          key: `cleo-orca-report:${createHash('sha256')
-            .update(
-              JSON.stringify([event.runtimeId, event.runId, event.dispatchId, event.messageId]),
-            )
-            .digest('hex')}`,
-          mailbox: meta.leadMailbox ?? null,
-          state: 'pending',
-          messageId: null,
-          deliveredAt: null,
-          lastError: null,
-        },
-      };
-      const updated = tx
-        .update(tasksAgentInstances)
-        .set({ metadataJson: JSON.stringify(metadata) })
-        .where(
-          and(
-            eq(tasksAgentInstances.id, record.recordId),
-            eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
-            row.stoppedAt === null
-              ? isNull(tasksAgentInstances.stoppedAt)
-              : eq(tasksAgentInstances.stoppedAt, row.stoppedAt),
-          ),
-        )
-        .run();
-      if (Number(updated.changes) !== 1) {
-        // @sync-invariant none:local-only report settlement has one winner and never changes task or resource state
-        throw new Error('Worker report settlement lost; reload the exact record.');
-      }
-      return toWorkerRecord(row, metadata);
-    },
-    { behavior: 'immediate' },
-  );
+    }
+    const canonical = meta.report ?? receipt;
+    const event = canonical.event;
+    const metadata: WorkerMetadata = {
+      ...meta,
+      report: canonical,
+      reportDelivery: {
+        key: `cleo-orca-report:${createHash('sha256')
+          .update(JSON.stringify([event.runtimeId, event.runId, event.dispatchId, event.messageId]))
+          .digest('hex')}`,
+        mailbox: meta.leadMailbox ?? null,
+        state: 'pending',
+        messageId: null,
+        deliveredAt: null,
+        lastError: null,
+      },
+    };
+    const updated = tx
+      .update(tasksAgentInstances)
+      .set({ metadataJson: JSON.stringify(metadata) })
+      .where(
+        and(
+          eq(tasksAgentInstances.id, record.recordId),
+          eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
+          row.stoppedAt === null
+            ? isNull(tasksAgentInstances.stoppedAt)
+            : eq(tasksAgentInstances.stoppedAt, row.stoppedAt),
+        ),
+      )
+      .run();
+    if (Number(updated.changes) !== 1) {
+      // @sync-invariant none:local-only losing the report reservation rolls back the release
+      throw new Error('Worker report settlement lost; reload the exact record.');
+    }
+    return toWorkerRecord(row, metadata);
+  });
 }
 
 /**
