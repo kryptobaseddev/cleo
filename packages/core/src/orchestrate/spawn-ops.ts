@@ -85,6 +85,7 @@ import {
 import {
   RESOURCE_DEFERRED_CODE,
   RESOURCE_EXTERNAL_PRESSURE_CODE,
+  type ResourceGrant,
 } from '@cleocode/contracts/resource-governor.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import {
@@ -759,6 +760,16 @@ export async function composeSpawnForTask(
     atomicityScope?: 'orchestrator-defer';
   } = {},
 ): Promise<SpawnPayload> {
+  return composeTaskPrompt(taskId, root, options);
+}
+
+// Only an internal caller can reuse the destination it just verified.
+async function composeTaskPrompt(
+  taskId: string,
+  root: string,
+  options: NonNullable<Parameters<typeof composeSpawnForTask>[2]>,
+  verifiedLead?: string,
+): Promise<SpawnPayload> {
   const accessor = await getTaskAccessor(root);
   const task = await accessor.loadSingleTask(taskId);
   if (!task) {
@@ -782,7 +793,7 @@ export async function composeSpawnForTask(
   // Verdict-only prechecks have no report destination and omit the explicit dispatch mailbox.
   const leadMailbox = options.verdictOnly
     ? undefined
-    : await resolveLeadMailbox(root, options.leadMailbox);
+    : (verifiedLead ?? (await resolveLeadMailbox(root, options.leadMailbox)));
   const db = await openAgentRegistryDbForComposer();
   try {
     return await composeSpawnPayload(db, task, {
@@ -1002,35 +1013,7 @@ export async function orchestrateSpawnExecute(
   const cwd = getProjectRoot(projectRoot);
   // T14363: a lead does no work of its own, so there is nothing to integrate.
   const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
-  // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
-  // process is provisioned, so a denial under memory pressure leaves NO partial
-  // artifacts behind — the orchestrator gets a structured, retryable deferral
-  // (treat like a lifecycle gate: wait `retryAfterMs`, re-spawn). Pass-through
-  // in `off` mode and on idle hosts, so single spawns are never spuriously
-  // blocked; under pressure it serialises the provisioning bursts that drive
-  // the OOM. The grant is held for the provisioning + dispatch window and
-  // released in the `finally` (point-in-time admission; lifetime process-group
-  // ownership is the supervisor-mode backend's job, T11998).
-  // Fail open (#1777 R8-1): a governor that can't write its state (sandboxed or
-  // read-only CLEO home) spawns ungated instead of deferring forever.
-  // T14227, T14283: the project's resources.agentSession.maxSessions.
-  const budgetConfig = await agentSessionBudgetConfig(cwd);
-  const { admission: admit, ungoverned } = await admitFailOpen('agent-session', () =>
-    governor.tryAcquire('agent-session', budgetConfig),
-  );
-  if (ungoverned !== null) {
-    getLogger('engine:orchestrate').warn(
-      { taskId, ...ungoverned },
-      'agent-session admission skipped: governor state is not writable; spawning ungated',
-    );
-  }
-  if (admit.deferred) {
-    return engineError(RESOURCE_DEFERRED_CODE, admit.reason, {
-      exitCode: 75,
-      details: { class: admit.class, retryAfterMs: admit.retryAfterMs, taskId },
-    });
-  }
-
+  let grant: ResourceGrant | undefined;
   // T12506 — the per-task worktree lock this call took. Released in `finally`
   // unless the adapter left the agent running (then the agent owns it).
   let execLock: { projectHash: string; token: string } | undefined;
@@ -1053,6 +1036,39 @@ export async function orchestrateSpawnExecute(
       'validate-readiness',
     ).finally(() => clearTimeout(custodyTimer));
     if (external) return orcaCustodyRefusal(external);
+    const verifiedLead = opts.leadMailbox
+      ? await resolveLeadMailbox(cwd, opts.leadMailbox)
+      : undefined;
+    // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
+    // process is provisioned, so a denial under memory pressure leaves NO partial
+    // artifacts behind — the orchestrator gets a structured, retryable deferral
+    // (treat like a lifecycle gate: wait `retryAfterMs`, re-spawn). Pass-through
+    // in `off` mode and on idle hosts, so single spawns are never spuriously
+    // blocked; under pressure it serialises the provisioning bursts that drive
+    // the OOM. The grant is held for the provisioning + dispatch window and
+    // released in the `finally` (point-in-time admission; lifetime process-group
+    // ownership is the supervisor-mode backend's job, T11998).
+    // Fail open (#1777 R8-1): a governor that can't write its state (sandboxed or
+    // read-only CLEO home) spawns ungated instead of deferring forever.
+    // T14227, T14283: the project's resources.agentSession.maxSessions.
+    const budgetConfig = await agentSessionBudgetConfig(cwd);
+    const { admission: admit, ungoverned } = await admitFailOpen('agent-session', () =>
+      governor.tryAcquire('agent-session', budgetConfig),
+    );
+    if (ungoverned !== null) {
+      getLogger('engine:orchestrate').warn(
+        { taskId, ...ungoverned },
+        'agent-session admission skipped: governor state is not writable; spawning ungated',
+      );
+    }
+    if (admit.deferred) {
+      return engineError(RESOURCE_DEFERRED_CODE, admit.reason, {
+        exitCode: 75,
+        details: { class: admit.class, retryAfterMs: admit.retryAfterMs, taskId },
+      });
+    }
+    grant = admit;
+
     const leadInOrca = opts.lead !== undefined && opts.orca?.hasContextHints() === true;
     if (leadInOrca && (!opts.orca?.startLead || (adapterId && adapterId !== 'claude-code'))) {
       // @sync-invariant none:input-shape only the guarded Claude Code terminal route can host an Orca lead
@@ -1158,18 +1174,23 @@ export async function orchestrateSpawnExecute(
     // mailbox: its prompt says to claim it, and spawn posts it to the hub directory.
     const workerMailbox =
       opts.lead === undefined && hostPresenceEnrolled() ? workerMailboxName(taskId) : null;
-    let payload = await composeSpawnForTask(taskId, cwd, {
-      tier,
-      sessionId: activeSessionId,
-      workerSession,
-      coordinatorSessionId,
-      protocol: protocolType,
-      ...(orca ? { harnessHint: 'generic' as const } : {}),
-      ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
-      ...(workerMailbox ? { workerMailbox } : {}),
-      // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
-      ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
-    });
+    let payload = await composeTaskPrompt(
+      taskId,
+      cwd,
+      {
+        tier,
+        sessionId: activeSessionId,
+        workerSession,
+        coordinatorSessionId,
+        protocol: protocolType,
+        ...(orca ? { harnessHint: 'generic' as const } : {}),
+        ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+        ...(workerMailbox ? { workerMailbox } : {}),
+        // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
+        ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
+      },
+      verifiedLead,
+    );
 
     // Atomicity violations short-circuit the spawn so the adapter never sees
     // a rejected payload. Full verdict is preserved under `error.details`.
@@ -1996,7 +2017,7 @@ export async function orchestrateSpawnExecute(
       await abandonSpawnSession(cwd, taskId, execClaim);
     }
     // Release the agent-session slot once provisioning + dispatch returns.
-    await admit.release().catch(() => {
+    await grant?.release().catch(() => {
       /* Idempotent release — slot already reaped (e.g. stale recovery). */
     });
     // T14805 — the lane slot: its lease holds it now, or the spawn ended; a running
@@ -2297,6 +2318,15 @@ export async function orchestrateSpawn(
       'validate-readiness',
     );
     if (!precheck.atomicity.allowed) return atomicityRefusal(taskId, precheck);
+
+    // Refuse an explicit destination before reserving a lane, session, lease or worktree.
+    const verifiedLead = leadMailbox
+      ? await raceAgainstAbort(
+          resolveLeadMailbox(root, leadMailbox),
+          budgetCtrl.signal,
+          'validate-readiness',
+        )
+      : undefined;
 
     // T10448 — Pre-spawn hygiene gate: validate changesets before composing
     // the prompt. Fail fast so malformed entries are caught before any
@@ -2656,22 +2686,27 @@ export async function orchestrateSpawn(
         sessionId: activeSessionId,
       });
     const payload = await raceAgainstAbort(
-      composeSpawnForTask(taskId, root, {
-        tier,
-        sessionId: activeSessionId,
-        workerSession: spawnSession.identity,
-        coordinatorSessionId,
-        protocol: protocolType,
-        worktreePath,
-        worktreeBranch,
-        ...(leadMailbox ? { leadMailbox } : {}),
-        spawnCloneExclude: appliedWorktreeExcludePatterns,
-        ...(localOnlyCheck.localOnly ? { localOnly: localOnlyCheck.localOnly } : {}),
-        // T10430 — forward the atomicity waiver into the composer's scope
-        // option so workers without explicit AC.files can be spawned when
-        // an orchestrator passes `--orchestrator-defer`.
-        ...(atomicityScope ? { atomicityScope } : {}),
-      }),
+      composeTaskPrompt(
+        taskId,
+        root,
+        {
+          tier,
+          sessionId: activeSessionId,
+          workerSession: spawnSession.identity,
+          coordinatorSessionId,
+          protocol: protocolType,
+          worktreePath,
+          worktreeBranch,
+          ...(leadMailbox ? { leadMailbox } : {}),
+          spawnCloneExclude: appliedWorktreeExcludePatterns,
+          ...(localOnlyCheck.localOnly ? { localOnly: localOnlyCheck.localOnly } : {}),
+          // T10430 — forward the atomicity waiver into the composer's scope
+          // option so workers without explicit AC.files can be spawned when
+          // an orchestrator passes `--orchestrator-defer`.
+          ...(atomicityScope ? { atomicityScope } : {}),
+        },
+        worktreePath ? undefined : verifiedLead,
+      ),
       budgetCtrl.signal,
       'compose-prompt',
     );
