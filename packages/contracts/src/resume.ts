@@ -946,12 +946,14 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   /** Last local project transfer when space permits. A restore is always unverified here. */
   cloud?: string;
   /**
-   * First when another live session holds the lead seat: names it and marks this view
-   * read-only. Every command in the view is then a read.
+   * First when another session holds the seat or the lead mailbox is unbound.
+   * The view is read-only. Reclaim guidance does not authorize transfer.
    */
   notice?: string;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
+  /** Open decisions across sessions. A failed read has a null count. */
+  pendingQuestions?: { count: number | null; read: string };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
   /** Unverified legacy text, preserved without shortening or executing it. */
@@ -1548,7 +1550,10 @@ export interface ResumeBoard extends DuplicateSessionReport {
   mail?: {
     /** Project member work, with separate private counts when available. */
     backlog:
-      | { state: 'unknown'; reason: 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch' }
+      | {
+          state: 'unknown';
+          reason: 'unbound' | 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch';
+        }
       | {
           state: 'available';
           deliveries: number;
@@ -1586,6 +1591,8 @@ export interface ResumeBoard extends DuplicateSessionReport {
   mergeQueue: ResumeMergeQueue;
   /** Open owner questions. */
   ownerInput: ResumeOwnerItem[];
+  /** Preserve the recovery command if the budget cuts ownerInput. */
+  pendingQuestions?: ResumeLeadView['pendingQuestions'];
   /** Preview of jobs needing inspection. Expired leases are counted in sections.backgroundJobs. */
   backgroundJobs: ResumeBackgroundJob[];
   /**

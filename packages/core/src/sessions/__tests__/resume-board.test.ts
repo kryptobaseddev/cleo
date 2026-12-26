@@ -1582,6 +1582,35 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15872 binds pending questions to the lead cursor even without a live seat', async () => {
+      const { askOwnerUnparked, answerOwner } = await import('../../tasks/owner-ask.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const env = { CLEO_SESSION_ID: 'ses_live', CLAUDE_CODE_SESSION_ID: 'lead' };
+      const request = {
+        question: 'Ship now?',
+        options: [
+          { label: 'Wait', description: 'Keep the hold.' },
+          { label: 'Ship', description: 'Restart workers now.' },
+        ],
+        recommended: 'Wait',
+      };
+      const before = await read();
+      const { decisionId } = await askOwnerUnparked(root, 'ask-tool', request, env);
+      const pendingQuestions = { count: 1, read: `cleo ask show ${decisionId}` };
+      const waiting = await read();
+      expect(waiting).toMatchObject({ pendingQuestions });
+      expect(waiting.recheckCursor).toBeTruthy();
+      expect(waiting.recheckCursor).not.toBe(before.recheckCursor);
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(view).toMatchObject({ pendingQuestions, transferAuthorized: false });
+      expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+      await answerOwner(root, { decisionId, via: 'ask-tool', option: 'Wait' }, env);
+      expect((await read()).recheckCursor).not.toBe(waiting.recheckCursor);
+      expect(await computeLeadContinuity(root, { mbx: false, prs: false })).not.toHaveProperty(
+        'pendingQuestions',
+      );
+    });
+
     it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
       const local = await import('../resume-governed.js');
       const { computeLeadContinuity } = await import('../resume-board.js');
@@ -2551,6 +2580,72 @@ describe('project anchors beyond recent sessions', () => {
         reviewHoldsOn: ['T9001', 'T9002'],
       });
       expect(prose).toEqual(await read());
+    });
+
+    it('T15901 points a refused board to the exact hidden warning without promoting it', async () => {
+      const blockers = Array.from({ length: 15 }, (_, i) => ('Review ' + i).padEnd(210, 'x'));
+      continuation({ blockers });
+      const warning = 'STOP: retain the incumbent until every worker confirms. ' + 'Δ'.repeat(103);
+      const read = 'cleo show T9003 --recent-notes 1 --before-note 2 --field /data/task/notePage';
+      const put = (line: string) =>
+        note(
+          'T9003',
+          'STOP: stale',
+          '2026-12-21 00:00:00 UTC: Pins\n' + line + '\n' + 'y'.repeat(4100),
+        );
+      put(warning);
+      const board = await refused();
+      expect(board.roots[0]?.note).toContain(JSON.stringify(blockers));
+      expect(board.roots[1]?.note).toContain(JSON.stringify(pr));
+      expect(board.roots[2]).toMatchObject({
+        id: 'T9003',
+        beforeNote: 2,
+        withheld: true,
+        historicalWarning: warning,
+      });
+      expect(board.handoff).toMatchObject({ error: { fix: read } });
+      expect(board.recheckCursor).toBeNull();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.handoffState).toBeUndefined();
+      expect(JSON.stringify(board)).not.toContain('STOP: stale');
+
+      put('HOLD: ' + '🐾'.repeat(3000));
+      const huge = await refused();
+      expect(huge.handoff).toMatchObject({ error: { fix: read } });
+      expect(huge.roots[2]).not.toHaveProperty('historicalWarning');
+      put('Review the inventory');
+      const plain = await refused();
+      expect(plain.roots[2]).not.toHaveProperty('historicalWarning');
+      expect(JSON.stringify(plain)).not.toContain('STOP: stale');
+    });
+
+    it('T15901 finishes only the pinned hold when earlier notes have the same clipped prefix', async () => {
+      const prefix = 'STOP: keep this session until ' + 'review '.repeat(35);
+      const warning = prefix + 'of the latest PR.';
+      note(
+        'T9003',
+        '2026-12-23 01:00:00 UTC: ' + prefix + 'of the previous PR.',
+        '2026-12-24 01:00:00 UTC: Pins\n' + warning + '\n' + 'x'.repeat(8300),
+      );
+      const board = await refused();
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+        handoff: {
+          error: {
+            fix: 'cleo show T9003 --recent-notes 1 --before-note 2 --field /data/task/notePage',
+          },
+        },
+        holds: {
+          total: 2,
+          notes: [
+            { taskId: 'T9003', beforeNote: 2, text: warning },
+            { taskId: 'T9003', beforeNote: 1, text: expect.stringMatching(/…$/) },
+          ],
+        },
+      });
+      expect(board.roots[2]).not.toHaveProperty('historicalWarning');
     });
 
     it('T15572 flags the full legacy queue even when a newer hold leaves the receipt intact', async () => {
@@ -5182,6 +5277,71 @@ describe('project anchors beyond recent sessions', () => {
           stale_after_s: 600,
         },
       }),
+    });
+
+    it('T15880 keeps a pending owner question and released mailbox visible without reclaiming or reconciling', async () => {
+      const { askOwnerUnparked } = await import('../../tasks/owner-ask.js');
+      const { decisionId } = await askOwnerUnparked(
+        root,
+        'ask-tool',
+        {
+          question: 'Resume this job?',
+          options: [
+            { label: 'Hold', description: 'Leave the job paused.' },
+            { label: 'Resume', description: 'Continue the job.' },
+          ],
+          recommended: 'Hold',
+        },
+        { CLEO_SESSION_ID: 'ses_live', CLAUDE_CODE_SESSION_ID: 'lead' },
+      );
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const recovery = await import('../orphan-recovery.js');
+      const reconcile = vi.spyOn(recovery, 'reconcileOnResume');
+      const reply = liveMailbox(12);
+      const seat = JSON.parse(reply.stdout);
+      seat.state = 'stale';
+      seat.head.agent = 'fixture-lead';
+      seat.evidence = 'unknown'; // Released while the conversation still runs.
+      seat.liveness.state = 'released';
+      const pending = ['private unread request'];
+      const run = vi.fn<MbxRunner>(async (args) => {
+        if (args[0] === 'ack') pending.pop();
+        return { ...reply, stdout: JSON.stringify(args[0] === 'inbox' ? pending : seat) };
+      });
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+      const board = await readResumeLead(root);
+      const view = await computeLeadContinuity(root, { prs: false, reconcile: true });
+      expect(board.leadTransfer.notice).toMatch(
+        /mailbox unbound.*mbx_whoami.*mbx_identity.*name "fixture-lead".*expected_epoch 3/,
+      );
+      expect(view?.notice).toBe(board.leadTransfer.notice);
+      for (const page of [board, view]) {
+        expect(page?.pendingQuestions).toEqual({ count: 1, read: `cleo ask show ${decisionId}` });
+        const json = JSON.stringify(page);
+        expect(json).not.toMatch(/private unread|0 unread|"unread":0/i);
+        expect(Buffer.byteLength(json)).toBeLessThanOrEqual(8192);
+      }
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(view?.transferAuthorized).toBe(false);
+      expect(reconcile).not.toHaveBeenCalled();
+      const probe = ['lead', 'state', '--project', root, '--json'];
+      expect(run.mock.calls.map(([args]) => args)).toEqual([probe, probe]);
+      expect(pending).toHaveLength(1);
+
+      seat.evidence = 'lease-lost';
+      const notice = async () => (await readResumeLead(root)).leadTransfer.notice;
+      expect(await notice()).toBe(board.leadTransfer.notice);
+      seat.liveness.state = 'dead';
+      expect(await notice()).toBe(board.leadTransfer.notice);
+      seat.liveness.state = 'stale';
+      expect(await notice()).toBeUndefined();
+      seat.liveness.state = 'released';
+      seat.liveness.scope = 'peer';
+      expect(await notice()).toBeUndefined();
+      seat.liveness.scope = 'native';
+      seat.evidence = 'unverified';
+      expect(await notice()).toBeUndefined();
     });
 
     it.each([
@@ -8421,7 +8581,9 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
     };
   });
   const outage = await computeResumeBoard(root, { prs: false });
-  expect(outage.mail?.backlog).toEqual({ state: 'unknown', reason: 'unavailable' });
+  expect(outage.mail?.backlog).toEqual({ state: 'unknown', reason: 'unbound' });
+  expect(outage.mail?.mcp).toMatch(/mailbox unbound.*mbx_whoami.*expected_epoch/);
+  expect(outage.mail?.cli).toBe('cleo session board --lead');
   expect(searched).toEqual(['T9001']);
   expect(outage.warnings.filter((w) => w.includes('no current mailbox lease'))).toHaveLength(1);
 });

@@ -128,6 +128,7 @@ import {
   isClosedClaimHolder,
   leaseExpiresAtFrom,
   liveClaimSqlParts,
+  sameClaimAgent,
   type TaskClaimColumns,
   taskClaimedError,
   taskClaimLeaseMs,
@@ -3180,7 +3181,10 @@ async function createOwnedSqliteDataAccessor(
         const allowedHolders = claimGuard ? await claimAllowedHolders(db, claimGuard) : [];
         const holder =
           current.claimedBySession &&
-          (claimGuard?.mode === 'acquire' || claimGuard?.mode === 'take-over')
+          (claimGuard?.mode === 'acquire' ||
+            claimGuard?.mode === 'take-over' ||
+            (claimGuard?.mode === 'renew' &&
+              !sameClaimAgent(current.claimedByAgent, claimGuard.agentId ?? null)))
             ? await db
                 .select({
                   id: schema.sessions.id,
@@ -3193,6 +3197,16 @@ async function createOwnedSqliteDataAccessor(
             : undefined;
         // BEGIN IMMEDIATE keeps this proof stable through both the guard and the SQL compare-and-set.
         if (claimGuard?.mode === 'take-over' && holder && isClosedClaimHolder(holder.status)) {
+          allowedHolders.push(holder.id);
+        } else if (
+          claimGuard?.mode === 'acquire' &&
+          holder?.status === 'ended' &&
+          claimGuard.sessionId &&
+          claimGuard.sessionId !== holder.id &&
+          fields.claimedBySession === claimGuard.sessionId &&
+          Date.parse(current.leaseExpiresAt ?? '') <= Date.parse(claimGuard.now)
+        ) {
+          // A restored lease can outlive the end trigger. Only a new bound acquisition may replace it.
           allowedHolders.push(holder.id);
         }
         if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders, holder);
@@ -3859,15 +3873,15 @@ async function createOwnedSqliteDataAccessor(
             return null;
           }
           const renewing = before?.sessionId === request.sessionId;
+          const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
+          const epoch = before?.epoch ?? task.claimEpoch ?? 0;
+          const nextEpoch = request.mode === 'renew' ? epoch : epoch + 1;
           const lease: TaskClaim = {
             sessionId: request.sessionId,
-            agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
+            agentId,
             claimedAt: renewing && before ? before.claimedAt : now,
             leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
-            epoch:
-              request.mode === 'renew'
-                ? (before?.epoch ?? task.claimEpoch ?? 0)
-                : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
+            epoch: nextEpoch,
           };
           await accessor.updateTaskFields(
             taskId,
@@ -3882,6 +3896,18 @@ async function createOwnedSqliteDataAccessor(
             // move the version another writer holds for --if-match.
             { claim: guard, keepVersion: renewing },
           );
+          // Fence stale writers on every acquire, but keep this live dispatch able to report.
+          if (
+            request.mode === 'acquire' &&
+            renewing &&
+            before?.agentId === agentId &&
+            agentId !== null &&
+            epoch > 0 &&
+            !isClaimExpired(before, now)
+          ) {
+            const { advanceWorkerClaimEpoch } = await import('../orchestrate/worker-records.js');
+            advanceWorkerClaimEpoch(await getDb(cwd), taskId, before, nextEpoch);
+          }
           if (request.mode !== 'renew') {
             getNativeTasksDb(cwd)
               ?.prepare(

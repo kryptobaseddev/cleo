@@ -272,6 +272,49 @@ describe('session end (T15648)', () => {
     expect(await listLeadDirectives(root)).toHaveLength(2);
   });
 
+  it('T15902 checks the remembered task separately from session adoption', async () => {
+    const store = await getTaskAccessor(root);
+    const [session] = await store.loadSessions({ id: SID });
+    if (!session) throw new Error('Missing fixture session');
+    const taskId = 'T001';
+    await store.upsertSingleSession({
+      ...session,
+      taskWork: { taskId, setAt: session.startedAt },
+    });
+    const check = async (state: string) => {
+      const result = await sessionResume(root, SID);
+      expect(result).toMatchObject({
+        success: true,
+        data: { focusClaim: { taskId, state, check: 'cleo claim show ' + taskId } },
+      });
+    };
+
+    await check('expired');
+    expect((await sessionEnd(root, NOTE)).success).toBe(true);
+    await check('unclaimed');
+    expect((await store.loadSingleTask('T001'))?.claim).toBeUndefined();
+    const own = await store.claimTask('T001', { sessionId: SID, agentId: 'lead', mode: 'acquire' });
+    await check('held');
+    expect((await store.loadSingleTask('T001'))?.claim).toEqual(own);
+    await store.unclaimTask('T001', { sessionId: SID, force: false });
+    const other = await store.claimTask('T001', {
+      sessionId: SID,
+      agentId: 'other',
+      mode: 'acquire',
+    });
+    await check('other');
+    expect((await store.loadSingleTask('T001'))?.claim).toEqual(other);
+    const tasks = await import('../../tasks/engine-wrap-ops.js');
+    const offline = vi
+      .spyOn(tasks, 'taskClaimShow')
+      .mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      await check('unknown');
+    } finally {
+      offline.mockRestore();
+    }
+  });
+
   it('still ends when a STOP cannot be recorded, and says so (T15642)', async () => {
     agentmbx();
     exec(
