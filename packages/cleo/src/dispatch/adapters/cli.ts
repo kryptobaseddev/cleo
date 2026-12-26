@@ -333,8 +333,9 @@ export async function lookupCliSession(
     const { resolveBoundSessionId, takeCrashResumeNotices } = await import(
       '@cleocode/core/store/session-store'
     );
-    // T14863: a pure-read claim op resolves its caller without writing a binding row.
-    const readOnly = req !== undefined && isPureReadClaimOp(req);
+    // Briefing can recover a crashed harness. Resolve it before draining notices, still without a heartbeat.
+    const briefing = req?.domain === 'session' && req.operation === 'briefing.show';
+    const readOnly = req !== undefined && !briefing && isPureReadClaimOp(req);
     const id = await resolveBoundSessionId(
       undefined,
       undefined,

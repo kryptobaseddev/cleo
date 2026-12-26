@@ -13,6 +13,9 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSession } from '@cleocode/core/internal';
+import { drainWarnings } from '@cleocode/core/output';
+import { readProcessEntry } from '@cleocode/core/sessions/terminal-identity';
+import * as sessions from '@cleocode/core/store/session-store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The domain-handler graph is irrelevant to session lookup and pulls in
@@ -92,6 +95,65 @@ describe('lookupCliSession (T12499)', () => {
     );
     vi.stubEnv('CLEO_SESSION_ID', id);
     expect(await lookupCliSession()).toBe(id);
+  });
+
+  it('T15907 reports a crash once when the first CLI command is briefing', async () => {
+    const id = 'ses_20261216090000_aaff00';
+    await createSession(
+      {
+        id,
+        name: 'crashed',
+        status: 'active',
+        scope: { type: 'global' },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date(Date.now() - 3600000).toISOString(),
+      },
+      tempDir,
+    );
+    const provider = {
+      kind: 'provider',
+      source: 'CLAUDE_CODE_SESSION_ID',
+      key: 'env:CLAUDE_CODE_SESSION_ID=first',
+    } as const;
+    const harness = (pid: number, start = 'Thu Jan 1 00:00:00 1970') =>
+      ({
+        kind: 'harness',
+        source: 'process',
+        key: `harness:claude:${pid}@${start}|${provider.key}`,
+      }) as const;
+    await sessions.bindTerminalToSession(id, tempDir, [provider, harness(900020)]);
+    // Fix only the process keys. Use the real crash check, binding write and notice queue.
+    const lookup = vi
+      .spyOn(sessions, 'resolveBoundSessionId')
+      .mockImplementation(
+        async (_cwd, _env, options) =>
+          (
+            await sessions.resolveTerminalBinding(
+              tempDir,
+              [provider, harness(process.pid, readProcessEntry(process.pid)?.startedAt)],
+              options,
+            )
+          )?.session.id ?? null,
+      );
+    const req = { gateway: 'query', domain: 'session', operation: 'briefing.show' } as const;
+    drainWarnings();
+    try {
+      expect(await lookupCliSession(req)).toBe(id);
+      expect(drainWarnings()).toMatchObject([
+        {
+          code: 'W_SESSION_CONTINUED',
+          message: expect.stringContaining(
+            `session.briefing.show: resumed session ${id} after crash`,
+          ),
+        },
+      ]);
+      expect(await lookupCliSession(req)).toBe(id);
+      expect(drainWarnings() ?? []).toEqual([]);
+    } finally {
+      lookup.mockRestore();
+      drainWarnings();
+      sessions.takeCrashResumeNotices();
+    }
   });
 
   it('attributes an unbound terminal to NO session, not the newest active one (T12500)', async () => {
