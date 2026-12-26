@@ -1505,7 +1505,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion review by a non-author, bound to a PR head or local evidence (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     dispatches: [],
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },

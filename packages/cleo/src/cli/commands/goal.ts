@@ -162,10 +162,10 @@ const closeCommand = defineCommand({
     cliOutput(
       {
         ...closed.data,
-        tasks: closed.data.tasks.map((t) => ({
-          ...t,
-          completion: completions.find((c) => c.taskId === t.taskId) ?? null,
-        })),
+        tasks: closed.data.tasks.map((t) => {
+          const completion = completions.find((c) => c.taskId === t.taskId) ?? null;
+          return { ...t, ready: t.ready && completion?.completed === true, completion };
+        }),
       },
       { command: 'goal close', operation: 'goal.close' },
     );

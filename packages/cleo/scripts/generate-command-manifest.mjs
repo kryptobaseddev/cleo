@@ -123,6 +123,11 @@ function dispatchesFor(text, spans, rootName, file) {
   const keys = new Set();
   const seen = new Set();
   const queue = [{ file, text, spans, name: rootName }];
+  function follow(target, name) {
+    // Shared library calls do not make every importing command a dispatcher.
+    const entry = isCommandFile(target) ? loadFile(target) : null;
+    if (entry) queue.push({ file: target, ...entry, name });
+  }
   while (queue.length > 0) {
     const cur = queue.pop();
     const id = cur.file + '#' + cur.name;
@@ -134,17 +139,18 @@ function dispatchesFor(text, spans, rootName, file) {
     if (!span) continue;
     const body = cur.text.slice(span.start, span.end);
     for (const k of extractDispatches(body, wrappers)) keys.add(k);
+    // Lazy handlers have no file-wide binding. Follow only loaders in this declaration.
+    const lazy = /=>\s*\(\s*await\s+import\(\s*['"](\.[^'"]+)['"]\s*\)\s*\)\s*\.\s*([\w$]+)/g;
+    for (const [, specifier, name] of body.matchAll(lazy)) {
+      follow(resolve(dirname(cur.file), specifier.replace(/\.js$/, '.ts')), name);
+    }
     const imports = importsOf(cur.text, cur.file);
     for (const ident of body.match(/[A-Za-z_$][\w$]*/g) ?? []) {
       if (byName.has(ident)) {
         queue.push({ ...cur, name: ident });
       } else if (imports.has(ident)) {
-        // A subcommand imported from a sibling command file (docs.ts -> docs/rot.ts).
         const imp = imports.get(ident);
-        // Only command-tree files: a shared lib helper that happens to call an operation is not
-        // a link from every command that imports it.
-        const target = isCommandFile(imp.file) ? loadFile(imp.file) : null;
-        if (target) queue.push({ file: imp.file, ...target, name: imp.name });
+        follow(imp.file, imp.name);
       }
     }
   }
@@ -153,7 +159,8 @@ function dispatchesFor(text, spans, rootName, file) {
 
 const fileCache = new Map();
 function isCommandFile(path) {
-  return path.includes('/src/cli/commands/') && !path.includes('/__tests__/');
+  const normalized = path.replaceAll('\\', '/');
+  return normalized.includes('/src/cli/commands/') && !normalized.includes('/__tests__/');
 }
 function loadFile(path) {
   if (fileCache.has(path)) return fileCache.get(path);
@@ -183,7 +190,8 @@ function importsOf(text, file) {
   return out;
 }
 
-function extractFromFile(file) {
+/** Read command metadata and the dispatches reachable from each export. */
+export function extractFromFile(file) {
   const text = readFileSync(file, 'utf8');
   const spans = declSpans(text);
   const results = [];
@@ -439,4 +447,4 @@ function formatSource(source) {
 }
 
 
-main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

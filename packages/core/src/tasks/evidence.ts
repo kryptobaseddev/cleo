@@ -3665,11 +3665,16 @@ async function validatePrAtom(
         'when it is not a bug and no declared file or acceptance criterion names code; then re-verify.',
     };
   }
+  // Keep the validated directive with the atom so completion needs no GitHub call under lock.
+  const { parseMergeDirectives } = await import('./merge-close.js');
+  const { directives, errors } = parseMergeDirectives(linked.pr.body);
+  const citesTask = !errors.length && directives.some((d) => d.taskId === context.task.id);
   return {
     ok: true,
     atom: {
       kind: 'pr',
       prNumber: result.prNumber,
+      ...(citesTask ? { citesTask: true } : {}),
       mergeCommitSha: result.mergeCommitSha,
       ...(componentPrNumber === undefined && result.headRefOid
         ? { headSha: result.headRefOid }
