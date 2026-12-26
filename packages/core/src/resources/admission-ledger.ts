@@ -281,6 +281,9 @@ export function nextCharge(o: ChargeObservation): number | null {
 /** What a light run (audit, security scan, single-file test under `--class light`) or a config probe is charged. */
 export const LIGHT_FOOTPRINT_BYTES = GIB;
 
+/** Static charge for a package-manager install (`--class install`, T15862). */
+export const INSTALL_FOOTPRINT_BYTES = LIGHT_FOOTPRINT_BYTES;
+
 /** Static charge for a native linter/formatter under `--class light` (512 MiB, T15243, D11296 Q9). */
 export const LIGHT_NATIVE_FOOTPRINT_BYTES = 512 * 1024 ** 2;
 
@@ -707,6 +710,36 @@ export function planRunFootprint(
       ...(commandKey !== null ? { hookKey: commandKey } : {}),
     };
   }
+  // T15862: package-manager installs (`npm install/ci`, `pnpm install`,
+  // `yarn install`, `bun install`, `cargo fetch`, or `--class install`) get a
+  // small 1 GiB admission footprint (calibrating from measured peaks) so a
+  // small install enters the tiny lane without waiting behind builds and tests,
+  // while keeping normal heap/no hard 1.5 GiB watchdog kill ceiling for
+  // legitimate postinstall scripts.
+  if (cls === 'install') {
+    const commandKey = commandChargeKey(options.projectRoot ?? cwd, argv);
+    const commandPeak =
+      commandKey === null ? null : (options.commandPeak ?? ((k) => readCountedPeak(k)))(commandKey);
+    const baseReason = 'install plan (package-manager install, light admission footprint)';
+    const charged =
+      commandPeak !== null
+        ? Math.min(
+            INSTALL_FOOTPRINT_BYTES,
+            Math.max(LIGHT_CALIBRATED_MIN_BYTES, Math.ceil(commandPeak * LIGHT_CALIBRATED_MARGIN)),
+          )
+        : INSTALL_FOOTPRINT_BYTES;
+    return {
+      overlay: {},
+      resources: null,
+      footprintBytes: charged,
+      footprintReason:
+        commandPeak !== null && charged !== INSTALL_FOOTPRINT_BYTES
+          ? `${baseReason}, calibrated peak ${gib(commandPeak)} × ${LIGHT_CALIBRATED_MARGIN}`
+          : baseReason,
+      namedFiles: null,
+      ...(commandKey !== null ? { hookKey: commandKey } : {}),
+    };
+  }
   const aliasOf: GitAliasLookup =
     options.gitAlias ?? ((name, globals) => gitAlias(cwd, name, globals));
   let scope = cls === 'full-build' ? null : runFootprint(argv, aliasOf);
@@ -857,6 +890,7 @@ function withProjectOverrides(
 /** Governor classes whose admission is the ledger's. */
 export const LEDGER_CLASSES: ReadonlySet<ResourceClass> = new Set<ResourceClass>([
   'light',
+  'install',
   'test-run',
   'scoped-build',
   'full-build',
@@ -879,6 +913,7 @@ export function isLedgerClass(cls: ResourceClass): boolean {
  */
 export function footprintForClass(cls: ResourceClass, totalBytes: number = totalmem()): number {
   if (cls === 'light') return LIGHT_FOOTPRINT_BYTES;
+  if (cls === 'install') return INSTALL_FOOTPRINT_BYTES;
   return isLedgerClass(cls) ? heavyRunFootprintBytes(totalBytes) : LIGHT_FOOTPRINT_BYTES;
 }
 

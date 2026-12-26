@@ -101,15 +101,31 @@ describe('resolveRunClass', () => {
     );
   });
 
+  it('infers install class for package-manager installs and cargo fetch (T15862)', () => {
+    expect(resolveRunClass(undefined, ['pnpm', 'install'], dir)).toBe('install');
+    expect(resolveRunClass(undefined, ['bun', 'install', '--frozen-lockfile'], dir)).toBe(
+      'install',
+    );
+    expect(resolveRunClass(undefined, ['npm', 'install', 'zod'], dir)).toBe('install');
+    expect(resolveRunClass(undefined, ['npm', 'ci'], dir)).toBe('install');
+    expect(resolveRunClass(undefined, ['yarn', 'install'], dir)).toBe('install');
+    expect(resolveRunClass(undefined, ['cargo', 'fetch'], dir)).toBe('install');
+    expect(resolveRunClass(undefined, ['cargo', '--locked', 'fetch'], dir)).toBe('install');
+    expect(resolveRunClass('install', ['pnpm', 'install'], dir)).toBe('install');
+  });
+
   it('defaults everything else to scoped-build', () => {
     expect(resolveRunClass(undefined, ['npx', 'tsc', '-b'], dir)).toBe('scoped-build');
-    expect(resolveRunClass(undefined, ['pnpm', 'install'], dir)).toBe('scoped-build');
     expect(resolveRunClass(undefined, ['pnpm', 'build'], dir)).toBe('scoped-build'); // not a root
   });
 });
 
 describe('isPausable / looksHeavy', () => {
   it('installs and db-heavy work are never paused', () => {
+    expect(isPausable('install', ['pnpm', 'install'])).toBe(false);
+    expect(isPausable('install', ['bun', 'install', '--frozen-lockfile'])).toBe(false);
+    expect(isPausable('install', ['npm', 'ci'])).toBe(false);
+    expect(isPausable('install', ['cargo', 'fetch'])).toBe(false);
     expect(isPausable('scoped-build', ['pnpm', 'install'])).toBe(false);
     expect(isPausable('scoped-build', ['npm', 'ci'])).toBe(false);
     expect(isPausable('scoped-build', ['cargo', 'fetch'])).toBe(false);

@@ -212,7 +212,7 @@ describe('planHeavyCommand — rewrites', () => {
     );
     const two = plan('pnpm install && pnpm build');
     expect(two.action === 'rewrite' && two.command).toBe(
-      'cleo run --wait --passthrough --class build -- pnpm install && cleo run --wait --passthrough --class build -- pnpm build',
+      'cleo run --wait --passthrough --class install -- pnpm install && cleo run --wait --passthrough --class build -- pnpm build',
     );
     expect(two.action === 'rewrite' && two.segments.length).toBe(2);
   });
@@ -259,7 +259,7 @@ describe('planHeavyCommand — rewrites', () => {
       ],
       [
         'pnpm install --frozen-lockfile 2>&1 | tail -20',
-        'cleo run --wait --passthrough --class build -- pnpm install --frozen-lockfile 2>&1 | tail -20',
+        'cleo run --wait --passthrough --class install -- pnpm install --frozen-lockfile 2>&1 | tail -20',
       ],
     ] as const) {
       const got = plan(line);

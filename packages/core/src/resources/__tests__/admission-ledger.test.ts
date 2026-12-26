@@ -47,6 +47,7 @@ import {
   gitHookInstalled,
   HEAVY_FOOTPRINT_BYTES,
   INITIAL_EXTERNAL_HOLD,
+  INSTALL_FOOTPRINT_BYTES,
   isExternallyHeld,
   isLatchedBelowRefuse,
   isLedgerClass,
@@ -5030,5 +5031,244 @@ describe('external memory pressure visibility, fail-fast, measuredSmall, and bou
         }),
       ),
     ).toEqual(['measured-1gib']);
+  });
+});
+
+describe('package-manager install admission class (T15862)', () => {
+  it('plans bun install --frozen-lockfile, npm install <pkg>, pnpm install, and cargo fetch under install class well below a build', async () => {
+    const { resolveRunClass } = await import('../run-class.js');
+    expect(isLedgerClass('install')).toBe(true);
+    expect(footprintForClass('install', 64 * GIB)).toBe(INSTALL_FOOTPRINT_BYTES);
+
+    const buildPlan = planRunFootprint('scoped-build', ['pnpm', 'run', 'build'], {}, 64);
+    const buildBytes = buildPlan.footprintBytes ?? footprintForClass('scoped-build', 64 * GIB);
+
+    for (const argv of [
+      ['bun', 'install', '--frozen-lockfile'],
+      ['npm', 'install', 'zod'],
+      ['npm', 'ci'],
+      ['pnpm', 'install', '--frozen-lockfile'],
+      ['cargo', 'fetch'],
+    ] as const) {
+      const cls = resolveRunClass(undefined, argv, '/repo');
+      expect(cls, argv.join(' ')).toBe('install');
+      const plan = planRunFootprint(
+        cls,
+        argv,
+        {},
+        64,
+        () => false,
+        unmeasured,
+        '/repo',
+        () => null,
+        { commandPeak: () => null },
+      );
+      expect(plan.footprintBytes, argv.join(' ')).toBe(INSTALL_FOOTPRINT_BYTES);
+      expect(plan.footprintBytes, argv.join(' ')).toBeLessThan(buildBytes / 4);
+      expect(plan.treeCeilingBytes, argv.join(' ')).toBeUndefined();
+      expect(plan.footprintReason, argv.join(' ')).toMatch(/install plan/);
+    }
+
+    // Calibrated install shrinks below 1 GiB from measured peak.
+    const calibrated = planRunFootprint(
+      'install',
+      ['bun', 'install', '--frozen-lockfile'],
+      {},
+      64,
+      () => false,
+      unmeasured,
+      '/repo',
+      () => null,
+      { commandPeak: () => 128 * 1024 ** 2 },
+    );
+    expect(calibrated.footprintBytes).toBe(Math.ceil(128 * 1024 ** 2 * LIGHT_CALIBRATED_MARGIN));
+    expect(calibrated.footprintReason).toMatch(/calibrated peak/);
+  });
+
+  it('admits a small install under a busy full-build/test queue without waiting behind queued builds and tests', async () => {
+    // Pure scheduling proof: 42 GiB / 48 GiB occupied by a running full-build (24 GiB)
+    // and test-run (18 GiB), with another full-build (reserved at head) and test-run
+    // queued ahead. A 1 GiB install enters via the tiny lane immediately; a 12 GiB
+    // scoped-build stays queued behind them.
+    const nowMs = LEDGER_RESERVATION_MS + 10_000;
+    const runningFullBuild = entry({
+      id: 'fb-running',
+      state: 'admitted',
+      label: 'run:full-build',
+      exclusive: true,
+      footprintBytes: 24 * GIB,
+      enqueuedAtMs: 0,
+      admittedAtMs: 0,
+    });
+    const runningTest = entry({
+      id: 'test-running',
+      state: 'admitted',
+      label: 'run:test-run',
+      footprintBytes: 18 * GIB,
+      enqueuedAtMs: 1_000,
+      admittedAtMs: 1_000,
+    });
+    const waitingFullBuild = entry({
+      id: 'fb-queued',
+      state: 'waiting',
+      label: 'run:full-build',
+      exclusive: true,
+      footprintBytes: 24 * GIB,
+      enqueuedAtMs: 2_000,
+    });
+    const waitingTest = entry({
+      id: 'test-queued',
+      state: 'waiting',
+      label: 'run:test-run',
+      footprintBytes: 18 * GIB,
+      enqueuedAtMs: 3_000,
+    });
+    const waitingScopedBuild = entry({
+      id: 'build-queued',
+      state: 'waiting',
+      label: 'run:scoped-build',
+      footprintBytes: 12 * GIB,
+      enqueuedAtMs: 4_000,
+    });
+    const arrivingInstall = entry({
+      id: 'install-bun',
+      state: 'waiting',
+      label: 'run:install',
+      footprintBytes: INSTALL_FOOTPRINT_BYTES,
+      enqueuedAtMs: nowMs,
+    });
+
+    const out = schedulePass(
+      [
+        runningFullBuild,
+        runningTest,
+        waitingFullBuild,
+        waitingTest,
+        waitingScopedBuild,
+        arrivingInstall,
+      ],
+      {
+        capacityBytes: 48 * GIB,
+        share: 'full',
+        lightShare: 'full',
+        nowMs,
+      },
+    );
+    expect(admittedIds(out).sort()).toEqual(['fb-running', 'install-bun', 'test-running']);
+    expect(out.find((e) => e.id === 'fb-queued')?.state).toBe('waiting');
+    expect(out.find((e) => e.id === 'test-queued')?.state).toBe('waiting');
+    expect(out.find((e) => e.id === 'build-queued')?.state).toBe('waiting');
+
+    // End-to-end ledger acquisition proof: real on-disk ledger with running
+    // full-build + test-run and waiting heavy queue; install is admitted under
+    // the 2 000 ms queue-wait bound without waiting for builds/tests to finish.
+    const QUEUE_WAIT_BOUND_MS = 2_000;
+    const ledgerDir = mkdtempSync(join(tmpdir(), 'cleo-t15862-install-'));
+    try {
+      const ledgerPath = join(ledgerDir, 'ledger.json');
+      const liveNow = Date.now();
+      const seededEntries = [
+        entry({
+          id: 'live-fb',
+          pid: process.pid,
+          host: hostname(),
+          state: 'admitted',
+          label: 'run:full-build',
+          exclusive: true,
+          footprintBytes: 24 * GIB,
+          enqueuedAtMs: liveNow - 60_000,
+          admittedAtMs: liveNow - 60_000,
+          heartbeatAtMs: liveNow,
+        }),
+        entry({
+          id: 'live-test',
+          pid: process.pid,
+          host: hostname(),
+          state: 'admitted',
+          label: 'run:test-run',
+          footprintBytes: 18 * GIB,
+          enqueuedAtMs: liveNow - 50_000,
+          admittedAtMs: liveNow - 50_000,
+          heartbeatAtMs: liveNow,
+        }),
+        entry({
+          id: 'queued-fb',
+          pid: process.pid + 1,
+          host: hostname(),
+          state: 'waiting',
+          label: 'run:full-build',
+          exclusive: true,
+          footprintBytes: 24 * GIB,
+          enqueuedAtMs: liveNow - 40_000,
+          heartbeatAtMs: liveNow,
+        }),
+        entry({
+          id: 'queued-test',
+          pid: process.pid + 2,
+          host: hostname(),
+          state: 'waiting',
+          label: 'run:test-run',
+          footprintBytes: 18 * GIB,
+          enqueuedAtMs: liveNow - 30_000,
+          heartbeatAtMs: liveNow,
+        }),
+      ];
+      writeFileSync(ledgerPath, JSON.stringify({ version: 1, entries: seededEntries }));
+
+      const plan = planRunFootprint(
+        'install',
+        ['bun', 'install', '--frozen-lockfile'],
+        {},
+        64,
+        () => false,
+        unmeasured,
+        '/repo',
+        () => null,
+        { commandPeak: () => null },
+      );
+      const t0 = Date.now();
+      const outcome = await admit(
+        {
+          label: 'run:install',
+          command: 'bun install --frozen-lockfile',
+          footprintBytes: plan.footprintBytes ?? INSTALL_FOOTPRINT_BYTES,
+          wait: true,
+          timeoutMs: 10_000,
+        },
+        {
+          ledgerDir,
+          capacityBytes: 48 * GIB,
+          pid: process.pid + 99,
+          env: {},
+          sample: async () => ({
+            share: 'full',
+            lightShare: 'full',
+            reclaimableBytes: 16 * GIB,
+          }),
+          pidProbe: {
+            alive: () => true,
+            startedAt: () => null,
+          },
+          processFacts: {
+            ancestorsOf: () => [],
+            groupOf: () => null,
+            startedAt: () => null,
+          },
+        },
+      );
+      const elapsedMs = Date.now() - t0;
+      try {
+        expect(outcome.admitted).toBe(true);
+        if (outcome.admitted) {
+          expect(outcome.grant.waitedMs).toBeLessThan(QUEUE_WAIT_BOUND_MS);
+          expect(elapsedMs).toBeLessThan(QUEUE_WAIT_BOUND_MS);
+          expect(outcome.grant.footprintBytes).toBe(INSTALL_FOOTPRINT_BYTES);
+        }
+      } finally {
+        if (outcome.admitted) await outcome.grant.release();
+      }
+    } finally {
+      rmSync(ledgerDir, { recursive: true, force: true });
+    }
   });
 });

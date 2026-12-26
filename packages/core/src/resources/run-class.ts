@@ -35,7 +35,7 @@ export const RUN_CLASS_ALIASES: Readonly<Record<string, ResourceClass>> = Object
   build: 'scoped-build',
   'scoped-build': 'scoped-build',
   typecheck: 'scoped-build',
-  install: 'scoped-build',
+  install: 'install',
   scan: 'scoped-build',
   'full-build': 'full-build',
   db: 'db-heavy',
@@ -668,10 +668,27 @@ export function isRemoteWaitClient(
 }
 
 /**
+ * Whether `t` is a package-manager install/fetch command (`npm install/ci`,
+ * `pnpm install/add`, `yarn install`, `bun install`, `cargo fetch`) that
+ * should use the lightweight `'install'` admission class (T15862).
+ */
+function isPackageManagerInstallTarget(t: CommandTarget): boolean {
+  if (t.pm !== null && t.script !== null && INSTALL_VERBS.test(t.script)) return true;
+  if (t.tool === 'cargo') {
+    const sub = t.rest.find((w) => !w.startsWith('-') && !w.startsWith('+'));
+    if (sub === 'fetch') return true;
+  }
+  return false;
+}
+
+/**
  * The governor class for a command.
  *
  * An explicit `--class` wins (aliases above). Otherwise a registered remote
- * wait client uses the bounded light class locally. A test runner, a
+ * wait client uses the bounded light class locally. Package-manager installs
+ * (`npm install/ci`, `pnpm install`, `yarn install`, `bun install`, `cargo fetch`)
+ * use `'install'` (T15862) so a small install is admitted via the tiny lane
+ * without waiting behind builds and tests. A test runner, a
  * `test` script, `npm t`, `bun test`, `cargo|go test`, or turbo/nx running
  * only test tasks is `test-run`; a build that spans the workspace (`-r`,
  * `--workspaces`, `yarn workspaces foreach`, an unscoped build at a workspace
@@ -700,6 +717,7 @@ export function resolveRunClass(
   }
   if (isRemoteWaitClient(argv, cwd, process.env)) return 'light';
   const t = commandTarget(argv);
+  if (isPackageManagerInstallTarget(t)) return 'install';
   if (TEST_RUNNERS.test(t.tool)) return 'test-run';
   if (t.pm !== null && t.script !== null && (/^test(:|$)/.test(t.script) || t.script === 't')) {
     return 'test-run';
@@ -1321,7 +1339,7 @@ export function isPausable(
   hookInstalled: (hook: string, globals: readonly string[]) => boolean = () => false,
 ): boolean {
   if (testPauseExemption(cls, argv, hookInstalled) !== null) return false;
-  if (cls === 'db-heavy') return false;
+  if (cls === 'db-heavy' || cls === 'install') return false;
   const t = commandTarget(argv);
   if (t.pm !== null && t.script !== null && INSTALL_VERBS.test(t.script)) return false;
   if (t.tool === 'cargo') return false;

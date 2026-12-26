@@ -1018,4 +1018,22 @@ describe('git is charged light; its hook decides (T13452)', () => {
     expect(nativeLightToolOf(['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'])).toBeNull();
     expect(nativeLightToolOf(['pnpm', 'exec', 'eslint', 'a.ts'])).toBeNull();
   });
+
+  it('--class install alias and package-manager install inference (T15862)', () => {
+    expect(RUN_CLASS_ALIASES.install).toBe('install');
+    expect(resolveRunClass(undefined, ['bun', 'install', '--frozen-lockfile'], '/repo')).toBe(
+      'install',
+    );
+    expect(resolveRunClass(undefined, ['npm', 'install', 'zod'], '/repo')).toBe('install');
+    expect(resolveRunClass(undefined, ['npm', 'ci'], '/repo')).toBe('install');
+    expect(resolveRunClass(undefined, ['pnpm', 'install', '--frozen-lockfile'], '/repo')).toBe(
+      'install',
+    );
+    expect(resolveRunClass(undefined, ['yarn', 'install'], '/repo')).toBe('install');
+    expect(resolveRunClass(undefined, ['cargo', 'fetch'], '/repo')).toBe('install');
+    expect(resolveRunClass('install', ['bun', 'install'], '/repo')).toBe('install');
+    // Non-install cargo subcommands keep their normal classes.
+    expect(resolveRunClass(undefined, ['cargo', 'build'], '/repo')).toBe('scoped-build');
+    expect(resolveRunClass(undefined, ['cargo', 'test'], '/repo')).toBe('test-run');
+  });
 });

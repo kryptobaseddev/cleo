@@ -216,13 +216,13 @@ export const runCommand = defineCommand({
   meta: {
     name: 'run',
     description:
-      'Run a command under the machine-wide resource budget with cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Use cleo run --class server -- <command...> for supervised servers and cleo run status for memory and queue positions.',
+      'Run a command under the machine-wide resource budget with cleo run [--class light|install|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Use cleo run --class server -- <command...> for supervised servers and cleo run status for memory and queue positions.',
   },
   args: {
     class: {
       type: 'string',
       description:
-        'Resource class: light (aliases: lint, check — bounded 1 GiB heap, 1 worker, 1.5 GiB tree ceiling), test, build, typecheck, install, scan, full-build, db (default: inferred from the command), or server: start a long-lived server under supervision in the background (T15059)',
+        'Resource class: light (aliases: lint, check — bounded 1 GiB heap, 1 worker, 1.5 GiB tree ceiling), install (package-manager installs, 1 GiB tiny-lane admission footprint), test, build, typecheck, scan, full-build, db (default: inferred from the command), or server: start a long-lived server under supervision in the background (T15059)',
     },
     'ceiling-mb': {
       type: 'string',

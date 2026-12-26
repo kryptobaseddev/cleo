@@ -52,6 +52,7 @@ export type ResourceClass =
   | 'agent-session'
   | 'llm-call'
   | 'light'
+  | 'install'
   | 'test-run'
   | 'scoped-build'
   | 'full-build'
@@ -67,6 +68,7 @@ export const RESOURCE_CLASSES: readonly ResourceClass[] = Object.freeze([
   'agent-session',
   'llm-call',
   'light',
+  'install',
   'test-run',
   'scoped-build',
   'full-build',
