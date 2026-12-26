@@ -334,8 +334,7 @@ export async function lookupCliSession(
       '@cleocode/core/store/session-store'
     );
     // T14863: a pure-read claim op resolves its caller without writing a binding row.
-    const status = req?.domain === 'session' && req.operation === 'status';
-    const readOnly = status || (req !== undefined && isPureReadClaimOp(req));
+    const readOnly = req !== undefined && isPureReadClaimOp(req);
     const id = await resolveBoundSessionId(
       undefined,
       undefined,
