@@ -140,6 +140,56 @@ export function markProjectsProbed(
   return changed;
 }
 
+/** Result of {@link markProjectOpenedObserved}. */
+export interface MarkProjectOpenedResult {
+  /** Whether the column was updated, skipped as fresh, or had no registry row. */
+  readonly outcome: 'written' | 'throttled' | 'unregistered';
+  /** Effective `last_opened_at` epoch milliseconds in the store, or `null` when unregistered/unparseable. */
+  readonly lastOpenedAtMs: number | null;
+}
+
+/**
+ * Record real CLI use of a project, unless it was recorded within the last
+ * {@link OPENED_WRITE_INTERVAL_MS}, and return the effective `last_opened_at`
+ * timestamp in epoch milliseconds so callers can stamp the exact throttle
+ * window (T15803).
+ *
+ * @param db - Global registry handle.
+ * @param projectId - The project the command ran in.
+ * @param now - Command instant.
+ * @returns The write outcome and effective `last_opened_at` epoch milliseconds.
+ * @example
+ * ```ts
+ * const { outcome, lastOpenedAtMs } = markProjectOpenedObserved(db, 'a1b2c3d4e5f6');
+ * ```
+ */
+export function markProjectOpenedObserved(
+  db: ProjectActivityHandle,
+  projectId: string,
+  now: Date = new Date(),
+): MarkProjectOpenedResult {
+  const row = db
+    .select({ lastOpenedAt: projectRegistry.lastOpenedAt })
+    .from(projectRegistry)
+    .where(eq(projectRegistry.projectId, projectId))
+    .get();
+  if (row === undefined) return { outcome: 'unregistered', lastOpenedAtMs: null };
+  const staleBefore = new Date(now.getTime() - OPENED_WRITE_INTERVAL_MS).toISOString();
+  if (row.lastOpenedAt !== null && row.lastOpenedAt > staleBefore) {
+    const normalized = normalizeRegistryTimestamp(row.lastOpenedAt);
+    const parsed = normalized !== null ? Date.parse(normalized) : Number.NaN;
+    return {
+      outcome: 'throttled',
+      lastOpenedAtMs: Number.isNaN(parsed) ? null : parsed,
+    };
+  }
+  db.update(projectRegistry)
+    .set({ lastOpenedAt: now.toISOString() })
+    .where(eq(projectRegistry.projectId, projectId))
+    .run();
+  return { outcome: 'written', lastOpenedAtMs: now.getTime() };
+}
+
 /**
  * Record real CLI use of a project, unless it was recorded within the last
  * {@link OPENED_WRITE_INTERVAL_MS}.
@@ -158,17 +208,5 @@ export function markProjectOpened(
   projectId: string,
   now: Date = new Date(),
 ): 'written' | 'throttled' | 'unregistered' {
-  const row = db
-    .select({ lastOpenedAt: projectRegistry.lastOpenedAt })
-    .from(projectRegistry)
-    .where(eq(projectRegistry.projectId, projectId))
-    .get();
-  if (row === undefined) return 'unregistered';
-  const staleBefore = new Date(now.getTime() - OPENED_WRITE_INTERVAL_MS).toISOString();
-  if (row.lastOpenedAt !== null && row.lastOpenedAt > staleBefore) return 'throttled';
-  db.update(projectRegistry)
-    .set({ lastOpenedAt: now.toISOString() })
-    .where(eq(projectRegistry.projectId, projectId))
-    .run();
-  return 'written';
+  return markProjectOpenedObserved(db, projectId, now).outcome;
 }

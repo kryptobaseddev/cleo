@@ -15,15 +15,20 @@
  * @task T4458
  */
 
+import { createHash } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -48,6 +53,7 @@ import {
   getCleoScratchRoot,
 } from '@cleocode/paths';
 import { CleoError } from './errors.js';
+import { getStableDeviceId } from './llm/stable-device-id.js';
 import { registryStorePath, shouldAutoRegisterProject } from './nexus/registry-hygiene.js';
 import {
   _resolveMainRepoFromGitlink,
@@ -2086,6 +2092,14 @@ function scheduleProjectEncounter(projectRoot: string, infoProjectId: string): v
   const previous = _encountersScheduled.get(key);
   const now = Date.now();
   if (previous !== undefined && now - previous < PROJECT_ENCOUNTER_REFRESH_MS) return;
+  // T15803: if a fresh, DB+WAL-fingerprint-validated encounter stamp already
+  // proves this checkout is live/current, do not spawn a detached global DB
+  // open from legacy path-resolution helpers (`getCleoDirAbsolute`).
+  const checkout = captureProjectScope(projectRoot, worktreeScope.getStore()).worktreeRoot;
+  if (readValidEncounterStamp(cleoHome, infoProjectId, checkout, getStableDeviceId(), false, now)) {
+    _encountersScheduled.set(key, now);
+    return;
+  }
   _encountersScheduled.set(key, now);
   startProjectEncounter(key, projectRoot, infoProjectId).catch((error: Error) => {
     if (isExpectedTeardownRejection(error)) {
@@ -2110,6 +2124,371 @@ export type ProjectEncounterOutcome =
   | 'recorded';
 
 /**
+ * Relative path under `<cleoHome>` where machine-local project encounter
+ * stamps live (T15803). Lives under `state/`, which is already excluded from
+ * global vault snapshots (`VAULT_GLOBAL_EXCLUSIONS.dirs.state`).
+ */
+export const PROJECT_ENCOUNTER_STAMPS_DIR = join('state', 'encounter-stamps');
+
+/**
+ * Maximum age (ms) of an encounter stamp before re-verifying against the
+ * global registry. Matches `OPENED_WRITE_INTERVAL_MS` (`60_000`) without
+ * eagerly importing Drizzle from `nexus/project-activity.ts` (T1331 / T15803).
+ */
+const PROJECT_ENCOUNTER_STAMP_TTL_MS = 60_000;
+
+interface StoreFileFingerprint {
+  readonly dev: string;
+  readonly ino: string;
+  readonly size: string;
+  readonly mtimeNs: string;
+  readonly headerHex: string;
+}
+
+interface GlobalStoreFingerprint {
+  readonly db: StoreFileFingerprint;
+  readonly wal: StoreFileFingerprint | null;
+}
+
+interface ProjectEncounterStampPayload {
+  readonly v: 1;
+  readonly projectId: string;
+  readonly checkout: string;
+  readonly deviceId: string;
+  readonly verifiedAt: number;
+  readonly openedAt: number | null;
+  readonly fingerprint: GlobalStoreFingerprint;
+}
+
+interface GlobalStoreMutationsSnapshot {
+  readonly totalChanges: number;
+  readonly dataVersion: number;
+  readonly schemaVersion: number;
+}
+
+interface PendingEncounterStamp {
+  readonly stampPath: string;
+  readonly dbPath: string;
+  readonly projectId: string;
+  readonly checkout: string;
+  readonly deviceId: string;
+  readonly verifiedAt: number;
+  readonly openedAt: number | null;
+  readonly nativeHandle: DatabaseSyncType;
+  readonly snapshot: GlobalStoreMutationsSnapshot;
+}
+
+/**
+ * Post-close stamp action prepared before {@link closeAllDatabases} closes the
+ * global SQLite handle (T15803).
+ */
+export type EncounterStampRefreshPlan =
+  | {
+      readonly action: 'refresh';
+      readonly stampPath: string;
+      readonly dbPath: string;
+      readonly projectId: string;
+      readonly checkout: string;
+      readonly deviceId: string;
+      readonly verifiedAt: number;
+      readonly openedAt: number | null;
+    }
+  | {
+      readonly action: 'delete';
+      readonly stampPath: string;
+    };
+
+/** Process-local pending encounter stamps awaiting post-close DB fingerprinting. */
+const _pendingEncounterStamps = new Map<string, PendingEncounterStamp>();
+
+function encounterStampPath(cleoHome: string, projectId: string, checkout: string): string {
+  const key = createHash('sha256')
+    .update(`${projectId}\u0000${checkout}`)
+    .digest('hex')
+    .slice(0, 24);
+  return join(cleoHome, PROJECT_ENCOUNTER_STAMPS_DIR, `${key}.json`);
+}
+
+function readFileSliceHex(path: string, offset: number, length: number): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const buf = Buffer.allocUnsafe(length);
+    const bytesRead = readSync(fd, buf, 0, length, offset);
+    return buf.subarray(0, bytesRead).toString('hex');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort close.
+      }
+    }
+  }
+}
+
+function fingerprintGlobalStore(dbPath: string): GlobalStoreFingerprint | null {
+  try {
+    const dbStat = statSync(dbPath, { bigint: true });
+    // Bytes 24..43 cover SQLite's file change counter, DB page count, and schema cookie.
+    const dbHeader = readFileSliceHex(dbPath, 24, 20);
+    if (dbHeader === null) return null;
+    const db: StoreFileFingerprint = {
+      dev: dbStat.dev.toString(),
+      ino: dbStat.ino.toString(),
+      size: dbStat.size.toString(),
+      mtimeNs: dbStat.mtimeNs.toString(),
+      headerHex: dbHeader,
+    };
+
+    const walPath = `${dbPath}-wal`;
+    let wal: StoreFileFingerprint | null = null;
+    try {
+      const walStat = statSync(walPath, { bigint: true });
+      if (walStat.size > 0n) {
+        const walHeader = readFileSliceHex(walPath, 0, 32);
+        if (walHeader === null) return null;
+        const shmHeader = readFileSliceHex(`${dbPath}-shm`, 0, 32) ?? '';
+        wal = {
+          dev: walStat.dev.toString(),
+          ino: walStat.ino.toString(),
+          size: walStat.size.toString(),
+          mtimeNs: walStat.mtimeNs.toString(),
+          headerHex: `${walHeader}:${shmHeader}`,
+        };
+      }
+    } catch {
+      // No active WAL sidecar: clean checkpointed store.
+    }
+
+    return { db, wal };
+  } catch {
+    return null;
+  }
+}
+
+function sameFileFingerprint(
+  a: StoreFileFingerprint | null,
+  b: StoreFileFingerprint | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.headerHex === b.headerHex
+  );
+}
+
+function readValidEncounterStamp(
+  cleoHome: string,
+  projectId: string,
+  checkout: string,
+  deviceId: string,
+  markOpened: boolean,
+  nowMs: number,
+): boolean {
+  const stampPath = encounterStampPath(cleoHome, projectId, checkout);
+  let parsed: ProjectEncounterStampPayload;
+  try {
+    parsed = JSON.parse(readFileSync(stampPath, 'utf-8')) as ProjectEncounterStampPayload;
+  } catch {
+    return false;
+  }
+  if (
+    parsed.v !== 1 ||
+    parsed.projectId !== projectId ||
+    parsed.checkout !== checkout ||
+    parsed.deviceId !== deviceId ||
+    typeof parsed.verifiedAt !== 'number' ||
+    nowMs < parsed.verifiedAt ||
+    nowMs - parsed.verifiedAt >= PROJECT_ENCOUNTER_STAMP_TTL_MS
+  ) {
+    return false;
+  }
+  if (markOpened) {
+    if (
+      typeof parsed.openedAt !== 'number' ||
+      nowMs < parsed.openedAt ||
+      nowMs - parsed.openedAt >= PROJECT_ENCOUNTER_STAMP_TTL_MS
+    ) {
+      return false;
+    }
+  }
+  const live = fingerprintGlobalStore(join(cleoHome, 'cleo.db'));
+  if (live === null || !parsed.fingerprint) return false;
+  return (
+    sameFileFingerprint(parsed.fingerprint.db, live.db) &&
+    sameFileFingerprint(parsed.fingerprint.wal, live.wal)
+  );
+}
+
+function writeEncounterStamp(
+  stampPath: string,
+  dbPath: string,
+  projectId: string,
+  checkout: string,
+  deviceId: string,
+  verifiedAt: number,
+  openedAt: number | null,
+): void {
+  const fingerprint = fingerprintGlobalStore(dbPath);
+  if (fingerprint === null) return;
+  const payload: ProjectEncounterStampPayload = {
+    v: 1,
+    projectId,
+    checkout,
+    deviceId,
+    verifiedAt,
+    openedAt,
+    fingerprint,
+  };
+  try {
+    mkdirSync(dirname(stampPath), { recursive: true });
+    const tmpPath = `${stampPath}.tmp.${process.pid}`;
+    writeFileSync(tmpPath, JSON.stringify(payload), { mode: 0o600 });
+    renameSync(tmpPath, stampPath);
+  } catch {
+    // Non-fatal: missing stamp simply causes the next command to check the DB.
+  }
+}
+
+function deleteEncounterStamp(stampPath: string): void {
+  try {
+    unlinkSync(stampPath);
+  } catch {
+    // Already absent or unwritable — ignore.
+  }
+}
+
+function snapshotGlobalStoreMutations(
+  nativeHandle: DatabaseSyncType,
+): GlobalStoreMutationsSnapshot | null {
+  if (!nativeHandle.isOpen) return null;
+  try {
+    const changesRow = nativeHandle.prepare('SELECT total_changes() AS n').get() as
+      | { n?: number }
+      | undefined;
+    const dataRow = nativeHandle.prepare('PRAGMA main.data_version').get() as
+      | { data_version?: number }
+      | undefined;
+    const schemaRow = nativeHandle.prepare('PRAGMA main.schema_version').get() as
+      | { schema_version?: number }
+      | undefined;
+    return {
+      totalChanges: Number(changesRow?.n ?? 0),
+      dataVersion: Number(dataRow?.data_version ?? 0),
+      schemaVersion: Number(schemaRow?.schema_version ?? 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function recordVerifiedEncounterStamp(
+  cleoHome: string,
+  dbPath: string,
+  projectId: string,
+  checkout: string,
+  deviceId: string,
+  verifiedAt: number,
+  openedAt: number | null,
+  nativeHandle: DatabaseSyncType | null,
+): void {
+  const stampPath = encounterStampPath(cleoHome, projectId, checkout);
+  writeEncounterStamp(stampPath, dbPath, projectId, checkout, deviceId, verifiedAt, openedAt);
+  if (nativeHandle === null) return;
+  const snapshot = snapshotGlobalStoreMutations(nativeHandle);
+  if (snapshot === null) return;
+  _pendingEncounterStamps.set(stampPath, {
+    stampPath,
+    dbPath,
+    projectId,
+    checkout,
+    deviceId,
+    verifiedAt,
+    openedAt,
+    nativeHandle,
+    snapshot,
+  });
+}
+
+function parseRegistryTimestampMs(value: string | null | undefined): number | null {
+  if (value === null || value === undefined || value.length === 0) return null;
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(value)
+    ? `${value.replace(' ', 'T')}Z`
+    : value;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/**
+ * Inspect pending project-encounter stamps before {@link closeAllDatabases}
+ * closes SQLite handles (T15803). Any stamp whose global store received zero
+ * local or external mutations after `recordProjectEncounter` is scheduled for
+ * a post-close fingerprint refresh; any store mutated by the command itself
+ * (for example `nexus unregister` or `clean`) has its stamp deleted instead.
+ *
+ * @returns The list of post-close stamp actions to execute in {@link commitEncounterStampRefresh}.
+ */
+export function prepareEncounterStampRefresh(): EncounterStampRefreshPlan[] {
+  if (_pendingEncounterStamps.size === 0) return [];
+  const entries = [..._pendingEncounterStamps.values()];
+  _pendingEncounterStamps.clear();
+  const plans: EncounterStampRefreshPlan[] = [];
+  for (const entry of entries) {
+    const current = snapshotGlobalStoreMutations(entry.nativeHandle);
+    if (
+      current !== null &&
+      current.totalChanges === entry.snapshot.totalChanges &&
+      current.dataVersion === entry.snapshot.dataVersion &&
+      current.schemaVersion === entry.snapshot.schemaVersion
+    ) {
+      plans.push({
+        action: 'refresh',
+        stampPath: entry.stampPath,
+        dbPath: entry.dbPath,
+        projectId: entry.projectId,
+        checkout: entry.checkout,
+        deviceId: entry.deviceId,
+        verifiedAt: entry.verifiedAt,
+        openedAt: entry.openedAt,
+      });
+    } else {
+      plans.push({ action: 'delete', stampPath: entry.stampPath });
+    }
+  }
+  return plans;
+}
+
+/**
+ * Apply the post-close stamp plan produced by {@link prepareEncounterStampRefresh}
+ * after SQLite has closed and checkpointed the global store (T15803).
+ *
+ * @param plans - Stamp refresh or deletion actions prepared prior to close.
+ */
+export function commitEncounterStampRefresh(plans: readonly EncounterStampRefreshPlan[]): void {
+  for (const plan of plans) {
+    if (plan.action === 'delete') {
+      deleteEncounterStamp(plan.stampPath);
+    } else {
+      writeEncounterStamp(
+        plan.stampPath,
+        plan.dbPath,
+        plan.projectId,
+        plan.checkout,
+        plan.deviceId,
+        plan.verifiedAt,
+        plan.openedAt,
+      );
+    }
+  }
+}
+
+/**
  * Record the current project's checkout in the registry and path map, and WAIT
  * for it — the deterministic counterpart of the fire-and-forget encounter.
  *
@@ -2121,9 +2500,11 @@ export type ProjectEncounterOutcome =
  * `cleo nexus reconcile` — which await their registry write — updated the path.
  *
  * The CLI calls this once per successful project command, before teardown.
- * When the registry row already names this checkout and the path map already
- * holds it, the call is one indexed read; only a new or moved checkout pays
- * for the full registration.
+ * When a fresh, DB+WAL-fingerprint-validated encounter stamp matches this
+ * checkout and device (T15803), the call returns `'current'` without opening
+ * the global SQLite store. Any move, DB/WAL mutation, device change, or expiry
+ * misses the stamp and falls back to the authoritative indexed registry check;
+ * only a new or moved checkout pays for full registration.
  *
  * With `markOpened`, the project's `last_opened_at` is also refreshed (at most
  * once a minute, T12512). Only real CLI use passes it: health checks, sync and
@@ -2155,15 +2536,42 @@ export async function recordProjectEncounter(
   const cleoHome = getCleoHome();
   if (!shouldAutoRegisterProject(project.projectRoot, cleoHome)) return 'ephemeral';
   const checkout = captureProjectScope(project.projectRoot, worktreeScope.getStore()).worktreeRoot;
+  const key = `${cleoHome}\u0000${infoProjectId}\u0000${project.projectRoot}`;
+  const deviceId = getStableDeviceId();
+  const nowMs = Date.now();
 
-  const { getNexusRegistryDb, getNexusRegistryDbPath } = await import('./store/nexus-sqlite.js');
-  if (existsSync(getNexusRegistryDbPath(cleoHome))) {
+  // T15803: avoid opening home/.cleo/cleo.db on every CLI start when a fresh
+  // stamp proves this checkout is already live/current and the global store
+  // (DB + WAL) has had zero mutations since verification.
+  if (
+    readValidEncounterStamp(
+      cleoHome,
+      infoProjectId,
+      checkout,
+      deviceId,
+      options.markOpened === true,
+      nowMs,
+    )
+  ) {
+    // Suppress the legacy fire-and-forget `scheduleProjectEncounter` inside
+    // `getCleoDirAbsolute` for this process too: the checkout is already verified.
+    _encountersScheduled.set(key, nowMs);
+    return 'current';
+  }
+
+  const { getNexusRegistryDb, getNexusRegistryDbPath, peekNexusRegistryNativeDb } = await import(
+    './store/nexus-sqlite.js'
+  );
+  const registryDbPath = getNexusRegistryDbPath(cleoHome);
+  if (existsSync(registryDbPath)) {
     const { and, eq } = await import('drizzle-orm');
     const { projectLocations, projectRegistry } = await import('./store/schema/nexus-schema.js');
-    const { currentDeviceId } = await import('./nexus/path-map.js');
     const db = await getNexusRegistryDb(cleoHome);
     const row = db
-      .select({ projectPath: projectRegistry.projectPath })
+      .select({
+        projectPath: projectRegistry.projectPath,
+        lastOpenedAt: projectRegistry.lastOpenedAt,
+      })
       .from(projectRegistry)
       .where(eq(projectRegistry.projectId, infoProjectId))
       .get();
@@ -2175,30 +2583,90 @@ export async function recordProjectEncounter(
       .where(
         and(
           eq(projectLocations.projectId, infoProjectId),
-          eq(projectLocations.deviceId, currentDeviceId()),
+          eq(projectLocations.deviceId, deviceId),
           eq(projectLocations.path, checkout),
         ),
       )
       .get();
     if (row?.projectPath === checkout && located?.state === 'live') {
-      if (options.markOpened === true) await markEncounterOpened(cleoHome, infoProjectId);
+      let openedAtMs = parseRegistryTimestampMs(row.lastOpenedAt);
+      if (options.markOpened === true) {
+        const { markProjectOpenedObserved } = await import('./nexus/project-activity.js');
+        openedAtMs = markProjectOpenedObserved(db, infoProjectId).lastOpenedAtMs;
+      }
+      recordVerifiedEncounterStamp(
+        cleoHome,
+        registryDbPath,
+        infoProjectId,
+        checkout,
+        deviceId,
+        Date.now(),
+        openedAtMs,
+        peekNexusRegistryNativeDb(cleoHome),
+      );
+      // Checkout is already current in the registry: prevent legacy
+      // `scheduleProjectEncounter` inside `getCleoDirAbsolute` from spawning a
+      // redundant background global DB open + write in the same process.
+      _encountersScheduled.set(key, Date.now());
       return 'current';
     }
   }
 
-  const key = `${cleoHome}\u0000${infoProjectId}\u0000${project.projectRoot}`;
   _encountersScheduled.set(key, Date.now());
   await startProjectEncounter(key, project.projectRoot, infoProjectId);
-  if (options.markOpened === true) await markEncounterOpened(cleoHome, infoProjectId);
+  let openedAtMs: number | null = null;
+  if (options.markOpened === true) {
+    openedAtMs = await markEncounterOpened(cleoHome, infoProjectId);
+  }
+  if (existsSync(registryDbPath)) {
+    const { and, eq } = await import('drizzle-orm');
+    const { projectLocations, projectRegistry } = await import('./store/schema/nexus-schema.js');
+    const db = await getNexusRegistryDb(cleoHome);
+    const row = db
+      .select({
+        projectPath: projectRegistry.projectPath,
+        lastOpenedAt: projectRegistry.lastOpenedAt,
+      })
+      .from(projectRegistry)
+      .where(eq(projectRegistry.projectId, infoProjectId))
+      .get();
+    const located = db
+      .select({ state: projectLocations.state })
+      .from(projectLocations)
+      .where(
+        and(
+          eq(projectLocations.projectId, infoProjectId),
+          eq(projectLocations.deviceId, deviceId),
+          eq(projectLocations.path, checkout),
+        ),
+      )
+      .get();
+    if (row?.projectPath === checkout && located?.state === 'live') {
+      const effectiveOpenedAt =
+        options.markOpened === true ? openedAtMs : parseRegistryTimestampMs(row.lastOpenedAt);
+      recordVerifiedEncounterStamp(
+        cleoHome,
+        registryDbPath,
+        infoProjectId,
+        checkout,
+        deviceId,
+        Date.now(),
+        effectiveOpenedAt,
+        peekNexusRegistryNativeDb(cleoHome),
+      );
+    } else {
+      deleteEncounterStamp(encounterStampPath(cleoHome, infoProjectId, checkout));
+    }
+  }
   return 'recorded';
 }
 
 /** Refresh `last_opened_at` for real CLI use (T12512); throttled, one PK read when fresh. */
-async function markEncounterOpened(cleoHome: string, projectId: string): Promise<void> {
+async function markEncounterOpened(cleoHome: string, projectId: string): Promise<number | null> {
   const { getNexusRegistryDb, getNexusRegistryDbPath } = await import('./store/nexus-sqlite.js');
-  if (!existsSync(getNexusRegistryDbPath(cleoHome))) return;
-  const { markProjectOpened } = await import('./nexus/project-activity.js');
-  markProjectOpened(await getNexusRegistryDb(cleoHome), projectId);
+  if (!existsSync(getNexusRegistryDbPath(cleoHome))) return null;
+  const { markProjectOpenedObserved } = await import('./nexus/project-activity.js');
+  return markProjectOpenedObserved(await getNexusRegistryDb(cleoHome), projectId).lastOpenedAtMs;
 }
 
 /**
