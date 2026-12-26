@@ -13,13 +13,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
@@ -38,11 +39,13 @@ import { WARM_RUN_DIR } from '../lifecycle.js';
 import {
   WARM_COMMANDS,
   WARM_DAEMON_FLAG,
+  WARM_FRAME_DISPATCH,
   WARM_FRAME_EXIT,
   WARM_FRAME_REFUSE,
   WARM_FRAME_STDERR,
   WARM_FRAME_STDOUT,
   WARM_PROTOCOL_VERSION,
+  type WarmRequest,
 } from '../protocol.js';
 import { startWarmServer, type WarmServerHandle } from '../server.js';
 
@@ -131,6 +134,10 @@ describe('warm CLI daemon (T15090)', () => {
       staleWatchPaths,
       requestTimeoutMs: 300,
       onClose: (reason) => closedFor.push(reason),
+      preflight: async () => {
+        if (process.argv[3] === 'noisy') process.stderr.write('preflight warning\n');
+        return true;
+      },
       run: async () => {
         const mode = process.argv[3];
         seen.push({
@@ -141,6 +148,7 @@ describe('warm CLI daemon (T15090)', () => {
           callerStart: Reflect.get(globalThis, CALLER_START_KEY),
           stdoutIsTTY: process.stdout.isTTY,
         });
+        if (mode === 'slow') await new Promise((r) => setTimeout(r, 175));
         if (mode === 'hang' || process.argv[4] === 'hang') return new Promise<void>(() => {});
         process.stdout.write('{"success":true}\n');
         process.stderr.write('note\n');
@@ -194,6 +202,7 @@ describe('warm CLI daemon (T15090)', () => {
       stderr: WARM_FRAME_STDERR,
       exit: WARM_FRAME_EXIT,
       refuse: WARM_FRAME_REFUSE,
+      dispatch: WARM_FRAME_DISPATCH,
     });
     expect([...CLIENT_COMMANDS]).toEqual([...WARM_COMMANDS]);
     const expectedSocket = getWarmSocketPath(home);
@@ -355,6 +364,58 @@ describe('warm CLI daemon (T15090)', () => {
       expect(await client(argv).code).toBeNull();
     }
     expect(seen.map((s) => s.argv)).toEqual(reads);
+  });
+
+  it('waits for an admitted briefing but falls back for a burst that is still queued', async () => {
+    const first = client(['briefing', 'slow'], { firstFrameMs: 90 });
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { interval: 5 });
+    const queued = Array.from({ length: 12 }, () =>
+      client(['session', 'status'], { firstFrameMs: 40 }),
+    );
+    const results = await Promise.all(queued.map((call) => call.code));
+    expect(await first.code).toBe(0);
+    expect(results).toEqual(queued.map(() => null));
+    expect(queued.every((call) => !call.stderr.text() && !call.stdout.text())).toBe(true);
+    expect(await client(['docs', 'fetch', 'end']).code).toBe(0);
+    expect(seen.map((s) => s.argv[0])).toEqual(['briefing', 'docs']);
+  });
+
+  it('does not execute if the caller disconnects as the dispatch offer arrives', async () => {
+    const paths = warmPaths(home);
+    const request: WarmRequest = {
+      v: WARM_PROTOCOL_VERSION,
+      token: readFileSync(paths.token, 'utf8'),
+      version: VERSION,
+      argv: ['briefing'],
+      cwd: project,
+      env: {},
+      ppid: process.pid,
+      ppidStart: 'now',
+      stdoutIsTTY: false,
+      stderrIsTTY: false,
+    };
+    const socket = connect(paths.socket);
+    try {
+      socket.write(JSON.stringify(request) + '\n');
+      const offer = await new Promise<Buffer>((resolve, reject) => {
+        socket.once('data', resolve);
+        socket.once('error', reject);
+      });
+      expect(offer[0]).toBe(WARM_FRAME_DISPATCH);
+    } finally {
+      socket.destroy();
+    }
+    expect(await client(['show', 'T1']).code).toBe(0);
+    expect(seen.map((s) => s.argv)).toEqual([['show', 'T1']]);
+    expect(handle?.served()).toBe(1);
+  });
+
+  it('refuses a noisy preflight without sending any of its stderr to the caller', async () => {
+    const call = client(['briefing', 'noisy']);
+    expect(await call.code).toBeNull();
+    expect(call.stderr.text()).toBe('');
+    expect(seen).toHaveLength(0);
+    expect(handle?.served()).toBe(0);
   });
 
   it('allows direct fallback on an explicit pre-dispatch refusal', async () => {

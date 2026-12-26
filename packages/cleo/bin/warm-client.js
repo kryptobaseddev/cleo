@@ -11,8 +11,8 @@
  * path cannot answer before any output: no daemon, no token, a refused
  * request (auth, version skew, stale install, unsupported verb, closing), a
  * socket path the platform cannot bind, or no answer within the first-byte
- * timeout. For context reads a lost reply after send is a failure: even
- * without output the daemon could have accepted the command.
+ * timeout. Context reads acknowledge a dispatch offer before the daemon
+ * can execute. After that acknowledgment a lost reply is a failure.
  *
  * On a miss, task reads (never version or help probes) start a daemon
  * detached for later calls ({@link autostartWarmDaemon}, T15091) and still
@@ -35,9 +35,9 @@ import { isContextRead, isWarmCommand } from './warm-commands.js';
 export { WARM_COMMANDS } from './warm-commands.js';
 
 /** Must equal WARM_PROTOCOL_VERSION in src/cli/warm/protocol.ts. */
-export const WARM_PROTOCOL_VERSION = 2;
+export const WARM_PROTOCOL_VERSION = 3;
 /** Frame kinds; must equal WARM_FRAME_* in src/cli/warm/protocol.ts. */
-export const WARM_FRAMES = Object.freeze({ stdout: 1, stderr: 2, exit: 3, refuse: 4 });
+export const WARM_FRAMES = Object.freeze({ stdout: 1, stderr: 2, exit: 3, refuse: 4, dispatch: 5 });
 /** Longest Unix socket path every supported platform binds (macOS sun_path is 104 bytes). */
 const MAX_SOCKET_PATH = 103;
 /** Default wait for the daemon's first frame before falling back. */
@@ -371,7 +371,7 @@ export async function tryWarmCli(args, opts = {}) {
   return new Promise((resolve) => {
     const socket = connect(paths.socket);
     let started = false;
-    let sentContext = false;
+    const context = isContextRead(args);
     let settled = false;
     let pending = Buffer.alloc(0);
     const settle = (/** @type {number | null} */ value) => {
@@ -383,7 +383,7 @@ export async function tryWarmCli(args, opts = {}) {
     };
     const lost = (/** @type {NodeJS.ErrnoException | undefined} */ err) => {
       if (settled) return;
-      if (!started && !sentContext) {
+      if (!started) {
         // Nothing listens on the socket (the daemon crashed or was killed):
         // start a fresh one for later calls (T15091).
         if (canStart && (err?.code === 'ECONNREFUSED' || err?.code === 'ENOENT')) {
@@ -403,15 +403,13 @@ export async function tryWarmCli(args, opts = {}) {
       stderr.write(Buffer.from('[cleo] warm daemon connection lost before the command finished\n'));
       settle(1);
     };
-    const timer = setTimeout(() => {
-      if (!started) lost(undefined);
-    }, firstFrameMs);
+    let timer = setTimeout(() => lost(undefined), firstFrameMs);
     socket.once('connect', () => {
       if (settled) return;
-      sentContext = isContextRead(args);
       socket.write(JSON.stringify(request) + '\n');
     });
     socket.on('data', (chunk) => {
+      if (settled) return;
       pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length >= 5) {
         const kind = pending.readUInt8(0);
@@ -419,7 +417,14 @@ export async function tryWarmCli(args, opts = {}) {
         if (pending.length < 5 + length) break;
         const payload = pending.subarray(5, 5 + length);
         pending = pending.subarray(5 + length);
-        if (kind === WARM_FRAMES.stdout || kind === WARM_FRAMES.stderr) {
+        if (kind === WARM_FRAMES.dispatch && !length && context && !started) {
+          // Commit before the ACK can leave. No disconnect or timeout can now replay.
+          started = true;
+          clearTimeout(timer);
+          timer = setTimeout(() => lost(undefined), 30_000);
+          socket.write('+');
+        } else if (kind === WARM_FRAMES.stdout || kind === WARM_FRAMES.stderr) {
+          if (!started) clearTimeout(timer);
           started = true;
           (kind === WARM_FRAMES.stdout ? stdout : stderr).write(payload);
         } else if (kind === WARM_FRAMES.exit) {
@@ -428,6 +433,7 @@ export async function tryWarmCli(args, opts = {}) {
         } else if (kind === WARM_FRAMES.refuse && !started && BEFORE_DISPATCH.has(payload.toString('utf8'))) {
           return settle(null);
         } else {
+          if (context && !started) return settle(1);
           return lost(undefined);
         }
       }

@@ -14,7 +14,19 @@ for (const [obj, methods, field] of [
   for (const key of methods) {
     const fn = obj[key];
     obj[key] = function (...args) {
-      if (!totals) return fn.apply(this, args);
+      if (!totals) {
+        const result = fn.apply(this, args);
+        // This branch runs outside the measured response, once the socket finishes.
+        if (
+          key === 'run' &&
+          result.changes &&
+          /^insert/i.test(this.sourceSQL) &&
+          this.sourceSQL.includes('brain_retrieval_log')
+        ) {
+          appendFileSync(join(process.env.CLEO_HOME, 'retrievals.jsonl'), args.at(-1) + '\n');
+        }
+        return result;
+      }
       const start = performance.now();
       try {
         const result = fn.apply(this, args);

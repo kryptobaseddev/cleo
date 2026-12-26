@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 // eagerly load node:sqlite (lazy via createRequire), so an under-floor Node
 // fails with an actionable message rather than at node:sqlite load.
 // ---------------------------------------------------------------------------
+import type { WorktreeScope } from '@cleocode/core/project-scope';
 import { enforceNodeVersion } from '@cleocode/paths';
 import {
   type CommandDef,
@@ -97,8 +98,14 @@ function getPackageVersion(): string {
 /** This CLI's package version (the warm daemon refuses clients of another version, T15090). */
 export const CLI_VERSION = getPackageVersion();
 
-/** Warm requests skip teardown. Context reads also skip background writes. */
-let warmRequest: false | 'read' | 'context' = false;
+/** A context read keeps its caller's environment until deferred writes have settled. */
+let warmRequest: false | 'read' | WorktreeScope['deferUntilResponse'] = false;
+
+/** Use the same bookkeeping on both paths, after the reply for passive reads. */
+async function runOrDefer(work: () => Promise<void>): Promise<void> {
+  if (typeof warmRequest === 'function') warmRequest(work);
+  else await work();
+}
 
 // ---------------------------------------------------------------------------
 // Lazy command registration via build-generated manifest.
@@ -365,11 +372,8 @@ async function startCli(): Promise<void> {
     const { showUpdateNotice } = await import('./lib/update-notice.js');
     showUpdateNotice({ version: CLI_VERSION, argv, quiet: rawOpts['quiet'] === true });
     await runStartupMaintenance();
-    // A passive read must not launch jobs that mutate tasks or remove worktrees.
-    if (warmRequest !== 'context') {
-      await maybeSpawnMergeSweep(argv[0]);
-      await maybeSpawnCensus(argv[0]);
-    }
+    await runOrDefer(() => maybeSpawnMergeSweep(argv[0]));
+    await runOrDefer(() => maybeSpawnCensus(argv[0]));
   }
 
   // ---------------------------------------------------------------------------
@@ -583,21 +587,20 @@ async function runMainWithLafsEnvelope(
     // encounter or heartbeat row and start no presence refresh or auto-sync.
     await preflightCommand(subCommands, rawArgs);
 
-    // T12354 — record this checkout in the registry path map and WAIT for it,
-    // BEFORE the command runs: many commands leave through process.exit (an
-    // empty `cleo list` exits 100), skipping any hook placed after them, and a
-    // detached encounter loses the race with teardown. Before this, only
-    // `init` / `nexus reconcile` — which await their write — followed a move.
-    const [{ recordProjectEncounter }, { setProjectMovedRefusal }] = await Promise.all([
-      import('@cleocode/core/paths.js'),
-      import('@cleocode/core/project-tombstone'),
-    ]);
+    const { setProjectMovedRefusal } = await import('@cleocode/core/project-tombstone');
     // T12558: `cleo doctor *` must be able to inspect a relocated project, so
     // resolution does not refuse at a reroot tombstone for it. (Creating an
     // empty store there is still refused by the store guard.)
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
     if (isDoctor || worktreeInventory) setProjectMovedRefusal(false);
-    if (worktreeInventory || warmRequest === 'context') return;
+    if (worktreeInventory) return;
+    await runOrDefer(() => recordUsage(isDoctor));
+  }
+
+  // T12354: direct commands await the encounter before process.exit can
+  // skip teardown. The daemon can finish it under the same scope after exit.
+  async function recordUsage(isDoctor: boolean) {
+    const { recordProjectEncounter } = await import('@cleocode/core/paths.js');
     // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
     // they write neither the encounter nor the heartbeat (both synced rows) first.
     const syncProbe = isSyncProbeInvocation(rawArgs);
@@ -1066,47 +1069,40 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-/**
- * Run one CLI invocation inside the warm daemon (T15090). The daemon has
- * already applied the caller's argv, environment, cwd and process identity;
- * this runs the same path as a direct call, minus the per-process teardown, and
- * resolves when the command has finished (a `process.exit` inside it is
- * turned into a rejection by the daemon).
- */
-export async function runWarmCliRequest(): Promise<'served' | 'direct'> {
-  const { isContextRead } = await import('../../bin/warm-commands.js');
+// Refuse before the client commits to a warm dispatch. The daemon has
+// already installed the caller's cwd, environment and process identity.
+async function canRunWarmContext(): Promise<boolean> {
   const { runWithWorktreeScopeFromEnv } = await import('@cleocode/core/paths.js');
-  warmRequest = isContextRead(process.argv.slice(2)) ? 'context' : 'read';
+  return runWithWorktreeScopeFromEnv(async () => {
+    const { isTelemetryEnabled } = await import('@cleocode/core/telemetry/index');
+    if (isTelemetryEnabled()) return false;
+    const { setCallerDirectory } = await import('@cleocode/core/sessions/terminal-identity');
+    setCallerDirectory(process.cwd());
+    const { canReadSessionPassively } = await import('@cleocode/core/store/session-store');
+    const { getProjectRoot } = await import('@cleocode/core/project-scope');
+    return canReadSessionPassively(getProjectRoot());
+  });
+}
+
+/** Run an admitted request with the caller's identity and without per-process teardown. */
+export async function runWarmCliRequest(
+  deferUntilResponse?: WorktreeScope['deferUntilResponse'],
+): Promise<void> {
+  const { runWithWorktreeScopeFromEnv } = await import('@cleocode/core/paths.js');
+  warmRequest = deferUntilResponse ?? 'read';
   try {
-    return await runWithWorktreeScopeFromEnv(async (): Promise<'served' | 'direct'> => {
-      if (warmRequest !== 'context') {
-        await startCli();
-        return 'served';
-      }
+    await runWithWorktreeScopeFromEnv(async () => {
+      if (!deferUntilResponse) return startCli();
       const { captureProjectScope, getProjectRoot, worktreeScope } = await import(
         '@cleocode/core/project-scope'
       );
-      let scope: ReturnType<typeof captureProjectScope>;
-      try {
-        const { isTelemetryEnabled } = await import('@cleocode/core/telemetry/index');
-        if (isTelemetryEnabled()) return 'direct';
-        const { setCallerDirectory } = await import('@cleocode/core/sessions/terminal-identity');
-        setCallerDirectory(process.cwd());
-        const { canReadSessionPassively } = await import('@cleocode/core/store/session-store');
-        scope = captureProjectScope(getProjectRoot(), worktreeScope.getStore());
-        if (!(await canReadSessionPassively(scope.worktreeRoot))) return 'direct';
-      } catch {
-        return 'direct';
-      }
+      const scope = captureProjectScope(getProjectRoot(), worktreeScope.getStore());
       // A prior request can leave a deferred embedding provider from another project.
-      // Start briefing with the same empty registry as a new CLI process.
       if (process.argv[2] === 'briefing') {
         const { clearEmbeddingProvider } = await import('@cleocode/core/memory/brain-embedding');
         clearEmbeddingProvider();
       }
-      // Keep the dispatch outside the catch: errors after admission must never replay.
-      await worktreeScope.run({ ...scope, passiveRead: true }, startCli);
-      return 'served';
+      await worktreeScope.run({ ...scope, deferUntilResponse }, startCli);
     });
   } finally {
     warmRequest = false;
@@ -1123,6 +1119,7 @@ export async function startWarmDaemon(): Promise<void> {
   await serveWarmDaemon({
     version: CLI_VERSION,
     entryPath: fileURLToPath(import.meta.url),
+    preflight: canRunWarmContext,
     run: runWarmCliRequest,
   });
 }

@@ -38,6 +38,8 @@ export interface WarmDaemonOptions {
   readonly version: string;
   /** Path of the CLI entry (`dist/cli/index.js`): argv[1] and the stale-install watch. */
   readonly entryPath: string;
+  /** Check a context read before asking the client to commit. */
+  readonly preflight: WarmServerOptions['preflight'];
   /** Runs one CLI invocation for the current request. */
   readonly run: WarmServerOptions['run'];
 }
@@ -137,6 +139,7 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
     entryPath: opts.entryPath,
     staleWatchPaths: installFiles(opts.entryPath),
     requestTimeoutMs: positive(process.env['CLEO_WARM_REQUEST_MS']),
+    preflight: opts.preflight,
     run: opts.run,
     idleMs: positive(process.env['CLEO_WARM_IDLE_MS']),
     maxRssMb: positive(process.env['CLEO_WARM_MAX_RSS_MB']),

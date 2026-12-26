@@ -11,7 +11,7 @@ export const WARM_COMMANDS = Object.freeze([
 
 /**
  * These reads may require a one-time recovery or audit on the direct path.
- * Once sent, only a known pre-dispatch refusal can authorize fallback.
+ * The daemon must wait for dispatch acknowledgment before running them.
  * @param {readonly string[]} args
  */
 export function isContextRead(args) {

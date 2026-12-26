@@ -10,7 +10,7 @@
 //! arguments and `CLEO_WARM`, and exits 7.
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -214,7 +214,7 @@ fn falls_back_when_the_daemon_refuses() {
     let parsed: serde_json::Value = serde_json::from_str(&request).unwrap();
     assert_eq!(parsed["version"], "1.0.0");
     assert_eq!(parsed["token"], "token");
-    assert_eq!(parsed["v"], 2);
+    assert_eq!(parsed["v"], 3);
     assert!(request.contains("\"ppidStart\":\""), "{request}");
 }
 
@@ -226,19 +226,45 @@ fn falls_back_when_the_daemon_never_answers() {
 }
 
 #[test]
-fn accepted_context_reads_never_exec_node_on_timeout() {
+fn queued_context_read_falls_back_without_an_offer() {
+    let f = Fixture::new();
+    let daemon = f.daemon(None);
+    let out = f.run(&["briefing"]);
+    assert_eq!(out.status.code(), Some(7));
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with(" briefing\nCLEO_WARM=0\n"));
+    daemon.join().unwrap();
+}
+
+#[test]
+fn accepted_context_reads_wait_past_the_queue_deadline_and_never_replay() {
     for args in [
         &["briefing"][..],
         &["session", "status"],
         &["docs", "fetch", "example"],
     ] {
         let f = Fixture::new();
-        let daemon = f.daemon(None);
+        let listener = UnixListener::bind(f.socket()).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut line).unwrap();
+            stream.write_all(&frame(5, b"")).unwrap();
+            let mut ack = [0];
+            reader.read_exact(&mut ack).unwrap();
+            assert_eq!(&ack, b"+");
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if request["argv"][0] == "briefing" {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                stream.write_all(&frame(3, b"0")).unwrap();
+            }
+            request
+        });
         let out = f.run(args);
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let expected = if args[0] == "briefing" { 0 } else { 1 };
+        assert_eq!(out.status.code(), Some(expected), "{args:?}");
         assert!(out.stdout.is_empty());
-        let request: serde_json::Value = serde_json::from_str(&daemon.join().unwrap()).unwrap();
-        assert_eq!(request["argv"], serde_json::json!(args));
+        assert_eq!(daemon.join().unwrap()["argv"], serde_json::json!(args));
     }
 }
 

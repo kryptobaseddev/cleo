@@ -488,7 +488,9 @@ export function createCliDispatcher(): Dispatcher {
   const unlessPassive =
     (write: Middleware): Middleware =>
     (req, next) =>
-      req.gateway === 'query' && worktreeScope.getStore()?.passiveRead ? next() : write(req, next);
+      req.gateway === 'query' && worktreeScope.getStore()?.deferUntilResponse
+        ? next()
+        : write(req, next);
   return new Dispatcher({
     handlers,
     middlewares: [

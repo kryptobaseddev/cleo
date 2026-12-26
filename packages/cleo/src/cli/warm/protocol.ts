@@ -3,15 +3,16 @@
  *
  * A thin client (`bin/warm-client.js`, plain JS with no dependencies so it
  * adds nothing to the Node floor) connects to the daemon's Unix socket and
- * writes ONE request line: a JSON {@link WarmRequest} terminated by `\n`. The
+ * writes a request line: a JSON {@link WarmRequest} terminated by `\n`. The
  * daemon answers with frames of `[kind: u8][length: u32 BE][payload]`:
  *
  * - {@link WARM_FRAME_STDOUT} / {@link WARM_FRAME_STDERR}: bytes the command wrote,
  *   in order, unmodified.
  * - {@link WARM_FRAME_EXIT}: the exit code as ASCII digits; the last frame.
- * - {@link WARM_FRAME_REFUSE}: a refusal code (`E_WARM_*`) sent before any
- *   output. Context reads may retry only a known pre-dispatch refusal.
- *   E_WARM_TIMEOUT is ambiguous because the daemon may still be working.
+ * - {@link WARM_FRAME_REFUSE}: a refusal before dispatch.
+ * - {@link WARM_FRAME_DISPATCH}: the daemon is ready for a context read.
+ *   The client commits by sending one '+' byte. Until then the daemon
+ *   cannot execute, even if the client's queue deadline races this frame.
  *
  * The client keeps its own copy of these constants (it cannot import a
  * TypeScript module); `warm.test.ts` asserts the two copies agree.
@@ -19,8 +20,8 @@
  * @task T15090
  */
 
-/** Protocol version carried in every request; a mismatch is refused (2: adds `ppidStart`). */
-export const WARM_PROTOCOL_VERSION = 2;
+/** Protocol version carried in every request; v3 requires consent before dispatching a context read. */
+export const WARM_PROTOCOL_VERSION = 3;
 
 /** Frame kind: bytes for the caller's stdout. */
 export const WARM_FRAME_STDOUT = 1;
@@ -30,6 +31,8 @@ export const WARM_FRAME_STDERR = 2;
 export const WARM_FRAME_EXIT = 3;
 /** Frame kind: refusal before output. Only a pre-dispatch refusal permits retrying a context read. */
 export const WARM_FRAME_REFUSE = 4;
+/** Empty dispatch offer. A context read requires a one-byte acknowledgment. */
+export const WARM_FRAME_DISPATCH = 5;
 
 /**
  * Whole verbs safe to retry before output. The shared isWarmCommand predicate

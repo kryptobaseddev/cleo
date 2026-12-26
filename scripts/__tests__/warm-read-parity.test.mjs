@@ -71,6 +71,12 @@ it.skipIf(!required && !native)(
         'session status',
         'docs fetch warm-fixture',
       ]);
+      // Give both briefings a real retrieval hit so the deferred log is observable.
+      const pattern = run(
+        ['memory', 'store', '--type', 'pattern', '--content', 'Warm context pattern'],
+        '0',
+      );
+      expect(pattern.status, pattern.stderr + pattern.stdout).toBe(0);
       // No daemon exists yet. The native front door must still produce the direct result.
       for (const [args, verify] of reads) {
         const direct = run(args, '0');
@@ -120,6 +126,10 @@ it.skipIf(!required && !native)(
         ],
       ]).toContainEqual(first);
       expect(repeated.flat()).toEqual([]);
+      const retrievals = readFileSync(join(env.CLEO_HOME, 'retrievals.jsonl'), 'utf8')
+        .trim()
+        .split('\n');
+      expect(retrievals).toEqual([env.CLEO_SESSION_ID, env.CLEO_SESSION_ID]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

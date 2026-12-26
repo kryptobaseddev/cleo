@@ -2666,7 +2666,7 @@ export async function resolveBoundSession(
 ): Promise<BoundSessionResolution | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
-    if (scope.passiveRead) options = { readOnly: true, skipRestart: true };
+    if (scope.deferUntilResponse) options = { readOnly: true, skipRestart: true };
     // T12501: resolution is a READ. With no project store there is no session
     // row to bind to, so the caller is unbound — and opening the store here
     // would CREATE `<root>/.cleo` (mkdir) just to find it empty, or fail with

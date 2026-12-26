@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Must equal WARM_PROTOCOL_VERSION in protocol.ts.
-const PROTOCOL_VERSION: u32 = 2;
+const PROTOCOL_VERSION: u32 = 3;
 /// Must equal WARM_COMMANDS in protocol.ts.
 const WARM_COMMANDS: [&str; 7] = [
     "show",
@@ -641,14 +641,13 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     );
 
     enum WarmEvent {
-        Sending,
         Frame((u8, Vec<u8>)),
         NotRunning,
         Unusable(String),
     }
 
-    // A full backlog can block connect(). Rendezvous before sending: a timeout
-    // racing connect drops the receiver, so the thread cannot send after fallback.
+    // The reader may acknowledge dispatch only once the waiting caller takes
+    // the offer. A timeout racing that handoff drops rx, preventing a second run.
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let connect_path = socket_path.clone();
     std::thread::Builder::new()
@@ -667,15 +666,16 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
                     return;
                 }
             };
-            if context && tx.send(WarmEvent::Sending).is_err() {
-                return;
-            }
             if stream.write_all(request.as_bytes()).is_err() {
                 return;
             }
             while let Some(frame) = read_frame(&mut stream) {
-                let done = frame.0 >= 3;
+                let offer = context && frame.0 == 5 && frame.1.is_empty();
+                let done = frame.0 >= 3 && !offer;
                 if tx.send(WarmEvent::Frame(frame)).is_err() || done {
+                    break;
+                }
+                if offer && stream.write_all(b"+").is_err() {
                     break;
                 }
             }
@@ -684,7 +684,6 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
     let mut started = false;
-    let mut sent = false;
     loop {
         let wait = if started {
             Duration::from_secs(30)
@@ -692,10 +691,6 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
             timeout
         };
         let (kind, payload) = match rx.recv_timeout(wait) {
-            Ok(WarmEvent::Sending) => {
-                sent = true;
-                continue;
-            }
             Ok(WarmEvent::Frame(frame)) => frame,
             Ok(WarmEvent::NotRunning) => {
                 *prime = can_prime;
@@ -706,9 +701,10 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
                 *prime = false;
                 return None;
             }
-            Err(_) => return lost(started || sent, &mut err),
+            Err(_) => return lost(started, &mut err),
         };
         match kind {
+            5 if context && !started && payload.is_empty() => started = true,
             1 | 2 => {
                 started = true;
                 let sink: &mut dyn Write = if kind == 1 { &mut out } else { &mut err };
@@ -722,7 +718,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
                 return std::str::from_utf8(&payload)
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .or_else(|| lost(started || sent, &mut err));
+                    .or_else(|| lost(started, &mut err));
             }
             4 if !started
                 && matches!(
@@ -738,7 +734,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
             {
                 return None;
             }
-            _ => return lost(started || sent, &mut err),
+            _ => return lost(started || context, &mut err),
         }
     }
 }
@@ -761,7 +757,7 @@ fn warm(_args: &[String], _started_ms: u128, _prime: &mut bool) -> Option<u8> {
     None
 }
 
-/// After sending a context read or relaying output, a broken stream cannot be replayed.
+/// After acknowledging dispatch or relaying output, a broken stream cannot be replayed.
 fn lost(started: bool, err: &mut dyn Write) -> Option<u8> {
     if !started {
         return None;
