@@ -19,6 +19,7 @@ import {
   compareScenarios,
   computeArtifactSha256,
   countCl100kTokens,
+  isolatedEnv,
   measuredTreeHash,
   percentile,
   prepareAgentMbx,
@@ -445,6 +446,20 @@ describe('AgentMBX sandbox isolation', () => {
     } finally {
       if (prior === undefined) delete process.env.AGENTMBX_FIXTURE_VERSION;
       else process.env.AGENTMBX_FIXTURE_VERSION = prior;
+    }
+  });
+
+  it('does not inherit the parent Claude config into an isolated fixture', () => {
+    const prior = process.env.CLAUDE_CONFIG_DIR;
+    try {
+      process.env.CLAUDE_CONFIG_DIR = '/live/claude/config';
+      const env = isolatedEnv('/fixture/home', '/fixture/mbx');
+      expect(env.CLAUDE_CONFIG_DIR).toBeUndefined();
+      expect(env.HOME).toBe('/fixture/home');
+      expect(env.MBX_HOME).toBe('/fixture/mbx');
+    } finally {
+      if (prior === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prior;
     }
   });
 

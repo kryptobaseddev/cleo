@@ -525,6 +525,21 @@ export type CloudReplicationReason =
   | 'device-unverified'
   | 'home-mismatch';
 
+/** Evidence for attempting a restore. A successful restore still needs a separate check. */
+export interface CloudRecoveryStatus {
+  readonly state:
+    | 'unknown'
+    | 'blocked'
+    | 'no-confirmed-sync'
+    | 'missing-checkpoint'
+    | 'local-changes'
+    | 'conflicts'
+    | 'head-mismatch'
+    | 'ready-to-verify';
+  readonly headSeq: number | null;
+  readonly lastSyncAt: string | null;
+}
+
 /** `CloudStatusSummary` (§4.4): the facts an agent checks. */
 export interface CloudStatusSummary {
   /** A device credential is stored for the origin. */
@@ -558,6 +573,8 @@ export interface CloudStatusSummary {
   };
   /** Local and remote prerequisites only. This cannot establish freshness or recoverability. */
   readonly replicationReady: Readonly<Record<CloudStatusSyncStream['scope'], boolean>>;
+  /** Per-store evidence. The global store cannot substitute for a project backup. */
+  readonly recovery: Readonly<Record<CloudStatusSyncStream['scope'], CloudRecoveryStatus>>;
   /** Every observed obstacle, or an empty list when the prerequisites are met. */
   readonly replicationReasons: Readonly<
     Record<CloudStatusSyncStream['scope'], readonly CloudReplicationReason[]>
@@ -632,8 +649,10 @@ export interface CloudStatusHolder {
 }
 
 export interface CloudStatusResult {
-  /** The remote verdict, downgraded by local facts the server cannot see. */
+  /** For a local project, attention also covers missing recovery evidence. */
   verdict: CloudStatusVerdict;
+  /** The connection verdict before checking the project's restore prerequisites. */
+  connectionVerdict: CloudStatusVerdict;
   /** The facts an agent checks. */
   summary: CloudStatusSummary;
   /** Local state. */

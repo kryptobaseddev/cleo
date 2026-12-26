@@ -19,6 +19,7 @@ import { currentWriteActorJson, runWithWriteActor, runWithWriteActorOp } from '.
 const ENGINE_WRAP = resolve(import.meta.dirname, '../../../tasks/engine-wrap.ts');
 const SESSION_SOURCES = [
   '../../../sessions/index.ts',
+  '../../../sessions/role-guard.ts',
   '../../../sessions/session-switch.ts',
   '../../../sessions/snapshot.ts',
   '../../../session/engine-ops.ts',

@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.29.0
+version: 3.30.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.29.0
+  version: 3.30.0
   tier: core
   install: harness
   covers:
@@ -455,6 +455,14 @@ does not authorize a merge. The merge train still stops on GitHub API errors.
 in PR number order. Detailed resume uses the same preview. It can read migration
 files from the exact local commit for a same-repository PR. Branch tips and
 unavailable files still come from GitHub.
+
+After a restart, check `duplicateSessions` on `cleo resume` or
+`cleo session board --lead`. Only the named holder should claim work, send
+mail, record a verdict or run `cleo merge train --execute`. A duplicate with
+its own ID can run `cleo session end` or `cleo session suspend <id>`. For a
+shared ID, use `holderBinding` and `duplicateBinding` to stop only the extra
+conversation. A holder without a live process binding yields after 24 hours
+without a heartbeat. Retry `cleo session resume <id>` to take the vacant role.
 
 `cleo merge train --execute` handles one PR at a time and checks the lock
 before each PR. It merges only the exact head that was reviewed (pinned with

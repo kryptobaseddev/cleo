@@ -71,6 +71,7 @@ import type {
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
+import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -859,12 +860,51 @@ function checkSummaries(ci: ResumeLeadChecks) {
 
 type LeadSnapshot = Awaited<ReturnType<typeof projectLeadSnapshot>>;
 
+type LeadHeads = NonNullable<
+  Awaited<ReturnType<typeof import('./resume-lead.js').readLeadPrHeads>>
+>;
+
+// Bind every page to the same checkout, repository and complete ordered listing.
+function headCursor(root: string, live: LeadHeads, offset: number) {
+  const stamp = hash('sha256', JSON.stringify([root, live.id, live.nodes, offset]), 'base64url');
+  return `heads.${offset}.${stamp}`;
+}
+
+const headRead = (root: string, live: LeadHeads, offset: number) =>
+  `cleo session board --lead --cursor ${headCursor(root, live, offset)}`;
+
+/** Recheck only the omitted revisions. Never replay a saved action or inspect the lead's seat. */
+export async function readLeadHeadPage(root: string, cursor: string) {
+  const match = /^heads\.(0|[1-9]\d{0,8})\.[A-Za-z0-9_-]{43}$/.exec(cursor);
+  if (!match) return null;
+  const offset = Number(match[1]);
+  const { readLeadPrHeads } = await import('./resume-lead.js');
+  const live = await readLeadPrHeads(root);
+  if (
+    !live ||
+    (offset > 0 && offset >= live.nodes.length) ||
+    cursor !== headCursor(root, live, offset)
+  )
+    return null;
+  const rows = live.nodes.slice(offset);
+  // All 100 ordinary GitHub revisions fit once. Even 64-digit revisions fit 64 per page.
+  const openPrHeads = Buffer.byteLength(JSON.stringify(rows)) <= 7900 ? rows : rows.slice(0, 64);
+  return {
+    authority: 'evidence-only' as const,
+    openPrHeads,
+    ...(openPrHeads.length < rows.length && {
+      next: headRead(root, live, offset + openPrHeads.length),
+    }),
+  };
+}
+
 /**
  * Passive lead board. Each projection adds or omits evidence to fit the byte limit.
  * Keep one shape so declaration emit need not enumerate every combination.
  */
 export interface ResumeLeadBoard
   extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck'> {
+  cloud?: string;
   mcp?: string;
   next?: LeadSnapshot['next'];
   withheldRead?: string;
@@ -880,6 +920,7 @@ export interface ResumeLeadBoard
   checkpointAge?: ResumeLeadCheckpointAge;
   ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
   omittedFields?: string[];
+  headsRead?: string;
 }
 
 /**
@@ -897,7 +938,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait } = await readLeadWithWait(
+  const { board, live, saved, wait, cloud } = await readLeadWithWait(
     projectRoot,
     mbx,
     prs,
@@ -928,7 +969,7 @@ export async function readResumeLead(
     };
     return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
   };
-  const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+  const withChecks = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     let result = await explain(page);
     const first = result.roots[0];
     const direction = result.ambiguousDirection;
@@ -947,6 +988,8 @@ export async function readResumeLead(
       result = fitLeadAddition(result, pageLimit, {
         ...result,
         prCheck: { ...result.prCheck, headsOmitted: undefined },
+        headsRead: undefined,
+        omittedFields: undefined,
         openPrHeads: live.nodes,
         ambiguousDirection: { ...direction, read: readNote(first.id, first.beforeNote) },
         roots: [{ ...first, note: undefined, withheld: true as const }, ...result.roots.slice(1)],
@@ -972,12 +1015,19 @@ export async function readResumeLead(
       const terse = {
         ...counted,
         guidance: undefined,
-        omittedFields: ['guidance', 'roots.title'],
+        omittedFields: [...(result.omittedFields ?? []), 'guidance', 'roots.title'],
         roots: result.roots.map((row) => ({ ...row, title: undefined })),
       };
       if (Buffer.byteLength(JSON.stringify(terse)) <= ceiling) return terse;
     }
     return result;
+  };
+  const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
+    const result = await withChecks(page);
+    const expanded = { ...result, cloud: cloud.text };
+    return Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
+      ? expanded
+      : result;
   };
   if (saved) {
     const { recovery, ...age } = saved;
@@ -1061,12 +1111,20 @@ async function readLeadWithWait(
   const wait = current.state === 'unknown' ? { ...unknownWait, ...current } : current;
   // Bind changes to the observed native question independently of the ticking
   // checkpoint age. Never create a cursor for a board that lacked one.
-  const recheckCursor =
+  let recheckCursor =
     'reason' in wait && wait.reason === 'unverified-start'
       ? null
       : board.recheckCursor && wait.state !== 'unknown'
         ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
         : board.recheckCursor;
+  // Resume and the board recheck the same evidence even when only one has room
+  // for the line. Never bind the reader's clock or a hint too large for either.
+  const { cloud } = read;
+  if (recheckCursor && Buffer.byteLength(cloud.text) + (cloud.ageReserve ?? 0) <= leadByteLimit()) {
+    recheckCursor =
+      'lead.' +
+      hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
+  }
   return { ...read, board: { ...board, recheckCursor }, saved, wait, observedWait: current };
 }
 
@@ -1138,6 +1196,47 @@ async function readLeadBoard(
     registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
     readGovernedRuns(projectRoot, registry),
   ]);
+  const attachHolds = (source: LeadSnapshot): ResumeLeadBoard => {
+    const board = withSessionHolds(source, holds);
+    if (!input.live || board.prCheck.state !== 'live' || !board.prCheck.headsOmitted) return board;
+    const omitted = {
+      omittedFields: ['openPrHeads'],
+      headsRead: headRead(projectRoot, input.live, 0),
+    };
+    const linked = { ...board, ...omitted };
+    const limit = leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    if (Buffer.byteLength(JSON.stringify(linked)) <= limit) return linked;
+    // Pay for the read with hints before changing any selected root or session hold.
+    const terse = { ...linked, localOrca: undefined, guidance: undefined };
+    if (Buffer.byteLength(JSON.stringify(terse)) <= limit) return terse;
+    const pinned = {
+      ...terse,
+      roots: board.roots.map((row) => ({ ...row, title: undefined })),
+      withheldRead: undefined,
+      // prCheck.headsOmitted already names the gap.
+      omittedFields: undefined,
+      leadTransfer: { ...board.leadTransfer, reason: 'No takeover.' },
+    };
+    if (Buffer.byteLength(JSON.stringify(pinned)) <= limit) return pinned;
+    // The job count replaces these pointers on a full board.
+    const bare = { ...pinned, next: undefined, mcp: undefined };
+    if (!jobs && Buffer.byteLength(JSON.stringify(bare)) <= limit) return bare;
+    return withSessionHolds(
+      {
+        ...source,
+        ...omitted,
+        openPrHeads: undefined,
+        prCheck: board.prCheck,
+        localOrca: undefined,
+        guidance: undefined,
+        withheldRead: undefined,
+        roots: source.roots.map((row) => ({ ...row, title: undefined })),
+      },
+      holds,
+    );
+  };
   const render = async (directives?: ResumeDirectives, lean = false): Promise<ResumeLeadBoard> => {
     // Fit the complete set of holds before spending any bytes on an optional
     // queue copy. Both projections use this same immutable observation.
@@ -1145,14 +1244,14 @@ async function readLeadBoard(
     const project = (queueReference: boolean) =>
       projectLeadSnapshot(input, compact, refresh, queueReference, evidence, directives, lean);
     const original = await project(false);
-    let board = withSessionHolds(original, holds);
+    let board = attachHolds(original);
     // A saved queue duplicates the declared source or records a listing without
     // dispositions. Spend space on that copy only after all holds and the cursor.
     // Reuse the same observations. Never replace a refusal with an unchecked read.
     if (!board.recheckCursor || !board.handoff.success) {
       const note = input.continuation && input.pages.get(input.continuation)?.note;
       if (note?.includes(',"savedPrQueue":')) {
-        const referenced = withSessionHolds(await project(true), holds);
+        const referenced = attachHolds(await project(true));
         const previousHolds = 'recentSessionHolds' in board ? board.recentSessionHolds : undefined;
         const previousCount = Array.isArray(previousHolds) ? previousHolds.length : 0;
         const nextHolds =
@@ -1182,14 +1281,11 @@ async function readLeadBoard(
           // A smaller first row can admit an earlier source that crowds out
           // a later STOP. Retry the session page with the original roots fixed.
           const [first, ...rest] = original.roots;
-          const fixed = withSessionHolds(
-            {
-              ...original,
-              recheckCursor: null,
-              roots: [{ ...first, note: undefined, queueRead: evidence.read }, ...rest],
-            },
-            holds,
-          );
+          const fixed = attachHolds({
+            ...original,
+            recheckCursor: null,
+            roots: [{ ...first, note: undefined, queueRead: evidence.read }, ...rest],
+          });
           if (
             'recentSessionHolds' in fixed &&
             Array.isArray(fixed.recentSessionHolds) &&
@@ -1328,6 +1424,7 @@ async function readLeadBoard(
     board: withChildReports(),
     reviewChildTasks: reports?.reviewChildTasks,
     anchors: input.a,
+    cloud: input.cloud,
     governed: governed?.summary,
     plain,
     pages: input.pages,
@@ -1392,7 +1489,7 @@ async function fitLeadDirectives(
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
-function withSessionHolds(board: LeadSnapshot, page: SessionHoldPage | null): ResumeLeadBoard {
+function withSessionHolds(board: ResumeLeadBoard, page: SessionHoldPage | null): ResumeLeadBoard {
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
   if (page) {
     const { holds, nextCursor, unscannedSessions } = page;
@@ -1591,15 +1688,20 @@ async function leadInputs(
     : { incumbent: { state: 'skipped' as const }, held: false, waitSeat: null };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
-  const live = prs
-    ? await readLeadPrHeads(
-        projectRoot,
-        target ? [target] : [],
-        'withChecks',
-        [...bindings.heads.keys()],
-        bindings.heads.size ? (found.savedAt ?? bindings.checkpoint?.at) : undefined,
-      )
-    : undefined;
+  const [live, cloud] = await Promise.all([
+    prs
+      ? readLeadPrHeads(
+          projectRoot,
+          target ? [target] : [],
+          'withChecks',
+          [...bindings.heads.keys()],
+          bindings.heads.size ? (found.savedAt ?? bindings.checkpoint?.at) : undefined,
+        )
+      : undefined,
+    import('../cloud/project-sync-receipt.js')
+      .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
+      .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
+  ]);
   const ambiguous =
     saved && saved.sourceTaskIds[0] === continuation
       ? ambiguousDirection(saved, note, handoffRead, seat.incumbent.state === 'live' && !seat.held)
@@ -1612,8 +1714,10 @@ async function leadInputs(
     pages,
     target,
     observation: seat.incumbent,
+    copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
     waitSeat,
     live,
+    cloud,
     ...checkpointEvidence(bindings, live),
     open: stateCounts(
       db
@@ -1728,6 +1832,7 @@ async function projectLeadSnapshot(
       ambiguousDirection: input.ambiguousDirection,
       historicalBlockers: input.historicalBlockers,
     }),
+    ...input.copies,
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
@@ -2677,6 +2782,10 @@ async function leadResumeView(
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const source: Parameters<typeof fitLeadView>[0] = {
     ...(notice && { notice }),
+    ...(board.duplicateSessions && {
+      duplicateSessions: board.duplicateSessions,
+      moreDuplicates: board.moreDuplicates,
+    }),
     ...(ambiguous
       ? { ambiguousDirection: ambiguous }
       : {
@@ -2710,6 +2819,7 @@ async function leadResumeView(
     ],
     blockers: saved.blockers,
     handoffRead,
+    ...(live && { headsRead: headRead(projectRoot, live, 0) }),
     checkpoint: {
       taskId: continuation,
       savedAt: splitNote(handoffNote, isoOf).at,
@@ -2864,6 +2974,14 @@ async function leadResumeView(
   });
 }
 
+function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
+  const { budget, ...body } = view;
+  const expanded = { ...body, cloud: hint.text };
+  const bytes = Buffer.byteLength(JSON.stringify(expanded));
+  if (bytes + 48 + (hint.ageReserve ?? 0) > budget.limitBytes) return view;
+  return { ...expanded, budget: { ...budget, bytes } };
+}
+
 /**
  * The lead's typed handoff, first and within a few KB (T15646). An ended session
  * adds only a STOP or HOLD it left, so none can displace the handoff.
@@ -2921,7 +3039,8 @@ export async function computeLeadContinuity(
   }
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
   const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
-  if (!view || (!read.governed && !read.reviewChildTasks)) return view;
+  if (!view) return view;
+  if (!read.governed && !read.reviewChildTasks) return withProjectSync(view, read.cloud);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
   let expanded = {
@@ -2961,10 +3080,13 @@ export async function computeLeadContinuity(
       cursor: null,
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
-  return {
-    ...expanded,
-    budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
-  };
+  return withProjectSync(
+    {
+      ...expanded,
+      budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
+    },
+    read.cloud,
+  );
 }
 
 /**
@@ -3370,6 +3492,7 @@ interface PageRow {
   notes_json: string | null;
   live: number;
   ended: boolean;
+  holderActive: boolean;
   verification_json: string | null;
 }
 
@@ -3397,6 +3520,7 @@ function toPageRow(row: SqlRow): PageRow {
     notes_json: textOrNull(row, 'notes_json'),
     live: num(row, 'live'),
     ended: num(row, 'ended') === 1,
+    holderActive: num(row, 'holder_active') === 1,
     verification_json: textOrNull(row, 'verification_json'),
   };
 }
@@ -3461,6 +3585,8 @@ function readPage(db: DatabaseSync, now: string, scope?: BoardPageScope) {
          CASE WHEN ${before}'${now}'${after} THEN 1 ELSE 0 END AS live,
          CASE WHEN b.state = 'paused' AND EXISTS (SELECT 1 FROM tasks_sessions s
            WHERE s.id = t.claimed_by_session AND s.status = 'ended') THEN 1 ELSE 0 END AS ended,
+         CASE WHEN b.state = 'paused' AND EXISTS (SELECT 1 FROM tasks_sessions s
+           WHERE s.id = t.claimed_by_session AND s.status = 'active') THEN 1 ELSE 0 END AS holder_active,
          CASE WHEN b.part = 'page' THEN t.verification_json END AS verification_json,
          CASE WHEN b.part = 'page' THEN t.notes_json END AS notes_json
        FROM picks b LEFT JOIN tasks_tasks t ON t.id = b.id
@@ -4297,6 +4423,10 @@ function checkClaim(id: string): string {
   return `cleo claim show ${id}`;
 }
 
+function renewClaim(id: string): string {
+  return `cleo claim ${id} --renew`;
+}
+
 /**
  * Project offline claims for passive readers. Check all holders before
  * truncating the list because the bulk command addresses all listed claims.
@@ -4332,8 +4462,11 @@ export function recoveryClaims(
 /** The same ownership gate applies to a paused row, the summary and the command list. */
 function respawnOf(row: PageRow, now: string, incomplete?: 'deadline' | 'failed'): ResumeRespawn {
   let reason: ResumeRespawn['reason'] = 'holder-unverified';
-  if (!incomplete && row.ended) {
-    reason = expired(row.lease_expires_at, now) ? 'lease-expired' : 'session-ended';
+  const leaseExpired = !incomplete && expired(row.lease_expires_at, now);
+  if (leaseExpired && (row.ended || row.holderActive)) {
+    reason = 'lease-expired';
+  } else if (!incomplete && row.ended) {
+    reason = 'session-ended';
   }
   return {
     taskId: row.id,
@@ -4343,6 +4476,7 @@ function respawnOf(row: PageRow, now: string, incomplete?: 'deadline' | 'failed'
     ...(canRestart(row, now, incomplete)
       ? { spawn: spawnCommand(row.id) }
       : { spawn: null, checkClaim: checkClaim(row.id) }),
+    ...(reason === 'lease-expired' && row.holderActive ? { renewClaim: renewClaim(row.id) } : {}),
   };
 }
 
@@ -4887,6 +5021,7 @@ async function readResumeBoardSnapshot(
       spawn: row.state === 'ready' ? spawnCommand(row.id) : (paused?.spawn ?? null),
       ...(paused && { pauseReason: paused.reason }),
       ...(paused?.checkClaim && { checkClaim: paused.checkClaim }),
+      ...(paused?.renewClaim && { renewClaim: paused.renewClaim }),
     };
   });
 
@@ -4937,6 +5072,7 @@ async function readResumeBoardSnapshot(
 
   const board: ResumeBoard = {
     generatedAt: new Date().toISOString(),
+    ...(await (await import('./role-guard.js')).duplicateSessions(projectRoot)),
     // Before the long sections: budget truncation drops keys from the end, so the
     // pointers to each full view outlive the rows they stand for.
     sections,

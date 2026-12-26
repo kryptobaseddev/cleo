@@ -6,8 +6,9 @@
  * @task T14919
  */
 
-import { execFileSync } from 'node:child_process';
+import { ChildProcess, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -73,6 +74,7 @@ import {
   fitResumeBoard,
   RESUME_SECTION_LIMIT,
   RESUME_TOKEN_CEILING,
+  readLeadHeadPage,
   readMergeQueue,
   readResumeEpicPage,
   readResumeJobs,
@@ -323,9 +325,34 @@ describe('T15342: verify ownership before offering a restart', () => {
       'ses_gone',
     );
   });
-  it('uses the same safe advice on read-only and reconciling reads when the session is active but the lease expired', async () => {
+  it('reports a lapsed lease and exact renewal on read-only and reconciling reads while the session is active', async () => {
     const db = getNativeTasksDb(root)!;
     db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_live' WHERE id='T9002'").run();
+    const headSha = 'c'.repeat(40);
+    await linkTaskPr(
+      root,
+      { taskId: 'T9002', prNumber: 902 },
+      { readPr: async () => ({ headSha, state: 'OPEN', ciState: 'success' }) },
+      { CLEO_AGENT_ID: 'fixture' },
+    );
+    const accessor = await getTaskAccessor(root);
+    await accessor.appendLog({
+      action: 'review.verdict',
+      taskId: 'T9002',
+      actor: 'fixture-reviewer',
+      timestamp: AT,
+      details: {
+        id: 'fixture-lapsed-claim-verdict',
+        taskId: 'T9002',
+        ac: 'AC1',
+        prNumber: 902,
+        headSha,
+        verdict: 'met',
+        reason: 'Fixture approval',
+        reviewer: { sessionId: 'ses_fixture_review', agentId: 'fixture-reviewer' },
+        createdAt: AT,
+      },
+    });
     for (const reconcile of [false, true]) {
       const board = await computeResumeBoard(root, {
         ...options,
@@ -334,13 +361,18 @@ describe('T15342: verify ownership before offering a restart', () => {
       });
       expect(board.summary.claimChecks?.commands).toContain('cleo claim show T9002');
       expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
-        pauseReason: 'holder-unverified',
+        stateClass: 'paused',
+        pauseReason: 'lease-expired',
         spawn: null,
+        checkClaim: 'cleo claim show T9002',
+        renewClaim: 'cleo claim T9002 --renew',
+        linkedPrs: [{ prNumber: 902, state: 'OPEN', verdicts: [{ verdict: 'met', stale: false }] }],
       });
       expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
       expect(board.respawn[0]).toMatchObject({
-        reason: 'holder-unverified',
+        reason: 'lease-expired',
         checkClaim: 'cleo claim show T9002',
+        renewClaim: 'cleo claim T9002 --renew',
         spawn: null,
       });
     }
@@ -349,6 +381,26 @@ describe('T15342: verify ownership before offering a restart', () => {
     const briefing = await computeBriefing(root, {});
     expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
     expect(briefing.unownedClaims?.items.find((item) => item.taskId === 'T9002')?.spawn).toBeNull();
+
+    const before = await accessor.loadSingleTask('T9002');
+    const renewed = await accessor.claimTask('T9002', {
+      sessionId: 'ses_live',
+      agentId: 'agent-gone',
+      mode: 'renew',
+    });
+    expect(renewed).toMatchObject({
+      sessionId: 'ses_live',
+      agentId: 'agent-gone',
+      claimedAt: before?.claim?.claimedAt,
+    });
+    expect(Date.parse(renewed?.leaseExpiresAt ?? '')).toBeGreaterThan(Date.now());
+    const resumed = await computeResumeBoard(root, options);
+    expect(resumed.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
+      stateClass: 'active',
+      claim: { sessionId: 'ses_live', agentId: 'agent-gone', live: true },
+      spawn: null,
+    });
+    expect(resumed.tasks.items.find((t) => t.id === 'T9002')).not.toHaveProperty('renewClaim');
   });
   it.each([
     PAST,
@@ -1380,6 +1432,111 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15666 shows that an unlinked project has no confirmed off-machine recovery', async () => {
+      expect(await read()).toMatchObject({
+        cloud: expect.stringMatching(/not linked.*off-machine/i),
+      });
+    });
+
+    it('T15666 binds the transfer receipt, never its age or an unrenderable hint', async () => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const spy = vi.spyOn(local, 'projectSyncHint');
+      try {
+        const key = 'disabled:2026-12-25T01:00:00.000Z';
+        spy.mockResolvedValue({ text: 'Sync disabled. Last transfer 1m ago.', key });
+        const first = await read();
+        expect(first.recheckCursor).toBeTruthy();
+        spy.mockResolvedValue({ text: 'Sync disabled. Last transfer 2m ago.', key });
+        expect((await read()).recheckCursor).toBe(first.recheckCursor);
+        spy.mockResolvedValue({
+          text: 'Sync disabled. Last transfer 1m ago.',
+          key: key + 'changed',
+        });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        spy.mockResolvedValue({ text: 'x'.repeat(9000), key });
+        const hidden = await read();
+        expect(hidden).not.toHaveProperty('cloud');
+        spy.mockResolvedValue({ text: 'y'.repeat(9000), key: key + 'changed' });
+        expect((await read()).recheckCursor).toBe(hidden.recheckCursor);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.each([
+      [3976, 4096], // 9m fits exactly, 10m would otherwise evict the line.
+      [4070, 4096],
+      [8200, 8288],
+    ])('T15666 keeps the original budget and cursor on a %i-byte view', async (target, limitBytes) => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const fitting = await import('../resume-lead-view.js');
+      const stamp = 'Sync disabled:2026-12-25T01:00:00.000Z';
+      const hint = vi.spyOn(local, 'projectSyncHint').mockResolvedValue({
+        text: 'Sync disabled. Last transfer 9m ago. Check cleo cloud status.',
+        key: stamp,
+        ageReserve: 11,
+      });
+      const fit = vi.spyOn(fitting, 'fitLeadView');
+      try {
+        const baseline = (await computeLeadContinuity(root, { mbx: false, prs: false }))!;
+        const { budget: _, cloud: _cloud, ...base } = baseline;
+        expect(base.cursor).toBeTruthy();
+        const body = { ...base, statusReason: '' };
+        body.statusReason = 'x'.repeat(target - Buffer.byteLength(JSON.stringify(body)));
+        const tight = { ...body, budget: { bytes: target, limitBytes } };
+        fit.mockReturnValue(tight);
+        const result = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(result?.cursor).toBe(tight.cursor);
+        const board = await read();
+        expect(board.cloud).toContain('Sync disabled');
+        expect(board.recheckCursor).toBe(result?.cursor);
+        expect(result?.budget).toEqual(tight.budget);
+        expect(result).not.toHaveProperty('cloud');
+        if (target === 3976) {
+          hint.mockResolvedValue({
+            text: 'Sync disabled. Last transfer 10m ago. Check cleo cloud status.',
+            key: stamp,
+            ageReserve: 10,
+          });
+          expect(await computeLeadContinuity(root, { mbx: false, prs: false })).toEqual(result);
+        }
+      } finally {
+        fit.mockRestore();
+        hint.mockRestore();
+      }
+    });
+
+    it('T15666 surfaces project sync locally without dropping holds or exceeding either budget', async () => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const line = 'Sync disabled. Last transfer unknown. Check cleo cloud status.';
+      const spy = vi.spyOn(local, 'projectSyncHint').mockResolvedValue({ text: line });
+      try {
+        const first = await read();
+        expect(first).toMatchObject({ cloud: line });
+        const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(view?.cloud).toBe(line);
+        expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(
+          view!.budget.limitBytes,
+        );
+        spy.mockRejectedValueOnce(new Error('unreadable local settings'));
+        expect(await read()).toMatchObject({
+          cloud: 'Project sync unknown. Check cleo cloud status.',
+        });
+        spy.mockResolvedValue({ text: 'Replica mismatch.' });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        note('T9003', 'STOP keep current lead');
+        spy.mockResolvedValue({ text: line.repeat(200) });
+        const full = await read();
+        expect(JSON.stringify(full)).toContain('STOP keep current lead');
+        expect(full).not.toHaveProperty('cloud');
+        expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('T15706 gives an explicit read without a checkpoint or space for a wait', async () => {
       const unknown = { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' };
       const before = await read();
@@ -1597,6 +1754,7 @@ describe('project anchors beyond recent sessions', () => {
         next: _next,
         mcp: _mcp,
         localOrca: _hint,
+        cloud: _cloud,
         ...board
       }: Awaited<ReturnType<typeof read>> & { localOrca?: object; ownerWait?: object }) => ({
         ...board,
@@ -1677,6 +1835,7 @@ describe('project anchors beyond recent sessions', () => {
               roots,
               recentSessionHolds: [row],
               localOrca: undefined,
+              cloud: undefined,
               guidance: undefined,
             }),
         );
@@ -1685,6 +1844,7 @@ describe('project anchors beyond recent sessions', () => {
           handoffJson: JSON.stringify({ note: row.note }),
         });
         const before = await read();
+        expect(before).not.toHaveProperty('cloud');
         expect(bytes(before)).toBe(8192);
         await addJobs();
         const board = await read();
@@ -2001,6 +2161,7 @@ describe('project anchors beyond recent sessions', () => {
         ...before,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         ...(omitGuidance && { guidance: undefined }),
       };
       row.note += 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(minimal)));
@@ -2206,6 +2367,7 @@ describe('project anchors beyond recent sessions', () => {
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         guidance: undefined,
       };
       expect(before.withheldRead).toBeTruthy();
@@ -2233,6 +2395,7 @@ describe('project anchors beyond recent sessions', () => {
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         guidance: undefined,
         withheldRead: undefined,
       };
@@ -3573,6 +3736,10 @@ describe('project anchors beyond recent sessions', () => {
                 for (const compact of [false, true]) {
                   const board = await readResumeLead(root, false, true, compact);
                   check(board, boardMin[older / 5]!, true);
+                  if (board.prCheck.state === 'live' && board.prCheck.headsOmitted)
+                    expect(board.headsRead).toMatch(
+                      /^cleo session board --lead --cursor heads\.0\./,
+                    );
                   expect(board.roots.map((row) => row.id)).toEqual(['T9001', 'T9002', 'T9003']);
                   if ((moved || !compact) && older / 5 < threeNotes)
                     expect(board.roots.every((row) => row.note)).toBe(true);
@@ -3580,6 +3747,9 @@ describe('project anchors beyond recent sessions', () => {
                 const view = await computeLeadContinuity(root, { mbx: false, prs: true });
                 const minimum = resumeMin[older / 5]!;
                 check(view, minimum, previewAt.includes(older));
+                const revisions = view?.omitted?.find((row) => row.section === 'prHeads');
+                if (revisions && revisions.read !== view?.more.lead)
+                  expect(revisions.read).toMatch(/^cleo session board --lead --cursor heads\.0\./);
                 if (
                   'sessionId' in wait &&
                   (wait.state === 'unknown' || view?.checkpoint.ownerWait?.state !== 'pending')
@@ -4975,6 +5145,8 @@ describe('project anchors beyond recent sessions', () => {
           recheckCursor: cold.recheckCursor,
         });
         expect(changed).not.toHaveProperty('openPrHeads');
+        expect(changed.omittedFields).toContain('openPrHeads');
+        expect(changed.headsRead).toMatch(/^cleo session board --lead --cursor heads\./);
         expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         nodes[39]!.headRefOid = 'c'.repeat(40);
         const drift = await refresh();
@@ -5042,7 +5214,7 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
-    it('T15477 T15776 binds all 100 heads when there is no room for the list', async () => {
+    it('T15865 T15477 T15776 binds and recovers all 100 heads when there is no room for the list', async () => {
       const train = await import('../../tasks/merge-train.js');
       const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, headRefOid: head }));
       note('T9001', 'x'.repeat(3500));
@@ -5069,6 +5241,31 @@ describe('project anchors beyond recent sessions', () => {
         expect(first).not.toHaveProperty('openPrHeads');
         expect(first.roots[0]?.note).toHaveLength(3500);
         expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(8192);
+        expect(first.omittedFields).toContain('openPrHeads');
+        const cursor = (read?: string) => {
+          expect(read).toMatch(/^cleo session board --lead --cursor heads\./);
+          return read!.split(' ').at(-1)!;
+        };
+        const one = await readLeadHeadPage(root, cursor(first.headsRead));
+        expect(one?.openPrHeads).toEqual(nodes);
+        expect(one?.next).toBeUndefined();
+        expect(gh.mock.calls.at(-1)?.[0].join(' ')).not.toMatch(/statusCheckRollup|body/);
+        const wide = nodes.map((row) => ({ ...row, headRefOid: 'a'.repeat(64) }));
+        nodes.splice(0, nodes.length, ...wide);
+        expect(await readLeadHeadPage(root, cursor(first.headsRead))).toBeNull();
+        const large = await readResumeLead(root, false, true);
+        const page = await readLeadHeadPage(root, cursor(large.headsRead));
+        const next = cursor(page?.next);
+        const last = await readLeadHeadPage(root, next);
+        expect(last?.next).toBeUndefined();
+        expect([...(page?.openPrHeads ?? []), ...(last?.openPrHeads ?? [])]).toEqual(nodes);
+        for (const part of [large, page, last]) {
+          expect(Buffer.byteLength(JSON.stringify(part))).toBeLessThanOrEqual(8192);
+          expect(part?.authority).toBe('evidence-only');
+          expect(part).not.toHaveProperty('savedNextAction');
+        }
+        nodes[0]!.headRefOid = 'b'.repeat(64);
+        expect(await readLeadHeadPage(root, next)).toBeNull();
         nodes[99]!.headRefOid = 'c'.repeat(40);
         expect((await readResumeLead(root, false, true)).recheckCursor).not.toBe(
           first.recheckCursor,
@@ -5939,6 +6136,7 @@ describe('project anchors beyond recent sessions', () => {
         ...board,
         ownerWait: undefined, // Force overflow even after dropping the extra lookup.
         localOrca: undefined,
+        cloud: undefined,
         roots: board.roots.map((item) => ({ ...item, title: undefined })),
       };
       const longer =
@@ -6159,7 +6357,7 @@ describe('project anchors beyond recent sessions', () => {
     expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
     // Measure from the incumbent and evidence alone. The optional worker
     // lookup would otherwise absorb the padding before the repeated name.
-    const required = { ...named, localOrca: undefined };
+    const required = { ...named, localOrca: undefined, cloud: undefined };
     const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(required)) + 80);
     getNativeTasksDb(root)!
       .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
@@ -7657,27 +7855,38 @@ it('bounds a stalled queue without suppressing the other intent sources', async 
 
 it.skipIf(process.platform === 'win32')(
   'starts active-task mail while worktree listing and real gh are stalled, even with ready rows in the first ten',
-  async () => {
+  async ({ onTestFinished }) => {
     const bounded = await import('../../git/bounded-git.js');
     const paths = await import('@cleocode/paths');
     const platform = paths.getCleoPlatformPaths();
     vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
-    const ghMarker = join(root, 'gh-started');
-    await writeFile(
-      join(root, 'gh'),
-      `#!/bin/sh
-printf 'started' > ${JSON.stringify(ghMarker)}
-sleep 5
-`,
-      { mode: 0o755 },
-    );
+    await writeFile(join(root, 'gh'), '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
     vi.stubEnv('PATH', root + ':' + process.env.PATH);
     vi.stubEnv('CLEO_GH_TIMEOUT_MS', '250');
 
+    // A successful spawn can time out before the shell runs its first instruction.
+    const launches = channel('child_process');
+    const children: ChildProcess[] = [];
+    const observe = (event: unknown) => {
+      if (
+        event &&
+        typeof event === 'object' &&
+        'process' in event &&
+        event.process instanceof ChildProcess
+      )
+        children.push(event.process);
+    };
+    launches.subscribe(observe);
+    onTestFinished(() => {
+      launches.unsubscribe(observe);
+    });
+
+    const worktreeStarted = Promise.withResolvers<void>();
     const worktreeGate = Promise.withResolvers<void>();
     const mailboxStarted = Promise.withResolvers<void>();
     const mbxIds: string[] = [];
     vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+      if (verb === 'worktree') worktreeStarted.resolve();
       if (verb === 'worktree' || verb === 'for-each-ref') await worktreeGate.promise;
       return {
         code: 128,
@@ -7699,11 +7908,15 @@ sleep 5
     });
     // Ready tasks without a wait (T9005, T20000...) appear in the first ten rows,
     // yet active-task mail must start before worktree listing settles.
-    await mailboxStarted.promise;
+    await Promise.all([worktreeStarted.promise, mailboxStarted.promise]);
     expect(mbxIds).toContain('T9001');
     worktreeGate.resolve();
     const { board } = await pending;
-    expect(await readFile(ghMarker, 'utf8')).toBe('started');
+    const gh = children.find(
+      (child) => child.spawnfile === 'gh' && child.spawnargs.slice(1, 3).join(' ') === 'pr list',
+    );
+    expect(gh?.pid, board.warnings.join('\n')).toBeGreaterThan(0);
+    expect(gh?.killed).toBe(true);
     expect(board.tasks?.items.find((t) => t.id === 'T9001')?.intent?.latest?.text).toBe(
       'mail for T9001',
     );
