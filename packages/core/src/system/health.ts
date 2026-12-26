@@ -1725,6 +1725,39 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
     });
   }
 
+  // 6b. Crash-interrupted VACUUM INTO temp backups (.db.tmp-<pid> + sidecars, T15879).
+  // Only load sqlite-backup when a backup directory exists so fresh sandboxes stay lean (gate 39).
+  const projectSqliteBackupDir = join(projectRoot, '.cleo', 'backups', 'sqlite');
+  const globalSqliteBackupDir = join(getCleoHome(), 'backups', 'sqlite');
+  const tempBackupDirs = [projectSqliteBackupDir, globalSqliteBackupDir].filter((d) =>
+    existsSync(d),
+  );
+  if (tempBackupDirs.length > 0) {
+    const { findDeadTempSnapshots } = await import('../store/sqlite-backup.js');
+    const deadTemps = tempBackupDirs.flatMap((d) => findDeadTempSnapshots(d));
+    if (deadTemps.length > 0) {
+      const totalBytes = deadTemps.reduce((sum, f) => sum + f.bytes, 0);
+      const sizeLabel =
+        totalBytes >= 1024 * 1024 * 1024
+          ? `${(totalBytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`
+          : totalBytes >= 1024 * 1024
+            ? `${(totalBytes / (1024 * 1024)).toFixed(1)} MiB`
+            : `${totalBytes} bytes`;
+      const names = deadTemps.map((f) => f.name).join(', ');
+      checks.push({
+        check: 'interrupted_temp_backups',
+        status: 'warning',
+        message: `${deadTemps.length} interrupted VACUUM INTO temp backup file(s) from dead pid(s) occupying ${sizeLabel} (${totalBytes} bytes): ${names}`,
+        details: {
+          count: deadTemps.length,
+          totalBytes,
+          files: deadTemps.map((f) => ({ name: f.name, path: f.path, pid: f.pid, bytes: f.bytes })),
+        },
+        fix: 'cleo doctor --fix',
+      });
+    }
+  }
+
   // 6. Environment - Node.js version validation
   checks.push(mapCheckResult(checkNodeVersion()));
 
@@ -1937,6 +1970,29 @@ export async function runDoctorFixes(projectRoot: string): Promise<FixResult[]> 
         check: 'global_schemas',
         action: r.installed + r.updated > 0 ? 'fixed' : 'skipped',
         message: msg,
+      };
+    },
+    interrupted_temp_backups: async () => {
+      const { sweepDeadTempSnapshots } = await import('../store/sqlite-backup.js');
+      const dirs = [
+        join(projectRoot, '.cleo', 'backups', 'sqlite'),
+        join(getCleoHome(), 'backups', 'sqlite'),
+      ];
+      let count = 0;
+      let totalBytes = 0;
+      for (const dir of dirs) {
+        if (!existsSync(dir)) continue;
+        const swept = sweepDeadTempSnapshots(dir);
+        count += swept.swept.length;
+        totalBytes += swept.totalBytes;
+      }
+      return {
+        check: 'interrupted_temp_backups',
+        action: count > 0 ? 'fixed' : 'skipped',
+        message:
+          count > 0
+            ? `Swept ${count} interrupted VACUUM INTO temp backup file(s) (${totalBytes} bytes)`
+            : 'No interrupted VACUUM INTO temp backup files found',
       };
     },
     injection_health: () => fixInjectionHealth(projectRoot),

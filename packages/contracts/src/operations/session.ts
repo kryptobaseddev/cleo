@@ -684,6 +684,17 @@ export type SessionEndStaleExclusion =
   | 'orca-custody'
   | 'live-harness'
   | 'liveness-unknown';
+/** Batch backup outcome for `cleo session end --stale --apply` (T15879). */
+export interface SessionEndStaleBackup {
+  /** `written` when a snapshot committed, `skipped` when covered/absent/debounced, `failed` on error. */
+  status: 'written' | 'skipped' | 'failed';
+  /** Absolute path of the written snapshot file, when `status === 'written'`. */
+  path?: string;
+  /** Size in bytes of the written snapshot file, when `status === 'written'`. */
+  bytes?: number;
+  /** Human-readable explanation when `status !== 'written'`. */
+  reason?: string;
+}
 /** Result of `session.end` in bulk-end mode (`stale`, T14708). */
 export interface SessionEndStaleResult {
   /** The idle age the sessions were selected by. */
@@ -698,6 +709,8 @@ export interface SessionEndStaleResult {
   locksReleased: string[];
   /** True when one backup snapshot was requested for the whole batch. */
   backupRequested: boolean;
+  /** Outcome of the batch backup (path and byte size, or why skipped/failed; T15879). */
+  backup?: SessionEndStaleBackup;
   /** True when nothing was written. */
   dryRun: boolean;
   /**

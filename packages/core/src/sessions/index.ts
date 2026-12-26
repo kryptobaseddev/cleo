@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import type {
   Session,
   SessionEndParams,
+  SessionEndStaleBackup,
   SessionEndStaleExclusion,
   SessionEndStaleResult,
   SessionGcParams,
@@ -940,11 +941,68 @@ export async function endStaleSessions(
     }
     result.locksReleased.push(...releaseSessionWorktreeLocks(projectRoot, s.id, { keepUnsaved }));
   }
-  const requestBackup =
-    opts.requestBackup ?? (await import('./session-end-snapshot.js')).requestSessionEndSnapshot;
-  await requestBackup(projectRoot);
+  if (opts.requestBackup) {
+    const raw = await opts.requestBackup(projectRoot);
+    result.backupRequested = true;
+    result.backup = normalizeStaleBackupOutcome(raw);
+    return result;
+  }
+  const [{ snapshotAfterSessionEnd }, { describeSnapshotMiss }] = await Promise.all([
+    import('./session-end-snapshot.js'),
+    import('../store/snapshot-gate.js'),
+  ]);
+  const gate = await snapshotAfterSessionEnd(projectRoot, { alwaysSnapshot: true });
   result.backupRequested = true;
+  result.backup = gateResultToStaleBackup(gate, describeSnapshotMiss);
   return result;
+}
+
+/** Translate a {@link SnapshotGateResult} into a {@link SessionEndStaleBackup} (T15879). */
+function gateResultToStaleBackup(
+  gate: import('../store/snapshot-gate.js').SnapshotGateResult | null,
+  describeMiss: (r: import('../store/snapshot-gate.js').SnapshotGateResult | null) => string | null,
+): SessionEndStaleBackup {
+  const primary = gate?.files?.[0];
+  if (primary) {
+    return { status: 'written', path: primary.path, bytes: primary.bytes };
+  }
+  const miss = describeMiss(gate);
+  if (gate === null || gate.failed.length > 0 || gate.skipped === 'lock-timeout') {
+    return { status: 'failed', reason: miss ?? 'batch backup failed before writing a snapshot' };
+  }
+  return {
+    status: 'skipped',
+    reason:
+      miss ??
+      (gate.skipped
+        ? `batch backup skipped (${gate.skipped})`
+        : 'no project database snapshot was written'),
+  };
+}
+
+/** Coerce an injected `requestBackup` return value into a {@link SessionEndStaleBackup} (T15879). */
+function normalizeStaleBackupOutcome(raw: unknown): SessionEndStaleBackup {
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (obj.status === 'written' || obj.status === 'skipped' || obj.status === 'failed') {
+      return {
+        status: obj.status,
+        ...(typeof obj.path === 'string' ? { path: obj.path } : {}),
+        ...(typeof obj.bytes === 'number' ? { bytes: obj.bytes } : {}),
+        ...(typeof obj.reason === 'string' ? { reason: obj.reason } : {}),
+      };
+    }
+    if (Array.isArray(obj.files) && obj.files.length > 0) {
+      const first = obj.files[0] as Record<string, unknown> | undefined;
+      if (first && typeof first.path === 'string' && typeof first.bytes === 'number') {
+        return { status: 'written', path: first.path, bytes: first.bytes };
+      }
+    }
+    if (typeof obj.skipped === 'string') {
+      return { status: 'skipped', reason: `batch backup skipped (${obj.skipped})` };
+    }
+  }
+  return { status: 'skipped', reason: 'backup handler returned no snapshot path' };
 }
 
 export type {

@@ -120,6 +120,14 @@ export type SnapshotGateSkipReason =
   | 'state-unavailable'
   | 'lock-timeout';
 
+/** One snapshot file committed during {@link runGatedSnapshot} (T15879). */
+export interface SnapshotFileInfo {
+  /** Absolute path to the committed snapshot file. */
+  readonly path: string;
+  /** Size in bytes of the committed snapshot file. */
+  readonly bytes: number;
+}
+
 /** Outcome of {@link runGatedSnapshot}. */
 export interface SnapshotGateResult {
   /** Prefixes that have a snapshot file from this call (written or hard-linked). */
@@ -137,6 +145,8 @@ export interface SnapshotGateResult {
   readonly skipped: SnapshotGateSkipReason | null;
   /** Human-readable cause when `skipped` is `lock-timeout`. */
   readonly error?: string;
+  /** Committed snapshot files and sizes written by this run (T15879). */
+  readonly files?: readonly SnapshotFileInfo[];
 }
 
 /** Options for {@link runGatedSnapshot}. */

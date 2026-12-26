@@ -2035,6 +2035,7 @@ export type {
   SessionEndParams,
   SessionEndRearmJob,
   SessionEndResult,
+  SessionEndStaleBackup,
   SessionEndStaleExclusion,
   SessionEndStaleResult,
   SessionEndStep,

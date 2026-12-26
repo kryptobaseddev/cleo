@@ -25,6 +25,7 @@
  * @task T14708
  */
 
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -405,5 +406,46 @@ describe('cleo session end --stale (T14708)', () => {
     );
     expect(result.ended).toEqual([]);
     expect(result.backupRequested).toBe(false);
+    expect(result.backup).toBeUndefined();
+  });
+
+  it('T15879: --apply returns the real batch backup path and byte size in the envelope', async () => {
+    const result = await endStaleSessions(
+      env.tempDir,
+      { stale: '7d', staleAgeMs: 7 * DAY_MS, apply: true },
+      { callerSessionId: CALLER, now, isAlive: (pid: number) => pid === LIVE_PID },
+    );
+    expect(result.ended.sort()).toEqual([STALE_A, STALE_B].sort());
+    expect(result.backupRequested).toBe(true);
+    expect(result.backup).toEqual({
+      status: 'written',
+      path: expect.stringContaining(join('.cleo', 'backups', 'sqlite', 'tasks-')),
+      bytes: expect.any(Number),
+    });
+    const backupPath = result.backup?.path;
+    expect(backupPath).toBeTruthy();
+    if (backupPath) {
+      expect(existsSync(backupPath)).toBe(true);
+      expect(result.backup?.bytes).toBe(statSync(backupPath).size);
+      expect(result.backup?.bytes).toBeGreaterThan(0);
+    }
+  });
+
+  it('T15879: --apply returns a clear skipped reason when no snapshot file is written', async () => {
+    const result = await endStaleSessions(
+      env.tempDir,
+      { stale: '7d', staleAgeMs: 7 * DAY_MS, apply: true },
+      {
+        callerSessionId: CALLER,
+        now,
+        isAlive: (pid: number) => pid === LIVE_PID,
+        requestBackup: async () => ({ skipped: 'covered' }),
+      },
+    );
+    expect(result.backupRequested).toBe(true);
+    expect(result.backup).toEqual({
+      status: 'skipped',
+      reason: expect.stringContaining('covered'),
+    });
   });
 });

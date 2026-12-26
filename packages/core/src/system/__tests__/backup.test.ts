@@ -984,3 +984,82 @@ describe('system/backup — one store under a CLEO_DIR pin (T14153)', () => {
     expect(listSystemBackups(otherRoot).filter((b) => b.outcome === 'failed')).toHaveLength(1);
   });
 });
+
+// T15879: crash-interrupted VACUUM INTO `.db.tmp-<pid>` + journal files from a dead PID
+// must be surfaced with their size by `cleo backup list` and `cleo doctor`, and swept by
+// `cleo doctor --fix` without touching a live writer's temp file.
+describe('system/backup & doctor — interrupted VACUUM INTO temp snapshots (T15879)', () => {
+  let testDir: string;
+  let prevCleoDir: string | undefined;
+  let prevCleoHome: string | undefined;
+
+  beforeEach(async () => {
+    vi.resetModules();
+    testDir = await mkdtemp(join(tmpdir(), 'cleo-t15879-tmp-backup-'));
+    prevCleoDir = process.env['CLEO_DIR'];
+    prevCleoHome = process.env['CLEO_HOME'];
+    process.env['CLEO_DIR'] = join(testDir, '.cleo');
+    process.env['CLEO_HOME'] = join(testDir, 'home');
+    mkdirSync(join(testDir, '.cleo', 'backups', 'sqlite'), { recursive: true });
+    mkdirSync(join(testDir, 'home'), { recursive: true });
+  });
+
+  afterEach(async () => {
+    if (prevCleoDir === undefined) delete process.env['CLEO_DIR'];
+    else process.env['CLEO_DIR'] = prevCleoDir;
+    if (prevCleoHome === undefined) delete process.env['CLEO_HOME'];
+    else process.env['CLEO_HOME'] = prevCleoHome;
+    await rm(testDir, { recursive: true, force: true });
+  });
+
+  it('reports dead-pid .db.tmp-<pid> and -journal with size in backup list and doctor, and sweeps them on doctor --fix', async () => {
+    const backupDir = join(testDir, '.cleo', 'backups', 'sqlite');
+    const deadPid = 9_999_991;
+    const deadDb = join(backupDir, `tasks-20261225-213709.db.tmp-${deadPid}`);
+    const deadJournal = join(backupDir, `tasks-20261225-213709.db.tmp-${deadPid}-journal`);
+    const liveDb = join(backupDir, `tasks-20261226-010000.db.tmp-${process.pid}`);
+    writeFileSync(deadDb, Buffer.alloc(4096, 0x41));
+    writeFileSync(deadJournal, Buffer.alloc(1024, 0x42));
+    writeFileSync(liveDb, Buffer.alloc(2048, 0x43));
+
+    const { INTERRUPTED_TEMP_BACKUP_TYPE, listSystemBackups } = await import('../backup.js');
+    const entries = listSystemBackups(testDir);
+    const interrupted = entries.find((e) => e.type === INTERRUPTED_TEMP_BACKUP_TYPE);
+    expect(interrupted).toMatchObject({
+      backupId: `${INTERRUPTED_TEMP_BACKUP_TYPE}-pid-${deadPid}`,
+      type: INTERRUPTED_TEMP_BACKUP_TYPE,
+      outcome: 'failed',
+      scope: 'project',
+      bytes: 5120,
+      files: [
+        `tasks-20261225-213709.db.tmp-${deadPid}`,
+        `tasks-20261225-213709.db.tmp-${deadPid}-journal`,
+      ],
+    });
+    expect(interrupted?.error).toContain(String(deadPid));
+    expect(interrupted?.error).toContain('5120 bytes');
+
+    const { coreDoctorReport, runDoctorFixes } = await import('../health.js');
+    const report = await coreDoctorReport(testDir);
+    const check = report.checks.find((c) => c.check === 'interrupted_temp_backups');
+    expect(check).toBeDefined();
+    expect(check?.status).toBe('warning');
+    expect(check?.message).toContain('5120 bytes');
+    expect(check?.message).toContain(`tasks-20261225-213709.db.tmp-${deadPid}`);
+    expect(check?.message).toContain(`tasks-20261225-213709.db.tmp-${deadPid}-journal`);
+    expect(check?.fix).toBe('cleo doctor --fix');
+
+    const fixes = await runDoctorFixes(testDir);
+    const fix = fixes.find((f) => f.check === 'interrupted_temp_backups');
+    expect(fix?.action).toBe('fixed');
+    expect(fix?.message).toContain('5120 bytes');
+
+    expect(existsSync(deadDb)).toBe(false);
+    expect(existsSync(deadJournal)).toBe(false);
+    // A live writer's temp file must never be swept.
+    expect(existsSync(liveDb)).toBe(true);
+    expect(
+      listSystemBackups(testDir).filter((e) => e.type === INTERRUPTED_TEMP_BACKUP_TYPE),
+    ).toEqual([]);
+  });
+});

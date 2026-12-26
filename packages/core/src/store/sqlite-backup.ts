@@ -795,7 +795,15 @@ async function snapshotProjectTargetsGated(
   if (coveredByUnified.size > 0) pruneLegacyProjectSnapshots(backupDir, coveredByUnified);
   // T14278: one byte cap over every snapshot family in the directory.
   applyBackupByteCap(backupDir);
-  return result;
+  const files: Array<{ path: string; bytes: number }> = [];
+  for (const writtenPath of new Set(writtenBySource.values())) {
+    try {
+      files.push({ path: writtenPath, bytes: statSync(writtenPath).size });
+    } catch {
+      // File may have been pruned by byte cap or removed concurrently.
+    }
+  }
+  return files.length > 0 ? { ...result, files } : result;
 }
 
 /**
@@ -899,6 +907,101 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+/** An interrupted `VACUUM INTO` temp file (or SQLite sidecar) left by a dead/stale process (T15879). */
+export interface DeadTempSnapshot {
+  /** Basename inside `backups/sqlite/`. */
+  readonly name: string;
+  /** Absolute file path. */
+  readonly path: string;
+  /** PID encoded in the `.tmp-<pid>` suffix. */
+  readonly pid: number;
+  /** File size in bytes. */
+  readonly bytes: number;
+  /** Last modification time (epoch ms). */
+  readonly mtimeMs: number;
+}
+
+/** Result of {@link sweepDeadTempSnapshots} (T15879). */
+export interface SweepDeadTempSnapshotsResult {
+  /** Dead/stale temp files removed. */
+  readonly swept: readonly DeadTempSnapshot[];
+  /** Total bytes reclaimed across all removed files. */
+  readonly totalBytes: number;
+}
+
+/**
+ * Enumerate interrupted `VACUUM INTO` temp files (`<name>.db.tmp-<pid>` and
+ * SQLite `-journal`/`-wal`/`-shm` sidecars) in `backupDir` whose writer PID is
+ * dead or whose mtime exceeds {@link TEMP_SNAPSHOT_MAX_AGE_MS}. Read-only;
+ * never throws.
+ *
+ * @param backupDir - Absolute path to a `backups/sqlite` directory.
+ * @param opts - Optional test seams (`isAlive`, `now`, `currentPid`).
+ * @returns Dead/stale temp snapshot entries sorted by filename.
+ * @task T15879
+ */
+export function findDeadTempSnapshots(
+  backupDir: string,
+  opts: { isAlive?: (pid: number) => boolean; now?: number; currentPid?: number } = {},
+): DeadTempSnapshot[] {
+  const checkAlive = opts.isAlive ?? isPidAlive;
+  const now = opts.now ?? Date.now();
+  const selfPid = opts.currentPid ?? process.pid;
+  const found: DeadTempSnapshot[] = [];
+  try {
+    if (!existsSync(backupDir)) return [];
+    for (const name of readdirSync(backupDir)) {
+      const m = TEMP_SNAPSHOT_RE.exec(name);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      if (pid === selfPid) continue;
+      const filePath = join(backupDir, name);
+      let stat: ReturnType<typeof statSync>;
+      try {
+        stat = statSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
+      const stale = !checkAlive(pid) || now - stat.mtimeMs > TEMP_SNAPSHOT_MAX_AGE_MS;
+      if (stale) {
+        found.push({ name, path: filePath, pid, bytes: stat.size, mtimeMs: stat.mtimeMs });
+      }
+    }
+  } catch {
+    return [];
+  }
+  return found.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
+ * Remove interrupted `VACUUM INTO` temp files (and SQLite sidecars) left by a
+ * dead/stale process in `backupDir` and return what was swept. Never throws.
+ *
+ * @param backupDir - Absolute path to a `backups/sqlite` directory.
+ * @param opts - Optional test seams (`isAlive`, `now`, `currentPid`).
+ * @returns Removed entries and total reclaimed bytes.
+ * @task T15879
+ */
+export function sweepDeadTempSnapshots(
+  backupDir: string,
+  opts: { isAlive?: (pid: number) => boolean; now?: number; currentPid?: number } = {},
+): SweepDeadTempSnapshotsResult {
+  const candidates = findDeadTempSnapshots(backupDir, opts);
+  const swept: DeadTempSnapshot[] = [];
+  let totalBytes = 0;
+  for (const entry of candidates) {
+    try {
+      rmSync(entry.path, { force: true });
+      swept.push(entry);
+      totalBytes += entry.bytes;
+    } catch {
+      // Cleanup is best-effort.
+    }
+  }
+  return { swept, totalBytes };
+}
+
 /**
  * Remove temp snapshots left by a process killed mid-write: those whose pid
  * is dead, or that are older than {@link TEMP_SNAPSHOT_MAX_AGE_MS}. Never
@@ -907,20 +1010,7 @@ function isPidAlive(pid: number): boolean {
  * @task T12508
  */
 function removeDeadTempSnapshots(backupDir: string): void {
-  try {
-    for (const name of readdirSync(backupDir)) {
-      const m = TEMP_SNAPSHOT_RE.exec(name);
-      if (!m) continue;
-      const pid = Number(m[1]);
-      const path = join(backupDir, name);
-      const stale =
-        pid !== process.pid &&
-        (!isPidAlive(pid) || Date.now() - statSync(path).mtimeMs > TEMP_SNAPSHOT_MAX_AGE_MS);
-      if (stale) rmSync(path, { force: true });
-    }
-  } catch {
-    // Cleanup is best-effort.
-  }
+  sweepDeadTempSnapshots(backupDir);
 }
 
 /** Attempts at finding a free snapshot filename before giving up. */

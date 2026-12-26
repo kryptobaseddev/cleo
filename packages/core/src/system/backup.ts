@@ -88,7 +88,7 @@ import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
 import type { AbandonableLock } from '../store/lock.js';
 import { stampStoreSnapshot } from '../store/recover-malformed-db.js';
 import { getNativeDb } from '../store/sqlite.js';
-import { listSqliteBackupsAll } from '../store/sqlite-backup.js';
+import { findDeadTempSnapshots, listSqliteBackupsAll } from '../store/sqlite-backup.js';
 import {
   assertOwnerStoreRewriteConfirmed,
   assertRestoreTargetConfirmed,
@@ -598,10 +598,15 @@ export interface BackupEntry {
    * snapshot has no sidecar, so it restores by file.
    */
   restore?: string;
+  /** Total byte size for interrupted temp backup entries (T15879). */
+  bytes?: number;
 }
 
 /** Type of the entries the session-end `VACUUM INTO` snapshots list as (T14150). */
 export const SESSION_END_BACKUP_TYPE = 'session-end';
+
+/** Type of interrupted `VACUUM INTO` `.db.tmp-<pid>` leftover entries (T15879). */
+export const INTERRUPTED_TEMP_BACKUP_TYPE = 'interrupted-tmp';
 
 /** Session-end worker log lines read for failed or skipped runs (newest last). */
 const SESSION_END_LOG_LINES = 200;
@@ -811,6 +816,8 @@ export function listSystemBackups(projectRoot: string): BackupEntry[] {
   // T14150: the session-end VACUUM INTO snapshots (no sidecar), and the runs
   // the session-end worker logged as failed or skipped.
   entries.push(...readSessionEndSnapshots(projectRoot, canonicalDir));
+  // T15879: surface crash-interrupted VACUUM INTO `.db.tmp-<pid>` + journal files.
+  entries.push(...readInterruptedTempBackups(canonicalDir, 'project'));
 
   // 2. Legacy directory: `.cleo/backups/snapshot/` — read-only fallthrough
   //    for one deprecation window (ADR-013 §10). Tag each entry as legacy.
@@ -844,9 +851,51 @@ function globalBackupDir(): string {
  * @task T13245
  */
 export function listGlobalBackups(): BackupEntry[] {
-  return readMetaSidecarsFromDir(globalBackupDir(), 'snapshot', false)
-    .map((e) => ({ ...e, scope: 'global' as const, contains: e.contains ?? ['global'] }))
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  const dir = globalBackupDir();
+  return [
+    ...readMetaSidecarsFromDir(dir, 'snapshot', false).map((e) => ({
+      ...e,
+      scope: 'global' as const,
+      contains: e.contains ?? ['global'],
+    })),
+    ...readInterruptedTempBackups(dir, 'global'),
+  ].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+}
+
+/** Format byte counts cleanly for backup diagnostics (T15879). */
+function formatByteSize(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+/**
+ * Report crash-interrupted `VACUUM INTO` `.db.tmp-<pid>` files (and SQLite
+ * `-journal`/`-wal`/`-shm` sidecars) left by dead/stale processes, grouped by
+ * PID with total size and remediation (T15879).
+ */
+function readInterruptedTempBackups(backupDir: string, scope: 'project' | 'global'): BackupEntry[] {
+  const dead = findDeadTempSnapshots(backupDir);
+  if (dead.length === 0) return [];
+  const byPid = new Map<number, { files: string[]; bytes: number; mtimeMs: number }>();
+  for (const item of dead) {
+    const group = byPid.get(item.pid) ?? { files: [], bytes: 0, mtimeMs: item.mtimeMs };
+    group.files.push(item.name);
+    group.bytes += item.bytes;
+    group.mtimeMs = Math.max(group.mtimeMs, item.mtimeMs);
+    byPid.set(item.pid, group);
+  }
+  return [...byPid.entries()].map(([pid, group]) => ({
+    backupId: `${INTERRUPTED_TEMP_BACKUP_TYPE}-pid-${pid}`,
+    type: INTERRUPTED_TEMP_BACKUP_TYPE,
+    timestamp: new Date(group.mtimeMs).toISOString(),
+    files: group.files.sort(),
+    bytes: group.bytes,
+    scope,
+    outcome: 'failed',
+    error: `Interrupted VACUUM INTO backup from dead pid ${pid} (${formatByteSize(group.bytes)}, ${group.bytes} bytes); run \`cleo doctor --fix\` to sweep`,
+  }));
 }
 
 /**
