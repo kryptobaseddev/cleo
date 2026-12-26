@@ -42,6 +42,7 @@ import type { AskEnforceMode, AskEnforceVerdict, HookJsonValue } from '@cleocode
 
 /** Harnesses `cleo hook ask-enforce` answers for. */
 export const ASK_ENFORCE_PROVIDERS = [
+  'antigravity',
   'claude-code',
   'codex',
   'copilot-cli',
@@ -225,7 +226,7 @@ export function parseStopTurn(
     lastAssistantText:
       str(raw.last_assistant_message) ?? str(raw.prompt_response) ?? scanned.lastAssistantText,
     toolCalls: [...toolCalls, ...scanned.toolCalls],
-    stopHookActive: raw.stop_hook_active === true,
+    stopHookActive: raw.stop_hook_active === true || raw.continuationActive === true,
     loopCount: typeof raw.loop_count === 'number' ? raw.loop_count : 0,
     status: str(raw.status),
   };
@@ -274,6 +275,8 @@ export function renderStopAnswer(
       : SILENT;
   }
   switch (provider) {
+    case 'antigravity':
+      return json({ decision: 'continue', reason });
     case 'claude-code':
     case 'codex':
     case 'copilot-cli':
