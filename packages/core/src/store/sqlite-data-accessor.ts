@@ -124,6 +124,7 @@ import {
   claimFromColumns,
   derivedStatusSqlParts,
   isClaimExpired,
+  isClosedClaimHolder,
   leaseExpiresAtFrom,
   liveClaimSqlParts,
   type TaskClaimColumns,
@@ -1570,7 +1571,7 @@ const CLAIM_COLUMNS = {
  *
  * @param guard - The claim guard.
  * @param allowedHolders - Holders `acquire` / `take-over` may replace even
- *   while live (hand-off source, spawn-edge parent and children).
+ *   while live (spawn family, or a closed session for explicit takeover).
  */
 function claimPredicate(
   guard: TaskClaimGuard,
@@ -1841,6 +1842,7 @@ function assertClaimAllowed(
   row: TaskClaimColumns,
   guard: TaskClaimGuard,
   allowedHolders: readonly string[],
+  holderSession?: Pick<Session, 'name' | 'status'>,
 ): void {
   const stored = claimFromColumns(row);
   if (guard.expectedEpoch !== undefined) {
@@ -1878,8 +1880,9 @@ function assertClaimAllowed(
     stored,
     { sessionId: guard.sessionId, agentId: guard.agentId ?? null },
     guard.now,
-    'start',
+    'claim',
     guard.mode === 'renew',
+    holderSession,
   );
 }
 
@@ -3115,7 +3118,24 @@ async function createOwnedSqliteDataAccessor(
         // repeats the predicate, so the write itself is the compare-and-set.
         const claimGuard = guard?.claim;
         const allowedHolders = claimGuard ? await claimAllowedHolders(db, claimGuard) : [];
-        if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders);
+        const holder =
+          current.claimedBySession &&
+          (claimGuard?.mode === 'acquire' || claimGuard?.mode === 'take-over')
+            ? await db
+                .select({
+                  id: schema.sessions.id,
+                  name: schema.sessions.name,
+                  status: schema.sessions.status,
+                })
+                .from(schema.sessions)
+                .where(eq(schema.sessions.id, current.claimedBySession))
+                .get()
+            : undefined;
+        // BEGIN IMMEDIATE keeps this proof stable through both the guard and the SQL compare-and-set.
+        if (claimGuard?.mode === 'take-over' && holder && isClosedClaimHolder(holder.status)) {
+          allowedHolders.push(holder.id);
+        }
+        if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders, holder);
         const expected = guard?.expectedUpdatedAt;
         if (expected !== undefined && taskVersion(current) !== expected) {
           throw taskConflictError(
@@ -3177,7 +3197,7 @@ async function createOwnedSqliteDataAccessor(
               assertClaimEpoch(taskId, currentClaim, guard.expectedEpoch, 'write');
             }
             if (currentClaim && claimGuard) {
-              assertClaimAllowed(taskId, currentClaim, claimGuard, allowedHolders);
+              assertClaimAllowed(taskId, currentClaim, claimGuard, allowedHolders, holder);
             }
           }
           throw taskConflictError(
@@ -3820,9 +3840,8 @@ async function createOwnedSqliteDataAccessor(
           }
           const replaced = before && before.sessionId !== request.sessionId ? before : undefined;
           if (replaced) {
-            // A write the predicate allowed over a LIVE lease without `force` is
-            // a claim-family hand-off (spawn source, spawn-edge parent or child).
-            const handoff = request.mode !== 'force' && !isClaimExpired(replaced, now);
+            // An explicit takeover can also recover a live lease left by a closed session.
+            const handoff = request.mode === 'acquire' && !isClaimExpired(replaced, now);
             await accessor.appendLog({
               action: handoff
                 ? 'task_claim_handoff'

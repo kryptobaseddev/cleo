@@ -14,6 +14,7 @@ import type {
   KnowledgeCoverage,
   LocalAncestryMode,
   Task,
+  TaskChangeSet,
   TaskRecord,
   TaskRef,
   TaskVerification,
@@ -241,7 +242,7 @@ interface CompletionEnforcement {
   /** Gates per evidence kind; a task's are {@link requiredGatesFor} its kind (T14001). */
   verificationPolicy: Pick<VerificationGatePolicy, 'requiredGatesByKind'>;
   verificationMaxRounds: number;
-  lifecycleMode: 'strict' | 'warn' | 'advisory' | 'none' | 'off';
+  lifecycleMode: VerificationGatePolicy['lifecycleMode'];
 }
 
 async function loadCompletionEnforcement(cwd?: string): Promise<CompletionEnforcement> {
@@ -256,10 +257,12 @@ async function loadCompletionEnforcement(cwd?: string): Promise<CompletionEnforc
   const acceptanceRequiredForPriorities =
     acceptance?.requiredForPriorities ?? (isTest ? [] : ['critical', 'high', 'medium', 'low']);
   // Shared with `cleo release plan` (T12359) so both agree on what "verified" means.
-  const { enabled: verificationEnabled, requiredGatesByKind } =
-    await loadVerificationGatePolicy(cwd);
+  const {
+    enabled: verificationEnabled,
+    requiredGatesByKind,
+    lifecycleMode,
+  } = await loadVerificationGatePolicy(cwd);
   const verificationMaxRounds = verificationCfg?.maxRounds ?? 5;
-  const lifecycleMode = config.lifecycle?.mode ?? (isTest ? 'off' : 'strict');
 
   return {
     acceptanceMode,
@@ -679,6 +682,7 @@ export async function completeTask(
   let testsPassedStandIn: { mergeCommit: string; importers: string[] } | undefined;
   // T15353: local-ancestry mode when completing in a remote-less git repo.
   let localAncestry: LocalAncestryMode | undefined;
+  let derived: TaskChangeSet | undefined;
   if (enforcement.verificationEnabled && task.type !== 'epic') {
     if (!task.verification) {
       throw new CleoError(
@@ -726,7 +730,7 @@ export async function completeTask(
         : undefined;
     // T14820: the waiver's PR carries the closure when none is named.
     const closingPr = options.prNumber ?? (prWaiver ? waivedPrOf(task) : undefined);
-    const derived =
+    derived =
       closingPr === undefined
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
@@ -1185,6 +1189,22 @@ export async function completeTask(
           completionCoverageAccessor(task, tx, (id) => acc.loadSingleTask(id), currentCriteria),
           closureWaiversOf(task).find((w) => w.gate === 'ac-mapping-needed'),
         );
+        if (enforcement.lifecycleMode === 'strict' && current.type !== 'epic') {
+          const { localReviewBlocker } = await import('./review-verdict.js');
+          const review = await localReviewBlocker(
+            completionRoot,
+            acc,
+            current,
+            currentCriteria,
+            derived,
+          );
+          if (review) {
+            // @sync-invariant task.done.evidence independent verdicts must still cover the evidence under the write lock
+            throw new CleoError(ExitCode.LIFECYCLE_GATE_FAILED, review.message, {
+              fix: review.next.why,
+            });
+          }
+        }
 
         // Auto-advance pipelineStage: IVTR execution stages → release (T719)
         // When a task is completed, advance from implementation/validation/testing to release.

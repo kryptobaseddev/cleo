@@ -1760,6 +1760,13 @@ export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxT
           },
         };
       } catch (err) {
+        const duplicate = err as { code?: unknown; id?: unknown };
+        if (duplicate.code === 'IDEMPOTENT_DUPLICATE' && typeof duplicate.id === 'string') {
+          return {
+            ok: true,
+            value: { id: duplicate.id, receiptToken: null, duplicate: true },
+          };
+        }
         return { ok: false, warning: coreWarning('send', err) };
       } finally {
         try {

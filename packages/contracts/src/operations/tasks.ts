@@ -1656,6 +1656,8 @@ export interface TasksUpdateQueryParams {
   notes?: string | string[];
   /** Bind the exact note as the next action to a PR linked to a project root. */
   checkpointPr?: number;
+  /** Digest of the ambiguous handoff to confirm for review with checkpointPr. */
+  confirmDirection?: string;
   /** Bind the action to a separate, open task in this project when no PR is in flight. */
   checkpointTask?: string;
   /** Explicit holds for this checkpoint, independent of task status. */
@@ -2846,6 +2848,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
       items: { type: 'string', pattern: '\\S' },
     },
     checkpointPr: { type: 'integer', minimum: 1 },
+    confirmDirection: { type: 'string', pattern: '^[a-f0-9]{64}$' },
     checkpointTask: { type: 'string', minLength: 1 },
     checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
     retireHandoff: { type: 'boolean' },

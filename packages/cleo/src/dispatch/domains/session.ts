@@ -163,6 +163,7 @@ async function sessionBoardOp(
   const {
     computeFittedResumeBoard,
     computeLeadContinuity,
+    readLeadCheckpointRecovery,
     readResumeEpicPage,
     readResumeJobs,
     ResumeCursorStaleError,
@@ -272,17 +273,18 @@ async function sessionBoardOp(
         return invalid(
           'Use crashCheckpoint with lead alone, or with cursor=previous, tasks or workers',
         );
-      const { readLeadCheckpointItems, readLeadCrashCheckpoint } = await import(
-        '@cleocode/core/sessions/lead-checkpoint.js'
-      );
-      if (cursor === 'tasks' || cursor === 'workers')
+      if (cursor === 'tasks' || cursor === 'workers') {
+        const { readLeadCheckpointItems } = await import(
+          '@cleocode/core/sessions/lead-checkpoint.js'
+        );
         return {
           success: true as const,
           data: await readLeadCheckpointItems(getProjectRoot(), cursor),
         };
+      }
       return {
         success: true as const,
-        data: await readLeadCrashCheckpoint(getProjectRoot(), Date.now(), cursor === 'previous'),
+        data: await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
       };
     }
     if (

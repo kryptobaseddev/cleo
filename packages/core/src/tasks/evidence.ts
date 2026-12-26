@@ -47,7 +47,7 @@ import {
   validateEvidenceForGate,
 } from '@cleocode/contracts/evidence-atom-schema.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import {
   brokenWorkTreeReason,
@@ -2007,23 +2007,7 @@ export function resolveEvidenceExecutionRoot(
   const declared = resolveDeclaredEvidenceGitRoot(projectRoot);
   if (declared !== null) return gitToplevel(declared.path) ?? declared.path;
 
-  let toplevel: string | null = null;
-  try {
-    toplevel =
-      execFileSync(
-        'git',
-        ['rev-parse', '--show-toplevel'],
-        boundedExecOptions({
-          cwd,
-          encoding: 'utf-8',
-          // T13697: the cwd's own checkout, never an inherited GIT_DIR/GIT_WORK_TREE.
-          env: discoveryEnv(),
-          stdio: ['ignore', 'pipe', 'ignore'],
-        }),
-      ).trim() || null;
-  } catch {
-    toplevel = null; // not a git checkout — try the store root and its children
-  }
+  const toplevel = gitToplevel(cwd);
 
   const sameProject = (a: string, b: string): boolean => {
     const norm = (x: string): string => {
@@ -2497,7 +2481,7 @@ async function typedGateInputs(
 /** Run git in `cwd`, returning trimmed stdout, or null on failure. */
 function gitOutput(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -3681,11 +3665,16 @@ async function validatePrAtom(
         'when it is not a bug and no declared file or acceptance criterion names code; then re-verify.',
     };
   }
+  // Keep the validated directive with the atom so completion needs no GitHub call under lock.
+  const { parseMergeDirectives } = await import('./merge-close.js');
+  const { directives, errors } = parseMergeDirectives(linked.pr.body);
+  const citesTask = !errors.length && directives.some((d) => d.taskId === context.task.id);
   return {
     ok: true,
     atom: {
       kind: 'pr',
       prNumber: result.prNumber,
+      ...(citesTask ? { citesTask: true } : {}),
       mergeCommitSha: result.mergeCommitSha,
       ...(componentPrNumber === undefined && result.headRefOid
         ? { headSha: result.headRefOid }

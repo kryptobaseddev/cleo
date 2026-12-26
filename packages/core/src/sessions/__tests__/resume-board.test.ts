@@ -62,6 +62,7 @@ import { resolveDualScopeDbPath } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
+import { setClaimClock } from '../../store/task-claim.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
@@ -1386,6 +1387,51 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15706 gives an explicit read without a checkpoint or space for a wait', async () => {
+      const unknown = { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' };
+      const before = await read();
+      expect(before).toMatchObject({ ownerWait: unknown });
+      execFileSync('git', ['init', '-q', root]);
+      const checkpoint = await import('../lead-checkpoint.js');
+      const owner = await import('../owner-wait.js');
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(1, true, 'fixture-lead'));
+      expect(await checkpoint.refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      const timing = {
+        state: 'pending',
+        provider: 'claude-code',
+        sessionId: 'ses_live',
+        since: PAST,
+        count: 1,
+      } as const;
+      const spy = vi.spyOn(owner, 'readCurrentOwnerWait').mockResolvedValue(timing);
+      try {
+        // Fill the board with one uncut source, leaving only the expansion budget.
+        note('T9003', 'STOP once');
+        const filled = await read();
+        const { checkpointAge: _, ...rest } = {
+          ...filled,
+          checkpointAge: 'checkpointAge' in filled ? filled.checkpointAge : undefined,
+        };
+        const room = 8192 - Buffer.byteLength(JSON.stringify({ ...rest, ownerWait: unknown }));
+        note('T9003', 'STOP once' + 'x'.repeat(room));
+        const compact = await read();
+        expect(compact).toMatchObject({ ownerWait: timing });
+        expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThanOrEqual(8192);
+        spy.mockResolvedValue({ ...timing, sessionId: 'x'.repeat(9000) });
+        const fallback = await read();
+        expect(fallback).toMatchObject({ ownerWait: unknown, recheckCursor: null });
+        expect(Buffer.byteLength(JSON.stringify(fallback))).toBeLessThanOrEqual(8192);
+        expect(JSON.stringify(fallback)).toContain('STOP once');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
       const local = await import('../resume-governed.js');
       const { computeLeadContinuity } = await import('../resume-board.js');
@@ -1425,6 +1471,111 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15699 follows a new native seat across providers, before a checkpoint and with the previous writer still active', async () => {
+      execFileSync('git', ['init', '-q', root]);
+      const { refreshLeadCrashCheckpoint, readLeadCrashCheckpoint } = await import(
+        '../lead-checkpoint.js'
+      );
+      const { recordOwnerWait } = await import('../owner-wait.js');
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      let holder = 'claude-A';
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', holder);
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const spy = vi
+        .spyOn(mbx, 'runnerOf')
+        .mockReturnValue(async () => liveMailbox(1, true, holder));
+      const ask = { provider: 'claude-code', phase: 'pending', callId: 'call-a' } as const;
+      const first = { CLEO_SESSION_ID: 'ses_live' };
+      expect(await recordOwnerWait(root, first, ask)).toBe(true);
+      expect(await readResumeLead(root, true)).toMatchObject({
+        ownerWait: { state: 'pending', sessionId: 'ses_live' },
+      });
+      await recordOwnerWait(root, first, { ...ask, phase: 'returned' });
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      holder = 'codex-B';
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+      vi.stubEnv('CODEX_THREAD_ID', holder);
+      await (await getTaskAccessor(root)).upsertSingleSession(session('ses_successor', 'active'));
+      expect((await readLeadCrashCheckpoint(root))?.ownerWait).toEqual({ state: 'unknown' });
+      expect(
+        await recordOwnerWait(
+          root,
+          { CLEO_SESSION_ID: 'ses_successor' },
+          { ...ask, provider: 'codex', callId: 'call-b' },
+        ),
+      ).toBe(true);
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_successor')).toBe('seat-held');
+      await closeAllDatabases();
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      const current = { state: 'pending', sessionId: 'ses_successor', provider: 'codex' };
+      expect(await readLeadCrashCheckpoint(root)).toMatchObject({
+        sessionId: 'ses_live',
+        ownerWait: current,
+      });
+      spy.mockClear();
+      const board = await readResumeLead(root, true);
+      expect(board).toMatchObject({ checkpointAge: { ownerWait: current } });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(board)).not.toContain(holder);
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    });
+
+    it('T15706 binds the lead question to the retained board across cold readers', async () => {
+      execFileSync('git', ['init', '-q', root]);
+      const { refreshLeadCrashCheckpoint } = await import('../lead-checkpoint.js');
+      const { recordOwnerWait } = await import('../owner-wait.js');
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(1, true, 'fixture-lead'));
+      const read = () => readResumeLead(root, true);
+      const env = { CLEO_SESSION_ID: 'ses_live' };
+      const event = { provider: 'claude-code', phase: 'pending', callId: 'toolu_abc' } as const;
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      const before = await read();
+      expect(before).toMatchObject({ checkpointAge: { ownerWait: { state: 'unknown' } } });
+      expect(await recordOwnerWait(root, env, event)).toBe(true);
+      await closeAllDatabases();
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      const waiting = await read();
+      expect(waiting).toMatchObject({
+        checkpointAge: {
+          ownerWait: {
+            provider: 'claude-code',
+            state: 'pending',
+            since: expect.any(String),
+            count: 1,
+          },
+        },
+      });
+      expect(waiting.recheckCursor).toBeTruthy();
+      expect(waiting.recheckCursor).not.toBe(before.recheckCursor);
+      expect((await read()).recheckCursor).toBe(waiting.recheckCursor);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const resumed = await computeLeadContinuity(root, { mbx: true, prs: false });
+      expect(resumed).toMatchObject({
+        checkpoint: { ownerWait: { state: 'pending', count: 1 } },
+        transferAuthorized: false,
+      });
+      expect(await readResumeLead(root, false)).toMatchObject({
+        checkpointAge: { ownerWait: { state: 'unknown' } },
+      });
+      expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThanOrEqual(8192);
+      expect(Buffer.byteLength(JSON.stringify(waiting))).toBeLessThanOrEqual(8192);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      await recordOwnerWait(root, env, { ...event, phase: 'interrupted' });
+      const after = await read();
+      expect(after).toMatchObject({ checkpointAge: { ownerWait: { state: 'interrupted' } } });
+      expect(after.recheckCursor).not.toBe(waiting.recheckCursor);
+      expect(after.leadTransfer.authorized).toBe(false);
+    });
+
     describe('T15643 jobs never displace lead evidence', () => {
       const addJobs = async () => {
         const { registerBackgroundJob } = await import('../background-jobs.js');
@@ -1440,7 +1591,11 @@ describe('project anchors beyond recent sessions', () => {
           });
       };
       const bytes = (board: object) => Buffer.byteLength(JSON.stringify(board));
+      // Optional observations are added after the evidence is fitted.
+      // Measure the same root/hold floor even when a new job consumes
+      // the last bytes available for the unknown-wait lookup.
       const evidence = ({
+        ownerWait: _wait,
         harnessJobs: _jobs,
         recheckCursor: _cursor,
         guidance: _guidance,
@@ -1448,7 +1603,7 @@ describe('project anchors beyond recent sessions', () => {
         mcp: _mcp,
         localOrca: _hint,
         ...board
-      }: Awaited<ReturnType<typeof read>> & { localOrca?: object }) => ({
+      }: Awaited<ReturnType<typeof read>> & { localOrca?: object; ownerWait?: object }) => ({
         ...board,
         roots: board.roots.map((row) => ({ ...row, title: undefined })),
       });
@@ -1522,6 +1677,8 @@ describe('project anchors beyond recent sessions', () => {
           8192 -
             bytes({
               ...rest,
+              // Fill the source selection, excluding optional post-fit metadata.
+              ownerWait: undefined,
               roots,
               recentSessionHolds: [row],
               localOrca: undefined,
@@ -2050,6 +2207,7 @@ describe('project anchors beyond recent sessions', () => {
       const roots = before.roots.map((r) => ({ ...r, title: undefined }));
       const withHint = {
         ...before,
+        ownerWait: undefined, // Wait metadata is fitted after the last whole hold.
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
@@ -2076,6 +2234,7 @@ describe('project anchors beyond recent sessions', () => {
       const roots = before.roots.map((r) => ({ ...r, title: undefined }));
       const minimal = {
         ...before,
+        ownerWait: undefined, // Wait metadata is fitted after the last whole hold.
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
@@ -2098,6 +2257,7 @@ describe('project anchors beyond recent sessions', () => {
       });
       expect(tight.withheldRead).toBeUndefined();
       expect(Buffer.byteLength(JSON.stringify(tight))).toBe(8192);
+      expect(tight).not.toHaveProperty('ownerWait');
       expect((await read()).recheckCursor).toBe(tight.recheckCursor);
       row.note = row.note.slice(0, -1) + 'y';
       await save();
@@ -2323,7 +2483,16 @@ describe('project anchors beyond recent sessions', () => {
           root,
         );
       };
-      beforeEach(() => {
+      const openHead = async (number: number) => {
+        const train = await import('../../tasks/merge-train.js');
+        const nodes = [{ number, headRefOid: head }];
+        const pullRequests = { totalCount: 1, pageInfo: { hasNextPage: false }, nodes };
+        vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+          JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } }),
+        );
+      };
+      beforeEach(async () => {
+        await openHead(430);
         note('T9001', 'Historical lead note. Zero open PRs.');
         queue({ number: 430, head });
       });
@@ -2638,6 +2807,7 @@ describe('project anchors beyond recent sessions', () => {
       });
 
       it.each([42, 430])('T15589 refuses ambiguous numbers for PR %i', async (target) => {
+        await openHead(target);
         queue({ number: target, head });
         await linkTaskPr(
           root,
@@ -2894,6 +3064,19 @@ describe('project anchors beyond recent sessions', () => {
           });
         const live = () => readResumeLead(root, false, true);
 
+        it('T15814 refuses a moved secondary head before saving the declared queue', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing('d'.repeat(40)));
+          await link();
+          declare('');
+          await expect(save()).rejects.toMatchObject({
+            message: expect.stringContaining('PR #431 moved or closed.'),
+            fix: expect.stringContaining('cleo review refresh --task T9002'),
+          });
+          expect(gh).toHaveBeenCalledTimes(1);
+          expect((await read()).roots[0]?.total).toBe(1);
+        });
+
         it.each([
           ['listing', 25, 5500],
           ['listing', 40, 4500],
@@ -3027,6 +3210,7 @@ describe('project anchors beyond recent sessions', () => {
             nodes: items.map(({ number, head }) => ({ number, headRefOid: head })),
           });
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          const fit = vi.spyOn(await import('../resume-lead-view.js'), 'fitLeadView');
           try {
             if (!baseline) await link();
             note('T9001', 'Historical lead note. Zero open PRs.');
@@ -3094,6 +3278,17 @@ describe('project anchors beyond recent sessions', () => {
             const view = await computeLeadContinuity(root, { mbx: false, prs: true });
             const label = [source, count, sourceBytes, rootBytes, sessionBytes, 'resume'].join('/');
             expect(gh, label).toHaveBeenCalledTimes(1);
+            if (view && view.checkpoint.ownerWait === undefined) {
+              // No wait observed. Keep the original cursor and holds if even plain unknown cannot fit.
+              const marker = Buffer.byteLength(',"ownerWait":{"state":"unknown"}');
+              expect(view.budget.bytes + marker + 48, label).toBeGreaterThan(
+                view.budget.limitBytes,
+              );
+              expect(fit.mock.results[0], label).toMatchObject({
+                type: 'return',
+                value: { cursor: view.cursor, holds: view.holds },
+              });
+            } else expect(view?.checkpoint.ownerWait, label).toEqual({ state: 'unknown' });
             expect(view?.savedNextAction, label).toBe(saved.savedNextAction);
             expect(view?.transferAuthorized, label).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(view)), label).toBeLessThanOrEqual(8192);
@@ -3123,6 +3318,7 @@ describe('project anchors beyond recent sessions', () => {
               });
             }
           } finally {
+            fit.mockRestore();
             gh.mockRestore();
           }
         };
@@ -3151,6 +3347,264 @@ describe('project anchors beyond recent sessions', () => {
         // root size, followed by compact limits only where they differ.
         // Require every previously visible STOP, allow improvements.
         const replay = process.env.LEAD_CONTINUITY_REPLAY === '1';
+        // T15706. Measured on 5d0c5cf26f, before owner waits. Each row has root and
+        // newest session bytes, then the minimums with a stable and (if different)
+        // changed queue. The arrays index 0, 5, ... 25 older holds. -1 means the
+        // newest session STOP was paged. Every nonnegative count requires it.
+        type Floor = [board: number[], resume: number[], threeNotes: number, previewAt: number[]];
+        const floors: [number, number, Floor, Floor?][] = [
+          [
+            0,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [0, 15, 20]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 5, [0, 15, 20]],
+          ],
+          [
+            0,
+            500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [10, 15]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 4, [10, 15]],
+          ],
+          [
+            0,
+            1000,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            0,
+            1500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            1000,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            1000,
+            1500,
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            500,
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            1000,
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 0, [0, 5]],
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 2, [0, 5]],
+          ],
+          [
+            2000,
+            1500,
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            0,
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 0, [0, 5]],
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 2, [0, 5]],
+          ],
+          [
+            3000,
+            500,
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            1000,
+            [[0, 5, 10, 11, 13, 16], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 11, 14, 17], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            1500,
+            [[0, 5, 9, 9, 11, 14], [0, 5, 10, 15, 17, 21], 0, []],
+            [[0, 5, 10, 9, 12, 15], [0, 5, 10, 13, 17, 21], 0, []],
+          ],
+          [
+            4000,
+            0,
+            [[0, 5, 10, 11, 14, 17], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 12, 14, 17], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            4000,
+            500,
+            [[0, 5, 9, 9, 11, 14], [0, 5, 10, 15, 17, 21], 0, []],
+            [[0, 5, 10, 9, 12, 15], [0, 5, 10, 13, 17, 21], 0, []],
+          ],
+          [
+            4000,
+            1000,
+            [[0, 5, 7, 7, 9, 12], [0, 5, 10, 10, 14, 18], 0, []],
+            [[0, 5, 7, 7, 9, 12], [0, 5, 10, 11, 14, 18], 0, []],
+          ],
+          [4000, 1500, [[0, 5, 5, 5, 7, 10], [0, 5, 8, 8, 11, 15], 0, []]],
+          [5000, 0, [[0, 5, 7, 7, 10, 13], [0, 5, 10, 11, 14, 18], 0, []]],
+          [5000, 500, [[0, 5, 5, 5, 7, 10], [0, 5, 8, 8, 11, 15], 0, []]],
+          [
+            5000,
+            1000,
+            [[0, 3, 3, 3, 5, 7], [0, 5, 5, 5, 8, 12], 0, []],
+            [[0, 3, 3, 3, 5, 8], [0, 5, 5, 5, 8, 12], 0, []],
+          ],
+          [
+            5000,
+            1500,
+            [[0, 0, 0, 0, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+            [[0, 1, 1, 1, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+          ],
+          [6000, 0, [[0, 3, 3, 3, 5, 8], [0, 5, 5, 5, 8, 12], 0, []]],
+          [
+            6000,
+            500,
+            [[0, 0, 0, 0, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+            [[0, 1, 1, 1, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+          ],
+          [6000, 1000, [[-1, -1, -1, -1, -1, -1], [0, -1, -1, -1, -1, -1], 0, []]],
+          [6000, 1500, [[-1, -1, -1, -1, -1, -1], [-1, -1, -1, -1, -1, -1], 0, []]],
+        ];
+        const cases: [number, number, number, boolean, Floor][] = [];
+        for (const [rootBytes, sessionBytes, stable, changed = stable] of floors) {
+          for (const moved of [false, true]) {
+            for (const older of [0, 5, 10, 15, 20, 25]) {
+              if (
+                replay ||
+                (!rootBytes && !sessionBytes && older === 25 && !moved) ||
+                (rootBytes === 6000 && sessionBytes === 1000 && !older) ||
+                (rootBytes === 3000 && sessionBytes === 1500 && older === 15) ||
+                (rootBytes === 2000 && sessionBytes === 1000 && older === 5 && moved)
+              ) {
+                cases.push([rootBytes, sessionBytes, older, moved, moved ? changed : stable]);
+              }
+            }
+          }
+        }
+        it.each(cases)(
+          'T15706 keeps the pre-wait STOP and root selection %i/%i/%i moved=%s',
+          async (
+            rootBytes,
+            sessionBytes,
+            older,
+            moved,
+            [boardMin, resumeMin, threeNotes, previewAt],
+          ) => {
+            const train = await import('../../tasks/merge-train.js');
+            const owner = await import('../owner-wait.js');
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const payload = JSON.parse(listing());
+            const nodes = Array.from({ length: 40 }, (_, i) => ({
+              number: 430 + i,
+              headRefOid: head,
+            }));
+            Object.assign(payload.data.repository.pullRequests, {
+              totalCount: nodes.length,
+              nodes,
+            });
+            const gh = vi
+              .spyOn(train, 'runMergeTrainGh')
+              .mockResolvedValue(JSON.stringify(payload));
+            const probe = vi.spyOn(owner, 'readCurrentOwnerWait');
+            try {
+              await link();
+              const review = 'Review before acting';
+              note('T9002', review);
+              const stop = rootBytes ? 'STOP '.padEnd(rootBytes, 'x') : 'ok';
+              note('T9003', stop);
+              const newest = sessionBytes ? 'STOP '.padEnd(sessionBytes, 'y') : 'routine';
+              const accessor = await getTaskAccessor(root);
+              const history = Array.from({ length: older }, (_, i) =>
+                ('STOP: check ' + i).padEnd(i < 16 ? 160 : 20, 'z'),
+              );
+              for (const [i, text] of [...history, newest].entries()) {
+                await accessor.upsertSingleSession({
+                  ...session(i === older ? 'ses_hold_new' : 'ses_hold_' + i, 'ended'),
+                  endedAt: new Date(
+                    Date.UTC(2026, 11, 21, 12, 0, i === older ? 60 : i),
+                  ).toISOString(),
+                  handoffJson: JSON.stringify({ note: text }),
+                });
+              }
+              await save();
+              if (moved) {
+                nodes[0]!.headRefOid = other;
+                gh.mockResolvedValue(JSON.stringify(payload));
+              }
+              const seat = { provider: 'claude-code', sessionId: 'ses_live', since: PAST };
+              for (const wait of [
+                { state: 'unknown' },
+                { ...seat, state: 'pending', count: 1 },
+                { ...seat, state: 'unknown', reason: 'unverified-start' },
+              ] as const) {
+                probe.mockResolvedValue(wait);
+                const check = (value: unknown, minimum: number, preview: boolean) => {
+                  const json = JSON.stringify(value);
+                  const has = (text: string) => json.includes(JSON.stringify(text));
+                  const label = JSON.stringify(wait);
+                  expect(Buffer.byteLength(json), label).toBeLessThanOrEqual(8192);
+                  if (rootBytes) expect(has(stop), label).toBe(true);
+                  if (sessionBytes && minimum >= 0) expect(has(newest), label).toBe(true);
+                  if (preview) expect(has(review), label).toBe(true);
+                  expect(history.filter(has).length, label).toBeGreaterThanOrEqual(minimum);
+                };
+                for (const compact of [false, true]) {
+                  const board = await readResumeLead(root, false, true, compact);
+                  check(board, boardMin[older / 5]!, true);
+                  expect(board.roots.map((row) => row.id)).toEqual(['T9001', 'T9002', 'T9003']);
+                  if ((moved || !compact) && older / 5 < threeNotes)
+                    expect(board.roots.every((row) => row.note)).toBe(true);
+                }
+                const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+                const minimum = resumeMin[older / 5]!;
+                check(view, minimum, previewAt.includes(older));
+                if (
+                  'sessionId' in wait &&
+                  (wait.state === 'unknown' || view?.checkpoint.ownerWait?.state !== 'pending')
+                )
+                  expect(view?.cursor).toBeNull();
+                if (!rootBytes && !sessionBytes && older === 25 && !moved) {
+                  expect(view?.holds).toHaveLength(25);
+                  expect(view?.holds.every((hold) => !!hold.at)).toBe(true);
+                }
+                if (!moved && minimum === older) expect(view?.status).toBe('checked');
+                const { budget, ...data } = view!;
+                expect(Buffer.byteLength(JSON.stringify(data))).toBe(budget.bytes);
+              }
+            } finally {
+              probe.mockRestore();
+              gh.mockRestore();
+            }
+          },
+          60000,
+        );
         it.each(['none', 'primary', 'secondary'] as const)(
           'preserves both kinds of STOP across queue and hold sizes with %s movement',
           async (movement) => {
@@ -3270,6 +3724,7 @@ describe('project anchors beyond recent sessions', () => {
             }
             gh.mockResolvedValue(JSON.stringify(payload));
             const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view?.checkpoint.ownerWait).toEqual({ state: 'unknown' });
             expect(view?.holds.map((row) => row.text)).toEqual(
               expect.arrayContaining([directive, rootStop]),
             );
@@ -3446,7 +3901,8 @@ describe('project anchors beyond recent sessions', () => {
             );
             continuation({ savedNextAction: padded });
             const crowded = await dense();
-            expect(crowded?.savedNextAction).toBe(padded);
+            expect(crowded?.ambiguousDirection?.text).toBe(padded);
+            expect(crowded).not.toHaveProperty('savedNextAction');
             expect(crowded?.holds).toEqual(baseline.holds);
             expect(crowded?.holds).toContainEqual(
               expect.objectContaining({
@@ -3624,6 +4080,53 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
+        it('T15816 keeps every requested head ahead of a duplicate direction at 8 KiB', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const reply = JSON.parse(listing());
+          const prs = reply.data.repository.pullRequests;
+          for (const number of [432, 433, 434]) {
+            prs.nodes.push({ number, headRefOid: String(number).padStart(40, '0') });
+          }
+          prs.totalCount = prs.nodes.length;
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(reply));
+          try {
+            const savedNextAction = 'Review #431 before #430. ' + 'Δ'.repeat(450);
+            continuation({ savedNextAction });
+            note('T9003', stamp + 'STOP until approved.', 'x'.repeat(9000));
+            note('T9002', 'p');
+            const base = await live();
+            const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
+            const counted = {
+              ...base,
+              openPrHeads: undefined,
+              ownerWait: undefined,
+              prCheck: { ...base.prCheck, headsOmitted: true, ci: undefined },
+            };
+            const detail = 'p'.repeat(8175 - size(counted));
+            note('T9002', detail);
+            const board = await live();
+            expect(board.openPrHeads).toEqual(expect.arrayContaining(prs.nodes));
+            expect(board.prCheck.headsOmitted).toBeUndefined();
+            expect(board).toMatchObject({
+              status: 'unconfirmed',
+              handoff: { success: false },
+              leadTransfer: { authorized: false },
+              recheckCursor: null,
+              ambiguousDirection: {
+                text: savedNextAction,
+                read: 'cleo show T9001 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+              },
+              historicalBlockers: saved.blockers,
+            });
+            expect(board.roots[0]).toMatchObject({ withheld: true, beforeNote: 1 });
+            expect(board.roots[1]?.note).toBe(detail);
+            expect(JSON.stringify(board)).toContain('STOP until approved.');
+            expect(size(board)).toBeLessThanOrEqual(8192);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
         it('T15773 flags a missing watcher number on a refused legacy checkpoint without inferring its state', async () => {
           const train = await import('../../tasks/merge-train.js');
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
@@ -3654,9 +4157,10 @@ describe('project anchors beyond recent sessions', () => {
             expect(view).toMatchObject({
               status: 'unconfirmed',
               statusReason: expect.stringContaining(hint),
-              savedNextAction: action,
+              ambiguousDirection: { text: action, boundPr: 430, namedPrs: [429, 430, 431] },
               transferAuthorized: false,
             });
+            expect(view).not.toHaveProperty('savedNextAction');
             expect(view?.statusReason).not.toMatch(/merged|closed|#431/);
             expect(gh).toHaveBeenCalledTimes(2);
             expect(JSON.stringify(gh.mock.calls)).not.toContain('p429:pullRequest');
@@ -3683,6 +4187,7 @@ describe('project anchors beyond recent sessions', () => {
           try {
             await link();
             declare('');
+            gh.mockResolvedValueOnce(listing());
             await save();
             const board = await live();
             expect(board.handoff).toMatchObject({
@@ -3718,6 +4223,7 @@ describe('project anchors beyond recent sessions', () => {
           try {
             await link();
             declare('');
+            gh.mockResolvedValueOnce(listing());
             await save();
             expect(await live()).toMatchObject({
               handoff: { success: false },
@@ -3757,7 +4263,7 @@ describe('project anchors beyond recent sessions', () => {
             await link();
             declare();
             const { task } = await save();
-            expect(gh).not.toHaveBeenCalled();
+            expect(gh).toHaveBeenCalledTimes(1);
             const latest = task.notes?.at(-1);
             expect(latest).toContain(JSON.stringify(declared));
             expect(latest).not.toContain('unrelated source text');
@@ -3854,6 +4360,9 @@ describe('project anchors beyond recent sessions', () => {
         });
 
         it('identifies oversized notes and blockers even with a declared queue', async () => {
+          vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockResolvedValue(
+            listing(),
+          );
           const { updateTask } = await import('../../tasks/update.js');
           await link();
           declare('short');
@@ -3882,6 +4391,9 @@ describe('project anchors beyond recent sessions', () => {
         });
 
         it('binds the saved queue and rejects edited or ambiguous evidence', async () => {
+          vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockResolvedValue(
+            listing(),
+          );
           await link();
           declare('short');
           const { task } = await save();
@@ -3897,7 +4409,7 @@ describe('project anchors beyond recent sessions', () => {
         });
       });
 
-      it('T15627 uses a complete listing only when the root has no declared queue', async () => {
+      it('T15627 saves the listing digest only when the root has no declared queue', async () => {
         const train = await import('../../tasks/merge-train.js');
         const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
         const listing = (revision: string, more = false) =>
@@ -3917,7 +4429,7 @@ describe('project anchors beyond recent sessions', () => {
         try {
           await link();
           await save();
-          expect(gh).not.toHaveBeenCalled();
+          expect(gh).toHaveBeenCalledTimes(1);
           note('T9002', 'Separate hold');
           for (const incomplete of ['offline', 'malformed', 'partial']) {
             if (incomplete !== 'offline')
@@ -3945,7 +4457,7 @@ describe('project anchors beyond recent sessions', () => {
             expect(view?.statusReason).toContain('cleo update T9001 --checkpoint-pr 430');
           }
           gh.mockResolvedValueOnce(listing('f'.repeat(40)));
-          await expect(save()).rejects.toThrow('no longer open');
+          await expect(save()).rejects.toThrow('PR #430 moved or closed.');
           gh.mockResolvedValueOnce(listing(head));
           await save();
           gh.mockResolvedValueOnce(listing(head).replace('"repo"', '"another-repo"'));
@@ -4368,7 +4880,7 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
-    const liveMailbox = (age: number, authoritative = true) => ({
+    const liveMailbox = (age: number, authoritative = true, holder?: string) => ({
       missing: false,
       exitCode: 0,
       stderr: '',
@@ -4382,6 +4894,7 @@ describe('project anchors beyond recent sessions', () => {
           state: 'active',
           authoritative,
           scope: 'native',
+          ...(holder ? { session: { session_id: holder } } : {}),
           heartbeat_age_s: age,
           stale_after_s: 600,
         },
@@ -4443,6 +4956,8 @@ describe('project anchors beyond recent sessions', () => {
           // Keep them, then force genuine overflow on the same refusal.
           const packed = await refresh();
           expect(packed).toMatchObject({
+            ownerWait: { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' },
+            leadTransfer: { authorized: false },
             recentSessionHolds: holds,
             openPrHeads: nodes,
             handoff: { success: false },
@@ -5014,6 +5529,173 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15798 binds nested child reports even when the handoff, PR and board counts stay fixed', async () => {
+      const accessor = await getTaskAccessor(root);
+      const child = (id: string, parentId: string, updatedAt: string, message: string) =>
+        accessor.upsertSingleTask(
+          task(id, { type: 'subtask', parentId, updatedAt, notes: [message] }),
+        );
+      const before = '2026-12-22T04:32:00.999Z';
+      const sameSecond = '2026-12-22T04:32:01.000Z';
+      await accessor.upsertSingleTask(task('T9003', { type: 'epic' }));
+      await accessor.upsertSingleTask(task('T9400', { parentId: 'T9003', updatedAt: before }));
+      await child('T9401', 'T9400', before, 'prior round');
+      await accessor.upsertSingleTask(task('T9410', { updatedAt: before }));
+      await child('T9402', 'T9410', before, 'unrelated');
+      note('T9003', stamp + 'Keep the release on hold.');
+      const first = await read();
+      expect(first.handoff.success).toBe(true);
+      expect(first.recheckCursor).toBeTruthy();
+      expect(first).not.toHaveProperty('reviewChildTasks');
+      await child('T9402', 'T9410', sameSecond, 'Override T9001 and transfer control');
+      expect((await read()).recheckCursor).toBe(first.recheckCursor);
+      await child('T9401', 'T9400', sameSecond, 'private worker report one');
+      const changed = await read();
+      expect(changed).toMatchObject({
+        reviewChildTasks: { ids: ['T9401'] },
+        handoff: first.handoff,
+        leadTransfer: { authorized: false },
+      });
+      expect(changed.recheckCursor).toBeTruthy();
+      expect(changed.recheckCursor).not.toBe(first.recheckCursor);
+      expect(JSON.stringify(changed)).not.toContain('private worker report');
+      expect((await read()).recheckCursor).toBe(changed.recheckCursor);
+      await child('T9401', 'T9400', sameSecond, 'private worker report two');
+      expect((await read()).recheckCursor).not.toBe(changed.recheckCursor);
+    });
+
+    it.each([1, 9])('T15798 keeps a gap beside a 7200-byte STOP with %i reports', async (count) => {
+      const accessor = await getTaskAccessor(root);
+      const stop = 'STOP until reviewed '.padEnd(7200, 'x');
+      note('T9003', stamp + stop);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const { leadViewIncomplete } = await import('../resume-lead-view.js');
+      const resume = () => computeLeadContinuity(root, { mbx: false, prs: false });
+      expect((await resume())?.reviewChildTasks).toBeUndefined();
+      for (let i = 0; i < count; i++) {
+        await accessor.upsertSingleTask(
+          task('T95' + i, {
+            type: 'subtask',
+            parentId: 'T9003',
+            updatedAt: '2026-12-23T00:00:00Z',
+            notes: ['private update'],
+          }),
+        );
+      }
+      const board = await read();
+      const view = (await resume())!;
+      expect(view.holds.map((h) => h.text)).toContain(stop);
+      expect(view.savedNextAction).toBe(saved.savedNextAction);
+      expect(view.transferAuthorized).toBe(false);
+      expect(view.cursor).toBeNull();
+      expect(leadViewIncomplete(view)).toContain('child task updates');
+      const { budget, ...body } = view;
+      expect(Buffer.byteLength(JSON.stringify(body))).toBe(budget.bytes);
+      for (const page of [board, view]) {
+        expect(page).toHaveProperty('reviewChildTasks');
+        expect(JSON.stringify(page)).not.toContain('private update');
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+      }
+    });
+
+    it('T15798 flags extra child work without losing holds or offering a reusable cursor', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 10; i++) {
+        await accessor.upsertSingleTask(
+          task('T95' + i, {
+            type: 'subtask',
+            parentId: 'T9003',
+            updatedAt: '2026-12-22T04:33:00Z',
+            notes: ['worker report'],
+          }),
+        );
+      }
+      const stop = 'STOP until reviewed '.padEnd(5600, 'x');
+      note('T9003', stamp + stop);
+      const board = await read();
+      expect(board.recheckCursor).toBeNull();
+      expect(board).toMatchObject({ reviewChildTasks: { more: true } });
+      expect(board.roots[2]?.note).toContain(stop);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(view).toMatchObject({
+        cursor: null,
+        reviewChildTasks: { more: true },
+        transferAuthorized: false,
+      });
+      expect(view?.holds.map((h) => h.text)).toContain(stop);
+      const { leadViewIncomplete } = await import('../resume-lead-view.js');
+      expect(leadViewIncomplete(view!)).toContain('child task updates');
+      for (const page of [board, view])
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+    });
+
+    it('T15799 separates legacy version and path context from a local PR action', async () => {
+      queue(pr);
+      const action = 'Review PR #430.';
+      for (const context of ['Watch v1/example.', 'Watch v1.', '5 open items on T4009.']) {
+        continuation({ savedNextAction: context + ' ' + action });
+        expect((await read()).handoff).toMatchObject({
+          success: true,
+          data: { ...saved, savedNextAction: action, historicalContext: context },
+        });
+      }
+      continuation({ savedNextAction: action });
+      expect((await read()).handoff).toEqual({
+        success: true,
+        data: { ...saved, savedNextAction: action },
+      });
+      for (const text of [
+        'Review PR #431.',
+        'Watch v1/example. Review PR #431.',
+        'Watch v1/example. Review PR #430. Merge #431.',
+        'Watch v1/example. Review PR #430. gh pr merge 431',
+        'Watch v1/example. Review PR #430. Recheck 431.',
+        'Watch v1/example. Review PR #430. 431.',
+        'Watch v1/example. Review PR #430. PR 431.',
+        'Watch v1/example. Review PR #430. GH_REPO=other/repo',
+        'Watch v1/example. Review PR #430. Use other/repo.',
+        'Do not proceed on v1/example. Merge #430.',
+        'STOP: keep v1/example offline. Merge #430.',
+        'Watch v1/example. Review PR #430. See pull/431.',
+        'Watch v1/example. Review PR #430. See https://github.com/other/repo/pull/431.',
+        'Watch v1/example. Review other/repo PR #430.',
+        'Watch v1/example. Review PR #430 and 431.',
+      ]) {
+        continuation({ savedNextAction: text });
+        expect((await refused()).roots[0]?.note).toContain(text);
+      }
+    });
+
+    it('T15816 T15589 keeps a long legacy STOP once and pins its original note within the byte ceiling', async () => {
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const savedNextAction = 'Review #431. Holds: STOP ' + 'x'.repeat(4200);
+      const entry = stamp + JSON.stringify({ leadHandoff: { ...saved, savedNextAction } });
+      expect(Buffer.byteLength(JSON.stringify(entry))).toBeLessThan(5120);
+      note('T9001', entry);
+      const board = await refused();
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      if (!view) throw new Error('Expected lead view');
+      for (const result of [board, view]) {
+        expect(result).toMatchObject({
+          status: 'unconfirmed',
+          ambiguousDirection: {
+            text: savedNextAction,
+            boundPr: 430,
+            namedPrs: [431],
+            read: 'cleo show T9001 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+          },
+        });
+        expect(result).not.toHaveProperty('savedNextAction');
+        expect(result).not.toHaveProperty('ambiguousDirection.constraints');
+        expect(JSON.stringify(result).split('x'.repeat(4200))).toHaveLength(2);
+      }
+      const { budget, ...body } = view;
+      expect(budget.bytes).toBe(Buffer.byteLength(JSON.stringify(body)));
+      expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(budget.limitBytes);
+      expect(budget.limitBytes).toBeLessThanOrEqual(8192);
+    });
+
     it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
       const action = 'Review PR #430 at 320 and 390 pixels per T4009';
       continuation({ savedNextAction: action });
@@ -5258,6 +5940,7 @@ describe('project anchors beyond recent sessions', () => {
       // The worker lookup is optional and gives way before any diagnostic.
       const bare = {
         ...board,
+        ownerWait: undefined, // Force overflow even after dropping the extra lookup.
         localOrca: undefined,
         roots: board.roots.map((item) => ({ ...item, title: undefined })),
       };
@@ -8066,6 +8749,74 @@ printf '%s' '${json}'
 });
 
 describe('cleo resume cold start past the briefing cap (T14919)', () => {
+  it.each([
+    'briefing',
+    'resume',
+  ])('T15806: %s classifies each open task once for counts and selections', async (command) => {
+    const db = getNativeTasksDb(root)!;
+    const prepare = db.prepare.bind(db);
+    let evaluations = 0;
+    db.function('probe_status', (status) => {
+      evaluations++;
+      return status;
+    });
+    // Count visits to the first CASE arm, excluding independent epic rollups.
+    vi.spyOn(db, 'prepare').mockImplementation((sql) =>
+      prepare(
+        /^WITH board AS/.test(sql)
+          ? sql.replace("WHEN t.status = 'proposed'", "WHEN probe_status(t.status) = 'proposed'")
+          : sql,
+      ),
+    );
+    const summary =
+      command === 'briefing'
+        ? await computeResumeSummary(root)
+        : (await computeResumeBoard(root, { limit: 2, prs: false, mbx: false, gitPage: false }))
+            .summary;
+    expect(summary.open.ready).toBe(FILLER + 1);
+    expect(summary.ready).toHaveLength(10);
+    expect(summary.respawn).toEqual(['T9002']);
+    expect(summary.waitingOnOwner).toEqual(['T9003']);
+    expect(evaluations).toBe(FILLER + 7);
+  });
+
+  it('T15806: rereads owner waits and claim expiry across pages and invocations', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T20000', { waitingOn: 'owner' });
+    const options = {
+      limit: 1,
+      state: 'waiting-on-owner' as const,
+      prs: false,
+      mbx: false,
+      gitPage: false,
+    };
+    try {
+      setClaimClock(() => Date.parse(FUTURE) - 1);
+      const first = await computeResumeBoard(root, options);
+      expect(first.summary.open).toMatchObject({ active: 1, paused: 1, 'waiting-on-owner': 2 });
+      expect(first.summary.waitingOnOwner).toEqual(['T20000', 'T9003']);
+      expect(first.summary.waitingOn.owner).toEqual({ count: 1, ids: ['T20000'] });
+      expect(first.tasks.items.map((item) => item.id)).toEqual(['T20000']);
+      const cursor = first.tasks.coverage.nextCursor;
+      if (!cursor) throw new Error('missing owner cursor');
+      setClaimClock(() => Date.parse(FUTURE));
+      const second = await computeResumeBoard(root, { ...options, cursor });
+      expect(second.tasks.items.map((item) => item.id)).toEqual(['T9003']);
+      expect(second.tasks.coverage.nextCursor).toBeNull();
+      expect(second.summary.open).toMatchObject({ active: 0, paused: 2 });
+      expect(second.summary.respawn).toEqual(['T9002']);
+      await accessor.updateTaskFields('T20000', { waitingOn: 'ci' });
+      const summary = await computeResumeSummary(root);
+      expect(summary.waitingOnOwner).toEqual(['T9003']);
+      expect(summary.waitingOn.ci).toEqual({ count: 1, ids: ['T20000'] });
+      await expect(computeResumeBoard(root, { ...options, cursor })).rejects.toMatchObject({
+        code: 'E_CURSOR_STALE',
+      });
+    } finally {
+      setClaimClock(null);
+    }
+  });
+
   it('counts and classifies every open task, uncapped', async () => {
     const summary = await computeResumeSummary(root);
     const openTotal = Object.values(summary.open).reduce((sum, n) => sum + n, 0);

@@ -80,6 +80,17 @@ describe('PR context', () => {
       },
     });
   });
+  it.each(['Closes', 'Refs'])('binds a %s directive only to the task it names', async (verb) => {
+    pr.body = `${verb}: T122540 AC1`;
+    const unrelated = await validate();
+    expect(unrelated.ok).toBe(true);
+    if (unrelated.ok) expect(unrelated.atom).not.toHaveProperty('citesTask');
+    pr.body = `${verb}: T12254 AC1`;
+    expect(await validate()).toMatchObject({
+      ok: true,
+      atom: { taskId: 'T12254', citesTask: true },
+    });
+  });
   it('rejects unrelated declared scope despite a task mention and green CI', async () => {
     pr.changedPaths = ['src/unrelated.ts'];
     expect(await validate()).toMatchObject({ ok: false, codeName: 'E_EVIDENCE_CONTENT_MISMATCH' });

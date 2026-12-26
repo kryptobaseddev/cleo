@@ -762,6 +762,38 @@ export interface ResumeLeadHandoff {
   readonly blockers: readonly string[];
   /** Project instruction verbatim, separate from the board navigation command. */
   readonly savedNextAction: string;
+  /** Read-only prose separated from a legacy PR instruction after checking the original note. */
+  readonly historicalContext?: string;
+  /** Subsequent directions, separate from both the action and verified PR evidence. */
+  readonly nextQueue?: LeadQueueItem[];
+}
+
+/** One subsequent PR mentioned in prose. A reported short head is never a verified revision. */
+export interface LeadQueueItem {
+  prNumber: number;
+  head?: string;
+  /** Original entry, including punctuation and conditions. */
+  text: string;
+}
+
+/** Original direction for inspection only. No inferred PR is authorized by this record. */
+export interface AmbiguousDirection {
+  /** Verbatim unless clipped, in which case read returns the complete original note. */
+  text: string;
+  /** The direction exceeded the response budget and only a preview is shown. */
+  clipped?: true;
+  boundPr: number;
+  /** Revision recorded on the checkpoint, even if the live head has moved. */
+  boundHead: string;
+  namedPrs: number[];
+  /** Candidate instruction, never an executable action. */
+  actionText?: string;
+  queue?: Pick<LeadQueueItem, 'prNumber' | 'head'>[];
+  constraints?: string[];
+  /** Original note selector when the direction or its derived details did not fit. */
+  read?: string;
+  /** Omitted while another lead holds the seat. */
+  confirmCommand?: string;
 }
 
 /**
@@ -891,13 +923,21 @@ export interface ResumeLeadChecks {
  * the lead role.
  */
 export interface ResumeLeadView {
+  /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
+  reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /**
    * First when another live session holds the lead seat: names it and marks this view
    * read-only. Every command in the view is then a read.
    */
   notice?: string;
-  /** The saved instruction, verbatim. */
-  savedNextAction: string;
+  /** The saved instruction, absent when the text conflicts with the checkpoint target. */
+  savedNextAction?: string;
+  /** Context only. The pinned read returns the original, unsplit checkpoint. */
+  historicalContext?: { text: string; read: string };
+  /** Unverified legacy text, preserved without shortening or executing it. */
+  ambiguousDirection?: AmbiguousDirection;
+  /** Later PRs in the order the lead named them. */
+  nextQueue?: LeadQueueItem[];
   /**
    * `checked`: the saved evidence still matches. `partial`: read the omitted
    * holds or blockers before acting. `superseded`: it is held or
@@ -919,11 +959,13 @@ export interface ResumeLeadView {
   /** Set only when the action alone exceeds the budget: the command that prints it whole. */
   clipped?: string;
   /** Where the handoff is stored and what it points at. */
-  checkpoint: {
+  checkpoint: Partial<ResumeCheckpointFreshness> & {
     /** The continuation root holding the handoff. */
     taskId: string;
     /** When it was saved (ISO-8601). */
     savedAt: string | null;
+    /** Native tool lifecycle for the last recorded lead. Never approval. */
+    ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
     /** The checkpoint PR with its saved head and live state, for a PR handoff. */
     pr?: { number: number; head: string; state: ActionPrStatus };
     /** The checkpoint task and its saved status, for a task handoff. */
@@ -1010,8 +1052,8 @@ export interface ResumeLeadView {
   omitted?: ResumeLeadOmission[];
   /** Cursor for `more.lead`: that read answers `unchanged` while this evidence stands. Null when it cannot be bound. */
   cursor: string | null;
-  /** The longer reads: every root note, and the full board. */
-  more: { lead: string; board: string };
+  /** The full board and the recheck read. A child report gap may replace the latter when cursor is null. */
+  more: { lead?: string; board: string };
   /**
    * Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to:
    * 4096, 8192, or 8288 when only the count of jobs left out passes 8192.
@@ -1200,6 +1242,8 @@ export interface ResumeProjectAnchors {
       newerRootTaskIds?: readonly string[];
       /** A truncated or ambiguous action stays unknown. */
       actionPrStatus?: ActionPrStatus;
+      /** Live comparison of the typed handoff when the action is PR-bound. */
+      checkpoint?: ResumeCheckpointFreshness;
       /** Unverified, never clipped. Use the lead read for holds that exceed the preview budget. */
       reportedBlockers?: readonly string[];
       /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
@@ -1266,22 +1310,49 @@ export interface ResumeLeadCheckpointRecovery {
   };
 }
 
+/** Live drift from the saved PR revisions. A skipped or incomplete check cannot prove freshness. */
+export interface ResumeCheckpointFreshness {
+  /** Confirmed changes take precedence over gaps in the remaining evidence. */
+  freshness: 'fresh' | 'aging' | 'stale' | 'unknown';
+  /** PR numbers grouped by the change since the checkpoint, without the recovery preview cap. */
+  prChanges?: { merged?: number[]; closed?: number[]; headMoved?: number[]; unknown?: number[] };
+  /** Merged PRs targeting the default branch strictly after the checkpoint. Null when unavailable. */
+  mergesToMainSince?: number | null;
+}
+
 /** Last-checkpoint timing shown on resume surfaces; it never grants lead authority. */
-export interface ResumeLeadCheckpointAge {
+export interface ResumeLeadCheckpointAge extends ResumeCheckpointFreshness {
   /** ISO time of the last local checkpoint. */
   at: string;
   /** Whole minutes since the local checkpoint. */
   minutes: number;
   /** Human-readable checkpoint age. */
   text: string;
-  /** Freshness label; age alone never establishes holder liveness. */
-  freshness: 'fresh' | 'aging' | 'stale';
   /** ISO time of the last successful external-fact refresh. */
   externalAt: string | null;
   /** Whole minutes since the external-fact refresh. */
   externalMinutes: number | null;
   /** Human-readable external-fact age. */
   externalText: string | null;
+  /** A tool returning says nothing about approval. No observer means unknown. */
+  ownerWait?:
+    | { state: 'unknown'; read?: 'cleo session board --lead --crash-checkpoint' }
+    | {
+        state: 'unknown';
+        reason: 'unverified-start';
+        provider: string;
+        sessionId: string;
+        since: string;
+        read?: 'cleo session board --lead --crash-checkpoint';
+      }
+    | { state: 'pending'; provider: string; sessionId: string; since: string; count: number }
+    | { state: 'interrupted'; provider: string; sessionId: string; since: string }
+    | {
+        state: 'returned' | 'interrupted' | 'failed';
+        provider: string;
+        sessionId: string;
+        at: string;
+      };
   /** Seat transfer that made the current holder, when one happened. */
   transfer?: { from: string; to: string; reason: 'session-ended' | 'process-dead'; at: string };
   /** Bounded saved intent and recovery-item preview; only its read when the board has no room. */
@@ -1290,7 +1361,7 @@ export interface ResumeLeadCheckpointAge {
 
 /**
  * The compact board summary `cleo briefing` and `cleo session start` carry by
- * default: whole-store counts and the work to pick up, no PR reads.
+ * default: whole-store counts, the work to pick up and checkpoint drift when available.
  */
 export interface ResumeSummary {
   /** Last durable lead checkpoint age and bounded recovery preview, when one exists. */

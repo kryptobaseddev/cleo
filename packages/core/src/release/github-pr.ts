@@ -11,7 +11,7 @@ import type {
   PRResult,
   RepoIdentity,
 } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 
 // Re-export contract types so existing consumers that import from this module
 // keep working. New code SHOULD import directly from `@cleocode/contracts`.
@@ -98,10 +98,10 @@ export function ghTimeoutReason(what: string): string {
 export function isGhCliAvailable(): boolean {
   try {
     // T12689: bounded like every evidence gh query — a hung gh is "unavailable".
-    execFileSync(
+    execQuerySync(
       'gh',
       ['--version'],
-      boundedExecOptions({ stdio: 'pipe', timeout: ghQueryTimeoutMs() }),
+      boundedExecOptions({ encoding: 'utf-8', stdio: 'pipe', timeout: ghQueryTimeoutMs() }),
     );
     return true;
   } catch {

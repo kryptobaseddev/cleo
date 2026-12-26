@@ -12,10 +12,14 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import {
+  bindTestSession,
+  createTestDb,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
@@ -24,7 +28,9 @@ import { completeTaskStrict } from '../complete.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import { recordTaskDone } from '../done-record.js';
 import { taskEvidenceKindReport } from '../evidence.js';
+import { appendGateAuditLine, getGateAuditPath } from '../gate-audit.js';
 import { dataReceiptRoute, isDataReceiptPath } from '../gate-notes.js';
+import { buildReviewPacket, LOCAL_REVIEW, recordReviewVerdict } from '../review-verdict.js';
 
 const RECEIPT = '.capture/run-12077/manifest.private.json';
 
@@ -281,15 +287,116 @@ describe('T14557 AC4: an ops task closes with a decision, a canonical document a
       satisfies: 'all',
       deps,
     });
-    expect(plan.ready, JSON.stringify([plan.blockers, plan.changeSet.warnings])).toBe(true);
+    expect(plan.ready).toBe(false);
+    expect(plan.blockers.map((b) => b.code)).toEqual(['review-required']);
+    expect(plan.next?.command).toContain(`cleo done ${id} --satisfies`);
     expect(plan.gates.map((g) => g.gate)).toEqual(['implemented']);
     const implemented = plan.gates[0]?.evidence ?? '';
     expect(implemented).toContain(`decision:${decision.id}`);
     expect(implemented).toContain(`.cleo/blobs/blobs/${doc}`);
     expect(implemented).toContain(`.cleo/blobs/blobs/${receipt}`);
 
-    const done = await recordTaskDone(id, { projectRoot: root, cwd: root, satisfies: 'all', deps });
+    const writer = await bindTestSession(env, 'ses_worker');
+    const done = await recordTaskDone(id, {
+      projectRoot: root,
+      cwd: root,
+      satisfies: 'all',
+      deps,
+      agent: 'worker',
+    });
     expect(done.success, JSON.stringify(done)).toBe(true);
+    const verifier = await bindTestSession(env, 'ses_verifier');
+    const verified = await validateGateVerify(root, {
+      taskId: id,
+      gate: 'implemented',
+      evidence: implemented,
+      sessionId: verifier,
+      agent: 'verifier',
+    });
+    expect(verified.success, JSON.stringify(verified)).toBe(true);
+    const recorded = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(recorded.next?.command).toContain(`cleo review packet local --task ${id}`);
+    // A torn line must not hide subsequent writers or block a valid review.
+    appendFileSync(getGateAuditPath(root), `{"taskId":"${id}",\n`);
+    // Older done writes exist only in the gate audit file.
+    await appendGateAuditLine(root, {
+      timestamp: new Date().toISOString(),
+      taskId: id,
+      gate: 'implemented',
+      action: 'set',
+      agent: 'earlier',
+      sessionId: 'ses_earlier',
+      passed: true,
+      override: false,
+    });
+    const reviewer = await bindTestSession(env, 'ses_peer');
+    const author = await bindTestSession(env, 'ses_author');
+    await env.accessor.claimTask(id, { sessionId: author, agentId: 'author', mode: 'acquire' });
+    const packet = await buildReviewPacket(root, LOCAL_REVIEW, id);
+    expect(packet.diff).toContain(decision.id);
+    const verdict = (
+      ac: string,
+      sessionId = reviewer,
+      outcome: 'met' | 'unmet' = 'met',
+      agent = 'peer',
+    ) =>
+      recordReviewVerdict(
+        root,
+        {
+          taskId: id,
+          prNumber: LOCAL_REVIEW,
+          ac,
+          verdict: outcome,
+          reason: 'Verified the decision and receipt.',
+          packetSha256: packet.packetSha256,
+        },
+        {
+          env: {
+            CLEO_SESSION_ID: sessionId,
+            CLEO_AGENT_ID: agent,
+          },
+        },
+      );
+    // Neither evidence writer claimed this task or left a commit trailer.
+    for (const session of [author, writer, verifier]) {
+      await expect(verdict('AC1', session)).rejects.toMatchObject({
+        message: expect.stringContaining('author'),
+        fix: expect.stringContaining('cleo review verdict'),
+      });
+    }
+    for (const agent of ['worker', 'verifier']) {
+      await expect(verdict('AC1', reviewer, 'met', agent)).rejects.toThrow(/author/);
+    }
+    const accepted = await verdict('AC1');
+    expect(accepted.authors.agentIds).toContain('earlier');
+    expect(accepted.authors.sessionIds).toContain('ses_earlier');
+    await verdict('AC2');
+    expect(await completeTaskStrict(root, id)).toMatchObject({
+      success: false,
+      error: {
+        message: expect.stringContaining('AC3'),
+        fix: expect.stringContaining('cleo review verdict'),
+      },
+    });
+    await verdict('AC3', reviewer, 'unmet');
+    expect(await completeTaskStrict(root, id)).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('unmet') },
+    });
+    await verdict('AC3');
+    // A late dispatch audit row must disqualify a previously accepted reviewer.
+    await env.accessor.appendLog({
+      taskId: id,
+      action: 'gate.set',
+      sessionId: reviewer,
+      actor: 'peer',
+    });
+    expect(await completeTaskStrict(root, id)).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('author') },
+    });
+    const independent = await bindTestSession(env, 'ses_independent');
+    for (const ac of ['AC1', 'AC2', 'AC3']) await verdict(ac, independent, 'met', 'independent');
     // cleo complete: re-validates every hard atom and owes no code gate.
     const completed = await completeTaskStrict(root, id);
     expect(completed.success, JSON.stringify(completed)).toBe(true);

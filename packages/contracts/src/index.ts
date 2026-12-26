@@ -3325,7 +3325,17 @@ export {
   type CollectionKey,
   DEFAULT_IDENTITY_FIELD,
 } from './collection-keys.js';
-
+// === Crash-worker recovery inventory (T15780) ===
+export type {
+  CrashWorkerGitState,
+  CrashWorkerRow,
+  CrashWorkersReport,
+  CrashWorkersSummary,
+  CrashWorkersUncleanStop,
+  ProviderFailureKind,
+  UncleanStopSource,
+  WorkerFlightOutcome,
+} from './crash-workers.js';
 // === Typed-decision contracts (T12489 · epic T12486) ===
 export type {
   ChoiceDecisionAnswer,
@@ -3398,7 +3408,6 @@ export type {
   DecisionSiteTextClass,
 } from './decide-sites.js';
 export { DECISION_RUNGS, DECISION_SITE_MODES } from './decide-sites.js';
-
 export type {
   NexusAccountErrorCode,
   NexusAccountMe,

@@ -1,6 +1,6 @@
 # CLEO Protocol
 
-Version: 2.62.0 | CLI-only dispatch | `cleo <command> [args]`
+Version: 2.64.0 | CLI-only dispatch | `cleo <command> [args]`
 
 <!-- CLEO-INJECTION:section=session-start -->
 ## Universal protocol
@@ -11,7 +11,7 @@ Version: 2.62.0 | CLI-only dispatch | `cleo <command> [args]`
 4. **Act.** Use the repair matrix: scope, evidence, repair class, proposed operation, prerequisites, verification and recovery. Automatic repairs must be bounded and reversible. The calling agent supplies sourced resolutions for ambiguous findings; owner decisions stay explicit. No background LLM is required for repair.
 5. **Verify.** Run relevant checks, record validated evidence, then complete. Report unresolved or failed findings and missing coverage, not success.
 6. **Learn.** Log incidents via `cleo memory observe` (source, project, revision, observation, correction, verification). Lessons default to global. Use `--type lesson --scope project` for project rules. Preserve historical handoffs and present corrections separately. Avoid empty completion traces.
-7. **Ask the owner.** Decide routine choices yourself with a decision tool (`ct-council`, `ct-consensus-voter`, non-author review, goal engine), record why and proceed. Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; owner-reserved items: force/takeOver grants (never self-issued), branch-protection or deploy bypasses, kind:human goal criteria naming the owner, anything the owner explicitly reserved. Each goes through the ask tool (`AskUserQuestion` or the provider equivalent) with concrete selectable options, recommended first, with trade-offs. Never ask in prose or bury a question in a response. Subagents never ask the human; they return the question and options to their orchestrator, which asks. No ask tool or answer yet: park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` (`--via ask-tool` if relayed) requeues it.
+7. **Ask the owner.** Decide routine choices yourself with a decision tool (`ct-council`, `ct-consensus-voter`, non-author review, goal engine), record why and proceed. For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision. Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; owner-reserved items: branch-protection or deploy bypasses, kind:human goal criteria naming the owner, anything the owner explicitly reserved. Each goes through the ask tool (`AskUserQuestion` or the provider equivalent) with concrete selectable options, recommended first, with trade-offs. Never ask in prose or bury a question in a response. Subagents never ask the human; they return the question and options to their orchestrator, which asks. No ask tool or answer yet: park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` (`--via ask-tool` if relayed) requeues it.
 8. **Reply lean.** Answer first: line one is the result, answer or decision; then only needed evidence and what was skipped or unverified. No preamble, recap or routine status chatter: report only when done or step 7 applies.
 
 See `cleo <command> --help`. `cleo show <id>` names hidden fields in `_withheld`; `--full` shows them. No `_withheld` means a complete record.
@@ -40,7 +40,7 @@ Before acting, run `cleo briefing inject --section <name>` for the relevant sect
 1. `cleo current` or `cleo next` → pick task
 2. `cleo focus {id}` → orient: identity + blockers + ready wave + docs + brain context
 3. Check authority, coverage and source evidence; do the work
-4. Close it. PR work: on a branch, open a PR whose body has `Closes: T#### AC1,AC2` (`Refs:` for partial delivery), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task (ADR-099). No-PR work: `cleo done {id} --plan`, record what it names, then `cleo complete {id}`
+4. Close it. PR work: on a branch, open a PR whose body has `Closes: T#### AC1,AC2` (`Refs:` for partial delivery), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task (ADR-099). For no-PR work, record evidence from `cleo done {id} --plan`. In strict mode before `cleo complete {id}`, a non-author checks `cleo review packet local --task {id}` and records `met` per AC via `cleo review verdict local`.
 5. `cleo next` → continue or stop
 
 Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every status), `cleo list --parent <id>` for direct children only — never bare `cleo list` for browsing. Create: `cleo add --type task --parent <epicId> --title "..." --acceptance "..."` (`--acceptance` required on every task). Before editing a symbol: `cleo nexus impact <symbol>`; an empty footprint alone never establishes `NONE`.
@@ -56,7 +56,7 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 | Stopping or budget ≈ 80% | No handoff: commit or `cleo update <id> --note`; `cleo resume` derives it |
 | Multiple related tasks ready in parallel | Run `cleo orchestrate ready <epicId>` for the wave set |
 | Before merging a PR | `cleo done --from-merge <pr> --dry-run` checks its `Closes:`/`Refs:` lines against the store |
-| No-PR work, about to call `cleo complete` | `cleo done <id> --plan`, record what it names, then complete |
+| Before no-PR completion | `cleo done <id> --plan` → evidence → local verdicts (strict) → `cleo complete <id>` |
 | Writing a canonical doc (spec/adr/research/handoff/note/llm-readme) | Update the existing doc first (`cleo docs update <slug>`); else `cleo docs add --type <kind> --slug <kebab-handle>` — NEVER raw fs write to `.cleo/adrs/`, `.cleo/research/`, `.cleo/agent-outputs/`, or `docs/` |
 | Reading an ADR/spec/research note/handoff | `cleo docs fetch <slug>` — never grep the filesystem for them |
 | New device, restore or migration; known repo "Not inside a CLEO project"; unreachable registry path; nexus `ENOENT` | `cleo doctor global-delivery` (hub + skills resolve; `--repair`), `cleo doctor projects` (dry run; `--apply`/`--rollback <id>`), `cleo doctor project-identity`, `cleo doctor --all-projects`, `cleo nexus projects clean --orphans --dry-run` (`--dry-run` mandatory: it deletes moved projects), `cleo doctor credentials`; report. Never delete rows of projects that may have moved |

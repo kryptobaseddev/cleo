@@ -86,6 +86,17 @@ const runs = z
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
   governed: runs.nullish().catch(null),
+  reviewChildTasks: z
+    .object({
+      ids: z
+        .array(z.string().regex(/^[A-Za-z0-9_-]{1,80}$/))
+        .min(1)
+        .max(8),
+      more: z.literal(true).optional(),
+    })
+    .or(z.literal('incomplete'))
+    .optional()
+    .catch('incomplete'),
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),
@@ -229,6 +240,8 @@ function projectEvidence(value: Board) {
         data.governed.gaps?.length))
   )
     incomplete.push('governed runs');
+  if (data.reviewChildTasks === 'incomplete' || data.reviewChildTasks?.more)
+    incomplete.push('child task updates');
   const { harnessJobs: jobs, next } = data;
   if ((jobs && (!jobs.available || jobs.omitted)) || (next && next !== 'cleo session board'))
     incomplete.push('jobs');
@@ -338,7 +351,11 @@ export function createLeadStartup(read: ReadBoard) {
       }
       // A consumer may manipulate its copy while composing model context.
       const result = projectEvidence(value);
-      if (value.recheckCursor && !result.incomplete.includes('governed runs'))
+      if (
+        value.recheckCursor &&
+        !result.incomplete.includes('governed runs') &&
+        !result.incomplete.includes('child task updates')
+      )
         retained = { root: projectRoot, value: structuredClone(value) };
       return result;
     } catch {

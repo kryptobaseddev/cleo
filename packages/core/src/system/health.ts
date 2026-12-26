@@ -1103,14 +1103,46 @@ export async function checkHeavyCommandHooks(projectRoot: string): Promise<Docto
  * runtime, so a missing bin is informational (`ok`) unless an opted-in npm
  * lookup found the package.
  *
+ * @remarks
+ * When gate writes require signing, the check also authenticates with the
+ * local broker so an agent can diagnose a refused goal close without a write.
+ *
  * @param projectRoot - absolute project root (cwd of `cleo-goal status --json`)
  * @param options - `checkUpdates` asks npm for the latest version (network)
  * @returns the `goal_runtime` check
+ * @example
+ * ```ts
+ * const check = await checkGoalRuntime(process.cwd(), { checkUpdates: false });
+ * if (check.status === 'warning') process.stderr.write(check.message);
+ * ```
  * @task T13819
  */
 export async function checkGoalRuntime(
   projectRoot: string,
   options: { readonly checkUpdates?: boolean } = {},
+): Promise<DoctorCheck> {
+  const runtime = await checkGoalBin(projectRoot, options);
+  if (
+    !process.env['CLEO_AGENT_ROLE']?.trim() &&
+    !process.env['CLEO_SIGNING_BROKER_SOCKET']?.trim() &&
+    process.env['CLEO_REQUIRE_ATTESTATION'] !== '1'
+  )
+    return runtime;
+  const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
+  const broker = resolveBrokerClientFromEnv(process.env, { allowDefaultSocket: true });
+  if (await broker?.whoami().catch(() => null)) return runtime;
+  const { GOAL_SIGNING_FIX } = await import('../goal/runtime.js');
+  return {
+    ...runtime,
+    status: 'warning',
+    message: `${runtime.message}. Goal close cannot authenticate this process with a signing broker.`,
+    fix: [runtime.fix, GOAL_SIGNING_FIX].filter(Boolean).join(' '),
+  };
+}
+
+async function checkGoalBin(
+  projectRoot: string,
+  options: { readonly checkUpdates?: boolean },
 ): Promise<DoctorCheck> {
   const { GOAL_INSTALL_COMMAND, GOAL_PACKAGE, inspectGoalRuntime, readGoalStatus } = await import(
     '../goal/runtime.js'

@@ -177,8 +177,10 @@ export {
 export {
   configureLocalTaskV1Projection,
   createTaskV1ProjectionEmitter,
+  createTaskV1ResultReporter,
   emitLocalTaskV1Projection,
   type TaskV1ProjectionEmitterOptions,
+  type TaskV1ResultReporterOptions,
 } from './task-v1-emitter.js';
 export {
   type GatewayOperationKey,

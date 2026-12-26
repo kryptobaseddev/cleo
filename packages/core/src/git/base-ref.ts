@@ -18,8 +18,7 @@
  * @task T15353
  */
 
-import { execFileSync } from 'node:child_process';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { discoveryEnv } from './work-tree.js';
 
 /** Safe git branch name: prevents ref traversal or option injection (T15381). */
@@ -129,7 +128,7 @@ export interface ResolvedDefaultBranchRef {
  */
 function git(root: string, args: readonly string[]): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       ['--no-replace-objects', ...args],
       boundedExecOptions({

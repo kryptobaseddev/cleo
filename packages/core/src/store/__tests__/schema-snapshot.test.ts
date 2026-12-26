@@ -7,6 +7,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  prefetchTableColumns,
   schemaObjectExists,
   schemaObjectSql,
   tableColumns,
@@ -176,5 +177,82 @@ describe('withSchemaSnapshot (T15076)', () => {
     expect(Object.hasOwn(db, 'prepare')).toBe(true); // the test's own counter
     expect(schemaObjectExists(db, 'table', 'a')).toBe(true);
     expect(prepared).toHaveLength(2);
+  });
+
+  it('T15807 AC1: prefetches a bounded table subset in one narrowed query without scanning unrelated tables or views', () => {
+    const { db, prepared } = store();
+    db.exec(`
+      CREATE TABLE b (id TEXT PRIMARY KEY, name TEXT);
+      CREATE TABLE unused_big (id TEXT PRIMARY KEY, c1 TEXT, c2 TEXT, c3 TEXT);
+      CREATE VIEW v_unused AS SELECT id, c1 FROM unused_big;
+    `);
+    prepared.length = 0;
+    withSchemaSnapshot(db, () => {
+      prefetchTableColumns(db, ['a', 'b', 'missing_tbl']);
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x']);
+      expect(tableColumns(db, 'b').map((c) => c.name)).toEqual(['id', 'name']);
+      expect(tableColumns(db, 'missing_tbl')).toEqual([]);
+    });
+    // 1 sqlite_master read + 1 narrowed IN (?, ?) column query (zero view reads, zero missing-table queries).
+    expect(prepared).toHaveLength(2);
+    expect(prepared[1]).toContain('m.name IN (?, ?)');
+    expect(prepared[1]).not.toContain("'view'");
+  });
+
+  it('T15807 AC2: keeps views, attached scopes, DDL invalidation, and ROLLBACK accurate', () => {
+    const { db, prepared } = store();
+    db.exec(`
+      CREATE TABLE b (id TEXT PRIMARY KEY, y TEXT);
+      CREATE VIEW v_a AS SELECT id, x FROM a;
+      ATTACH DATABASE ':memory:' AS aux;
+      CREATE TABLE aux.only_aux (id TEXT PRIMARY KEY);
+    `);
+    prepared.length = 0;
+    withSchemaSnapshot(db, () => {
+      // Narrowed prefetch + view lookup + attached-only table (not in main -> []).
+      prefetchTableColumns(db, ['a', 'b']);
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x']);
+      expect(tableColumns(db, 'v_a').map((c) => c.name)).toEqual(['id', 'x']);
+      expect(tableColumns(db, 'only_aux')).toEqual([]);
+
+      // Broad unprefetched access promotes to bulk table-only read (still excluding views).
+      db.exec('CREATE TABLE c (id TEXT); CREATE TABLE d (id TEXT);');
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x']);
+      expect(tableColumns(db, 'c').map((c) => c.name)).toEqual(['id']);
+      const beforeD = prepared.length;
+      expect(tableColumns(db, 'd').map((c) => c.name)).toEqual(['id']);
+      expect(prepared).toHaveLength(beforeD);
+
+      // ROLLBACK undoes DDL and never leaves stale prefetched columns.
+      db.exec('BEGIN');
+      db.exec('ALTER TABLE a ADD COLUMN rolled_back TEXT');
+      prefetchTableColumns(db, ['a']);
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x', 'rolled_back']);
+      db.exec('ROLLBACK');
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x']);
+    });
+  });
+
+  it('T15807 AC3: falls back cleanly to per-table reads when the pragma_table_info join fails', () => {
+    const { db } = store();
+    db.exec('CREATE TABLE b (id TEXT PRIMARY KEY, y TEXT); CREATE TABLE c (id TEXT);');
+    const origPrepare = db.prepare;
+    let joinAttempts = 0;
+    db.prepare = ((sql: string) => {
+      if (sql.includes('pragma_table_info(m.name)')) {
+        joinAttempts += 1;
+        throw new Error('simulated table_info join unavailable');
+      }
+      return origPrepare.call(db, sql);
+    }) as DatabaseSync['prepare'];
+    withSchemaSnapshot(db, () => {
+      prefetchTableColumns(db, ['a', 'b']);
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x']);
+      expect(tableColumns(db, 'b').map((c) => c.name)).toEqual(['id', 'y']);
+      expect(tableColumns(db, 'c').map((c) => c.name)).toEqual(['id']);
+      // Repeated reads stay cached without retrying the broken join.
+      expect(tableColumns(db, 'a').map((c) => c.name)).toEqual(['id', 'x']);
+    });
+    expect(joinAttempts).toBe(1);
   });
 });

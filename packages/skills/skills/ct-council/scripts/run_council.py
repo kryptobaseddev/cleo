@@ -16,8 +16,8 @@ It does NOT spawn agents itself (the orchestrator does that — see SKILL.md
   4. Store write (T13363 AC2): a validated `output.md` is ALSO pushed into the
      CleoDocs store as a sectioned `note` doc (slug `council-run-<run_id>`)
      via `cleo docs add` / `cleo docs update` (idempotent re-ingest updates
-     the same doc). The store write is ADDITIVE and NON-FATAL — the raw run
-     dir + JSONL telemetry remain the audit source of truth.
+     the same doc). Store failures are recorded in INDEX.jsonl and fail ingest;
+     the raw run dir + JSONL telemetry remain the audit source of truth.
   5. A `--scenario` flag that names the shakedown (1..8) for telemetry
      filtering and exit-criteria reporting.
 
@@ -248,8 +248,8 @@ def cmd_validate(args) -> int:
 # The run's output document (assembled output.md — one `##` phase per agent)
 # is pushed into the CleoDocs store so concurrent multi-agent edits land as
 # CRDT-merged sections instead of loose files. Raw run artifacts under
-# .cleo/council-runs/ stay the telemetry source of truth; the store write is
-# additive and non-fatal (a failure warns and ingest continues).
+# .cleo/council-runs/ stay the telemetry source of truth; a store failure is
+# recorded in INDEX.jsonl and makes ingest exit nonzero.
 
 def docs_slug_for_run(run_id: str) -> str:
     """Stable per-run store slug: `council-run-<run_id>` (kebab-case, ≤80 chars)."""
@@ -279,8 +279,8 @@ def resolve_docs_owner(args) -> str | None:
     session the CLI binds to (`cleo session status`; under Claude Code only
     CLAUDE_CODE_SESSION_ID is set, and the CLI resolves it).
 
-    Returns None when no owner can be determined — the caller then skips the
-    store write (non-fatal).
+    Returns None when no owner can be determined — the caller then records the
+    skip and fails ingest.
     """
     owner = getattr(args, "owner", None)
     if owner:
@@ -473,18 +473,48 @@ def cmd_ingest(args) -> int:
 
     # T13363 AC2 — push the run's output document into the CleoDocs store, AFTER
     # the telemetry record and the INDEX entry exist (the audit source of truth).
-    # Additive + non-fatal; docs_slug is stamped only when the write succeeded.
-    if not getattr(args, "no_store", False):
-        owner = resolve_docs_owner(args)
-        if owner is None:
-            print(
-                "⚠️  Store write skipped — no owner (pass --owner <id>, set CLEO_SESSION_ID, "
-                "or start a cleo session)",
-                file=sys.stderr,
-            )
-        elif push_run_to_docs_store(run_dir=run_dir, meta=meta, content=md, owner=owner) and meta.get("run_id"):
-            _upsert_index(run_dir.parent, meta["run_id"], {"docs_slug": docs_slug_for_run(meta["run_id"])})
-    return 0
+    # Every skip is indexed; a missing owner or refused write also fails ingest.
+    run_id = meta.get("run_id")
+    if getattr(args, "no_store", False):
+        if run_id:
+            _upsert_index(run_dir.parent, run_id, {
+                "docs_slug": None,
+                "docs_store_status": "skipped",
+                "docs_store_skip_reason": "--no-store",
+            })
+        return 0
+
+    owner = resolve_docs_owner(args)
+    if owner is None:
+        print(
+            "❌ Store write skipped — no owner (pass --owner <id>, set CLEO_SESSION_ID, "
+            "or start a cleo session)",
+            file=sys.stderr,
+        )
+        if run_id:
+            _upsert_index(run_dir.parent, run_id, {
+                "docs_slug": None,
+                "docs_store_status": "skipped",
+                "docs_store_skip_reason": "no-owner",
+            })
+        return 1
+
+    if push_run_to_docs_store(run_dir=run_dir, meta=meta, content=md, owner=owner):
+        if run_id:
+            _upsert_index(run_dir.parent, run_id, {
+                "docs_slug": docs_slug_for_run(run_id),
+                "docs_store_status": "stored",
+                "docs_store_skip_reason": None,
+            })
+        return 0
+
+    if run_id:
+        _upsert_index(run_dir.parent, run_id, {
+            "docs_slug": None,
+            "docs_store_status": "failed",
+            "docs_store_skip_reason": "store-write-failed",
+        })
+    return 1
 
 
 _STATUS_GLYPH = {
@@ -655,7 +685,10 @@ def cmd_reindex(args) -> int:
         }
         # Preserve existing ingest-time fields if present.
         prior = existing.get(rid, {})
-        for k in ("ingested_at", "validation", "verdict_recommendation", "tokens", "wall_clock_seconds"):
+        for k in (
+            "ingested_at", "validation", "verdict_recommendation", "tokens", "wall_clock_seconds",
+            "docs_slug", "docs_store_status", "docs_store_skip_reason",
+        ):
             if k in prior:
                 entry[k] = prior[k]
 

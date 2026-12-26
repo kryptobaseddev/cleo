@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.62.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.64.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -238,6 +238,8 @@ HIGH/CRITICAL requires reviewing affected callers before editing. For stale, par
 
 <!-- CLEO-INJECTION:section=orchestration -->
 ## Orchestration (for epics ≥ 5 tasks)
+
+**Task claims.** For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision. Inspect the session in `E_TASK_CLAIMED` details. An ended or orphaned session is closed. Silence, an old checkpoint or a missing session row alone cannot prove death. If a dead process still has an active session, confirm its identity and end the session first. Record the evidence with `cleo update <id> --note "<why>"`. This rule does not transfer the lead seat.
 
 | Goal | Command |
 |------|---------|

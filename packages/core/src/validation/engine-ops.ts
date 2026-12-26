@@ -66,6 +66,7 @@ import {
   appendForceBypassLine,
   appendGateAuditLine,
   appendSignedGateAuditLine,
+  evidenceWriter,
 } from '../tasks/gate-audit.js';
 import { describeGateNotes } from '../tasks/gate-notes.js';
 import { readAllowCachedGates } from '../tasks/gate-result-cache.js';
@@ -1270,6 +1271,10 @@ export async function validateGateVerify(
     task.updatedAt = now;
 
     const satisfiesBindingRows = buildSatisfiesAcBindingRows(taskId, evidenceStored);
+    const writer =
+      isWriteRequiringEvidence || typedExecution
+        ? await evidenceWriter(projectRoot, sessionId, agent)
+        : null;
     const persistVerification = () =>
       accessor.transaction(async (tx) => {
         if (typedExecution) {
@@ -1319,6 +1324,10 @@ export async function validateGateVerify(
           updatedAt: now,
         });
         await tx.insertAcBindings(satisfiesBindingRows);
+        // The gate file can lag this transaction. Never expose evidence without its writer.
+        if (writer) {
+          await tx.appendLog({ action: 'gate.verify', taskId, ...writer });
+        }
         if (typedExecution && verification.gateResults) {
           const results = verification.gateResults;
           await tx.insertAcBindings(
@@ -1336,6 +1345,7 @@ export async function validateGateVerify(
             action: 'gate.verify.typed',
             taskId,
             actor: typedExecution.identity.actor,
+            sessionId: writer?.sessionId,
             details: createTaskGateReceipt(results, verification.passed),
           });
         }
