@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol.
 metadata:
-  version: 2.63.0
+  version: 2.64.0
   tier: core
   install: harness
   covers:
@@ -44,8 +44,8 @@ status chatter: report only when done or when a closed-list decision is needed.
 - **Subagents never ask the human.** Return a closed-list question with its options to your
   orchestrator (`blocked` plus `{question, options[{label, description}], recommended}`
   in the manifest); the orchestrator asks via its ask tool.
-- **No ask tool, or no answer yet:** park it with `cleo ask <taskId> --request '<that JSON>'` and
-  continue with `cleo next`; `cleo ask answer <decisionId> --option <label>` resumes the task; `cleo ask show <decisionId>` reads the answer back.
+- Before opening any dialog, park it with `cleo ask <taskId> --request '<that JSON>'`. Wait for its decision ID, then show the same question and options. With no tool or answer, leave it parked and continue with `cleo next`.
+  After a crash, follow `pendingQuestions.read` or check `ownerInput` and run `cleo ask show <decisionId>`. Reuse the ID. Relay only the owner's choice with `cleo ask answer <decisionId> --option <label> --via ask-tool`.
 
 ## Project identity and moving between devices
 
