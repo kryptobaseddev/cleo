@@ -93,7 +93,6 @@ import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { WaitSeat } from './resume-lead.js';
 import type { LeadHoldSource } from './resume-lead-view.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
-import { duplicateSessions } from './role-guard.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
 export const RESUME_STATE_ORDER: readonly ResumeStateClass[] = [
@@ -1613,7 +1612,7 @@ async function leadInputs(
     pages,
     target,
     observation: seat.incumbent,
-    copies: await duplicateSessions(projectRoot),
+    copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
     waitSeat,
     live,
     ...checkpointEvidence(bindings, live),
@@ -4944,7 +4943,7 @@ async function readResumeBoardSnapshot(
 
   const board: ResumeBoard = {
     generatedAt: new Date().toISOString(),
-    ...(await duplicateSessions(projectRoot)),
+    ...(await (await import('./role-guard.js')).duplicateSessions(projectRoot)),
     // Before the long sections: budget truncation drops keys from the end, so the
     // pointers to each full view outlive the rows they stand for.
     sections,

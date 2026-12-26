@@ -179,25 +179,19 @@ function emptyOmitted(): LeadCrashCheckpoint['omitted'] {
   return { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 };
 }
 
-function parseCheckpoint(value: unknown): LeadCrashCheckpoint | null {
-  const parsed = checkpointSchema.safeParse(value);
-  return parsed.success ? parsed.data : null;
-}
-
 /**
- * Read the recorded incumbent without probing remote services or transferring authority.
- * @remarks Check session liveness separately before giving this seat priority.
- * @param projectRoot - Project directory.
- * @returns The validated active checkpoint, or null when there is none.
+ * Validate a stored lead checkpoint without probing remote services.
+ * @remarks Check the phase and session liveness separately before giving this seat priority.
+ * @param value - The project metadata entry.
+ * @returns The parsed checkpoint, or null for an absent or invalid entry.
  * @example
  * ```typescript
- * const incumbent = (await readActiveLeadSeat(root))?.sessionId;
+ * const checkpoint = parseCheckpoint(await accessor.getMetaValue(LEAD_CHECKPOINT_KEY));
  * ```
  */
-export async function readActiveLeadSeat(projectRoot: string) {
-  const accessor = await getTaskAccessor(projectRoot);
-  const seat = parseCheckpoint(await accessor.getMetaValue(LEAD_CHECKPOINT_KEY));
-  return seat?.phase === 'active' ? seat : null;
+export function parseCheckpoint(value: unknown): LeadCrashCheckpoint | null {
+  const parsed = checkpointSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }
 
 function size(checkpoint: LeadCrashCheckpoint): number {

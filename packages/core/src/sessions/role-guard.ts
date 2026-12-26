@@ -7,6 +7,7 @@ import type { DuplicateSession, DuplicateSessionReport } from '@cleocode/contrac
 import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import { getProjectRoot } from '../project-scope.js';
+import { getTaskAccessor } from '../store/data-accessor.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { sessionTerminalBindings as bindings } from '../store/session-binding-schema.js';
 import {
@@ -17,6 +18,7 @@ import {
 import { getDb, getDbPath } from '../store/sqlite.js';
 import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import { sessions } from '../store/tasks-schema.js';
+import type { LeadCrashCheckpoint } from './lead-checkpoint.js';
 import { bindingProcess, isBindingProcessLive, resolveTerminalKeys } from './terminal-identity.js';
 
 /**
@@ -41,8 +43,13 @@ async function conflicts(root: string, target?: string) {
     .where(target ? or(active, eq(sessions.id, target)) : active)
     .orderBy(sql`${sessions.status} <> 'active'`, sessions.startedAt, sessions.id)
     .all();
-  const { readActiveLeadSeat } = await import('./lead-checkpoint.js');
-  const seat = await readActiveLeadSeat(root);
+  // Keep the checkpoint schema off ordinary writes, as in the claim heartbeat.
+  const accessor = await getTaskAccessor(root);
+  const stored = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
+  const seat =
+    stored?.phase === 'active'
+      ? (await import('./lead-checkpoint.js')).parseCheckpoint(stored)
+      : null;
   const roles = new Map<string, Set<string>>();
   for (const row of rows) {
     const keys = roles.get(row.id) ?? new Set<string>();
@@ -143,7 +150,7 @@ async function conflicts(root: string, target?: string) {
  * @returns The terminal key kinds that now identify this caller.
  * @example
  * ```typescript
- * const boundTo = await resumeAsHolder(root, accessor, session.id);
+ * const boundTo = await resumeAsHolder(root, accessor, session.id, restoreFocus);
  * ```
  */
 export function resumeAsHolder(
