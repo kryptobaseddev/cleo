@@ -1142,8 +1142,10 @@ async function checkpointPreview(
       : `PR #${saved.prNumber}`;
   const count = blockers.length;
   const preview = {
-    text: `${held ? 'Drifted, do not follow:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.${checked.cause ? ` ${checked.cause}` : ''}`,
+    text: `${held ? 'Drifted, do not follow:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
     handoffState,
+    // Its own field: the cause must never take a blocker's room in the text.
+    ...(checked.cause && { driftCause: checked.cause }),
     lead: {
       cli: 'cleo session board --lead',
       mcp: 'cleo_session_board',

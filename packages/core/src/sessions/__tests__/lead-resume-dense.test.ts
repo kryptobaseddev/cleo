@@ -435,7 +435,7 @@ describe('drift that is not a moved head (T15916)', () => {
     });
     expect((await resume())?.statusReason).toContain(cause);
     const note = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
-    expect(note).toMatchObject({ handoffState: 'drifted', text: expect.stringContaining(cause) });
+    expect(note).toMatchObject({ handoffState: 'drifted', driftCause: cause });
   });
 });
 

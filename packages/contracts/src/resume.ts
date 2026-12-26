@@ -1327,6 +1327,8 @@ export interface ResumeProjectAnchors {
       /** `drifted` means the evidence behind the saved handoff in text changed. Verify before acting.
        * `held` means a HOLD or STOP outranks it. Never follow the saved action. */
       handoffState?: 'current' | 'drifted' | 'held';
+      /** Which saved source changed, when that is known (T15916). */
+      driftCause?: string;
       /** Later holds, newest first. Only a new handoff or an explicit retirement clears them. */
       holds?: ResumeLeadHolds;
       /** Newest of the plain notes after the saved handoff in text. They can add holds. */
