@@ -3465,9 +3465,11 @@ async function syncOneStream(
   });
   if (scope === 'project' && mode === 'sync') {
     const replica = pull.rebind?.replicaId ?? session.t.replicaId;
-    // Losing a local timestamp must never turn a committed transfer into a failed sync.
+    // A local receipt failure cannot invalidate a committed transfer.
     await import('./project-sync-receipt.js')
-      .then(({ recordProjectSync }) => recordProjectSync(result, shared.conn.apiUrl, session.t.dbPath, replica))
+      .then(({ recordProjectSync }) =>
+        recordProjectSync(result, shared.conn.apiUrl, session.t.dbPath, replica),
+      )
       .catch(() => undefined);
   }
   return result;

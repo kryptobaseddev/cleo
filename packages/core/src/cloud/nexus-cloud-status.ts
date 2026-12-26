@@ -740,32 +740,51 @@ function recoveryState(
   store: CloudStatusSyncStream | undefined,
   head: CloudStatusGlobalStore['stream'],
   lastSyncAt: string | null,
-  blocked: boolean,
+  reasons: readonly CloudReplicationReason[],
   remote?: NexusCloudStatus,
 ): CloudRecoveryStatus['state'] {
   if (!remote || !store) return 'unknown';
+  const project = store.scope === 'project';
   if (
-    blocked ||
-    !['credential.valid','device.registered','device.active'].every(id =>
-      remote.checks.some(c => c.id === id && c.ok)) ||
-    deviceOnly(remote.checks).some((c) => c.required && !c.ok)
-  ) return 'blocked';
-  if (!head?.headCheckpointId) return 'missing-checkpoint';
+    (project && (remote.verdict !== 'ok' || remote.replica?.attachedElsewhere)) ||
+    reasons.some((reason) => reason !== 'genesis-missing') ||
+    !['credential.valid', 'device.registered', 'device.active'].every((id) =>
+      remote.checks.some((c) => c.id === id && c.ok),
+    ) ||
+    (project ? remote.checks : deviceOnly(remote.checks)).some((c) => c.required && !c.ok)
+  )
+    return 'blocked';
+  if (!head?.headCheckpointId?.trim() || reasons.includes('genesis-missing'))
+    return 'missing-checkpoint';
   if (!store.stream || store.stream !== head.streamId) return 'unknown';
-  if (!lastSyncAt || (store.scope === 'project' && remote.checks.some((c) => c.id === 'replica.synced' && !c.ok)))
+  if (!lastSyncAt || (project && remote.checks.some((c) => c.id === 'replica.synced' && !c.ok)))
     return 'no-confirmed-sync';
   const synced = Date.parse(lastSyncAt);
-  if (!Number.isFinite(synced) || synced > (remote.serverTime ? Date.parse(remote.serverTime) : Date.now()))
+  if (
+    !Number.isFinite(synced) ||
+    synced > (remote.serverTime ? Date.parse(remote.serverTime) : Date.now())
+  )
     return 'unknown';
-  if (store.unsealedOps || store.held.count || store.suspectTables.length ||
-      Object.values(store.quarantined).some(Boolean) || (store.unsentOps.known && store.unsentOps.value))
+  if (
+    store.unsealedOps ||
+    store.held.count ||
+    store.suspectTables.length ||
+    Object.values(store.quarantined).some(Boolean) ||
+    (store.unsentOps.known && store.unsentOps.value)
+  )
     return 'local-changes';
-  if ((store.scope === 'project' && remote.stream?.openConflicts) ||
-      (store.openConflicts.known && store.openConflicts.value)) return 'conflicts';
+  if (
+    (project && remote.stream?.openConflicts) ||
+    (store.openConflicts.known && store.openConflicts.value)
+  )
+    return 'conflicts';
   if (!store.unsentOps.known || !store.openConflicts.known) return 'unknown';
   // A stored genesis may legitimately have sequence zero before the first pull.
-  if ((store.lastPulledSeq.known ? store.lastPulledSeq.value : 0) !== head.headSeq ||
-      (store.lastPushedSeq.known && store.lastPushedSeq.value > head.headSeq)) return 'head-mismatch';
+  if (
+    (store.lastPulledSeq.known ? store.lastPulledSeq.value : 0) !== head.headSeq ||
+    (store.lastPushedSeq.known && store.lastPushedSeq.value > head.headSeq)
+  )
+    return 'head-mismatch';
   return 'ready-to-verify';
 }
 
@@ -832,8 +851,12 @@ function syncSummary(
   }
   if (local.replicaBinding?.matches === false) projectReasons.push('home-mismatch');
   if (attached && mine?.length !== 1) globalReasons.push('attachment-ambiguous');
-  const projectSync = remote?.replica?.attached && remote.replica.replicaId === projectStore?.localReplicaId
-    ? remote.replica.lastSyncAt ?? null : null;
+  const projectSync =
+    remote?.replica?.attached &&
+    !remote.replica.attachedElsewhere &&
+    remote.replica.replicaId === projectStore?.localReplicaId
+      ? (remote.replica.lastSyncAt ?? null)
+      : null;
   const globalSync = mine?.length === 1 ? mine[0]!.lastSyncAt : null;
   return {
     sync: {
@@ -844,15 +867,14 @@ function syncSummary(
     },
     recovery: {
       project: {
-        state: recoveryState(projectStore, remote?.stream, projectSync,
-          projectReasons.length > 0 || remote?.verdict !== 'ok', remote),
+        state: recoveryState(projectStore, remote?.stream, projectSync, projectReasons, remote),
         headSeq: remote?.stream?.headSeq ?? null,
         lastSyncAt: projectSync,
       },
       global: {
-        state: recoveryState(globalStore, global?.stream, globalSync, globalReasons.length > 0, remote),
+        state: recoveryState(globalStore, global?.stream, globalSync, globalReasons, remote),
         headSeq: global?.stream?.headSeq ?? null,
-        lastSyncAt: globalSync,
+        lastSyncAt: globalStore?.localReplicaId === global?.replicaId ? globalSync : null,
       },
     },
     replicationReady: { project: projectReasons.length === 0, global: globalReasons.length === 0 },
@@ -1249,8 +1271,10 @@ export async function getNexusCloudStatus(
       });
     }
     const summary = summaryOf(remote, local, project, isLocal, sync, global);
-    const verdict = isLocal && connectionVerdict === 'ok' && summary.recovery.project.state !== 'ready-to-verify'
-      ? 'attention' : connectionVerdict;
+    const verdict =
+      isLocal && connectionVerdict === 'ok' && summary.recovery.project.state !== 'ready-to-verify'
+        ? 'attention'
+        : connectionVerdict;
     if (connectionVerdict === 'ok') {
       const blocked = (['project', 'global'] as const).filter(
         (scope) => !summary.replicationReady[scope],

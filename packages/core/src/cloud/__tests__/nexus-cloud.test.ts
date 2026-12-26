@@ -976,6 +976,8 @@ describe('cloud status (E3, §4.4)', () => {
       global: ['genesis-unverified'],
     });
     const reset = await read(remote.stream, { ...homeHead, headCheckpointId: null });
+    expect(reset.summary.recovery.project.state).toBe('missing-checkpoint');
+    expect(reset.summary.recovery.global.state).toBe('missing-checkpoint');
     expect(reset.summary.replicationReasons).toEqual({
       project: ['genesis-missing'],
       global: ['genesis-missing'],
@@ -1029,10 +1031,11 @@ describe('cloud status (E3, §4.4)', () => {
     const stream = { ...status.stream, headSeq: 0 };
     const server = mockServer({
       '/v1/status': () => ok({ ...status, stream, replica: { ...status.replica, lastSyncAt } }),
-      '/v1/account/home/replicas': () => ok({
-        replicas: [{ ...homeRow, lastSyncAt: NOW }],
-        stream: { ...homeHead, headSeq: 0, headCheckpointId: 'home-genesis' },
-      }),
+      '/v1/account/home/replicas': () =>
+        ok({
+          replicas: [{ ...homeRow, lastSyncAt: NOW }],
+          stream: { ...homeHead, headSeq: 0, headCheckpointId: 'home-genesis' },
+        }),
     });
     const read = () => getNexusCloudStatus(opts(server.fetch));
     const first = await read();
@@ -1052,6 +1055,16 @@ describe('cloud status (E3, §4.4)', () => {
     stream.openConflicts = 0;
     stream.headSeq = 1;
     expect((await read()).summary.recovery.project.state).toBe('head-mismatch');
+    stream.headSeq = 0;
+    lastSyncAt = '2099-01-01T00:00:00Z';
+    expect((await read()).summary.recovery.project.state).toBe('unknown');
+    lastSyncAt = NOW;
+    status.replica.replicaId = REPLICA;
+    expect((await read()).summary.recovery.project).toEqual({
+      state: 'blocked',
+      headSeq: 0,
+      lastSyncAt: null,
+    });
     expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
   });
 

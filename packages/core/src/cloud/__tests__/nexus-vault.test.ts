@@ -1454,7 +1454,13 @@ interface Machine {
 let base: string;
 let fake: FakeNexus;
 let saved: Record<string, string | undefined>;
-const ENV_KEYS = ['CLEO_NEXUS_API_URL', NEXUS_DEVICE_ENV, 'CLEO_HOME', 'CLEO_DIR', 'CLEO_CONFIG_HOME'];
+const ENV_KEYS = [
+  'CLEO_NEXUS_API_URL',
+  NEXUS_DEVICE_ENV,
+  'CLEO_HOME',
+  'CLEO_DIR',
+  'CLEO_CONFIG_HOME',
+];
 
 beforeEach(() => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-vault-'));
@@ -6478,7 +6484,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('C1', 'title C1', 'task', 'pending', 'medium', 'uid-C1', 'fp-C1')",
       );
     });
-    process.env.CLEO_NEXUS_API_URL = API;
+    process.env['CLEO_NEXUS_API_URL'] = API;
     const { projectSyncHint } = await import('../project-sync-receipt.js');
     const hint = () => on(m, async () => projectSyncHint(m.root, await storeOf(dbPath)));
     expect(await hint()).toContain('transfer unknown');
@@ -6502,14 +6508,17 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const dir = path.join(m.home, 'cache', 'project-sync');
     const files = fs.readdirSync(dir);
     expect(files).toHaveLength(1);
-    const stamp = path.join(dir,files[0]!);
+    const stamp = path.join(dir, files[0]!);
     const at = fs.readFileSync(stamp, 'utf8');
     const again = await on(m, () =>
       cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
     );
     expect(again.streams[0]).toMatchObject({ status: 'synced', sealed: 0, sent: 0, received: 0 });
     expect(fs.readFileSync(stamp, 'utf8')).toBe(at);
-    fs.writeFileSync(stamp,'invalid');
+    link({ ...m, replicaId: REPLICA_B });
+    expect(await hint()).toContain('Replica mismatch');
+    link(m);
+    fs.writeFileSync(stamp, 'invalid');
     expect(await hint()).toContain('transfer unknown');
   });
 

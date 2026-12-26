@@ -475,6 +475,7 @@ describe('retired replica labels (T13109)', () => {
     });
     expect(line).toContain('connection ok');
     expect(line).toContain('project recovery blocked');
+    expect(line).toContain('global recovery no-confirmed-sync');
     expect(line).toContain('Replication not ready for project');
     expect(line).toContain('retired here: r-2 retired → r-3; r-1 retired → r-2');
     expect(line).toContain(

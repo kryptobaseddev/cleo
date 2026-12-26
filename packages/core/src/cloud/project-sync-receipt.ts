@@ -1,5 +1,6 @@
 /** Machine-local evidence for the lead. A global sync cannot cover a project. */
 import { hash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -18,9 +19,18 @@ export async function recordProjectSync(
   dbPath: string,
   replica: string,
 ) {
-  if (result.scope !== 'project' || !result.streamId || result.status !== 'synced' ||
-    result.skipped.length || result.held || result.conflicts || result.head === null ||
-    result.after !== result.head || !(result.sent || result.received)) return;
+  if (
+    result.scope !== 'project' ||
+    !result.streamId ||
+    result.status !== 'synced' ||
+    result.skipped.length ||
+    result.held ||
+    result.conflicts ||
+    result.head === null ||
+    result.after !== result.head ||
+    !(result.sent || result.received)
+  )
+    return;
   const { writeFileAtomic } = await import('../tools/fs.js');
   await writeFileAtomic({
     path: receipt(apiUrl, dbPath, result.streamId, replica),
@@ -30,23 +40,30 @@ export async function recordProjectSync(
 
 /** Read local settings and the last completed transfer without connecting or changing the store. */
 export async function projectSyncHint(root: string, db: DatabaseSync) {
+  // Keep the cloud client off the startup path for unlinked projects.
+  const dir = resolveStoreCleoDir(root);
+  if (!existsSync(join(dir, 'nexus-link.json'))) return;
   const { resolveNexusApiUrl } = await import('./nexus-auth.js');
   const { readNexusProjectLink } = await import('./nexus-link.js');
   const api = resolveNexusApiUrl();
   const link = readNexusProjectLink(root, api);
-  if (!link) return;
+  if (!link) return 'No link for this server. Check cleo cloud status.';
   const { activeReplica } = await import('../store/sync/replica.js');
   const replica = activeReplica(db, 'project')?.replicaId;
   if (!replica || link.replicaId !== replica) return 'Replica mismatch. Check cleo cloud status.';
   const { projectStream } = await import('./streams.js');
   const { killSwitchVar, readSyncFlags, SYNC_FLAGS } = await import('../store/sync/flags.js');
   const flags = readSyncFlags(db);
-  const off = SYNC_FLAGS.some((f) => f !== 'sync.strict' && (!flags[f] || process.env[killSwitchVar(f)] === '0'));
-  const dbPath = join(resolveStoreCleoDir(root), 'cleo.db');
+  const off = SYNC_FLAGS.some(
+    (f) => f !== 'sync.strict' && (!flags[f] || process.env[killSwitchVar(f)] === '0'),
+  );
+  const dbPath = join(dir, 'cleo.db');
   const file = receipt(api, dbPath, link.streamId || projectStream(link.remoteProjectId), replica);
   const at = await readFile(file, 'utf8').catch(() => '');
   const elapsed = Date.now() - Date.parse(at);
-  const age = at.length === 24 && elapsed >= 0 && new Date(at).toISOString() === at
-    ? `${Math.floor(elapsed / 60000)}m ago` : 'unknown';
+  const age =
+    at.length === 24 && elapsed >= 0 && new Date(at).toISOString() === at
+      ? `${Math.floor(elapsed / 60000)}m ago`
+      : 'unknown';
   return `${off ? 'Sync disabled' : 'Restore unverified'}. Last project transfer ${age}. Check cleo cloud status.`;
 }

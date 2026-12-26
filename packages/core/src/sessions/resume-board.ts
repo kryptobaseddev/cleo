@@ -832,7 +832,12 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ) {
-  const { board, live, cloud, age: saved } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
+  const {
+    board,
+    live,
+    cloud,
+    age: saved,
+  } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
   // T15773: only explain references visible on this page. A diagnostic may
   // spend spare bytes, never displace a hold, job, crash receipt or cursor.
   // Reserve 144 bytes for the refresh cursor the dispatcher may still add.
@@ -2680,7 +2685,7 @@ export async function computeLeadContinuity(
       cursor: null,
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
-  // Only spend spare bytes on local sync evidence after fitting worker reports and holds.
+  // Worker reports and holds take precedence over the sync hint.
   if (read.cloud) {
     const withCloud = { ...expanded, cloud: read.cloud };
     const size = Buffer.byteLength(JSON.stringify(withCloud));

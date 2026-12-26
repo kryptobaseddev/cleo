@@ -132,6 +132,7 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
     if (s.headSeq !== null) parts.push(`head ${s.headSeq}`);
     if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
   }
+  parts.push(`global recovery ${s.recovery.global.state}`);
   const blocked = (['project', 'global'] as const).filter((scope) => !s.replicationReady[scope]);
   const note = blocked.length ? ` Replication not ready for ${blocked.join(' and ')}.` : '';
   return `Cloud status: ${r.verdict}.${note} ${parts.join('; ')}.${ownership}${devicesClause(r.holders ?? [])}${syncSummary(r)}`;

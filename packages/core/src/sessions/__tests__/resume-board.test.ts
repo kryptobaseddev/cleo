@@ -1387,10 +1387,16 @@ describe('project anchors beyond recent sessions', () => {
       const spy = vi.spyOn(local, 'projectSyncHint').mockResolvedValue(line);
       try {
         const first = await read();
-        expect(first).toMatchObject({cloud: line});
+        expect(first).toMatchObject({ cloud: line });
         const view = await computeLeadContinuity(root, { mbx: false, prs: false });
         expect(view?.cloud).toBe(line);
-        expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(view!.budget.limitBytes);
+        expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(
+          view!.budget.limitBytes,
+        );
+        spy.mockRejectedValueOnce(new Error('unreadable local settings'));
+        expect(await read()).toMatchObject({
+          cloud: 'Project sync unknown. Check cleo cloud status.',
+        });
         spy.mockResolvedValue(undefined);
         expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
         note('T9003', 'STOP keep current lead');
