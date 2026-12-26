@@ -24,6 +24,9 @@ import { join } from 'node:path';
 import type { HeavyCommandPlan, ShellToolInput } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const park = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock('@cleocode/core/tasks/owner-ask.js', () => ({ parkAskToolQuestions: park }));
+
 const recordWait = vi.hoisted(() => vi.fn(async () => true));
 vi.mock('@cleocode/core/sessions/owner-wait.js', () => ({ recordOwnerWait: recordWait }));
 
@@ -577,6 +580,7 @@ describe('runHookCli', () => {
     ['PermissionDenied', 'failed'],
   ])('T15699 observes %s silently and never retains the owner payload', async (hook_event_name, phase) => {
     recordWait.mockClear();
+    park.mockClear();
     const event = {
       hook_event_name,
       tool_name: 'AskUserQuestion',
@@ -609,6 +613,45 @@ describe('runHookCli', () => {
     const inherited = capture(JSON.stringify(event), { CLEO_SESSION_ID: 'inherited' });
     expect(await runHookCli(['ask-enforce'], inherited.io)).toBe(0);
     expect(recordWait).toHaveBeenCalledTimes(1);
+    expect(park).toHaveBeenCalledTimes(phase === 'pending' ? 1 : 0);
+    if (phase === 'pending') expect(park).toHaveBeenCalledWith(dir, ctx.io.env, event.tool_input);
+  });
+
+  it('T15872 refuses a required park with missing input or mismatched identity', async () => {
+    park.mockClear();
+    for (const input of [
+      '',
+      '{',
+      JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'AskUserQuestion',
+        session_id: 'other',
+        tool_use_id: 'toolu_1',
+      }),
+    ]) {
+      const ctx = capture(input, { CLAUDE_CODE_SESSION_ID: 'fixture' });
+      expect(await runHookCli(['ask-enforce', '--park'], ctx.io)).toBe(2);
+      expect(ctx.out).toEqual([]);
+    }
+    expect(park).not.toHaveBeenCalled();
+  });
+
+  it('T15872 blocks the dialog on a write failure without printing private data', async () => {
+    park.mockRejectedValueOnce(new Error('PRIVATE'));
+    const ctx = capture(
+      JSON.stringify({
+        session_id: 'fixture',
+        hook_event_name: 'PreToolUse',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'toolu_1',
+        tool_input: { questions: ['PRIVATE'] },
+      }),
+      { CLAUDE_CODE_SESSION_ID: 'fixture' },
+    );
+    expect(await runHookCli(['ask-enforce'], ctx.io)).toBe(2);
+    expect(ctx.out).toEqual([]);
+    expect(ctx.err.join('')).toContain('could not save');
+    expect(ctx.err.join('')).not.toContain('PRIVATE');
   });
 
   it.each([

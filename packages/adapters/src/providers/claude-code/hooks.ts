@@ -58,8 +58,11 @@ export const NATIVE_OBSERVE_HOOK_COMMAND =
 export const NATIVE_NEXUS_HOOK_COMMAND =
   'cleo nexus analyze --incremental --json > /dev/null 2>&1 && cleo observe "NEXUS re-indexed after $TOOL_NAME on $TOOL_INPUT_file_path" --title "nexus-post-check" --quiet # cleo-hook';
 
-// A passive observer. Never pass a hook response back to the tool permission
-// channel, even on a machine still running an older CLEO.
+/** A failed write blocks display. Never pipe a permission decision to the harness. */
+export const NATIVE_OWNER_PARK_COMMAND =
+  'cleo hook ask-enforce --provider claude-code --park >/dev/null || exit 2 # cleo-owner-park';
+
+/** Passive lifecycle notifications after the dialog never affect permissions. */
 export const NATIVE_OWNER_WAIT_COMMAND =
   'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null 2>&1; exit 0 # cleo-owner-wait';
 
@@ -82,7 +85,11 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
   ]) {
     const matcher = event === 'Interrupt' || event === 'UserPromptSubmit' ? undefined : tool;
     const command =
-      event === 'UserPromptSubmit' ? NATIVE_PROMPT_WAIT_COMMAND : NATIVE_OWNER_WAIT_COMMAND;
+      event === 'PreToolUse'
+        ? NATIVE_OWNER_PARK_COMMAND
+        : event === 'UserPromptSubmit'
+          ? NATIVE_PROMPT_WAIT_COMMAND
+          : NATIVE_OWNER_WAIT_COMMAND;
     const entries = hooks[event];
     let installed = false;
     if (Array.isArray(entries)) {
@@ -91,8 +98,9 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
           continue;
         for (const item of entry.hooks) {
           if (!isPlainObject(item)) continue;
-          if (event === 'UserPromptSubmit' && item.command === NATIVE_OWNER_WAIT_COMMAND) {
+          if (command !== NATIVE_OWNER_WAIT_COMMAND && item.command === NATIVE_OWNER_WAIT_COMMAND) {
             item.command = command;
+            if (event === 'PreToolUse') delete item.timeout;
             changed = true;
           }
           if (item.command === command) installed = true;
@@ -102,7 +110,7 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
     if (installed) continue;
     appendHookEntry(hooks, event, {
       ...(matcher && { matcher }),
-      hooks: [{ type: 'command', command, timeout: 5 }],
+      hooks: [{ type: 'command', command, ...(event !== 'PreToolUse' && { timeout: 5 }) }],
     });
     changed = true;
   }
@@ -112,6 +120,7 @@ function installQuestionObservers(hooks: Record<string, unknown>) {
 /** Every command {@link ClaudeCodeHookProvider.registerNativeHooks} writes, and alone may remove. */
 const NATIVE_HOOK_COMMANDS: ReadonlySet<string> = new Set([
   NATIVE_STOP_HOOK_COMMAND,
+  NATIVE_OWNER_PARK_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
   NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,

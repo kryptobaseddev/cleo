@@ -71,6 +71,7 @@ import type {
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
+import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -78,7 +79,7 @@ import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
-import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
+import { OWNER_DECISION_LABEL, OWNER_QUESTION_PHASE } from '../tasks/owner-ask.js';
 import {
   aggregateProjectHandoff,
   handoffCuts,
@@ -1556,6 +1557,32 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
+// The passive board must not initialize the memory domain or read question text.
+function openOwnerQuestionIds(db: DatabaseSync) {
+  try {
+    return db
+      .prepare(`SELECT id FROM main.brain_decisions WHERE context_phase = ?
+      AND confirmation_state = 'proposed' AND decision_category != 'agent_dispatch'
+      ${memoryEligibilityClause('decisions')} ORDER BY id`)
+      .all(OWNER_QUESTION_PHASE)
+      .map((row) => String(row.id));
+  } catch {
+    return null;
+  }
+}
+
+function pendingOwnerQuestions(ids: string[] | null) {
+  if (ids?.length === 0) return undefined;
+  const only = ids?.length === 1 ? ids[0] : undefined;
+  return {
+    count: ids?.length ?? null,
+    read:
+      only && /^D[0-9]+$/.test(only)
+        ? `cleo ask show ${only}`
+        : 'cleo briefing --field /data/openQuestions',
+  };
+}
+
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
 async function leadInputs(
   projectRoot: string,
@@ -1590,6 +1617,8 @@ async function leadInputs(
     ? await observeLeadSeat(projectRoot, projectId)
     : { incumbent: { state: 'skipped' as const }, held: false, waitSeat: null };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
+  // A dead seat can no longer attest a native wait. Pending decisions survive it.
+  const questions = openOwnerQuestionIds(db);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
   const live = prs
     ? await readLeadPrHeads(
@@ -1612,6 +1641,7 @@ async function leadInputs(
     pages,
     target,
     observation: seat.incumbent,
+    questions,
     waitSeat,
     live,
     ...checkpointEvidence(bindings, live),
@@ -1775,6 +1805,9 @@ async function projectLeadSnapshot(
       | undefined,
     projectId,
     anchors: a.status,
+    ...(input.questions?.length !== 0 && {
+      pendingQuestions: pendingOwnerQuestions(input.questions),
+    }),
     source: a.source?.status,
     index: a.index?.status,
     open,
@@ -2081,6 +2114,7 @@ async function projectLeadSnapshot(
     }
     const snapshot = JSON.stringify([
       a.sha256,
+      input.questions,
       live,
       visible.map((r) => r.task?.status),
       ...(queueReference ? [notes.get(continuation)] : []),
@@ -2095,7 +2129,7 @@ async function projectLeadSnapshot(
     // board. There is no previously accepted action to invalidate.
     const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
     const recheckCursor =
-      partial || drift || result.ambiguousDirection
+      partial || drift || result.ambiguousDirection || !input.questions
         ? null
         : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
@@ -2677,6 +2711,7 @@ async function leadResumeView(
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const source: Parameters<typeof fitLeadView>[0] = {
     ...(notice && { notice }),
+    ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
     ...(ambiguous
       ? { ambiguousDirection: ambiguous }
       : {
@@ -4940,6 +4975,9 @@ async function readResumeBoardSnapshot(
     // Before the long sections: budget truncation drops keys from the end, so the
     // pointers to each full view outlive the rows they stand for.
     sections,
+    ...(owner.length > 0 && {
+      pendingQuestions: pendingOwnerQuestions(owner.map((q) => q.decisionId)),
+    }),
     ...(projectLesson && { projectLesson }),
     ...(taskMemory && { taskMemory }),
     summary,

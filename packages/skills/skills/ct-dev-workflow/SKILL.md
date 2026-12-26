@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.29.0
+version: 3.30.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.29.0
+  version: 3.30.0
   tier: core
   install: harness
   covers:
@@ -675,6 +675,11 @@ CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-comma
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
 (SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
+Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
+must save the question or find its existing decision before the dialog opens. A failed save blocks
+that dialog. After a crash, follow `pendingQuestions.read` on the lead board and verify the real
+answer before continuing. On other providers, run `cleo ask` before invoking the ask tool.
+
 Codex's PreToolUse and Stop hooks live in the user-global `$CODEX_HOME/hooks.json` (default
 `~/.codex/hooks.json`, T14999): Codex keys hook trust by the declaring file's path, so a project
 `.codex/hooks.json` was asked about again in every new worktree. They act only inside a CLEO project

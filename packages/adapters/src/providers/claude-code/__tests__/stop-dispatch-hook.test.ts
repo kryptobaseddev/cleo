@@ -20,6 +20,7 @@ import {
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_NEXUS_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
+  NATIVE_OWNER_PARK_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
   NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
@@ -65,12 +66,17 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     await provider.registerNativeHooks(projectDir);
     for (const key of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied']) {
       const rows = read().hooks[key]?.filter((row) =>
-        row.hooks.some((h) => h.command === NATIVE_OWNER_WAIT_COMMAND),
+        row.hooks.some(
+          (h) =>
+            h.command ===
+            (key === 'PreToolUse' ? NATIVE_OWNER_PARK_COMMAND : NATIVE_OWNER_WAIT_COMMAND),
+        ),
       );
       expect(rows).toHaveLength(1);
       expect(rows?.[0]).toMatchObject({ matcher: 'AskUserQuestion' });
     }
     expect(NATIVE_OWNER_WAIT_COMMAND).toContain('>/dev/null 2>&1; exit 0');
+    expect(NATIVE_OWNER_PARK_COMMAND).toContain('>/dev/null || exit 2');
     await provider.unregisterNativeHooks();
     expect(read().hooks).toEqual({ PreToolUse: [user] });
   });
@@ -123,10 +129,15 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
         row.hooks.some(
           (h) =>
             h.command ===
-            (event === 'UserPromptSubmit' ? NATIVE_PROMPT_WAIT_COMMAND : observer.command),
+            (event === 'PreToolUse'
+              ? NATIVE_OWNER_PARK_COMMAND
+              : event === 'UserPromptSubmit'
+                ? NATIVE_PROMPT_WAIT_COMMAND
+                : observer.command),
         ),
       );
       expect(rows).toHaveLength(1);
+      if (event === 'PreToolUse') expect(rows?.[0]?.hooks[0]).not.toHaveProperty('timeout');
       if (event === 'Interrupt' || event === 'UserPromptSubmit')
         expect(rows?.[0]).not.toHaveProperty('matcher');
     }

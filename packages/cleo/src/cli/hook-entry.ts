@@ -9,7 +9,7 @@
  * or add a context line when a rewrite would not be safe.
  *
  * stdout is the HARNESS's hook protocol, not a LAFS envelope (the harness
- * parses it). Every failure is fail-open: exit 0 with nothing on stdout, so a
+ * parses it). Shell hook failures exit 0 with nothing on stdout, so a
  * broken hook never blocks a command.
  *
  * The rewrite (`cleo run --wait --passthrough --class <c> -- <command>`,
@@ -1316,8 +1316,20 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
   const entry = await import('./ask-enforce-entry.js');
   const tool = (await entry.caampAskToolLookup()).toolFor('claude-code');
   if (!tool || input.tool_name !== tool || typeof input.tool_use_id !== 'string') return true;
+  const cwd = io.env.CLAUDE_PROJECT_DIR || io.cwd;
+  if (event === 'PreToolUse') {
+    try {
+      const { parkAskToolQuestions } = await import('@cleocode/core/tasks/owner-ask.js');
+      await parkAskToolQuestions(cwd, io.env, input.tool_input);
+    } catch {
+      io.writeStderr(
+        'CLEO could not save the owner question. Bind a main session and check the request with cleo ask before retrying.\n',
+      );
+      return 'blocked';
+    }
+  }
   const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
-  await recordOwnerWait(io.env.CLAUDE_PROJECT_DIR || io.cwd, io.env, {
+  await recordOwnerWait(cwd, io.env, {
     provider: 'claude-code',
     callId: input.tool_use_id,
     phase:
@@ -1329,12 +1341,12 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
             ? 'interrupted'
             : 'failed',
   }).catch(() => undefined);
-  return true;
+  return event === 'PreToolUse' ? 'parked' : true;
 }
 
 /**
  * `cleo hook ask-enforce` (T13420): the Stop hook in `./ask-enforce-entry.ts`.
- * Fail-open like every hook: any error exits 0 with nothing on stdout.
+ * Stop is advisory. A failed pre-dialog write returns 2 to block the ask.
  */
 async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./ask-enforce-entry.js');
@@ -1346,13 +1358,18 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
   }
   try {
     const stdin = await io.readStdin();
-    if (provider === 'claude-code' && (await observeQuestion(stdin, io))) return 0;
+    if (provider === 'claude-code') {
+      const observed = await observeQuestion(stdin, io);
+      if (rest.includes('--park')) return observed === 'parked' ? 0 : 2;
+      if (observed) return observed === 'blocked' ? 2 : 0;
+    }
     const lookup = await entry.caampAskToolLookup();
     const answer = await entry.askEnforceHook(provider, stdin, io.env, lookup);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
     if (answer.stderr !== '') io.writeStderr(answer.stderr);
     return answer.exitCode;
   } catch (err) {
+    if (rest.includes('--park')) return 2;
     io.writeStderr(
       `[cleo hook] ask-enforce skipped: ${err instanceof Error ? err.message : String(err)}\n`,
     );

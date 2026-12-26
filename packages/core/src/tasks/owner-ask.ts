@@ -22,6 +22,7 @@
  * @task T14302
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { toIsoUtc } from '../memory/brain-dates.js';
@@ -290,6 +291,64 @@ export async function askOwnerUnparked(
   validateRequest(request);
   const stored = await storeOwnerQuestion(projectRoot, subject, null, request, env);
   return { decisionId: stored.id };
+}
+
+/**
+ * Save a native ask before the harness displays it. The dialog carries no task
+ * identity. Reuse an exact explicit park or retry, never guess a task to block.
+ * Only question text and ordered choices enter the decision store.
+ */
+export async function parkAskToolQuestions(cwd: string, env: Env, input: unknown): Promise<void> {
+  const { getProjectRoot } = await import('../paths.js');
+  const root = getProjectRoot(cwd);
+  const { resolveBoundSession } = await import('../store/session-store.js');
+  const bound = await resolveBoundSession(root, env, { readOnly: true });
+  const session = bound?.session;
+  if (
+    !session ||
+    session.status !== 'active' ||
+    (session.spawnedBySessionId && env.CLEO_AGENT_ROLE !== 'lead') ||
+    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session.id) ||
+    env.CLEO_AGENT_ROLE === 'worker' ||
+    env.CLEO_AGENT_ROLE === 'subagent'
+  ) {
+    // @sync-invariant none:local-only an unbound or child harness cannot park an owner question
+    throw new CleoError(ExitCode.SESSION_UNBOUND, 'Owner questions require a bound main session');
+  }
+  const { z } = await import('zod');
+  const { questions } = z
+    .object({
+      questions: z
+        .array(
+          z.object({
+            question: z.string().trim(),
+            options: z.array(
+              z.object({ label: z.string().trim(), description: z.string().trim() }),
+            ),
+          }),
+        )
+        .min(1)
+        .max(4),
+    })
+    .parse(input);
+  const requests = questions.map(({ question, options }) => ({
+    question,
+    options,
+    recommended: options[0]?.label ?? '',
+  }));
+  for (const request of requests) validateRequest(request);
+  const pending = await openQuestions(root);
+  for (const request of requests) {
+    if (
+      pending.some(
+        (row) =>
+          questionText(row) === request.question &&
+          isDeepStrictEqual(parseOptions(row), request.options),
+      )
+    )
+      continue;
+    pending.push(await storeOwnerQuestion(root, 'ask-tool', null, request, env));
+  }
 }
 
 /**
@@ -710,6 +769,13 @@ export async function showOwnerQuestion(
   };
 }
 
+async function openQuestions(projectRoot: string) {
+  const rows = await (await getBrainAccessor(projectRoot)).findDecisions({});
+  return rows.filter(
+    (r) => r.contextPhase === OWNER_QUESTION_PHASE && r.confirmationState === 'proposed',
+  );
+}
+
 /**
  * Owner questions still open, newest first.
  *
@@ -717,17 +783,13 @@ export async function showOwnerQuestion(
  * @returns Each open question with its task and option labels.
  */
 export async function listOpenOwnerQuestions(projectRoot: string): Promise<OpenOwnerQuestion[]> {
-  const rows = await (await getBrainAccessor(projectRoot)).findDecisions({});
-  return rows
-    .filter((r) => r.contextPhase === OWNER_QUESTION_PHASE && r.confirmationState === 'proposed')
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .map((r) => ({
-      decisionId: r.id,
-      taskId: r.contextTaskId ?? null,
-      question: questionText(r),
-      options: parseOptions(r).map((o) => o.label),
-      askedAt: r.createdAt,
-    }));
+  return (await openQuestions(projectRoot)).map((r) => ({
+    decisionId: r.id,
+    taskId: r.contextTaskId ?? null,
+    question: questionText(r),
+    options: parseOptions(r).map((o) => o.label),
+    askedAt: r.createdAt,
+  }));
 }
 
 /**

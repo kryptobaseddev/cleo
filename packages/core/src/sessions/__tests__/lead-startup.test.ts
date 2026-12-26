@@ -64,6 +64,16 @@ describe('lead startup host', () => {
     params: { workers: true },
   };
 
+  it('T15872 keeps the open decision read but never an arbitrary command', async () => {
+    const pendingQuestions = { count: 1, read: 'cleo ask show D123' };
+    const read = () => createLeadStartup(async () => ok({ ...full, pendingQuestions }))(project);
+    expect((await read()).board).toMatchObject({ pendingQuestions });
+    pendingQuestions.read = 'cleo ask show D123 && private';
+    const refused = await read();
+    expect(refused.incomplete).toContain('owner questions');
+    expect(JSON.stringify(refused)).not.toContain('private');
+  });
+
   it('T15798 retains bounded child IDs and refuses to reuse partial or malformed reports', async () => {
     const valid = { ids: ['T12'] };
     for (const reviewChildTasks of [valid, { ...valid, more: true }, { ids: ['private text'] }]) {

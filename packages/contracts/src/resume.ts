@@ -922,6 +922,8 @@ export interface ResumeLeadChecks {
  * the lead role.
  */
 export interface ResumeLeadView {
+  /** Open decisions across sessions. A failed read has a null count. */
+  pendingQuestions?: { count: number | null; read: string };
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /**
@@ -1482,6 +1484,8 @@ export interface ResumeHarnessJobs {
 
 /** `cleo resume`: the whole project board. */
 export interface ResumeBoard {
+  /** Preserve the recovery command if the budget cuts ownerInput. */
+  pendingQuestions?: ResumeLeadView['pendingQuestions'];
   /** When it was computed. */
   generatedAt: string;
   /** First page only. Latest current project lesson, for review alongside the cited evidence. */

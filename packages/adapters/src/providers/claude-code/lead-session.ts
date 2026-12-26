@@ -100,6 +100,7 @@ export interface LeadBinaries {
  * - `SessionStart` deletes the MCP config file: Claude Code has read it, and
  *   it may hold the mbx server's env secrets. It then requests passive lead
  *   evidence from the resolved Cleo binary before the first response.
+ * - `PreToolUse` saves the owner question before the dialog opens.
  * - `Stop` refreshes the lead's crash checkpoint at each turn end, in the
  *   background so it never delays the turn (T15649).
  * - `SessionEnd` removes the spawn's temp directory, ends the lead's CLEO
@@ -132,13 +133,19 @@ export function leadSessionSettings(input: {
       `${shellQuote(input.binaries.agentmbx)} identity release --cli claude --session ${input.sessionId} --json`,
     );
   }
-  const hook = (command: string) => [{ hooks: [{ type: 'command', command }] }];
+  const hook = (command: string, matcher?: string) => [
+    { ...(matcher && { matcher }), hooks: [{ type: 'command', command }] },
+  ];
+  const park = input.binaries.cleo
+    ? `${shellQuote(input.binaries.cleo)} hook ask-enforce --provider claude-code --park >/dev/null || exit 2`
+    : 'echo "No trusted cleo binary to save the owner question" >&2; exit 2';
   const refresh = input.binaries.cleo
     ? `CLEO_AGENT_ROLE=lead ${shellQuote(input.binaries.cleo)} hook stop --provider claude-code --refresh-lead-checkpoint </dev/null >/dev/null 2>&1 &`
     : null;
   return JSON.stringify({
     hooks: {
       SessionStart: hook(start.join(' && ')),
+      PreToolUse: hook(park, LEAD_ASK_TOOL),
       ...(refresh && { Stop: hook(refresh) }),
       SessionEnd: hook(`${end.join('; ')}; true`),
     },

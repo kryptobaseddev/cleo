@@ -172,6 +172,10 @@ const askEnforceSubcommand = defineCommand({
       'Stop hook (T13420): block a turn that ends asking the owner in prose without an ask-tool call, and tell the agent to re-ask with its ask tool. Reads the Stop JSON on stdin; prints the harness answer.',
   },
   args: {
+    park: {
+      type: 'boolean',
+      description: 'Block Claude Code PreToolUse unless the owner question is saved.',
+    },
     provider: {
       type: 'string',
       description:
@@ -181,7 +185,12 @@ const askEnforceSubcommand = defineCommand({
   async run({ args }) {
     const { runHookCli } = await import('../hook-entry.js');
     const provider = typeof args.provider === 'string' ? args.provider : 'claude-code';
-    process.exitCode = await runHookCli(['ask-enforce', '--provider', provider]);
+    process.exitCode = await runHookCli([
+      'ask-enforce',
+      '--provider',
+      provider,
+      ...(args.park ? ['--park'] : []),
+    ]);
   },
 });
 

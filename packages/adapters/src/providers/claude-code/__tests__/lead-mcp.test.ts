@@ -911,6 +911,16 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
         env: { PATH: '/usr/bin:/bin' },
       });
     expect(settings.hooks.SessionStart[0].hooks[0].command).toContain('CLEO_AGENT_ROLE=lead');
+    expect(settings.hooks.PreToolUse).toMatchObject([
+      {
+        matcher: 'AskUserQuestion',
+        hooks: [
+          {
+            command: `'${join(bin, 'cleo')}' hook ask-enforce --provider claude-code --park >/dev/null || exit 2`,
+          },
+        ],
+      },
+    ]);
     expect(settings.hooks.Stop[0].hooks[0].command).toMatch(
       /^CLEO_AGENT_ROLE=lead '.*\/cleo' hook stop --provider claude-code --refresh-lead-checkpoint .*&$/,
     );
@@ -933,6 +943,18 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
         binaries: { cleo: null, agentmbx: null },
       }),
     ).toThrow();
+  });
+
+  it('T15872 blocks the owner dialog when the restricted lead has no trusted CLI', () => {
+    const { hooks } = JSON.parse(
+      leadSessionSettings({
+        dir: spawnDir,
+        mcpFile: join(spawnDir, LEAD_MCP_FILE),
+        binaries: { cleo: null, agentmbx: null },
+      }),
+    );
+    expect(hooks.PreToolUse[0].matcher).toBe('AskUserQuestion');
+    expect(hooks.PreToolUse[0].hooks[0].command).toMatch(/exit 2$/);
   });
 
   it('cleo and agentmbx resolve from absolute PATH entries only, never a relative (project) entry', () => {
