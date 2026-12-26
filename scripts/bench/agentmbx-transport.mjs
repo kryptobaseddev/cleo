@@ -47,9 +47,10 @@ const trace = (message) => {
     process.stderr.write(`[agentmbx-bench] ${message}\n`);
 };
 
-/** Build an isolated subprocess environment that never inherits live HOME/XDG/MBX paths. */
-function isolatedEnv(baseHome, mbxHome, extra = {}) {
+/** Build an isolated subprocess environment that never inherits live HOME/XDG/MBX paths or harness config. */
+export function isolatedEnv(baseHome, mbxHome, extra = {}) {
   const env = { ...process.env };
+  delete env.CLAUDE_CONFIG_DIR;
   delete env.MBX_HOME;
   delete env.MBX_AGENT;
   delete env.MBX_SESSION;

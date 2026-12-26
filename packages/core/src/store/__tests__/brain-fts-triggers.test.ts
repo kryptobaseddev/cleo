@@ -109,6 +109,25 @@ describe('brain FTS update triggers and the uid fill', () => {
     expect(matches(db, 'upgrade')).toBe(1);
   });
 
+  it('repairs a scoped trigger with a changed body and recovers missed updates', async () => {
+    const first = await open();
+    ensureFts5Tables(first);
+    insertObservation(first, 'O-3', 'original');
+    first.exec(`
+      DROP TRIGGER main.brain_observations_au;
+      CREATE TRIGGER brain_observations_au AFTER UPDATE OF id, title, narrative
+        ON brain_observations BEGIN SELECT 1; END;
+      UPDATE main.brain_observations SET title = 'T9111' WHERE id = 'O-3';
+    `);
+    expect(matches(first, 'T9111')).toBe(0);
+    const db = await open();
+    expect(matches(db, 'original')).toBe(0);
+    expect(matches(db, 'T9111')).toBe(1);
+    db.exec("UPDATE main.brain_observations SET title = 'T9112' WHERE id = 'O-3'");
+    expect(matches(db, 'T9112')).toBe(1);
+    expect(upgradeBrainFtsUpdateTriggers(db)).toEqual([]);
+  });
+
   it('the upgrade is idempotent and leaves a store without FTS alone', async () => {
     const db = await open();
     expect(upgradeBrainFtsUpdateTriggers(db)).toEqual([]);

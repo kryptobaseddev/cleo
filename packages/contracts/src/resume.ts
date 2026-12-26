@@ -400,6 +400,8 @@ export interface ResumeTask {
   spawn: string | null;
   /** Read the current lease before taking any action on this paused task. */
   checkClaim?: string;
+  /** Renew the original holder's lapsed lease without changing authorship. */
+  renewClaim?: string;
 }
 
 /** Open-work rollup for one epic, with completion over ALL its descendants. */
@@ -492,6 +494,8 @@ export interface ResumeRespawn {
   spawn: string | null;
   /** Read-only retry if ownership needs confirmation. */
   checkClaim?: string;
+  /** Renew the original holder's lapsed lease without changing authorship. */
+  renewClaim?: string;
 }
 
 /**
@@ -1022,6 +1026,21 @@ export interface ResumeLeadView extends DuplicateSessionReport {
           mergeCloseOmitted?: boolean;
         }
       | { omitted: true };
+    /** Saved dispositions and reviews apply to oldSha alone. No permission to act on newSha. */
+    headChanges?: {
+      state: 'head-moved';
+      scope: 'queue' | 'primary-only';
+      fix: string;
+      rows: {
+        number: number;
+        oldSha: string;
+        newSha: string;
+        historical: {
+          disposition?: string;
+          verdicts: Pick<LinkedPr['verdicts'][number], 'ac' | 'verdict'>[];
+        };
+      }[];
+    };
     /** The live queue against the saved one. */
     savedQueue?: 'unknown' | 'differs' | 'matches';
     /** Ordered historical evidence from the saved action, never permission to act. */
