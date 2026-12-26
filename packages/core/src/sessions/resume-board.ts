@@ -79,7 +79,7 @@ import { getNativeTasksDb } from '../store/sqlite.js';
 import { claimClockNow, derivedStatusSqlAt, liveClaimSqlParts } from '../store/task-claim.js';
 import { nearestEpicWithClause } from '../tasks/hierarchy.js';
 import type { TrainPr } from '../tasks/merge-train.js';
-import { OWNER_DECISION_LABEL } from '../tasks/owner-ask.js';
+import { OWNER_DECISION_LABEL, openOwnerQuestionIds } from '../tasks/owner-ask.js';
 import {
   aggregateProjectHandoff,
   handoffCuts,
@@ -908,7 +908,8 @@ export interface ResumeLeadBoard
   mcp?: string;
   next?: LeadSnapshot['next'];
   withheldRead?: string;
-  prCheck: LeadSnapshot['prCheck'] & Pick<ResumeLeadView['prs'], 'ci' | 'savedPrQueue'>;
+  prCheck: LeadSnapshot['prCheck'] &
+    Pick<ResumeLeadView['prs'], 'ci' | 'savedPrQueue' | 'headChanges'>;
   openPrHeads?: Awaited<ReturnType<typeof import('./resume-lead.js').remainingLeadHeads>>;
   recentSessionHolds?: SessionHoldPage['holds'] | string;
   sessionHoldsIncomplete?: string;
@@ -938,7 +939,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait, cloud } = await readLeadWithWait(
+  const { board, live, saved, wait, cloud, headChanges } = await readLeadWithWait(
     projectRoot,
     mbx,
     prs,
@@ -954,20 +955,24 @@ export async function readResumeLead(
   const limit = pageLimit - 144;
   const explain = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     if (page.handoff.success || !live || page.prCheck.state !== 'live') return page;
+    const { handoff } = page;
+    const detailed = headChanges && { ...page, prCheck: { ...page.prCheck, headChanges } };
+    const visible =
+      detailed && Buffer.byteLength(JSON.stringify(detailed)) <= limit ? detailed : page;
     const first = page.roots[0];
     const note = first?.history?.historicalCheckpoint ?? first?.note;
-    if (!note || first?.id !== page.continuation) return page;
+    if (!note || first?.id !== page.continuation) return visible;
     const { parseLeadCheckpointNote, leadPrMismatch } = await import('./resume-lead.js');
     const action = parseLeadCheckpointNote(note)?.leadHandoff;
-    if (!action || action.sourceTaskIds[0] !== page.continuation) return page;
+    if (!action || action.sourceTaskIds[0] !== page.continuation) return visible;
     const hint = leadPrMismatch(action, live.nodes);
-    if (!hint) return page;
-    const { error } = page.handoff;
+    if (!hint) return visible;
+    const { error } = handoff;
     const expanded = {
-      ...page,
-      handoff: { ...page.handoff, error: { ...error, message: error.message + ' ' + hint } },
+      ...visible,
+      handoff: { ...handoff, error: { ...error, message: error.message + ' ' + hint } },
     };
-    return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
+    return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : visible;
   };
   const withChecks = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     let result = await explain(page);
@@ -1125,7 +1130,32 @@ async function readLeadWithWait(
       'lead.' +
       hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
   }
-  return { ...read, board: { ...board, recheckCursor }, saved, wait, observedWait: current };
+  const changes = read.check?.prChanges;
+  const headChanges =
+    !board.handoff.success &&
+    board.continuation &&
+    read.live &&
+    changes?.headMoved &&
+    !changes.closed &&
+    !changes.merged
+      ? await (await import('./resume-lead.js'))
+          .leadHeadChanges(
+            projectRoot,
+            board.continuation,
+            openLeadSources(read.anchors, read.pages),
+            read.live,
+          )
+          .catch(() => undefined)
+      : undefined;
+  return {
+    ...read,
+    // A refreshed link can hide a moved head from the handoff check. The old reviews cannot authorize a cache hit.
+    board: { ...board, recheckCursor: headChanges ? null : recheckCursor },
+    saved,
+    wait,
+    observedWait: current,
+    headChanges,
+  };
 }
 
 const workerLookup = {
@@ -1653,6 +1683,18 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
+function pendingOwnerQuestions(ids: string[] | null) {
+  if (ids?.length === 0) return undefined;
+  const only = ids?.length === 1 ? ids[0] : undefined;
+  return {
+    count: ids?.length ?? null,
+    read:
+      only && /^D[0-9]+$/.test(only)
+        ? `cleo ask show ${only}`
+        : 'cleo briefing --field /data/openQuestions',
+  };
+}
+
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
 async function leadInputs(
   projectRoot: string,
@@ -1687,6 +1729,8 @@ async function leadInputs(
     ? await observeLeadSeat(projectRoot, projectId)
     : { incumbent: { state: 'skipped' as const }, held: false, waitSeat: null };
   const waitSeat = previousObservation === undefined ? seat.waitSeat : previousObservation;
+  // A dead seat can no longer attest a native wait. Pending decisions survive it.
+  const questions = openOwnerQuestionIds(db);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found, waitSeat);
   const [live, cloud] = await Promise.all([
     prs
@@ -1712,6 +1756,7 @@ async function leadInputs(
     a,
     continuation,
     pages,
+    questions,
     target,
     observation: seat.incumbent,
     copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
@@ -1880,6 +1925,9 @@ async function projectLeadSnapshot(
       | undefined,
     projectId,
     anchors: a.status,
+    ...(input.questions?.length !== 0 && {
+      pendingQuestions: pendingOwnerQuestions(input.questions),
+    }),
     source: a.source?.status,
     index: a.index?.status,
     open,
@@ -2186,6 +2234,7 @@ async function projectLeadSnapshot(
     }
     const snapshot = JSON.stringify([
       a.sha256,
+      input.questions,
       live,
       visible.map((r) => r.task?.status),
       ...(queueReference ? [notes.get(continuation)] : []),
@@ -2200,7 +2249,7 @@ async function projectLeadSnapshot(
     // board. There is no previously accepted action to invalidate.
     const drift = typed.success && prCheck.state === 'live' && prCheck.savedQueue === 'differs';
     const recheckCursor =
-      partial || drift || result.ambiguousDirection
+      partial || drift || result.ambiguousDirection || !input.questions
         ? null
         : `lead.${hash('sha256', snapshot, 'base64url')}`;
     return { ...projected, recheckCursor };
@@ -2274,7 +2323,11 @@ async function projectLeadSnapshot(
       // @sync-invariant none:local-only A conflicting read leaves the saved evidence intact.
       result.handoff = engineError(
         'E_VALIDATION',
-        task ? 'PR queue no longer empty.' : 'PR head not open.',
+        task
+          ? 'PR queue no longer empty.'
+          : result.actionPrStatus === 'verified-open'
+            ? 'PR head moved.'
+            : 'PR head not open.',
         {
           fix: 'Refresh PR and lead notes.',
         },
@@ -2795,6 +2848,7 @@ async function leadResumeView(
               ? undefined
               : saved.savedNextAction,
         }),
+    ...(board.pendingQuestions && { pendingQuestions: board.pendingQuestions }),
     ...(context && !ambiguous?.read && { historicalContext: { text: context, read: handoffRead } }),
     ...('nextQueue' in saved && { nextQueue: saved.nextQueue }),
     status: ambiguous
@@ -2885,6 +2939,10 @@ async function leadResumeView(
         ? expanded
         : undefined;
     };
+    if (!handoff.success && read.headChanges && !superseded) {
+      const { budget: _, ...body } = view;
+      view = fit({ ...body, prs: { ...body.prs, headChanges: read.headChanges } }) ?? view;
+    }
     if (!handoff.success && view.statusReason && !view.clipped) {
       const hint = leadPrMismatch(saved, live.nodes);
       if (hint) {
@@ -2974,12 +3032,40 @@ async function leadResumeView(
   });
 }
 
-function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
+function finishLeadView(
+  view: ResumeLeadView,
+  { cloud, pages }: Awaited<ReturnType<typeof readLeadWithWait>>,
+): ResumeLeadView {
   const { budget, ...body } = view;
-  const expanded = { ...body, cloud: hint.text };
-  const bytes = Buffer.byteLength(JSON.stringify(expanded));
-  if (bytes + 48 + (hint.ageReserve ?? 0) > budget.limitBytes) return view;
-  return { ...expanded, budget: { ...budget, bytes } };
+  const limit = budget.limitBytes - 48 - (cloud.ageReserve ?? 0);
+  let fitted = fitLeadAddition(body, limit, { ...body, cloud: cloud.text });
+
+  // Finish only the latest pinned warning, after workers, PR heads and sync have taken their space.
+  for (const item of body.omitted ?? []) {
+    if (item.section !== 'holds' || item.count !== 1 || !item.warning?.endsWith('…')) continue;
+    for (const [id, page] of pages) {
+      if (!page || page.beforeNote !== page.total) continue;
+      const selector = readNote(id, page.beforeNote);
+      if (
+        item.read !== selector &&
+        item.read !== selector.replace(/ --field \/data\/task\/notePage$/, '')
+      )
+        continue;
+      const { text } = splitNote(page.note, () => null);
+      const line = text
+        .split(/[\r\n\u2028\u2029]/)
+        .find(isSessionHold)
+        ?.trim();
+      if (!line || line.length > limit || !line.startsWith(item.warning.slice(0, -1))) break;
+      const omitted = fitted.omitted?.map((row) =>
+        row === item ? { ...row, warning: line } : row,
+      );
+      fitted = fitLeadAddition(fitted, Math.min(limit, 8192 - 48), { ...fitted, omitted });
+      break;
+    }
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(fitted));
+  return { ...fitted, budget: { ...budget, bytes } };
 }
 
 /**
@@ -3040,7 +3126,7 @@ export async function computeLeadContinuity(
   const read = await readLeadWithWait(projectRoot, false, prs, false, false, seat.waitSeat);
   const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
   if (!view) return view;
-  if (!read.governed && !read.reviewChildTasks) return withProjectSync(view, read.cloud);
+  if (!read.governed && !read.reviewChildTasks) return finishLeadView(view, read);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
   let expanded = {
@@ -3080,12 +3166,12 @@ export async function computeLeadContinuity(
       cursor: null,
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
-  return withProjectSync(
+  return finishLeadView(
     {
       ...expanded,
       budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
     },
-    read.cloud,
+    read,
   );
 }
 
@@ -5076,6 +5162,9 @@ async function readResumeBoardSnapshot(
     // Before the long sections: budget truncation drops keys from the end, so the
     // pointers to each full view outlive the rows they stand for.
     sections,
+    ...(owner.length > 0 && {
+      pendingQuestions: pendingOwnerQuestions(owner.map((q) => q.decisionId)),
+    }),
     ...(projectLesson && { projectLesson }),
     ...(taskMemory && { taskMemory }),
     summary,

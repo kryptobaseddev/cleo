@@ -1227,6 +1227,18 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'cleo-dev ruling 2026-09-28 (round 2)',
     note: 'per-agent goal state (turn budget, verdict); an agent resuming on another device needs it. No bare `goal` twin exists',
   },
+  tasks_goal_wait: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T15869 CLEO/OpenGoal durable-wait contract',
+    note: 'goal waits must survive harness and device transitions without losing the holder or generation fence',
+  },
+  tasks_goal_wait_outcome: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T15869 CLEO/OpenGoal durable-wait contract',
+    note: 'terminal wait observations are portable evidence and must replay once after a restart or device move',
+  },
   tasks_identity_quarantine: {
     class: 'local-only',
     status: 'resolved',

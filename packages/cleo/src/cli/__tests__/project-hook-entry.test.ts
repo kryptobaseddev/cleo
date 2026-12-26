@@ -135,6 +135,69 @@ describe('native shared hook entry', () => {
     expect(lead).not.toHaveBeenCalled();
   });
 
+  it.each([
+    'kimi',
+    'antigravity',
+  ])('T15894 keeps role, event and directory host-bound on %s', async (provider) => {
+    const event = provider === 'antigravity' ? 'hookEventName' : 'hook_event_name';
+    const args = ['--provider', provider, '--event', 'SessionStart'];
+    await runProjectHookCli(
+      args,
+      io(JSON.stringify({ [event]: 'SessionStart', cwd: '/project with spaces', role: 'lead' })),
+    );
+    await runProjectHookCli(args, io(JSON.stringify({ [event]: 'Stop' }), 'lead'));
+    for (const body of [
+      '{',
+      JSON.stringify({ [event]: 'SessionStart', cwd: '/elsewhere' }),
+      JSON.stringify({ [event]: 'SessionStart', cwd: 42 }),
+      ...(provider === 'antigravity'
+        ? [
+            JSON.stringify({
+              hookEventName: 'SessionStart',
+              cwd: '/project with spaces',
+              conversationId: 'child',
+              rootConversationId: 'parent',
+            }),
+          ]
+        : []),
+    ]) {
+      const streams = io(body, 'lead');
+      expect(await runProjectHookCli(args, streams)).toBe(0);
+      const output = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]);
+      const text =
+        provider === 'antigravity'
+          ? output.injectSteps[0].userMessage
+          : output.hookSpecificOutput.additionalContext;
+      expect(text).toContain('Cleo evidence unavailable. No transfer.');
+      expect(text).not.toContain('/elsewhere');
+    }
+    expect(lead).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['kimi', {}],
+    ['kimi', { hook_event_name: 'Stop', role: 'lead' }],
+    ['antigravity', {}],
+    ['antigravity', { hookEventName: 'SessionStart', cwd: '' }],
+    [
+      'antigravity',
+      {
+        hookEventName: 'SessionStart',
+        cwd: '/project with spaces',
+        conversationId: 'a',
+        rootConversationId: 'b',
+      },
+    ],
+  ] as const)('T15897 runs project checks without reading lead state for %s %j', async (provider, payload) => {
+    const streams = io(JSON.stringify(payload));
+    expect(
+      await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams),
+    ).toBe(0);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(lead).not.toHaveBeenCalled();
+    expect(streams.writeStderr).not.toHaveBeenCalled();
+  });
+
   it('still emits a named refusal when the project hook cannot resolve Git metadata', async () => {
     const { resolveProjectHookContext } = await import('@cleocode/core/hooks/project-state');
     vi.mocked(resolveProjectHookContext).mockImplementationOnce(() => {
