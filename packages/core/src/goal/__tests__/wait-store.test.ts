@@ -192,6 +192,102 @@ describe('goal wait store', () => {
     expect(await getGoalWait(WAIT.waitId, projectRoot)).toBeNull();
   });
 
+  it('refuses a successor whose holder differs from its predecessor', async () => {
+    await recordGoalWait(WAIT, projectRoot);
+    await expect(
+      recordGoalWait(
+        {
+          ...WAIT,
+          waitId: 'wait-foreign',
+          generation: 5,
+          holder: { ...WAIT.holder, runId: 'run-b' },
+          supersedesWaitId: WAIT.waitId,
+        },
+        projectRoot,
+      ),
+    ).rejects.toMatchObject({ code: 'E_WAIT_SUPERSEDES_HOLDER_MISMATCH' });
+    expect(await getGoalWait('wait-foreign', projectRoot)).toBeNull();
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({ wait: WAIT });
+  });
+
+  it('refuses direct superseded outcomes for missing or foreign successors', async () => {
+    await recordGoalWait(WAIT, projectRoot);
+    const missing: GoalWaitOutcome = {
+      ...OUTCOME,
+      outcome: 'superseded',
+      successorWaitId: 'wait-ghost',
+    };
+    await expect(recordGoalWaitOutcome(missing, projectRoot)).rejects.toMatchObject({
+      code: 'E_WAIT_SUPERSEDES_NOT_FOUND',
+    });
+    const foreign: GoalTimerWait = {
+      ...WAIT,
+      waitId: 'wait-foreign',
+      holder: { ...WAIT.holder, runId: 'run-b' },
+    };
+    await recordGoalWait(foreign, projectRoot);
+    await expect(
+      recordGoalWaitOutcome({ ...missing, successorWaitId: foreign.waitId }, projectRoot),
+    ).rejects.toMatchObject({ code: 'E_WAIT_SUPERSEDES_HOLDER_MISMATCH' });
+    expect(await getGoalWaitSnapshot(WAIT.waitId, projectRoot)).toEqual({ wait: WAIT });
+    expect(
+      await resumeGoalWait(
+        { version: 1, waitId: WAIT.waitId, generation: WAIT.generation },
+        projectRoot,
+      ),
+    ).toEqual({
+      ok: false,
+      refusal: { code: 'E_WAIT_NOT_TERMINAL', currentGeneration: WAIT.generation },
+    });
+  });
+
+  it('records a linked superseding outcome idempotently and fences its predecessor', async () => {
+    await recordGoalWait(WAIT, projectRoot);
+    const successor: GoalTimerWait = {
+      ...WAIT,
+      waitId: 'wait-2',
+      generation: WAIT.generation + 1,
+      supersedesWaitId: WAIT.waitId,
+    };
+    const native = getNativeDb(projectRoot);
+    if (!native) throw new Error('Goal wait test store did not open');
+    native
+      .prepare(
+        `INSERT INTO tasks_goal_wait
+          (wait_id, goal_slug, run_id, generation, kind, descriptor, status, next_check_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'resumed', ?, ?, ?)`,
+      )
+      .run(
+        successor.waitId,
+        successor.holder.goalSlug,
+        successor.holder.runId,
+        successor.generation,
+        successor.kind,
+        JSON.stringify(successor),
+        successor.nextCheckAt,
+        successor.createdAt,
+        successor.createdAt,
+      );
+    const outcome: GoalWaitOutcome = {
+      ...OUTCOME,
+      outcome: 'superseded',
+      successorWaitId: successor.waitId,
+    };
+    await expect(recordGoalWaitOutcome(outcome, projectRoot)).resolves.toEqual(outcome);
+    await expect(
+      recordGoalWaitOutcome({ ...outcome, observedAt: outcome.observedAt + 1 }, projectRoot),
+    ).resolves.toEqual(outcome);
+    expect(
+      await resumeGoalWait(
+        { version: 1, waitId: WAIT.waitId, generation: WAIT.generation },
+        projectRoot,
+      ),
+    ).toEqual({
+      ok: false,
+      refusal: { code: 'E_WAIT_STALE_GENERATION', currentGeneration: successor.generation },
+    });
+  });
+
   it('supersedes a waiting row atomically and points its stale resume at the successor', async () => {
     const successor: GoalTimerWait = {
       ...WAIT,

@@ -159,6 +159,52 @@ function getSuccessorWait(
   );
 }
 
+/** Require a stored successor in the same holder, linked to the current wait. */
+function assertSuccessorLink(
+  db: NodeSQLiteDatabase,
+  current: GoalWaitSelectRow | null,
+  successorWaitId: string,
+): GoalWaitSelectRow {
+  if (!current) {
+    throw new GoalWaitStoreError(
+      'E_WAIT_SUPERSEDES_NOT_FOUND',
+      `Goal wait successor ${successorWaitId} does not exist.`,
+      `Record ${successorWaitId} first with \`cleo goal wait record\`, then retry.`,
+    );
+  }
+  const successor = getWaitRow(db, successorWaitId);
+  if (!successor) {
+    throw new GoalWaitStoreError(
+      'E_WAIT_SUPERSEDES_NOT_FOUND',
+      `Goal wait successor ${successorWaitId} does not exist.`,
+      `Record ${successorWaitId} first with \`cleo goal wait record\`, then retry.`,
+    );
+  }
+  const before = current.descriptor.holder;
+  const after = successor.descriptor.holder;
+  if (before.goalSlug !== after.goalSlug || before.runId !== after.runId) {
+    throw new GoalWaitStoreError(
+      'E_WAIT_SUPERSEDES_HOLDER_MISMATCH',
+      `Goal wait ${current.descriptor.waitId} and successor ${successorWaitId} have different holders.`,
+      'Use a successor with the same goalSlug and runId as the current wait.',
+    );
+  }
+  if (successor.descriptor.supersedesWaitId !== current.descriptor.waitId) {
+    throw new GoalWaitStoreError(
+      'E_WAIT_SUPERSEDES_CONFLICT',
+      `Goal wait ${successorWaitId} does not name ${current.descriptor.waitId} as its predecessor.`,
+      `Set supersedesWaitId to ${current.descriptor.waitId} on the successor, then retry.`,
+    );
+  }
+  if (successor.generation <= current.generation) {
+    throw new GoalWaitStoreError(
+      'E_WAIT_STALE_GENERATION',
+      `Goal wait successor ${successorWaitId} must advance generation ${current.generation}.`,
+    );
+  }
+  return successor;
+}
+
 /** JSON with sorted object keys, so an exact retry does not depend on key order. */
 function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, item) =>
@@ -406,13 +452,25 @@ export async function recordGoalWait(
           `Goal wait ${wait.waitId} already stores a different descriptor.`,
         );
       }
-      if (wait.supersedesWaitId && !getWaitRow(tx, wait.supersedesWaitId)) {
-        // @sync-invariant none:input-shape a successor must name a stored predecessor
-        throw new GoalWaitStoreError(
-          'E_WAIT_SUPERSEDES_NOT_FOUND',
-          `Goal wait ${wait.waitId} supersedes missing wait ${wait.supersedesWaitId}.`,
-          `Record ${wait.supersedesWaitId} first with \`cleo goal wait record\`, then retry.`,
-        );
+      if (wait.supersedesWaitId) {
+        const predecessor = getWaitRow(tx, wait.supersedesWaitId);
+        if (!predecessor) {
+          throw new GoalWaitStoreError(
+            'E_WAIT_SUPERSEDES_NOT_FOUND',
+            `Goal wait ${wait.waitId} supersedes missing wait ${wait.supersedesWaitId}.`,
+            `Record ${wait.supersedesWaitId} first with \`cleo goal wait record\`, then retry.`,
+          );
+        }
+        if (
+          predecessor.descriptor.holder.goalSlug !== wait.holder.goalSlug ||
+          predecessor.descriptor.holder.runId !== wait.holder.runId
+        ) {
+          throw new GoalWaitStoreError(
+            'E_WAIT_SUPERSEDES_HOLDER_MISMATCH',
+            `Goal wait ${wait.waitId} and predecessor ${wait.supersedesWaitId} have different holders.`,
+            'Use a predecessor with the same goalSlug and runId as the new wait.',
+          );
+        }
       }
       const holderRows = getHolderWaitRows(tx, wait.holder.goalSlug, wait.holder.runId);
       const highest = holderRows.reduce((value, row) => Math.max(value, row.generation), 0);
@@ -626,6 +684,8 @@ export async function recordGoalWaitOutcome(
           `Goal wait ${outcome.waitId} already has a different terminal outcome.`,
         );
       }
+      if (outcome.outcome === 'superseded')
+        assertSuccessorLink(tx, current, outcome.successorWaitId);
       tx.insert(tasksGoalWaitOutcome)
         .values({
           eventId: `${outcome.waitId}:${outcome.generation}`,
@@ -638,7 +698,11 @@ export async function recordGoalWaitOutcome(
         .run();
       const updated = tx
         .update(tasksGoalWait)
-        .set({ status: 'outcome', outcome, updatedAt: outcome.observedAt })
+        .set({
+          status: outcome.outcome === 'superseded' ? 'superseded' : 'outcome',
+          outcome,
+          updatedAt: outcome.observedAt,
+        })
         .where(
           and(
             eq(tasksGoalWait.waitId, outcome.waitId),
