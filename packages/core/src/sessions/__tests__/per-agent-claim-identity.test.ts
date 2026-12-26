@@ -66,6 +66,7 @@ import {
   endSession,
   ensureAgentSession,
   getSession,
+  readProviderBinding,
   resolveBoundSession,
   unbindSessionTerminals,
 } from '../../store/session-store.js';
@@ -331,6 +332,127 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
       const own = (await claimOf('T001'))?.sessionId;
       expect((await start('other')).error?.details).toMatchObject({ activeSessionId: own });
       expect(await boundId()).toBe(own);
+    });
+
+    describe.each([
+      'live',
+      'not started',
+    ] as const)('a helper with the lead’s key starts while the lead (%s)', (lead) => {
+      let own: string;
+      beforeEach(async () => {
+        as('lead');
+        own = await started('lead');
+        if (lead === 'not started') await endSession(own, undefined, env.tempDir);
+      });
+
+      /** One session holds the key and the tasks, whichever caller won, and it exists. */
+      const expectOneHolder = async (
+        helper: Awaited<ReturnType<typeof start>>,
+        taskIds: readonly string[],
+      ) => {
+        const holder = await boundId();
+        expect(holder).toBeTruthy();
+        if (lead === 'live') expect(holder).toBe(own);
+        expect(helper.success ? helper.data?.id : helper.error?.details?.['activeSessionId']).toBe(
+          holder,
+        );
+        for (const id of taskIds) expect((await claimOf(id))?.sessionId).toBe(holder);
+        const { getNativeTasksDb } = await import('../../store/sqlite.js');
+        expect(
+          getNativeTasksDb(env.tempDir)
+            ?.prepare(
+              'SELECT id FROM tasks_tasks WHERE claimed_by_session IS NOT NULL AND claimed_by_session NOT IN (SELECT id FROM tasks_sessions)',
+            )
+            .all(),
+        ).toEqual([]);
+      };
+
+      it('starts a task', async () => {
+        const [, helper] = await Promise.all([
+          startTask('T003', env.tempDir, env.accessor),
+          start('helper'),
+        ]);
+        await expectOneHolder(helper, ['T003']);
+      });
+
+      it('adopts a crashed session', async () => {
+        const gone = 'ses_20260101000000_dead01';
+        const seen = new Date(Date.now() - 600_000).toISOString();
+        await env.accessor.upsertSingleSession({
+          id: gone,
+          name: 'crashed',
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: seen,
+          lastActivity: seen,
+        });
+        const provider = 'env:CLAUDE_CODE_SESSION_ID=gone';
+        await bindTerminalToSession(gone, env.tempDir, [
+          { key: provider, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
+          {
+            key: `harness:claude:900031@${SIM_START}|${provider}`,
+            source: 'process',
+            kind: 'harness',
+          },
+        ]);
+        for (const id of ['T001', 'T002'])
+          await env.accessor.claimTask(id, { sessionId: gone, agentId: null, mode: 'acquire' });
+
+        const { adoptSessionClaims } = await import('../orphan-recovery.js');
+        const [adopted, helper] = await Promise.all([
+          adoptSessionClaims(env.tempDir, gone),
+          start('helper'),
+        ]);
+        expect(adopted.adopted).toEqual(['T001', 'T002']);
+        await expectOneHolder(helper, ['T001', 'T002']);
+      });
+    });
+
+    it('a session write made while another caller’s start is open survives its rollback', async () => {
+      const id = 'ses_20260101000000_0dd001';
+      const session = {
+        id,
+        name: 'bystander',
+        status: 'active' as const,
+        scope: { type: 'global' as const },
+        taskWork: { taskId: null, setAt: null },
+        startedAt: new Date().toISOString(),
+      };
+      const opened = Promise.withResolvers<void>();
+      const refuse = Promise.withResolvers<void>();
+      const open = env.accessor.transaction(async () => {
+        opened.resolve();
+        await refuse.promise;
+        throw new Error('refused');
+      });
+      await opened.promise;
+      const writes = [
+        createSession(session, env.tempDir),
+        bindTerminalToSession(LEAD, env.tempDir, [
+          { key: 'env:CODEX_THREAD_ID=other', source: 'CODEX_THREAD_ID', kind: 'provider' },
+        ]),
+        endSession(LEAD, 'done', env.tempDir),
+      ];
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      refuse.resolve();
+      await expect(open).rejects.toThrow('refused');
+      await Promise.all(writes);
+      expect((await getSession(id, env.tempDir))?.status).toBe('active');
+      expect((await getSession(LEAD, env.tempDir))?.status).toBe('ended');
+      expect(await readProviderBinding('env:CODEX_THREAD_ID=other', env.tempDir)).toBe(LEAD);
+    });
+
+    it('a claim whose session has no row can be taken over once its lease lapses', async () => {
+      as('lead');
+      const own = await started('lead');
+      const ghost = { sessionId: 'ses_20260101000000_90057a', agentId: null };
+      await env.accessor.claimTask('T004', { ...ghost, mode: 'acquire' });
+      const take = (now?: string) =>
+        env.accessor.claimTask('T004', { sessionId: own, agentId: 'lead', mode: 'take-over', now });
+      await expect(take()).rejects.toMatchObject({ code: ExitCode.TASK_CLAIMED });
+      const later = new Date(Date.now() + 31 * 60_000).toISOString();
+      expect((await take(later))?.sessionId).toBe(own);
     });
 
     it('an old row’s agent field is no alias, even when the caller’s key names the row', async () => {

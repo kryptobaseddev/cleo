@@ -35,7 +35,12 @@ import {
   sql,
 } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
-import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
+import {
+  captureProjectScope,
+  getProjectRoot,
+  type WorktreeScope,
+  worktreeScope,
+} from '../project-scope.js';
 import {
   getCurrentConnectionSessionId,
   isServingConnection,
@@ -104,10 +109,26 @@ export async function readSessionHoldCandidates<T>(
   });
 }
 
+/**
+ * Run a session write, with the reads it decides on, in its turn on the shared
+ * connection (T15876): outside it, another caller's open start would take the write
+ * into its transaction and undo it on refusal. Creates no store.
+ */
+async function inSessionTurn<T>(scope: WorktreeScope, work: () => Promise<T>): Promise<T> {
+  return worktreeScope.run(scope, async () => {
+    if (!existsSync(getDbPath(scope.worktreeRoot))) return work();
+    await getDb(scope.worktreeRoot);
+    const native = getNativeTasksDb(scope.worktreeRoot);
+    if (!native) return work();
+    const { inWriteTurn } = await import('./sqlite-data-accessor.js');
+    return inWriteTurn(native, work);
+  });
+}
+
 /** Create a new session. */
 export async function createSession(session: Session, cwd?: string): Promise<Session> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     // T13167: a store that still owes its legacy migration (deferred or aborted
     // exodus-on-open) refuses with the typed error and remedy.
@@ -258,7 +279,7 @@ export async function setSessionOwnerAuthToken(
     if (refusal) throw new CleoError(ExitCode.VALIDATION_ERROR, refusal);
   }
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  await worktreeScope.run(scope, async () => {
+  await inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     clearLegacyOwnerTokens(db);
     db.update(schema.sessions)
@@ -294,9 +315,11 @@ export async function linkSessionSuccessor(
     db.update(t).set({ previousSessionId: previousId }).where(eq(t.id, nextId)).run();
     return true;
   };
-  return getNativeTasksDb(root)?.isTransaction
-    ? link()
-    : db.transaction(link, { behavior: 'immediate' });
+  return inSessionTurn(captureProjectScope(root, worktreeScope.getStore()), async () =>
+    getNativeTasksDb(root)?.isTransaction
+      ? link()
+      : db.transaction(link, { behavior: 'immediate' }),
+  );
 }
 
 /** Update a session. */
@@ -309,7 +332,7 @@ export async function updateSession(
   cwd?: string,
 ): Promise<Session | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     const existing = await getSession(sessionId, scope.worktreeRoot);
     if (!existing) return null;
@@ -397,7 +420,7 @@ export async function setSessionSpawnedBy(
   cwd?: string,
 ): Promise<boolean> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     await db
       .update(schema.sessions)
@@ -437,7 +460,7 @@ export async function setSessionInjectionVersion(
   cwd?: string,
 ): Promise<boolean> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     await db
       .update(schema.sessions)
@@ -487,25 +510,29 @@ export async function insertHandoffEntry(
   cwd?: string,
 ): Promise<void> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
-    // The DDL has no UNIQUE on session_id (T13777): this check is the guard.
-    db.transaction((tx) => {
-      const existing = tx
-        .select({ id: schema.sessionHandoffEntries.id })
-        .from(schema.sessionHandoffEntries)
-        .where(eq(schema.sessionHandoffEntries.sessionId, sessionId))
-        .get();
-      if (existing) {
-        // @sync-invariant session.handoff.append-only a second handoff for a session is refused before any write
-        throw new CleoError(
-          ExitCode.ALREADY_EXISTS,
-          `Handoff already persisted for session '${sessionId}'. ` +
-            'session_handoff_entries is write-once (T1609).',
-        );
-      }
-      tx.insert(schema.sessionHandoffEntries).values({ sessionId, handoffJson }).run();
-    });
+    // The DDL has no UNIQUE on session_id (T13777): this check is the guard,
+    // under the write lock: a deferred read cannot upgrade past another process's write.
+    db.transaction(
+      (tx) => {
+        const existing = tx
+          .select({ id: schema.sessionHandoffEntries.id })
+          .from(schema.sessionHandoffEntries)
+          .where(eq(schema.sessionHandoffEntries.sessionId, sessionId))
+          .get();
+        if (existing) {
+          // @sync-invariant session.handoff.append-only a second handoff for a session is refused before any write
+          throw new CleoError(
+            ExitCode.ALREADY_EXISTS,
+            `Handoff already persisted for session '${sessionId}'. ` +
+              'session_handoff_entries is write-once (T1609).',
+          );
+        }
+        tx.insert(schema.sessionHandoffEntries).values({ sessionId, handoffJson }).run();
+      },
+      { behavior: 'immediate' },
+    );
   });
 }
 
@@ -555,7 +582,7 @@ export async function commitSessionEnd(
   cwd?: string,
 ): Promise<SessionEndCommitted> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     const session = await getSession(sessionId, scope.worktreeRoot);
     if (session?.status !== 'active') {
@@ -838,7 +865,7 @@ export async function endSession(
   cwd?: string,
 ): Promise<Session | null> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const session = await getSession(sessionId, scope.worktreeRoot);
     if (!session || session.status === 'ended') return session;
 
@@ -862,7 +889,7 @@ export async function endSession(
 /** Start working on a task within a session. */
 export async function startTask(sessionId: string, taskId: string, cwd?: string): Promise<void> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     const now = new Date().toISOString();
 
@@ -913,7 +940,7 @@ export async function getCurrentTask(
 /** Stop working on the current task for a session. */
 export async function stopTask(sessionId: string, cwd?: string): Promise<void> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     const now = new Date().toISOString();
 
@@ -1233,7 +1260,7 @@ export async function claimTerminalForSession(
     (k): k is TerminalKey => k !== undefined,
   );
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     const plan: Array<{ key: TerminalKey; expected: string | null }> = [];
     for (const key of candidates) {
@@ -1310,7 +1337,7 @@ export async function bindTerminalToSession(
   ).filter((k): k is TerminalKey => k !== undefined);
   if (candidates.length === 0) return [];
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const session = await getSession(sessionId, scope.worktreeRoot);
     if (!session) return [];
     const db = await getDb(scope.worktreeRoot);
@@ -1517,7 +1544,7 @@ export async function bindCallerWorktreeIfFree(
   if (!worktree) return false;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   try {
-    return await worktreeScope.run(scope, async () => {
+    return await inSessionTurn(scope, async () => {
       if ((await getSession(sessionId, scope.worktreeRoot))?.status !== 'active') return false;
       const db = await getDb(scope.worktreeRoot);
       const existing = await readBinding(db, worktree);
@@ -1556,7 +1583,7 @@ export async function bindWorktreeToSession(
   const key = worktreeKeyFor(worktreePath);
   if (!key) return false;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     if ((await getSession(sessionId, scope.worktreeRoot))?.status !== 'active') return false;
     upsertBinding(await getDb(scope.worktreeRoot), key, sessionId, true);
     return true;
@@ -1938,9 +1965,17 @@ export async function resolveTerminalBinding(
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
   options: SessionResolveOptions = {},
 ): Promise<TerminalBinding | null> {
-  const current = await lookupTerminalBinding(cwd, keys, options);
-  if (current || options.skipRestart) return current;
-  return resolveRestartBinding(cwd ?? getProjectRoot(), keys, options.readOnly);
+  const resolve = async (): Promise<TerminalBinding | null> => {
+    const current = await lookupTerminalBinding(cwd, keys, options);
+    if (current || options.skipRestart) return current;
+    return resolveRestartBinding(cwd ?? getProjectRoot(), keys, options.readOnly);
+  };
+  if (options.readOnly) return resolve();
+  // It may bind, and a caller that writes must not act on another's uncommitted session.
+  return inSessionTurn(
+    captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore()),
+    resolve,
+  );
 }
 
 async function lookupTerminalBinding(
@@ -2382,7 +2417,7 @@ export async function ensureAgentSession(
   const ambiguous = keys.find((k) => k.kind === 'ambiguous');
   if (!provider && !agent && !ambiguous) return null;
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     if (!existsSync(getDbPath(scope.worktreeRoot))) return null;
     if (getCurrentConnectionSessionId()) return null;
     const envId = resolveSessionIdFromEnv(env);
@@ -2844,7 +2879,7 @@ export async function listSessionBindingKeys(
  */
 export async function unbindSessionTerminals(sessionId: string, cwd?: string): Promise<number> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
-  return worktreeScope.run(scope, async () => {
+  return inSessionTurn(scope, async () => {
     const db = await getDb(scope.worktreeRoot);
     const result = db
       .delete(sessionTerminalBindings)
