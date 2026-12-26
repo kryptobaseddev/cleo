@@ -75,6 +75,7 @@ import {
 } from '@cleocode/contracts/resource-governor.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import {
+  auditDeclaredPlanMb,
   describeCharge,
   planRunFootprint,
   runStatus,
@@ -83,6 +84,7 @@ import { prepareGitPushHook } from '@cleocode/core/resources/hook-footprint.js';
 import {
   isWatchCommand,
   isWholeSuiteTestRun,
+  redactCommandLine,
   resolveRunClass,
 } from '@cleocode/core/resources/run-admission.js';
 import {
@@ -265,6 +267,11 @@ export const runCommand = defineCommand({
       description:
         'Allow pausing under pressure (default for builds, typechecks and lint). --no-pause never SIGSTOPs the run: it is charged like any run of its class and starts only below backoff, waiting in the queue (with --wait) or deferred while the machine is at backoff. A run that executes tests (class test, a test runner or test script, node --test, or a git push/commit whose hook is installed) is never paused without the flag, since its wall-clock test timeouts keep counting while it is stopped',
     },
+    'plan-mb': {
+      type: 'string',
+      description:
+        'Declare planned memory footprint in MiB for a wrapped command (floored at 256 MiB, capped at host admission capacity, and audited; T15853)',
+    },
     'whole-suite': {
       type: 'boolean',
       description:
@@ -427,6 +434,18 @@ export const runCommand = defineCommand({
             ...(args.urgent === true ? ['--urgent'] : []),
           ])
         : null;
+    let declaredPlanMb: number | undefined;
+    if (args['plan-mb'] !== undefined) {
+      const parsed = Number(args['plan-mb']);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        return invalid(
+          `--plan-mb must be a positive number of MiB (got '${args['plan-mb']}')`,
+          'cleo run --plan-mb 1024 -- sh -c "node markers.ts"',
+          passthrough,
+        );
+      }
+      declaredPlanMb = parsed;
+    }
     const plan = planRunFootprint(
       cls,
       argv,
@@ -439,6 +458,7 @@ export const runCommand = defineCommand({
       {
         explicitClass: args.class !== undefined,
         separatePushHook: pushHook !== null,
+        ...(declaredPlanMb !== undefined ? { declaredPlanMb } : {}),
         ...projectRootOption(),
       },
     );
@@ -451,7 +471,24 @@ export const runCommand = defineCommand({
       hookKey,
       planBytes,
       treeCeilingBytes,
+      declaredPlan,
     } = plan;
+    if (declaredPlan !== undefined) {
+      auditDeclaredPlanMb({
+        ...declaredPlan,
+        timestamp: new Date().toISOString(),
+        pid: process.pid,
+        sessionId: process.env.CLEO_SESSION_ID ?? process.env.CLAUDE_CODE_SESSION_ID ?? null,
+        cls,
+        command: redactCommandLine(argv),
+      });
+      if (declaredPlan.clamped) {
+        notice(
+          `--plan-mb ${declaredPlan.requestedMb} MiB clamped to ${declaredPlan.appliedMb} MiB (bounds ${declaredPlan.floorMb}..${declaredPlan.ceilingMb} MiB)`,
+          'warn',
+        );
+      }
+    }
     if (resources !== null) {
       notice(
         `planned resources: ${resources.summary}`,

@@ -26,6 +26,7 @@ import {
   resolveRunClass,
   runFootprint,
   testPauseExemption,
+  unwrapShellCommand,
 } from '../run-class.js';
 
 let dir: string;
@@ -1017,5 +1018,49 @@ describe('git is charged light; its hook decides (T13452)', () => {
     expect(nativeLightToolOf(['ruff', 'check', '.'])).toBe('ruff');
     expect(nativeLightToolOf(['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'])).toBeNull();
     expect(nativeLightToolOf(['pnpm', 'exec', 'eslint', 'a.ts'])).toBeNull();
+  });
+
+  it('unwraps recognisable single simple sh -c / bash -c commands and rejects compound or dynamic ones (T15853)', () => {
+    expect(unwrapShellCommand(['sh', '-c', 'node markers.ts'])).toEqual(['node', 'markers.ts']);
+    expect(unwrapShellCommand(['bash', '-c', 'pnpm exec biome check src/a.ts'])).toEqual([
+      'pnpm',
+      'exec',
+      'biome',
+      'check',
+      'src/a.ts',
+    ]);
+    expect(unwrapShellCommand(['bash', '-lc', 'pnpm exec vitest run "src/a b.test.ts"'])).toEqual([
+      'pnpm',
+      'exec',
+      'vitest',
+      'run',
+      'src/a b.test.ts',
+    ]);
+    expect(unwrapShellCommand(['sh', '-ec', "node 'scripts/markers.ts'"])).toEqual([
+      'node',
+      'scripts/markers.ts',
+    ]);
+
+    // Compound, dynamic, glob, redirection, builtin, or heap-raising wrappers return null.
+    expect(unwrapShellCommand(['sh', '-c', 'node markers.ts && pnpm test'])).toBeNull();
+    expect(unwrapShellCommand(['bash', '-c', 'pnpm build | tee out.log'])).toBeNull();
+    expect(unwrapShellCommand(['sh', '-c', 'node $SCRIPT'])).toBeNull();
+    expect(unwrapShellCommand(['bash', '-c', 'node "$(echo a.js)"'])).toBeNull();
+    expect(unwrapShellCommand(['sh', '-c', 'cd packages/core && pnpm test'])).toBeNull();
+    expect(unwrapShellCommand(['sh', '-c', 'node *.ts'])).toBeNull();
+    expect(
+      unwrapShellCommand(['sh', '-c', 'NODE_OPTIONS=--max-old-space-size=16384 node a.ts']),
+    ).toBeNull();
+    expect(unwrapShellCommand(['sh', '-c', 'node a.ts', '_', 'extra-arg'])).toBeNull();
+
+    // Sizing flows use the unwrapped command when recognisable.
+    expect(nodeScriptOf(['sh', '-c', 'node markers.ts'])).toBe('markers.ts');
+    expect(resolveRunClass(undefined, ['bash', '-c', 'pnpm exec vitest run a.test.ts'], dir)).toBe(
+      'test-run',
+    );
+    expect(namedTestFileCount('test-run', ['bash', '-c', 'pnpm exec vitest run a.test.ts'])).toBe(
+      1,
+    );
+    expect(runFootprint(['bash', '-c', 'pnpm exec biome check src/a.ts']).size).toBe('light');
   });
 });

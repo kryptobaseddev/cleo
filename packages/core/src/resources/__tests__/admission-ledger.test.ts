@@ -6,7 +6,7 @@
  * @task T13133
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import * as fileSystem from 'node:fs';
 import {
   chmodSync,
@@ -20,6 +20,7 @@ import {
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { formatProjectManifest } from '@cleocode/paths';
 import lockfile from 'proper-lockfile';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,7 +32,10 @@ import {
   admissionCostBytes,
   admissionToken,
   admit,
+  auditDeclaredPlanMb,
   budgetShare,
+  DECLARED_PLAN_AUDIT_FILE,
+  DECLARED_PLAN_MIN_MB,
   describeAdmissionIoError,
   describeCharge,
   describeHolders,
@@ -5031,4 +5035,387 @@ describe('external memory pressure visibility, fail-fast, measuredSmall, and bou
       ),
     ).toEqual(['measured-1gib']);
   });
+});
+
+describe('T15853: shell wrapper sizing, --plan-mb ceiling/audit, wait holders, and multiprocess shrink', () => {
+  it('AC2: sizes undeclared sh -c / bash -c wrappers from the wrapped command when recognisable', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-t15853-wrap-'));
+    try {
+      writeFileSync(join(dir, 'markers.ts'), 'export const x = 1;\n');
+      const wrappedNode = planRunFootprint(
+        'scoped-build',
+        ['sh', '-c', 'node markers.ts'],
+        {},
+        64,
+        () => false,
+        unmeasured,
+        dir,
+      );
+      expect(wrappedNode.footprintBytes).toBe(LIGHT_FOOTPRINT_BYTES);
+      expect(wrappedNode.footprintReason).toBe('node markers.ts runs no heavy tool');
+
+      const wrappedBiome = planRunFootprint(
+        'scoped-build',
+        ['bash', '-c', 'pnpm exec biome check markers.ts'],
+        {},
+        64,
+        () => false,
+        unmeasured,
+        dir,
+      );
+      expect(wrappedBiome.footprintBytes).toBe(LIGHT_FOOTPRINT_BYTES);
+      expect(wrappedBiome.footprintReason).toBe('biome check on 1 named path');
+
+      const wrappedVitest = planRunFootprint(
+        'test-run',
+        ['bash', '-c', 'pnpm exec vitest run src/a.test.ts'],
+        {},
+        64,
+        () => false,
+        unmeasured,
+        dir,
+      );
+      expect(wrappedVitest.namedFiles).toBe(1);
+      expect(wrappedVitest.footprintBytes).toBe(6 * GIB);
+
+      // Unrecognisable / compound shell scripts stay conservatively sized.
+      const compound = planRunFootprint(
+        'scoped-build',
+        ['sh', '-c', 'node markers.ts && pnpm test'],
+        {},
+        64,
+        () => false,
+        unmeasured,
+        dir,
+      );
+      expect(compound.footprintBytes).toBe(12 * GIB);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('AC2: applies --plan-mb with floor/ceiling clamping, preserves planBytes burst restoration, and audits declarations', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-t15853-planmb-'));
+    try {
+      const normal = planRunFootprint(
+        'scoped-build',
+        ['sh', '-c', 'node markers.ts && echo done'],
+        {},
+        64,
+        () => false,
+        unmeasured,
+        dir,
+        undefined,
+        { declaredPlanMb: 1024 },
+      );
+      expect(normal.footprintBytes).toBe(1024 * 1024 * 1024);
+      expect(normal.planBytes).toBe(12 * GIB);
+      expect(normal.declaredPlan).toMatchObject({
+        requestedMb: 1024,
+        appliedMb: 1024,
+        floorMb: DECLARED_PLAN_MIN_MB,
+        clamped: false,
+      });
+      expect(normal.footprintReason).toMatch(/declared --plan-mb 1024 MiB/);
+
+      // Floor clamping prevents bypassing admission with tiny values.
+      const tooLow = planRunFootprint(
+        'scoped-build',
+        ['sh', '-c', 'node markers.ts && echo done'],
+        {},
+        64,
+        () => false,
+        unmeasured,
+        dir,
+        undefined,
+        { declaredPlanMb: 32 },
+      );
+      expect(tooLow.declaredPlan?.appliedMb).toBe(DECLARED_PLAN_MIN_MB);
+      expect(tooLow.declaredPlan?.clamped).toBe(true);
+      expect(tooLow.footprintBytes).toBe(DECLARED_PLAN_MIN_MB * 1024 * 1024);
+
+      // Ceiling clamping caps at host admission capacity (48 GiB = 49152 MiB on 64 GiB RAM).
+      const tooHigh = planRunFootprint(
+        'scoped-build',
+        ['sh', '-c', 'node markers.ts && echo done'],
+        {},
+        64,
+        () => false,
+        unmeasured,
+        dir,
+        undefined,
+        { declaredPlanMb: 999_999 },
+      );
+      expect(tooHigh.declaredPlan?.appliedMb).toBe(48 * 1024);
+      expect(tooHigh.declaredPlan?.ceilingMb).toBe(48 * 1024);
+      expect(tooHigh.declaredPlan?.clamped).toBe(true);
+
+      // Invalid values throw.
+      expect(() =>
+        planRunFootprint(
+          'scoped-build',
+          ['sh', '-c', 'echo hi'],
+          {},
+          64,
+          () => false,
+          unmeasured,
+          dir,
+          undefined,
+          { declaredPlanMb: 0 },
+        ),
+      ).toThrow(/--plan-mb/);
+
+      // Audit appends structured JSONL line.
+      if (!normal.declaredPlan) throw new Error('expected declaredPlan');
+      auditDeclaredPlanMb(
+        {
+          ...normal.declaredPlan,
+          timestamp: '2026-12-26T12:00:00.000Z',
+          pid: process.pid,
+          sessionId: 'ses_test',
+          cls: 'scoped-build',
+          command: 'sh -c node markers.ts && echo done',
+        },
+        dir,
+      );
+      const lines = readFileSync(join(dir, DECLARED_PLAN_AUDIT_FILE), 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        requestedMb: 1024,
+        appliedMb: 1024,
+        cls: 'scoped-build',
+        sessionId: 'ses_test',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('AC3: initial wait notice prints planned size, reason for that size, and holders ahead of it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-t15853-wait-'));
+    try {
+      const sample = async () => okSample();
+      const probe = syntheticProbe;
+      const facts = { ancestorsOf: () => [], groupOf: () => null, startedAt: () => null };
+      const holder = await admit(
+        {
+          label: 'run:scoped-build',
+          footprintBytes: 24 * GIB,
+          footprintReason: 'scoped-build plan',
+          command: 'sh -c node markers.ts',
+        },
+        { dir, capacityBytes: 30 * GIB, wait: false, pid: 40001, sample, probe, facts, env: {} },
+      );
+      expect(holder.admitted).toBe(true);
+      if (!holder.admitted) return;
+
+      const notices: string[] = [];
+      const controller = new AbortController();
+      const waiter = admit(
+        {
+          label: 'run:test-run',
+          footprintBytes: 18 * GIB,
+          footprintReason: '3 named test files',
+          command: 'pnpm exec vitest run a.test.ts b.test.ts c.test.ts',
+        },
+        {
+          dir,
+          capacityBytes: 30 * GIB,
+          wait: true,
+          pid: 40002,
+          pollMs: 50,
+          timeoutMs: 5_000,
+          signal: controller.signal,
+          sample,
+          probe,
+          facts,
+          env: {},
+          notice: (line) => {
+            notices.push(line);
+            controller.abort();
+          },
+        },
+      );
+      await waiter;
+      await holder.grant.release();
+
+      expect(notices.length).toBeGreaterThan(0);
+      expect(notices[0]).toMatch(/^waiting: machine budget in use:/);
+      expect(notices[0]).toContain('this run needs 18 GiB (3 named test files)');
+      expect(notices[0]).toContain('holders:');
+      expect(notices[0]).toContain('run:scoped-build pid 40001');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('AC1: multiprocess test proves a running reservation shrinks after warm-up and admits a waiting process into the freed budget', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cleo-t15853-mp-'));
+    const ledgerModuleUrl = pathToFileURL(
+      join(import.meta.dirname, '../../../dist/resources/admission-ledger.js'),
+    ).href;
+    const holderScript = `
+      import { admit, GIB } from ${JSON.stringify(ledgerModuleUrl)};
+      const dir = process.env.TEST_LEDGER_DIR;
+      const sample = async () => ({
+        takenAtMs: Date.now(),
+        memAvailableBytes: 32 * GIB,
+        memTotalBytes: 64 * GIB,
+        swapFreeBytes: 8 * GIB,
+        swapTotalBytes: 8 * GIB,
+        loadAvg1: 1,
+        cpuCount: 8,
+      });
+      const res = await admit(
+        {
+          label: 'run:scoped-build',
+          footprintBytes: 24 * GIB,
+          footprintReason: 'scoped-build plan',
+          command: 'sh -c node markers.ts',
+        },
+        {
+          dir,
+          capacityBytes: 30 * GIB,
+          wait: false,
+          shrinkWarmupMs: 120,
+          sample,
+          env: {},
+        },
+      );
+      if (!res.admitted) process.exit(2);
+      process.stdout.write(JSON.stringify({ event: 'held', pid: process.pid }) + '\\n');
+      // Wait for waiter to enqueue, then observe low peak RSS across the bounded warm-up.
+      await new Promise((r) => setTimeout(r, 250));
+      const mib = 1024 * 1024;
+      res.grant.observeRss(512 * mib, 0);
+      res.grant.observeRss(512 * mib, 50);
+      res.grant.observeRss(512 * mib, 100);
+      res.grant.observeRss(512 * mib, 150);
+      // Keep holding until parent signals release (proving waiter was admitted while holder stayed alive).
+      await new Promise((r) => {
+        process.stdin.resume();
+        process.stdin.once('data', () => {
+          process.stdin.pause();
+          r();
+        });
+        setTimeout(r, 8000).unref();
+      });
+      await res.grant.release();
+      process.stdout.write(JSON.stringify({ event: 'released', pid: process.pid }) + '\\n');
+      process.exit(0);
+    `;
+    const waiterScript = `
+      import { admit, GIB } from ${JSON.stringify(ledgerModuleUrl)};
+      const dir = process.env.TEST_LEDGER_DIR;
+      const sample = async () => ({
+        takenAtMs: Date.now(),
+        memAvailableBytes: 32 * GIB,
+        memTotalBytes: 64 * GIB,
+        swapFreeBytes: 8 * GIB,
+        swapTotalBytes: 8 * GIB,
+        loadAvg1: 1,
+        cpuCount: 8,
+      });
+      const notices = [];
+      const res = await admit(
+        {
+          label: 'run:test-run',
+          footprintBytes: 12 * GIB,
+          footprintReason: '2 named test files',
+          command: 'pnpm exec vitest run a.test.ts b.test.ts',
+        },
+        {
+          dir,
+          capacityBytes: 30 * GIB,
+          wait: true,
+          pollMs: 40,
+          timeoutMs: 8000,
+          sample,
+          env: {},
+          notice: (line) => notices.push(line),
+        },
+      );
+      if (!res.admitted) {
+        process.stdout.write(JSON.stringify({ event: 'failed', refusal: res.refusal }) + '\\n');
+        process.exit(3);
+      }
+      process.stdout.write(JSON.stringify({ event: 'admitted', waitedMs: res.grant.waitedMs, notices }) + '\\n');
+      await res.grant.release();
+    `;
+    try {
+      const childEnv = { ...process.env, TEST_LEDGER_DIR: dir };
+      delete childEnv.CLEO_RESOURCES_MODE;
+      delete childEnv.CLEO_ADMISSION;
+
+      const holder = spawn(process.execPath, ['--input-type=module', '-e', holderScript], {
+        env: childEnv,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let holderReleased = false;
+      const holderReady = new Promise<void>((resolveReady, rejectReady) => {
+        let buf = '';
+        holder.stdout.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          for (const line of buf.split('\n')) {
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line) as { event: string };
+            if (msg.event === 'held') resolveReady();
+            if (msg.event === 'released') holderReleased = true;
+          }
+        });
+        holder.on('exit', (code) => {
+          if (code !== 0) rejectReady(new Error(`holder exited ${code}`));
+        });
+      });
+
+      await holderReady;
+
+      const waiter = spawn(process.execPath, ['--input-type=module', '-e', waiterScript], {
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const waiterOut = await new Promise<string>((resolveOut, rejectOut) => {
+        let out = '';
+        let err = '';
+        waiter.stdout.on('data', (c: Buffer) => {
+          out += c.toString('utf8');
+        });
+        waiter.stderr.on('data', (c: Buffer) => {
+          err += c.toString('utf8');
+        });
+        waiter.on('exit', (code) => {
+          if (code !== 0) rejectOut(new Error(`waiter exited ${code}: ${out} ${err}`));
+          else resolveOut(out.trim());
+        });
+      });
+
+      // Waiter MUST have been admitted into the freed budget WHILE holder was still running!
+      expect(holderReleased).toBe(false);
+      const waiterResult = JSON.parse(waiterOut) as {
+        event: string;
+        waitedMs: number;
+        notices: string[];
+      };
+      expect(waiterResult.event).toBe('admitted');
+      expect(waiterResult.notices.length).toBeGreaterThan(0);
+      expect(waiterResult.notices[0]).toContain('this run needs 12 GiB (2 named test files)');
+      expect(waiterResult.notices[0]).toContain('holders:');
+
+      // Confirm holder's ledger entry actually shrunk to 1 GiB (ceil(512 MiB * 1.25) clamped to LIGHT_FOOTPRINT_BYTES).
+      const doc = JSON.parse(readFileSync(join(dir, 'ledger.json'), 'utf8')) as {
+        entries: LedgerEntry[];
+      };
+      const holderEntry = doc.entries.find((e) => e.pid === holder.pid);
+      expect(holderEntry?.chargedBytes).toBe(LIGHT_FOOTPRINT_BYTES);
+
+      // Now let holder exit cleanly.
+      holder.stdin.write('release\n');
+      await new Promise<void>((done) => holder.on('exit', () => done()));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

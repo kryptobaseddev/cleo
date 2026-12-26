@@ -70,6 +70,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   accessSync,
+  appendFileSync,
   constants as fsConstants,
   mkdirSync,
   readFileSync,
@@ -233,13 +234,22 @@ export interface ChargeObservation {
   readonly observedMs?: number;
   /** Ledger class label, for late-peaking compilers and test runners. */
   readonly label?: string;
+  /** Override warm-up window before shrinking, in ms (tests; default {@link observationWindowMs}). */
+  readonly warmupMs?: number;
 }
 
 function measuredFootprint(peakBytes: number): number {
   return Math.max(LIGHT_FOOTPRINT_BYTES, Math.ceil(peakBytes * MEASURED_PEAK_MARGIN));
 }
 
-function observationWindowMs(label: string | undefined): number {
+/**
+ * Bounded warm-up duration before a running reservation may shrink to
+ * `max(1 GiB, ceil(peak * MEASURED_PEAK_MARGIN))` (T14116, T15853).
+ *
+ * @param label - Ledger class label (e.g. `'run:full-build'`).
+ * @returns Warm-up window in milliseconds.
+ */
+export function observationWindowMs(label: string | undefined): number {
   switch (label) {
     case 'run:full-build':
       return 180_000;
@@ -271,11 +281,65 @@ export function nextCharge(o: ChargeObservation): number | null {
       ? Math.max(o.planBytes, o.rssBytes)
       : Math.max(o.rssBytes, Math.min(o.planBytes, measuredFootprint(o.rssBytes)));
   if (target > o.chargedBytes) return target;
+  const windowMs = o.warmupMs ?? observationWindowMs(o.label);
   return (o.samples ?? 0) >= MEASURED_MIN_SAMPLES &&
-    (o.observedMs ?? 0) >= observationWindowMs(o.label) &&
+    (o.observedMs ?? 0) >= windowMs &&
     target < o.chargedBytes
     ? target
     : null;
+}
+
+/** Minimum caller-declared footprint for `cleo run --plan-mb` (256 MiB, T15853). */
+export const DECLARED_PLAN_MIN_MB = 256;
+
+/** Audit log filename under the admission directory for `--plan-mb` declarations (T15853). */
+export const DECLARED_PLAN_AUDIT_FILE = 'plan-mb-audit.jsonl';
+
+/** Resolved caller-declared `--plan-mb` sizing metadata (T15853). */
+export interface DeclaredPlanResolution {
+  /** MiB originally requested by the caller. */
+  readonly requestedMb: number;
+  /** MiB applied after applying floor and host capacity ceiling. */
+  readonly appliedMb: number;
+  /** Floor in MiB ({@link DECLARED_PLAN_MIN_MB}). */
+  readonly floorMb: number;
+  /** Host admission capacity ceiling in MiB. */
+  readonly ceilingMb: number;
+  /** Whether the requested value was clamped to `[floorMb, ceilingMb]`. */
+  readonly clamped: boolean;
+  /** Underlying class plan in bytes (restored if runtime RSS bursts above appliedBytes). */
+  readonly classPlanBytes: number;
+}
+
+/** Audit record written when a caller declares `--plan-mb` (T15853). */
+export interface DeclaredPlanAuditEntry extends DeclaredPlanResolution {
+  /** ISO-8601 timestamp. */
+  readonly timestamp: string;
+  /** Process id of the `cleo run` invocation. */
+  readonly pid: number;
+  /** Active CLEO session id, when bound. */
+  readonly sessionId: string | null;
+  /** Resource class of the run. */
+  readonly cls: ResourceClass;
+  /** Redacted command line. */
+  readonly command: string;
+}
+
+/**
+ * Append one JSONL audit line recording a caller-declared `--plan-mb` size (T15853).
+ * Best-effort: filesystem errors never block the run.
+ *
+ * @param entry - Audit fields to persist.
+ * @param dir - Admission directory override (tests). @defaultValue admissionDir()
+ */
+export function auditDeclaredPlanMb(entry: DeclaredPlanAuditEntry, dir?: string): void {
+  try {
+    const targetDir = dir ?? admissionDir();
+    mkdirSync(targetDir, { recursive: true });
+    appendFileSync(join(targetDir, DECLARED_PLAN_AUDIT_FILE), `${JSON.stringify(entry)}\n`);
+  } catch {
+    // Read-only or sandboxed admission directory must not fail the run.
+  }
 }
 
 /** What a light run (audit, security scan, single-file test under `--class light`) or a config probe is charged. */
@@ -545,6 +609,8 @@ export interface RunFootprintPlan {
    * watchdog, in bytes (T15243: 1.5 GiB for `--class light`).
    */
   readonly treeCeilingBytes?: number;
+  /** Present when the caller declared `--plan-mb` (T15853). */
+  readonly declaredPlan?: DeclaredPlanResolution;
 }
 
 /** A hook's content key and its measured peak, when measured (T13921). */
@@ -586,6 +652,12 @@ export interface RunFootprintOptions {
    * plan. @defaultValue asks git in the run's cwd
    */
   readonly gitAlias?: GitAliasLookup;
+  /**
+   * Caller-declared memory footprint in MiB (`cleo run --plan-mb`, T15853).
+   * Floored at {@link DECLARED_PLAN_MIN_MB}, capped at host admission capacity,
+   * and audited via {@link auditDeclaredPlanMb}.
+   */
+  readonly declaredPlanMb?: number;
 }
 
 /**
@@ -671,6 +743,42 @@ export function planRunFootprint(
   },
   options: RunFootprintOptions = {},
 ): RunFootprintPlan {
+  const applyDeclaredPlan = (basePlan: RunFootprintPlan): RunFootprintPlan => {
+    const requestedMb = options.declaredPlanMb;
+    if (requestedMb === undefined) return basePlan;
+    if (!Number.isFinite(requestedMb) || requestedMb <= 0) {
+      // @sync-invariant none:input-shape invalid --plan-mb CLI argument; rejected before any ledger write
+      throw new Error(`--plan-mb must be a positive number of MiB (got ${String(requestedMb)})`);
+    }
+    const ceilingMb = Math.max(
+      DECLARED_PLAN_MIN_MB,
+      Math.floor(admissionCapacityBytes(totalRamGib * GIB) / (1024 * 1024)),
+    );
+    const rounded = Math.round(requestedMb);
+    const appliedMb = Math.min(ceilingMb, Math.max(DECLARED_PLAN_MIN_MB, rounded));
+    const clamped = appliedMb !== rounded;
+    const appliedBytes = appliedMb * 1024 * 1024;
+    const classPlanBytes =
+      basePlan.planBytes ?? basePlan.footprintBytes ?? footprintForClass(cls, totalRamGib * GIB);
+    const declaredPlan: DeclaredPlanResolution = {
+      requestedMb,
+      appliedMb,
+      floorMb: DECLARED_PLAN_MIN_MB,
+      ceilingMb,
+      clamped,
+      classPlanBytes,
+    };
+    return {
+      ...basePlan,
+      footprintBytes: appliedBytes,
+      footprintReason: clamped
+        ? `declared --plan-mb ${appliedMb} MiB (clamped from ${requestedMb} MiB; bounds ${DECLARED_PLAN_MIN_MB}..${ceilingMb} MiB)`
+        : `declared --plan-mb ${appliedMb} MiB`,
+      ...(appliedBytes < classPlanBytes ? { planBytes: classPlanBytes } : {}),
+      declaredPlan,
+    };
+  };
+
   // T15243 + D11296 Q9: bounded `--class light` (aliases `lint`, `check`):
   // 512 MiB static budget for native linters or 1 GiB for single-file unit
   // tests / Node linters, calibrating to max(4 MiB, ceil(peak * 1.5)) once
@@ -694,7 +802,7 @@ export function planRunFootprint(
         ? Math.min(staticBytes, Math.max(minimum, Math.ceil(commandPeak * LIGHT_CALIBRATED_MARGIN)))
         : staticBytes;
     const { overlay, resources } = planLightToolEnv(env, totalRamGib);
-    return {
+    return applyDeclaredPlan({
       overlay,
       resources: withProjectOverrides(resources, overlay, cwd),
       footprintBytes: charged,
@@ -705,7 +813,7 @@ export function planRunFootprint(
       namedFiles: null,
       treeCeilingBytes: LIGHT_TREE_CEILING_BYTES,
       ...(commandKey !== null ? { hookKey: commandKey } : {}),
-    };
+    });
   }
   const aliasOf: GitAliasLookup =
     options.gitAlias ?? ((name, globals) => gitAlias(cwd, name, globals));
@@ -753,24 +861,24 @@ export function planRunFootprint(
     scope = { size: 'class', reason: `runs the ${hook} hook` };
   }
   if (scope?.size === 'light') {
-    return {
+    return applyDeclaredPlan({
       overlay: {},
       resources: null,
       footprintBytes: LIGHT_FOOTPRINT_BYTES,
       footprintReason: scope.reason,
       namedFiles: null,
       ...(measured !== null ? { hookKey: measured.key } : {}),
-    };
+    });
   }
   if (scope?.size === 'single-process') {
     const { overlay, resources } = planHeavyToolEnv('typecheck', env, totalRamGib);
-    return {
+    return applyDeclaredPlan({
       overlay,
       resources: withProjectOverrides(resources, overlay, cwd),
       ...(resources !== null ? { footprintBytes: planFootprintBytes(resources) } : {}),
       footprintReason: scope.reason,
       namedFiles: null,
-    };
+    });
   }
   const namedFiles = namedTestFileCount(cls, argv);
   // T13759: a scoped build is one package; it plans half a heavy run's workers
@@ -805,7 +913,7 @@ export function planRunFootprint(
     measured?.peakBytes ?? commandPeak ?? (host !== null && raised !== null ? raised : null);
   const charged =
     peak !== null && planned !== undefined ? Math.min(planned, measuredFootprint(peak)) : planned;
-  return {
+  return applyDeclaredPlan({
     overlay,
     resources: withProjectOverrides(resources, overlay, cwd),
     ...(charged !== undefined ? { footprintBytes: charged } : {}),
@@ -821,7 +929,7 @@ export function planRunFootprint(
     ...(charged !== undefined && planned !== undefined && charged < planned
       ? { planBytes: planned }
       : {}),
-  };
+  });
 }
 
 /**
@@ -2648,6 +2756,8 @@ export interface AdmitOptions {
    * (T13914). @defaultValue {@link topMemoryConsumers}
    */
   readonly topMemory?: () => readonly MemoryConsumer[] | null;
+  /** Override warm-up duration before shrinking a running reservation, in ms (tests, T15853). */
+  readonly shrinkWarmupMs?: number;
   /**
    * Working directories of the memory users named, to give each its project
    * (T14206). @defaultValue {@link processCwds} for the default probe; none for
@@ -3257,22 +3367,25 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
           )
         : undefined;
     const hold = neverPauseHold(doc, entry);
+    const holders = describeLoad(doc, nowMs, probe);
+    const sizePhrase = `${gib(admissionCostBytes(entry, capacityBytes))}${entry.footprintReason ? ` (${entry.footprintReason})` : ''}`;
+    const holdersPhrase = holders.length > 0 ? `; holders: ${holders.join(' | ')}` : '';
     const reason =
       reading !== null
         ? latchCause(reading, doc.entries, capacityBytes, nowMs)
         : hold !== null
-          ? `${hold}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`
+          ? `${hold}; this run needs ${sizePhrase}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}${holdersPhrase}`
           : exclusiveHolder !== undefined
             ? `another full build holds the machine-wide full-build slot (${exclusiveHolder.label} pid ` +
-              `${exclusiveHolder.pid}); one runs at a time, whatever its size${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`
+              `${exclusiveHolder.pid}); one runs at a time, whatever its size; this run needs ${sizePhrase}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}${holdersPhrase}`
             : `machine budget in use: ${gib(load.bytes)} of ${budgetPhrase(entry, ledgerBudget(doc.pressure, capacityBytes), load.bytes)} by ${load.runs} run(s); ` +
-              `this run needs ${gib(admissionCostBytes(entry, capacityBytes))}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`;
+              `this run needs ${sizePhrase}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}${holdersPhrase}`;
     return {
       reason,
       retryAfterMs: reading !== null ? MEMORY_GATE_RETRY_AFTER_MS : 2_000,
       memoryPressure: reading,
       ahead,
-      holders: describeLoad(doc, nowMs, probe),
+      holders,
     };
   };
 
@@ -3898,6 +4011,7 @@ function holdGrant(
         samples,
         label: entry.label,
         observedMs,
+        ...(opts.shrinkWarmupMs !== undefined ? { warmupMs: opts.shrinkWarmupMs } : {}),
       });
       if (next !== null) {
         chargedBytes = next;

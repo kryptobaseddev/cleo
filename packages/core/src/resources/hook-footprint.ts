@@ -485,8 +485,8 @@ export function scriptFootprint(cwd: string, script: string): ScriptFootprint | 
     const content = readFileSync(path, 'utf8');
     const hash = createHash('sha256').update(path).update('\0').update(content).digest('hex');
     const m = HEAVY_TOOL_LOAD.exec(content);
-    // T14079: a Python or shell script runs its tools as processes.
-    const ran = /\.[cm]?js$/.test(path) ? null : HEAVY_TOOL_RUN.exec(content);
+    // T14079: a Python or shell script runs its tools as processes (T15853: Node 24+ runs .ts natively).
+    const ran = /\.[cm]?[jt]s$/.test(path) ? null : HEAVY_TOOL_RUN.exec(content);
     return {
       key: `${basename(path)}:${hash}`,
       heavyTool: m !== null ? (m[1] ?? 'typescript') : (ran?.[1]?.replace(/\s+/g, ' ') ?? null),

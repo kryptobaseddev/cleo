@@ -699,7 +699,9 @@ export function resolveRunClass(
     return cls;
   }
   if (isRemoteWaitClient(argv, cwd, process.env)) return 'light';
-  const t = commandTarget(argv);
+  const inner = unwrapShellCommand(argv);
+  const effective = inner ?? argv;
+  const t = commandTarget(effective);
   if (TEST_RUNNERS.test(t.tool)) return 'test-run';
   if (t.pm !== null && t.script !== null && (/^test(:|$)/.test(t.script) || t.script === 't')) {
     return 'test-run';
@@ -746,9 +748,10 @@ const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
  */
 export function namedTestFileCount(cls: ResourceClass, argv: readonly string[]): number | null {
   if (cls !== 'test-run') return null;
+  const effective = unwrapShellCommand(argv) ?? argv;
   let n = 0;
-  for (let i = 0; i < argv.length; i++) {
-    const w = argv[i] as string;
+  for (let i = 0; i < effective.length; i++) {
+    const w = effective[i] as string;
     // `--exclude a.test.ts` names a file NOT to run; skip the flag's value.
     if (EXCLUDE_FLAGS.has(w)) {
       i++;
@@ -1442,7 +1445,8 @@ export function runFootprint(
   argv: readonly string[],
   aliasOf: GitAliasLookup = () => null,
 ): RunFootprint {
-  const t = commandTarget(argv);
+  const effective = unwrapShellCommand(argv) ?? argv;
+  const t = commandTarget(effective);
   // T13452: git runs no heavy tool itself (a `git push` was charged 24 GiB).
   // Its hooks may, and the caller decides that (see gitHookFor). gc, repack,
   // fsck and clone can use gigabytes across threads, and a command line whose
@@ -1450,7 +1454,7 @@ export function runFootprint(
   // command that runs a command of the caller's (`rebase -x`, `bisect run`;
   // T14405: a `!` alias, `-c core.sshCommand=…`).
   if (t.tool === 'git' && t.pm === null) {
-    const git = parseGitInvocation(argv);
+    const git = parseGitInvocation(effective);
     const runs = git === null ? null : gitRunsCommand(git, aliasOf);
     if (runs !== null) return { size: 'class', reason: runs };
     if (git?.sub && !HEAVY_GIT_SUBCOMMANDS.has(git.sub)) {
@@ -1517,8 +1521,153 @@ const WRAPPER_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '-C',
   '-p',
 ]);
-/** A plain script path `node` may run light. */
-const NODE_SCRIPT = /\.[cm]?js$/;
+/** A plain script path `node` may run light (Node 24+ runs `.ts` natively too, T15853). */
+const NODE_SCRIPT = /\.[cm]?[jt]s$/;
+
+/** POSIX shells whose `-c <single simple command>` wrapper can be unwrapped for sizing (T15853). */
+const SHELL_WRAPPERS = /^(sh|bash|zsh|dash)$/;
+const SHELL_DISALLOWED_HEAD = new Set([
+  'if',
+  'for',
+  'while',
+  'until',
+  'case',
+  'select',
+  'function',
+  'cd',
+  'export',
+  'unset',
+  'set',
+  'eval',
+  'source',
+  '.',
+  'exec',
+  'builtin',
+  'local',
+  'declare',
+  'readonly',
+  'trap',
+  'exit',
+  'return',
+]);
+const SHELL_UNQUOTED_META = /[;|&<>(){}$`*?[\]\n\r#]/;
+
+/**
+ * Split a single simple shell command string into literal words, or `null` if
+ * it contains pipes, lists, redirections, command/variable expansion, globs,
+ * comments, unclosed quotes, or shell control/builtin head words (T15853).
+ */
+function parseSimpleShellScript(script: string): string[] | null {
+  const words: string[] = [];
+  let current = '';
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i] as string;
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '$' || ch === '`') {
+        return null;
+      } else if (ch === '\\' && i + 1 < script.length) {
+        const next = script[i + 1] as string;
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          current += next;
+          i++;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (inToken) {
+        words.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === '\\') {
+      if (i + 1 >= script.length) return null;
+      current += script[++i] as string;
+      inToken = true;
+      continue;
+    }
+    if (SHELL_UNQUOTED_META.test(ch)) return null;
+    current += ch;
+    inToken = true;
+  }
+  if (quote !== null) return null;
+  if (inToken) words.push(current);
+  if (words.length === 0) return null;
+  // Reject heap-raising env assignments or shell builtins/keywords as the command word.
+  let cmdIndex = 0;
+  while (cmdIndex < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[cmdIndex] as string)) {
+    if (HEAP_RAISING_ASSIGNMENT.test(words[cmdIndex] as string)) return null;
+    cmdIndex++;
+  }
+  const head = words[cmdIndex];
+  if (!head || SHELL_DISALLOWED_HEAD.has(head)) return null;
+  return words;
+}
+
+/**
+ * Unwrap a recognisable single simple command passed to `sh -c` / `bash -c` /
+ * `zsh -c` / `dash -c` (T15853), or `null` when the command is not a simple
+ * shell wrapper (compound pipelines, variable expansions, redirections, extra
+ * positional parameters, or heap-raising env assignments keep conservative
+ * class sizing).
+ *
+ * @param argv - The command argv.
+ * @returns The unwrapped simple command argv, or `null`.
+ */
+export function unwrapShellCommand(argv: readonly string[]): string[] | null {
+  const words = unwrapped(argv);
+  if (words === null || words.length < 3) return null;
+  if (!SHELL_WRAPPERS.test(base(words[0] ?? ''))) return null;
+  let i = 1;
+  let sawC = false;
+  while (i < words.length) {
+    const flag = words[i] as string;
+    if (flag === '--') {
+      i++;
+      break;
+    }
+    if (!flag.startsWith('-') || flag.length === 1) break;
+    if (flag === '-o' || flag === '+o') {
+      i += 2;
+      continue;
+    }
+    if (flag.startsWith('--')) return null;
+    if (flag.includes('c')) {
+      sawC = true;
+      i++;
+      break;
+    }
+    i++;
+  }
+  if (!sawC || i >= words.length) return null;
+  // Allow optional $0 after the script string, but reject positional $1+ args.
+  if (words.length - i > 2) return null;
+  const script = words[i] as string;
+  return parseSimpleShellScript(script);
+}
 
 /**
  * Interpreters whose plain script may run light (T14079), with the script
@@ -1603,7 +1752,8 @@ export function nodeScriptOf(argv: readonly string[]): string | null {
 export function scriptRunOf(
   argv: readonly string[],
 ): { readonly runner: string; readonly script: string } | null {
-  const words = unwrapped(argv);
+  const effective = unwrapShellCommand(argv) ?? argv;
+  const words = unwrapped(effective);
   if (words === null) return null;
   const runner = base(words[0] ?? '');
   const kind = SCRIPT_RUNNERS.find((r) => r.runner.test(runner));
@@ -1666,7 +1816,8 @@ export function heavyScriptReason(script: string): string | null {
  * ```
  */
 export function lightCommandReason(argv: readonly string[]): string | null {
-  const words = unwrapped(argv);
+  const effective = unwrapShellCommand(argv) ?? argv;
+  const words = unwrapped(effective);
   if (words === null) return null;
   const tool = base(words[0] ?? '');
   if (LIGHT_UTILITIES.test(tool)) return `${tool} runs no heavy tool`;
