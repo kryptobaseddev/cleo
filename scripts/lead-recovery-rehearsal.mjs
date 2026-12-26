@@ -1346,15 +1346,27 @@ export function controlRow(name, before, after) {
 }
 
 /**
- * A helper in the lead's own harness, with its conversation and agent name, starts a
- * session. The lead's next bare commands must still be the lead's.
+ * A helper in the lead's own harness and conversation. With the lead's agent id it may
+ * not start a session. Under its own id it may. Neither moves the lead, whose next bare
+ * commands must still be the lead's.
  */
 async function helperLane(root) {
   return inLane(root, 'helper', async ({ id, owned, agent }) => {
-    const titles = ['First', 'Control', 'Next'].map((name) => name + ' claim');
+    const titles = Array.from({ length: 4 }, (_, i) => 'Shared work ' + i);
     const lead = { ...agent('writer', fixtureLeadSession), CLEO_AGENT_ID: 'fixture-lead' };
     const key = await seed(owned, lead, id, [], titles);
-    const look = async (task, claimAs) => {
+    const audit = agent('audit');
+    const sessions = async () =>
+      (await invoke(audit, ['session', 'list', '--limit', '100'])).data.sessions.map(
+        (row) => row.id,
+      );
+    const start = async (env) => {
+      const before = await sessions();
+      const answer = await attempt(env, startSession('Helper', 'fixture-helper'));
+      const refused = scoreRefusedStart(answer, before, await sessions());
+      return { id: answer.reply?.data?.id, refused };
+    };
+    const lookAtLead = async (task, claimAs) => {
       const shown = await attempt(lead, ['show', key.roots[3]]);
       await attempt(lead, ['claim', task], claimAs);
       return {
@@ -1363,21 +1375,53 @@ async function helperLane(root) {
         leadClaim: (await holder(lead, key, task)) === key.writer,
       };
     };
-    const before = await look(key.others[0]);
+    const [first, second, third, fourth] = key.others;
     const other = await startWorker(agent, 'other', []);
+    const before = await lookAtLead(first);
     // The lead's claim is recorded as another agent's session.
-    const control = controlRow(
-      'claim-as-another',
-      before,
-      await look(key.others[1], other.session),
-    );
-    const helper = await attempt(lead, startSession('Helper', 'fixture-helper'));
-    const checks = {
-      helperStarted: !!helper.reply?.data?.id && helper.reply.data.id !== key.writer,
-      ...(await look(key.others[2])),
+    const asOther = await lookAtLead(second, other.session);
+    const rows = [controlRow('claim-as-another', before, asOther)];
+
+    const { refused } = await start(lead);
+    const helper = { ...lead, CLEO_AGENT_ID: 'fixture-helper' };
+    const own = await start(helper);
+    const helperOwns = async (task) => {
+      const at = await holder(lead, key, task);
+      return !!at && at === own.id && at !== key.writer;
     };
-    return [{ mode: 'helper', checks }, control];
+    await attempt(helper, ['claim', third]);
+    const checks = {
+      inheritedRefused: refused,
+      helperStarted: !!own.id && own.id !== key.writer,
+      helperClaim: await helperOwns(third),
+      ...(await lookAtLead(fourth)),
+    };
+    // The helper's task ends up with the other agent, and a start that is let through.
+    await attempt(helper, ['unclaim', third], own.id);
+    await attempt(other.env, ['claim', third], other.session);
+    const moved = { ...checks, helperClaim: await helperOwns(third) };
+    rows.push(controlRow('helper-claim-as-another', checks, moved));
+    const allowed = await start({ ...lead, CLEO_AGENT_ID: 'fixture-second-helper' });
+    rows.push(
+      controlRow('inherited-start-allowed', checks, {
+        ...checks,
+        inheritedRefused: allowed.refused,
+      }),
+    );
+    return [{ mode: 'helper', checks }, ...rows];
   });
+}
+
+/** The start failed, says how to start correctly, and left no session behind. */
+export function scoreRefusedStart({ reply, status }, before, after) {
+  return (
+    status !== 0 &&
+    reply?.success === false &&
+    /CLEO_AGENT_ID|cleo session start/.test(reply.error?.fix ?? '') &&
+    before.length > 0 &&
+    after.length === before.length &&
+    after.every((id) => before.includes(id))
+  );
 }
 
 /** More STOPs, crashed sessions and holders of unknown liveness than one view can print. */
@@ -1800,6 +1844,8 @@ const controls = {
   // These need their own scenario's project, so that scenario runs them.
   'split-adoption': { check: 'OneWinner', lane: raceLane },
   'claim-as-another': { check: 'leadClaim', lane: helperLane },
+  'helper-claim-as-another': { check: 'helperClaim', lane: helperLane },
+  'inherited-start-allowed': { check: 'inheritedRefused', lane: helperLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
   'wrong-job': { check: 'registeredJob', lane: denseLane },
   'gone-job-running': { check: 'registeredJob', lane: denseLane },
@@ -1987,7 +2033,14 @@ export const answerKey = {
   race: ['closed', 'active'].flatMap((state) =>
     ['OneWinner', 'LoserFails', 'LoserToldWinner'].map((name) => state + name),
   ),
-  helper: ['helperStarted', 'leadStatus', 'leadShow', 'leadClaim'],
+  helper: [
+    'inheritedRefused',
+    'helperStarted',
+    'helperClaim',
+    'leadStatus',
+    'leadShow',
+    'leadClaim',
+  ],
   crowd: ['fits', 'stopsCounted', 'crashedCounted', 'unknownCounted'],
   contention: [
     ...facts,

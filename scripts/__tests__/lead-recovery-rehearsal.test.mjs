@@ -31,6 +31,7 @@ import {
   scoreLeadRecovery,
   scoreMovedHead,
   scoreOpenWork,
+  scoreRefusedStart,
 } from '../lead-recovery-rehearsal.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
@@ -333,6 +334,8 @@ function completeGate() {
     'stale-pin': 'action',
     'split-adoption': 'OneWinner',
     'claim-as-another': 'leadClaim',
+    'helper-claim-as-another': 'helperClaim',
+    'inherited-start-allowed': 'inheritedRefused',
     'uncounted-stop': 'stopsCounted',
     'wrong-job': 'registeredJob',
     'gone-job-running': 'registeredJob',
@@ -592,6 +595,18 @@ it('scores an adoption race by who holds the tasks, not by what either adopter s
   expect(score([won, partial], all).OneWinner).toBe(false);
   expect(score([won, { ...lost, status: 0 }], all).LoserFails).toBe(false);
   expect(score([won, told('the session is live')], all).LoserToldWinner).toBe(false);
+});
+
+it('accepts a refused start only with a fix and no new session', () => {
+  const fix = 'CLEO_AGENT_ID=<name> cleo session start';
+  const refusal = { status: 1, reply: { success: false, error: { fix } } };
+  expect(scoreRefusedStart(refusal, ['ses_a'], ['ses_a'])).toBe(true);
+  expect(scoreRefusedStart(refusal, ['ses_a'], ['ses_a', 'ses_b'])).toBe(false);
+  expect(scoreRefusedStart(refusal, ['ses_a'], ['ses_b'])).toBe(false);
+  expect(scoreRefusedStart(refusal, [], [])).toBe(false);
+  expect(scoreRefusedStart({ ...refusal, status: 0 }, ['ses_a'], ['ses_a'])).toBe(false);
+  const silent = { status: 1, reply: { success: false, error: {} } };
+  expect(scoreRefusedStart(silent, ['ses_a'], ['ses_a'])).toBe(false);
 });
 
 it('scores a crowded view by its size and by what the reads it names return', () => {
