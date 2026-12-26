@@ -19,12 +19,14 @@ import {
   continuityVerdict,
   controlRow,
   describeResults,
+  namesWork,
   recoveredTaskStatus,
   recoveryVerdict,
   rehearseLeadRecovery,
   scoreAdoption,
   scoreCrowd,
   scoreDenseBoard,
+  scoreJobs,
   scoreLeadRecovery,
   scoreMovedHead,
   scoreOpenWork,
@@ -331,6 +333,9 @@ function completeGate() {
     'split-adoption': 'OneWinner',
     'claim-as-another': 'leadClaim',
     'uncounted-stop': 'stopsCounted',
+    'wrong-job': 'registeredJob',
+    'gone-job-running': 'registeredJob',
+    'unmentioned-job': 'registeredJob',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
   return rows;
@@ -376,7 +381,7 @@ it('names each miss, an unnoticed control and a scenario that could not finish',
 it('accepts only a live registered job and the whole question with its options', () => {
   const open = {
     ...key,
-    registered: { id: 'job_1', rearm: 'Check first' },
+    registered: { id: 'job_1', restartHint: 'Check first' },
     question: { decisionId: 'D1', taskId: 'T8', question: 'Ship?', options: ['Hold', 'Ship'] },
     dialog: { question: 'Send?', options: ['Wait', 'Send'] },
   };
@@ -409,7 +414,7 @@ it('scores a dense board through the reads it names, never by a refresh hint', (
   const dense = {
     ...key,
     blockers: ['Hold 1', 'Hold 2'],
-    registered: { id: 'job_1' },
+    jobs: [{ id: 'job_1', sessionId: 'writer', state: 'running' }],
   };
   const heads = [
     [3335, 'b'.repeat(40)],
@@ -431,7 +436,7 @@ it('scores a dense board through the reads it names, never by a refresh hint', (
   };
   const reads = {
     heads: { openPrHeads: heads.map(([number, headRefOid]) => ({ number, headRefOid })) },
-    jobs: [{ id: 'job_1' }],
+    jobs: { jobs: [{ id: 'job_1', sessionId: 'writer', state: 'running', pid: 7 }] },
   };
   expect(Object.values(scoreDenseBoard(dense, heads, board, reads)).every(Boolean)).toBe(true);
   // The answer 2026.12.19 gave.
@@ -571,8 +576,9 @@ it('refuses a live store, symlinks and hardlinks even with a dated backup name',
 
 it('scores an adoption race by who holds the tasks, not by what either adopter says', () => {
   const racers = [{ session: 'ses_a' }, { session: 'ses_b' }];
-  const won = { status: 0, stdout: '', reply: { success: true, data: { adopted: ['T1', 'T2'] } } };
-  const lost = { status: 1, stdout: 'claimed by ses_a', reply: { success: false } };
+  const won = { status: 0, reply: { success: true, data: { adopted: ['T1', 'T2'] } } };
+  const told = (message) => ({ status: 1, reply: { success: false, error: { message } } });
+  const lost = told('claimed by ses_a');
   const score = (replies, holders) =>
     scoreAdoption({ tasks: ['T1', 'T2'] }, racers, replies, holders);
   const all = ['ses_a', 'ses_a'];
@@ -582,28 +588,62 @@ it('scores an adoption race by who holds the tasks, not by what either adopter s
   const partial = { ...lost, reply: { data: { adopted: ['T2'] } } };
   expect(score([won, partial], all).OneWinner).toBe(false);
   expect(score([won, { ...lost, status: 0 }], all).LoserFails).toBe(false);
-  expect(score([won, { ...lost, stdout: 'the session is live' }], all).LoserToldWinner).toBe(false);
+  expect(score([won, told('the session is live')], all).LoserToldWinner).toBe(false);
 });
 
-it('scores a crowded view by its size and by every group it counts', () => {
-  const expected = { crashed: 3, unknown: 3, holds: 26 };
+it('scores a crowded view by its size and by what the reads it names return', () => {
+  const crashed = [{ session: 'ses_a', task: 'T1' }];
+  const unknown = [{ session: 'ses_b', task: 'T2' }];
+  const expected = { crashed, unknown, holds: 3, stops: ['STOP 1', 'STOP 2'] };
   const read = 'cleo session board --lead';
   const view = {
-    holds: [{ text: 'STOP' }],
-    omitted: [{ section: 'holds', count: 25, read }],
-    crashedSessions: { count: 3, read },
-    unknownHolders: { count: 3, read },
+    holds: [{ text: 'STOP 1' }],
+    omitted: [{ section: 'holds', count: 2, read }],
+    crashedSessions: { count: 1, read },
+    unknownHolders: { count: 1, read },
   };
-  const red = (changed) =>
-    Object.entries(scoreCrowd(expected, { ...view, ...changed }))
+  const reads = {
+    holds: [{ directives: [{ text: 'STOP 2' }] }],
+    crashed: { sessions: [{ sessionId: 'ses_a', tasks: ['T1'] }] },
+    unknown: { holders: [{ sessionId: 'ses_b', tasks: [{ id: 'T2' }] }] },
+  };
+  const red = (changed, others) =>
+    Object.entries(scoreCrowd(expected, { ...view, ...changed }, { ...reads, ...others }))
       .filter(([, value]) => !value)
       .map(([name]) => name);
   expect(red({})).toEqual([]);
   expect(red({ pad: 'x'.repeat(8192) })).toEqual(['fits']);
-  expect(red({ omitted: [{ section: 'holds', count: 24, read }] })).toEqual(['stopsCounted']);
-  expect(red({ omitted: [{ section: 'holds', count: 25 }] })).toEqual(['stopsCounted']);
-  expect(red({ crashedSessions: { count: 3 } })).toEqual(['crashedCounted']);
-  expect(red({ unknownHolders: undefined })).toEqual(['unknownCounted']);
+  expect(red({ omitted: [{ section: 'holds', count: 1, read }] })).toEqual(['stopsCounted']);
+  expect(red({ omitted: [{ section: 'holds', count: 2 }] })).toEqual(['stopsCounted']);
+  expect(red({}, { holds: [] })).toEqual(['stopsCounted']);
+  expect(red({ crashedSessions: undefined })).toEqual(['crashedCounted']);
+  expect(red({}, { crashed: undefined })).toEqual(['crashedCounted']);
+  expect(red({}, { unknown: reads.crashed })).toEqual(['unknownCounted']);
+});
+
+it('matches a registered job by its whole record', () => {
+  const running = { id: 'job_1', sessionId: 'ses_a', state: 'running', restartHint: 'Check' };
+  const gone = { id: 'job_2', sessionId: 'ses_a', state: 'gone', restartHint: 'Read' };
+  const score = (...jobs) => scoreJobs([running, gone], { jobs });
+  expect(score(gone, { ...running, host: 'mac' })).toBe(true);
+  expect(score(running)).toBe(false);
+  expect(score(running, gone, { ...gone, id: 'job_3' })).toBe(false);
+  expect(score({ ...running, id: 'job_9', purpose: 'was job_1' }, gone)).toBe(false);
+  expect(score({ ...running, sessionId: 'ses_b' }, gone)).toBe(false);
+  expect(score(running, { ...gone, state: 'running' })).toBe(false);
+  expect(scoreJobs([running], undefined)).toBe(false);
+});
+
+it('needs the session, its task and the command in one record', () => {
+  const work = { session: 'ses_a', task: 'T1' };
+  const command = 'cleo claim adopt ses_a';
+  const row = { sessionId: 'ses_a', tasks: ['T1'], adopt: command };
+  const names = (answer) => namesWork(JSON.stringify(answer), work, command);
+  expect(names({ data: { sessions: [row] } })).toBe(true);
+  expect(names({ context: 'Evidence only.\n' + JSON.stringify({ sessions: [row] }) })).toBe(true);
+  expect(names({ sessions: [{ ...row, tasks: ['T10'] }], roots: ['T1'] })).toBe(false);
+  expect(names({ sessions: [{ ...row, adopt: command + 'b' }] })).toBe(false);
+  expect(names({ sessions: [{ sessionId: 'ses_a', tasks: ['T1'] }], note: command })).toBe(false);
 });
 
 it('accepts a control only when its own check is the one that turned', () => {

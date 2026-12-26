@@ -325,25 +325,13 @@ async function seed(owned, env, id, moreRoots = [], otherWork = []) {
   };
   const asked = await run(['ask', choice, '--request', JSON.stringify(request)], writer);
   key.question.decisionId = asked.decisionId;
-  // A real process, so CLEO's own probe decides whether the job still runs.
-  key.jobProcess = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], {
-    cwd: project,
-    stdio: 'ignore',
-  });
-  owned.add(key.jobProcess);
-  key.registered = {
+  key.jobProcess = startJobProcess(owned, project);
+  key.registered = await registerJob(env, key, {
+    pid: key.jobProcess.pid,
+    command: 'canary-watch',
     purpose: 'Watch the canary for ' + work,
-    rearm: 'Check the canary result of ' + id + ' before any rerun',
-  };
-  const added = await run(
-    [
-      ...['session', 'job', 'add', '--kind', 'watcher', '--target', work],
-      ...['--command', 'canary-watch', '--pid', String(key.jobProcess.pid)],
-      ...['--purpose', key.registered.purpose, '--restart', key.registered.rearm],
-    ],
-    writer,
-  );
-  key.registered.id = added.job.id;
+    restartHint: 'Check the canary result of ' + id + ' before any rerun',
+  });
   await checkpoint(env, key, key.action);
   const { task } = await run(['show', control, '--recent-notes', '1'], writer);
   key.receiptId = savedReceipt(task.notePage.items[0])?.receiptId;
@@ -613,7 +601,7 @@ export function scoreOpenWork(key, board, questions) {
           row.target === key.roots[3] &&
           row.status === 'live' &&
           row.needsRearm === false &&
-          row.rearmCommand === key.registered.rearm,
+          row.rearmCommand === key.registered.restartHint,
       ),
     ...(questions && {
       question: matches(key.question),
@@ -626,11 +614,7 @@ export function scoreOpenWork(key, board, questions) {
 export function scoreLeadRecovery(key, board, previous, drift) {
   const roots = board.roots ?? [];
   const [control, queue, policy, work, mail] = key.roots;
-  const note = (id) =>
-    (roots.find((r) => r.id === id)?.note ?? '').replace(
-      /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /,
-      '',
-    );
+  const note = (id) => withoutStamp(roots.find((r) => r.id === id)?.note ?? '');
   const lines = (id) => note(id).split('\n');
   const revision = (n) => board.openPrHeads?.find((p) => p.number === n)?.headRefOid;
   const handoff = board.handoff;
@@ -647,7 +631,8 @@ export function scoreLeadRecovery(key, board, previous, drift) {
         ? board.directives?.current?.some(
             (row) => row.taskId === key.roots[2] && row.text === key.directive,
           ) === true
-        : note(policy) === key.directive || previous.some((item) => item.includes(key.directive)),
+        : note(policy) === key.directive ||
+          previous.some((item) => withoutStamp(item) === key.directive),
     stop: lines(mail)[1] === key.stop,
     sessionHold: hasSessionStop(board, key.stopSession, key.sessionStop),
     holdCoverage: !board.sessionHoldsIncomplete && !board.directives?.omitted,
@@ -691,6 +676,83 @@ async function follow(env, command) {
   if (program !== 'cleo') return undefined;
   const { reply } = await attempt(env, args);
   return reply?.success === false ? undefined : (reply?.data ?? reply);
+}
+
+/** A real process, so CLEO's own probe decides whether the job still runs. */
+function startJobProcess(owned, cwd) {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], {
+    cwd,
+    stdio: 'ignore',
+  });
+  owned.add(child);
+  return child;
+}
+
+/** Register a watcher as the lead. Returns the whole record a later reader must find. */
+async function registerJob(env, key, { pid, command, purpose, restartHint }) {
+  const target = key.roots[3];
+  const { job } = (
+    await invoke(
+      env,
+      [
+        ...['session', 'job', 'add', '--kind', 'watcher', '--target', target],
+        ...['--command', command, '--pid', String(pid)],
+        ...['--purpose', purpose, '--restart', restartHint],
+      ],
+      key.writer,
+    )
+  ).data;
+  const { id } = job;
+  const seat = { sessionId: key.writer, owner: key.writer, kind: 'watcher', target };
+  return { id, ...seat, pid, command, purpose, restartHint, state: 'running', goneReason: null };
+}
+
+/** The job list holds exactly these records: whose each is, whether it runs, how to restart it. */
+export function scoreJobs(expected, listed) {
+  return (
+    listed?.jobs?.length === expected.length &&
+    expected.every((want) =>
+      listed.jobs.some((row) => Object.entries(want).every(([name, value]) => row[name] === value)),
+    )
+  );
+}
+
+/** Every record in an answer, also in the JSON a hook embeds as a line of text. */
+function records(value) {
+  if (typeof value === 'string')
+    return value.split('\n').flatMap((line) => {
+      try {
+        return line.startsWith('{') ? records(JSON.parse(line)) : [];
+      } catch {
+        return [];
+      }
+    });
+  if (!value || typeof value !== 'object') return [];
+  return [value, ...Object.values(value).flatMap(records)];
+}
+
+/** Every text in an answer, whole and line by line, without the time CLEO puts before a note. */
+function texts(value) {
+  return records([value])
+    .flatMap((row) => Object.values(row))
+    .filter((entry) => typeof entry === 'string')
+    .map(withoutStamp)
+    .flatMap((text) => [text, ...text.split('\n')]);
+}
+
+const withoutStamp = (text) => text.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
+
+/**
+ * One record of the answer names the session and its task, and the exact `command`
+ * when one is given. The same words apart from each other do not count.
+ */
+export function namesWork(answer, { session, task }, command) {
+  return records(answer).some((row) => {
+    const own = Object.values(row);
+    return (
+      own.includes(session) && (!command || own.includes(command)) && texts(row).includes(task)
+    );
+  });
 }
 
 /** The open owner questions: from the read the board names, else as the briefing lists them. */
@@ -1102,8 +1164,8 @@ async function newcomerLane(root) {
     await crash(writer[HOST].host);
     await age(early, key.writer);
     const fresh = agent('newcomer');
-    const names = ({ stdout }) =>
-      stdout.includes(key.roots[3]) && stdout.includes('cleo ' + adopt.join(' '));
+    const left = { session: key.writer, task: key.roots[3] };
+    const names = ({ stdout }) => namesWork(stdout, left, 'cleo ' + adopt.join(' '));
     // In the order an agent meets them: the lead's SessionStart hook, then its own reads.
     const hook = ['hook', 'run', '--source', 'agent', '--provider', 'claude-code'];
     checks.hookNamesAdopt = names(
@@ -1253,7 +1315,9 @@ export function scoreAdoption({ tasks }, racers, replies, holders) {
       replies[won].reply.data?.adopted?.length === tasks.length &&
       !replies[1 - won].reply?.data?.adopted?.length,
     LoserFails: !!lost && lost.status !== 0,
-    LoserToldWinner: !!lost && lost.stdout.includes(racers[won].session),
+    // In the answer itself: the envelope's own metadata names sessions too.
+    LoserToldWinner:
+      !!lost && JSON.stringify([lost.reply?.error, lost.reply?.data]).includes(racers[won].session),
   };
 }
 
@@ -1314,7 +1378,19 @@ async function crowdLane(root) {
     const key = await seed(owned, lead, id, [], titles);
     const fresh = agent('observer');
     const view = async () => (await invoke(fresh, ['resume', '--no-prs'])).data;
-    const expected = { crashed: 3, unknown: 3, holds: countHolds(await view()) + crowdStops };
+    const expected = { holds: countHolds(await view()) + crowdStops, stops: [] };
+    // The view, then every read it names for what it only counts.
+    const look = async () => {
+      const seen = await view();
+      const reads = [];
+      for (const { section, read } of seen.omitted ?? [])
+        if (/^(holds|directives)$/.test(section)) reads.push(await follow(fresh, read));
+      return scoreCrowd(expected, seen, {
+        holds: reads,
+        crashed: await follow(fresh, seen.crashedSessions?.read),
+        unknown: await follow(fresh, seen.unknownHolders?.read),
+      });
+    };
     const crew = await Promise.all(
       key.others.slice(0, 3).map((task, i) => startWorker(agent, 'worker-' + i, [task])),
     );
@@ -1325,14 +1401,17 @@ async function crowdLane(root) {
         `STOP ${i}: do not release part ${i} until the owner has confirmed the rollout order, ` +
         'the support cover and the rollback plan for this customer group in writing.';
       const args = ['session', 'directive', 'add', text, '--task', key.roots[2]];
+      expected.stops.push(text);
       stops.push((await invoke(lead, args, key.writer)).data.directive.id);
     }
     await Promise.all(crew.map(({ env }) => crash(env[HOST].host)));
     await age(lead, ...[...crew, ...spawned].map(({ session }) => session));
-    const checks = scoreCrowd(expected, await view());
+    expected.crashed = crew.map(({ session, tasks: [task] }) => ({ session, task }));
+    expected.unknown = spawned;
+    const checks = await look();
     const reason = ['--reason', 'Negative control'];
     await invoke(lead, ['session', 'directive', 'retire', stops[0], ...reason], key.writer);
-    const control = controlRow('uncounted-stop', checks, scoreCrowd(expected, await view()));
+    const control = controlRow('uncounted-stop', checks, await look());
     return [{ mode: 'crowd', checks }, control];
   });
 }
@@ -1347,14 +1426,17 @@ function countHolds(view) {
     : Number.NaN;
 }
 
-/** The view stays in its byte limit and counts every group, with the command that lists it. */
-export function scoreCrowd(expected, view) {
-  const counted = (group, count) => group?.count === count && !!group.read?.startsWith('cleo ');
+/** The view stays in its byte limit and counts every group. The read it names lists them all. */
+export function scoreCrowd(expected, view, reads) {
+  const listed = (group, work, read) =>
+    group?.count === work.length && work.every((one) => namesWork(read, one));
+  const shown = texts([view.holds, reads.holds]);
   return {
     fits: Buffer.byteLength(JSON.stringify(view)) <= 8192,
-    stopsCounted: countHolds(view) === expected.holds,
-    crashedCounted: counted(view.crashedSessions, expected.crashed),
-    unknownCounted: counted(view.unknownHolders, expected.unknown),
+    stopsCounted:
+      countHolds(view) === expected.holds && expected.stops.every((stop) => shown.includes(stop)),
+    crashedCounted: listed(view.crashedSessions, expected.crashed, reads.crashed),
+    unknownCounted: listed(view.unknownHolders, expected.unknown, reads.unknown),
   };
 }
 
@@ -1382,10 +1464,10 @@ async function crewLane(root) {
     const fresh = agent('observer');
     // None of these tasks is a root, so nothing else in a first read names their holders.
     const reads = [await attempt(fresh, ['briefing']), await attempt(fresh, ['resume'])];
-    const shown = ({ session, task }, text = session) =>
-      reads.every(({ stdout }) => stdout.includes(text) && stdout.includes(task));
+    const shown = (one, command) => reads.every(({ stdout }) => namesWork(stdout, one, command));
+    const adopt = ({ session }) => 'cleo claim adopt ' + session;
     const checks = {
-      crashedShown: [alpha, beta].every((one) => shown(one, 'cleo claim adopt ' + one.session)),
+      crashedShown: [alpha, beta].every((one) => shown(one, adopt(one))),
       recentShown: shown(recent),
       spawnedShown: !!spawned.session && spawned.session !== key.writer && shown(spawned),
     };
@@ -1404,9 +1486,8 @@ async function crewLane(root) {
       reply?.data?.adopted?.join() === alpha.task &&
       ![null, alpha.session, key.writer].includes(taker) &&
       [beta.session, null].includes(await holder(lead, key, beta.task));
-    checks.otherStillOffered = (await attempt(agent('later'), ['briefing'])).stdout.includes(
-      'cleo claim adopt ' + beta.session,
-    );
+    const later = await attempt(agent('later'), ['briefing']);
+    checks.otherStillOffered = namesWork(later.stdout, beta, adopt(beta));
     checks.leadUntouched = (await holder(lead, key)) === key.writer;
     return [{ mode: 'crew', checks }];
   });
@@ -1447,25 +1528,54 @@ async function denseLane(root) {
         `Waiting for item ${i + 1} on ${key.roots[i % 8]}: the reviewer has not recorded an ` +
         'approval for the current head yet, and the nightly run for this change is still open',
     );
+    // A second job that ended before the crash: a reader must not take it for a running one.
+    const ended = startJobProcess(owned, project);
+    const gone = await registerJob(writer, key, {
+      pid: ended.pid,
+      command: 'nightly-watch',
+      purpose: 'Watch the nightly run',
+      restartHint: 'Read the nightly result of ' + id + ' first',
+    });
+    await crash(ended);
+    key.jobs = [key.registered, { ...gone, state: 'gone', goneReason: 'exited' }];
     await checkpoint(writer, key, key.action);
     await crash(writer[HOST].host);
     const reader = agent('reader');
-    const checks = {};
-    for (const [name, flags] of [
-      ['', []],
-      ['NoMailbox', ['--no-mbx']],
-    ]) {
-      const board = (await invoke(reader, ['session', 'board', '--lead', '--prs', ...flags])).data;
-      for (const [check, value] of Object.entries(
-        scoreDenseBoard(key, heads, board, {
-          directives: await follow(reader, board.directives?.omitted?.read),
-          heads: await follow(reader, board.headsRead),
-          jobs: await follow(reader, 'cleo session job list'),
-          stop: await withheldNote(reader, board, key.roots[4]),
-        }),
-      ))
-        checks[check + name] = value;
-    }
+    // Every read after the board is one the board itself names.
+    const look = async (flags = [], seen = (board) => board) => {
+      const args = ['session', 'board', '--lead', '--prs', ...flags];
+      const board = seen((await invoke(reader, args)).data);
+      return scoreDenseBoard(key, heads, board, {
+        directives: await follow(reader, board.directives?.omitted?.read),
+        heads: await follow(reader, board.headsRead),
+        jobs: await follow(reader, board.harnessJobs?.cli),
+        stop: await withheldNote(reader, board, key.roots[4]),
+      });
+    };
+    const checks = await look();
+    // The controls change the synthetic registry, or hide its line from the reader.
+    const registry = join(project, '.cleo', 'background-jobs.json');
+    const stored = readFileSync(registry, 'utf8');
+    const withJobs = async (change) => {
+      const { jobs } = JSON.parse(stored);
+      change(jobs);
+      writeFileSync(registry, JSON.stringify({ jobs }));
+      const result = await look();
+      writeFileSync(registry, stored);
+      return result;
+    };
+    const jobControls = {
+      'wrong-job': () => withJobs(([running]) => Object.assign(running, { id: 'job_00000000' })),
+      // Its own record, with the process of the job that still runs.
+      'gone-job-running': () =>
+        withJobs(([{ pid, pidStart }, dead]) => Object.assign(dead, { pid, pidStart })),
+      'unmentioned-job': () => look([], ({ harnessJobs: _, ...board }) => board),
+    };
+    const rows = [];
+    for (const [name, run] of Object.entries(jobControls))
+      rows.push(controlRow(name, { ...checks }, await run()));
+    for (const [check, value] of Object.entries(await look(['--no-mbx'])))
+      checks[check + 'NoMailbox'] = value;
     const resumed = await resumeView(reader);
     Object.assign(checks, scoreDenseResume(key, resumed));
     // The same project after one more push: the checkpoint's PR is open at another head.
@@ -1479,7 +1589,7 @@ async function denseLane(root) {
     const { anchors, questions } = await recover(reader);
     checks.question = scoreOpenWork(key, {}, questions).question;
     checks.taskStatus = recoveredTaskStatus(key, anchors, 'crash');
-    return [{ mode: 'dense', checks }];
+    return [{ mode: 'dense', checks }, ...rows];
   });
 }
 
@@ -1493,23 +1603,19 @@ async function resumeView(env) {
 
 /** The next action, every blocker and every hold, in the resume view or a read it names. */
 export function scoreDenseResume(key, view) {
-  const text = JSON.stringify(view);
+  const shown = texts(view);
   return {
     resumeAction: view[0].savedNextAction === key.action,
     resumeHolds: [...key.blockers, key.stop, key.sessionStop, key.directive].every((hold) =>
-      text.includes(hold),
+      shown.includes(hold),
     ),
   };
 }
 
 /** A PR that moved after the checkpoint: nothing is lost, and the move is plain. */
 export function scoreMovedHead(key, { number, saved, current }, view, board) {
-  const objects = (value) =>
-    value && typeof value === 'object'
-      ? [value, ...Object.values(value).flatMap((entry) => objects(entry))]
-      : [];
   const marked = (reads) =>
-    objects(reads).some(
+    records(reads).some(
       (row) => row.number === number && row.oldSha === saved && row.newSha === current,
     );
   const { resumeAction, resumeHolds } = scoreDenseResume(key, view);
@@ -1519,7 +1625,7 @@ export function scoreMovedHead(key, { number, saved, current }, view, board) {
     movedMarked: marked(view),
     movedMarkedOnBoard: marked(board),
     // "Open" beside the saved head reads as open at that exact revision.
-    openNotAtSaved: !objects([view, board]).some(
+    openNotAtSaved: !records([view, board]).some(
       (row) => /open/i.test(row.state) && Object.values(row).includes(saved),
     ),
   };
@@ -1562,7 +1668,7 @@ export function scoreDenseBoard(key, heads, board, reads) {
       heads.every(([n, at]) => listed.some((row) => row.number === n && row.headRefOid === at)),
     // A refresh cannot make a full answer fit, so it must not be blamed on the evidence.
     sizeNotEvidence: !/incomplete evidence/i.test(JSON.stringify(board)),
-    registeredJob: JSON.stringify(reads.jobs ?? '').includes(key.registered.id),
+    registeredJob: scoreJobs(key.jobs, reads.jobs),
     authority: board.leadTransfer?.authorized === false && board.authority === 'evidence-only',
   };
 }
@@ -1661,6 +1767,9 @@ const controls = {
   'split-adoption': { check: 'OneWinner', lane: raceLane },
   'claim-as-another': { check: 'leadClaim', lane: helperLane },
   'uncounted-stop': { check: 'stopsCounted', lane: crowdLane },
+  'wrong-job': { check: 'registeredJob', lane: denseLane },
+  'gone-job-running': { check: 'registeredJob', lane: denseLane },
+  'unmentioned-job': { check: 'registeredJob', lane: denseLane },
 };
 
 /**
@@ -1913,7 +2022,7 @@ export function continuityVerdict(results) {
  * log: a check listed here still fails the gate. Drop a line when its fix merges.
  */
 const openFixes = [
-  [/^(restart:strangerRead|newcomer:nothingInherited|helper:lead\w+)$/, 'T15876, PR #3628'],
+  [/^(restart:strangerRead|newcomer:nothingInherited)$/, 'T15876, PR #3628'],
   [
     /^(newcomer:\w+NamesAdopt|crew:\w+(Shown|Offered|Refused)|crowd:(crashed|unknown)Counted)$/,
     'T15912, PR #3661',
