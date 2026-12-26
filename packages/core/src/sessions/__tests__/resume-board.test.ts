@@ -6,8 +6,9 @@
  * @task T14919
  */
 
-import { execFileSync } from 'node:child_process';
+import { ChildProcess, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7804,27 +7805,38 @@ it('bounds a stalled queue without suppressing the other intent sources', async 
 
 it.skipIf(process.platform === 'win32')(
   'starts active-task mail while worktree listing and real gh are stalled, even with ready rows in the first ten',
-  async () => {
+  async ({ onTestFinished }) => {
     const bounded = await import('../../git/bounded-git.js');
     const paths = await import('@cleocode/paths');
     const platform = paths.getCleoPlatformPaths();
     vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
-    const ghMarker = join(root, 'gh-started');
-    await writeFile(
-      join(root, 'gh'),
-      `#!/bin/sh
-printf 'started' > ${JSON.stringify(ghMarker)}
-sleep 5
-`,
-      { mode: 0o755 },
-    );
+    await writeFile(join(root, 'gh'), '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
     vi.stubEnv('PATH', root + ':' + process.env.PATH);
     vi.stubEnv('CLEO_GH_TIMEOUT_MS', '250');
 
+    // A successful spawn can time out before the shell runs its first instruction.
+    const launches = channel('child_process');
+    const children: ChildProcess[] = [];
+    const observe = (event: unknown) => {
+      if (
+        event &&
+        typeof event === 'object' &&
+        'process' in event &&
+        event.process instanceof ChildProcess
+      )
+        children.push(event.process);
+    };
+    launches.subscribe(observe);
+    onTestFinished(() => {
+      launches.unsubscribe(observe);
+    });
+
+    const worktreeStarted = Promise.withResolvers<void>();
     const worktreeGate = Promise.withResolvers<void>();
     const mailboxStarted = Promise.withResolvers<void>();
     const mbxIds: string[] = [];
     vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+      if (verb === 'worktree') worktreeStarted.resolve();
       if (verb === 'worktree' || verb === 'for-each-ref') await worktreeGate.promise;
       return {
         code: 128,
@@ -7846,11 +7858,15 @@ sleep 5
     });
     // Ready tasks without a wait (T9005, T20000...) appear in the first ten rows,
     // yet active-task mail must start before worktree listing settles.
-    await mailboxStarted.promise;
+    await Promise.all([worktreeStarted.promise, mailboxStarted.promise]);
     expect(mbxIds).toContain('T9001');
     worktreeGate.resolve();
     const { board } = await pending;
-    expect(await readFile(ghMarker, 'utf8')).toBe('started');
+    const gh = children.find(
+      (child) => child.spawnfile === 'gh' && child.spawnargs.slice(1, 3).join(' ') === 'pr list',
+    );
+    expect(gh?.pid, board.warnings.join('\n')).toBeGreaterThan(0);
+    expect(gh?.killed).toBe(true);
     expect(board.tasks?.items.find((t) => t.id === 'T9001')?.intent?.latest?.text).toBe(
       'mail for T9001',
     );
