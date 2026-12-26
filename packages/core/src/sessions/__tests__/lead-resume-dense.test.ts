@@ -416,6 +416,11 @@ describe('drift that is not a moved head (T15916)', () => {
       'CI for PR #334 went from success to failure; its head is unchanged.',
     ],
     [
+      'the receipt',
+      () => link('success'),
+      'Only the link receipt for PR #334 was refreshed; its head is unchanged.',
+    ],
+    [
       'the queue root',
       () => note('T2', 'Later progress'),
       'The latest note on T2 (the PR queue) or the project anchors changed; the linked head of PR #334 is unchanged.',
@@ -432,21 +437,6 @@ describe('drift that is not a moved head (T15916)', () => {
     const note = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
     expect(note).toMatchObject({ handoffState: 'drifted', driftCause: cause });
   });
-});
-
-it('does not call a checkpoint drifted when only its link receipt was refreshed (T15916)', async () => {
-  await save();
-  for (const ciState of ['failure', 'success'] as const)
-    await linkTaskPr(
-      root,
-      { taskId: 'T2', prNumber: 334 },
-      { readPr: async () => ({ headSha: HEADS[0]!, state: 'OPEN', ciState }) },
-    );
-  expect(await board()).toMatchObject({ handoffState: 'current', handoff: { success: true } });
-  expect(await resume()).toMatchObject({ status: 'checked', savedNextAction: ACTION });
-  const latest = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
-  expect(latest).toMatchObject({ handoffState: 'current' });
-  expect(latest).not.toHaveProperty('driftCause');
 });
 
 describe('a record that cannot be used (T15916)', () => {
