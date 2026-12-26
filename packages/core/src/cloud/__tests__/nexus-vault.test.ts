@@ -1454,7 +1454,13 @@ interface Machine {
 let base: string;
 let fake: FakeNexus;
 let saved: Record<string, string | undefined>;
-const ENV_KEYS = [NEXUS_DEVICE_ENV, 'CLEO_HOME', 'CLEO_DIR', 'CLEO_CONFIG_HOME'];
+const ENV_KEYS = [
+  'CLEO_NEXUS_API_URL',
+  NEXUS_DEVICE_ENV,
+  'CLEO_HOME',
+  'CLEO_DIR',
+  'CLEO_CONFIG_HOME',
+];
 
 beforeEach(() => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-vault-'));
@@ -6478,6 +6484,11 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('C1', 'title C1', 'task', 'pending', 'medium', 'uid-C1', 'fp-C1')",
       );
     });
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    const { projectSyncHint } = await import('../project-sync-receipt.js');
+    const hint = () =>
+      on(m, async () => (await projectSyncHint(m.root, await storeOf(dbPath))).text);
+    expect(await hint()).toContain('transfer unknown');
     const r = await on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
     expect(r.streams).toHaveLength(1);
     expect(r.streams[0]).toMatchObject({
@@ -6494,10 +6505,25 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       conflicts: 0,
     });
     expect(r.streams[0]?.after).toBe(r.streams[0]?.head);
+    expect(await hint()).toContain('transfer 0m ago');
+    const dir = path.join(m.home, 'cache', 'project-sync');
+    const files = fs.readdirSync(dir);
+    expect(files).toHaveLength(1);
+    const stamp = path.join(dir, files[0]!);
+    const at = fs.readFileSync(stamp, 'utf8');
+    const saved = await on(m, async () => projectSyncHint(m.root, await storeOf(dbPath)));
+    expect(saved.key).toContain(at);
+    expect(saved.ageReserve).toBe(11);
     const again = await on(m, () =>
       cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
     );
     expect(again.streams[0]).toMatchObject({ status: 'synced', sealed: 0, sent: 0, received: 0 });
+    expect(fs.readFileSync(stamp, 'utf8')).toBe(at);
+    link({ ...m, replicaId: REPLICA_B });
+    expect(await hint()).toContain('Replica mismatch');
+    link(m);
+    fs.writeFileSync(stamp, 'invalid');
+    expect(await hint()).toContain('transfer unknown');
   });
 
   it('caps checkpoint apply and refuses to snapshot past deferred transactions (T15193)', async () => {

@@ -1380,6 +1380,111 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15666 shows that an unlinked project has no confirmed off-machine recovery', async () => {
+      expect(await read()).toMatchObject({
+        cloud: expect.stringMatching(/not linked.*off-machine/i),
+      });
+    });
+
+    it('T15666 binds the transfer receipt, never its age or an unrenderable hint', async () => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const spy = vi.spyOn(local, 'projectSyncHint');
+      try {
+        const key = 'disabled:2026-12-25T01:00:00.000Z';
+        spy.mockResolvedValue({ text: 'Sync disabled. Last transfer 1m ago.', key });
+        const first = await read();
+        expect(first.recheckCursor).toBeTruthy();
+        spy.mockResolvedValue({ text: 'Sync disabled. Last transfer 2m ago.', key });
+        expect((await read()).recheckCursor).toBe(first.recheckCursor);
+        spy.mockResolvedValue({
+          text: 'Sync disabled. Last transfer 1m ago.',
+          key: key + 'changed',
+        });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        spy.mockResolvedValue({ text: 'x'.repeat(9000), key });
+        const hidden = await read();
+        expect(hidden).not.toHaveProperty('cloud');
+        spy.mockResolvedValue({ text: 'y'.repeat(9000), key: key + 'changed' });
+        expect((await read()).recheckCursor).toBe(hidden.recheckCursor);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.each([
+      [3976, 4096], // 9m fits exactly, 10m would otherwise evict the line.
+      [4070, 4096],
+      [8200, 8288],
+    ])('T15666 keeps the original budget and cursor on a %i-byte view', async (target, limitBytes) => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const fitting = await import('../resume-lead-view.js');
+      const stamp = 'Sync disabled:2026-12-25T01:00:00.000Z';
+      const hint = vi.spyOn(local, 'projectSyncHint').mockResolvedValue({
+        text: 'Sync disabled. Last transfer 9m ago. Check cleo cloud status.',
+        key: stamp,
+        ageReserve: 11,
+      });
+      const fit = vi.spyOn(fitting, 'fitLeadView');
+      try {
+        const baseline = (await computeLeadContinuity(root, { mbx: false, prs: false }))!;
+        const { budget: _, cloud: _cloud, ...base } = baseline;
+        expect(base.cursor).toBeTruthy();
+        const body = { ...base, statusReason: '' };
+        body.statusReason = 'x'.repeat(target - Buffer.byteLength(JSON.stringify(body)));
+        const tight = { ...body, budget: { bytes: target, limitBytes } };
+        fit.mockReturnValue(tight);
+        const result = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(result?.cursor).toBe(tight.cursor);
+        const board = await read();
+        expect(board.cloud).toContain('Sync disabled');
+        expect(board.recheckCursor).toBe(result?.cursor);
+        expect(result?.budget).toEqual(tight.budget);
+        expect(result).not.toHaveProperty('cloud');
+        if (target === 3976) {
+          hint.mockResolvedValue({
+            text: 'Sync disabled. Last transfer 10m ago. Check cleo cloud status.',
+            key: stamp,
+            ageReserve: 10,
+          });
+          expect(await computeLeadContinuity(root, { mbx: false, prs: false })).toEqual(result);
+        }
+      } finally {
+        fit.mockRestore();
+        hint.mockRestore();
+      }
+    });
+
+    it('T15666 surfaces project sync locally without dropping holds or exceeding either budget', async () => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const line = 'Sync disabled. Last transfer unknown. Check cleo cloud status.';
+      const spy = vi.spyOn(local, 'projectSyncHint').mockResolvedValue({ text: line });
+      try {
+        const first = await read();
+        expect(first).toMatchObject({ cloud: line });
+        const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(view?.cloud).toBe(line);
+        expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(
+          view!.budget.limitBytes,
+        );
+        spy.mockRejectedValueOnce(new Error('unreadable local settings'));
+        expect(await read()).toMatchObject({
+          cloud: 'Project sync unknown. Check cleo cloud status.',
+        });
+        spy.mockResolvedValue({ text: 'Replica mismatch.' });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        note('T9003', 'STOP keep current lead');
+        spy.mockResolvedValue({ text: line.repeat(200) });
+        const full = await read();
+        expect(JSON.stringify(full)).toContain('STOP keep current lead');
+        expect(full).not.toHaveProperty('cloud');
+        expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it('T15706 gives an explicit read without a checkpoint or space for a wait', async () => {
       const unknown = { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' };
       const before = await read();
@@ -1597,6 +1702,7 @@ describe('project anchors beyond recent sessions', () => {
         next: _next,
         mcp: _mcp,
         localOrca: _hint,
+        cloud: _cloud,
         ...board
       }: Awaited<ReturnType<typeof read>> & { localOrca?: object; ownerWait?: object }) => ({
         ...board,
@@ -1677,6 +1783,7 @@ describe('project anchors beyond recent sessions', () => {
               roots,
               recentSessionHolds: [row],
               localOrca: undefined,
+              cloud: undefined,
               guidance: undefined,
             }),
         );
@@ -1685,6 +1792,7 @@ describe('project anchors beyond recent sessions', () => {
           handoffJson: JSON.stringify({ note: row.note }),
         });
         const before = await read();
+        expect(before).not.toHaveProperty('cloud');
         expect(bytes(before)).toBe(8192);
         await addJobs();
         const board = await read();
@@ -2001,6 +2109,7 @@ describe('project anchors beyond recent sessions', () => {
         ...before,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         ...(omitGuidance && { guidance: undefined }),
       };
       row.note += 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(minimal)));
@@ -2206,6 +2315,7 @@ describe('project anchors beyond recent sessions', () => {
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         guidance: undefined,
       };
       expect(before.withheldRead).toBeTruthy();
@@ -2233,6 +2343,7 @@ describe('project anchors beyond recent sessions', () => {
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         guidance: undefined,
         withheldRead: undefined,
       };
@@ -5939,6 +6050,7 @@ describe('project anchors beyond recent sessions', () => {
         ...board,
         ownerWait: undefined, // Force overflow even after dropping the extra lookup.
         localOrca: undefined,
+        cloud: undefined,
         roots: board.roots.map((item) => ({ ...item, title: undefined })),
       };
       const longer =
@@ -6159,7 +6271,7 @@ describe('project anchors beyond recent sessions', () => {
     expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
     // Measure from the incumbent and evidence alone. The optional worker
     // lookup would otherwise absorb the padding before the repeated name.
-    const required = { ...named, localOrca: undefined };
+    const required = { ...named, localOrca: undefined, cloud: undefined };
     const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(required)) + 80);
     getNativeTasksDb(root)!
       .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
