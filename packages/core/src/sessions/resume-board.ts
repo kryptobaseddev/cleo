@@ -929,7 +929,29 @@ export async function readResumeLead(
     return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
   };
   const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
-    const result = await explain(page);
+    let result = await explain(page);
+    const first = result.roots[0];
+    const direction = result.ambiguousDirection;
+    // Pin the duplicate checkpoint instead of displacing live heads. A later note may carry a STOP.
+    if (
+      live &&
+      result.prCheck.state === 'live' &&
+      result.prCheck.headsOmitted &&
+      direction &&
+      !direction.clipped &&
+      first?.id === result.continuation &&
+      first.note &&
+      first.beforeNote &&
+      !first.history
+    ) {
+      result = fitLeadAddition(result, pageLimit, {
+        ...result,
+        prCheck: { ...result.prCheck, headsOmitted: undefined },
+        openPrHeads: live.nodes,
+        ambiguousDirection: { ...direction, read: readNote(first.id, first.beforeNote) },
+        roots: [{ ...first, note: undefined, withheld: true as const }, ...result.roots.slice(1)],
+      });
+    }
     if (live?.ci && result.prCheck.state === 'live') {
       // The dispatcher adds at least 114 bytes for refreshCursor and leaves 24
       // for the heartbeat. No reserve is needed if it already cannot fit.

@@ -4077,6 +4077,53 @@ describe('project anchors beyond recent sessions', () => {
           }
         });
 
+        it('T15816 keeps every requested head ahead of a duplicate direction at 8 KiB', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const reply = JSON.parse(listing());
+          const prs = reply.data.repository.pullRequests;
+          for (const number of [432, 433, 434]) {
+            prs.nodes.push({ number, headRefOid: String(number).padStart(40, '0') });
+          }
+          prs.totalCount = prs.nodes.length;
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(reply));
+          try {
+            const savedNextAction = 'Review #431 before #430. ' + 'Δ'.repeat(450);
+            continuation({ savedNextAction });
+            note('T9003', stamp + 'STOP until approved.', 'x'.repeat(9000));
+            note('T9002', 'p');
+            const base = await live();
+            const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
+            const counted = {
+              ...base,
+              openPrHeads: undefined,
+              ownerWait: undefined,
+              prCheck: { ...base.prCheck, headsOmitted: true, ci: undefined },
+            };
+            const detail = 'p'.repeat(8175 - size(counted));
+            note('T9002', detail);
+            const board = await live();
+            expect(board.openPrHeads).toEqual(expect.arrayContaining(prs.nodes));
+            expect(board.prCheck.headsOmitted).toBeUndefined();
+            expect(board).toMatchObject({
+              status: 'unconfirmed',
+              handoff: { success: false },
+              leadTransfer: { authorized: false },
+              recheckCursor: null,
+              ambiguousDirection: {
+                text: savedNextAction,
+                read: 'cleo show T9001 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+              },
+              historicalBlockers: saved.blockers,
+            });
+            expect(board.roots[0]).toMatchObject({ withheld: true, beforeNote: 1 });
+            expect(board.roots[1]?.note).toBe(detail);
+            expect(JSON.stringify(board)).toContain('STOP until approved.');
+            expect(size(board)).toBeLessThanOrEqual(8192);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
         it('T15773 flags a missing watcher number on a refused legacy checkpoint without inferring its state', async () => {
           const train = await import('../../tasks/merge-train.js');
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
