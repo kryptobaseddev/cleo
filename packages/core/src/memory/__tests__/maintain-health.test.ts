@@ -102,7 +102,7 @@ afterEach(async () => {
 });
 
 describe('steward watchdog (T14751)', () => {
-  it('MH-1: a store with no attempt row is overdue (never maintained), in briefing and doctor', async () => {
+  it('MH-1: a store with no attempt row is overdue (never maintained), noted by doctor only', async () => {
     const { path } = await makeProject('never');
     await createStore(path);
     const { maintainHealthLine } = await import('../maintain-health.js');
@@ -112,16 +112,18 @@ describe('steward watchdog (T14751)', () => {
     const line = maintainHealthLine(h);
     expect(line).toContain('W_MAINTENANCE_OVERDUE: BRAIN maintenance has never run');
     expect(line).toContain('no attempt recorded');
-    expect(line).toContain('Fix: `cleo maintain`');
+    // No line may send an agent to the pass that is not safe yet (T15928).
+    expect(line).not.toMatch(/Fix:|cleo maintain/);
 
     const { computeBriefing } = await import('../../sessions/briefing.js');
     const briefing = await computeBriefing(path, { scope: 'global' });
-    expect(briefing.warnings?.join('\n')).toContain('W_MAINTENANCE_OVERDUE');
+    // Nothing consolidates on a schedule, so no session is told to (T15928).
+    expect(briefing.warnings?.join('\n') ?? '').not.toContain('W_MAINTENANCE');
 
     const { getSystemHealth } = await import('../../system/health.js');
     const check = (await getSystemHealth(path)).checks.find((c) => c.name === 'brain_maintenance');
-    expect(check?.status).toBe('warn');
-    expect(check?.message).toContain('Fix: `cleo maintain`');
+    expect(check?.status).toBe('info');
+    expect(check?.message).not.toMatch(/Fix:|cleo maintain/);
   });
 
   it('MH-2: a complete attempt within a day is healthy: no briefing line, doctor passes', async () => {

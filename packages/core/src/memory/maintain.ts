@@ -74,6 +74,9 @@ export const MAINTAIN_FAIL_STALE = 'E_MAINTAIN_STALE';
 /** Lease of an attempt row; renewed every third of it, less often than the lock refresh. */
 export const MAINTAIN_LEASE_MS = DREAM_LOCK_TTL_MS;
 
+/** Skip code: opening the store would migrate it. */
+export const MAINTAIN_SKIP_MIGRATION = 'E_MAINTAIN_MIGRATION_PENDING';
+
 /** Budget of one maintain pass. */
 export interface MaintainBudget {
   /** Wall-clock budget of the pass; checked between consolidation steps. */
@@ -129,9 +132,10 @@ export interface MaintainProjectReport extends MaintainTarget {
    * `succeeded` closed its attempt row complete. `failed` closed it failed when
    * one was written (`attemptId` set); a failure before it (no store,
    * `E_BRAIN_STORE_MISSING`, or a store that could not be opened) wrote none.
-   * `skipped` wrote nothing.
+   * `skipped` wrote nothing. `checked`: a check-only pass found a readable
+   * store at its current schema and wrote nothing.
    */
-  status: 'succeeded' | 'failed' | 'skipped';
+  status: 'succeeded' | 'failed' | 'skipped' | 'checked';
   /** Named skip or failure code; absent on success. */
   code?: string;
   /** Detail of a skip or failure, or of an attempt bookkeeping problem. */
@@ -165,7 +169,13 @@ export interface MaintainResult {
   /** Global NEXUS plasticity decay, run once for the pass; null when it did not run. */
   nexusEdgesDecayed: number | null;
   /** Counts by outcome. */
-  summary: { total: number; succeeded: number; failed: number; skipped: number };
+  summary: {
+    total: number;
+    succeeded: number;
+    failed: number;
+    skipped: number;
+    checked: number;
+  };
 }
 
 /** Options of {@link runMaintain}. */
@@ -174,12 +184,21 @@ export interface MaintainOptions {
   budget?: Partial<MaintainBudget>;
   /** Stores to visit; defaults to the local NEXUS-registered projects. */
   targets?: MaintainTarget[];
+  /**
+   * Only check that each store can be read and is at its current schema: no
+   * lock, no attempt row, no BRAIN change, and no `maxProjects` limit. The
+   * scheduled pass runs this way until consolidation is fit to run unattended
+   * (T15928).
+   */
+  checkOnly?: boolean;
 }
 
 /** Pass context handed to one store's visit. */
 export interface MaintainVisitContext {
   /** Budget stop reason now, or null while budget remains. */
   budgetStop: () => Exclude<MaintainStopReason, 'complete' | 'batch-budget'> | null;
+  /** See {@link MaintainOptions.checkOnly}. */
+  checkOnly?: boolean;
   /** Progress as of the end of this visit, given whether the budget stopped it inside. */
   progress: (stoppedInside: MaintainStopReason | null) => MaintainPassProgress;
 }
@@ -196,6 +215,36 @@ function recordNoRowFailure(cleoDir: string, report: MaintainProjectReport): voi
     );
   } catch {
     // The returned report names the failure; the record is for the watchdog only.
+  }
+}
+
+/**
+ * Whether opening the store would migrate it: it is legacy-only, or it holds
+ * tables and a lineage that ran in it is behind this CLI. Read-only. A pass nobody started
+ * leaves that to the next command run in the project (T15926). An empty store
+ * has nothing to migrate.
+ */
+async function wouldMigrate(cleoDir: string): Promise<boolean> {
+  const dbPath = join(cleoDir, 'cleo.db');
+  if (!existsSync(dbPath)) return true;
+  const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const { readMigrationFilesCached } = await import('../store/migration-files.js');
+  const { pendingMigrations } = await import('../store/worktree-build-guard.js');
+  const { resolveCorePackageMigrationsFolder } = await import(
+    '../store/resolve-migrations-folder.js'
+  );
+  const snapshot = openCleoDbSnapshot(dbPath);
+  try {
+    const { db } = snapshot;
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get()) return false;
+    return ['drizzle-cleo-project', 'drizzle-tasks', 'drizzle-brain'].some((lineage) => {
+      const local = readMigrationFilesCached(resolveCorePackageMigrationsFolder(lineage));
+      const pending = pendingMigrations(db, local).length;
+      // A lineage that never ran here only creates its tables.
+      return pending > 0 && pending < local.length;
+    });
+  } finally {
+    snapshot.close();
   }
 }
 
@@ -321,9 +370,26 @@ export async function maintainProject(
       code: MAINTAIN_FAIL_NO_BRAIN_STORE,
       message: err instanceof Error ? err.message : String(err),
     });
-    recordNoRowFailure(cleoDir, failed);
+    if (!context.checkOnly) recordNoRowFailure(cleoDir, failed);
     return failed;
   }
+
+  try {
+    if (await wouldMigrate(cleoDir)) {
+      return report('skipped', {
+        code: MAINTAIN_SKIP_MIGRATION,
+        message: `the store at ${cleoDir} needs a migration; the next cleo command run in that project does it`,
+      });
+    }
+  } catch (err) {
+    const failed = report('failed', {
+      code: MAINTAIN_FAIL_STORE,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (!context.checkOnly) recordNoRowFailure(cleoDir, failed);
+    return failed;
+  }
+  if (context.checkOnly) return report('checked');
 
   const { tryAcquireDreamLock, stopOnLockLoss } = await import('./dream-lock.js');
   const lock = await tryAcquireDreamLock(target.path);
@@ -383,6 +449,7 @@ export async function maintainProject(
       const { runConsolidation } = await import('./brain-lifecycle.js');
       result = await runConsolidation(target.path, null, 'maintenance', {
         includeGlobalSteps: false,
+        callModels: false,
         shouldStop: stopOnLockLoss(lock, context.budgetStop),
       });
     } catch (err) {
@@ -482,16 +549,21 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
   const stopAfter = (done: number, stoppedInside: MaintainStopReason | null) => {
     if (stoppedInside) return stoppedInside;
     if (done >= ordered.length) return 'complete';
-    if (done >= budget.maxProjects) return 'batch-budget';
+    if (!options.checkOnly && visited >= budget.maxProjects) return 'batch-budget';
     return budgetStop() ?? 'complete';
   };
 
   const projects: MaintainProjectReport[] = [];
   let stoppedBy: MaintainStopReason = 'complete';
+  // A project with no store costs nothing, so it uses no place in the batch;
+  // missing ones sort first and would otherwise fill every pass (T15926).
+  let visited = 0;
   for (const target of ordered) {
     const done = projects.length + 1;
+    if (existsSync(join(target.path, '.cleo'))) visited++;
     const report = await maintainProject(target, {
       budgetStop,
+      checkOnly: options.checkOnly,
       // A store the budget stopped inside is not done: it stays remaining.
       progress: (stoppedInside) => ({
         passId,
@@ -502,7 +574,17 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
           ...ordered.slice(done).map((t) => t.path),
         ],
       }),
-    });
+    }).catch(
+      (err: unknown): MaintainProjectReport => ({
+        // One unusable project (a removed worktree, say) never ends the pass.
+        ...target,
+        status: 'failed',
+        code: MAINTAIN_FAIL_STORE,
+        message: err instanceof Error ? err.message : String(err),
+        staleAttemptsFailed: 0,
+        durationMs: 0,
+      }),
+    );
     projects.push(report);
     const reason = report.stoppedBefore?.reason;
     stoppedBy = stopAfter(
@@ -542,6 +624,7 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
       succeeded: count('succeeded'),
       failed: count('failed'),
       skipped: count('skipped'),
+      checked: count('checked'),
     },
   };
 }

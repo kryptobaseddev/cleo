@@ -51,6 +51,7 @@ import type { SessionMemoryContext } from '../memory/session-memory.js';
 import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import type { MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { pushWarning } from '../output.js';
+import { resolveCleoDir } from '../paths.js';
 import { truncateString } from '../render/helpers.js';
 import { atomicWrite, safeReadFile } from '../store/atomic.js';
 import type { DataAccessor } from '../store/data-accessor.js';
@@ -977,14 +978,24 @@ export async function computeBriefing(
   } catch {
     // Advisory only; the unit record may not exist yet.
   }
-  // T14751: one line when this store's BRAIN maintenance is overdue (never run
-  // included), failing or storeless; nothing when healthy. The unit itself is
-  // the T14750 line above, never repeated here.
+  // T15925: what the steward self-check found and could not repair, and what it repaired.
+  try {
+    const { stewardCheckLines } = await import('../memory/maintain-health.js');
+    // Another project's damaged store is for doctor and that project's briefing.
+    const store = join(resolveCleoDir(projectRoot), 'cleo.db');
+    warnings.push(...stewardCheckLines(undefined, undefined, store));
+  } catch {
+    // Advisory only.
+  }
+  // T14751: one line when this store's BRAIN maintenance is failing or
+  // storeless. Overdue is doctor's to note, not every session's to run (T15928).
+  // The unit itself is the T14750 line above, never repeated here.
   try {
     const { readProjectMaintainHealth, maintainHealthLine } = await import(
       '../memory/maintain-health.js'
     );
-    const line = maintainHealthLine(await readProjectMaintainHealth(projectRoot));
+    const health = await readProjectMaintainHealth(projectRoot);
+    const line = health.state === 'overdue' ? null : maintainHealthLine(health);
     if (line !== null) warnings.push(line);
   } catch (error) {
     warnings.push(

@@ -841,6 +841,12 @@ export interface RunConsolidationOptions {
    * result's `stoppedBefore` names the step and the reason.
    */
   shouldStop?: () => string | null;
+  /**
+   * Whether Step 10 may call the configured AI model. Default true; a run nobody
+   * started sets false, because it would spend money and send memory text to a
+   * provider without anyone asking for it (T15926).
+   */
+  callModels?: boolean;
 }
 
 /** Extended result returned by runConsolidation. */
@@ -1417,7 +1423,11 @@ export async function runConsolidation(
   // except a SleepMergeAbortedError (T14653).
   try {
     const { runSleepConsolidation } = await import('./sleep-consolidation.js');
-    const sleepResult = await runSleepConsolidation(projectRoot);
+    const sleepResult = await runSleepConsolidation(
+      projectRoot,
+      undefined,
+      options.callModels !== false,
+    );
     result.sleepConsolidation = {
       ran: sleepResult.ran,
       degraded: sleepResult.degraded,
