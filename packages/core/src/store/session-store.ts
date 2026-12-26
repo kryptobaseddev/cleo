@@ -35,7 +35,6 @@ import {
   sql,
 } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
-import { shellQuote } from '../lib/shell-quote.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
 import {
   getCurrentConnectionSessionId,
@@ -1445,6 +1444,8 @@ export async function bindStartedSession(
         .run();
     if (marked && Number(marked.changes) === 1) return bound;
   }
+  // Loaded on refusal only: every store-opening command would otherwise pay for it.
+  const { shellQuote } = await import('../lib/shell-quote.js');
   const renamed = crossed && name ? shellQuote(name) : null;
   const start = renamed
     ? `As a separate agent, run 'CLEO_AGENT_ID=${renamed} cleo session start --agent ${renamed}' and set CLEO_AGENT_ID=${renamed} on every later cleo command.`
