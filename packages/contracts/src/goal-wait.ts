@@ -310,7 +310,11 @@ export interface GoalWaitResumeRequest {
 /** Refusal returned when a fenced resume attempt is invalid or loses the race. */
 export interface GoalWaitResumeRefusal {
   /** Machine-readable resume refusal code. */
-  code: 'E_WAIT_STALE_GENERATION' | 'E_WAIT_ALREADY_RESUMED' | 'E_WAIT_NOT_TERMINAL';
+  code:
+    | 'E_WAIT_STALE_GENERATION'
+    | 'E_WAIT_ALREADY_RESUMED'
+    | 'E_WAIT_NOT_TERMINAL'
+    | 'E_WAIT_ABANDONED';
   /** Current persisted generation after the winning resume attempt. */
   currentGeneration: number;
 }
