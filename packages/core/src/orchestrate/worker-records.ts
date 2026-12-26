@@ -32,7 +32,7 @@
 
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import type { AgentSuiteOwnership, TaskStatus } from '@cleocode/contracts';
+import type { AgentSuiteOwnership, TaskClaim, TaskStatus } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   type OrcaAttempt,
@@ -44,7 +44,7 @@ import {
   orcaWorkerReportSchema,
   orcaWorkerSettlementSchema,
 } from '@cleocode/contracts/orca-execution.js';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { generateAgentId } from '../agents/registry.js';
 import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
@@ -505,6 +505,62 @@ function reserveWorkerRow(
     },
     { behavior },
   );
+}
+
+/**
+ * Advance only the open dispatch holding the immediately preceding live grant.
+ * The caller holds the task claim transaction's write lock.
+ */
+export function advanceWorkerClaimEpoch(
+  db: Awaited<ReturnType<typeof getDb>>,
+  taskId: string,
+  previous: TaskClaim,
+  nextEpoch: number,
+): void {
+  const workers = db
+    .select()
+    .from(tasksAgentInstances)
+    .where(
+      and(
+        eq(tasksAgentInstances.taskId, taskId),
+        eq(tasksAgentInstances.sessionId, previous.sessionId),
+        eq(tasksAgentInstances.agentType, 'executor'),
+        isNull(tasksAgentInstances.stoppedAt),
+      ),
+    )
+    .all();
+  for (const row of workers) {
+    const meta = parseWorkerMetadata(row);
+    if (
+      !meta ||
+      meta.agentId !== previous.agentId ||
+      meta.dispatchClaimEpoch !== nextEpoch - 1 ||
+      meta.report ||
+      meta.execution?.launch.role !== 'worker' ||
+      !isCurrentOrcaWorker(toWorkerRecord(row, meta))
+    )
+      continue;
+    // @sync-side-effect task.claim.stale-epoch the dispatch grant follows the claim in this transaction
+    const advanced = db
+      .update(tasksAgentInstances)
+      .set({
+        metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch', ${nextEpoch})`,
+      })
+      .where(
+        and(
+          eq(tasksAgentInstances.id, row.id),
+          eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
+        ),
+      )
+      .run();
+    if (Number(advanced.changes) !== 1) {
+      // @sync-invariant task.claim.stale-epoch a lost dispatch update rolls the acquisition back
+      throw new Error(
+        'Worker claim changed during acquisition. Reload the dispatch before retrying.',
+      );
+    }
+    return;
+  }
 }
 
 /**

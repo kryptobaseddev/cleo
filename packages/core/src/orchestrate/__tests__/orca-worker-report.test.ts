@@ -45,6 +45,7 @@ import {
 } from '../../../../adapters/src/__tests__/orca-execution-fixture.js';
 import { hooks } from '../../hooks/registry.js';
 import { pipelineManifestAppend } from '../../memory/pipeline-manifest-sqlite.js';
+import { listBackgroundJobs, registerBackgroundJob } from '../../sessions/background-jobs.js';
 import { gcSessions } from '../../sessions/index.js';
 import { requireSpawnSession } from '../../spawn/agent-identity.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
@@ -221,6 +222,42 @@ describe('Orca canonical worker report ingress', () => {
     expect(readFileSync(join(launch.worktreePath, 'dirty.txt'), 'utf8')).toBe('owner work');
   });
 
+  it('T15886 ingests a late report without stopping a successor server for the same task', async () => {
+    // No PIDs. Exercise the real job registry and cleanup without spawning a server.
+    for (const sessionId of [launch.workerSessionId, 'ses_successor']) {
+      await registerBackgroundJob(env.tempDir, {
+        sessionId,
+        command: 'node server.js',
+        purpose: 'dispatch server',
+        restartHint: 'cleo run --class server -- node server.js',
+        server: {
+          taskId: launch.taskId,
+          argv: ['node', 'server.js'],
+          cwd: env.tempDir,
+          logPath: join(env.tempDir, 'server.log'),
+          heapMb: 256,
+          ceilingBytes: 1024 ** 3,
+          idleMs: 60_000,
+          ttlMs: 60_000,
+          graceMs: 300,
+          ownerPid: null,
+          serverPid: null,
+          serverStartedAtMs: null,
+          supervisorStartedAtMs: null,
+          stoppedAt: null,
+          stopReason: null,
+          peakFootprintBytes: 0,
+        },
+      });
+    }
+    expect(await listBackgroundJobs(env.tempDir)).toHaveLength(2);
+    await ingest();
+    await ingest();
+    expect((await listBackgroundJobs(env.tempDir)).map((job) => job.sessionId)).toEqual([
+      'ses_successor',
+    ]);
+  });
+
   it.each([
     'claim',
     'start',
@@ -236,9 +273,33 @@ describe('Orca canonical worker report ingress', () => {
       await startTask('T001', env.tempDir, env.accessor);
     }
     const after = (await env.accessor.loadSingleTask('T001'))?.claim;
+    expect(after?.epoch).toBe((before?.epoch ?? 0) + 1);
+    await expect(
+      env.accessor.claimTask('T001', {
+        sessionId: launch.workerSessionId,
+        agentId: launch.agentId,
+        mode: 'renew',
+        expectedEpoch: before?.epoch,
+      }),
+    ).rejects.toMatchObject({ code: 35, details: { field: 'claimEpoch' } });
     expect((await ingest()).reportDelivery?.state).toBe('delivered');
-    expect(after?.epoch).toBe(before?.epoch);
     await expectCustody('released');
+  });
+
+  it('T15886 rolls back a reacquire when the dispatch epoch cannot advance', async () => {
+    const before = (await env.accessor.loadSingleTask('T001'))?.claim;
+    getNativeTasksDb(env.tempDir)!.exec(
+      "CREATE TRIGGER skip_epoch BEFORE UPDATE OF metadata_json ON tasks_agent_instances WHEN json_extract(NEW.metadata_json, '$.dispatchClaimEpoch') > json_extract(OLD.metadata_json, '$.dispatchClaimEpoch') BEGIN SELECT RAISE(IGNORE); END",
+    );
+    await expect(
+      env.accessor.claimTask('T001', {
+        sessionId: launch.workerSessionId,
+        agentId: launch.agentId,
+        mode: 'acquire',
+      }),
+    ).rejects.toThrow('Worker claim changed during acquisition');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toEqual(before);
+    expect((await ingest()).reportDelivery?.state).toBe('delivered');
   });
 
   it.each([
@@ -256,8 +317,15 @@ describe('Orca canonical worker report ingress', () => {
       now: claimClockNow(),
     });
     expect(isLiveClaim(replacement ?? undefined)).toBe(true);
+    // Reacquiring a replacement grant cannot reattach the old dispatch.
+    const current = await env.accessor.claimTask('T001', {
+      sessionId: launch.workerSessionId,
+      agentId: launch.agentId,
+      mode: 'acquire',
+      now: claimClockNow(),
+    });
     await expect(ingest()).rejects.toThrow(/claim/);
-    expect((await env.accessor.loadSingleTask('T001'))?.claim).toEqual(replacement);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toEqual(current);
     expect((await listWorkerRecords(env.tempDir))[0]?.report).toBeUndefined();
     expect(fixtureMail.bodies.size).toBe(0);
   });

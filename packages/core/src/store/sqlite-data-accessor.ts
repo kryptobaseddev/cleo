@@ -3801,19 +3801,13 @@ async function createOwnedSqliteDataAccessor(
           const renewing = before?.sessionId === request.sessionId;
           const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
           const epoch = before?.epoch ?? task.claimEpoch ?? 0;
-          // Repeating start/claim on the same live grant must not fence out its dispatch report.
-          const sameGrant =
-            request.mode === 'acquire' &&
-            renewing &&
-            before?.agentId === agentId &&
-            epoch > 0 &&
-            !isClaimExpired(before, now);
+          const nextEpoch = request.mode === 'renew' ? epoch : epoch + 1;
           const lease: TaskClaim = {
             sessionId: request.sessionId,
             agentId,
             claimedAt: renewing && before ? before.claimedAt : now,
             leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
-            epoch: request.mode === 'renew' || sameGrant ? epoch : epoch + 1,
+            epoch: nextEpoch,
           };
           await accessor.updateTaskFields(
             taskId,
@@ -3828,6 +3822,18 @@ async function createOwnedSqliteDataAccessor(
             // move the version another writer holds for --if-match.
             { claim: guard, keepVersion: renewing },
           );
+          // Fence stale writers on every acquire, but keep this live dispatch able to report.
+          if (
+            request.mode === 'acquire' &&
+            renewing &&
+            before?.agentId === agentId &&
+            agentId !== null &&
+            epoch > 0 &&
+            !isClaimExpired(before, now)
+          ) {
+            const { advanceWorkerClaimEpoch } = await import('../orchestrate/worker-records.js');
+            advanceWorkerClaimEpoch(await getDb(cwd), taskId, before, nextEpoch);
+          }
           if (request.mode !== 'renew') {
             getNativeTasksDb(cwd)
               ?.prepare(
