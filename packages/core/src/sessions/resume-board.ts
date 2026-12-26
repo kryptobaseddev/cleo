@@ -858,13 +858,6 @@ function checkSummaries(ci: ResumeLeadChecks) {
   ];
 }
 
-// Only a visible receipt participates in the recheck, never the age on the reader's clock.
-function cloudCursor(cursor: string | null, hint: ProjectSyncHint) {
-  return (
-    cursor && 'lead.' + hash('sha256', JSON.stringify([cursor, hint.key ?? hint.text]), 'base64url')
-  );
-}
-
 type LeadSnapshot = Awaited<ReturnType<typeof projectLeadSnapshot>>;
 
 type LeadHeads = NonNullable<
@@ -1031,11 +1024,7 @@ export async function readResumeLead(
   };
   const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const result = await withChecks(page);
-    const expanded = {
-      ...result,
-      cloud: cloud.text,
-      recheckCursor: cloudCursor(result.recheckCursor, cloud),
-    };
+    const expanded = { ...result, cloud: cloud.text };
     return Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
       ? expanded
       : result;
@@ -1122,12 +1111,19 @@ async function readLeadWithWait(
   const wait = current.state === 'unknown' ? { ...unknownWait, ...current } : current;
   // Bind changes to the observed native question independently of the ticking
   // checkpoint age. Never create a cursor for a board that lacked one.
-  const recheckCursor =
+  let recheckCursor =
     'reason' in wait && wait.reason === 'unverified-start'
       ? null
       : board.recheckCursor && wait.state !== 'unknown'
         ? 'lead.' + hash('sha256', JSON.stringify([board.recheckCursor, wait]), 'base64url')
         : board.recheckCursor;
+  // Resume and the board recheck the same evidence even when only one has room
+  // for the line. Never bind the reader's clock or a hint too large for either.
+  const { cloud } = read;
+  if (recheckCursor && Buffer.byteLength(cloud.text) + (cloud.ageReserve ?? 0) <= leadByteLimit()) {
+    recheckCursor =
+      'lead.' + hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
+  }
   return { ...read, board: { ...board, recheckCursor }, saved, wait, observedWait: current };
 }
 
@@ -2962,7 +2958,7 @@ async function leadResumeView(
 
 function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
   const { budget, ...body } = view;
-  const expanded = { ...body, cloud: hint.text, cursor: cloudCursor(view.cursor, hint) };
+  const expanded = { ...body, cloud: hint.text };
   const bytes = Buffer.byteLength(JSON.stringify(expanded));
   if (bytes + 48 + (hint.ageReserve ?? 0) > budget.limitBytes) return view;
   return { ...expanded, budget: { ...budget, bytes } };
