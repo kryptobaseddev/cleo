@@ -19,21 +19,13 @@
  * @task T12508
  */
 
-import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { runRacingChildren } from './race-store-children.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CORE_PKG_ROOT = resolve(__dirname, '..', '..', '..');
@@ -44,79 +36,12 @@ const SQLITE_DIST = resolve(CORE_PKG_ROOT, 'dist', 'store', 'sqlite.js');
 /** Number of racing processes per test. */
 const N = 4;
 
-/**
- * Shared child preamble: signal readiness, then wait for the start barrier.
- * `READY_DIR` and `GO_FILE` are injected by {@link runRacingChildren}.
- */
-const BARRIER = `
-  const fs = require('node:fs');
-  const path = require('node:path');
-  fs.writeFileSync(path.join(process.env.READY_DIR, String(process.pid)), '');
-  const waitForGo = () => new Promise((res) => {
-    const tick = () => (fs.existsSync(process.env.GO_FILE) ? res() : setTimeout(tick, 5));
-    tick();
-  });
-`;
-
 /** Gate outcome as serialised by a child (`SnapshotGateResult`). */
 interface GateResult {
   readonly snapshotted: string[];
   readonly absent: string[];
   readonly failed: string[];
   readonly skipped: string | null;
-}
-
-/** Result of one child process. */
-interface ChildOutcome {
-  readonly code: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-/**
- * Spawn `scripts.length` children, release them together once all are ready,
- * and collect their outcomes.
- */
-async function runRacingChildren(
-  scripts: readonly string[],
-  env: NodeJS.ProcessEnv,
-  workDir: string,
-): Promise<ChildOutcome[]> {
-  const readyDir = join(workDir, 'ready');
-  const goFile = join(workDir, 'go');
-  mkdirSync(readyDir, { recursive: true });
-
-  const children: ChildProcess[] = [];
-  const outcomes = scripts.map(
-    (script) =>
-      new Promise<ChildOutcome>((res) => {
-        const child = spawn(process.execPath, ['-e', BARRIER + script], {
-          env: { ...env, READY_DIR: readyDir, GO_FILE: goFile },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        children.push(child);
-        let stdout = '';
-        let stderr = '';
-        child.stdout?.on('data', (d: Buffer) => {
-          stdout += d.toString();
-        });
-        child.stderr?.on('data', (d: Buffer) => {
-          stderr += d.toString();
-        });
-        child.on('close', (code) => res({ code, stdout, stderr }));
-      }),
-  );
-
-  const deadline = Date.now() + 60_000;
-  while (readdirSync(readyDir).length < scripts.length) {
-    if (Date.now() > deadline) {
-      for (const c of children) c.kill();
-      throw new Error('children never became ready');
-    }
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  writeFileSync(goFile, '');
-  return Promise.all(outcomes);
 }
 
 /**
@@ -164,6 +89,7 @@ describe.skipIf(DIST_MISSING)('snapshot gate — real multi-process (T12508)', (
       { length: N },
       (_, i) => `
       (async () => {
+        const fs = require('node:fs');
         const { DatabaseSync } = require('node:sqlite');
         const { runGatedSnapshot } = await import(${JSON.stringify(pathToFileURL(GATE_DIST).href)});
         const db = new DatabaseSync(${JSON.stringify(statePath)});
@@ -189,16 +115,16 @@ describe.skipIf(DIST_MISSING)('snapshot gate — real multi-process (T12508)', (
     `,
     );
 
-    const outcomes = await runRacingChildren(scripts, process.env, workDir);
-    for (const o of outcomes) {
-      if (o.code !== 0) throw new Error(`child failed (${o.code}): ${o.stderr}`);
-    }
+    const outcomes = await runRacingChildren(
+      scripts.map((script) => ({ script, env: process.env })),
+      workDir,
+    );
     const intervals: Array<{ start: number; end: number }> = readFileSync(logPath, 'utf-8')
       .trim()
       .split('\n')
       .map((l) => JSON.parse(l))
       .sort((a: { start: number }, b: { start: number }) => a.start - b.start);
-    return { results: outcomes.map((o) => JSON.parse(o.stdout)), intervals };
+    return { results: outcomes.map((o) => JSON.parse(o)), intervals };
   }
 
   /** Assert no two snapshot intervals overlap. */
@@ -247,23 +173,9 @@ describe.skipIf(DIST_MISSING)('snapshot gate — real multi-process (T12508)', (
       ...process.env,
       CLEO_HOME: cleoHome,
       CLEO_DIR: cleoDir,
+      CLEO_ROOT: projectRoot,
       XDG_DATA_HOME: cleoHome,
     };
-
-    // Create and migrate the project store once, so the racing children
-    // measure the gate and not concurrent first-time migration.
-    const init = spawnSync(
-      process.execPath,
-      [
-        '-e',
-        `import(${JSON.stringify(pathToFileURL(SQLITE_DIST).href)})
-           .then((m) => m.getDb(${JSON.stringify(projectRoot)}))
-           .then(() => process.exit(0))
-           .catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(2); });`,
-      ],
-      { env, encoding: 'utf-8', timeout: 60_000 },
-    );
-    if (init.status !== 0) throw new Error(`init failed (${init.status}): ${init.stderr}`);
 
     // Every session in the burst ended (its last write happened) before any
     // snapshot started: each request saw generation 0 (a fresh store), so the
@@ -272,6 +184,9 @@ describe.skipIf(DIST_MISSING)('snapshot gate — real multi-process (T12508)', (
     const script = `
       (async () => {
         const mod = await import(${JSON.stringify(pathToFileURL(BACKUP_DIST).href)});
+        // Routine gate bookkeeping deliberately skips a busy writer. Finish cold opens first.
+        const { getDb } = await import(${JSON.stringify(pathToFileURL(SQLITE_DIST).href)});
+        await getDb(${JSON.stringify(projectRoot)});
         await waitForGo();
         // A caller-supplied force flag must be ignored (T12508: no bypass).
         const opts = {
@@ -286,17 +201,13 @@ describe.skipIf(DIST_MISSING)('snapshot gate — real multi-process (T12508)', (
       })().catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(2); });
     `;
     const outcomes = await runRacingChildren(
-      Array.from({ length: N }, () => script),
-      env,
+      Array.from({ length: N }, () => ({ script, env })),
       workDir,
     );
-    for (const o of outcomes) {
-      if (o.code !== 0) throw new Error(`child failed (${o.code}): ${o.stderr}`);
-    }
     const tasksSnapshots = readdirSync(join(cleoDir, 'backups', 'sqlite')).filter((f) =>
       /^tasks-\d{8}-\d{6}\.db$/.test(f),
     );
-    return { results: outcomes.map((o) => JSON.parse(o.stdout)), tasksSnapshots };
+    return { results: outcomes.map((o) => JSON.parse(o)), tasksSnapshots };
   }
 
   // Count admissions, not files: snapshots taken in the same second share a
