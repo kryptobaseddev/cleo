@@ -39,7 +39,7 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
 import { paginate } from '../pagination.js';
-import { getCleoHome, worktreeScope } from '../paths.js';
+import { getCleoHome, tryResolveCleoDir, worktreeScope } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 // Re-export only: resetNexusDbState used by tests and index barrel.
 import { resetNexusDbState } from '../store/nexus-sqlite.js';
@@ -260,6 +260,20 @@ async function writeNexusAudit(fields: NexusAuditFields): Promise<void> {
 
 // ── Registry operations ──────────────────────────────────────────────
 
+/** A drizzle handle that can read the registry tables. */
+type RegistryDb = Awaited<ReturnType<typeof import('../store/nexus-sqlite.js').getNexusRegistryDb>>;
+
+/**
+ * Open a handle for registry reads: the project's nexus handle, or the GLOBAL
+ * store alone when no project resolves. The registry is machine-wide, so
+ * reading it must work from anywhere: launchd and systemd start the scheduled
+ * `cleo maintain` in `/` (T15926).
+ */
+async function openRegistryDb(): Promise<RegistryDb> {
+  const { getNexusDb, getNexusRegistryDb } = await import('../store/nexus-sqlite.js');
+  return tryResolveCleoDir() === null ? getNexusRegistryDb(getCleoHome()) : getNexusDb();
+}
+
 /**
  * Run a registry query against a LIVE nexus handle, retrying ONCE if the shared
  * project handle was closed mid-flight (ADR-090 · T11648).
@@ -276,17 +290,14 @@ async function writeNexusAudit(fields: NexusAuditFields): Promise<void> {
  * @param fn - Receives a freshly-acquired nexus drizzle handle.
  * @returns The result of `fn`, or re-throws after one failed retry.
  */
-async function withLiveNexusDb<T>(
-  fn: (db: Awaited<ReturnType<typeof import('../store/nexus-sqlite.js').getNexusDb>>) => Promise<T>,
-): Promise<T> {
-  const { getNexusDb } = await import('../store/nexus-sqlite.js');
+async function withLiveNexusDb<T>(fn: (db: RegistryDb) => Promise<T>): Promise<T> {
   try {
-    return await fn(await getNexusDb());
+    return await fn(await openRegistryDb());
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (!/database is not open|not open/i.test(msg)) throw err;
     // Re-acquire a live handle (the liveness guard re-opens + re-attaches) and retry once.
-    return await fn(await getNexusDb());
+    return await fn(await openRegistryDb());
   }
 }
 

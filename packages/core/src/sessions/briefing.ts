@@ -977,14 +977,15 @@ export async function computeBriefing(
   } catch {
     // Advisory only; the unit record may not exist yet.
   }
-  // T14751: one line when this store's BRAIN maintenance is overdue (never run
-  // included), failing or storeless; nothing when healthy. The unit itself is
-  // the T14750 line above, never repeated here.
+  // T14751: one line when this store's BRAIN maintenance is failing or
+  // storeless. Overdue is doctor's to note, not every session's to run (T15928).
+  // The unit itself is the T14750 line above, never repeated here.
   try {
     const { readProjectMaintainHealth, maintainHealthLine } = await import(
       '../memory/maintain-health.js'
     );
-    const line = maintainHealthLine(await readProjectMaintainHealth(projectRoot));
+    const health = await readProjectMaintainHealth(projectRoot);
+    const line = health.state === 'overdue' ? null : maintainHealthLine(health);
     if (line !== null) warnings.push(line);
   } catch (error) {
     warnings.push(

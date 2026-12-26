@@ -7,8 +7,10 @@
  * record `maintain.ts` writes when a visit failed before it could write a row
  * ({@link MAINTAIN_FAILURE_RECORD}), and reports the overdue age, the last
  * attempt and the last named failure. `cleo briefing` shows one line when the
- * project is overdue, failing or has no store, and nothing when it is
- * healthy; `cleo doctor` shows the same as a check with the fix command.
+ * project is failing or has no store; `cleo doctor` shows the same as a check.
+ * An overdue project is only noted by doctor: nothing
+ * consolidates on a schedule until that is safe (T15928), so telling every
+ * session to run it would start the pass the schedule must not.
  * Whether the scheduler unit is installed is the steward unit's own report
  * (`steward-unit.ts`, T14750), never re-derived here.
  *
@@ -43,8 +45,14 @@ export const MAINTAIN_FAILURE_RECORD = 'maintain-last-failure.json';
 /** A store with no complete maintain attempt newer than this is overdue. */
 export const MAINTAIN_OVERDUE_MS = 24 * 60 * 60 * 1000;
 
-/** Command that runs a maintenance pass now. */
-export const MAINTAIN_FIX_COMMAND = 'cleo maintain';
+/** Command for a store that cannot be read. */
+export const MAINTAIN_STORE_FIX = 'cleo doctor repair-store';
+
+/**
+ * What a line says when consolidation is overdue or failing. It names no
+ * command: consolidation is not safe to recommend yet (T15928).
+ */
+const NO_ACTION = 'No action needed: consolidation runs only on request (T15928)';
 
 /** Longest failure message carried into a briefing or doctor line. */
 const MESSAGE_MAX = 160;
@@ -93,8 +101,8 @@ export interface MaintainHealth {
   lastAttempt: MaintainAttemptSummary | null;
   /** Newest named failure, from a row or the no-row record; null when none. */
   lastFailure: MaintainFailureSummary | null;
-  /** Command that runs a pass now. */
-  fix: string;
+  /** Command that repairs the store; null when there is nothing to run. */
+  fix: string | null;
 }
 
 /** Options of {@link readMaintainHealth}. */
@@ -217,7 +225,7 @@ export function readMaintainHealth(
         }
       : null,
     lastFailure,
-    fix: MAINTAIN_FIX_COMMAND,
+    fix: db === null ? MAINTAIN_STORE_FIX : null,
   };
 }
 
@@ -258,7 +266,7 @@ export function maintainHealthLine(health: MaintainHealth): string | null {
     );
   const code =
     health.state === 'no-store' ? 'NO_STORE' : health.state === 'failing' ? 'FAILING' : 'OVERDUE';
-  return `W_MAINTENANCE_${code}: ${parts.join('; ')}. Fix: \`${health.fix}\``;
+  return `W_MAINTENANCE_${code}: ${parts.join('; ')}. ${health.fix === null ? NO_ACTION : `Fix: \`${health.fix}\``}`;
 }
 
 /**

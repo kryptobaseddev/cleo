@@ -21,7 +21,7 @@
 
 import { type ChildProcess, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,7 +40,7 @@ vi.mock('../sleep-consolidation.js', () => ({
   }),
 }));
 
-type StandInOptions = { shouldStop?: () => string | null };
+type StandInOptions = { shouldStop?: () => string | null; callModels?: boolean };
 type StandInResult = { stoppedBefore?: { step: string; reason: string } };
 const lifecycle = vi.hoisted(() => ({
   standIn: null as
@@ -427,5 +427,135 @@ describe('cleo maintain core (T14749)', () => {
     expect(byPath.get(healthy.path)).toMatchObject({ status: 'succeeded' });
     expect(result.summary).toMatchObject({ total: 2, succeeded: 1, failed: 1 });
     expect(existsSync(join(missing.path, '.cleo', 'cleo.db'))).toBe(false);
+  });
+
+  it('MT-10: a pass started outside every project still visits the registered ones (T15926)', async () => {
+    const target = await makeProject('from-root');
+    const { nexusRegister } = await import('../../nexus/registry.js');
+    await nexusRegister(target.path);
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+    // launchd and systemd start the unit in `/`.
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue('/');
+    try {
+      const { runMaintain } = await import('../maintain.js');
+      const result = await runMaintain();
+      const visited = result.projects.find((p) => p.path.endsWith(target.path));
+      expect(visited?.status).toBe('succeeded');
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it('MT-11: a pass never lets the consolidation call a model (T15926)', async () => {
+    const target = await makeProject('no-model');
+    const seen: Array<boolean | undefined> = [];
+    lifecycle.standIn = async (_root, options) => {
+      seen.push(options.callModels);
+    };
+    const { runMaintain } = await import('../maintain.js');
+    await runMaintain({ targets: [target] });
+    expect(seen).toEqual([false]);
+  });
+
+  it('MT-13: a check-only pass reads every store and writes nothing (T15926)', async () => {
+    const good = await makeProject('check-good');
+    const damaged = await makeProject('check-damaged');
+    const missing = await makeProject('check-missing', { noStore: true });
+    const { closeAllDatabases, getDb } = await import('../../store/sqlite.js');
+    await getDb(good.path);
+    await closeAllDatabases();
+    await writeFile(join(damaged.path, '.cleo', 'cleo.db'), 'not a database '.repeat(500));
+    const listing = async () =>
+      Promise.all(
+        [good, damaged, missing].map(async ({ path }) =>
+          // SQLite's own sidecars aside: any read of a WAL store makes them.
+          (await readdir(join(path, '.cleo'))).filter((name) => !/-(wal|shm)$/.test(name)).sort(),
+        ),
+      );
+    const before = [await listing(), await readFile(join(good.path, '.cleo', 'cleo.db'))];
+
+    lifecycle.standIn = async () => {
+      throw new Error('a check-only pass must not consolidate');
+    };
+    const { runMaintain } = await import('../maintain.js');
+    const result = await runMaintain({
+      targets: [good, damaged, missing],
+      checkOnly: true,
+      budget: { maxProjects: 1, maxRssBytes: Number.MAX_SAFE_INTEGER },
+    });
+    const status = (path: string) => result.projects.find((p) => p.path === path)?.status;
+    expect([good, damaged, missing].map(({ path }) => status(path))).toEqual([
+      'checked',
+      'failed',
+      'failed',
+    ]);
+    expect(result.summary).toMatchObject({ total: 3, checked: 1, failed: 2 });
+    expect([await listing(), await readFile(join(good.path, '.cleo', 'cleo.db'))]).toEqual(before);
+  });
+
+  it('MT-14: missing projects and a removed worktree cost other projects nothing (T15926)', async () => {
+    const { getCleoWorktreesRoots } = await import('@cleocode/paths');
+    const removed = {
+      projectId: 'removed',
+      name: 'removed',
+      path: join(getCleoWorktreesRoots()[0] ?? '', 'mt14-no-project', 'T1'),
+    };
+    const gone = Array.from({ length: 3 }, (_, i) => ({
+      projectId: `gone-${i}`,
+      name: `gone-${i}`,
+      path: join(tmpdir(), `cleo-mt14-gone-${i}`),
+    }));
+    const live = [await makeProject('live-a'), await makeProject('live-b')];
+    lifecycle.standIn = async () => undefined;
+    const { runMaintain } = await import('../maintain.js');
+    const result = await runMaintain({
+      targets: [removed, ...gone, ...live],
+      // The test process itself can outgrow the default memory budget.
+      budget: { maxProjects: 1, maxRssBytes: Number.MAX_SAFE_INTEGER },
+    });
+    const status = (path: string) => result.projects.find((p) => p.path === path);
+    expect(status(removed.path)).toMatchObject({
+      status: 'failed',
+      message: expect.stringContaining('E_WT_STORE_ROOT_GONE'),
+    });
+    // The missing ones used no place in the batch of one; the second live one waits.
+    expect(status(live[0]?.path ?? '')?.status).toBe('succeeded');
+    expect(result.stoppedBy).toBe('batch-budget');
+    expect(result.remaining).toEqual([live[1]?.path]);
+  });
+
+  it('MT-12: a store that opening would migrate is skipped untouched (T15926)', async () => {
+    const target = await makeProject('behind');
+    const { maintainProject, MAINTAIN_SKIP_MIGRATION } = await import('../maintain.js');
+    const { closeAllDatabases, getDb } = await import('../../store/sqlite.js');
+    const { getBrainDb } = await import('../../store/memory-sqlite.js');
+    await getDb(target.path);
+    await getBrainDb(target.path);
+    await closeAllDatabases();
+    // A current store is maintained.
+    expect((await maintainProject(target)).status).toBe('succeeded');
+    await closeAllDatabases();
+
+    // Forget the newest brain migration, as in a store an older CLI last opened.
+    const { readMigrationFilesCached } = await import('../../store/migration-files.js');
+    const { resolveBrainMigrationsFolder } = await import('../../store/memory-sqlite.js');
+    const newest = readMigrationFilesCached(resolveBrainMigrationsFolder()).at(-1);
+    const dbPath = join(target.path, '.cleo', 'cleo.db');
+    const { DatabaseSync } = createRequire(import.meta.url)(
+      'node:sqlite',
+    ) as typeof import('node:sqlite');
+    const db = new DatabaseSync(dbPath);
+    expect(
+      db.prepare('DELETE FROM __drizzle_migrations WHERE hash = ?').run(newest?.hash ?? '').changes,
+    ).toBe(1);
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    db.close();
+    const before = await readFile(dbPath);
+    expect(await maintainProject(target)).toMatchObject({
+      status: 'skipped',
+      code: MAINTAIN_SKIP_MIGRATION,
+    });
+    expect((await readFile(dbPath)).equals(before)).toBe(true);
   });
 });
