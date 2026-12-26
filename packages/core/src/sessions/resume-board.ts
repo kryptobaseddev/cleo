@@ -908,7 +908,8 @@ export interface ResumeLeadBoard
   mcp?: string;
   next?: LeadSnapshot['next'];
   withheldRead?: string;
-  prCheck: LeadSnapshot['prCheck'] & Pick<ResumeLeadView['prs'], 'ci' | 'savedPrQueue'>;
+  prCheck: LeadSnapshot['prCheck'] &
+    Pick<ResumeLeadView['prs'], 'ci' | 'savedPrQueue' | 'headChanges'>;
   openPrHeads?: Awaited<ReturnType<typeof import('./resume-lead.js').remainingLeadHeads>>;
   recentSessionHolds?: SessionHoldPage['holds'] | string;
   sessionHoldsIncomplete?: string;
@@ -938,7 +939,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait, cloud } = await readLeadWithWait(
+  const { board, live, saved, wait, cloud, headChanges } = await readLeadWithWait(
     projectRoot,
     mbx,
     prs,
@@ -954,20 +955,24 @@ export async function readResumeLead(
   const limit = pageLimit - 144;
   const explain = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     if (page.handoff.success || !live || page.prCheck.state !== 'live') return page;
+    const { handoff } = page;
+    const detailed = headChanges && { ...page, prCheck: { ...page.prCheck, headChanges } };
+    const visible =
+      detailed && Buffer.byteLength(JSON.stringify(detailed)) <= limit ? detailed : page;
     const first = page.roots[0];
     const note = first?.history?.historicalCheckpoint ?? first?.note;
-    if (!note || first?.id !== page.continuation) return page;
+    if (!note || first?.id !== page.continuation) return visible;
     const { parseLeadCheckpointNote, leadPrMismatch } = await import('./resume-lead.js');
     const action = parseLeadCheckpointNote(note)?.leadHandoff;
-    if (!action || action.sourceTaskIds[0] !== page.continuation) return page;
+    if (!action || action.sourceTaskIds[0] !== page.continuation) return visible;
     const hint = leadPrMismatch(action, live.nodes);
-    if (!hint) return page;
-    const { error } = page.handoff;
+    if (!hint) return visible;
+    const { error } = handoff;
     const expanded = {
-      ...page,
-      handoff: { ...page.handoff, error: { ...error, message: error.message + ' ' + hint } },
+      ...visible,
+      handoff: { ...handoff, error: { ...error, message: error.message + ' ' + hint } },
     };
-    return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
+    return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : visible;
   };
   const withChecks = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     let result = await explain(page);
@@ -1125,7 +1130,32 @@ async function readLeadWithWait(
       'lead.' +
       hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
   }
-  return { ...read, board: { ...board, recheckCursor }, saved, wait, observedWait: current };
+  const changes = read.check?.prChanges;
+  const headChanges =
+    !board.handoff.success &&
+    board.continuation &&
+    read.live &&
+    changes?.headMoved &&
+    !changes.closed &&
+    !changes.merged
+      ? await (await import('./resume-lead.js'))
+          .leadHeadChanges(
+            projectRoot,
+            board.continuation,
+            openLeadSources(read.anchors, read.pages),
+            read.live,
+          )
+          .catch(() => undefined)
+      : undefined;
+  return {
+    ...read,
+    // A refreshed link can hide a moved head from the handoff check. The old reviews cannot authorize a cache hit.
+    board: { ...board, recheckCursor: headChanges ? null : recheckCursor },
+    saved,
+    wait,
+    observedWait: current,
+    headChanges,
+  };
 }
 
 const workerLookup = {
@@ -2274,7 +2304,11 @@ async function projectLeadSnapshot(
       // @sync-invariant none:local-only A conflicting read leaves the saved evidence intact.
       result.handoff = engineError(
         'E_VALIDATION',
-        task ? 'PR queue no longer empty.' : 'PR head not open.',
+        task
+          ? 'PR queue no longer empty.'
+          : result.actionPrStatus === 'verified-open'
+            ? 'PR head moved.'
+            : 'PR head not open.',
         {
           fix: 'Refresh PR and lead notes.',
         },
@@ -2885,6 +2919,10 @@ async function leadResumeView(
         ? expanded
         : undefined;
     };
+    if (!handoff.success && read.headChanges && !superseded) {
+      const { budget: _, ...body } = view;
+      view = fit({ ...body, prs: { ...body.prs, headChanges: read.headChanges } }) ?? view;
+    }
     if (!handoff.success && view.statusReason && !view.clipped) {
       const hint = leadPrMismatch(saved, live.nodes);
       if (hint) {

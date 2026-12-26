@@ -3172,6 +3172,122 @@ describe('project anchors beyond recent sessions', () => {
           });
         const live = () => readResumeLead(root, false, true);
 
+        it('T15863 limits a receipt-only save to its primary and rejects an altered source', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
+          try {
+            await link();
+            note('T9002', 'Review the queue.');
+            await save();
+            const next = '52307e53'.padEnd(40, 'e');
+            gh.mockResolvedValue(listing().replace(head, next));
+            const board = await live();
+            expect(board.prCheck.headChanges).toMatchObject({
+              scope: 'primary-only',
+              rows: [{ number: 430, oldSha: head, newSha: next }],
+            });
+            expect(board.prCheck.savedQueue).toBe('unknown');
+            expect(board.handoff.success).toBe(false);
+            expect(gh).toHaveBeenCalledTimes(2);
+            note('T9002', 'STOP. The instructions changed.');
+            const changed = await live();
+            expect(changed.prCheck.headChanges).toBeUndefined();
+            expect(JSON.stringify(changed)).toContain('STOP');
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15863 recovers the rest of a queue across open head changes without carrying authority', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          await link();
+          declare('');
+          await save();
+          await (await getTaskAccessor(root)).appendLog({
+            action: 'review.verdict',
+            taskId: 'T9002',
+            actor: 'fixture-reviewer',
+            timestamp: AT,
+            details: {
+              id: 'old',
+              taskId: 'T9002',
+              ac: 'AC1',
+              prNumber: 430,
+              headSha: head,
+              verdict: 'met',
+              createdAt: AT,
+            },
+          });
+          const next = 'd'.repeat(40);
+          const payload = JSON.parse(listing());
+          const repo = payload.data.repository;
+          repo.pullRequests.nodes[1].headRefOid = next;
+          gh.mockResolvedValue(JSON.stringify(payload));
+          const primary = {
+            number: 430,
+            oldSha: head,
+            newSha: next,
+            historical: { verdicts: [{ ac: 'AC1', verdict: 'met' }] },
+          };
+          const changes = {
+            state: 'head-moved',
+            scope: 'queue',
+            fix: 'cleo review refresh --task T9002',
+            rows: [primary],
+          };
+          const before = await live();
+          expect(before.prCheck.headChanges).toEqual(changes);
+          expect(before.openPrHeads).toContainEqual({ number: 431, headRefOid: other });
+          await link('T9002', next);
+          expect((await live()).prCheck.headChanges).toEqual(changes);
+          const newer = 'e'.repeat(40);
+          repo.pullRequests.nodes[0].headRefOid = newer;
+          gh.mockResolvedValue(JSON.stringify(payload));
+          const both = {
+            ...changes,
+            rows: [
+              {
+                number: 431,
+                oldSha: other,
+                newSha: newer,
+                historical: { disposition, verdicts: [] },
+              },
+              primary,
+            ],
+          };
+          const board = await live();
+          expect(board.prCheck.headChanges).toEqual(both);
+          expect(board).toMatchObject({
+            handoff: { success: false },
+            leadTransfer: { authorized: false },
+            recheckCursor: null,
+          });
+          expect(board.roots.map((row) => row.id)).toEqual(before.roots.map((row) => row.id));
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+          expect(view?.prs.headChanges).toEqual(both);
+          expect(view).toMatchObject({
+            status: 'unconfirmed',
+            transferAuthorized: false,
+            cursor: null,
+            blockers: saved.blockers,
+          });
+          for (const page of [board, view])
+            expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+          repo.pullRequests.nodes.pop();
+          repo.pullRequests.totalCount = 1;
+          for (const state of ['MERGED', 'CLOSED']) {
+            repo.p430.state = state;
+            gh.mockResolvedValue(JSON.stringify(payload));
+            expect((await live()).prCheck.headChanges).toBeUndefined();
+            expect(
+              (await computeLeadContinuity(root, { mbx: false, prs: true }))?.prs.headChanges,
+            ).toBeUndefined();
+          }
+          gh.mockRestore();
+        });
+
         it('T15814 refuses a moved secondary head before saving the declared queue', async () => {
           const train = await import('../../tasks/merge-train.js');
           const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing('d'.repeat(40)));
