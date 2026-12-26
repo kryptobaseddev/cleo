@@ -9,7 +9,9 @@ use crate::ordered_json::{
     OrderedJson, extract_by_json_pointer, is_json_pointer, serialize_pointer_value,
 };
 use crate::session::{
-    AncestorKind, ResolvedSession, detect_live_ancestor_anchor, resolve_session_readonly_with_hooks,
+    AncestorKind, ProviderHarnessProbe, ResolvedSession, detect_live_ancestor_anchor,
+    detect_live_provider_harness, is_binding_process_live,
+    resolve_session_readonly_with_process_hooks,
 };
 use crate::{ProjectStore, StoreError, utc_rfc3339_millis};
 use rusqlite::{Connection, OptionalExtension};
@@ -267,7 +269,15 @@ where
     FEnv: Fn(&str) -> Option<String>,
     FAfterRead: FnOnce(),
 {
-    execute_show_with_all_hooks(store, req, get_env, detect_live_ancestor_anchor, after_read)
+    execute_show_with_process_hooks(
+        store,
+        req,
+        get_env,
+        detect_live_ancestor_anchor,
+        detect_live_provider_harness,
+        is_binding_process_live,
+        after_read,
+    )
 }
 
 /// Same as [`execute_show_with_hooks`], also injecting the ancestor-anchor
@@ -286,6 +296,44 @@ pub fn execute_show_with_all_hooks<FEnv, FAncestor, FAfterRead>(
 where
     FEnv: Fn(&str) -> Option<String>,
     FAncestor: Fn() -> AncestorKind,
+    FAfterRead: FnOnce(),
+{
+    let probe_harness = |_prov_source: &str| match detect_ancestor() {
+        AncestorKind::None | AncestorKind::Shell => ProviderHarnessProbe::NoHarness,
+        AncestorKind::Harness | AncestorKind::Unverifiable => ProviderHarnessProbe::Fallback,
+    };
+    execute_show_with_process_hooks(
+        store,
+        req,
+        get_env,
+        &detect_ancestor,
+        probe_harness,
+        is_binding_process_live,
+        after_read,
+    )
+}
+
+/// Same as [`execute_show_with_all_hooks`], also injecting the provider
+/// harness-ancestor classifier and process-binding liveness probe (T15427).
+///
+/// # Errors
+///
+/// Same as [`execute_show`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_show_with_process_hooks<FEnv, FAncestor, FHarness, FIsLive, FAfterRead>(
+    store: &ProjectStore,
+    req: &ShowRequest<'_>,
+    get_env: FEnv,
+    detect_ancestor: FAncestor,
+    probe_provider_harness: FHarness,
+    is_process_key_live: FIsLive,
+    after_read: FAfterRead,
+) -> Result<ShowResponse, StoreError>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FAncestor: Fn() -> AncestorKind,
+    FHarness: Fn(&str) -> ProviderHarnessProbe,
+    FIsLive: Fn(&str) -> bool,
     FAfterRead: FnOnce(),
 {
     if get_env("CLEO_FORMAT").as_deref() == Some("human") {
@@ -312,13 +360,15 @@ where
     // reflects a single consistent SQLite snapshot.
     let tx = ReadTxGuard::begin(conn)?;
 
-    let session = resolve_session_readonly_with_hooks(
+    let session = resolve_session_readonly_with_process_hooks(
         conn,
         now,
         &now_iso,
         req.caller_worktree_root,
         &get_env,
         &detect_ancestor,
+        &probe_provider_harness,
+        &is_process_key_live,
     )?;
 
     let Some(row) = load_task_row(conn, &task_id)? else {

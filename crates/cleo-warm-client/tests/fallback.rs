@@ -991,3 +991,181 @@ fn xdg_runtime_dir_uses_per_socket_token_file() {
     let _ = std::fs::remove_dir_all(&short_xdg);
     let _ = std::fs::remove_dir_all(&xdg);
 }
+
+#[test]
+fn native_show_resolves_live_harness_binding_and_falls_back_on_dead_or_unset_home() {
+    let f = Fixture::new();
+    let project = f.root.join("harness-proj");
+    seed_valid_native_project(&project);
+
+    let wt_live = f.root.join("harness-wt-live");
+    let wt_dead = f.root.join("harness-wt-dead");
+    std::fs::create_dir_all(&wt_live).unwrap();
+    std::fs::create_dir_all(&wt_dead).unwrap();
+    std::fs::create_dir_all(project.join(".git/worktrees/hwt-live")).unwrap();
+    std::fs::create_dir_all(project.join(".git/worktrees/hwt-dead")).unwrap();
+    std::fs::write(
+        wt_live.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            project.join(".git/worktrees/hwt-live").display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        wt_dead.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            project.join(".git/worktrees/hwt-dead").display()
+        ),
+    )
+    .unwrap();
+    let wt_live_real = std::fs::canonicalize(&wt_live).unwrap();
+    let wt_dead_real = std::fs::canonicalize(&wt_dead).unwrap();
+
+    let self_pid = std::process::id();
+    let self_lstart =
+        cleo_store::session::read_ps_lstart(self_pid).expect("ps lstart must resolve for test pid");
+
+    // Detect if the test runner itself runs inside a known harness (e.g. claude,
+    // codex, agy) so we test the matching live OwnHarness path (direct child)
+    // or matching NoHarness path (indirect ancestor through cargo/shell, or CI
+    // runner with no harness ancestor) without tripping chooseProvider's
+    // cross-harness mismatch guard.
+    let provider_vars = [
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "GEMINI_SESSION_ID",
+        "CURSOR_CONVERSATION_ID",
+        "KIMI_CODE_SESSION_ID",
+        "OPENCODE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ];
+    let (prov_var, live_harness_key) = provider_vars
+        .into_iter()
+        .find_map(
+            |var| match cleo_store::session::detect_live_provider_harness(var) {
+                cleo_store::session::ProviderHarnessProbe::OwnHarness {
+                    program,
+                    pid,
+                    started_at: Some(ts),
+                    ..
+                } => Some((
+                    var,
+                    format!("harness:{program}:{pid}@{ts}|env:{var}=live-c1"),
+                )),
+                _ => None,
+            },
+        )
+        .or_else(|| {
+            provider_vars.into_iter().find_map(|var| {
+                matches!(
+                    cleo_store::session::detect_live_provider_harness(var),
+                    cleo_store::session::ProviderHarnessProbe::NoHarness
+                )
+                .then(|| {
+                    (
+                        var,
+                        format!("harness:claude:{self_pid}@{self_lstart}|env:{var}=live-c1"),
+                    )
+                })
+            })
+        })
+        .unwrap_or_else(|| {
+            (
+                "CLAUDE_CODE_SESSION_ID",
+                format!(
+                    "harness:claude:{self_pid}@{self_lstart}|env:CLAUDE_CODE_SESSION_ID=live-c1"
+                ),
+            )
+        });
+
+    {
+        let conn = rusqlite::Connection::open(project.join(".cleo/cleo.db")).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO main.tasks_sessions (id, status, grade_mode) VALUES
+                ('ses_live_h', 'active', 0),
+                ('ses_dead_h', 'active', 0),
+                ('ses_recycled_h', 'active', 0),
+                ('ses_wt_live_h', 'active', 0),
+                ('ses_wt_dead_h', 'active', 0);
+             INSERT INTO main.session_terminal_bindings
+                (binding_key, key_source, key_kind, session_id, bound_by_provider) VALUES
+                ('env:{prov_var}=live-c1', '{prov_var}', 'provider', 'ses_live_h', 1),
+                ('{live_harness_key}', 'process', 'harness', 'ses_live_h', 1),
+                ('env:{prov_var}=dead-c1', '{prov_var}', 'provider', 'ses_dead_h', 1),
+                ('harness:claude:999999@Mon Dec 21 00:00:00 2026|env:{prov_var}=dead-c1', 'process', 'harness', 'ses_dead_h', 1),
+                ('env:{prov_var}=recycled-c1', '{prov_var}', 'provider', 'ses_recycled_h', 1),
+                ('harness:claude:{self_pid}@Mon Dec 21 00:00:00 2026|env:{prov_var}=recycled-c1', 'process', 'harness', 'ses_recycled_h', 1),
+                ('worktree:{}', 'cwd', 'worktree', 'ses_wt_live_h', 1),
+                ('harness:claude:{self_pid}@{self_lstart}|env:CLAUDE_CODE_SESSION_ID=wt-live', 'process', 'harness', 'ses_wt_live_h', 1),
+                ('worktree:{}', 'cwd', 'worktree', 'ses_wt_dead_h', 1),
+                ('harness:claude:999999@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=wt-dead', 'process', 'harness', 'ses_wt_dead_h', 1);",
+            wt_live_real.display(),
+            wt_dead_real.display(),
+        ))
+        .unwrap();
+    }
+
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_clean = |cwd: &Path, extra_env: &[(&str, &str)], unset_home: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cleo-warm"));
+        cmd.args(["show", "T1"])
+            .current_dir(cwd)
+            .env_clear()
+            .env("CLEO_HOME", f.root.join("home"))
+            .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+            .env("CLEO_WARM", "0")
+            .env("CLEO_NATIVE", "1")
+            .env("PATH", &path);
+        if !unset_home {
+            cmd.env("HOME", f.root.join("home"));
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. Live provider harness: process binding answers natively with sessionId=ses_live_h.
+    let live_out = run_clean(&project, &[(prov_var, "live-c1")], false);
+    assert_eq!(
+        live_out.status.code(),
+        Some(0),
+        "live harness binding must answer natively (prov={prov_var} stderr={})",
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live_json: serde_json::Value = serde_json::from_slice(&live_out.stdout).unwrap();
+    assert_eq!(live_json["meta"]["sessionId"], "ses_live_h");
+
+    // 2. Live worktree harness: process binding answers natively with sessionId=ses_wt_live_h.
+    let wt_live_out = run_clean(&wt_live, &[], false);
+    assert_eq!(
+        wt_live_out.status.code(),
+        Some(0),
+        "live worktree harness binding must answer natively (stderr={})",
+        String::from_utf8_lossy(&wt_live_out.stderr)
+    );
+    let wt_live_json: serde_json::Value = serde_json::from_slice(&wt_live_out.stdout).unwrap();
+    assert_eq!(wt_live_json["meta"]["sessionId"], "ses_wt_live_h");
+
+    // 3. Dead provider & worktree harness: process bindings (proven gone) fall back to Node (exit 7).
+    let dead_out = run_clean(&project, &[(prov_var, "dead-c1")], false);
+    assert_eq!(dead_out.status.code(), Some(7));
+    let wt_dead_out = run_clean(&wt_dead, &[], false);
+    assert_eq!(wt_dead_out.status.code(), Some(7));
+
+    // 4. Recycled PID (live PID, wrong lstart) falls back to Node (exit 7).
+    let recycled_out = run_clean(&project, &[(prov_var, "recycled-c1")], false);
+    assert_eq!(recycled_out.status.code(), Some(7));
+
+    // 5. Unset HOME and empty HOME="" fall back to Node (exit 7, T15427 AC3).
+    let unset_home_out = run_clean(&project, &[], true);
+    assert_eq!(unset_home_out.status.code(), Some(7));
+    let empty_home_out = run_clean(&project, &[("HOME", "")], false);
+    assert_eq!(empty_home_out.status.code(), Some(7));
+}

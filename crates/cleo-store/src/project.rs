@@ -335,12 +335,17 @@ fn ancestors_above_worktree_safe(
 /// environment and working directory.
 ///
 /// Returns `None` whenever native resolution cannot be proven identical to
-/// Node's `getProjectRoot` + `resolveCleoDir` + `assertStorePathIsNotWorktreeResident`.
+/// Node's `getProjectRoot` + `resolveCleoDir` + `assertStorePathIsNotWorktreeResident`,
+/// including when `HOME` is unset or empty (Node's `os.homedir()` falls back to
+/// `passwd` on POSIX / `USERPROFILE` on Windows, affecting both the home-dir
+/// walk boundary and `~` shortening in `meta.projectRoot`, T15427 AC3).
 #[must_use]
 pub fn resolve_project_paths() -> Option<ProjectPaths> {
     let cwd = std::env::current_dir().ok()?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    resolve_project_paths_with_env(&cwd, home.as_deref(), &|k| std::env::var(k).ok())
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    resolve_project_paths_with_env(&cwd, Some(&home), &|k| std::env::var(k).ok())
 }
 
 /// Same as [`resolve_project_paths`], with injectable `cwd`, `home`, and
@@ -354,6 +359,10 @@ pub fn resolve_project_paths_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    // Unset/empty home falls back to Node so native never diverges from
+    // `os.homedir()` passwd lookup (T15427 AC3).
+    let home = home.filter(|h| !h.as_os_str().is_empty())?;
+    let home = Some(home);
     // Disallowed overrides always fall back to Node (AC1 / AC4):
     // - `CLEO_DIR` pins the store directly and diverges across resolvers.
     // - `CLEO_ROOT` / `CLEO_PROJECT_ROOT` bypass getProjectRoot walk while

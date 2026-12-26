@@ -10,8 +10,11 @@ use cleo_store::project::{
     validate_project_root,
 };
 use cleo_store::session::{
-    AncestorKind, ProcessRow, classify_ancestor_anchor, is_command_string_shell, program_name,
-    resolve_env_terminal_keys,
+    AncestorKind, BindingProcess, ProcessEntry, ProcessRow, ProviderHarnessProbe,
+    classify_ancestor_anchor, classify_provider_harness, format_utc_lstart,
+    is_binding_process_live_with_probe, is_command_string_shell, parse_binding_process,
+    parse_utc_lstart, program_name, provider_var_of, resolve_env_terminal_keys,
+    resolve_session_readonly_with_process_hooks,
 };
 use cleo_store::show::{
     ShowRequest, execute_show_with_all_hooks, execute_show_with_env, execute_show_with_hooks,
@@ -20,6 +23,7 @@ use cleo_store::show::{
 use cleo_store::{ProjectStore, StoreError, restore_marker_path, schema_versions, wal_path_for};
 use rusqlite::Connection;
 use std::path::Path;
+use std::time::SystemTime;
 
 fn seed_migrated_project_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     let conn = Connection::open(path)?;
@@ -1227,5 +1231,281 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
     );
     assert_eq!(normalize_task_id("t042").ok().as_deref(), Some("T042"));
     assert!(normalize_task_id("T1000000").is_err());
+    Ok(())
+}
+
+#[test]
+fn harness_process_bindings_lstart_and_unset_home_match_node_rules()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. `parse_binding_process` mirrors `bindingProcess` in terminal-identity.ts.
+    assert_eq!(
+        parse_binding_process(
+            "harness:claude:4242@Fri Dec 25 21:21:47 2026|env:CLAUDE_CODE_SESSION_ID=c1"
+        ),
+        Some(BindingProcess {
+            pid: 4242,
+            started_at: "Fri Dec 25 21:21:47 2026",
+            under: Some("env:CLAUDE_CODE_SESSION_ID=c1"),
+        })
+    );
+    assert_eq!(
+        parse_binding_process(
+            "harness:codex:77@Sat Dec 5 04:01:02 2026#agent=w1|env:CODEX_THREAD_ID=x1"
+        ),
+        Some(BindingProcess {
+            pid: 77,
+            started_at: "Sat Dec 5 04:01:02 2026",
+            under: Some("env:CODEX_THREAD_ID=x1"),
+        })
+    );
+    assert_eq!(
+        parse_binding_process("proc:999@Mon Dec 21 00:00:00 2026"),
+        Some(BindingProcess {
+            pid: 999,
+            started_at: "Mon Dec 21 00:00:00 2026",
+            under: None,
+        })
+    );
+    assert_eq!(parse_binding_process("env:CLAUDE_CODE_SESSION_ID=c1"), None);
+    assert_eq!(parse_binding_process("harness::123@t"), None);
+    assert_eq!(parse_binding_process("harness:claude:123@t|"), None);
+
+    // 2. UTC lstart formatting/parsing round-trip (single-digit and two-digit days).
+    for (epoch, expected) in [
+        (1_766_697_707_i64, "Thu Dec 25 21:21:47 2025"),
+        (1_796_443_262_i64, "Sat Dec 5 04:01:02 2026"),
+        (1_798_233_707_i64, "Fri Dec 25 21:21:47 2026"),
+    ] {
+        assert_eq!(format_utc_lstart(epoch).as_deref(), Some(expected));
+        assert_eq!(parse_utc_lstart(expected), Some(epoch));
+    }
+
+    assert_eq!(provider_var_of("claude"), Some("CLAUDE_CODE_SESSION_ID"));
+    assert_eq!(provider_var_of("codex"), Some("CODEX_THREAD_ID"));
+    assert_eq!(provider_var_of("kimi-code"), Some("KIMI_CODE_SESSION_ID"));
+    assert_eq!(provider_var_of("aider"), None);
+
+    // 3. `classify_provider_harness` mirrors chooseProvider + resolveAncestor.
+    let claude_entry = |pid: u32| -> Option<ProcessEntry> {
+        match pid {
+            30 => Some(ProcessEntry {
+                ppid: 20,
+                command: "bash".to_owned(),
+                args: Some("/bin/bash -c cleo show T1".to_owned()),
+                started_at: Some("Fri Dec 25 21:00:00 2026".to_owned()),
+                start_epoch_secs: Some(1_798_232_400),
+            }),
+            20 => Some(ProcessEntry {
+                ppid: 1,
+                command: "claude".to_owned(),
+                args: Some("claude --resume s1".to_owned()),
+                started_at: Some("Fri Dec 25 20:00:00 2026".to_owned()),
+                start_epoch_secs: Some(1_798_228_800),
+            }),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        classify_provider_harness(30, &[], "CLAUDE_CODE_SESSION_ID", &claude_entry),
+        ProviderHarnessProbe::OwnHarness {
+            program: "claude".to_owned(),
+            pid: 20,
+            started_at: Some("Fri Dec 25 20:00:00 2026".to_owned()),
+            start_epoch_secs: Some(1_798_228_800),
+        }
+    );
+    // Inherited provider (e.g. CODEX_THREAD_ID while nearest harness is claude) -> Fallback.
+    assert_eq!(
+        classify_provider_harness(30, &[], "CODEX_THREAD_ID", &claude_entry),
+        ProviderHarnessProbe::Fallback
+    );
+    // No harness ancestor (node test runner) -> NoHarness.
+    assert_eq!(
+        classify_provider_harness(30, &[], "CLAUDE_CODE_SESSION_ID", &|pid| match pid {
+            30 => Some(ProcessEntry {
+                ppid: 1,
+                command: "node".to_owned(),
+                args: Some("node scripts/bench/scorecard.mjs".to_owned()),
+                started_at: None,
+                start_epoch_secs: None,
+            }),
+            _ => None,
+        }),
+        ProviderHarnessProbe::NoHarness
+    );
+
+    // 4. `resolve_session_readonly_with_process_hooks`: live, dead, recycled, ended,
+    //    liveness-unknown, own-harness-match, own-harness-write-fallback, and worktree.
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("cleo.db");
+    let conn = seed_migrated_project_db(&db_path)?;
+    let now = SystemTime::now();
+    let now_iso = "2026-12-25T21:25:00.000Z";
+
+    conn.execute_batch(
+        "INSERT INTO main.tasks_sessions (id, status, grade_mode) VALUES
+            ('ses_live_claude', 'active', 0),
+            ('ses_dead_claude', 'active', 0),
+            ('ses_ended_claude', 'ended', 0),
+            ('ses_human_keep', 'active', 0),
+            ('ses_wt_live', 'active', 0),
+            ('ses_wt_dead', 'active', 0);
+         INSERT INTO main.session_terminal_bindings
+            (binding_key, key_source, key_kind, session_id, bound_by_provider) VALUES
+            ('env:CLAUDE_CODE_SESSION_ID=c_live', 'CLAUDE_CODE_SESSION_ID', 'provider', 'ses_live_claude', 1),
+            ('harness:claude:20@Fri Dec 25 20:00:00 2026|env:CLAUDE_CODE_SESSION_ID=c_live', 'process', 'harness', 'ses_live_claude', 1),
+            ('env:CLAUDE_CODE_SESSION_ID=c_dead', 'CLAUDE_CODE_SESSION_ID', 'provider', 'ses_dead_claude', 1),
+            ('harness:claude:99@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=c_dead', 'process', 'harness', 'ses_dead_claude', 1),
+            ('env:CLAUDE_CODE_SESSION_ID=c_ended', 'CLAUDE_CODE_SESSION_ID', 'provider', 'ses_ended_claude', 1),
+            ('harness:claude:20@Fri Dec 25 20:00:00 2026|env:CLAUDE_CODE_SESSION_ID=c_ended', 'process', 'harness', 'ses_ended_claude', 1),
+            ('env:CLAUDE_CODE_SESSION_ID=c_keep', 'CLAUDE_CODE_SESSION_ID', 'provider', 'ses_human_keep', 1),
+            ('harness:claude:99@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=c_keep', 'process', 'harness', 'ses_human_keep', 1),
+            ('env:ITERM_SESSION_ID=human-tab', 'ITERM_SESSION_ID', 'terminal', 'ses_human_keep', 0),
+            ('worktree:/wt/live', 'cwd', 'worktree', 'ses_wt_live', 1),
+            ('harness:claude:20@Fri Dec 25 20:00:00 2026|env:CLAUDE_CODE_SESSION_ID=wt1', 'process', 'harness', 'ses_wt_live', 1),
+            ('worktree:/wt/dead', 'cwd', 'worktree', 'ses_wt_dead', 1),
+            ('harness:claude:99@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=wt2', 'process', 'harness', 'ses_wt_dead', 1);",
+    )?;
+
+    let live_probe = |key: &str| {
+        is_binding_process_live_with_probe(key, &|pid, ts| {
+            pid == 20 && ts == "Fri Dec 25 20:00:00 2026"
+        })
+    };
+
+    // 4a. Live harness row with NoHarness caller -> resolves natively.
+    let res = resolve_session_readonly_with_process_hooks(
+        &conn,
+        now,
+        now_iso,
+        None,
+        &|k| (k == "CLAUDE_CODE_SESSION_ID").then(|| "c_live".to_owned()),
+        &|| AncestorKind::None,
+        &|_| ProviderHarnessProbe::NoHarness,
+        &live_probe,
+    )?;
+    assert_eq!(res.bound_session_id.as_deref(), Some("ses_live_claude"));
+
+    // 4b. Live harness row matching OwnHarness ancestor -> resolves natively (no recordHarness write).
+    let own_match = resolve_session_readonly_with_process_hooks(
+        &conn,
+        now,
+        now_iso,
+        None,
+        &|k| (k == "CLAUDE_CODE_SESSION_ID").then(|| "c_live".to_owned()),
+        &|| AncestorKind::Harness,
+        &|_| ProviderHarnessProbe::OwnHarness {
+            program: "claude".to_owned(),
+            pid: 20,
+            started_at: Some("Fri Dec 25 20:00:00 2026".to_owned()),
+            start_epoch_secs: Some(1_798_228_800),
+        },
+        &live_probe,
+    )?;
+    assert_eq!(
+        own_match.bound_session_id.as_deref(),
+        Some("ses_live_claude")
+    );
+
+    // 4c. OwnHarness ancestor NOT yet recorded in DB (`claude --resume`) -> falls back for write.
+    let own_new = resolve_session_readonly_with_process_hooks(
+        &conn,
+        now,
+        now_iso,
+        None,
+        &|k| (k == "CLAUDE_CODE_SESSION_ID").then(|| "c_live".to_owned()),
+        &|| AncestorKind::Harness,
+        &|_| ProviderHarnessProbe::OwnHarness {
+            program: "claude".to_owned(),
+            pid: 555,
+            started_at: Some("Fri Dec 25 21:10:00 2026".to_owned()),
+            start_epoch_secs: Some(1_798_233_000),
+        },
+        &live_probe,
+    );
+    assert!(matches!(
+        own_new,
+        Err(StoreError::Unsupported("harness-record-write"))
+    ));
+
+    // 4d. Dead harness row (proven gone) -> falls back for crash-resume / mismatch.
+    let dead = resolve_session_readonly_with_process_hooks(
+        &conn,
+        now,
+        now_iso,
+        None,
+        &|k| (k == "CLAUDE_CODE_SESSION_ID").then(|| "c_dead".to_owned()),
+        &|| AncestorKind::None,
+        &|_| ProviderHarnessProbe::NoHarness,
+        &live_probe,
+    );
+    assert!(matches!(
+        dead,
+        Err(StoreError::Unsupported("provider-crash-resume-check"))
+    ));
+
+    // 4e. Ended session with live harness row -> unbound (`None`) natively.
+    let ended = resolve_session_readonly_with_process_hooks(
+        &conn,
+        now,
+        now_iso,
+        None,
+        &|k| (k == "CLAUDE_CODE_SESSION_ID").then(|| "c_ended".to_owned()),
+        &|| AncestorKind::None,
+        &|_| ProviderHarnessProbe::NoHarness,
+        &live_probe,
+    )?;
+    assert_eq!(ended.bound_session_id, None);
+
+    // 4f. Dead harness row + unjudged human tab (`bound_by_provider=0`) -> liveness-unknown -> resolves natively.
+    let kept = resolve_session_readonly_with_process_hooks(
+        &conn,
+        now,
+        now_iso,
+        None,
+        &|k| (k == "CLAUDE_CODE_SESSION_ID").then(|| "c_keep".to_owned()),
+        &|| AncestorKind::None,
+        &|_| ProviderHarnessProbe::NoHarness,
+        &live_probe,
+    )?;
+    assert_eq!(kept.bound_session_id.as_deref(), Some("ses_human_keep"));
+
+    // 4g. Linked worktree with live harness row -> resolves natively; dead harness row -> falls back.
+    let wt_live = resolve_session_readonly_with_process_hooks(
+        &conn,
+        now,
+        now_iso,
+        Some(Path::new("/wt/live")),
+        &|_| None,
+        &|| AncestorKind::None,
+        &|_| ProviderHarnessProbe::NoHarness,
+        &live_probe,
+    )?;
+    assert_eq!(wt_live.bound_session_id.as_deref(), Some("ses_wt_live"));
+
+    let wt_dead = resolve_session_readonly_with_process_hooks(
+        &conn,
+        now,
+        now_iso,
+        Some(Path::new("/wt/dead")),
+        &|_| None,
+        &|| AncestorKind::None,
+        &|_| ProviderHarnessProbe::NoHarness,
+        &live_probe,
+    );
+    assert!(matches!(
+        wt_dead,
+        Err(StoreError::Unsupported("worktree-session-proven-gone"))
+    ));
+
+    // 5. AC3: unset or empty HOME falls back to Node.
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(proj.join(".cleo"))?;
+    std::fs::create_dir_all(proj.join(".git"))?;
+    std::fs::write(proj.join(".cleo/project-info.json"), r#"{"projectId":"p"}"#)?;
+    std::fs::write(proj.join(".cleo/cleo.db"), b"stub")?;
+    assert!(resolve_project_paths_with_env(&proj, None, &|_| None).is_none());
+    assert!(resolve_project_paths_with_env(&proj, Some(Path::new("")), &|_| None).is_none());
+
     Ok(())
 }
