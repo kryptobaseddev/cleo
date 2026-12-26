@@ -97,8 +97,8 @@ function getPackageVersion(): string {
 /** This CLI's package version (the warm daemon refuses clients of another version, T15090). */
 export const CLI_VERSION = getPackageVersion();
 
-/** True while a warm daemon request runs: skip the per-process teardown. */
-let warmRequest = false;
+/** Warm requests skip teardown. Context reads also skip background writes. */
+let warmRequest: false | 'read' | 'context' = false;
 
 // ---------------------------------------------------------------------------
 // Lazy command registration via build-generated manifest.
@@ -381,8 +381,11 @@ async function runCli(argv: string[]): Promise<void> {
     const { showUpdateNotice } = await import('./lib/update-notice.js');
     showUpdateNotice({ version: CLI_VERSION, argv, quiet: rawOpts['quiet'] === true });
     await runStartupMaintenance();
-    await maybeSpawnMergeSweep(argv[0]);
-    await maybeSpawnCensus(argv[0]);
+    // A passive read must not launch jobs that mutate tasks or remove worktrees.
+    if (warmRequest !== 'context') {
+      await maybeSpawnMergeSweep(argv[0]);
+      await maybeSpawnCensus(argv[0]);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -610,7 +613,7 @@ async function runMainWithLafsEnvelope(
     // empty store there is still refused by the store guard.)
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
     if (isDoctor || worktreeInventory) setProjectMovedRefusal(false);
-    if (worktreeInventory) return;
+    if (worktreeInventory || warmRequest === 'context') return;
     // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
     // they write neither the encounter nor the heartbeat (both synced rows) first.
     const syncProbe = isSyncProbeInvocation(rawArgs);
@@ -1086,15 +1089,41 @@ async function bootstrap(): Promise<void> {
  * resolves when the command has finished (a `process.exit` inside it is
  * turned into a rejection by the daemon).
  */
-export async function runWarmCliRequest(): Promise<void> {
-  warmRequest = true;
+export async function runWarmCliRequest(): Promise<'served' | 'direct'> {
+  const { isContextRead } = await import('../../bin/warm-commands.js');
+  const { runWithWorktreeScopeFromEnv } = await import('@cleocode/core/paths.js');
+  warmRequest = isContextRead(process.argv.slice(2)) ? 'context' : 'read';
   try {
-    if (process.env['CLEO_WORKTREE_ROOT']) {
-      const { runWithWorktreeScopeFromEnv } = await import('@cleocode/core/paths.js');
-      await runWithWorktreeScopeFromEnv(() => startCli());
-    } else {
-      await startCli();
-    }
+    return await runWithWorktreeScopeFromEnv(async (): Promise<'served' | 'direct'> => {
+      if (warmRequest !== 'context') {
+        await startCli();
+        return 'served';
+      }
+      const { captureProjectScope, getProjectRoot, worktreeScope } = await import(
+        '@cleocode/core/project-scope'
+      );
+      let scope: ReturnType<typeof captureProjectScope>;
+      try {
+        const { isTelemetryEnabled } = await import('@cleocode/core/telemetry/index');
+        if (isTelemetryEnabled()) return 'direct';
+        const { setCallerDirectory } = await import('@cleocode/core/sessions/terminal-identity');
+        setCallerDirectory(process.cwd());
+        const { canReadSessionPassively } = await import('@cleocode/core/store/session-store');
+        scope = captureProjectScope(getProjectRoot(), worktreeScope.getStore());
+        if (!(await canReadSessionPassively(scope.worktreeRoot))) return 'direct';
+      } catch {
+        return 'direct';
+      }
+      // A prior request can leave a deferred embedding provider from another project.
+      // Start briefing with the same empty registry as a new CLI process.
+      if (process.argv[2] === 'briefing') {
+        const { clearEmbeddingProvider } = await import('@cleocode/core/memory/brain-embedding');
+        clearEmbeddingProvider();
+      }
+      // Keep the dispatch outside the catch: errors after admission must never replay.
+      await worktreeScope.run({ ...scope, passiveRead: true }, startCli);
+      return 'served';
+    });
   } finally {
     warmRequest = false;
   }

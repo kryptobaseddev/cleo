@@ -17,7 +17,23 @@ for (const [obj, methods, field] of [
       if (!totals) return fn.apply(this, args);
       const start = performance.now();
       try {
-        return fn.apply(this, args);
+        const result = fn.apply(this, args);
+        // Distinguish a balanced cold-open lease from changes to application data.
+        if (
+          key === 'run' &&
+          result.changes &&
+          /^\s*(?:insert|replace|update|delete)\b/i.test(this.sourceSQL)
+        ) {
+          const change = /^\s*(INSERT INTO|DELETE FROM|UPDATE) (\w+)( SET active = 0)?\b/i.exec(
+            this.sourceSQL,
+          );
+          totals.changes.push([
+            change?.[3] ? 'release' : change?.[1],
+            change?.[2],
+            Number(result.changes),
+          ]);
+        }
+        return result;
       } finally {
         totals[field] += performance.now() - start;
       }
@@ -28,7 +44,7 @@ for (const [obj, methods, field] of [
 subscribe('net.server.socket', ({ socket }) => {
   socket.prependOnceListener('data', () => {
     const start = performance.now();
-    totals = { total: 0, json: 0, sqlite: 0 };
+    totals = { total: 0, json: 0, sqlite: 0, changes: [] };
     socket.once('finish', () => {
       const row = { ...totals, total: performance.now() - start };
       totals = undefined;

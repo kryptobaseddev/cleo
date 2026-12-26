@@ -19,6 +19,8 @@ import {
 import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { isContextRead } from '../../packages/cleo/bin/warm-commands.js';
 import { readPublishedPackages } from '../execute-payload.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 import { percentile } from './hot-commands.mjs';
@@ -61,7 +63,7 @@ function data(stdout) {
 }
 
 /** Use the installed writer to create one focused and one ready task. */
-function seed(run, env) {
+export function seed(run, env) {
   run(['init', '--name', 'warm-benchmark']);
   const session = data(run(['session', 'start', '--scope', 'global', '--name', 'Warm benchmark']));
   assert.match(session.id, /^ses_/);
@@ -87,12 +89,31 @@ function seed(run, env) {
   const active = create(add, 'Warm fixture');
   const ready = create(add, 'Verify installed package');
   data(run(['start', active]));
+  data(
+    run([
+      'docs',
+      'add',
+      active,
+      '--content',
+      'Warm naïve fixture',
+      '--slug',
+      'warm-fixture',
+      '--type',
+      'note',
+    ]),
+  );
   return [
     [['show', active], (out) => assert.equal(data(out).task.id, active)],
     [['find', 'Warm'], (out) => assert.ok(data(out).results.some((t) => t.id === active))],
     [['current'], (out) => assert.equal(data(out).currentTask, active)],
     [['next'], (out) => assert.equal(data(out).suggestions[0].id, ready)],
     [['list'], (out) => assert.ok(data(out).tasks.some((t) => t.id === ready))],
+    [['briefing'], (out) => assert.equal(data(out).currentTask.id, active)],
+    [['session', 'status'], (out) => assert.equal(data(out).session.session.id, session.id)],
+    [
+      ['docs', 'fetch', 'warm-fixture'],
+      (out) => assert.equal(data(out).content, 'Warm naïve fixture'),
+    ],
   ];
 }
 
@@ -189,13 +210,17 @@ async function stopAnyWarmDaemon(root) {
 }
 
 /** The state file updates just after the exit frame. Wait outside the timed interval. */
-async function withDaemon(pkg, options, profile, run) {
+export async function withDaemon(pkg, options, profile, run) {
   const version = json(join(pkg, 'package.json')).version;
   const { state } = resolveWarmBenchPaths(options.env.CLEO_HOME, options.env);
   const trace = new URL('./installed-warm-profile.mjs', import.meta.url);
   const daemon = spawn(
     process.execPath,
-    [...(profile ? ['--import', trace.href] : []), join(pkg, 'bin/warm-daemon.js')],
+    [
+      '--disable-warning=ExperimentalWarning',
+      ...(profile ? ['--import', trace.href] : []),
+      join(pkg, 'bin/warm-daemon.js'),
+    ],
     { cwd: options.cwd, env: options.env, stdio: 'inherit' },
   );
   const exited = once(daemon, 'exit');
@@ -415,9 +440,10 @@ async function benchmark(root, dir, report) {
     `| cleo ${showArgs.join(' ')} (cold native) | ${nativeShowLauncherMs.toFixed(2)} | ${nativeShowDirectMs.toFixed(2)} | < 20 |`,
   );
 
-  // Warm-daemon benchmark exercises all 5 warm-daemon verbs explicitly (`CLEO_NATIVE=0`).
+  // Warm-daemon benchmark exercises the installed client explicitly (`CLEO_NATIVE=0`).
   const warmDaemonOpts = { ...options, env: { ...env, CLEO_NATIVE: '0' } };
   const slow = [];
+  const comparisons = [];
   await withDaemon(pkg, warmDaemonOpts, false, async (check) => {
     for (const [args, verify] of reads) {
       verify(runChecked(bin, args, warmDaemonOpts));
@@ -443,11 +469,29 @@ async function benchmark(root, dir, report) {
       );
       if (launcherMs >= 30) slow.push([args, verify]);
       await check(20);
+      if (isContextRead(args)) {
+        // The direct binary above also uses the daemon. Time the same launcher with it off.
+        const cold = [];
+        for (let i = 0; i < 10; i++) {
+          const start = performance.now();
+          const out = runChecked(bin, args, seedOptions);
+          cold.push(performance.now() - start);
+          verify(out);
+        }
+        const coldMs = median(cold);
+        comparisons.push(
+          `| cleo ${args.join(' ')} | ${coldMs.toFixed(2)} | ${launcherMs.toFixed(2)} | ${(coldMs / launcherMs).toFixed(1)}× |`,
+        );
+      }
     }
   });
   lines.push(
     '',
-    'All 100 timed reads (50 launcher + 50 direct binary) and five warm-ups reached the same daemon. Timing is advisory.',
+    `All ${reads.length * 20} timed reads and ${reads.length} warm-ups reached the same daemon. Timing is advisory.`,
+    '',
+    '| Command | Direct CLI p50 (ms) | Warm CLI p50 (ms) | Speedup (goal ≥5×) |',
+    '| --- | ---: | ---: | ---: |',
+    ...comparisons,
   );
   function publish() {
     const text = lines.join('\n') + '\n';
@@ -501,21 +545,23 @@ async function benchmark(root, dir, report) {
   }
 }
 
-const [first, second, third] = process.argv.slice(2);
-if (first === '--pack') await pack(resolve(second), resolve(third));
-else {
-  // Short path for Darwin's 104-byte Unix socket limit.
-  assert.ok(first && second, 'Pass the cohort directory and report path');
-  const root = realpathSync(mkdtempSync('/tmp/cleo-warm-'));
-  try {
-    await benchmark(root, resolve(first), second);
-  } finally {
-    await stopAnyWarmDaemon(root);
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  const [first, second, third] = process.argv.slice(2);
+  if (first === '--pack') await pack(resolve(second), resolve(third));
+  else {
+    // Short path for Darwin's 104-byte Unix socket limit.
+    assert.ok(first && second, 'Pass the cohort directory and report path');
+    const root = realpathSync(mkdtempSync('/tmp/cleo-warm-'));
     try {
-      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`[warm-benchmark] warning: cleanup of ${root} failed: ${message}\n`);
+      await benchmark(root, resolve(first), second);
+    } finally {
+      await stopAnyWarmDaemon(root);
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[warm-benchmark] warning: cleanup of ${root} failed: ${message}\n`);
+      }
     }
   }
 }

@@ -141,7 +141,7 @@ describe('warm CLI daemon (T15090)', () => {
           callerStart: Reflect.get(globalThis, CALLER_START_KEY),
           stdoutIsTTY: process.stdout.isTTY,
         });
-        if (mode === 'hang') return new Promise<void>(() => {});
+        if (mode === 'hang' || process.argv[4] === 'hang') return new Promise<void>(() => {});
         process.stdout.write('{"success":true}\n');
         process.stderr.write('note\n');
         if (mode === 'hang-after-output') return new Promise<void>(() => {});
@@ -332,6 +332,46 @@ describe('warm CLI daemon (T15090)', () => {
     expect(await client(['update', 'T1']).code).toBeNull();
     expect(await client(['show', 'T1', '--help']).code).toBeNull();
     expect(seen).toHaveLength(0);
+  });
+
+  it('serves briefing, status and fetch without admitting their siblings or help', async () => {
+    const reads = [
+      ['briefing'],
+      ['briefing', '--full'],
+      ['session', 'status'],
+      ['session', 'status', '--session', 'ses_example'],
+      ['docs', 'fetch', 'example'],
+      ['docs', 'fetch', 'example', '--content'],
+    ];
+    for (const argv of reads) {
+      expect(await client(argv).code, argv.join(' ')).toBe(0);
+      expect(await client([...argv, '--help']).code).toBeNull();
+    }
+    for (const argv of [
+      ['briefing', 'inject'],
+      ['docs', 'update'],
+      ['session', 'switch'],
+    ]) {
+      expect(await client(argv).code).toBeNull();
+    }
+    expect(seen.map((s) => s.argv)).toEqual(reads);
+  });
+
+  it('allows direct fallback on an explicit pre-dispatch refusal', async () => {
+    writeFileSync(warmPaths(home).token, 'wrong-token');
+    expect(await client(['briefing']).code).toBeNull();
+    expect(seen).toHaveLength(0);
+  });
+
+  it.each([
+    100, 2000,
+  ])('never replays an accepted read with a %i ms client deadline', async (firstFrameMs) => {
+    const request = client(['docs', 'fetch', 'hang'], { firstFrameMs });
+    expect(await request.code).toBe(1);
+    expect(request.stdout.text()).toBe('');
+    expect(request.stderr.text()).not.toBe('');
+    expect(seen.map((s) => s.argv)).toEqual([['docs', 'fetch', 'hang']]);
+    expect(await closeReasons()).toEqual(['request-timeout']);
   });
 
   it('refuses and shuts down when core changed under it (stale)', async () => {

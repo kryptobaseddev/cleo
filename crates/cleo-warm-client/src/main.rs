@@ -349,7 +349,7 @@ fn offline(arg: &str) -> Option<String> {
     }
 }
 
-/// Only the passive lead view is eligible within the session family (T15594).
+/// Exact passive lead view (T15594).
 /// Match bin/warm-commands.js, including the fixed-size base64url digest.
 #[cfg(unix)]
 fn is_warm_lead_read(args: &[String]) -> bool {
@@ -570,7 +570,14 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
         return None;
     }
     let verb = args.first()?;
-    if (!WARM_COMMANDS.contains(&verb.as_str()) && !is_warm_lead_read(args))
+    // Match isContextRead in warm-commands.js. Never admit an entire command family.
+    let context = match verb.as_str() {
+        "briefing" => !args.iter().skip(1).any(|arg| arg == "inject"),
+        "session" => args.get(1).is_some_and(|arg| arg == "status"),
+        "docs" => args.get(1).is_some_and(|arg| arg == "fetch") && args.len() >= 3,
+        _ => false,
+    };
+    if (!context && !WARM_COMMANDS.contains(&verb.as_str()) && !is_warm_lead_read(args))
         || args.iter().skip(1).any(|a| a == "--help" || a == "-h")
     {
         return None;
@@ -634,14 +641,15 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     );
 
     enum WarmEvent {
+        Sending,
         Frame((u8, Vec<u8>)),
         NotRunning,
         Unusable(String),
     }
 
-    // A full Unix socket backlog can block even connect(). Only the main thread
-    // writes output, so a timeout can safely exec the direct CLI.
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // A full backlog can block connect(). Rendezvous before sending: a timeout
+    // racing connect drops the receiver, so the thread cannot send after fallback.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let connect_path = socket_path.clone();
     std::thread::Builder::new()
         .spawn(move || {
@@ -659,6 +667,9 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
                     return;
                 }
             };
+            if context && tx.send(WarmEvent::Sending).is_err() {
+                return;
+            }
             if stream.write_all(request.as_bytes()).is_err() {
                 return;
             }
@@ -673,6 +684,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
     let mut started = false;
+    let mut sent = false;
     loop {
         let wait = if started {
             Duration::from_secs(30)
@@ -680,6 +692,10 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
             timeout
         };
         let (kind, payload) = match rx.recv_timeout(wait) {
+            Ok(WarmEvent::Sending) => {
+                sent = true;
+                continue;
+            }
             Ok(WarmEvent::Frame(frame)) => frame,
             Ok(WarmEvent::NotRunning) => {
                 *prime = can_prime;
@@ -690,7 +706,7 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
                 *prime = false;
                 return None;
             }
-            Err(_) => return lost(started, &mut err),
+            Err(_) => return lost(started || sent, &mut err),
         };
         match kind {
             1 | 2 => {
@@ -706,9 +722,23 @@ fn warm(args: &[String], started_ms: u128, prime: &mut bool) -> Option<u8> {
                 return std::str::from_utf8(&payload)
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .or_else(|| lost(started, &mut err));
+                    .or_else(|| lost(started || sent, &mut err));
             }
-            _ => return lost(started, &mut err),
+            4 if !started
+                && matches!(
+                    payload.as_slice(),
+                    b"E_WARM_AUTH"
+                        | b"E_WARM_VERSION"
+                        | b"E_WARM_PROTOCOL"
+                        | b"E_WARM_BAD_REQUEST"
+                        | b"E_WARM_UNSUPPORTED"
+                        | b"E_WARM_CLOSING"
+                        | b"E_WARM_STALE"
+                ) =>
+            {
+                return None;
+            }
+            _ => return lost(started || sent, &mut err),
         }
     }
 }
@@ -731,7 +761,7 @@ fn warm(_args: &[String], _started_ms: u128, _prime: &mut bool) -> Option<u8> {
     None
 }
 
-/// A broken stream: before output, fall back; after it, report and fail.
+/// After sending a context read or relaying output, a broken stream cannot be replayed.
 fn lost(started: bool, err: &mut dyn Write) -> Option<u8> {
     if !started {
         return None;

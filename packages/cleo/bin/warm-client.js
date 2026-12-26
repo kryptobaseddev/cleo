@@ -11,8 +11,8 @@
  * path cannot answer before any output: no daemon, no token, a refused
  * request (auth, version skew, stale install, unsupported verb, closing), a
  * socket path the platform cannot bind, or no answer within the first-byte
- * timeout. Only read commands are sent, so a request the client abandoned and
- * the daemon still runs is harmless.
+ * timeout. For context reads a lost reply after send is a failure: even
+ * without output the daemon could have accepted the command.
  *
  * On a miss, task reads (never version or help probes) start a daemon
  * detached for later calls ({@link autostartWarmDaemon}, T15091) and still
@@ -30,7 +30,7 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getWarmSocketKey, getWarmSocketPath } from '@cleocode/paths';
-import { isWarmCommand } from './warm-commands.js';
+import { isContextRead, isWarmCommand } from './warm-commands.js';
 
 export { WARM_COMMANDS } from './warm-commands.js';
 
@@ -42,6 +42,16 @@ export const WARM_FRAMES = Object.freeze({ stdout: 1, stderr: 2, exit: 3, refuse
 const MAX_SOCKET_PATH = 103;
 /** Default wait for the daemon's first frame before falling back. */
 const DEFAULT_FIRST_FRAME_MS = 3000;
+/** Match the native client. E_WARM_TIMEOUT and malformed frames do not prove refusal. */
+const BEFORE_DISPATCH = new Set([
+  'E_WARM_AUTH',
+  'E_WARM_VERSION',
+  'E_WARM_PROTOCOL',
+  'E_WARM_BAD_REQUEST',
+  'E_WARM_UNSUPPORTED',
+  'E_WARM_CLOSING',
+  'E_WARM_STALE',
+]);
 /** Must equal WARM_LOCK_STALE_MS in src/cli/warm/lifecycle.ts. */
 export const WARM_LOCK_STALE_MS = 30_000;
 /** Must equal WARM_DAEMON_HEAP_MB in src/cli/warm/lifecycle.ts. */
@@ -361,6 +371,7 @@ export async function tryWarmCli(args, opts = {}) {
   return new Promise((resolve) => {
     const socket = connect(paths.socket);
     let started = false;
+    let sentContext = false;
     let settled = false;
     let pending = Buffer.alloc(0);
     const settle = (/** @type {number | null} */ value) => {
@@ -372,7 +383,7 @@ export async function tryWarmCli(args, opts = {}) {
     };
     const lost = (/** @type {NodeJS.ErrnoException | undefined} */ err) => {
       if (settled) return;
-      if (!started) {
+      if (!started && !sentContext) {
         // Nothing listens on the socket (the daemon crashed or was killed):
         // start a fresh one for later calls (T15091).
         if (canStart && (err?.code === 'ECONNREFUSED' || err?.code === 'ENOENT')) {
@@ -393,9 +404,13 @@ export async function tryWarmCli(args, opts = {}) {
       settle(1);
     };
     const timer = setTimeout(() => {
-      if (!started) settle(null);
+      if (!started) lost(undefined);
     }, firstFrameMs);
-    socket.once('connect', () => socket.write(JSON.stringify(request) + '\n'));
+    socket.once('connect', () => {
+      if (settled) return;
+      sentContext = isContextRead(args);
+      socket.write(JSON.stringify(request) + '\n');
+    });
     socket.on('data', (chunk) => {
       pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
       while (pending.length >= 5) {
@@ -408,8 +423,10 @@ export async function tryWarmCli(args, opts = {}) {
           started = true;
           (kind === WARM_FRAMES.stdout ? stdout : stderr).write(payload);
         } else if (kind === WARM_FRAMES.exit) {
-          const code = Number(payload.toString('utf8'));
-          return settle(Number.isInteger(code) ? code : 1);
+          const code = payload.toString('utf8');
+          return settle(/^\d{1,3}$/.test(code) && Number(code) <= 255 ? Number(code) : 1);
+        } else if (kind === WARM_FRAMES.refuse && !started && BEFORE_DISPATCH.has(payload.toString('utf8'))) {
+          return settle(null);
         } else {
           return lost(undefined);
         }

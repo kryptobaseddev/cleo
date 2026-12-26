@@ -30,7 +30,7 @@ import {
   warmRunPaths,
   writeWarmState,
 } from './lifecycle.js';
-import { startWarmServer } from './server.js';
+import { startWarmServer, type WarmServerOptions } from './server.js';
 
 /** What the CLI entry hands the daemon. */
 export interface WarmDaemonOptions {
@@ -39,7 +39,7 @@ export interface WarmDaemonOptions {
   /** Path of the CLI entry (`dist/cli/index.js`): argv[1] and the stale-install watch. */
   readonly entryPath: string;
   /** Runs one CLI invocation for the current request. */
-  readonly run: () => Promise<void>;
+  readonly run: WarmServerOptions['run'];
 }
 
 /**

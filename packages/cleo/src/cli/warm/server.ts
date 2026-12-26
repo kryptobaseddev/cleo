@@ -18,14 +18,14 @@
  *   a {@link WarmExit} sentinel instead of ending the daemon).
  *
  * Requests run one at a time, each under a deadline: a request still running
- * at its deadline is answered (a refusal when it wrote nothing, so the client
- * falls back; else exit 1) and the daemon closes, so a hung command can never
+ * at its deadline gets exit 1 (or a refusal for a replayable command with no
+ * output) and the daemon closes, so a hung command can never
  * wedge the queue behind it. Reads are never stale: every SQLite statement
  * sees the latest committed write of any other process (WAL), and the store
  * handles are the only state kept between requests that a write can change.
  *
- * Refusals ({@link WARM_FRAME_REFUSE}) are sent only before the first output
- * byte, so the client can always fall back to the direct path silently.
+ * For a context read, a refusal ({@link WARM_FRAME_REFUSE}) guarantees
+ * that the command was never dispatched.
  *
  * @task T15090
  */
@@ -44,7 +44,7 @@ import {
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
-import { isWarmCommand } from '../../../bin/warm-commands.js';
+import { isContextRead, isWarmCommand } from '../../../bin/warm-commands.js';
 import { warmGuard } from '../../../bin/warm-lock.js';
 import { socketIsLive } from './lifecycle.js';
 import {
@@ -77,8 +77,8 @@ export interface WarmServerOptions {
   readonly tokenPath: string;
   /** The daemon's `@cleocode/cleo` version; requests from another version are refused. */
   readonly version: string;
-  /** Runs the CLI for the current request (argv, env and cwd are already applied). */
-  readonly run: () => Promise<void>;
+  /** Return 'direct' only when preflight refused the request before dispatch. */
+  readonly run: () => Promise<void> | Promise<'served' | 'direct'>;
   /** Value `process.argv[1]` takes during a request (the CLI entry path). */
   readonly entryPath: string;
   /** Files whose change (an upgrade in place of the CLI or core) makes the daemon refuse and exit. */
@@ -348,11 +348,16 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
   const server: Server = createServer((socket) => {
     resetIdle();
     let buffered = '';
-    socket.on('data', (chunk: Buffer) => {
-      buffered += chunk.toString('utf8');
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => {
+      buffered += chunk;
       const nl = buffered.indexOf('\n');
       if (nl < 0) {
-        if (buffered.length > 1_048_576) refuse(socket, 'E_WARM_BAD_REQUEST');
+        if (buffered.length > 1_048_576) {
+          // A refusal promises that no later chunk can dispatch this request.
+          socket.removeAllListeners('data');
+          refuse(socket, 'E_WARM_BAD_REQUEST');
+        }
         return;
       }
       const line = buffered.slice(0, nl);
@@ -397,13 +402,15 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       void close('stale');
       return;
     }
+    let refused = false;
     let finish: (code: number) => void = () => {};
     const finished = new Promise<void>((resolve) => {
       finish = (code: number) => {
         if (scope.done) return;
         scope.done = true;
         scope.exitCode = code;
-        socket.end(encodeWarmFrame(WARM_FRAME_EXIT, String(code)));
+        if (refused) refuse(socket, 'E_WARM_UNSUPPORTED');
+        else socket.end(encodeWarmFrame(WARM_FRAME_EXIT, String(code)));
         resolve();
       };
     });
@@ -428,7 +435,10 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       process.argv = [process.execPath, opts.entryPath, ...request.argv];
       const ran = requestScope.run(scope, () =>
         opts.run().then(
-          () => scope.finish(normaliseExitCode(process.exitCode)),
+          (result) => {
+            if (result === 'direct' && !scope.wrote && !scope.done) refused = true;
+            scope.finish(result === 'direct' ? 1 : normaliseExitCode(process.exitCode));
+          },
           (error: unknown) => {
             if (error instanceof WarmExit) return;
             const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
@@ -448,7 +458,7 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       if (timedOut) {
         // The command still runs and holds the process: answer the caller,
         // then close, so nothing waits behind it.
-        if (!scope.wrote) {
+        if (!scope.wrote && !isContextRead(request.argv)) {
           scope.done = true;
           refuse(socket, 'E_WARM_TIMEOUT');
         } else {
@@ -481,8 +491,10 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
       } catch {
         // The daemon's own cwd vanished; nothing resolves against it.
       }
-      served++;
-      opts.onServed?.(served);
+      if (!refused) {
+        served++;
+        opts.onServed?.(served);
+      }
       resetIdle();
       if (process.memoryUsage().rss / 1_048_576 > maxRssMb) void close('memory');
     }
