@@ -18,6 +18,7 @@ import type {
   ResumeLeadChecks,
   ResumeLeadHandoff,
   ResumeLeadHolds,
+  ResumeLeadView,
   ResumeProjectAnchors,
   ResumeTaskHandoff,
 } from '@cleocode/contracts/resume.js';
@@ -179,6 +180,7 @@ async function linkedSource(
   refuse?: (reason: string, fix?: string) => never,
   receipts?: readonly TaskPrLink[],
   mergedReceiptId?: string,
+  moved?: { receiptId: string; oldSha: string; newSha: string },
 ) {
   const ids = [...notes.keys()].filter((id) => id !== continuation);
   if (!ids.length) return refuse?.('No separate open root is declared.');
@@ -208,16 +210,17 @@ async function linkedSource(
     return refuse?.(
       `Multiple roots have links for this PR: ${links.map((row) => row.taskId).join(', ')}.`,
     );
-  // A refresh appends a new UUID. Only a live-confirmed merge may recover
-  // the original OPEN evidence, on the same unique root and exact revision.
-  // The saved digest below still binds its original CI state and receipt.
+  // A refresh appends a UUID. Only a passive drift report can look across revisions.
   let link = latest;
-  if (latest.state === 'MERGED' && mergedReceiptId) {
+  const prior = latest.state === 'OPEN' && latest.headSha === moved?.newSha ? moved : undefined;
+  const receiptId = latest.state === 'MERGED' ? mergedReceiptId : prior?.receiptId;
+  if (receiptId) {
     const { prLinkHistory } = await import('../tasks/pr-link.js');
     let original: TaskPrLink | undefined;
     for (const row of await prLinkHistory(projectRoot, [latest.taskId])) {
-      if (row.id !== mergedReceiptId) continue;
-      if (original || row.prNumber !== pr || row.headSha !== latest.headSha) return;
+      if (row.id !== receiptId) continue;
+      if (original || row.prNumber !== pr || row.headSha !== (prior?.oldSha ?? latest.headSha))
+        return;
       original = row;
     }
     if (!original) return;
@@ -1379,6 +1382,107 @@ type LiveHeads = NonNullable<Awaited<ReturnType<typeof readLeadPrHeads>>>;
 /** Bind the sorted complete listing to this repository and this exact checkpoint. */
 function headsDigest(checkpoint: string, live: LiveHeads) {
   return hash('sha256', JSON.stringify([checkpoint, live.id, live.nodes]), 'hex');
+}
+
+/**
+ * Compare saved revisions with the existing live read. Never return an action or transfer authority.
+ * @internal
+ */
+export async function leadHeadChanges(
+  projectRoot: string,
+  continuation: string,
+  sources: Parameters<typeof leadCheckpointPreview>[3],
+  live: LiveHeads,
+): Promise<ResumeLeadView['prs']['headChanges']> {
+  if (!sources) return;
+  const { notes, manifest } = sources;
+  const parsed = continuationNote.safeParse(noteValue(notes.get(continuation)));
+  if (!parsed.success || !parsed.data.queueDigest) return;
+  const { leadHandoff: saved, queueDigest, headsDigest: digest, headsUnverified } = parsed.data;
+  if (
+    'kind' in saved ||
+    saved.sourceTaskIds[0] !== continuation ||
+    checkpointAction(saved).conflict
+  )
+    return;
+  const root = saved.sourceTaskIds[1];
+  const current = new Map(live.nodes.map((pr) => [pr.number, pr.headRefOid]));
+  const primary = current.get(saved.prNumber);
+  if (!primary || live.states[saved.prNumber] !== 'verified-open') return;
+  const source = await linkedSource(
+    projectRoot,
+    continuation,
+    notes,
+    saved.prNumber,
+    manifest,
+    undefined,
+    undefined,
+    undefined,
+    primary !== saved.revisionSha
+      ? { receiptId: saved.receiptId, oldSha: saved.revisionSha, newSha: primary }
+      : undefined,
+  );
+  if (
+    !source ||
+    source.identity.sourceTaskIds[1] !== root ||
+    source.identity.receiptId !== saved.receiptId ||
+    source.identity.revisionSha !== saved.revisionSha ||
+    source.digest(saved, headsUnverified) !== queueDigest ||
+    (source.declaredQueue && digest)
+  )
+    return;
+
+  const entries =
+    saved.savedPrQueue?.entries.map(([number, head, disposition]) => ({
+      number,
+      head,
+      disposition,
+    })) ?? source.declaredQueue;
+  const revisions = new Map(entries?.map((row) => [row.number, row.head]));
+  if (
+    entries &&
+    (revisions.size !== entries.length ||
+      revisions.size !== current.size ||
+      revisions.get(saved.prNumber) !== saved.revisionSha ||
+      entries.some((row) => !current.has(row.number)))
+  )
+    return;
+  revisions.set(saved.prNumber, saved.revisionSha);
+  // Older saves may only have a digest. Restoring the known revisions must reproduce it exactly.
+  if (
+    digest &&
+    headsDigest(queueDigest, {
+      ...live,
+      nodes: live.nodes.map((pr) => ({
+        ...pr,
+        headRefOid: revisions.get(pr.number) ?? pr.headRefOid,
+      })),
+    }) !== digest
+  )
+    return;
+  const rows: NonNullable<ResumeLeadView['prs']['headChanges']>['rows'] = [];
+  const { reviewVerdictsFor } = await import('../tasks/review-verdict.js');
+  for (const [number, oldSha] of revisions) {
+    const newSha = current.get(number);
+    if (!newSha || newSha === oldSha) continue;
+    const disposition = entries?.find((row) => row.number === number)?.disposition;
+    const verdicts = (await reviewVerdictsFor(projectRoot, root, number))
+      .filter((v) => v.headSha === oldSha)
+      .map(({ ac, verdict }) => ({ ac, verdict }));
+    rows.push({
+      number,
+      oldSha,
+      newSha,
+      historical: { ...(disposition && { disposition }), verdicts },
+    });
+  }
+  if (!rows.length) return;
+  return {
+    state: 'head-moved',
+    scope: entries || digest ? 'queue' : 'primary-only',
+    fix: `cleo review refresh --task ${root}`,
+    rows,
+  };
 }
 
 /** Compare either a declared queue or a verified checkpoint's saved listing. */
