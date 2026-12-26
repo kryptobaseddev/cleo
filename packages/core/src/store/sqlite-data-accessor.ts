@@ -127,6 +127,7 @@ import {
   isClosedClaimHolder,
   leaseExpiresAtFrom,
   liveClaimSqlParts,
+  sameClaimAgent,
   type TaskClaimColumns,
   taskClaimedError,
   taskClaimLeaseMs,
@@ -3120,7 +3121,10 @@ async function createOwnedSqliteDataAccessor(
         const allowedHolders = claimGuard ? await claimAllowedHolders(db, claimGuard) : [];
         const holder =
           current.claimedBySession &&
-          (claimGuard?.mode === 'acquire' || claimGuard?.mode === 'take-over')
+          (claimGuard?.mode === 'acquire' ||
+            claimGuard?.mode === 'take-over' ||
+            (claimGuard?.mode === 'renew' &&
+              !sameClaimAgent(current.claimedByAgent, claimGuard.agentId ?? null)))
             ? await db
                 .select({
                   id: schema.sessions.id,

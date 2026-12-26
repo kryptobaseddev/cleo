@@ -462,11 +462,11 @@ export function taskClaimedError(
   session?: Pick<Session, 'name' | 'status'>,
 ): CleoError {
   const expired = isClaimExpired(holder, now);
-  const agentTakeover =
+  const otherWorker =
     renew &&
     holder.sessionId === requester.sessionId &&
     !sameClaimAgent(holder.agentId, requester.agentId);
-  const takeover = expired || isClosedClaimHolder(session?.status) || agentTakeover;
+  const takeover = expired || isClosedClaimHolder(session?.status);
   const details: TaskClaimedDetails = {
     field: 'claimedBySession',
     taskId,
@@ -485,7 +485,7 @@ export function taskClaimedError(
   const lease = expired
     ? `its lease expired at ${holder.leaseExpiresAt}`
     : `lease expires ${holder.leaseExpiresAt}`;
-  if (renew && !agentTakeover) {
+  if (renew && !otherWorker) {
     // T14546: the caller asked for its OWN lease back and another claimant has
     // the task, so the remedy is a hand-off, never an override.
     // @sync-invariant none:local-only refuses before any write; lease liveness is this device's coordination
@@ -498,9 +498,12 @@ export function taskClaimedError(
       },
     );
   }
-  const fix = takeover
-    ? `${expired ? 'The lease expired' : 'The holder session is ' + session?.status}. Leads and orchestrators can run cleo claim ${taskId} --take-over (audited) and record why.`
-    : `Coordinate with the holder or wait until ${holder.leaseExpiresAt}. Only with an owner decision, run cleo ${verb} ${taskId} --force-claim (audited).`;
+  const fix =
+    otherWorker && !expired
+      ? `The holder session is ${session?.status ?? 'unknown'}. Coordinate with ${holder.agentId} or wait until ${holder.leaseExpiresAt}.`
+      : takeover
+        ? `${expired ? 'The lease expired' : 'The holder session is ' + session?.status}. Leads and orchestrators can run cleo claim ${taskId} --take-over (audited) and record why.`
+        : `Coordinate with the holder or wait until ${holder.leaseExpiresAt}. Only with an owner decision, run cleo ${verb} ${taskId} --force-claim (audited).`;
   return new CleoError(ExitCode.TASK_CLAIMED, `Task ${taskId} is claimed by ${who}; ${lease}.`, {
     fix,
     details: { ...details },
