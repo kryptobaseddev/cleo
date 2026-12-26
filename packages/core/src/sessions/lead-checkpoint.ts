@@ -136,7 +136,7 @@ const checkpointSchema = z.object({
       restartHint: z.string(),
       pid: z.number().int().positive().nullable(),
       registeredAt: iso,
-      state: z.enum(['running', 'gone', 'unknown']),
+      state: z.enum(['running', 'gone', 'died-with-host', 'unknown']),
     }),
   ),
   mail: z.array(z.object({ id: text, from: z.string(), subject: z.string() })),

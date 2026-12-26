@@ -31,6 +31,7 @@ import {
   readResumeLead,
 } from '../resume-board.js';
 import { fitLeadView, type LeadViewSource, leadViewIncomplete } from '../resume-lead-view.js';
+import { mockJobHost } from './helpers/job-host.js';
 
 const PROJECT = 'lead-resume-project';
 const HEAD = '12ab'.repeat(10);
@@ -949,23 +950,26 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it('T15643: plain resume lists a gone job with its re-arm command, then unknown and live ones', async () => {
     const { registerBackgroundJob } = await import('../background-jobs.js');
+    const { livePid, exitedPid } = mockJobHost();
     const job = { sessionId: 'previous', owner: 'lead', purpose: 'watch CI', command: './watch' };
     const live = {
       ...job,
       kind: 'watcher',
       target: '#42',
       restartHint: './live',
-      pid: process.pid,
+      pid: livePid,
     };
     await registerBackgroundJob(root, live);
     const lost = { ...job, kind: 'worker', remoteId: 'orca-12', target: 'T5002' };
     await registerBackgroundJob(root, { ...lost, restartHint: 'check orca-12' });
     const restartHint = 'DB_PASS=hunter2 ./watch 334 --token $TOKEN';
-    await registerBackgroundJob(
-      root,
-      { ...job, kind: 'watcher', target: '#334', restartHint },
-      { bootAtMs: () => 0, isAlive: () => false },
-    );
+    await registerBackgroundJob(root, {
+      ...job,
+      kind: 'watcher',
+      target: '#334',
+      restartHint,
+      pid: exitedPid,
+    });
     const resume = (mbx: boolean) =>
       computeLeadContinuity(root, { prs: false, mbx, reconcile: true });
     const view = await resume(false);
@@ -1008,6 +1012,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it('T15643: the resume cursor is the one session board --lead checks, jobs included', async () => {
     const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+    const { previousBoot } = mockJobHost();
     const before = (await read())?.cursor;
     const job = { sessionId: 's', target: '#334', purpose: 'CI', command: './watch' };
     const jobs = [];
@@ -1017,7 +1022,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
         await registerBackgroundJob(
           root,
           { ...job, restartHint: `./watch ${i} ${'x'.repeat(150)}` },
-          { bootAtMs: () => 0, isAlive: () => false },
+          previousBoot,
         ),
       );
     const view = await read();
@@ -1027,11 +1032,25 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(view?.cursor).not.toBe(before);
     expect(board.recheckCursor).toBe(view?.cursor);
     expect(view?.harnessJobs?.items).toHaveLength(8);
+    expect(view?.harnessJobs?.items[0]).toMatchObject({
+      id: jobs.at(-1)?.id,
+      status: 'died-with-host',
+      needsRearm: true,
+      rearmCommand: jobs.at(-1)?.restartHint,
+    });
     expect(board.harnessJobs?.omitted).toBeGreaterThan(0);
     // The oldest row is hidden on the board. A change to it still moves both cursors.
     expect(board.harnessJobs?.items.map(({ id }) => id)).not.toContain(jobs[0]?.id);
     await holdBackgroundJob(root, jobs[0]!.id, 'wait');
     const held = await read();
+    const heldJob = held?.harnessJobs?.items.at(-1);
+    expect(heldJob).toMatchObject({
+      id: jobs[0]?.id,
+      status: 'died-with-host',
+      needsRearm: false,
+      holdReason: 'wait',
+    });
+    expect(heldJob).not.toHaveProperty('rearmCommand');
     expect(held?.cursor).not.toBe(view?.cursor);
     expect((await readResumeLead(root, false, true)).recheckCursor).toBe(held?.cursor);
   });

@@ -26,6 +26,7 @@ import { hostname, uptime } from 'node:os';
 import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
+  BriefingDiedJob,
   SessionBackgroundJob,
   SessionBackgroundJobStatus,
   SessionRegisteredJobs,
@@ -51,10 +52,31 @@ export { BACKGROUND_JOBS_FILE };
  */
 const SAME_BOOT_TOLERANCE_MS = 120_000;
 
-export type { SessionBackgroundJob, SessionBackgroundJobStatus };
+/**
+ * Default heartbeat staleness threshold (5 minutes, matching
+ * `ORPHAN_HARNESS_GRACE_MS`, T15779). Applies only to jobs that opted into
+ * heartbeat tracking (registered with `heartbeatTtlMs` or heartbeated at least
+ * once) whose PID is dead or unverifiable on the same boot; a verified-alive
+ * local PID with a matching `pidStart` always outranks a stale heartbeat.
+ */
+export const DEFAULT_JOB_HEARTBEAT_STALE_MS = 5 * 60_000;
+
+export type { BriefingDiedJob, SessionBackgroundJob, SessionBackgroundJobStatus };
 
 /** Whether a registered job still runs. */
 export type BackgroundJobState = SessionBackgroundJobStatus['state'];
+
+/**
+ * Whether a probed job state proves the job is no longer running (either
+ * exited/PID-reused on the same boot, or died with the host via reboot or stale
+ * heartbeat, T15779).
+ *
+ * @param state - Probed job state.
+ * @returns `true` for `'gone'` and `'died-with-host'`.
+ */
+export function isJobGone(state: BackgroundJobState): boolean {
+  return state === 'gone' || state === 'died-with-host';
+}
 
 /** What a session supplies to register a job. */
 export interface RegisterBackgroundJobInput
@@ -71,8 +93,20 @@ export interface RegisterBackgroundJobInput
   pid?: number;
   /** The registering session. */
   sessionId: string;
+  /** Optional heartbeat staleness threshold in ms (T15779). @defaultValue {@link DEFAULT_JOB_HEARTBEAT_STALE_MS} */
+  heartbeatTtlMs?: number;
   /** Supervision of a server started by `cleo run --class server` (T15059). */
   server?: SessionBackgroundJob['server'];
+}
+
+/** Optional fields updated when recording a job heartbeat (T15779). */
+export interface HeartbeatBackgroundJobInput {
+  /** Updated last-known purpose (e.g. what PR or deploy the watcher now waits for). */
+  purpose?: string;
+  /** Updated local process id, when the worker respawned under a new PID. */
+  pid?: number;
+  /** Updated heartbeat staleness threshold in ms. */
+  heartbeatTtlMs?: number;
 }
 
 /**
@@ -110,6 +144,12 @@ export interface BackgroundJobProbe {
   startedAt?(pid: number): string | null;
   /** Current boot time, epoch ms. */
   bootAtMs(): number;
+  /** Kernel host boot session UUID, or null when unavailable (T15779). */
+  bootId?(): string | null;
+  /** Current wall-clock time, epoch ms (T15779). */
+  nowMs?(): number;
+  /** Monotonic host uptime, ms, immune to wall-clock jumps (T15779). */
+  uptimeMs?(): number;
 }
 
 /** On-disk shape of the registry. */
@@ -117,7 +157,43 @@ interface BackgroundJobsFile {
   jobs: SessionBackgroundJob[];
 }
 
-/** The real host: signal zero, stable OS start time and uptime. */
+// A process cannot survive a host reboot, so caching bootId per process is safe.
+let cachedHostBootId: string | null | undefined;
+
+/**
+ * Read the local host's kernel boot session identifier (T15779).
+ *
+ * Reads `/proc/sys/kernel/random/boot_id` on Linux and `sysctl -n kern.bootsessionuuid`
+ * on macOS, caching the result for the lifetime of the process. Returns `null` when
+ * unavailable on the current platform.
+ *
+ * @returns The trimmed boot identifier string, or `null` when unavailable.
+ */
+export function readHostBootId(): string | null {
+  if (cachedHostBootId !== undefined) return cachedHostBootId;
+  try {
+    let raw: string | null = null;
+    if (process.platform === 'linux') {
+      raw = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    } else if (process.platform === 'darwin') {
+      raw = execFileSync(
+        '/usr/sbin/sysctl',
+        ['-n', 'kern.bootsessionuuid'],
+        boundedExecOptions({
+          encoding: 'utf8',
+          timeout: 1000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }),
+      ).trim();
+    }
+    cachedHostBootId = raw && raw.length > 0 ? raw : null;
+  } catch {
+    cachedHostBootId = null;
+  }
+  return cachedHostBootId;
+}
+
+/** The real host: signal zero, stable OS start time, boot id, uptime and clock. */
 export const hostBackgroundJobProbe: BackgroundJobProbe = {
   isAlive(pid) {
     const state = probePidLiveness(pid);
@@ -127,6 +203,15 @@ export const hostBackgroundJobProbe: BackgroundJobProbe = {
   startedAt: (pid) => readProcessEntry(pid)?.startedAt ?? null,
   bootAtMs() {
     return Date.now() - uptime() * 1000;
+  },
+  bootId() {
+    return readHostBootId();
+  },
+  nowMs() {
+    return Date.now();
+  },
+  uptimeMs() {
+    return Math.round(uptime() * 1000);
   },
 };
 
@@ -182,6 +267,10 @@ function validPid(pid: number) {
   return Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
 }
 
+function validHeartbeatTtlMs(ttl: number) {
+  return Number.isInteger(ttl) && ttl > 0;
+}
+
 function registryPath(projectRoot: string): string {
   return join(projectRoot, BACKGROUND_JOBS_FILE);
 }
@@ -207,6 +296,19 @@ async function readRegistry(path: string): Promise<BackgroundJobsFile> {
         typeof job.restartHint !== 'string' ||
         (job.pid !== null && !validPid(job.pid)) ||
         (job.pidStart != null && typeof job.pidStart !== 'string') ||
+        (job.bootId !== undefined &&
+          job.bootId !== null &&
+          (typeof job.bootId !== 'string' || !job.bootId.trim())) ||
+        (job.heartbeatAt !== undefined &&
+          (typeof job.heartbeatAt !== 'string' || !Number.isFinite(Date.parse(job.heartbeatAt)))) ||
+        (job.heartbeatUptimeMs !== undefined &&
+          job.heartbeatUptimeMs !== null &&
+          (typeof job.heartbeatUptimeMs !== 'number' ||
+            !Number.isFinite(job.heartbeatUptimeMs) ||
+            job.heartbeatUptimeMs < 0)) ||
+        (job.heartbeatCount !== undefined &&
+          (!Number.isInteger(job.heartbeatCount) || job.heartbeatCount < 0)) ||
+        (job.heartbeatTtlMs !== undefined && !validHeartbeatTtlMs(job.heartbeatTtlMs)) ||
         (job.kind !== undefined && !isJobKind(job.kind)) ||
         (job.target !== undefined && !JOB_TARGET.test(job.target)) ||
         [job.owner, job.target, job.remoteId, job.host, job.machineId ?? undefined].some(
@@ -262,6 +364,10 @@ export async function registerBackgroundJob(
       fix: 'cleo session job add --command "<cmd>" --purpose "<why>" --restart "<how>" --pid <n>',
     });
   }
+  if (input.heartbeatTtlMs !== undefined && !validHeartbeatTtlMs(input.heartbeatTtlMs)) {
+    // @sync-invariant none:input-shape local job heartbeat ttl
+    throw new CleoError(ExitCode.INVALID_INPUT, '--heartbeat-ttl must be a positive integer (ms)');
+  }
   const kind = input.kind ?? (input.remoteId === undefined ? 'background' : 'remote');
   if (!isJobKind(kind)) {
     // @sync-invariant none:input-shape local job kind
@@ -288,21 +394,27 @@ export async function registerBackgroundJob(
       'Provide --remote-id for remote jobs. Do not pass blank --owner, --host or --remote-id.',
     );
   }
+  const nowIso = new Date(probe.nowMs?.() ?? Date.now()).toISOString();
+  const local = kind !== 'remote' && isLocalHost(host);
   const job: SessionBackgroundJob = {
     id: `job_${randomUUID().replace(/-/g, '').slice(0, 8)}`,
     kind,
     owner: redactJsonText(owner.trim()),
     target,
     host: host && redactJsonText(host),
-    machineId: kind !== 'remote' && isLocalHost(host) ? localMachineId() : null,
+    machineId: local ? localMachineId() : null,
     remoteId: remoteId && redactJsonText(remoteId),
     command: redactCommand(input.command.trim()),
     purpose: redactJsonText(input.purpose.trim()),
     restartHint: redactCommand(input.restartHint.trim()),
     pid: input.pid ?? null,
     sessionId: input.sessionId,
-    registeredAt: new Date().toISOString(),
+    registeredAt: nowIso,
     bootAt: new Date(probe.bootAtMs()).toISOString(),
+    bootId: local ? (probe.bootId?.() ?? null) : null,
+    heartbeatAt: nowIso,
+    heartbeatUptimeMs: local ? (probe.uptimeMs?.() ?? null) : null,
+    ...(input.heartbeatTtlMs !== undefined ? { heartbeatTtlMs: input.heartbeatTtlMs } : {}),
     ...(input.server !== undefined ? { server: input.server } : {}),
   };
   if (job.pid !== null && isLocal(job)) job.pidStart = probe.startedAt?.(job.pid) ?? null;
@@ -316,9 +428,124 @@ export async function registerBackgroundJob(
 }
 
 /**
+ * Record a live heartbeat for a registered background job or watcher (T15779).
+ *
+ * Updates `heartbeatAt` (and, when supplied, the job's last known `purpose`,
+ * `pid`, and `heartbeatTtlMs`). Local jobs also refresh `bootId` and `bootAt`
+ * from the active host probe when their PID changes or when migrating a legacy
+ * entry without a boot id.
+ *
+ * @param projectRoot - Absolute project root.
+ * @param id - Registered job id (`job_<8 hex>`).
+ * @param input - Optional updated purpose, pid, or heartbeat TTL.
+ * @param probe - Host probe; defaults to {@link hostBackgroundJobProbe}.
+ * @returns The updated job record.
+ * @throws CleoError INVALID_INPUT for blank purpose or invalid pid / TTL.
+ * @throws CleoError NOT_FOUND when no job has this id.
+ * @example
+ * ```ts
+ * await heartbeatBackgroundJob(root, job.id, { purpose: 'waiting on PR #42 CI' });
+ * ```
+ * @task T15779
+ */
+export async function heartbeatBackgroundJob(
+  projectRoot: string,
+  id: string,
+  input: HeartbeatBackgroundJobInput = {},
+  probe: BackgroundJobProbe = hostBackgroundJobProbe,
+): Promise<SessionBackgroundJob> {
+  if (input.purpose !== undefined && (typeof input.purpose !== 'string' || !input.purpose.trim())) {
+    // @sync-invariant none:input-shape local job heartbeat purpose
+    throw new CleoError(ExitCode.INVALID_INPUT, '--purpose must not be blank');
+  }
+  if (input.pid !== undefined && !validPid(input.pid)) {
+    // @sync-invariant none:input-shape local job heartbeat pid
+    throw new CleoError(ExitCode.INVALID_INPUT, '--pid must be a positive integer');
+  }
+  if (input.heartbeatTtlMs !== undefined && !validHeartbeatTtlMs(input.heartbeatTtlMs)) {
+    // @sync-invariant none:input-shape local job heartbeat ttl
+    throw new CleoError(ExitCode.INVALID_INPUT, '--heartbeat-ttl must be a positive integer (ms)');
+  }
+  const nowIso = new Date(probe.nowMs?.() ?? Date.now()).toISOString();
+  const updated = await updateBackgroundJob(
+    projectRoot,
+    id,
+    (job) => {
+      const local = isLocal(job);
+      const nextBootId =
+        local && (job.bootId == null || input.pid !== undefined)
+          ? (probe.bootId?.() ?? job.bootId ?? null)
+          : job.bootId;
+      const nextBootAt =
+        local && input.pid !== undefined ? new Date(probe.bootAtMs()).toISOString() : job.bootAt;
+      return {
+        ...job,
+        ...(input.purpose !== undefined ? { purpose: redactJsonText(input.purpose.trim()) } : {}),
+        ...(input.pid !== undefined ? { pid: input.pid } : {}),
+        ...(input.heartbeatTtlMs !== undefined ? { heartbeatTtlMs: input.heartbeatTtlMs } : {}),
+        ...(nextBootId !== undefined ? { bootId: nextBootId } : {}),
+        bootAt: nextBootAt,
+        heartbeatAt: nowIso,
+        heartbeatUptimeMs: local ? (probe.uptimeMs?.() ?? job.heartbeatUptimeMs ?? null) : null,
+        heartbeatCount: (job.heartbeatCount ?? 0) + 1,
+      };
+    },
+    probe,
+  );
+  if (!updated) {
+    // @sync-invariant none:local-only missing local registry entry
+    throw new CleoError(ExitCode.NOT_FOUND, `No background job ${id}`, {
+      fix: 'cleo session job list',
+    });
+  }
+  return updated;
+}
+
+/**
+ * Whether a job has opted into heartbeat staleness checking and its heartbeat
+ * has elapsed past its TTL on the current boot (T15779).
+ *
+ * Opt-in when the job was registered with `heartbeatTtlMs`, has recorded at
+ * least one explicit heartbeat (`heartbeatCount > 0`), or carries a stored
+ * `heartbeatAt` distinct from `registeredAt`. Prefers monotonic host uptime
+ * (`heartbeatUptimeMs` vs `probe.uptimeMs()`) so forward wall-clock jumps
+ * never cause false positives, falling back to wall clock only when monotonic
+ * uptime is unavailable.
+ */
+function isHeartbeatStale(job: SessionBackgroundJob, probe: BackgroundJobProbe): boolean {
+  const optedIn =
+    job.heartbeatTtlMs !== undefined ||
+    (typeof job.heartbeatCount === 'number' && job.heartbeatCount > 0) ||
+    (typeof job.heartbeatAt === 'string' && job.heartbeatAt !== job.registeredAt);
+  if (!optedIn) return false;
+  const staleAfterMs = job.heartbeatTtlMs ?? DEFAULT_JOB_HEARTBEAT_STALE_MS;
+  const currentUptimeMs = probe.uptimeMs?.();
+  if (
+    typeof job.heartbeatUptimeMs === 'number' &&
+    Number.isFinite(job.heartbeatUptimeMs) &&
+    typeof currentUptimeMs === 'number' &&
+    Number.isFinite(currentUptimeMs) &&
+    currentUptimeMs >= job.heartbeatUptimeMs
+  ) {
+    return currentUptimeMs - job.heartbeatUptimeMs > staleAfterMs;
+  }
+  if (typeof job.heartbeatAt !== 'string') return false;
+  const heartbeatMs = Date.parse(job.heartbeatAt);
+  if (!Number.isFinite(heartbeatMs)) return false;
+  const nowMs = probe.nowMs?.() ?? Date.now();
+  return nowMs - heartbeatMs > staleAfterMs;
+}
+
+/**
  * Probe one job's state.
  *
- * @remarks Remote liveness stays unknown even after a local reboot.
+ * @remarks Remote liveness stays unknown even after a local reboot. A local
+ * job whose host boot id (or boot time) changed reads `'died-with-host'`
+ * (`'reboot'`). On the same boot, a verified-alive local PID with a matching
+ * `pidStart` outranks a stale heartbeat and stays `'running'`; when the PID is
+ * dead, reused, or unverifiable, an opt-in stale heartbeat reads
+ * `'died-with-host'` (`'stale-heartbeat'`) with its last known purpose, never
+ * `'running'` (T15779).
  * @param job - A registered job.
  * @param probe - Host probe.
  * @returns The job with its state, and whether its script lives in a non-durable path (T14996).
@@ -327,6 +554,7 @@ export async function registerBackgroundJob(
  * const { state } = probeBackgroundJob(job, hostBackgroundJobProbe);
  * ```
  * @task T14923
+ * @task T15779
  */
 export function probeBackgroundJob(
   job: SessionBackgroundJob,
@@ -335,24 +563,60 @@ export function probeBackgroundJob(
   const nonDurable = isNonDurableJob(job);
   const unverified = { ...job, state: 'unknown' as const, goneReason: null, nonDurable };
   if (!isLocal(job)) return unverified;
-  const registeredBoot = Date.parse(job.bootAt);
+  const currentBootId = probe.bootId?.();
   if (
-    Number.isFinite(registeredBoot) &&
-    probe.bootAtMs() - registeredBoot > SAME_BOOT_TOLERANCE_MS
+    typeof job.bootId === 'string' &&
+    job.bootId.trim() !== '' &&
+    typeof currentBootId === 'string' &&
+    currentBootId.trim() !== ''
   ) {
-    return { ...job, state: 'gone', goneReason: 'reboot', nonDurable };
+    if (job.bootId !== currentBootId) {
+      return { ...job, state: 'died-with-host', goneReason: 'reboot', nonDurable };
+    }
+  } else {
+    const registeredBoot = Date.parse(job.bootAt);
+    if (
+      Number.isFinite(registeredBoot) &&
+      probe.bootAtMs() - registeredBoot > SAME_BOOT_TOLERANCE_MS
+    ) {
+      return { ...job, state: 'died-with-host', goneReason: 'reboot', nonDurable };
+    }
   }
   // T15059: a supervised server its supervisor stopped is gone, even while the supervisor exits.
   if (job.server?.stoppedAt) return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
-  if (job.pid === null) return unverified;
-  const alive = probe.isAlive(job.pid);
-  if (alive === false) return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
-  if (!alive || !job.pidStart) return unverified;
-  const start = probe.startedAt?.(job.pid);
-  if (!start) return unverified;
-  return start === job.pidStart
-    ? { ...job, state: 'running', goneReason: null, nonDurable }
-    : { ...job, state: 'gone', goneReason: 'pid-reused', nonDurable };
+
+  // Same boot: verify local PID liveness and start identity FIRST so a live
+  // matching process always outranks a stale heartbeat and never triggers a
+  // duplicate restart (T15779).
+  let pidOutcome: 'exited' | 'pid-reused' | 'unverified' = 'unverified';
+  if (job.pid !== null) {
+    const alive = probe.isAlive(job.pid);
+    if (alive === false) {
+      pidOutcome = 'exited';
+    } else if (alive === true && job.pidStart) {
+      const start = probe.startedAt?.(job.pid);
+      if (start) {
+        if (start === job.pidStart) {
+          return { ...job, state: 'running', goneReason: null, nonDurable };
+        }
+        pidOutcome = 'pid-reused';
+      }
+    }
+  }
+
+  // T15779: when the boot is unchanged and the PID is dead, reused, or
+  // unverifiable, an opt-in stale heartbeat classifies the job died-with-host.
+  if (isHeartbeatStale(job, probe)) {
+    return { ...job, state: 'died-with-host', goneReason: 'stale-heartbeat', nonDurable };
+  }
+
+  if (pidOutcome === 'exited') {
+    return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
+  }
+  if (pidOutcome === 'pid-reused') {
+    return { ...job, state: 'gone', goneReason: 'pid-reused', nonDurable };
+  }
+  return unverified;
 }
 
 /**
@@ -397,10 +661,58 @@ export async function listGoneBackgroundJobs(
   return (await listBackgroundJobs(projectRoot, probe)).filter(isRestartCandidate);
 }
 
+/**
+ * List unheld background jobs that died with the host (reboot or stale heartbeat)
+ * for briefing recovery (T15779).
+ *
+ * @param projectRoot - Absolute project root.
+ * @param probe - Host probe; defaults to {@link hostBackgroundJobProbe}.
+ * @returns Died-with-host jobs with their last known purpose and restart command, oldest first.
+ * @task T15779
+ */
+export async function listDiedBackgroundJobs(
+  projectRoot: string,
+  probe: BackgroundJobProbe = hostBackgroundJobProbe,
+): Promise<BriefingDiedJob[]> {
+  const jobs = await listBackgroundJobs(projectRoot, probe);
+  return jobs
+    .filter(
+      (
+        job,
+      ): job is SessionBackgroundJobStatus & {
+        state: 'died-with-host';
+        goneReason: 'reboot' | 'stale-heartbeat';
+      } =>
+        job.state === 'died-with-host' &&
+        (job.goneReason === 'reboot' || job.goneReason === 'stale-heartbeat') &&
+        job.restartHold === undefined,
+    )
+    .map((job) => ({
+      id: job.id,
+      ...(job.kind !== undefined ? { kind: job.kind } : {}),
+      sessionId: job.sessionId,
+      ...(job.owner !== undefined ? { owner: job.owner } : {}),
+      ...(job.target !== undefined ? { target: job.target } : {}),
+      purpose: job.purpose,
+      pid: job.pid,
+      bootId: job.bootId ?? null,
+      heartbeatAt: job.heartbeatAt ?? null,
+      state: job.state,
+      goneReason: job.goneReason,
+      restartCommand: job.restartHint,
+      nonDurable: job.nonDurable,
+    }));
+}
+
 const jobLookup = { cli: 'cleo session job list', mcp: 'cleo_session_job_list {}' };
 
 /** Most urgent first. */
-const JOB_ORDER: readonly SessionBackgroundJobStatus['state'][] = ['gone', 'unknown', 'running'];
+const JOB_ORDER: readonly SessionBackgroundJobStatus['state'][] = [
+  'died-with-host',
+  'gone',
+  'unknown',
+  'running',
+];
 
 /** Only an explicit target opts a restart hint into the resume view. */
 function harnessJobView(jobs: SessionBackgroundJobStatus[]): ResumeHarnessJobs | undefined {
@@ -490,7 +802,7 @@ export async function registeredJobRecovery(
     };
   }
   if (!jobs.length) return { stoppedJobs: [] };
-  const counts = { held: 0, running: 0, gone: 0, unknown: 0 };
+  const counts = { held: 0, running: 0, 'died-with-host': 0, gone: 0, unknown: 0 };
   const preview: SessionRegisteredJobs['preview'] = [];
   let truncated = false;
   const clip = (value: string) => {
@@ -499,7 +811,7 @@ export async function registeredJobRecovery(
     return value.slice(0, 95) + '…';
   };
   // Keep held work visible even after a long history of stopped workers.
-  for (const group of ['held', 'running', 'unknown', 'gone'] as const) {
+  for (const group of ['held', 'running', 'died-with-host', 'unknown', 'gone'] as const) {
     for (const job of jobs) {
       if ((job.restartHold === undefined ? job.state : 'held') !== group) continue;
       counts[group]++;
@@ -537,7 +849,7 @@ export async function registeredJobRecovery(
  * ```
  */
 export function isRestartCandidate(job: SessionBackgroundJobStatus): boolean {
-  return job.state === 'gone' && job.restartHold === undefined;
+  return isJobGone(job.state) && job.restartHold === undefined;
 }
 
 /** Persist an intentional restart hold without changing the process or its instructions. */
@@ -606,6 +918,7 @@ export async function updateBackgroundJob(
   projectRoot: string,
   id: string,
   change: (job: SessionBackgroundJob) => SessionBackgroundJob,
+  probe: BackgroundJobProbe = hostBackgroundJobProbe,
 ): Promise<SessionBackgroundJob | null> {
   const path = registryPath(projectRoot);
   return withLock(path, async () => {
@@ -617,9 +930,7 @@ export async function updateBackgroundJob(
     // A supervised server attaches its PID after registration.
     if (next.pid !== current.pid)
       next.pidStart =
-        next.pid !== null && isLocal(next)
-          ? (hostBackgroundJobProbe.startedAt?.(next.pid) ?? null)
-          : null;
+        next.pid !== null && isLocal(next) ? (probe.startedAt?.(next.pid) ?? null) : null;
     registry.jobs[index] = next;
     await atomicWriteJson(path, registry);
     return next;

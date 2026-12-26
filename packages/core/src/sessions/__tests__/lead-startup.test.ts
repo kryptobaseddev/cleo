@@ -218,6 +218,7 @@ describe('lead startup host', () => {
     const jobs = {
       available: true,
       items: [
+        { id: 'job_3', status: 'died-with-host', needsRearm: true, rearmCommand: './deploy' },
         { id: 'job_2', status: 'live', needsRearm: false },
         { id: 'job_1', kind: 'watcher', status: 'gone', needsRearm: true, rearmCommand: './watch' },
       ],

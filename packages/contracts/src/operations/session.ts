@@ -522,6 +522,12 @@ export interface SessionBriefingShowResult {
   pipelineStage?: SessionBriefingPipelineStage;
   /** Non-fatal warnings emitted during briefing computation. */
   warnings?: string[];
+  /**
+   * Background jobs and watchers that died with the host (reboot or stale heartbeat)
+   * and are eligible for restart (unheld), surfaced on the first briefing after an
+   * unclean stop (T15779).
+   */
+  diedJobs?: BriefingDiedJob[];
   /** Brain memory context (omitted when memory store unavailable). */
   memoryContext?: SessionBriefingMemoryContext;
   /**
@@ -832,6 +838,36 @@ export interface SessionBackgroundJob {
   registeredAt: string;
   /** ISO boot time of the machine at registration. */
   bootAt: string;
+  /**
+   * Kernel host boot session identifier captured at registration or heartbeat
+   * (`/proc/sys/kernel/random/boot_id` on Linux, `kern.bootsessionuuid` on macOS).
+   * `null` for remote jobs or platforms without a boot UUID; absent on pre-T15779 entries.
+   */
+  bootId?: string | null;
+  /**
+   * ISO timestamp of the job's last recorded heartbeat (initialized at registration
+   * and refreshed by `heartbeatBackgroundJob` / `cleo session job heartbeat`, T15779).
+   * Absent on pre-T15779 entries.
+   */
+  heartbeatAt?: string;
+  /**
+   * Monotonic host uptime in milliseconds when the last heartbeat (or registration)
+   * was recorded (T15779). Used to detect heartbeat staleness without false positives
+   * from forward wall-clock jumps. `null` for remote jobs or platforms without uptime.
+   */
+  heartbeatUptimeMs?: number | null;
+  /**
+   * Number of explicit heartbeats recorded via `heartbeatBackgroundJob` after
+   * registration (T15779). Heartbeat staleness is opt-in: active when `heartbeatTtlMs`
+   * is set or at least one explicit heartbeat has been recorded.
+   */
+  heartbeatCount?: number;
+  /**
+   * Optional per-job heartbeat staleness window in milliseconds (T15779).
+   * Passing this opts the job into heartbeat staleness checks (default 5 min once
+   * opted in via `heartbeatTtlMs` or an explicit heartbeat).
+   */
+  heartbeatTtlMs?: number;
   /** Set for a server started under supervision by `cleo run --class server` (T15059). */
   server?: SessionSupervisedServer;
 }
@@ -891,17 +927,58 @@ export interface SessionSupervisedServer {
   peakFootprintBytes: number;
 }
 
-/** A registered background job with its probed state (T14923). */
+/** A registered background job with its probed state (T14923, T15779). */
 export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
-  /** Only a matching local process identity establishes `running`. */
-  state: 'running' | 'gone' | 'unknown';
-  /** Evidence that the original process is gone. */
-  goneReason: 'reboot' | 'exited' | 'pid-reused' | null;
+  /**
+   * Probed job state.
+   * - `running`: matching local process identity (`pid` + `pidStart`) on the same boot.
+   * - `died-with-host`: host rebooted (`bootId` / `bootAt` changed), or an opt-in
+   *   heartbeat went stale while the PID is dead or unverifiable on the same boot (T15779).
+   * - `gone`: local process exited, was stopped by its supervisor, or its PID was reused on the same boot.
+   * - `unknown`: remote job or local job whose liveness cannot be verified.
+   */
+  state: 'running' | 'gone' | 'died-with-host' | 'unknown';
+  /** Evidence that the original process is gone or died with the host. */
+  goneReason: 'reboot' | 'stale-heartbeat' | 'exited' | 'pid-reused' | null;
   /**
    * `true` when the job's command or restart hint names a session scratchpad
    * or temp directory, which a reboot or temp cleanup deletes: move the script
    * into the project before relying on the restart (T14996).
    */
+  nonDurable: boolean;
+}
+
+/**
+ * A background job or watcher that died with the host (reboot or stale heartbeat)
+ * and has no active restart hold, surfaced in `cleo briefing` with its restart
+ * command (T15779).
+ */
+export interface BriefingDiedJob {
+  /** Registry id (`job_<8 hex>`). */
+  id: string;
+  /** Kind of work (`background` | `watcher` | `worker` | `remote`), when set. */
+  kind?: SessionBackgroundJob['kind'];
+  /** Owner session that registered the job. */
+  sessionId: string;
+  /** Responsible agent or session, when set. */
+  owner?: string;
+  /** Task or PR target, when set. */
+  target?: string;
+  /** Last known purpose of the job. */
+  purpose: string;
+  /** Last recorded process id, or null when unknown. */
+  pid: number | null;
+  /** Host boot id recorded for the job, or null when unavailable. */
+  bootId: string | null;
+  /** ISO timestamp of the job's last recorded heartbeat, or null on legacy entries. */
+  heartbeatAt: string | null;
+  /** Always `'died-with-host'`; never active. */
+  state: 'died-with-host';
+  /** Evidence that the job died with the host. */
+  goneReason: 'reboot' | 'stale-heartbeat';
+  /** Redacted command or instruction to restart the job manually. Never auto-executed. */
+  restartCommand: string;
+  /** True when the command or restart command references a non-durable temp/scratchpad path. */
   nonDurable: boolean;
 }
 
@@ -1101,6 +1178,8 @@ export type SessionOps = {
           | 'purpose'
           | 'pid'
           | 'sessionId'
+          | 'bootId'
+          | 'heartbeatAt'
           | 'state'
           | 'goneReason'
           | 'nonDurable'

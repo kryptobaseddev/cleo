@@ -538,7 +538,9 @@ async function sessionLintOp(params: SessionLintParams) {
 async function sessionJobListOp(
   params: SessionContracts['job.list'][0],
 ): Promise<SessionContracts['job.list'][1]> {
-  const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+  const { isJobGone, listBackgroundJobs } = await import(
+    '@cleocode/core/sessions/background-jobs.js'
+  );
   const jobs = await listBackgroundJobs(getProjectRoot());
   // Agent inspection omits launch arguments and log paths. The board provides
   // recovery instructions for unheld jobs whose processes have exited.
@@ -547,18 +549,33 @@ async function sessionJobListOp(
       .filter(
         (job) =>
           (params.id === undefined || params.id === job.id) &&
-          (!params.gone || job.state === 'gone'),
+          (!params.gone || isJobGone(job.state)),
       )
-      .map(({ id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold }) => ({
-        id,
-        purpose,
-        pid,
-        sessionId,
-        state,
-        goneReason,
-        nonDurable,
-        restartHold,
-      })),
+      .map(
+        ({
+          id,
+          purpose,
+          pid,
+          sessionId,
+          bootId,
+          heartbeatAt,
+          state,
+          goneReason,
+          nonDurable,
+          restartHold,
+        }) => ({
+          id,
+          purpose,
+          pid,
+          sessionId,
+          bootId,
+          heartbeatAt,
+          state,
+          goneReason,
+          nonDurable,
+          restartHold,
+        }),
+      ),
   };
 }
 

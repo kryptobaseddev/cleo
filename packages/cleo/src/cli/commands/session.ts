@@ -681,6 +681,10 @@ const jobAddCommand = defineCommand({
       type: 'string',
       description: 'Local process id. Remote jobs are never probed locally.',
     },
+    'heartbeat-ttl': {
+      type: 'string',
+      description: 'Heartbeat staleness threshold in ms (default 300000).',
+    },
   },
   async run({ args }) {
     const sessionId = await lookupCliSession();
@@ -705,9 +709,39 @@ const jobAddCommand = defineCommand({
       remoteId: args['remote-id'],
       host: args.host,
       ...(args.pid !== undefined ? { pid: Number(args.pid) } : {}),
+      ...(args['heartbeat-ttl'] !== undefined
+        ? { heartbeatTtlMs: Number(args['heartbeat-ttl']) }
+        : {}),
       sessionId,
     });
     cliOutput({ job }, { command: 'session job add', operation: 'session.job.add' });
+  },
+});
+
+/** cleo session job heartbeat — refresh a registered background job's heartbeat (T15779). */
+const jobHeartbeatCommand = defineCommand({
+  meta: {
+    name: 'heartbeat',
+    description:
+      'Record a live heartbeat for a registered background job or watcher (and optionally update its purpose)',
+  },
+  args: {
+    id: { type: 'positional', description: 'Job id (job_...)', required: true },
+    purpose: { type: 'string', description: 'Updated last-known purpose of the job' },
+    pid: { type: 'string', description: 'Updated local process id' },
+    'heartbeat-ttl': { type: 'string', description: 'Updated heartbeat staleness threshold in ms' },
+  },
+  async run({ args }) {
+    const { getProjectRoot } = await import('@cleocode/core');
+    const { heartbeatBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+    const job = await heartbeatBackgroundJob(await getProjectRoot(), String(args.id), {
+      ...(args.purpose !== undefined ? { purpose: String(args.purpose) } : {}),
+      ...(args.pid !== undefined ? { pid: Number(args.pid) } : {}),
+      ...(args['heartbeat-ttl'] !== undefined
+        ? { heartbeatTtlMs: Number(args['heartbeat-ttl']) }
+        : {}),
+    });
+    cliOutput({ job }, { command: 'session job heartbeat', operation: 'session.job.heartbeat' });
   },
 });
 
@@ -723,11 +757,13 @@ const jobListCommand = defineCommand({
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core');
-    const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
+    const { isJobGone, listBackgroundJobs } = await import(
+      '@cleocode/core/sessions/background-jobs.js'
+    );
     const all = await listBackgroundJobs(await getProjectRoot());
     const jobs = all.filter(
       (job) =>
-        (!args.gone || job.state === 'gone') && (args.id === undefined || job.id === args.id),
+        (!args.gone || isJobGone(job.state)) && (args.id === undefined || job.id === args.id),
     );
     cliOutput({ jobs }, { command: 'session job list', operation: 'session.job.list' });
   },
@@ -833,6 +869,7 @@ const jobCommand = defineCommand({
   },
   subCommands: {
     add: jobAddCommand,
+    heartbeat: jobHeartbeatCommand,
     list: jobListCommand,
     hold: jobHoldCommand,
     release: jobReleaseCommand,

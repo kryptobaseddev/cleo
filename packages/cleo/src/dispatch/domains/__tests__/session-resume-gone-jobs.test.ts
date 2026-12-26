@@ -53,12 +53,15 @@ describe('session resume lists gone background jobs (T14923)', () => {
     const fresh = new SessionHandler();
     const result = await fresh.mutate('resume', { sessionId: 'successor' });
     expect(result.data).toMatchObject({
-      registeredJobs: { counts: { held: 1 }, preview: [{ id, state: 'gone', holdReason: reason }] },
+      registeredJobs: {
+        counts: { held: 1 },
+        preview: [{ id, state: 'died-with-host', holdReason: reason }],
+      },
       goneBackgroundJobs: [],
     });
     const inspected = await fresh.query('job.list', { id, gone: true });
     expect(inspected.data).toMatchObject({
-      jobs: [{ id, state: 'gone', restartHold: { reason } }],
+      jobs: [{ id, state: 'died-with-host', restartHold: { reason } }],
     });
     expect(JSON.stringify([result.data, inspected.data])).not.toContain('private');
     const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
@@ -101,7 +104,7 @@ describe('session resume lists gone background jobs (T14923)', () => {
       expect.objectContaining({
         id: 'job_deadbeef',
         restartHint: 'nohup ./watch.sh &',
-        state: 'gone',
+        state: 'died-with-host',
         goneReason: 'reboot',
       }),
     ]);

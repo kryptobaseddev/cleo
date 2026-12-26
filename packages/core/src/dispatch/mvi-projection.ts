@@ -1084,6 +1084,10 @@ function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed
       trimmed.push('/projectHandoff/workstreams');
     }
   }
+  const diedJobs = root['diedJobs'];
+  if (Array.isArray(diedJobs) && diedJobs.length > 0) {
+    protect('diedJobs', diedJobs.slice(0, 3));
+  }
   const unowned = root['unownedClaims'];
   if (isRecord(unowned) && Array.isArray(unowned['items'])) {
     protect('unownedClaims', { ...unowned, items: unowned['items'].slice(0, 1) });

@@ -44,6 +44,7 @@ import type {
 } from '@cleocode/contracts/operations/session.js';
 import { CleoError } from '../errors.js';
 import {
+  heartbeatBackgroundJob,
   hostBackgroundJobProbe,
   listBackgroundJobs,
   registerBackgroundJob,
@@ -707,6 +708,19 @@ export async function superviseServer(
         if (reason === null && nowMs >= nextDispatchCheckMs) {
           nextDispatchCheckMs = nowMs + deps.dispatchCheckMs;
           if ((await deps.dispatchLive(projectRoot, job)) === false) reason = 'dispatch-ended';
+          else {
+            // T15779: refresh the job's heartbeat on each live dispatch check so a
+            // running supervised server never ages into `died-with-host`.
+            await heartbeatBackgroundJob(
+              projectRoot,
+              jobId,
+              {},
+              {
+                ...hostBackgroundJobProbe,
+                nowMs: () => nowMs,
+              },
+            ).catch(() => undefined);
+          }
         }
         if (reason === null) await wait(deps.sampleMs, options.stop);
       }

@@ -98,11 +98,7 @@ export function withheldRecoveryCommands(
     if (dropped(section) || cut) commands[section] = briefingRecoveryCommand(section, { scope });
   }
   // A cap on the whole briefing need not leave any part of the alert in the view.
-  const alerts =
-    original && typeof original === 'object' && 'stuckAgents' in original
-      ? original.stuckAgents
-      : undefined;
-  for (const key of ['lessons', 'currentGuidance', 'stuckAgents']) {
+  for (const key of ['lessons', 'currentGuidance', 'stuckAgents', 'diedJobs']) {
     const rows = data[key];
     const cut = trimmed.some(
       (path) =>
@@ -110,11 +106,15 @@ export function withheldRecoveryCommands(
     );
     // The token budget records an empty array as two JSON bytes.
     const withheldBytes = dropped(key) ? (withheld as Record<string, number>)[key] : 0;
+    const origRows =
+      original && typeof original === 'object' && key in original
+        ? (original as Record<string, unknown>)[key]
+        : undefined;
     const missingAlerts =
-      key === 'stuckAgents' &&
-      Array.isArray(alerts) &&
-      alerts.length > 0 &&
-      JSON.stringify(rows) !== JSON.stringify(alerts);
+      (key === 'stuckAgents' || key === 'diedJobs') &&
+      Array.isArray(origRows) &&
+      origRows.length > 0 &&
+      JSON.stringify(rows) !== JSON.stringify(origRows);
     if (withheldBytes > 2 || cut || missingAlerts)
       // The parent command also has subcommands. A separate value is parsed as a verb.
       commands[key] = `cleo briefing --field /data/${key}${scope ? ' --scope=' + scope : ''}`;

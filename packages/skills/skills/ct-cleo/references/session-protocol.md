@@ -41,21 +41,39 @@ Use the real local PID when available. Keep secrets out of commands.
 ```bash
 cleo session job add --kind watcher --owner lead --target '#42' --command './watch 42' --purpose 'Watch PR checks' --restart './watch 42' --pid 4242
 cleo session job add --kind remote --host lab --remote-id run-7 --owner lead --target T321 --command './submit' --purpose 'Run checks' --restart './submit'
-cleo session job list --gone       # includes jobs on hold
+cleo session job heartbeat job_1a2b3c4d --purpose 'Waiting on PR #42 CI'
+cleo session job list --gone       # includes died-with-host and held jobs
 cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-registered
 ```
 
 Use `--kind worker` with an Orca dispatch ID in `--remote-id`, or
 `--kind background` for a loop. The owner defaults to the registering
-session. The machine-local registry lives in `.cleo/background-jobs.json`.
+session. Each local registration records its owner session, purpose, pid,
+host boot id (`bootId`) and heartbeat (`heartbeatAt`). The machine-local
+registry lives in `.cleo/background-jobs.json`.
+
+Heartbeat staleness is opt-in: a job registered with `--heartbeat-ttl <ms>`
+or updated with `cleo session job heartbeat <id>` enters staleness tracking
+(default 5-minute TTL; heartbeat every 1–2 minutes, or at less than half of
+`--heartbeat-ttl`, using monotonic host uptime so forward wall-clock jumps
+never false-alarm). Watchers that never pass `--heartbeat-ttl` or call
+`heartbeat` rely on `bootId` and PID verification and never age out after
+5 minutes. On the same boot, a verified-alive local PID with a matching
+`pidStart` always outranks a stale heartbeat and stays `running`.
 
 Check `harnessJobs.items` for the target, owner, status and re-arm command.
-A local exit, reused PID or reboot marks the job gone. A missing start
-identity, remote job or different host gives unknown status. Check those
-jobs with their owner. Resume never executes the command. It withholds
-commands for held jobs. The typed handoff view lists gone, unknown,
-then live jobs in the room its notes and tasks leave. `rearmBytes` marks a cut
-command. For it, or for omitted jobs, run `cleo session job list`.
+A host reboot (changed `bootId` or boot time) or an opt-in stale heartbeat
+when the PID is dead or unverifiable marks a local job `died-with-host`
+with its last known purpose — never `running` — and the first `cleo briefing`
+after an unclean stop lists unheld `died-with-host` jobs in `diedJobs` with
+their `restartCommand`. A local exit or reused PID on the same boot (with no
+stale opt-in heartbeat) marks the job `gone`. A missing start identity,
+remote job or different host gives `unknown` status. Check those jobs with
+their owner. Resume and briefing never execute restart commands and withhold
+them for held jobs. The typed handoff view lists died-with-host, gone,
+unknown, then live jobs in the room its notes and tasks leave.
+`rearmBytes` marks a cut command. For it, or for omitted jobs, run
+`cleo session job list`.
 
 ### Standing directives
 

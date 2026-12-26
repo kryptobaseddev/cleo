@@ -80,6 +80,7 @@ import {
 } from '../resume-board.js';
 import { resizeResumeGitPage } from '../resume-git.js';
 import { resolveTerminalKeys } from '../terminal-identity.js';
+import { mockJobHost } from './helpers/job-host.js';
 
 /** Persist a real pinned document and its native identity/head in the fixture project. */
 async function anchorDocument(projectRoot = root, content = '# Project index\nCurrent roots.\n') {
@@ -670,6 +671,7 @@ describe('T15395 historical PR revisions', () => {
 
 it('T15643: resume reports each tracked job and never executes a re-arm command', async () => {
   const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+  const { livePid, exitedPid } = mockJobHost();
   const marker = join(root, 'unexpected-restart');
   const job = {
     owner: 'lead',
@@ -683,17 +685,15 @@ it('T15643: resume reports each tracked job and never executes a re-arm command'
     ...job,
     kind: 'watcher',
     target: '#42',
-    pid: process.pid,
+    pid: livePid,
   });
   await registerBackgroundJob(root, { ...job, kind: 'worker', remoteId: 'orca-12' });
   await registerBackgroundJob(root, { ...job, kind: 'remote', host: 'lab', remoteId: 'run-7' });
-  const stopped = await registerBackgroundJob(root, job, {
-    bootAtMs: () => 0,
-    isAlive: () => false,
-  });
+  const stopped = await registerBackgroundJob(root, { ...job, pid: exitedPid });
   const options = { prs: false, mbx: false };
   const fit = await computeFittedResumeBoard(root, options);
   expect(fit.withinBudget).toBe(true);
+  expect(fit.board.stoppedJobs).toMatchObject([{ id: stopped.id, goneReason: 'exited' }]);
   expect(fit.board.harnessJobs).toMatchObject({
     available: true,
     omitted: 0,
@@ -740,6 +740,7 @@ it('T15643: oversized commands are omitted whole with a lookup for every hidden 
 
 it('T15643: an oversized job and six live jobs cannot hide an older gone job', async () => {
   const { registerBackgroundJob } = await import('../background-jobs.js');
+  const { livePid, exitedPid } = mockJobHost();
   const job = {
     sessionId: 'lead',
     target: 'T123',
@@ -747,8 +748,8 @@ it('T15643: an oversized job and six live jobs cannot hide an older gone job', a
     purpose: 'CI',
     restartHint: 'watch',
   };
-  const gone = await registerBackgroundJob(root, job, { bootAtMs: () => 0, isAlive: () => false });
-  for (let i = 0; i < 6; i++) await registerBackgroundJob(root, { ...job, pid: process.pid });
+  const gone = await registerBackgroundJob(root, { ...job, pid: exitedPid });
+  for (let i = 0; i < 6; i++) await registerBackgroundJob(root, { ...job, pid: livePid });
   const large = await registerBackgroundJob(root, { ...job, restartHint: 'x'.repeat(700) });
   const { harnessJobs } = await readResumeLead(root, false);
   expect(harnessJobs?.items[0]).toMatchObject({ id: gone.id, status: 'gone', needsRearm: true });
@@ -761,6 +762,7 @@ it('T15643: an oversized job and six live jobs cannot hide an older gone job', a
 
 it('T15362: shows the held watcher first, even with a live deploy loop and older jobs', async () => {
   const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+  const { livePid, previousBoot } = mockJobHost();
   const options = { prs: false, mbx: false, limit: 1 };
   const job = {
     sessionId: 'previous',
@@ -769,9 +771,8 @@ it('T15362: shows the held watcher first, even with a live deploy loop and older
     restartHint: 'private-hint',
   };
   for (let i = 0; i < 6; i++) await registerBackgroundJob(root, job);
-  await registerBackgroundJob(root, { ...job, purpose: 'deploy', pid: process.pid });
-  const beforeBoot = { isAlive: () => false, bootAtMs: () => 1 };
-  const watch = await registerBackgroundJob(root, { ...job, purpose: 'merge' }, beforeBoot);
+  await registerBackgroundJob(root, { ...job, purpose: 'deploy', pid: livePid });
+  const watch = await registerBackgroundJob(root, { ...job, purpose: 'merge' }, previousBoot);
   await holdBackgroundJob(root, watch.id, 'Wait for release');
   const summary = await computeResumeSummary(root);
   const board = await computeResumeBoard(root, options);
@@ -779,20 +780,26 @@ it('T15362: shows the held watcher first, even with a live deploy loop and older
   expect(summary.registeredJobs).toMatchObject({
     available: true,
     truncated: true,
-    counts: { held: 1, running: 1, unknown: 6, gone: 0 },
+    counts: { held: 1, running: 1, 'died-with-host': 0, unknown: 6, gone: 0 },
     cli: 'cleo session job list',
     mcp: 'cleo_session_job_list {}',
   });
   expect(summary.registeredJobs?.preview).toHaveLength(4);
   expect(summary.registeredJobs?.preview.slice(0, 2)).toMatchObject([
-    { id: watch.id, state: 'gone', holdReason: 'Wait for release' },
+    { id: watch.id, state: 'died-with-host', holdReason: 'Wait for release' },
     { purpose: 'deploy', state: 'running' },
   ]);
   expect(board.stoppedJobs).toEqual([]);
   expect(JSON.stringify(summary.registeredJobs)).not.toMatch(/private-|x{100}/);
-  const stopped = await registerBackgroundJob(root, { ...job, purpose: 'restartable' }, beforeBoot);
-  expect((await computeResumeBoard(root, options)).stoppedJobs.map((j) => j.id)).toEqual([
-    stopped.id,
+  const stopped = await registerBackgroundJob(
+    root,
+    { ...job, purpose: 'restartable', target: '#42' },
+    previousBoot,
+  );
+  const resumed = await computeResumeBoard(root, options);
+  expect(resumed.stoppedJobs).toMatchObject([{ id: stopped.id, goneReason: 'reboot' }]);
+  expect(resumed.harnessJobs?.items).toMatchObject([
+    { id: stopped.id, status: 'died-with-host', needsRearm: true, rearmCommand: job.restartHint },
   ]);
 });
 
@@ -1677,18 +1684,16 @@ describe('project anchors beyond recent sessions', () => {
     describe('T15643 jobs never displace lead evidence', () => {
       const addJobs = async () => {
         const { registerBackgroundJob } = await import('../background-jobs.js');
+        const { exitedPid } = mockJobHost();
         for (let i = 0; i < 5; i++)
-          await registerBackgroundJob(
-            root,
-            {
-              sessionId: 'lead',
-              target: 'T9001',
-              command: 'watch',
-              purpose: 'CI',
-              restartHint: 'watch 42 --until-merged',
-            },
-            { bootAtMs: () => 0, isAlive: () => false },
-          );
+          await registerBackgroundJob(root, {
+            sessionId: 'lead',
+            target: 'T9001',
+            command: 'watch',
+            purpose: 'CI',
+            restartHint: 'watch 42 --until-merged',
+            pid: exitedPid + i,
+          });
       };
       const bytes = (board: object) => Buffer.byteLength(JSON.stringify(board));
       // Optional observations are added after the evidence is fitted.
@@ -3986,17 +3991,15 @@ describe('project anchors beyond recent sessions', () => {
 
             // T15786: a crowded legacy checkpoint retains all five revisions.
             const { registerBackgroundJob } = await import('../background-jobs.js');
-            const job = await registerBackgroundJob(
-              root,
-              {
-                sessionId: 'lead',
-                target: 'T9001',
-                command: 'watch',
-                purpose: 'CI',
-                restartHint: 'watch 430',
-              },
-              { bootAtMs: () => 0, isAlive: () => false },
-            );
+            const { exitedPid } = mockJobHost();
+            const job = await registerBackgroundJob(root, {
+              sessionId: 'lead',
+              target: 'T9001',
+              command: 'watch',
+              purpose: 'CI',
+              restartHint: 'watch 430',
+              pid: exitedPid,
+            });
             note('T9003', stamp + 'STOP until independently verified.');
             const action = 'Next #430 after 2 reviews.';
             continuation({ savedNextAction: action });
