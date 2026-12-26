@@ -27,6 +27,9 @@ jobs:
   build:
     name: Build (macos-latest)
     runs-on: macos-latest
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -76,10 +79,15 @@ jobs:
           done
           mkdir -p "$RUNNER_TEMP/build-output"
           tar -czf "$RUNNER_TEMP/build-output/build-output.tgz" -T "$list"
+      # Each shard must partition against the same snapshot (T12768).
+      - name: Fetch macOS shard timings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-duration-shards.mjs fetch --macos --out "$RUNNER_TEMP/build-output/shard-timings.json"
       - uses: actions/upload-artifact@v4
         with:
           name: build-output-macos-main
-          path: ${{ runner.temp }}/build-output/build-output.tgz
+          path: ${{ runner.temp }}/build-output
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
@@ -92,7 +100,7 @@ jobs:
     strategy:
       matrix:
         # Keep in step with MACOS_SHARDS in scripts/ci-platform-matrix.mjs.
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
       fail-fast: false
     steps:
       - uses: actions/checkout@v4
@@ -125,8 +133,10 @@ jobs:
         uses: ./.github/actions/install-ripgrep
       - name: Generate SvelteKit type stubs (required for studio tests)
         run: pnpm --filter @cleocode/studio exec svelte-kit sync
-      - name: Run unit tests (shard ${{ matrix.shard }}/8)
+      - name: Run unit tests (shard ${{ matrix.shard }}/10)
         shell: bash
+        env:
+          VITEST_SHARD_TIMINGS: ${{ runner.temp }}/build-output/shard-timings.json
         # retry=2 as in ci.yml's macOS shards (T10490).
         # T14902 nit 5: through the same wrapper as ci.yml, so a hung shard is
         # killed after 10 silent minutes with the hung file named, and a runner
@@ -137,7 +147,16 @@ jobs:
           node scripts/ci-flaky-quarantine.mjs run \
             --log /tmp/vitest-shard${{ matrix.shard }}.log \
             --report "$RUNNER_TEMP/flaky-report.json" \
-            -- --shard=${{ matrix.shard }}/8 --retry=2
+            --timings "$RUNNER_TEMP/test-timings.json" \
+            -- --shard=${{ matrix.shard }}/10 --retry=2
+      - name: Upload macOS test timings
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-timings-macos-latest-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-timings.json
+          if-no-files-found: error
+          retention-days: 7
 
   # T14104: a failure files work instead of waiting for someone to notice.
   # One open issue at a time: a new failure comments on it, so the merge sweep

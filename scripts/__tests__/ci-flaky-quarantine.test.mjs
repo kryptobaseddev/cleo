@@ -507,6 +507,8 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
             path.join(dir, 'log'),
             '--report',
             out,
+            '--timings',
+            path.join(dir, 'timings.json'),
             '--',
             '--shard=1/4',
             '--retry=2',
@@ -557,6 +559,27 @@ if (process.argv[2] === 'api' && process.argv[3] === 'graphql') process.stdout.w
     expect(attempts()).toBe(1);
     expect(readFileSync(path.join(dir, 'log'), 'utf8')).toContain('fake vitest attempt 0');
     expect(r.report).toBeNull();
+  });
+
+  it('reports the five slowest files in descending order without truncating the timings', () => {
+    const summary = path.join(dir, 'summary');
+    const testResults = [1, 4, 2, 5, 3, 6].map((n) => ({
+      name: path.join(dir, `file${n}.test.ts`),
+      startTime: 100,
+      endTime: 100 + n * 1000,
+      status: 'passed',
+      assertionResults: [{ status: 'passed' }],
+    }));
+    const r = run(fakeVitest([{ code: 0, report: JSON.stringify({ testResults }) }]), [], {
+      GITHUB_STEP_SUMMARY: summary,
+    });
+    expect(r.code).toBe(0);
+    const text = readFileSync(summary, 'utf8');
+    expect(text).toContain('6.0s  file6.test.ts');
+    expect(text.match(/file\d/g)).toEqual(['file6', 'file5', 'file4', 'file3', 'file2']);
+    const timings = JSON.parse(readFileSync(path.join(dir, 'timings.json'), 'utf8'));
+    expect(timings.files['file1.test.ts']).toBe(1000);
+    expect(timings.results['file1.test.ts'].passed).toBe(1);
   });
 
   it('a test that fails, then passes on a re-run of its file, is a flake: exit 0 and reported', () => {
