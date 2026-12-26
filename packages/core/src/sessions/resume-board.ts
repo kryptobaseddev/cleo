@@ -856,6 +856,28 @@ function checkSummaries(ci: ResumeLeadChecks) {
   ];
 }
 
+type LeadSnapshot = Awaited<ReturnType<typeof projectLeadSnapshot>>;
+
+/**
+ * Passive lead board. Each projection adds or omits evidence to fit the byte limit.
+ * Keep one shape so declaration emit need not enumerate every combination.
+ */
+export interface ResumeLeadBoard extends Omit<LeadSnapshot, 'mcp' | 'withheldRead' | 'prCheck'> {
+  mcp?: string;
+  withheldRead?: string;
+  prCheck: LeadSnapshot['prCheck'] & Pick<ResumeLeadView['prs'], 'ci' | 'savedPrQueue'>;
+  openPrHeads?: Awaited<ReturnType<typeof import('./resume-lead.js').remainingLeadHeads>>;
+  recentSessionHolds?: SessionHoldPage['holds'] | string;
+  sessionHoldsIncomplete?: string;
+  unscannedSessions?: number;
+  omittedSessionHolds?: number;
+  localOrca?: typeof workerLookup;
+  governed?: ResumeLeadView['workers']['governed'];
+  reviewChildTasks?: ResumeLeadView['reviewChildTasks'];
+  checkpointAge?: ResumeLeadCheckpointAge;
+  omittedFields?: string[];
+}
+
 /**
  * Opt-in passive lead view. One bounded read of declared roots, never a guess
  * from titles, the newest worker or mailbox text. No recovery or transfers.
@@ -870,7 +892,7 @@ export async function readResumeLead(
   prs = false,
   compact = false,
   refresh = false,
-) {
+): Promise<ResumeLeadBoard> {
   const { board, live, age: saved } = await readLeadBoard(projectRoot, mbx, prs, compact, refresh);
   // T15773: only explain references visible on this page. A diagnostic may
   // spend spare bytes, never displace a hold, job, crash receipt or cursor.
@@ -879,7 +901,7 @@ export async function readResumeLead(
     board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
   );
   const limit = pageLimit - 144;
-  const explain = async (page: typeof board & { checkpointAge?: ResumeLeadCheckpointAge }) => {
+  const explain = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     if (page.handoff.success || !live || page.prCheck.state !== 'live') return page;
     const first = page.roots[0];
     const note = first?.history?.historicalCheckpoint ?? first?.note;
@@ -896,7 +918,7 @@ export async function readResumeLead(
     };
     return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : page;
   };
-  const finish = async (page: Parameters<typeof explain>[0]) => {
+  const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const result = await explain(page);
     if (live?.ci && result.prCheck.state === 'live') {
       // The dispatcher adds at least 114 bytes for refreshCursor and leaves 24
@@ -910,7 +932,10 @@ export async function readResumeLead(
         const expanded = { ...result, prCheck: { ...result.prCheck, ci } };
         if (Buffer.byteLength(JSON.stringify(expanded)) <= ceiling) return expanded;
       }
-      const counted = { ...result, prCheck: { ...result.prCheck, ci: { omitted: true } } };
+      const counted: ResumeLeadBoard = {
+        ...result,
+        prCheck: { ...result.prCheck, ci: { omitted: true } },
+      };
       if (Buffer.byteLength(JSON.stringify(counted)) <= ceiling) return counted;
       const terse = {
         ...counted,
@@ -1015,7 +1040,7 @@ async function readLeadBoard(
     registeredJobRecovery(projectRoot, [], Number.MAX_SAFE_INTEGER, registry),
     readGovernedRuns(projectRoot, registry),
   ]);
-  const render = async (directives?: ResumeDirectives, lean = false) => {
+  const render = async (directives?: ResumeDirectives, lean = false): Promise<ResumeLeadBoard> => {
     // Fit the complete set of holds before spending any bytes on an optional
     // queue copy. Both projections use this same immutable observation.
     const evidence: QueueEvidence = {};
@@ -1113,7 +1138,7 @@ async function readLeadBoard(
   // Bare resume fits standing directives independently, against the same sources.
   const plain = async () => (all.length ? render() : board);
   /** Add registered jobs in the bytes the finished board left, and bind its cursor to them. */
-  async function withRegisteredJobs() {
+  async function withRegisteredJobs(): Promise<ResumeLeadBoard> {
     if (!jobs) return board;
     const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
     const limit = leadByteLimit(
@@ -1154,7 +1179,7 @@ async function readLeadBoard(
   // Never trade a STOP, note, PR head or job for a count. Rechecks
   // cover the actual attempts even when only the count is shown.
   const settled = await withRegisteredJobs();
-  function withRuns() {
+  function withRuns(): ResumeLeadBoard {
     if (!governed) return settled;
     const recheckCursor =
       governed.reusable && settled.recheckCursor
@@ -1178,7 +1203,7 @@ async function readLeadBoard(
   }
   const current = withRuns();
   const reports = await childReports(input);
-  function withChildReports() {
+  function withChildReports(): ResumeLeadBoard {
     if (!reports) return current;
     const limit = leadByteLimit(
       current.incumbent.state === 'live' ? current.incumbent.liveness?.heartbeat_age_s : undefined,
@@ -1221,26 +1246,21 @@ async function readLeadBoard(
  * their source, then their id, then the other directives go, all before one hold text does.
  * If the texts alone pass the board's limit, the newest that fit stay and the rest are counted.
  */
-async function fitLeadDirectives<
-  Board extends Pick<
-    ReturnType<typeof withSessionHolds>,
-    'directives' | 'incumbent' | 'recheckCursor' | 'prCheck'
-  > & { roots: readonly { withheld?: boolean }[]; omittedSessionHolds?: number },
->(
+async function fitLeadDirectives(
   project: (fit: {
     holdBytes: number;
     otherBytes?: number;
     detail?: 'full' | 'id' | 'text';
-  }) => Promise<Board>,
+  }) => Promise<ResumeLeadBoard>,
 ) {
   const all = Number.POSITIVE_INFINITY;
-  const fits = (board: Board) =>
+  const fits = (board: ResumeLeadBoard) =>
     Buffer.byteLength(JSON.stringify(board)) <=
     leadByteLimit(
       board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
     );
   // What each attempt leaves out, worst first.
-  const gaps = (board: Board): number[] => [
+  const gaps = (board: ResumeLeadBoard): number[] => [
     board.directives?.omitted?.others ?? 0,
     board.omittedSessionHolds ?? 0,
     Number('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string'),
@@ -1248,7 +1268,7 @@ async function fitLeadDirectives<
     board.roots.filter((row) => row.withheld).length,
     Number(board.prCheck.state === 'live' && Boolean(board.prCheck.headsOmitted)),
   ];
-  let best: { board: Board; gaps: number[] } | undefined;
+  let best: { board: ResumeLeadBoard; gaps: number[] } | undefined;
   for (const detail of ['full', 'id', 'text'] as const) {
     const board = await project({ holdBytes: all, detail });
     if (!fits(board)) continue;
@@ -1273,10 +1293,7 @@ async function fitLeadDirectives<
 }
 
 /** Add the recent sessions' holds to a lead board while they fit. */
-function withSessionHolds(
-  board: Awaited<ReturnType<typeof projectLeadSnapshot>>,
-  page: SessionHoldPage | null,
-) {
+function withSessionHolds(board: LeadSnapshot, page: SessionHoldPage | null): ResumeLeadBoard {
   const recovery = 'cleo session board --lead --cursor holds.first' as const;
   if (page) {
     const { holds, nextCursor, unscannedSessions } = page;
@@ -2357,7 +2374,7 @@ async function leadResumeView(
   projectRoot: string,
   read: Awaited<ReturnType<typeof readLeadBoard>>,
   prs: boolean,
-  incumbent: Awaited<ReturnType<typeof readResumeLead>>['incumbent'],
+  incumbent: ResumeLeadBoard['incumbent'],
   notice?: string,
   recovery?: ResumeRecovery,
 ): Promise<ResumeLeadView | null> {
