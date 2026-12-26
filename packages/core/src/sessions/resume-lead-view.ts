@@ -140,13 +140,33 @@ function noteOf({ at, text, read }: LeadNoteSource, bytes: number): ResumeLeadNo
   return { at, text: kept, ...((kept !== text || text.endsWith('…')) && { read }) };
 }
 
-/** The command that prints these 1-based notes of a task: one page, or the whole list past 20. */
+/** Read the newest page covering these 1-based positions. Follow nextBeforeNote for older pages. */
 export function notesRead(taskId: string, numbers: readonly number[]): string {
+  return noteOmission('earlierNotes', taskId, numbers).read;
+}
+
+/** Pin the newest page and name the oldest omitted note, even for sparse holds. */
+export function noteOmission(
+  section: 'holds' | 'retiredHolds' | 'earlierNotes',
+  taskId: string,
+  numbers: readonly number[],
+): ResumeLeadOmission {
+  const first = numbers.reduce((a, b) => Math.min(a, b));
   const last = numbers.reduce((a, b) => Math.max(a, b));
-  const span = last - numbers.reduce((a, b) => Math.min(a, b)) + 1;
-  return span > 20
-    ? `cleo show ${taskId} --field /data/task/notes`
-    : `cleo show ${taskId} --recent-notes ${span} --before-note ${last} --field /data/task/notePage`;
+  const span = last - first + 1;
+  const size = Math.min(20, span);
+  const warning = [
+    section === 'earlierNotes' && 'May hold standing rules.',
+    span > size && `Follow nextBeforeNote through note ${first}.`,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return {
+    section,
+    count: numbers.length,
+    read: `cleo show ${taskId} --recent-notes ${size} --before-note ${last} --field /data/task/notePage`,
+    ...(warning && { warning }),
+  };
 }
 
 /** Keep the exact note range when the optional field selector crowds out evidence. */
@@ -165,11 +185,15 @@ function heldBack(holds: readonly LeadHoldSource[]): ResumeLeadOmission[] {
   return [
     ...(standing ? [{ section: 'holds' as const, count: standing, read }] : []),
     ...(rules ? [{ section: 'directives' as const, count: rules, read }] : []),
-    ...[...groups].map(([taskId, numbers]) => ({
-      section: 'holds' as const,
-      count: numbers.length,
-      read: taskId ? notesRead(taskId, numbers) : 'cleo session board --lead --cursor holds.first',
-    })),
+    ...[...groups].map(([taskId, numbers]) =>
+      taskId
+        ? noteOmission('holds', taskId, numbers)
+        : {
+            section: 'holds' as const,
+            count: numbers.length,
+            read: 'cleo session board --lead --cursor holds.first',
+          },
+    ),
   ];
 }
 
