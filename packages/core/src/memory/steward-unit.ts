@@ -623,15 +623,14 @@ function isActive(status: StewardUnitStatus): boolean {
   return status === 'installed' || status === 'repinned' || status === 'unchanged';
 }
 
-/** Write the machine record; returns the result unchanged. */
-function record(env: StewardUnitEnv, result: StewardUnitResult): StewardUnitResult {
+/** Write the machine record; returns the result unchanged. `fresh` restarts the unit's clock. */
+function record(env: StewardUnitEnv, result: StewardUnitResult, fresh = false): StewardUnitResult {
   mkdirSync(env.stateDir, { recursive: true });
   const now = new Date().toISOString();
   const active = isActive(result.status);
   // An unchanged or re-pinned unit keeps its first load time, so a unit that never runs is seen.
-  const installedAt = active
-    ? (readStewardUnitRecord(env.stateDir)?.installedAt ?? now)
-    : undefined;
+  const previous = fresh ? undefined : readStewardUnitRecord(env.stateDir)?.installedAt;
+  const installedAt = active ? (previous ?? now) : undefined;
   const rec: StewardUnitRecord = {
     ...result,
     recordedAt: now,
@@ -811,8 +810,8 @@ export function ensureStewardUnit(
         instructions: ['cleo maintain --install-unit'],
       };
     }
-    if (env.platform === 'darwin') return record(env, ensureLaunchd(env, base));
-    if (env.platform === 'linux') return record(env, ensureSystemd(env, base));
+    if (env.platform === 'darwin') return record(env, ensureLaunchd(env, base), options.force);
+    if (env.platform === 'linux') return record(env, ensureSystemd(env, base), options.force);
     if (env.platform === 'win32') {
       return record(env, {
         ...base,
@@ -903,16 +902,20 @@ export function capStewardLog(
 /**
  * Whether the scheduler unit started this process, so that a pass run by hand
  * does not hide a dead schedule. launchd names the job in the environment;
- * systemd names the process it started, which a child or a terminal under
- * systemd is not.
+ * systemd names the process it started: this one, or the `bin/cleo.js` launcher
+ * that runs the CLI as its child. A shell under systemd is neither.
  *
  * @param env - Process environment.
- * @param pid - Process id.
+ * @param pids - This process and its parent.
  * @returns True for a pass launchd or systemd started.
  */
-export function isScheduledPass(env: NodeJS.ProcessEnv = process.env, pid = process.pid): boolean {
+export function isScheduledPass(
+  env: NodeJS.ProcessEnv = process.env,
+  pids: readonly number[] = [process.pid, process.ppid],
+): boolean {
   return (
-    env['XPC_SERVICE_NAME'] === STEWARD_LAUNCHD_LABEL || env['SYSTEMD_EXEC_PID'] === String(pid)
+    env['XPC_SERVICE_NAME'] === STEWARD_LAUNCHD_LABEL ||
+    pids.some((pid) => env['SYSTEMD_EXEC_PID'] === String(pid))
   );
 }
 
@@ -926,6 +929,8 @@ export interface StewardRunRecord {
   ok?: boolean;
   /** Why the pass failed. */
   error?: string;
+  /** Registered projects the pass could not read, when there were any. */
+  failed?: number;
 }
 
 /** Path of the last-run record. */
@@ -1043,7 +1048,9 @@ export function stewardUnitBriefingLine(
       if (drift !== null)
         return `W_STEWARD_UNIT drift: ${drift}; fix: cleo maintain --install-unit`;
       const problem = runProblem(rec, stateDir, now);
-      return problem === null ? null : `W_STEWARD_UNIT not-running: ${problem}; fix: cleo maintain`;
+      return problem === null
+        ? null
+        : `W_STEWARD_UNIT not-running: ${problem}; fix: cleo maintain --install-unit`;
     }
     return `W_STEWARD_UNIT stale-path: the steward unit pins ${gone.join(' and ')}, which no longer exist; fix: cleo upgrade (or cleo maintain --install-unit) from the installed cleo`;
   }

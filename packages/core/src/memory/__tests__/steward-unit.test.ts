@@ -511,10 +511,11 @@ describe('T15926: the unit on disk is the one the owner installed', () => {
   });
 
   it('knows a pass its scheduler started from one run by hand', () => {
-    expect(isScheduledPass({ XPC_SERVICE_NAME: 'io.cleocode.maintain' }, 7)).toBe(true);
-    expect(isScheduledPass({ SYSTEMD_EXEC_PID: '7' }, 7)).toBe(true);
-    expect(isScheduledPass({ XPC_SERVICE_NAME: '0', SYSTEMD_EXEC_PID: '6' }, 7)).toBe(false);
-    expect(isScheduledPass({}, 7)).toBe(false);
+    expect(isScheduledPass({ XPC_SERVICE_NAME: 'io.cleocode.maintain' }, [7, 6])).toBe(true);
+    expect(isScheduledPass({ SYSTEMD_EXEC_PID: '7' }, [7, 6])).toBe(true);
+    expect(isScheduledPass({ SYSTEMD_EXEC_PID: '6' }, [7, 6])).toBe(true);
+    expect(isScheduledPass({ XPC_SERVICE_NAME: '0', SYSTEMD_EXEC_PID: '5' }, [7, 6])).toBe(false);
+    expect(isScheduledPass({}, [7, 6])).toBe(false);
   });
 
   it('ignores a run from before the unit was installed again', () => {
@@ -571,6 +572,34 @@ describe('T15926: the unit on disk is the one the owner installed', () => {
     expect(stewardUnitBriefingLine(env.stateDir, later)).toContain(
       `no pass has run since ${startedAt}`,
     );
+  });
+
+  it('clears a not-running report when the owner installs the unit again', () => {
+    const env = makeEnv('darwin');
+    ensureStewardUnit({ env });
+    const startedAt = new Date().toISOString();
+    recordStewardRun({ startedAt, ok: false, error: 'boom' }, env.stateDir);
+    expect(stewardUnitBriefingLine(env.stateDir)).toMatch(/fix: cleo maintain --install-unit$/);
+    vi.useFakeTimers({ now: Date.now() + 1000, toFake: ['Date'] });
+    ensureStewardUnit({ env, force: true });
+    vi.useRealTimers();
+    expect(stewardUnitBriefingLine(env.stateDir)).toBeNull();
+  });
+
+  it('pins the stable node link in the real environment', () => {
+    const cellar = realpathSync(touch('brew', 'Cellar', 'node', '26.12.1', 'bin', 'node'));
+    const prefix = realpathSync(join(root, 'brew'));
+    mkdirSync(join(prefix, 'opt'));
+    symlinkSync(join(prefix, 'Cellar', 'node', '26.12.1'), join(prefix, 'opt', 'node'));
+    const execPath = process.execPath;
+    process.execPath = cellar;
+    try {
+      expect(defaultStewardUnitEnv('/x/cleo.js').nodePath).toBe(
+        join(prefix, 'opt', 'node', 'bin', 'node'),
+      );
+    } finally {
+      process.execPath = execPath;
+    }
   });
 
   it('pins the Homebrew opt link instead of the versioned Cellar path', () => {

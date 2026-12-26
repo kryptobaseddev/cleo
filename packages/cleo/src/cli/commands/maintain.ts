@@ -62,7 +62,19 @@ export const maintainCommand = defineCommand({
         'Unload and remove the scheduler unit and record the opt-out, so cleo init and cleo upgrade leave it off until --install-unit. Runs no pass.',
     },
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
+    // A switch given a value ("--yes=false", "--yes 0") reads as on, so refuse it.
+    const valued = rawArgs.find((arg) =>
+      /^--(consolidate|yes|install-?unit|uninstall-?unit)=/i.test(arg),
+    );
+    if (valued !== undefined || args._.length > 0) {
+      cliError(
+        `maintain: ${valued ?? args._[0]}: --consolidate, --yes, --install-unit and --uninstall-unit take no value; leave one out to turn it off`,
+        ExitCode.INVALID_INPUT,
+        { name: 'E_VALIDATION', fix: 'cleo maintain' },
+      );
+      process.exit(ExitCode.INVALID_INPUT);
+    }
     if (args['install-unit'] || args['uninstall-unit']) {
       const unit = await import('@cleocode/core/memory/steward-unit');
       const result = args['uninstall-unit']
@@ -124,6 +136,7 @@ export const maintainCommand = defineCommand({
         startedAt,
         finishedAt: new Date().toISOString(),
         ok,
+        ...(failed > 0 && { failed }),
         ...(!ok && { error: `none of the ${total} registered projects could be read` }),
       });
       cliOutput(result, { command: 'maintain', operation: 'maintain.run' });

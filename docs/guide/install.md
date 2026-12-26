@@ -94,8 +94,12 @@ cleo login    # connect your Anthropic account
 ## Background maintenance (the steward)
 
 `cleo init` and `cleo upgrade` install one scheduler unit per machine that runs
-`cleo maintain` every six hours: one bounded, locked BRAIN maintenance pass
-across every registered project. The unit pins the absolute path of the node
+`cleo maintain` every six hours. That pass checks that every registered
+project's store can be read and is at its current schema, and changes no
+memory. Consolidating BRAIN memory is separate and on request only:
+`cleo maintain --consolidate` says what it would change, and `--yes` starts it.
+`cleo doctor` names a pass that failed, never ran or could not read some
+projects. The unit pins the absolute path of the node
 binary and of the CLEO CLI that ran the init or upgrade, so a node switch
 (nvm, fnm) or a moved global install cannot break it through `PATH`: re-run
 `cleo upgrade` (or `cleo maintain --install-unit`) after switching node and the

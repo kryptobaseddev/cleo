@@ -265,6 +265,13 @@ describe('steward watchdog (T14751)', () => {
     expect(check?.message).toContain('BRAIN maintenance ran');
     expect(check?.message).toContain('W_STEWARD_UNIT: no scheduled `cleo maintain`');
 
+    await writeFile(
+      join(stateDir, 'last-run.json'),
+      JSON.stringify({ startedAt: new Date().toISOString(), ok: true, failed: 2 }),
+    );
+    const partly = (await getSystemHealth(path)).checks.find((c) => c.name === 'brain_maintenance');
+    expect(partly?.message).toContain('could not read 2 project(s)');
+
     const { maintainHealthLine } = await import('../maintain-health.js');
     const overdue = maintainHealthLine(await health(path, 3 * 24 * HOUR));
     expect(overdue).not.toMatch(/unit|scheduler/i);

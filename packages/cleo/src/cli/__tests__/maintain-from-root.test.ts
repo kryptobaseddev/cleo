@@ -23,7 +23,7 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 /** Run the built CLI with every CLEO path inside the temp directory. */
-function cleo(cwd: string, args: string[], scheduled = false) {
+function cleo(cwd: string, args: string[], scheduler?: 'launchd' | 'systemd') {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: join(dir, 'home'),
@@ -34,10 +34,13 @@ function cleo(cwd: string, args: string[], scheduled = false) {
     CLEO_STEWARD_UNIT_DISABLE: '1',
   };
   // What launchd and systemd set for the process they start; `exec` keeps the pid.
-  const marks = 'export XPC_SERVICE_NAME=io.cleocode.maintain SYSTEMD_EXEC_PID=$$; exec "$@"';
+  const marks = {
+    launchd: 'export XPC_SERVICE_NAME=io.cleocode.maintain; ',
+    systemd: 'export SYSTEMD_EXEC_PID=$$; ',
+  };
   return spawnSync(
     'sh',
-    ['-c', scheduled ? marks : 'exec "$@"', 'sh', process.execPath, CLI, ...args],
+    ['-c', `${scheduler ? marks[scheduler] : ''}exec "$@"`, 'sh', process.execPath, CLI, ...args],
     {
       cwd,
       env,
@@ -66,13 +69,31 @@ it.skipIf(!BUILT || process.platform === 'win32')(
     const plan = cleo('/', ['maintain', '--consolidate']);
     expect(JSON.parse(plan.stdout)).toMatchObject({ data: { started: false, modelCalls: 0 } });
 
-    const run = cleo('/', ['maintain'], true);
-    expect(run.status, run.stderr + run.stdout).toBe(0);
-    const { data } = JSON.parse(run.stdout) as {
-      data: { projects: Array<{ path: string; status: string }> };
-    };
-    expect(data.projects).toEqual([expect.objectContaining({ path: project, status: 'checked' })]);
-    expect(readStewardRun(stewardDir)).toMatchObject({ ok: true });
+    // A switch with a value is refused, never read as "on".
+    for (const flags of [
+      ['--consolidate', '--yes=false'],
+      ['--consolidate', '--yes=0'],
+      ['--consolidate=false', '--yes'],
+      ['--consolidate', '--yes', 'false'],
+      ['--uninstall-unit=false'],
+    ]) {
+      const refused = cleo('/', ['maintain', ...flags]);
+      expect(refused.status, flags.join(' ')).toBe(2);
+      expect(refused.stdout + refused.stderr).toContain('E_VALIDATION');
+    }
+
+    for (const scheduler of ['launchd', 'systemd'] as const) {
+      rmSync(join(stewardDir, 'last-run.json'), { force: true });
+      const run = cleo('/', ['maintain'], scheduler);
+      expect(run.status, run.stderr + run.stdout).toBe(0);
+      const { data } = JSON.parse(run.stdout) as {
+        data: { projects: Array<{ path: string; status: string }> };
+      };
+      expect(data.projects).toEqual([
+        expect.objectContaining({ path: project, status: 'checked' }),
+      ]);
+      expect(readStewardRun(stewardDir), scheduler).toMatchObject({ ok: true });
+    }
   },
   240_000,
 );
