@@ -110,13 +110,27 @@ describe('tasks.claim.show (T14863)', () => {
   });
 
   it('T15902 separates the worker from a shared session without changing the lease', async () => {
-    const own = await as(SES_A, () => taskClaim(env.tempDir, { taskId: 'T001' }));
-    process.env['CLEO_AGENT_ID'] = 'another-worker';
+    const own = await as(SES_A, () =>
+      taskClaim(env.tempDir, { taskId: 'T001', agentId: 'another-worker' }),
+    );
+    expect(own.data?.claim.agentId).toBe('another-worker');
     const read = await as(SES_A, () => taskClaimShow(env.tempDir, { taskId: 'T001' }));
     expect(read.data).toMatchObject({
       heldByCaller: true,
       callerState: 'other',
       claim: own.data?.claim,
+    });
+  });
+
+  it('T15902 uses the bound identity for claim, show and renew when the environment differs', async () => {
+    process.env['CLEO_AGENT_ID'] = 'different-worker';
+    await as(SES_A, async () => {
+      const own = await taskClaim(env.tempDir, { taskId: 'T001' });
+      expect(own.data?.claim.agentId).toBe('agent-aaaaaa');
+      const read = await taskClaimShow(env.tempDir, { taskId: 'T001' });
+      expect(read.data).toMatchObject({ callerState: 'held', claim: own.data?.claim });
+      const renew = await taskClaim(env.tempDir, { taskId: 'T001', renew: true });
+      expect(renew.success).toBe(true);
     });
   });
 

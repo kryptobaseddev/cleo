@@ -27,7 +27,7 @@ import {
   resolveClaimMode,
   sameClaimAgent,
 } from '../store/task-claim.js';
-import { resolveClaimant } from '../task-work/claims.js';
+import { resolveClaimAgent, resolveClaimant } from '../task-work/claims.js';
 import type { DepGraphValidateResult, DepValidateScope } from './dep-graph-validator.js';
 import { runValidation } from './dep-graph-validator.js';
 import type { RankingChange } from './ranking-audit.js';
@@ -562,8 +562,7 @@ export async function taskClaimShow(
       () => null,
     );
     const caller = bound?.session.id ?? null;
-    const agent =
-      process.env['CLEO_AGENT_ID'] || bound?.session.agentIdentifier || bound?.session.agentHandle;
+    const agent = resolveClaimAgent(bound?.session);
     let callerState: TasksClaimShowResult['callerState'] = 'unknown';
     if (!claim) callerState = 'unclaimed';
     else if (!live) callerState = 'expired';
