@@ -994,6 +994,22 @@ export interface DataAccessor {
    */
   loadTaskText(taskIds: readonly string[]): Promise<Map<string, TaskText>>;
 
+  /**
+   * Load `task_relations` entries for a bounded set of task ids, keyed by task
+   * id (T15805). Allows summary queries with {@link TaskQueryFilters.skipRelations}
+   * to load relations only for printed/disclosed rows.
+   */
+  loadTaskRelations?(
+    taskIds: readonly string[],
+  ): Promise<Map<string, NonNullable<Task['relates']>>>;
+
+  /**
+   * Load summary-only task rows by id (archived included, without free text,
+   * dependencies, or relations, T15805). Used by readiness lookups that only
+   * inspect external dependency status/metadata.
+   */
+  loadTaskSummaries?(taskIds: readonly string[]): Promise<Task[]>;
+
   // ---- Targeted write methods (Phase 2 modernization) ----
 
   /**

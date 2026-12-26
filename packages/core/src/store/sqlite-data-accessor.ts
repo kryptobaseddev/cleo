@@ -3041,6 +3041,51 @@ async function createOwnedSqliteDataAccessor(
       return text;
     },
 
+    async loadTaskRelations(
+      taskIds: readonly string[],
+    ): Promise<Map<string, NonNullable<Task['relates']>>> {
+      const relMap = new Map<string, NonNullable<Task['relates']>>();
+      if (taskIds.length === 0) return relMap;
+      const db = await getDb(cwd);
+      for (let i = 0; i < taskIds.length; i += TASK_TEXT_CHUNK) {
+        const chunk = taskIds.slice(i, i + TASK_TEXT_CHUNK);
+        const rows = await db
+          .select()
+          .from(schema.taskRelations)
+          .where(inArray(schema.taskRelations.taskId, chunk))
+          .all();
+        for (const rel of rows) {
+          let arr = relMap.get(rel.taskId);
+          if (!arr) {
+            arr = [];
+            relMap.set(rel.taskId, arr);
+          }
+          arr.push({
+            taskId: rel.relatedTo,
+            type: rel.relationType,
+            reason: rel.reason ?? undefined,
+          });
+        }
+      }
+      return relMap;
+    },
+
+    async loadTaskSummaries(taskIds: readonly string[]): Promise<Task[]> {
+      if (taskIds.length === 0) return [];
+      const db = await getDb(cwd);
+      const tasks: Task[] = [];
+      for (let i = 0; i < taskIds.length; i += TASK_TEXT_CHUNK) {
+        const chunk = taskIds.slice(i, i + TASK_TEXT_CHUNK);
+        const rows = await db
+          .select(SUMMARY_TASK_COLUMNS)
+          .from(schema.tasks)
+          .where(inArray(schema.tasks.id, chunk))
+          .all();
+        for (const row of rows) tasks.push(rowToTask(row));
+      }
+      return tasks;
+    },
+
     async loadTasks(taskIds: string[]): Promise<Task[]> {
       if (taskIds.length === 0) return [];
       const db = await getDb(cwd);

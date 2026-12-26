@@ -483,6 +483,7 @@ async function searchTasks(
   // searches, fuzzy searches, and non-ASCII terms retain the full fallback.
   const textSearch = options.query != null && !options.id && !options.exact;
   const summary = !options.includeArchive;
+  const deferRelations = summary && typeof acc.loadTaskRelations === 'function';
   const filters: TaskQueryFilters = {
     status: options.status,
     label: options.label,
@@ -490,7 +491,7 @@ async function searchTasks(
     kind: options.kind,
     ...(summary && {
       summary: true,
-      skipRelations: true,
+      ...(deferRelations && { skipRelations: true }),
       ...(options.urgent && { urgent: true }),
       ...(options.exact && options.query != null && { exactTitle: options.query }),
       ...(options.id && /^[\x20-\x7e]+$/.test(options.id) && { idContains: options.id }),
@@ -715,17 +716,27 @@ async function searchTasks(
   );
   results = rows;
 
-  // T15079: a printed row is disclosed against its whole record: the summary
-  // row plus its free text, read (and JSON-parsed) for the printed rows only.
+  // T15079 / T15805: a printed row is disclosed against its whole record: the
+  // summary row plus its free text and relations, read for the printed rows only.
   // A task deleted since the population read is dropped.
   if (summary) {
-    const text = await acc.loadTaskText(results.map((r) => r.id));
+    const printedIds = results.map((r) => r.id);
+    const [text, relations] = await Promise.all([
+      acc.loadTaskText(printedIds),
+      deferRelations && acc.loadTaskRelations ? acc.loadTaskRelations(printedIds) : undefined,
+    ]);
     results = results.filter((r) => text.has(r.id));
     population.returned = results.length;
     population.truncated = results.length < population.matched;
     for (const r of results) {
       const source = sourceById.get(r.id);
-      if (source) sourceById.set(r.id, { ...source, ...text.get(r.id) });
+      if (source) {
+        sourceById.set(r.id, {
+          ...source,
+          ...text.get(r.id),
+          ...(relations ? { relates: relations.get(r.id) ?? [] } : {}),
+        });
+      }
     }
   }
 

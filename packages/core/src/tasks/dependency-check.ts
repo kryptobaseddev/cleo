@@ -109,7 +109,10 @@ export async function loadReadinessDependencyLookup(
     (id) => !lookup.has(id),
   );
   if (externalIds.length > 0) {
-    for (const task of await accessor.loadTasks(externalIds)) lookup.set(task.id, task);
+    const loaded = accessor.loadTaskSummaries
+      ? await accessor.loadTaskSummaries(externalIds)
+      : await accessor.loadTasks(externalIds);
+    for (const task of loaded) lookup.set(task.id, task);
   }
   return lookup;
 }

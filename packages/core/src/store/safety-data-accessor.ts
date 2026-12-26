@@ -226,6 +226,19 @@ export class SafetyDataAccessor implements DataAccessor {
     return this.inner.loadTaskText(taskIds);
   }
 
+  async loadTaskRelations(
+    taskIds: readonly string[],
+  ): Promise<Map<string, NonNullable<Task['relates']>>> {
+    if (this.inner.loadTaskRelations) return this.inner.loadTaskRelations(taskIds);
+    const loaded = await this.inner.loadTasks([...taskIds]);
+    return new Map(loaded.map((t) => [t.id, t.relates ?? []] as const));
+  }
+
+  async loadTaskSummaries(taskIds: readonly string[]): Promise<Task[]> {
+    if (this.inner.loadTaskSummaries) return this.inner.loadTaskSummaries(taskIds);
+    return this.inner.loadTasks([...taskIds]);
+  }
+
   // ---- Relations (pass-through to inner, T5168) ----
 
   async addRelation(

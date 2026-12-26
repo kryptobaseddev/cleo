@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
-import { bareTaskIds, findTasks } from '../find.js';
+import { bareTaskIds, findTasks, taskFind } from '../find.js';
 import { coreTaskNext } from '../task-next.js';
 
 describe('bareTaskIds', () => {
@@ -364,5 +364,60 @@ describe('T15805: summary candidate filter pushdown for find and next', () => {
     });
     expect(openOnly.tasks.length).toBe(6);
     expect(openOnly.total).toBe(6);
+  });
+
+  it('AC2: preserves relates in _withheld and --fields disclosure while deferring relation loads to printed rows only', async () => {
+    await accessor.addRelation('T200', 'T202', 'related', 'shared report');
+    let relationQueryIds: readonly string[] = [];
+    const spyAccessor: DataAccessor = {
+      ...accessor,
+      async loadTaskRelations(ids) {
+        relationQueryIds = ids;
+        return accessor.loadTaskRelations!(ids);
+      },
+    };
+    const res = await findTasks({ query: 'claims', openOnly: true }, env.tempDir, spyAccessor);
+    expect(res.results.map((r) => r.id)).toEqual(['T200']);
+    // Only the printed row was queried for relations, never the full candidate set.
+    expect(relationQueryIds).toEqual(['T200']);
+    const row = res.results[0] as unknown as { _withheld?: Record<string, number> };
+    expect(row._withheld?.relates).toBeGreaterThan(0);
+
+    // Explicit --fields relates disclosure also returns the relation entry via taskFind.
+    const withFields = await taskFind(env.tempDir, 'claims', 20, { fields: 'relates' });
+    expect(withFields.success).toBe(true);
+    const disclosed = (withFields.data as { results: Array<Record<string, unknown>> }).results[0];
+    expect(disclosed?.relates).toEqual([
+      { taskId: 'T202', type: 'related', reason: 'shared report' },
+    ]);
+  });
+
+  it('AC1/AC2: loadReadinessDependencyLookup loads external done/cancelled/archived dependencies as summaries without full loadTasks', async () => {
+    const { loadReadinessDependencyLookup } = await import('../dependency-check.js');
+    let fullLoadCalls = 0;
+    let summaryLoadIds: readonly string[] = [];
+    const spyAccessor: DataAccessor = {
+      ...accessor,
+      async loadTasks(ids) {
+        fullLoadCalls += 1;
+        return accessor.loadTasks(ids);
+      },
+      async loadTaskSummaries(ids) {
+        summaryLoadIds = ids;
+        return accessor.loadTaskSummaries!(ids);
+      },
+    };
+    const open = (
+      await accessor.queryTasks({
+        summary: true,
+        excludeStatus: ['done', 'cancelled', 'archived'],
+        skipRelations: true,
+      })
+    ).tasks;
+    const lookup = await loadReadinessDependencyLookup(open, spyAccessor);
+    expect(fullLoadCalls).toBe(0);
+    expect([...summaryLoadIds].sort()).toEqual(['T100', 'T205']);
+    expect(lookup.get('T100')?.status).toBe('done');
+    expect(lookup.get('T205')?.status).toBe('cancelled');
   });
 });
