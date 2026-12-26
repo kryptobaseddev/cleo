@@ -12,6 +12,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -1481,6 +1482,90 @@ describe('stopDispatch (T13796)', () => {
       mkdirSync(join(cwd, '.cleo', 'goals'), { recursive: true });
       const input = JSON.stringify({ session_id: 's', cwd });
       await stopDispatch(input, env, { ...real, stateDir, runTick });
+      expect(runTick).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    'claude-code',
+    'kimi',
+  ] as const)('%s: symlinked or trailing-slash HOME still stops at home before ~/.cleo/goals (T15742)', async (provider) => {
+    const realHome = join(stateDir, 'real-home');
+    const homeLink = join(stateDir, 'home-link');
+    const plain = join(realHome, 'plain');
+    mkdirSync(join(realHome, '.cleo', 'goals'), { recursive: true });
+    mkdirSync(join(realHome, '.opencode', 'goals'), { recursive: true });
+    mkdirSync(plain, { recursive: true });
+    symlinkSync(realHome, homeLink);
+
+    for (const configuredHome of [homeLink, `${realHome}/`, `${homeLink}/`]) {
+      vi.stubEnv('HOME', configuredHome);
+      vi.stubEnv('USERPROFILE', configuredHome);
+      try {
+        const env = {
+          CLEO_AGENT_ROLE: 'worker',
+          CLEO_ASK_ENFORCE: 'off',
+          CLEO_GOAL_TICK_COMMAND: 'exit 0',
+        };
+        const real = processStopDispatchDeps(provider, env);
+        const runTick = vi.fn(real.runTick);
+        for (const dir of [plain, join(homeLink, 'plain'), realHome, homeLink]) {
+          expect(hasGoalWorkspace(JSON.stringify({ cwd: dir }), env)).toBe(false);
+          expect(
+            await stopDispatch(JSON.stringify({ session_id: 's', cwd: dir }), env, {
+              ...real,
+              stateDir,
+              runTick,
+            }),
+          ).toEqual({ stdout: '' });
+        }
+        expect(runTick).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+
+    // On case-insensitive filesystems (macOS APFS / Windows), a different-case
+    // cwd under HOME (e.g. HOME=.../real-home vs cwd=.../REAL-HOME/plain) must
+    // still canonicalize via realpathSync.native and stop at home, matching Rust.
+    const upperHome = join(stateDir, 'REAL-HOME');
+    if (existsSync(upperHome)) {
+      vi.stubEnv('HOME', realHome);
+      vi.stubEnv('USERPROFILE', realHome);
+      try {
+        const env = {
+          CLEO_AGENT_ROLE: 'worker',
+          CLEO_ASK_ENFORCE: 'off',
+          CLEO_GOAL_TICK_COMMAND: 'exit 0',
+        };
+        const upperPlain = join(upperHome, 'plain');
+        expect(hasGoalWorkspace(JSON.stringify({ cwd: upperPlain }), env)).toBe(false);
+        expect(stopInsideCleoProject(JSON.stringify({ cwd: upperPlain }), env)).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+
+    // Outside a CLEO project, a plain folder's own .opencode/goals still ticks for Claude and Kimi.
+    mkdirSync(join(plain, '.opencode', 'goals'), { recursive: true });
+    vi.stubEnv('HOME', `${homeLink}/`);
+    vi.stubEnv('USERPROFILE', `${homeLink}/`);
+    try {
+      const env = {
+        CLEO_AGENT_ROLE: 'worker',
+        CLEO_ASK_ENFORCE: 'off',
+        CLEO_GOAL_TICK_COMMAND: 'exit 0',
+      };
+      const real = processStopDispatchDeps(provider, env);
+      const runTick = vi.fn(real.runTick);
+      expect(hasGoalWorkspace(JSON.stringify({ cwd: plain }), env)).toBe(true);
+      await stopDispatch(JSON.stringify({ session_id: 's', cwd: plain }), env, {
+        ...real,
+        stateDir,
+        runTick,
+      });
       expect(runTick).toHaveBeenCalledOnce();
     } finally {
       vi.unstubAllEnvs();

@@ -1339,8 +1339,10 @@ function buildQualityGateBlock(
  */
 function buildHitlLine(type: string, askProviderId: string | undefined): string {
   const tool = askProviderId ? getProviderAskTool(askProviderId).toolName : null;
-  const how = tool ? `asks via \`${tool}\`` : 'parks it with `cleo ask` and continues';
-  return `HITL: never ask the human. Return \`${type} blocked. manifest:<entryId>\` + blocker: with {question, options[{label,description}], recommended} (2-4, each: what happens and its trade-off) in the manifest; the orchestrator ${how}.`;
+  const how = tool
+    ? `asks via \`${tool}\` after \`cleo ask\``
+    : 'parks it with `cleo ask` and continues';
+  return `HITL: never ask the human. Return \`${type} blocked. manifest:<entryId>\` + blocker: with {question, options[{label,description}], recommended} (2-4, each: what happens and its trade-off) in manifest; the orchestrator ${how}.`;
 }
 
 /**
@@ -1407,7 +1409,7 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
   return [
     '## Return Format Contract (MANDATORY)',
     '',
-    'Return ONLY this block, ≤100 words; no findings or diffs (detail → PR body).',
+    'Only this block, ≤100 words; no findings or diffs (detail → PR body).',
     '',
     '```',
     `${type} <complete|partial|blocked>. manifest:<entryId>`,
@@ -1417,7 +1419,7 @@ function buildReturnFormatBlock(protocol: string, askProviderId?: string): strin
     '```',
     '',
     'blocker: none when complete; required when partial/blocked. No proof: line → `cleo done --report` refuses it.',
-    'Leads/orchestrators log why and run audited `cleo claim <id> --take-over` for expired leases or holders ended or provably dead. Only `--force-claim` on live lease + live holder needs owner approval.',
+    'Leads/orchestrators log why, run audited `cleo claim <id> --take-over` for expired leases or holders ended or provably dead. Only `--force-claim` on live lease + live holder needs owner approval.',
     buildHitlLine(type, askProviderId),
   ].join('\n');
 }
