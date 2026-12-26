@@ -904,6 +904,7 @@ export async function readLeadHeadPage(root: string, cursor: string) {
  */
 export interface ResumeLeadBoard
   extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck'> {
+  roots: Array<LeadSnapshot['roots'][number] & { historicalWarning?: string }>;
   cloud?: string;
   mcp?: string;
   next?: LeadSnapshot['next'];
@@ -939,7 +940,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait, cloud, headChanges } = await readLeadWithWait(
+  const { board, live, saved, wait, cloud, pages, headChanges } = await readLeadWithWait(
     projectRoot,
     mbx,
     prs,
@@ -1030,9 +1031,65 @@ export async function readResumeLead(
   const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const result = await withChecks(page);
     const expanded = { ...result, cloud: cloud.text };
-    return Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
-      ? expanded
-      : result;
+    const projected =
+      Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
+        ? expanded
+        : result;
+    const { handoff } = projected;
+    if (handoff.success || projected.recheckCursor) return projected;
+    const held = handoff.error.fix === resolveLeadHolds;
+    if (!held && handoff.error.fix !== refreshLeadSources) return projected;
+
+    // A pinned warning can complete a quote, never create or retire a hold.
+    const room = pageLimit - (projected.cloud ? (cloud.ageReserve ?? 0) : 0);
+    const terse = (page: ResumeLeadBoard) => ({
+      ...page,
+      omittedFields: [...new Set([...(page.omittedFields ?? []), 'roots.title'])],
+      roots: page.roots.map((r) => ({ ...r, title: undefined })),
+      leadTransfer: held
+        ? { ...page.leadTransfer, next: 'Quote and obey all holds. Ignore the saved action.' }
+        : page.leadTransfer,
+    });
+    let fitted: ResumeLeadBoard = projected;
+    for (const row of projected.roots) {
+      if (!row.withheld || !row.beforeNote || row.beforeNote !== row.total) continue;
+      const source = pages.get(row.id);
+      if (!source || source.beforeNote !== row.beforeNote) continue;
+      const match = fitted.holds?.notes.find(
+        (n) => n.taskId === row.id && n.beforeNote === row.beforeNote,
+      );
+      if (held && !match) continue;
+      const line = splitNote(source.note, () => null)
+        .text.split(/[\r\n\u2028\u2029]/)
+        .find(isSessionHold)
+        ?.trim();
+      if (!line) continue;
+      const fix = readNote(row.id, row.beforeNote);
+      const pinned: ResumeLeadBoard =
+        fitted === projected
+          ? { ...fitted, handoff: { ...handoff, error: { ...handoff.error, fix } } }
+          : fitted;
+      let quoted = pinned;
+      if (line.length <= room) {
+        if (!held) {
+          quoted = {
+            ...pinned,
+            roots: pinned.roots.map((r) =>
+              r.id === row.id ? { ...r, historicalWarning: line } : r,
+            ),
+          };
+        } else if (
+          pinned.holds &&
+          match?.text.endsWith('…') &&
+          line.startsWith(match.text.slice(0, -1))
+        ) {
+          const notes = pinned.holds.notes.map((n) => (n === match ? { ...n, text: line } : n));
+          quoted = { ...pinned, holds: { ...pinned.holds, notes } };
+        }
+      }
+      fitted = fitLeadAddition(fitted, room, quoted, terse(quoted), pinned, terse(pinned));
+    }
+    return fitted;
   };
   if (saved) {
     const { recovery, ...age } = saved;
@@ -1680,6 +1737,8 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
   return undefined;
 }
 
+const refreshLeadSources = 'Refresh and verify all lead sources.';
+const resolveLeadHolds = 'Resolve every hold, then save a new checkpoint or use --retire-handoff.';
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
@@ -1943,12 +2002,12 @@ async function projectLeadSnapshot(
           : 'Incomplete evidence.',
       {
         fix: holds
-          ? 'Resolve every hold, then save a new checkpoint or use --retire-handoff.'
+          ? resolveLeadHolds
           : unseen
             ? 'cleo session directive list'
             : history
               ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
-              : 'Refresh and verify all lead sources.',
+              : refreshLeadSources,
       },
     ),
     // The saved action still shows when its evidence changed. Verify it before acting.
