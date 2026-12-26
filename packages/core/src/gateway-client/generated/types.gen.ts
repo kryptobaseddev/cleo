@@ -5731,6 +5731,7 @@ export type MutateTasksUpdateData = {
         phase?: string;
         notes?: string | Array<string>;
         checkpointPr?: number;
+        confirmDirection?: string;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;
         retireHandoff?: boolean;

@@ -15,6 +15,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
   captureSessionHolds,
+  listLeadDirectives,
   retireLeadDirective,
 } from '../../store/lead-directives.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
@@ -27,6 +28,7 @@ import { readLeadStartup } from '../lead-startup.js';
 import {
   computeFittedResumeBoard,
   computeLeadContinuity,
+  readLeadHeadPage,
   readResumeLead,
 } from '../resume-board.js';
 import { fitLeadView, type LeadViewSource, leadViewIncomplete } from '../resume-lead-view.js';
@@ -609,6 +611,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it('shows 45 STOPs whole on the lead board with --prs and a matching handoff (T15642)', async () => {
     await addStops(0, 45);
+    const directives = await listLeadDirectives(root);
+    expect(new Set(directives.map((d) => d.createdAt)).size).toBe(45);
     const board = await readResumeLead(root, false, true);
     expect(bytes(board)).toBeLessThanOrEqual(8192);
     expect(board.directives?.current.map((d) => d.text)).toEqual(
@@ -827,7 +831,7 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     });
   });
 
-  it('review 2: counts the PR heads that do not fit and names the command that lists them', async () => {
+  it('T15865 counts missing heads and opens the same listing through Cleo', async () => {
     github('OPEN', 44);
     const view = await read();
     const shown = view?.prs.heads?.length ?? 0;
@@ -837,8 +841,13 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(view?.omitted).toContainEqual({
       section: 'prHeads',
       count: 45 - shown,
-      read: 'gh pr list --state open --limit 45 --json number,headRefOid',
+      read: expect.stringMatching(/^cleo session board --lead --cursor heads\.0\./),
     });
+    const command = view?.omitted?.find((row) => row.section === 'prHeads')?.read;
+    const cursor = command!.split(' ').at(-1)!;
+    const page = await readLeadHeadPage(root, cursor);
+    expect(page?.openPrHeads).toHaveLength(45);
+    expect(page?.openPrHeads.slice(0, shown)).toEqual(view?.prs.heads);
     // Heads outrank the notes and task rows, which stay reachable.
     expect(shown).toBeGreaterThan(20);
     expect(view?.directives.every((note) => note.read)).toBe(true);
@@ -850,6 +859,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(hook?.board).toBeNull();
     expect(hook?.incomplete).toEqual(leadViewIncomplete(hook!.resume!));
     expect(hook?.incomplete).toContain('PR heads');
+    expect(hook?.resume?.omitted?.find((row) => row.section === 'prHeads')?.read).toBe(command);
+    github('OPEN', 45);
+    expect(await readLeadHeadPage(root, cursor)).toBeNull();
   });
 
   it('the seat selects the view, never whether there is one', async () => {
@@ -1040,6 +1052,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       const view = await read();
       const board = await readResumeLead(root, false, true);
       expect(bytes(board)).toBeLessThanOrEqual(8192);
+      if (board.prCheck.state === 'live' && board.prCheck.headsOmitted)
+        expect(board.headsRead).toMatch(/^cleo session board --lead --cursor heads\.0\./);
       expect(view?.cursor).toBe(board.recheckCursor);
       return {
         jobs: Boolean(board.harnessJobs) || board.next === '3 jobs: cleo session job list',
@@ -1128,6 +1142,36 @@ describe('fitLeadView', () => {
     cursor: null,
     more: { lead: 'cleo session board --lead', board: 'cleo resume --board' },
     ...over,
+  });
+
+  it('T15878 previews the actual stop instruction and keeps a short standing rule', () => {
+    const stop = 'STOP: do not merge #900 until the owner answers.';
+    const rule = { directiveId: 'D1', text: 'Review each change with its owner.' };
+    const blockers = Array.from(
+      { length: 14 },
+      (_, i) => `Condition ${i}. ${'Check. '.repeat(30)}`,
+    );
+    const view = fitLeadView(
+      source({
+        blockers,
+        holds: [
+          { ...rule, rule: true },
+          ...Array.from({ length: 4 }, (_, i) => ({
+            taskId: 'T4010',
+            noteNumber: i + 1,
+            at: '2026-11-30T00:00:00.000Z',
+            text: `Workers must not stop at the first red.\n${stop}\n`.padEnd(1540, 'x'),
+          })),
+        ],
+      }),
+    );
+    expect(view.blockers).toEqual(blockers);
+    expect(view.holds).toEqual([{ text: rule.text }]);
+    expect(
+      view.omitted?.filter((row) => row.section === 'holds').map((row) => row.warning),
+    ).toEqual(Array(4).fill(stop));
+    expect(view.status).toBe('partial');
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
   });
 
   it('cuts directives, tasks and heads before the action or a blocker, and says what it cut', () => {

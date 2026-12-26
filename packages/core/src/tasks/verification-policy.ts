@@ -10,7 +10,7 @@
  * @task T12359
  */
 
-import type { Task, VerificationGate } from '@cleocode/contracts';
+import type { LifecycleEnforcementMode, Task, VerificationGate } from '@cleocode/contracts';
 import type { GateProfileName } from '@cleocode/contracts/evidence-atom-schema.js';
 import { getRawConfigValue, loadConfig } from '../config.js';
 import {
@@ -74,6 +74,8 @@ export function isVerificationGate(value: string): value is VerificationGate {
  * @task T12359
  */
 export interface VerificationGatePolicy {
+  /** Strict lifecycle mode requires independent review even when evidence gates are disabled. */
+  lifecycleMode: LifecycleEnforcementMode;
   /**
    * Whether verification gates are enforced. Mirrors `verification.enabled`
    * from the project config; under VITEST it defaults to `false` when the
@@ -153,6 +155,7 @@ export async function loadVerificationGatePolicy(cwd?: string): Promise<Verifica
     return declared.length > 0 ? declared : [...fallback];
   };
   return {
+    lifecycleMode: config.lifecycle?.mode ?? (isTest ? 'off' : 'strict'),
     enabled,
     requiredGates,
     requiredGatesByKind: {

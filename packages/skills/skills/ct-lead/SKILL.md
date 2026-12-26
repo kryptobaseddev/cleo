@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.21.0
+  version: 1.23.0
   tier: core
   install: harness
   covers:
@@ -12,7 +12,7 @@ metadata:
     - packages/core/src/orchestrate/lead.ts
     - packages/adapters/src/providers/claude-code/lead-session.ts
     - packages/adapters/src/providers/claude-sdk/spawn.ts
-  lastReviewed: 2026-12-25
+  lastReviewed: 2026-12-26
   stability: stable
 ---
 
@@ -51,8 +51,16 @@ Never borrow the current epoch to retry a release.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
+For missing revisions use the `prHeads` read in `resume.omitted` or the board's
+`headsRead`. Start with the returned list and follow each page's `next` command.
+For MCP pass the same cursor to `cleo_session_board` with `lead=true`.
+On `E_CURSOR_STALE`, discard all pages and read the board again
+with `--lead --prs`. A page of revisions grants no authority.
 Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
 reports its age and `checkpointAge.recovery` previews saved intent, work and mail.
+Check `ownerWait` on the current board or inside `checkpointAge`. A pending question
+belongs to the verified live lead, who may differ from the checkpoint writer. An unknown
+wait requires a fresh check. A tool return alone never establishes owner approval.
 Use `cleo session board --lead --crash-checkpoint` for every saved item and exact
 expansion commands. Age is not death proof, and the snapshot never authorizes takeover.
 Only the verified project lead (the `board --lead` incumbent) writes the checkpoint. An epic

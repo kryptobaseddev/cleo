@@ -634,6 +634,28 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
   });
 
+  it('T15816 preserves the separate queue and holds across a crash checkpoint refresh', async () => {
+    const action = 'Review PR #430.';
+    const later = '#431 at e6e427b4 after approval.';
+    const hold = 'STOP: no deployment.';
+    await updateTask(
+      { taskId: 'T1', notes: `${action} Then ${later} Holds: ${hold}`, checkpointPr: 430 },
+      env.tempDir,
+      env.accessor,
+    );
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { force: true });
+    expect((await readLeadCrashCheckpoint(env.tempDir))?.intent).toMatchObject({
+      savedNextAction: action,
+      nextQueue: [{ prNumber: 431, head: 'e6e427b4', text: later }],
+      blockers: [hold],
+    });
+    expect(await readResumeLead(env.tempDir, false)).toMatchObject({
+      handoffState: 'held',
+      handoff: { success: false },
+      holds: { notes: [{ text: hold }] },
+    });
+  });
+
   it('commits intent atomically and a fresh reader recovers every seeded item with its age', async () => {
     const db = getNativeTasksDb(env.tempDir);
     if (!db) throw new Error('fixture store is not open');
@@ -1668,7 +1690,11 @@ echo '${JSON.stringify({ data: { repository } })}'
     const without = await readResumeLead(env.tempDir, false);
     await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, checkpoint);
     const { checkpointAge, ...rest } = { checkpointAge: undefined, ...board };
-    expect(rest).toEqual(without);
+    // The same wait lives in the checkpoint when it fits and on the board otherwise.
+    const unknown = { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' };
+    expect(without).toMatchObject({ ownerWait: unknown });
+    if (checkpointAge) expect(checkpointAge.ownerWait).toEqual(unknown);
+    expect(checkpointAge ? { ...rest, ownerWait: checkpointAge.ownerWait } : rest).toEqual(without);
     expect(board.handoff.success).toBe(true);
     expect(board.recheckCursor).toMatch(/^lead\./);
     expect(JSON.stringify(checkpointAge) ?? '').not.toContain('x'.repeat(40));

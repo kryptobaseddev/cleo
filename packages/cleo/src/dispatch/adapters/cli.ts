@@ -378,6 +378,8 @@ export async function heartbeatCliSession(req: DispatchRequest, sessionId: strin
     // loaded only for the rare read that finds a stale lease (gate 39).
     const { sessionHoldsStaleClaim } = await import('@cleocode/core/store/session-store');
     if (!(await sessionHoldsStaleClaim(sessionId, projectRoot))) return;
+    const { assertSessionHolder } = await import('@cleocode/core/sessions/role-guard.js');
+    await assertSessionHolder(projectRoot, sessionId);
     const { renewStaleSessionClaims } = await import('@cleocode/core/task-work/claims');
     await renewStaleSessionClaims(projectRoot, sessionId);
     return;

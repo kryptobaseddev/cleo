@@ -1097,6 +1097,9 @@ describe('typed requirement persistence', () => {
     );
     const before = persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks');
     const beforeBindings = persisted(root, 'SELECT * FROM tasks_evidence_ac_bindings');
+    const runner = await import('../gate-runner.js');
+    const run = runner.runTaskGates;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     const context = createOperationExecutionContext(
       {
         projectId: 'requirement-verifier',
@@ -1107,7 +1110,12 @@ describe('typed requirement persistence', () => {
       },
       { deadlineAt: Date.now() + 100 },
     );
-    const startedAt = Date.now();
+    // Expire at gate entry, independent of how long task validation takes on this host.
+    const gates = vi.spyOn(runner, 'runTaskGates').mockImplementationOnce((...args) => {
+      clock.mockReturnValue(context.deadlineAt);
+      return run(...args);
+    });
+    const startedAt = performance.now();
     try {
       const result = await worktreeScope.run(
         captureProjectScope(root, { ...captureProjectScope(root, undefined), execution: context }),
@@ -1122,17 +1130,13 @@ describe('typed requirement persistence', () => {
           }),
       );
       expect(result.success).toBe(false);
-      // T12621: the deadline names the phase that ran out and the remedy.
-      // T14082: which phase it is depends on the runner's speed (a slow macOS
-      // runner ran out before the gate started), so the test asserts what
-      // retention means instead: the admitted 100 ms lifetime ended the write
-      // long before the 10 s gate could finish, never its 30 min timeout.
+      expect(gates.mock.calls[0]?.[2].execution).toBe(context);
       if (result.success) throw new Error('expected a deadline refusal');
       expect(result.error.code).toBe('E_OPERATION_DEADLINE');
-      expect(result.error.message).toMatch(
-        /reached its operation deadline during (task and evidence validation|typed gate execution)\./,
+      expect(result.error.message).toContain(
+        'reached its operation deadline during typed gate execution.',
       );
-      expect(Date.now() - startedAt).toBeLessThan(9_000);
+      expect(performance.now() - startedAt).toBeLessThan(9_000);
       expect(result.error.message).toContain('timeoutMs');
       expect(result.error.message).toContain('cleo verify T121 --run');
       expect(persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks')).toBe(before);
@@ -1142,6 +1146,8 @@ describe('typed requirement persistence', () => {
       ).toBe('[]');
       expect(() => context.assertActive()).toThrow();
     } finally {
+      gates.mockRestore();
+      clock.mockRestore();
       context.close();
     }
   });
@@ -1655,6 +1661,75 @@ describe('typed requirement persistence', () => {
         ['VERIFY-121', true],
         ['COUNTED-121', true],
       ]);
+    });
+
+    it('T14574 T15858 refuses the external interpreter script without dropping a valid sibling', async () => {
+      await cachedGateFixture('process.exit(0);');
+      const script = join(dirname(counter), 'outside.mjs');
+      await writeFile(
+        script,
+        `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(counter)}, 'x');`,
+      );
+      await reqAdd(
+        root,
+        'T121',
+        {
+          kind: 'test',
+          command: process.execPath,
+          args: [script],
+          req: 'OUTSIDE-121',
+          description: 'Script outside the gate tree',
+          expect: 'exit0',
+        },
+        accessor,
+      );
+
+      const preview = await previewTaskGates(root, {
+        taskId: 'T121',
+        req: 'VERIFY-121,OUTSIDE-121',
+      });
+      expect(preview.passed).toBe(false);
+      expect(runs()).toBe(0);
+      expect(preview.results[1]).toMatchObject({
+        index: 4,
+        result: 'error',
+        durationMs: 0,
+        errorMessage: expect.stringContaining('cleo req replace'),
+      });
+      expect(preview.cache?.entries).toEqual([
+        { index: 2, req: 'VERIFY-121', cached: true },
+        {
+          index: 4,
+          req: 'OUTSIDE-121',
+          cached: false,
+          reason: expect.stringContaining(`Typed input escapes the captured project: ${script}`),
+          fix: expect.stringMatching(/inside the gate tree.*cleo req replace.*repo-relative/),
+        },
+      ]);
+    });
+
+    it('T14574 T15858 refuses a task directory before a counted check can run', async () => {
+      await cachedGateFixture('process.exit(0);');
+      const task = await accessor.loadSingleTask('T121');
+      if (!task) throw new Error('missing task fixture');
+      await mkdir(join(root, 'inputs'));
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, files: ['inputs'] });
+      });
+      const preview = await previewTaskGates(root, { taskId: 'T121', req: 'COUNTED-121' });
+      expect(preview.passed).toBe(false);
+      expect(runs()).toBe(0);
+      expect(preview.results[0]).toMatchObject({
+        index: 3,
+        result: 'error',
+        durationMs: 0,
+        errorMessage: expect.stringContaining('cleo update --files'),
+      });
+      expect(preview.cache?.entries[0]).toMatchObject({
+        cached: false,
+        reason: expect.stringContaining(`not an unambiguous regular file: ${join(root, 'inputs')}`),
+        fix: expect.stringMatching(/cleo update.*--files.*individual files/),
+      });
     });
 
     it('T13512: a failing gate is reported as not cached, with the reason', async () => {

@@ -45,6 +45,7 @@ describe('docs.add --content inline authoring (T10965)', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await awaitBackgroundOps();
     const { shutdownBrainWriter, _resetBrainWriterForTests } = await import(
       '@cleocode/core/memory/brain-writer-thread'
@@ -88,6 +89,23 @@ describe('docs.add --content inline authoring (T10965)', () => {
       expect(decoded.content).toBe(body);
       expect(decoded.doc.sha256).toBe(data.sha256);
     }
+  });
+
+  it('stores a 76,730-character sectioned council document byte-for-byte (T15239)', async () => {
+    const prefix = '# The Council\n\n## Phase 1 — advisors\n\n';
+    const body = `${prefix}${'x'.repeat(76_730 - prefix.length)}`;
+    const handler = new DocsHandler();
+    const added = await handler.mutate('add', {
+      ownerId: 'T15239',
+      content: body,
+      slug: 'large-council-run',
+      attachedBy: 'content-test',
+    });
+    expect(added.success).toBe(true);
+
+    const decoded = await createDocsReadModel().fetchDecoded('large-council-run');
+    expect(decoded.ok).toBe(true);
+    if (decoded.ok) expect(decoded.content).toBe(body);
   });
 
   it('reads body from a string and reports E_INVALID_INPUT when no source is given', async () => {
@@ -170,6 +188,7 @@ describe('docs.add --content inline authoring (T10965)', () => {
     const other = join(tempDir, 'project-B');
     if (mode === 'contradictory') vi.stubEnv('CLEO_DIR', join(other, '.cleo'));
     const body = 'Captured A: π | "A | B"\n';
+    vi.useFakeTimers({ toFake: ['Date'] });
     const startedAt = Date.now();
     const pending = new DocsHandler().mutate('add', {
       ownerId: 'T965',
@@ -177,7 +196,8 @@ describe('docs.add --content inline authoring (T10965)', () => {
       slug: 'captured-root',
       attachedBy: 'scope-proof',
     });
-    const firstAwaitAt = Date.now();
+    // The lazy imports take time even when the projection itself is fast.
+    vi.setSystemTime(startedAt + 25);
     if (mode === 'changed-after-start') {
       vi.stubEnv('CLEO_ROOT', other);
       vi.stubEnv('CLEO_DIR', join(other, '.cleo'));
@@ -197,8 +217,7 @@ describe('docs.add --content inline authoring (T10965)', () => {
       status: 'completed',
       coverage: 'current',
     });
-    expect(data.projection!.deadlineAt).toBeGreaterThanOrEqual(startedAt + 2000);
-    expect(data.projection!.deadlineAt).toBeLessThanOrEqual(firstAwaitAt + 2000);
+    expect(data.projection!.deadlineAt).toBe(startedAt + 2000);
     const stored = JSON.parse(
       execFileSync(
         process.execPath,
@@ -256,16 +275,23 @@ describe('docs.add --content inline authoring (T10965)', () => {
       await pause;
       return original(...args);
     });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const startedAt = Date.now();
     const pending = new DocsHandler().mutate('add', {
       ownerId: 'T967',
       content: 'Accepted before pending\n',
       slug: 'late-projection',
     });
-    const firstAwaitAt = Date.now();
+    // The lazy imports take time even when the projection itself is fast.
+    vi.advanceTimersByTime(25);
     try {
-      await ready;
+      expect(await Promise.race([ready.then(() => 'ready'), pending.then(() => 'finished')])).toBe(
+        'ready',
+      );
+      vi.advanceTimersByTime(2000);
       const result = await pending;
+      // Database shutdown has its own timer while the graph writer is paused.
+      vi.useRealTimers();
       expect(result.success).toBe(true);
       const data = result.data as DocsAddResult;
       expect(data.projection).toMatchObject({
@@ -274,8 +300,7 @@ describe('docs.add --content inline authoring (T10965)', () => {
         deadlineExceeded: true,
       });
       expect(data.projection!.jobId).toBeTruthy();
-      expect(data.projection!.deadlineAt).toBeGreaterThanOrEqual(startedAt + 2000);
-      expect(data.projection!.deadlineAt).toBeLessThanOrEqual(firstAwaitAt + 2000);
+      expect(data.projection!.deadlineAt).toBe(startedAt + 2000);
       const decoded = await createDocsReadModel(tempDir).fetchDecoded('late-projection');
       expect(decoded.ok).toBe(true);
       if (decoded.ok) expect(decoded.content).toBe('Accepted before pending\n');

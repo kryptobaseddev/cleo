@@ -44,6 +44,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
 });
 
@@ -307,8 +308,10 @@ describe('Agent Execution Learning', () => {
       expect(summaries[0]!.failureCount).toBe(1);
     });
 
-    it('tracks lastOutcome and lastSeenAt', async () => {
+    it.each([0, 1000])('tracks lastOutcome and lastSeenAt with events %i ms apart', async (gap) => {
       const brain = await getBrainAccessor(tempDir);
+      const start = Date.parse('2026-12-25T12:00:00Z');
+      vi.useFakeTimers({ toFake: ['Date'], now: start });
 
       await _recordAgentExecutionWithAccessor(
         {
@@ -320,7 +323,8 @@ describe('Agent Execution Learning', () => {
         },
         brain,
       );
-      await _recordAgentExecutionWithAccessor(
+      vi.setSystemTime(start + gap);
+      const last = await _recordAgentExecutionWithAccessor(
         {
           agentId: 'a1',
           agentType: 'executor',
@@ -337,6 +341,7 @@ describe('Agent Execution Learning', () => {
 
       expect(s).toBeDefined();
       expect(s!.lastOutcome).toBe('failure'); // last recorded
+      expect(s!.lastSeenAt).toBe(last!.createdAt);
       expect(s!.lastSeenAt).not.toBeNull();
     });
   });

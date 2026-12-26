@@ -94,6 +94,7 @@ import {
   storeCorruptError,
 } from './restore-marker.js';
 import {
+  AC_UID_GRAVEYARD,
   healRowIdentitySchema,
   missingRowIdentitySchema,
   ROW_IDENTITY,
@@ -103,7 +104,7 @@ import {
   upgradeBrainFtsUpdateTriggers,
 } from './row-identity.js';
 import { rowUidFillEnabled } from './row-identity-flag.js';
-import { withSchemaSnapshot } from './sqlite-native.js';
+import { prefetchTableColumns, withSchemaSnapshot } from './sqlite-native.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import {
   captureOpenPassReadOnly,
@@ -1161,6 +1162,15 @@ async function openSchemaAtHead(
         undefined
     )
       return false;
+    // T15807: prefetch only the bounded table set needed by the cold-open
+    // at-head checks (`__drizzle_migrations`, `ROW_IDENTITY[scope]`, and the
+    // project identity-support tables checked by `missingRowIdentitySchema`) in
+    // one narrowed join instead of scanning every table and view in sqlite_master.
+    prefetchTableColumns(nativeDb, [
+      '__drizzle_migrations',
+      ...ROW_IDENTITY[scope].map((spec) => spec.table),
+      ...(scope === 'project' ? ['tasks_display_id_aliases', AC_UID_GRAVEYARD] : []),
+    ]);
     if (!lineageAtHead(nativeDb, migrationsFolder)) return false;
     if (identityWorkOnOpen(nativeDb, scope)) return false;
     if (unscopedBrainFtsUpdateTriggers(nativeDb).length > 0) return false;
