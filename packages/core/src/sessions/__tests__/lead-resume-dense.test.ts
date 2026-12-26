@@ -13,7 +13,7 @@ import { getNativeTasksDb } from '../../store/sqlite.js';
 import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { updateTask } from '../../tasks/update.js';
-import { computeLeadContinuity, readResumeLead } from '../resume-board.js';
+import { computeLeadContinuity, computeResumeSummary, readResumeLead } from '../resume-board.js';
 
 const PROJECT = 'dense-lead-project';
 const AT = '2026-12-01T00:00:00.000Z';
@@ -299,6 +299,143 @@ describe('PRs that changed after the checkpoint (T15916)', () => {
       status: 'unconfirmed',
       checkpoint: { pr: { state: 'unknown', revision: 'unknown' } },
     });
+  });
+});
+
+describe('an old direction that names no verifiable target (T15916)', () => {
+  const OLD = 'T4708 part 1 running';
+
+  /** The note an old writer left: a bare number in the action, and the PR queue on its own root. */
+  const legacy = async () => {
+    await save();
+    const row = getNativeTasksDb(root)!
+      .prepare("SELECT notes_json FROM tasks_tasks WHERE id = 'T1'")
+      .get();
+    const text: string = JSON.parse(String(row?.['notes_json'])).at(-1);
+    const { leadHandoff } = JSON.parse(text.slice(text.indexOf('{')));
+    const { savedPrQueue: _queue, ...saved } = leadHandoff;
+    note(
+      'T1',
+      `2026-12-01 00:00:00 UTC: ${JSON.stringify({ leadHandoff: { ...saved, savedNextAction: OLD } })}`,
+    );
+    const openPRs = PRS.map((number, i) => ({
+      number,
+      head: HEADS[i],
+      ...(number === 334 && { receiptId: saved.receiptId }),
+    }));
+    note('T2', `2026-12-01 00:00:00 UTC: ${JSON.stringify({ openPRs })}`);
+  };
+
+  /** A real AgentMBX process answering that another harness session leads this project. */
+  const incumbent = async () => {
+    const binary = join(root, 'agentmbx');
+    const state = {
+      key: PROJECT,
+      epoch: 1,
+      state: 'live',
+      evidence: null,
+      head: {
+        agent: 'the-lead',
+        host: 'box',
+        kind: 'owner',
+        authority: 'owner',
+        exp: '2099-01-01T00:00:00.000Z',
+      },
+      liveness: {
+        scope: 'native',
+        state: 'active',
+        authoritative: true,
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { cli: 'claude', session_id: 'lead-session' },
+      },
+    };
+    await writeFile(binary, `#!/bin/sh\necho '${JSON.stringify(state)}'\n`, { mode: 0o700 });
+    vi.stubEnv('CLEO_AGENTMBX_BIN', binary);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+  };
+
+  it('names the live lead and its next step to a passive reader, never a write', async () => {
+    await legacy();
+    await incumbent();
+    for (const view of [
+      await computeLeadContinuity(root, { prs: true }),
+      await readResumeLead(root, true, true),
+    ]) {
+      expect(view).toMatchObject({ status: 'unconfirmed', ambiguousDirection: { text: OLD } });
+      const direction = view?.ambiguousDirection;
+      expect(direction).not.toHaveProperty('confirmCommand');
+      expect(direction?.settledBy).toContain('the-lead@box');
+      expect(direction?.settledBy).toContain('That lead runs cleo session board --lead');
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+    }
+  });
+
+  it('keeps the confirmation command when no lead is live', async () => {
+    await legacy();
+    for (const view of [await resume(), await board()]) {
+      expect(view?.ambiguousDirection?.confirmCommand).toContain('--confirm-direction');
+      expect(view?.ambiguousDirection).not.toHaveProperty('settledBy');
+    }
+  });
+
+  it('names the one PR that moved, and nothing when no head moved', async () => {
+    await legacy();
+    for (const heads of [HEADS, [HEADS[0]!, MOVED[1]!, HEADS[2]!]]) {
+      github(heads);
+      const page = await board();
+      const view = await resume();
+      expect(page.handoff.success).toBe(false);
+      const said = [page.handoff.success ? '' : page.handoff.error.message, view?.statusReason];
+      for (const text of said) {
+        if (heads === HEADS) expect(text).not.toMatch(/moved|drift/i);
+        else {
+          expect(text).toContain(
+            `PR #335 moved since the checkpoint: saved ${HEADS[1]}, now ${MOVED[1]}.`,
+          );
+          expect(text).not.toMatch(/PR #33[46] moved/);
+        }
+      }
+      expect(bytes(page)).toBeLessThanOrEqual(8192);
+    }
+  });
+});
+
+describe('drift that is not a moved head (T15916)', () => {
+  const link = (ciState: 'success' | 'failure') =>
+    linkTaskPr(
+      root,
+      { taskId: 'T2', prNumber: 334 },
+      { readPr: async () => ({ headSha: HEADS[0]!, state: 'OPEN', ciState }) },
+    );
+
+  it.each([
+    [
+      'CI',
+      () => link('failure'),
+      'CI for PR #334 went from success to failure; its head is unchanged.',
+    ],
+    [
+      'the receipt',
+      () => link('success'),
+      'Only the link receipt for PR #334 was refreshed; its head is unchanged.',
+    ],
+    [
+      'the queue root',
+      () => note('T2', 'Later progress'),
+      'The latest note on T2 (the PR queue) or the project anchors changed; the linked head of PR #334 is unchanged.',
+    ],
+  ])('names %s on the board, the resume and the briefing', async (_, change, cause) => {
+    await save();
+    await change();
+    const page = await board();
+    expect(page.handoff).toMatchObject({
+      success: false,
+      error: { message: 'Checkpoint source changed.', fix: expect.stringContaining(cause) },
+    });
+    expect((await resume())?.statusReason).toContain(cause);
+    const note = (await computeResumeSummary(root)).projectAnchors.continuation?.latestNote;
+    expect(note).toMatchObject({ handoffState: 'drifted', text: expect.stringContaining(cause) });
   });
 });
 

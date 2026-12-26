@@ -1889,11 +1889,15 @@ async function fitRootNotes<
  * The saved action's PR, then every other saved PR that is not at its saved head. Whether a PR
  * is open and whether it is still at the saved head are separate facts (T15916).
  */
-function savedPrRevisions(saved: ResumeLeadHandoff, live: LeadHeads | null): ResumeSavedPr[] {
+function savedPrRevisions(
+  saved: ResumeLeadHandoff,
+  live: LeadHeads | null,
+  declared: readonly (readonly [number: number, head: string])[],
+): ResumeSavedPr[] {
   const heads = new Map(live?.nodes.map((pr) => [pr.number, pr.headRefOid]));
   const rows = [
     [saved.prNumber, saved.revisionSha] as const,
-    ...(saved.savedPrQueue?.entries ?? [])
+    ...(saved.savedPrQueue?.entries ?? declared)
       .filter(([number]) => number !== saved.prNumber)
       .map(([number, head]) => [number, head] as const),
   ];
@@ -1927,6 +1931,19 @@ function savedPrRevisions(saved: ResumeLeadHandoff, live: LeadHeads | null): Res
   });
 }
 
+/** Name moved PRs with both heads: up to five, then one, then the count alone. */
+function movedPrs(rows: readonly ResumeSavedPr[]): string[] {
+  const moved = rows.filter((row) => row.newSha);
+  const say = (count: number) =>
+    [
+      ...moved
+        .slice(0, count)
+        .map((row) => `PR #${row.number} ${row.revision}: saved ${row.oldSha}, now ${row.newSha}.`),
+      ...(moved.length > count ? [`${moved.length - count} more PR(s) moved.`] : []),
+    ].join(' ');
+  return moved.length ? [say(5), say(1), say(0)] : [];
+}
+
 /**
  * Show a saved handoff that no longer matches, marked and never verified (T15916). Only a
  * record that is missing, unreadable or another project's is refused outright. A hold or an
@@ -1937,11 +1954,30 @@ async function withSavedHandoff(
   { a, projectId, saved, live, pages, continuation }: Awaited<ReturnType<typeof leadInputs>>,
   reserve: number,
 ): Promise<LeadSnapshot & { savedHandoff?: ResumeSavedHandoff }> {
+  const { declaredQueueHeads } = await import('./resume-lead.js');
+  const prs =
+    !saved || 'kind' in saved || live === undefined
+      ? undefined
+      : savedPrRevisions(saved, live, declaredQueueHeads(pages.get(saved.sourceTaskIds[1])?.note));
+  if (board.ambiguousDirection && !board.handoff.success) {
+    // No action to show, but still say which PR moved, in spare bytes.
+    const { handoff } = board;
+    const said = movedPrs(prs ?? []).map((text) => ({
+      ...board,
+      handoff: {
+        ...handoff,
+        error: { ...handoff.error, message: `${handoff.error.message} ${text}` },
+      },
+    }));
+    const room = leadByteLimit(
+      board.incumbent.state === 'live' ? board.incumbent.liveness?.heartbeat_age_s : undefined,
+    );
+    return fitLeadAddition(board, room - reserve, ...said);
+  }
   if (
     board.handoff.success ||
     board.handoffState === 'held' ||
     board.handoffState === 'partial' ||
-    board.ambiguousDirection ||
     !saved ||
     saved.sourceTaskIds[0] !== continuation ||
     a.status !== 'valid' ||
@@ -1949,7 +1985,6 @@ async function withSavedHandoff(
     board.handoff.error.details === 'context-only'
   )
     return board;
-  const prs = 'kind' in saved || live === undefined ? undefined : savedPrRevisions(saved, live);
   const facts = {
     warning: 'Not verified. Recheck before acting.' as const,
     recheck: 'cleo session board --lead --prs' as const,
@@ -2098,6 +2133,7 @@ async function leadInputs(
           note,
           handoffRead,
           !!notice || (seat.incumbent.state === 'live' && !seat.held),
+          (seat.incumbent.state === 'live' && seat.incumbent.head) || undefined,
         )
       : undefined;
   return {
@@ -2520,6 +2556,7 @@ async function projectLeadSnapshot(
     status: _status,
     historicalBlockers: _blockers,
     ambiguousDirection: _ambiguous,
+    cause: _cause,
     ...typed
   } = await readLeadHandoff(
     continuation,
@@ -3062,7 +3099,14 @@ async function leadResumeView(
   const [
     { fitLeadView, noteOmission, compactNoteRead },
     { isoOf, noteIntent },
-    { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix, ambiguousDirection },
+    {
+      newestLeadHandoff,
+      leadActionNumber,
+      leadPrMismatch,
+      targetFix,
+      ambiguousDirection,
+      declaredQueueHeads,
+    },
   ] = await Promise.all([
     import('./resume-lead-view.js'),
     import('./resume-intent.js'),
@@ -3211,7 +3255,13 @@ async function leadResumeView(
       recovery.released.length ||
       recovery.failed.length);
   const handoffRead = readNote(continuation, savedAt);
-  const ambiguous = ambiguousDirection(saved, handoffNote, handoffRead, !!notice);
+  const ambiguous = ambiguousDirection(
+    saved,
+    handoffNote,
+    handoffRead,
+    !!notice,
+    (incumbent.state === 'live' && head) || undefined,
+  );
   // Drift or a newer hold can refuse the checkpoint before the target check.
   const namedPr =
     !handoff.success && 'prNumber' in saved && leadActionNumber(saved.savedNextAction);
@@ -3325,9 +3375,13 @@ async function leadResumeView(
   const markPrs = (view: ResumeLeadView): ResumeLeadView => {
     const { pr } = view.checkpoint;
     if (live === undefined || 'kind' in saved || !pr) return view;
-    const rows = savedPrRevisions(saved, live);
+    const rows = savedPrRevisions(
+      saved,
+      live,
+      declaredQueueHeads(pages.get(saved.sourceTaskIds[1])?.note),
+    );
     const { revision = 'unknown', newSha: currentHead } = rows[0] ?? {};
-    const moved = rows.filter((row) => row.newSha);
+    const [five = '', one = '', none = ''] = movedPrs(rows);
     const { budget, ...body } = view;
     const checkpoint = {
       ...view.checkpoint,
@@ -3351,16 +3405,11 @@ async function leadResumeView(
           ],
         }
       : body;
-    const said = (count: number, base: typeof body = body) => ({
+    const said = (moved: string, base: typeof body = body) => ({
       ...base,
       checkpoint,
       statusReason: [
-        ...moved
-          .slice(0, count)
-          .map(
-            (row) => `PR #${row.number} ${row.revision}: saved ${row.oldSha}, now ${row.newSha}.`,
-          ),
-        moved.length > count && `${moved.length - count} more PR(s) moved.`,
+        moved,
         'Recheck with cleo session board --lead --prs before acting.',
         body.statusReason,
       ]
@@ -3370,7 +3419,7 @@ async function leadResumeView(
     const marked = fitLeadAddition(
       body,
       8192 - 48,
-      ...(moved.length ? [said(5), said(5, brief), said(1, brief), said(0)] : []),
+      ...(five ? [said(five), said(five, brief), said(one, brief), said(none)] : []),
       { ...body, checkpoint },
     );
     const bytes = Buffer.byteLength(JSON.stringify(marked));

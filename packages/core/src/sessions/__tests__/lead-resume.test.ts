@@ -564,9 +564,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(
       paged?.filter((item) => item !== last).every((item) => item.warning?.endsWith('…')),
     ).toBe(true);
-    // A note too long to show is not missing evidence (T15916).
+    // A note too long to show is not missing evidence (T15916): partial, never refused.
     expect(view.status).toBe('partial');
-    if (oversized) expect(view.partial).toBe(true);
     expect(view.transferAuthorized).toBe(false);
     expect(bytes(view)).toBeLessThanOrEqual(8192);
     const { budget, ...body } = view;

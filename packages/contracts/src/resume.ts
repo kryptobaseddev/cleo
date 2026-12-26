@@ -798,6 +798,8 @@ export interface AmbiguousDirection {
   read?: string;
   /** Omitted while another lead holds the seat. */
   confirmCommand?: string;
+  /** Set instead while another lead holds the seat: who can settle this, and how (T15916). */
+  settledBy?: string;
 }
 
 /**

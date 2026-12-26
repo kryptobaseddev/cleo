@@ -2612,6 +2612,15 @@ describe('project anchors beyond recent sessions', () => {
           'STOP: stale',
           '2026-12-21 00:00:00 UTC: Pins\n' + line + '\n' + 'y'.repeat(4100),
         );
+      // Size alone no longer refuses (T15916), so refuse for evidence that is really missing.
+      writeProjectResumeAnchors(
+        root,
+        ANCHOR_PROJECT,
+        anchors({
+          rootTaskIds: ['T9002', 'T9003'],
+          index: { kind: 'document', slug: 'missing-index', sha256: '0'.repeat(64) },
+        }),
+      );
       put(warning);
       const board = await refused();
       expect(board.roots[0]?.note).toContain(JSON.stringify(blockers));
