@@ -134,6 +134,34 @@ describe('pure-read claim ops skip the heartbeat (T14863)', () => {
     expect(renew).not.toHaveBeenCalled();
   });
 
+  it.each([
+    'status',
+    'show',
+    'list',
+    'find',
+    'handoff.show',
+    'briefing.show',
+    'board',
+    'job.list',
+  ])('T15907 keeps session.%s passive even when an observer is bound', async (operation) => {
+    const renew = vi.fn(async () => undefined);
+    const heartbeat = createClaimHeartbeat(renew);
+    for (const source of ['cli', 'mcp'] as const) {
+      const read: DispatchRequest = {
+        ...request('query', 'ses-observer'),
+        source,
+        domain: 'session',
+        operation,
+        params: { sessionId: 'ses-peer' },
+      };
+      for (const success of [true, false]) {
+        const result = await heartbeat(read, async () => response(success));
+        expect(result.success).toBe(success);
+      }
+    }
+    expect(renew).not.toHaveBeenCalled();
+  });
+
   it('isPureReadClaimOp matches only the query form', () => {
     expect(isPureReadClaimOp({ gateway: 'query', domain: 'session', operation: 'job.list' })).toBe(
       true,

@@ -10,7 +10,7 @@
  * so liveness checks and `session gc` can tell it from a long-running agent
  * that is still working.
  *
- * A READ by a bound session is activity too (T14546): a worker waiting on CI
+ * An ordinary work read by a bound session is activity too (T14546): a worker waiting on CI
  * or a review round makes no mutation for longer than a lease, and its claim
  * lapsed while its dispatch was live. So a bound session's read runs the
  * heartbeat BEFORE it dispatches, and the renewer extends only a lease whose
@@ -40,12 +40,17 @@ export const CLAIM_HEARTBEAT_BUDGET_MS = 250;
 
 /**
  * Pure-read claim operations the read-side heartbeat must skip (T14863 review).
- * A lease view is how a holder learns its lease lapsed; renewing first would
- * extend a stale lease or revive an expired one and report it live. The project
- * board must also observe leases unchanged, even on invalid input (T15277).
+ * Session inspection can run on a shared MCP host or target another worker.
+ * Renewing the observer here would revive its expired claims even on a refusal.
  */
 export const HEARTBEAT_EXEMPT_READS: ReadonlySet<string> = new Set([
   'tasks.claim.show',
+  'session.status',
+  'session.show',
+  'session.list',
+  'session.find',
+  'session.handoff.show',
+  'session.briefing.show',
   'session.board',
   'session.job.list',
 ]);
