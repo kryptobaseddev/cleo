@@ -979,8 +979,13 @@ export interface DataAccessor {
   /** Check if a task exists (any status including archived). */
   taskExists(taskId: string): Promise<boolean>;
 
-  /** Load multiple tasks by ID in a single batch query. */
-  loadTasks(taskIds: string[]): Promise<Task[]>;
+  /**
+   * Load multiple tasks by ID in a single batch query.
+   *
+   * When `options?.summary` is true (T15805), reads only summary columns
+   * (archived included) without free text, dependencies, or relations.
+   */
+  loadTasks(taskIds: string[], options?: { summary?: boolean }): Promise<Task[]>;
 
   /**
    * The derived status of one task (archived included), or null when it does
@@ -1002,13 +1007,6 @@ export interface DataAccessor {
   loadTaskRelations?(
     taskIds: readonly string[],
   ): Promise<Map<string, NonNullable<Task['relates']>>>;
-
-  /**
-   * Load summary-only task rows by id (archived included, without free text,
-   * dependencies, or relations, T15805). Used by readiness lookups that only
-   * inspect external dependency status/metadata.
-   */
-  loadTaskSummaries?(taskIds: readonly string[]): Promise<Task[]>;
 
   // ---- Targeted write methods (Phase 2 modernization) ----
 

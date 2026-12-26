@@ -156,7 +156,11 @@ export async function rankReadyTasks(
   totalCandidates: number;
   leverage: ReadonlyMap<string, number>;
 }> {
-  const dependencyLookup = await loadReadinessDependencyLookup(allTasks, accessor);
+  // T15805: ranking only reads external dependency statuses (never free text,
+  // relations, or transitive deps), so summary mode skips full hydration.
+  const dependencyLookup = await loadReadinessDependencyLookup(allTasks, accessor, {
+    summary: true,
+  });
   const candidates = allTasks.filter(
     (t) =>
       t.status === 'pending' &&

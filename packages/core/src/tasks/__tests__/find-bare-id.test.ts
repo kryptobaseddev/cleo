@@ -368,43 +368,49 @@ describe('T15805: summary candidate filter pushdown for find and next', () => {
 
   it('AC2: preserves relates in _withheld and --fields disclosure while deferring relation loads to printed rows only', async () => {
     await accessor.addRelation('T200', 'T202', 'related', 'shared report');
+    const loadRelations = accessor.loadTaskRelations?.bind(accessor);
+    expect(loadRelations).toBeDefined();
+    if (!loadRelations) return;
     let relationQueryIds: readonly string[] = [];
     const spyAccessor: DataAccessor = {
       ...accessor,
       async loadTaskRelations(ids) {
         relationQueryIds = ids;
-        return accessor.loadTaskRelations!(ids);
+        return loadRelations(ids);
       },
     };
     const res = await findTasks({ query: 'claims', openOnly: true }, env.tempDir, spyAccessor);
     expect(res.results.map((r) => r.id)).toEqual(['T200']);
     // Only the printed row was queried for relations, never the full candidate set.
     expect(relationQueryIds).toEqual(['T200']);
-    const row = res.results[0] as unknown as { _withheld?: Record<string, number> };
-    expect(row._withheld?.relates).toBeGreaterThan(0);
+    const firstResult = res.results[0];
+    const withheld =
+      firstResult && '_withheld' in firstResult
+        ? (firstResult as { _withheld?: Record<string, number> })._withheld
+        : undefined;
+    expect(withheld?.relates).toBeGreaterThan(0);
 
     // Explicit --fields relates disclosure also returns the relation entry via taskFind.
     const withFields = await taskFind(env.tempDir, 'claims', 20, { fields: 'relates' });
     expect(withFields.success).toBe(true);
-    const disclosed = (withFields.data as { results: Array<Record<string, unknown>> }).results[0];
+    const data = withFields.data;
+    const disclosed =
+      data && typeof data === 'object' && 'results' in data && Array.isArray(data.results)
+        ? (data.results[0] as { relates?: unknown } | undefined)
+        : undefined;
     expect(disclosed?.relates).toEqual([
       { taskId: 'T202', type: 'related', reason: 'shared report' },
     ]);
   });
 
-  it('AC1/AC2: loadReadinessDependencyLookup loads external done/cancelled/archived dependencies as summaries without full loadTasks', async () => {
+  it('AC1/AC2: loadReadinessDependencyLookup loads external done, cancelled, and archived dependencies via summary loadTasks', async () => {
     const { loadReadinessDependencyLookup } = await import('../dependency-check.js');
-    let fullLoadCalls = 0;
-    let summaryLoadIds: readonly string[] = [];
+    const loadCalls: Array<{ ids: string[]; summary?: boolean }> = [];
     const spyAccessor: DataAccessor = {
       ...accessor,
-      async loadTasks(ids) {
-        fullLoadCalls += 1;
-        return accessor.loadTasks(ids);
-      },
-      async loadTaskSummaries(ids) {
-        summaryLoadIds = ids;
-        return accessor.loadTaskSummaries!(ids);
+      async loadTasks(ids, options) {
+        loadCalls.push({ ids: [...ids], summary: options?.summary });
+        return accessor.loadTasks(ids, options);
       },
     };
     const open = (
@@ -414,10 +420,22 @@ describe('T15805: summary candidate filter pushdown for find and next', () => {
         skipRelations: true,
       })
     ).tasks;
-    const lookup = await loadReadinessDependencyLookup(open, spyAccessor);
-    expect(fullLoadCalls).toBe(0);
-    expect([...summaryLoadIds].sort()).toEqual(['T100', 'T205']);
+    const sample = open[0];
+    expect(sample).toBeDefined();
+    if (!sample) return;
+    // Include a synthetic open task depending on archived T208 alongside T100 (done) and T205 (cancelled).
+    const lookup = await loadReadinessDependencyLookup(
+      [...open, { ...sample, id: 'T299', depends: ['T208'] }],
+      spyAccessor,
+      { summary: true },
+    );
+    expect(loadCalls).toHaveLength(1);
+    expect(loadCalls[0]?.summary).toBe(true);
+    expect([...(loadCalls[0]?.ids ?? [])].sort()).toEqual(['T100', 'T205', 'T208']);
     expect(lookup.get('T100')?.status).toBe('done');
     expect(lookup.get('T205')?.status).toBe('cancelled');
+    expect(lookup.get('T208')?.status).toBe('archived');
+    // Summary mode skips free-text hydration.
+    expect(lookup.get('T100')?.description).toBe('');
   });
 });

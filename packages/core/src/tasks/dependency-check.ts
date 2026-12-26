@@ -92,6 +92,8 @@ export function getReadinessDependencyBlockers(
  *
  * @param selected - Successfully loaded tasks whose dependencies will be assessed.
  * @param accessor - Canonical accessor bound to the owning project.
+ * @param options - Optional read mode (`summary: true` omits free text, deps, and
+ *   relations when the caller only inspects external dependency status, T15805).
  * @returns A separate identity lookup containing selected and external evidence.
  * @throws Error when the required canonical dependency read fails.
  * @example
@@ -103,14 +105,15 @@ export function getReadinessDependencyBlockers(
 export async function loadReadinessDependencyLookup(
   selected: readonly Task[],
   accessor: DataAccessor,
+  options?: { summary?: boolean },
 ): Promise<Map<string, Task>> {
   const lookup = new Map(selected.map((task) => [task.id, task]));
   const externalIds = [...new Set(selected.flatMap((task) => task.depends ?? []))].filter(
     (id) => !lookup.has(id),
   );
   if (externalIds.length > 0) {
-    const loaded = accessor.loadTaskSummaries
-      ? await accessor.loadTaskSummaries(externalIds)
+    const loaded = options?.summary
+      ? await accessor.loadTasks(externalIds, { summary: true })
       : await accessor.loadTasks(externalIds);
     for (const task of loaded) lookup.set(task.id, task);
   }
