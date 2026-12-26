@@ -12,7 +12,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -28,7 +28,7 @@ import { completeTaskStrict } from '../complete.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import { recordTaskDone } from '../done-record.js';
 import { taskEvidenceKindReport } from '../evidence.js';
-import { appendGateAuditLine } from '../gate-audit.js';
+import { appendGateAuditLine, getGateAuditPath } from '../gate-audit.js';
 import { dataReceiptRoute, isDataReceiptPath } from '../gate-notes.js';
 import { buildReviewPacket, LOCAL_REVIEW, recordReviewVerdict } from '../review-verdict.js';
 
@@ -316,6 +316,8 @@ describe('T14557 AC4: an ops task closes with a decision, a canonical document a
     expect(verified.success, JSON.stringify(verified)).toBe(true);
     const recorded = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
     expect(recorded.next?.command).toContain(`cleo review packet local --task ${id}`);
+    // A torn line must not hide subsequent writers or block a valid review.
+    appendFileSync(getGateAuditPath(root), `{"taskId":"${id}",\n`);
     // Older done writes exist only in the gate audit file.
     await appendGateAuditLine(root, {
       timestamp: new Date().toISOString(),

@@ -47,7 +47,9 @@ import { withLockSync } from '../../store/lock.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
 import { addTask } from '../add.js';
+import { recordClosureWaiver } from '../closure-waiver.js';
 import { createTaskCommandContext } from '../command-context.js';
+import { completeTaskStrict } from '../complete.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import { previewTaskGates } from '../gate-preview.js';
 import { type GateCacheEntry, gateInputsHash } from '../gate-result-cache.js';
@@ -846,7 +848,7 @@ describe('receipt without a task store (T14101)', () => {
 });
 
 describe('sweep closes the tasks a merged PR names (T14101)', () => {
-  it('T15832: a reviewed PR closes with its pre-merge commit evidence intact', async () => {
+  async function verifiedDocsTask() {
     writeFileSync(
       join(env.cleoDir, 'config.json'),
       JSON.stringify({
@@ -872,21 +874,95 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     git(root, 'switch', '-q', 'main');
     git(root, 'merge', '--no-ff', '-qm', 'merge docs', `task/${id}`);
     const merge = git(root, 'rev-parse', 'HEAD');
+    // Only the GitHub reads are stubbed. Exercise real --pr derivation, planning and completion.
+    const changes = await import('../change-set.js');
+    const derive = changes.deriveTaskChangeSet;
+    const lookup = vi.spyOn(changes, 'deriveTaskChangeSet').mockImplementation((input) =>
+      derive(input, {
+        listMergedPrs: async () => ({ ok: true, prs: [] }),
+        viewPr: async () => null,
+        resolvePr: async (prNumber) =>
+          prNumber === 998
+            ? { ok: false, codeName: 'E_EVIDENCE_TESTS_FAILED', reason: 'Missing checks' }
+            : {
+                ok: true,
+                prNumber,
+                mergeCommitSha: merge,
+                headRefOid: head,
+                mergedAt: '2026-10-28T10:00:00Z',
+                successCount: 1,
+                totalChecks: 1,
+                cacheHit: false,
+                title: 'Docs',
+                body: prNumber === 42 ? `Closes: ${id} AC1` : 'Closes: T99999 AC1',
+                headRefName: 'docs',
+                changedPaths: ['README.md'],
+                changedFileCount: 1,
+              },
+      }),
+    );
+    return { id, head, merge, lookup };
+  }
+
+  it('T15832: --pr with an unrelated green merge cannot replace local review', async () => {
+    const { id, merge, lookup } = await verifiedDocsTask();
+    try {
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, prNumber: 999 });
+      expect(plan.changeSet).toMatchObject({
+        source: 'pr',
+        prNumber: 999,
+        mergeCommitSha: merge,
+        candidates: [],
+      });
+      expect.soft(plan.blockers.map((b) => b.code)).toContain('review-required');
+      expect(await completeTaskStrict(root, id, { prNumber: 999 })).toMatchObject({
+        success: false,
+        error: { fix: expect.stringContaining('cleo review verdict local') },
+      });
+      expect((await env.accessor.loadSingleTask(id))?.status).not.toBe('done');
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('T15832: a pr-unverified waiver clears provenance only and still needs local review', async () => {
+    const { id, lookup } = await verifiedDocsTask();
+    try {
+      await recordClosureWaiver(
+        {
+          taskId: id,
+          gate: 'pr-unverified',
+          approvedBy: 'another name',
+          recordedBy: 'author',
+          reason: 'No required checks were found for this PR.',
+          prNumber: 998,
+          blockerCodes: async () => ['pr-unverified'],
+        },
+        root,
+        env.accessor,
+      );
+      expect(await completeTaskStrict(root, id)).toMatchObject({
+        success: false,
+        error: { fix: expect.stringContaining('cleo review verdict local') },
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('T15832: a reviewed PR closes with its pre-merge commit evidence intact', async () => {
+    const { id, head, merge, lookup } = await verifiedDocsTask();
     const { deps } = fakeDeps([
       { ...pr(42, `Closes: ${id} AC1`), headRefOid: head, mergeCommitSha: merge },
     ]);
-    // Supply the merged PR lookup in this offline checkout. Run the real record and complete steps.
-    const changes = await import('../change-set.js');
-    const derive = changes.deriveTaskChangeSet;
-    const lookup = vi.spyOn(changes, 'deriveTaskChangeSet').mockImplementation(async (input) => ({
-      ...(await derive(input)),
-      source: 'pr',
-      prNumber: 42,
-      mergeCommitSha: merge,
-      mergeState: 'merged',
-    }));
     try {
-      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root });
+      await env.accessor.appendLog({
+        action: REVIEW_VERDICT_ACTION,
+        taskId: id,
+        actor: 'reviewer',
+        details: verdict(id, 42, 'AC1', head, 'met'),
+      });
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, prNumber: 42 });
       expect(plan.ready, JSON.stringify(plan.blockers)).toBe(true);
       const swept = await sweepMergedClosures(
         root,

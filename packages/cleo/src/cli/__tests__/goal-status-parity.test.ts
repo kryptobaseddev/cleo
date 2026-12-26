@@ -240,6 +240,7 @@ it.skipIf(!existsSync(CLI))(
     delete env.CLEO_AGENT_ROLE;
     const close = () => cli('goal', 'close', slug, '--outcome', outcome).tasks[0];
     expect(close()).toMatchObject({
+      ready: false,
       recordedGates: ['implemented'],
       satisfied: ['AC1'],
       evidenceNeeded: {
@@ -250,8 +251,38 @@ it.skipIf(!existsSync(CLI))(
     });
     cli('verify', 'T006', '--gate', 'testsPassed', '--evidence', 'tool:test;satisfies:T006#AC1');
     cli('verify', 'T006', '--gate', 'qaPassed', '--evidence', 'tool:lint;satisfies:T006#AC1');
+    expect(close()).toMatchObject({
+      ready: false,
+      completion: {
+        completed: false,
+        message: expect.stringContaining('needs independent review'),
+      },
+    });
+    const author = env.CLEO_SESSION_ID;
+    delete env.CLEO_SESSION_ID;
+    env.CLEO_SESSION_ID = cli('session', 'start', '--agent', 'peer', '--name', 'peer').id;
+    expect(env.CLEO_SESSION_ID).not.toBe(author);
+    const packet = cli('review', 'packet', 'local', '--task', 'T006');
+    cli(
+      'review',
+      'verdict',
+      'local',
+      '--task',
+      'T006',
+      '--ac',
+      'AC1',
+      '--met',
+      '--reason',
+      'The file returns 42 and the recorded test and lint checks passed.',
+      '--packet',
+      packet.packetSha256,
+    );
+    env.CLEO_SESSION_ID = author;
     const completed = close();
-    expect(completed, JSON.stringify(completed)).toMatchObject({ completion: { completed: true } });
+    expect(completed, JSON.stringify(completed)).toMatchObject({
+      ready: true,
+      completion: { completed: true },
+    });
     expect(cli('show', 'T006', '--full').task).toMatchObject({
       status: 'done',
       verification: { passed: true, gateResults: [{ kind: 'file', result: 'pass' }] },

@@ -1789,7 +1789,7 @@ export async function deriveTaskEvidence(
   const blockers = planBlockers.filter((b) => !cleared.has(b.code));
   if (policy.enabled && task.status !== 'done' && task.status !== 'cancelled') {
     const { localReviewBlocker } = await import('./review-verdict.js');
-    const review = await localReviewBlocker(storeRoot, accessor, task, rows, changeSet, pickedPr);
+    const review = await localReviewBlocker(storeRoot, accessor, task, rows, changeSet);
     if (review) {
       // Record pending gates first so the reviewer sees the evidence that will be judged.
       if (!allPassed) review.next.command = retry;

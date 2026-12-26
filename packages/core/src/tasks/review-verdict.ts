@@ -58,7 +58,6 @@ import { CleoError } from '../errors.js';
 import { worktreeScope } from '../project-scope.js';
 import { canonicalJson } from '../store/sync/sealer-values.js';
 import { DISPATCH_TAKEOVER_WINDOW_MS, TASK_CLAIM_DISPATCH_ACTION } from '../store/task-claim.js';
-import { waivedPrOf } from './closure-waiver.js';
 import { CONFUSABLES_DATA } from './confusables.generated.js';
 import {
   carriesOn,
@@ -773,20 +772,25 @@ export async function localReviewBlocker(
   task: Task,
   rows: readonly AcRow[],
   changeSet?: TaskChangeSet,
-  prNumber?: number,
 ): Promise<DonePlanBlocker | undefined> {
-  // A pre-merge commit receipt stays intact. The reviewed sweep or a resolved PR supplies its carrier.
-  const carrier = prNumber ?? changeSet?.prNumber;
-  if (
-    !rows.length ||
-    (carrier !== undefined &&
-      carrier > 0 &&
-      (worktreeScope.getStore()?.typedGateCommit ||
-        (changeSet?.source === 'pr' && changeSet.mergeCommitSha))) ||
-    task.verification?.evidence?.implemented?.atoms.some((a) => a.kind === 'pr') ||
-    waivedPrOf(task) !== undefined
-  )
-    return;
+  if (!rows.length || worktreeScope.getStore()?.typedGateCommit) return;
+  const texts = new Map(rows.map((row) => [`AC${row.ordinal}`, row.text]));
+  const acs = [...texts.keys()];
+  // A PR number or a provenance waiver alone says nothing about review of this task.
+  const heads = new Map<number, string>();
+  if (task.verification?.gates.implemented) {
+    for (const atom of task.verification.evidence?.implemented?.atoms ?? []) {
+      if (atom.kind !== 'pr' || atom.taskId !== task.id) continue;
+      if (atom.citesTask === true) return;
+      if (atom.headSha) heads.set(atom.prNumber, atom.headSha);
+    }
+  }
+  if (changeSet?.source === 'pr' && changeSet.prNumber && changeSet.prHeadSha)
+    heads.set(changeSet.prNumber, changeSet.prHeadSha);
+  for (const [pr, head] of heads) {
+    const reviews = await verdictRows(accessor, task.id, pr, REVIEW_VERDICT_ACTION);
+    if (!judgeReviewVerdicts(reviews, acs, head, texts).gaps.length) return;
+  }
   const verdicts = await verdictRows(accessor, task.id, LOCAL_REVIEW, REVIEW_VERDICT_ACTION);
   // A reviewer who subsequently takes over the work is now an author too.
   const authors = verdicts.length
@@ -800,8 +804,7 @@ export async function localReviewBlocker(
       )
     : undefined;
   const { headSha } = await localReviewHead(accessor, task, rows);
-  const texts = new Map(rows.map((row) => [`AC${row.ordinal}`, row.text]));
-  const { gaps } = judgeReviewVerdicts(verdicts, [...texts.keys()], headSha, texts, authors);
+  const { gaps } = judgeReviewVerdicts(verdicts, acs, headSha, texts, authors);
   const first = gaps[0];
   if (!first) return;
   const why = localVerdictFix(task.id, first.ac);

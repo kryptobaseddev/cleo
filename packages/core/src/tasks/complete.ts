@@ -1195,7 +1195,6 @@ export async function completeTask(
             current,
             currentCriteria,
             derived,
-            options.prNumber,
           );
           if (review) {
             // @sync-invariant task.done.evidence independent verdicts must still cover the evidence under the write lock

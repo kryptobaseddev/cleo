@@ -146,6 +146,8 @@ export interface TaskChangeSet {
   componentPrNumber?: number;
   /** Merged PR number (`source === 'pr'`). */
   prNumber?: number;
+  /** Final PR head used to check independent verdicts, distinct from the merge commit. */
+  prHeadSha?: string;
   /**
    * Verified merge commit the files were read from (`source === 'pr'`). For a
    * stacked PR this is the BASE PR's merge into the default branch.

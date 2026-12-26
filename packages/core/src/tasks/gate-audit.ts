@@ -26,6 +26,7 @@ import type { GateEvidence } from '@cleocode/contracts';
 import type { SessionIdentityLookup } from '@cleocode/contracts/signing-identity.js';
 import { type AuditSignature, verifyAuditLine } from '../identity/cleo-identity.js';
 import type { SigningBrokerClient } from '../identity/signing-broker.js';
+import { getLogger } from '../logger.js';
 import { assertLiveProjectRoot } from '../paths.js';
 import { resolveAgentIdFromEnv } from '../sessions/session-id.js';
 
@@ -239,16 +240,28 @@ export async function* gateWritesFor(projectRoot: string, taskId: string) {
     },
   );
   if (!file) return;
+  let malformed = 0;
   try {
     for await (const line of file.readLines()) {
       if (!line.includes(taskId)) continue;
-      const record: SignedGateAuditRecord = JSON.parse(line);
+      let record: SignedGateAuditRecord;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        malformed++;
+        continue;
+      }
       if (record?.taskId === taskId && (record.action === 'set' || record.action === 'all')) {
         yield record;
       }
     }
   } finally {
     await file.close();
+    if (malformed)
+      getLogger('tasks:gate-audit').warn(
+        { taskId, malformed },
+        'Skipped malformed gate audit lines',
+      );
   }
 }
 
