@@ -73,7 +73,8 @@ import {
 import {
   atomicDdl,
   CAPTURE_TRIGGER_PREFIX,
-  normalizeSql,
+  readMainSchemaVersion,
+  sqlDefinitionsMatch,
   suspendClause,
   TRIGGER_SUSPEND_TABLE_DDL,
 } from './trigger-classes.js';
@@ -709,22 +710,81 @@ export interface CaptureTriggerDrift {
 }
 
 /**
+ * Per-connection cache of zero-drift capture trigger verifications keyed by
+ * `(scope, main.schema_version)` (T15804). Never consulted or populated inside
+ * an active transaction so rolled-back DDL cannot poison cached results.
+ */
+interface VerifiedCaptureEntry {
+  readonly schemaVersion: number;
+  readonly hadTriggers: ReadonlySet<string>;
+}
+
+const verifiedCaptureClean = new WeakMap<DatabaseSync, Map<TableScope, VerifiedCaptureEntry>>();
+
+function getVerifiedCaptureEntry(
+  db: DatabaseSync,
+  scope: TableScope,
+  schemaVersion: number,
+): VerifiedCaptureEntry | undefined {
+  if (schemaVersion < 0) return undefined;
+  const entry = verifiedCaptureClean.get(db)?.get(scope);
+  return entry?.schemaVersion === schemaVersion ? entry : undefined;
+}
+
+function setVerifiedCaptureEntry(
+  db: DatabaseSync,
+  scope: TableScope,
+  schemaVersion: number,
+  hadTriggers: ReadonlySet<string>,
+): void {
+  if (schemaVersion < 0) return;
+  let byScope = verifiedCaptureClean.get(db);
+  if (!byScope) {
+    byScope = new Map();
+    verifiedCaptureClean.set(db, byScope);
+  }
+  byScope.set(scope, { schemaVersion, hadTriggers });
+}
+
+function clearVerifiedCaptureEntry(db: DatabaseSync, scope?: TableScope): void {
+  if (scope === undefined) {
+    verifiedCaptureClean.delete(db);
+  } else {
+    verifiedCaptureClean.get(db)?.delete(scope);
+  }
+}
+
+/**
  * Live capture triggers against the text generated for the current schema
  * (`cleo doctor`'s sync-trigger check, and the genesis preconditions).
  * Read-only.
  */
 export function captureTriggerDrift(db: DatabaseSync, scope: TableScope): CaptureTriggerDrift {
-  const want = new Map(generateCaptureTriggers(db, scope).map((t) => [t.name, t.sql]));
+  const canCache = !db.isTransaction;
+  const schemaVersion = canCache ? readMainSchemaVersion(db) : -1;
+  if (canCache && getVerifiedCaptureEntry(db, scope, schemaVersion) !== undefined) {
+    return { missing: [], differing: [], extra: [] };
+  }
+  const generated = generateCaptureTriggers(db, scope);
+  const want = new Map(generated.map((t) => [t.name, t.sql]));
   const live = liveCaptureTriggers(db);
-  return {
-    missing: [...want.keys()].filter((n) => !live.has(n)),
-    differing: [...want]
-      .filter(
-        ([n, sql]) => live.has(n) && normalizeSql(live.get(n) as string) !== normalizeSql(sql),
-      )
-      .map(([n]) => n),
-    extra: [...live.keys()].filter((n) => !want.has(n)),
-  };
+  const normMemo = new Map<string, string>();
+  const missing: string[] = [];
+  const differing: string[] = [];
+  for (const [name, sql] of want) {
+    const have = live.get(name);
+    if (have === undefined) {
+      missing.push(name);
+    } else if (!sqlDefinitionsMatch(have, sql, normMemo)) {
+      differing.push(name);
+    }
+  }
+  const extra = [...live.keys()].filter((n) => !want.has(n));
+  if (canCache && missing.length + differing.length + extra.length === 0) {
+    const hadTriggers = new Set(generated.map((t) => t.table));
+    setVerifiedCaptureEntry(db, scope, schemaVersion, hadTriggers);
+  }
+  return { missing, differing, extra };
 }
 
 /** What {@link installCaptureTriggers} changed. */
@@ -740,6 +800,13 @@ export interface CaptureInstallReport {
  * they already match. Requires the sync schema.
  */
 export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): CaptureInstallReport {
+  const canCache = !db.isTransaction;
+  const schemaVersion = canCache ? readMainSchemaVersion(db) : -1;
+  const cached = canCache ? getVerifiedCaptureEntry(db, scope, schemaVersion) : undefined;
+  if (cached !== undefined) {
+    noteCoveredTables(db, scope, cached.hadTriggers);
+    return { installed: [], replaced: [], dropped: [] };
+  }
   const want = generateCaptureTriggers(db, scope);
   const live = liveCaptureTriggers(db);
   const report: CaptureInstallReport = { installed: [], replaced: [], dropped: [] };
@@ -748,16 +815,19 @@ export function installCaptureTriggers(db: DatabaseSync, scope: TableScope): Cap
   // journaled all along, whatever `covered:` markers the store has (T13810).
   const hadTriggers = new Set(want.filter((t) => live.has(t.name)).map((t) => t.table));
   for (const [name] of live) if (!wanted.has(name)) report.dropped.push(name);
+  const normMemo = new Map<string, string>();
   const changes = want.filter((t) => {
     const have = live.get(t.name);
-    if (have !== undefined && normalizeSql(have) === normalizeSql(t.sql)) return false;
+    if (have !== undefined && sqlDefinitionsMatch(have, t.sql, normMemo)) return false;
     (have === undefined ? report.installed : report.replaced).push(t.name);
     return true;
   });
   if (report.dropped.length + changes.length === 0) {
+    if (canCache) setVerifiedCaptureEntry(db, scope, schemaVersion, hadTriggers);
     noteCoveredTables(db, scope, hadTriggers);
     return report;
   }
+  clearVerifiedCaptureEntry(db, scope);
   // Every capture trigger reads cleo_trigger_suspend (T13398): a store that
   // never ran the open pass's step 0 (a raw handle, or a global store from
   // before step 0 covered that scope) gets it before the triggers go in.
@@ -841,6 +911,7 @@ export function noteCoveredTables(
 /** Drop every capture trigger. Returns their names. */
 export function dropCaptureTriggers(db: DatabaseSync): string[] {
   const names = [...liveCaptureTriggers(db).keys()];
+  if (names.length > 0) clearVerifiedCaptureEntry(db);
   for (const n of names) db.exec(`DROP TRIGGER IF EXISTS ${q(n)}`);
   return names;
 }
