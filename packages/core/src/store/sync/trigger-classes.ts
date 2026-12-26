@@ -220,13 +220,88 @@ export function classifyTrigger(
   return undefined;
 }
 
+/** Monotonic count of {@link normalizeSql} invocations (diagnostics and tests, T15804). */
+let normalizeSqlCallCount = 0;
+
+/**
+ * Total number of {@link normalizeSql} executions in this process (T15804).
+ *
+ * Used by tests and profiling to verify unchanged trigger sets skip redundant
+ * SQL normalization passes.
+ */
+export function getNormalizeSqlCallCount(): number {
+  return normalizeSqlCallCount;
+}
+
 /** Collapse whitespace so text comparisons ignore layout. */
 export function normalizeSql(sql: string): string {
+  normalizeSqlCallCount += 1;
   return sql
     .replace(/--[^\n]*/g, '')
     .replace(/\s+/g, ' ')
     .replace(/\s*;\s*$/, '')
     .trim();
+}
+
+/** Lazily populated normalized forms of the three static suspension clauses. */
+const normalizedSuspendClauseCache = new Map<SuspendableClass, string>();
+
+/** Return the normalized suspension clause for `cls`, computing it once per class. */
+function normalizedSuspendClause(cls: SuspendableClass): string {
+  let cached = normalizedSuspendClauseCache.get(cls);
+  if (cached === undefined) {
+    cached = normalizeSql(suspendClause(cls));
+    normalizedSuspendClauseCache.set(cls, cached);
+  }
+  return cached;
+}
+
+/**
+ * Normalize `sql` at most once per verification pass using `memo` (T15804).
+ *
+ * @param sql - Raw SQL text.
+ * @param memo - Per-pass map from raw SQL text to its normalized form.
+ * @returns Whitespace- and comment-normalized SQL text.
+ */
+export function normalizeSqlOnce(sql: string, memo: Map<string, string>): string {
+  let normalized = memo.get(sql);
+  if (normalized === undefined) {
+    normalized = normalizeSql(sql);
+    memo.set(sql, normalized);
+  }
+  return normalized;
+}
+
+/**
+ * Compare two SQL definitions, checking exact text equality before normalizing
+ * each distinct string at most once per pass (T15804).
+ *
+ * @param liveSql - Live `sqlite_master.sql` text.
+ * @param wantSql - Expected DDL text.
+ * @param memo - Per-pass normalization memo table.
+ * @returns True when the definitions are identical or equivalent after normalization.
+ */
+export function sqlDefinitionsMatch(
+  liveSql: string,
+  wantSql: string,
+  memo: Map<string, string>,
+): boolean {
+  if (liveSql === wantSql) return true;
+  return normalizeSqlOnce(liveSql, memo) === normalizeSqlOnce(wantSql, memo);
+}
+
+/**
+ * Read SQLite's `main.schema_version` cookie, which increments on every
+ * committed DDL change to the `main` schema (T15804).
+ *
+ * @param db - Open SQLite connection.
+ * @returns Current integer schema cookie (or `-1` if unreadable).
+ */
+export function readMainSchemaVersion(db: DatabaseSync): number {
+  const row = db.prepare('PRAGMA main.schema_version').get() as
+    | { schema_version: number }
+    | undefined;
+  return typeof row?.schema_version === 'number' ? row.schema_version : -1;
 }
 
 /**
@@ -289,6 +364,13 @@ export function ownedTriggerDdl(
 /** Owned DDL per lineage folder: migration files never change at runtime. */
 const ownedDdlCache = new Map<string, Map<string, string>>();
 
+/**
+ * Per-connection last verified clean `main.schema_version` for default owned
+ * trigger verification (T15804). Never read or populated inside an active
+ * transaction so rolled-back DDL can never poison a cached clean verdict.
+ */
+const verifiedOwnedSchemaVersion = new WeakMap<DatabaseSync, number>();
+
 /** One finding of {@link verifyOwnedTriggers}. */
 export interface OwnedTriggerFinding {
   readonly name: string;
@@ -335,6 +417,11 @@ export function verifyOwnedTriggers(
   db: DatabaseSync,
   options: { repair?: boolean; ddl?: Map<string, string> } = {},
 ): OwnedTriggerFinding[] {
+  const canCache = options.ddl === undefined && !db.isTransaction;
+  const schemaVersion = canCache ? readMainSchemaVersion(db) : -1;
+  if (canCache && schemaVersion >= 0 && verifiedOwnedSchemaVersion.get(db) === schemaVersion) {
+    return [];
+  }
   const ddl = options.ddl ?? ownedTriggerDdl();
   const live = new Map(
     (
@@ -347,6 +434,7 @@ export function verifyOwnedTriggers(
   const findings: OwnedTriggerFinding[] = [];
   // Repairs are planned first and applied in one unit (T13024 MED-2).
   const work: Array<{ name: string; create: string | null }> = [];
+  const normMemo = new Map<string, string>();
   for (const [name, cls] of Object.entries(OWNED_TRIGGERS)) {
     const want = ddl.get(name) as string;
     const onTable = /\bON\s+[`"]?(\w+)[`"]?/i.exec(want.slice(0, want.search(/\bBEGIN\b/i)))?.[1];
@@ -362,22 +450,27 @@ export function verifyOwnedTriggers(
     }
     let problem: OwnedTriggerFinding['problem'] | undefined;
     if (!row) problem = 'missing';
-    else if (normalizeSql(row.sql) !== normalizeSql(want)) {
-      problem = normalizeSql(row.sql).includes(normalizeSql(suspendClause(cls)))
-        ? 'text-differs'
-        : 'no-clause';
+    else if (row.sql !== want) {
+      const liveNorm = normalizeSqlOnce(row.sql, normMemo);
+      const wantNorm = normalizeSqlOnce(want, normMemo);
+      if (liveNorm !== wantNorm) {
+        problem = liveNorm.includes(normalizedSuspendClause(cls)) ? 'text-differs' : 'no-clause';
+      }
     }
     if (!problem) continue;
     if (options.repair) work.push({ name, create: want });
     findings.push({ name, problem, repaired: options.repair === true });
   }
   if (work.length > 0) {
+    verifiedOwnedSchemaVersion.delete(db);
     atomicDdl(db, () => {
       for (const w of work) {
         db.exec(`DROP TRIGGER IF EXISTS \`${w.name}\``);
         if (w.create !== null) db.exec(w.create);
       }
     });
+  } else if (canCache && schemaVersion >= 0 && findings.length === 0) {
+    verifiedOwnedSchemaVersion.set(db, schemaVersion);
   }
   return findings;
 }

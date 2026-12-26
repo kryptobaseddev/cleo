@@ -90,6 +90,7 @@ import {
   bindProjectDomain,
   boundProjectNative,
   type DomainBinding,
+  peekGlobalDomain,
   peekProjectDomain,
   releaseDomainBindings,
 } from './ports/domain-binding.js';
@@ -240,6 +241,18 @@ export async function getNexusRegistryDb(capturedGlobalHome: string): Promise<No
     () => true,
   );
   return binding.db;
+}
+
+/**
+ * Return the already-open native SQLite handle for the global registry, or
+ * `null` if no binding is currently open (T15803). Never opens the database.
+ *
+ * @param capturedGlobalHome - Global home captured by the caller.
+ * @returns The live native connection, or `null`.
+ */
+export function peekNexusRegistryNativeDb(capturedGlobalHome: string): DatabaseSync | null {
+  const path = getNexusRegistryDbPath(capturedGlobalHome);
+  return peekGlobalDomain('nexus-registry', path)?.native ?? null;
 }
 
 /**
