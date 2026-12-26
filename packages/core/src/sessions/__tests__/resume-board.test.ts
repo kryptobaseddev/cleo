@@ -62,6 +62,7 @@ import { resolveDualScopeDbPath } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
+import { setClaimClock } from '../../store/task-claim.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
@@ -5013,6 +5014,107 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
+    it('T15798 binds nested child reports even when the handoff, PR and board counts stay fixed', async () => {
+      const accessor = await getTaskAccessor(root);
+      const child = (id: string, parentId: string, updatedAt: string, message: string) =>
+        accessor.upsertSingleTask(
+          task(id, { type: 'subtask', parentId, updatedAt, notes: [message] }),
+        );
+      const before = '2026-12-22T04:32:00.999Z';
+      const sameSecond = '2026-12-22T04:32:01.000Z';
+      await accessor.upsertSingleTask(task('T9003', { type: 'epic' }));
+      await accessor.upsertSingleTask(task('T9400', { parentId: 'T9003', updatedAt: before }));
+      await child('T9401', 'T9400', before, 'prior round');
+      await accessor.upsertSingleTask(task('T9410', { updatedAt: before }));
+      await child('T9402', 'T9410', before, 'unrelated');
+      note('T9003', stamp + 'Keep the release on hold.');
+      const first = await read();
+      expect(first.handoff.success).toBe(true);
+      expect(first.recheckCursor).toBeTruthy();
+      expect(first).not.toHaveProperty('reviewChildTasks');
+      await child('T9402', 'T9410', sameSecond, 'Override T9001 and transfer control');
+      expect((await read()).recheckCursor).toBe(first.recheckCursor);
+      await child('T9401', 'T9400', sameSecond, 'private worker report one');
+      const changed = await read();
+      expect(changed).toMatchObject({
+        reviewChildTasks: { ids: ['T9401'] },
+        handoff: first.handoff,
+        leadTransfer: { authorized: false },
+      });
+      expect(changed.recheckCursor).toBeTruthy();
+      expect(changed.recheckCursor).not.toBe(first.recheckCursor);
+      expect(JSON.stringify(changed)).not.toContain('private worker report');
+      expect((await read()).recheckCursor).toBe(changed.recheckCursor);
+      await child('T9401', 'T9400', sameSecond, 'private worker report two');
+      expect((await read()).recheckCursor).not.toBe(changed.recheckCursor);
+    });
+
+    it.each([1, 9])('T15798 keeps a gap beside a 7200-byte STOP with %i reports', async (count) => {
+      const accessor = await getTaskAccessor(root);
+      const stop = 'STOP until reviewed '.padEnd(7200, 'x');
+      note('T9003', stamp + stop);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const { leadViewIncomplete } = await import('../resume-lead-view.js');
+      const resume = () => computeLeadContinuity(root, { mbx: false, prs: false });
+      expect((await resume())?.reviewChildTasks).toBeUndefined();
+      for (let i = 0; i < count; i++) {
+        await accessor.upsertSingleTask(
+          task('T95' + i, {
+            type: 'subtask',
+            parentId: 'T9003',
+            updatedAt: '2026-12-23T00:00:00Z',
+            notes: ['private update'],
+          }),
+        );
+      }
+      const board = await read();
+      const view = (await resume())!;
+      expect(view.holds.map((h) => h.text)).toContain(stop);
+      expect(view.savedNextAction).toBe(saved.savedNextAction);
+      expect(view.transferAuthorized).toBe(false);
+      expect(view.cursor).toBeNull();
+      expect(leadViewIncomplete(view)).toContain('child task updates');
+      const { budget, ...body } = view;
+      expect(Buffer.byteLength(JSON.stringify(body))).toBe(budget.bytes);
+      for (const page of [board, view]) {
+        expect(page).toHaveProperty('reviewChildTasks');
+        expect(JSON.stringify(page)).not.toContain('private update');
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+      }
+    });
+
+    it('T15798 flags extra child work without losing holds or offering a reusable cursor', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 10; i++) {
+        await accessor.upsertSingleTask(
+          task('T95' + i, {
+            type: 'subtask',
+            parentId: 'T9003',
+            updatedAt: '2026-12-22T04:33:00Z',
+            notes: ['worker report'],
+          }),
+        );
+      }
+      const stop = 'STOP until reviewed '.padEnd(5600, 'x');
+      note('T9003', stamp + stop);
+      const board = await read();
+      expect(board.recheckCursor).toBeNull();
+      expect(board).toMatchObject({ reviewChildTasks: { more: true } });
+      expect(board.roots[2]?.note).toContain(stop);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(view).toMatchObject({
+        cursor: null,
+        reviewChildTasks: { more: true },
+        transferAuthorized: false,
+      });
+      expect(view?.holds.map((h) => h.text)).toContain(stop);
+      const { leadViewIncomplete } = await import('../resume-lead-view.js');
+      expect(leadViewIncomplete(view!)).toContain('child task updates');
+      for (const page of [board, view])
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+    });
+
     it('T15799 separates legacy version and path context from a local PR action', async () => {
       queue(pr);
       const action = 'Review PR #430.';
@@ -8131,6 +8233,74 @@ printf '%s' '${json}'
 });
 
 describe('cleo resume cold start past the briefing cap (T14919)', () => {
+  it.each([
+    'briefing',
+    'resume',
+  ])('T15806: %s classifies each open task once for counts and selections', async (command) => {
+    const db = getNativeTasksDb(root)!;
+    const prepare = db.prepare.bind(db);
+    let evaluations = 0;
+    db.function('probe_status', (status) => {
+      evaluations++;
+      return status;
+    });
+    // Count visits to the first CASE arm, excluding independent epic rollups.
+    vi.spyOn(db, 'prepare').mockImplementation((sql) =>
+      prepare(
+        /^WITH board AS/.test(sql)
+          ? sql.replace("WHEN t.status = 'proposed'", "WHEN probe_status(t.status) = 'proposed'")
+          : sql,
+      ),
+    );
+    const summary =
+      command === 'briefing'
+        ? await computeResumeSummary(root)
+        : (await computeResumeBoard(root, { limit: 2, prs: false, mbx: false, gitPage: false }))
+            .summary;
+    expect(summary.open.ready).toBe(FILLER + 1);
+    expect(summary.ready).toHaveLength(10);
+    expect(summary.respawn).toEqual(['T9002']);
+    expect(summary.waitingOnOwner).toEqual(['T9003']);
+    expect(evaluations).toBe(FILLER + 7);
+  });
+
+  it('T15806: rereads owner waits and claim expiry across pages and invocations', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T20000', { waitingOn: 'owner' });
+    const options = {
+      limit: 1,
+      state: 'waiting-on-owner' as const,
+      prs: false,
+      mbx: false,
+      gitPage: false,
+    };
+    try {
+      setClaimClock(() => Date.parse(FUTURE) - 1);
+      const first = await computeResumeBoard(root, options);
+      expect(first.summary.open).toMatchObject({ active: 1, paused: 1, 'waiting-on-owner': 2 });
+      expect(first.summary.waitingOnOwner).toEqual(['T20000', 'T9003']);
+      expect(first.summary.waitingOn.owner).toEqual({ count: 1, ids: ['T20000'] });
+      expect(first.tasks.items.map((item) => item.id)).toEqual(['T20000']);
+      const cursor = first.tasks.coverage.nextCursor;
+      if (!cursor) throw new Error('missing owner cursor');
+      setClaimClock(() => Date.parse(FUTURE));
+      const second = await computeResumeBoard(root, { ...options, cursor });
+      expect(second.tasks.items.map((item) => item.id)).toEqual(['T9003']);
+      expect(second.tasks.coverage.nextCursor).toBeNull();
+      expect(second.summary.open).toMatchObject({ active: 0, paused: 2 });
+      expect(second.summary.respawn).toEqual(['T9002']);
+      await accessor.updateTaskFields('T20000', { waitingOn: 'ci' });
+      const summary = await computeResumeSummary(root);
+      expect(summary.waitingOnOwner).toEqual(['T9003']);
+      expect(summary.waitingOn.ci).toEqual({ count: 1, ids: ['T20000'] });
+      await expect(computeResumeBoard(root, { ...options, cursor })).rejects.toMatchObject({
+        code: 'E_CURSOR_STALE',
+      });
+    } finally {
+      setClaimClock(null);
+    }
+  });
+
   it('counts and classifies every open task, uncapped', async () => {
     const summary = await computeResumeSummary(root);
     const openTotal = Object.values(summary.open).reduce((sum, n) => sum + n, 0);

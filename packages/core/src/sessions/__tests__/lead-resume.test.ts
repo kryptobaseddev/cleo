@@ -630,14 +630,31 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     // The named read returns the rule itself.
     const page = await taskShowOperation(root, { taskId: 'T4009', recentNotes: 1, beforeNote: 1 });
     expect(page).toMatchObject({ data: { task: { notePage: { items: [rule] } } } });
-    // One note page holds 20, so a longer history names the whole list.
-    note('T4010', ...Array.from({ length: 30 }, (_, i) => `Rule ${i}`));
+    // Long histories must remain reachable without fetching every note at once.
+    const rules = Array.from({ length: 30 }, (_, i) => `Rule ${i}`);
+    note('T4010', ...rules);
     expect((await read())?.omitted).toContainEqual({
       section: 'earlierNotes',
       count: 29,
-      read: 'cleo show T4010 --field /data/task/notes',
-      warning,
+      read: 'cleo show T4010 --recent-notes 20 --before-note 29 --field /data/task/notePage',
+      warning: `${warning} Follow nextBeforeNote through note 1.`,
     });
+    const first = await taskShowOperation(root, {
+      taskId: 'T4010',
+      recentNotes: 20,
+      beforeNote: 29,
+    });
+    if (!first.success) throw new Error(first.error.message);
+    expect(first.data.task.notePage).toMatchObject({
+      items: rules.slice(9, 29),
+      nextBeforeNote: 9,
+    });
+    const older = await taskShowOperation(root, {
+      taskId: 'T4010',
+      recentNotes: 20,
+      beforeNote: 9,
+    });
+    expect(older).toMatchObject({ data: { task: { notePage: { items: rules.slice(0, 9) } } } });
   });
 
   it('review 8: only a valid checkpoint on its own root retires a hold, and it says how many', async () => {
@@ -1392,11 +1409,8 @@ describe('fitLeadView', () => {
     expect(view.omitted).toContainEqual({
       section: 'holds',
       count: last,
-      // One page holds 20 notes, so 21 or more need the whole list.
-      read:
-        last > 20
-          ? 'cleo show T4010 --field /data/task/notes'
-          : `cleo show T4010 --recent-notes ${last} --before-note ${last} --field /data/task/notePage`,
+      read: `cleo show T4010 --recent-notes ${Math.min(last, 20)} --before-note ${last} --field /data/task/notePage`,
+      ...(last > 20 && { warning: 'Follow nextBeforeNote through note 1.' }),
     });
   });
 

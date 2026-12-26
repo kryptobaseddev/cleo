@@ -10,9 +10,8 @@
  */
 
 /**
- * Environment variable naming the harness whose Stop the dispatcher is
- * answering (`claude-code`, `codex` or `kimi`), set on the `cleo-goal tick` child so
- * the tick can tell harnesses apart (T13884).
+ * Environment variable naming the target harness on start and the dispatching
+ * harness on Stop. The runtime decides which capabilities it provides.
  */
 export const GOAL_TICK_PROVIDER_ENV = 'CLEO_HOOK_PROVIDER';
 
@@ -58,6 +57,8 @@ export type GoalStartDelegationKind =
 
 /** Who started a goal, for whom, and under which delegation. */
 export interface GoalStartProvenance {
+  /** Calling harness when the actor delegates the run to a different session. */
+  readonly originHarness?: string;
   readonly actor: { readonly sessionId: string; readonly role: GoalStartRole };
   /** The owner, or the session that delegated to the actor. */
   readonly onBehalfOf: { readonly sessionId: string | null; readonly role: GoalStartRole };

@@ -922,6 +922,8 @@ export interface ResumeLeadChecks {
  * the lead role.
  */
 export interface ResumeLeadView {
+  /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
+  reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /**
    * First when another live session holds the lead seat: names it and marks this view
    * read-only. Every command in the view is then a read.
@@ -1047,8 +1049,8 @@ export interface ResumeLeadView {
   omitted?: ResumeLeadOmission[];
   /** Cursor for `more.lead`: that read answers `unchanged` while this evidence stands. Null when it cannot be bound. */
   cursor: string | null;
-  /** The longer reads: every root note, and the full board. */
-  more: { lead: string; board: string };
+  /** The full board and the recheck read. A child report gap may replace the latter when cursor is null. */
+  more: { lead?: string; board: string };
   /**
    * Measured UTF-8 bytes of this object without `budget`, and the ceiling it was fitted to:
    * 4096, 8192, or 8288 when only the count of jobs left out passes 8192.
