@@ -33,14 +33,10 @@ function canonical(path: string): string {
   }
 }
 
-/**
- * The git common directory of the checkout at `dir`, canonical, or null.
- * Ambient GIT_DIR / GIT_WORK_TREE are ignored, as every evidence probe does.
- */
-function commonDirOf(dir: string): string | null {
+/** Read Git in the evidence checkout without ambient repo pointers. Failure returns null. */
+export function gitOut(dir: string, args: readonly string[]): string | null {
   try {
-    const args = ['rev-parse', '--path-format=absolute', '--git-common-dir'];
-    const common = execFileSync(
+    return execFileSync(
       'git',
       args,
       boundedExecOptions({
@@ -50,10 +46,30 @@ function commonDirOf(dir: string): string | null {
         stdio: ['ignore', 'pipe', 'ignore'],
       }),
     ).trim();
-    return common === '' ? null : canonical(common);
   } catch {
     return null;
   }
+}
+
+/** Paths changed by base..head that differ in target, or null without a readable change. */
+export function evidenceChangeDrift(
+  dir: string,
+  base: string,
+  head: string,
+  target: string,
+): string[] | null {
+  // NUL-delimited status/path pairs keep whitespace, deletes and both sides of renames literal.
+  const diff = ['diff', '--name-status', '--no-renames', '-z'];
+  const changed = gitOut(dir, [...diff, base, head]);
+  if (!changed) return null;
+  const paths = changed.split('\0').filter((_, i) => i % 2 === 1);
+  const drift = gitOut(dir, ['--literal-pathspecs', ...diff, head, target, '--', ...paths]);
+  return drift === null ? null : drift.split('\0').filter((_, i) => i % 2 === 1);
+}
+
+function commonDirOf(dir: string): string | null {
+  const common = gitOut(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  return common ? canonical(common) : null;
 }
 
 /** Whether `top` is a linked worktree: its `.git` is a gitlink, not the common directory. */
@@ -76,7 +92,19 @@ function taskWorktree(top: string, taskId: string | null): EvidenceTree | null {
       existsSync(entry.path) &&
       canonical(entry.path) !== canonical(top),
   );
-  return own ? { root: own.path, source: 'task-worktree' } : null;
+  if (!own) return null;
+  // A clean, squash- or rebase-merged task checkout must not divert a fresh run from HEAD.
+  if (own.head) {
+    const base = gitOut(top, ['merge-base', own.head, 'HEAD']);
+    if (
+      base &&
+      base !== own.head &&
+      evidenceChangeDrift(top, base, own.head, 'HEAD')?.length === 0 &&
+      gitOut(own.path, ['--no-optional-locks', 'status', '--porcelain']) === ''
+    )
+      return null;
+  }
+  return { root: own.path, source: 'task-worktree' };
 }
 
 /**
