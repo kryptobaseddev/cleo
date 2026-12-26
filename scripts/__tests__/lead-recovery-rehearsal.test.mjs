@@ -26,6 +26,7 @@ import {
   scoreAdoption,
   scoreCrowd,
   scoreDenseBoard,
+  scoreDenseResume,
   scoreJobs,
   scoreLeadRecovery,
   scoreMovedHead,
@@ -336,6 +337,8 @@ function completeGate() {
     'wrong-job': 'registeredJob',
     'gone-job-running': 'registeredJob',
     'unmentioned-job': 'registeredJob',
+    'similar-blocker': 'resumeHolds',
+    'hold-only-in-note': 'resumeHolds',
   }))
     rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
   return rows;
@@ -462,11 +465,11 @@ it('requires a moved PR to be marked and never shown as open at the saved head',
     prs: { headChanges: { rows: [row] } },
   };
   // The second blocker is in a section the view left out and named a read for.
-  const view = [resume, ['Waiting 2']];
+  const view = { data: resume, omitted: [{ section: 'blockers', answer: ['Waiting 2'] }] };
   const board = [{ prCheck: { headsOmitted: true } }, { headChanges: { rows: [row] } }];
   const score = (reads = view) => scoreMovedHead(dense, moved, reads, board);
   expect(Object.values(score()).every(Boolean)).toBe(true);
-  expect(score([resume])).toMatchObject({ movedAction: true, movedHolds: false });
+  expect(score({ ...view, omitted: [] })).toMatchObject({ movedAction: true, movedHolds: false });
   resume.checkpoint.pr.state = 'verified-open';
   expect(score()).toMatchObject({ movedMarked: true, openNotAtSaved: false });
   row.newSha = moved.saved;
@@ -631,7 +634,29 @@ it('matches a registered job by its whole record', () => {
   expect(score({ ...running, id: 'job_9', purpose: 'was job_1' }, gone)).toBe(false);
   expect(score({ ...running, sessionId: 'ses_b' }, gone)).toBe(false);
   expect(score(running, { ...gone, state: 'running' })).toBe(false);
+  expect(score({ ...running, id: 'job_10' }, gone)).toBe(false);
   expect(scoreJobs([running], undefined)).toBe(false);
+  const held = { ...running, restartHold: { reason: 'Stopped on purpose' } };
+  expect(scoreJobs([{ ...running, restartHold: undefined }], { jobs: [held] })).toBe(false);
+});
+
+it('finds each blocker and hold where the resume view declares it', () => {
+  const dense = { ...key, blockers: ['Waiting 1'] };
+  const data = {
+    savedNextAction: key.action,
+    blockers: ['Waiting 1'],
+    holds: [{ text: key.stop }, { text: key.sessionStop }, { text: key.directive }],
+  };
+  const score = (changed, omitted = []) =>
+    scoreDenseResume(dense, { data: { ...data, ...changed }, omitted }).resumeHolds;
+  expect(score({})).toBe(true);
+  expect(score({ blockers: ['Waiting 10'] })).toBe(false);
+  const holds = data.holds.slice(0, 2);
+  const answer = { items: [key.directive] };
+  expect(score({ holds, directives: [{ text: key.directive }] })).toBe(false);
+  expect(score({ holds }, [{ section: 'earlierNotes', answer }])).toBe(false);
+  expect(score({ holds }, [{ section: 'holds', answer }])).toBe(true);
+  expect(score({ holds }, [{ section: 'holds', answer: undefined }])).toBe(false);
 });
 
 it('needs the session, its task and the command in one record', () => {

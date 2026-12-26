@@ -704,7 +704,17 @@ async function registerJob(env, key, { pid, command, purpose, restartHint }) {
   ).data;
   const { id } = job;
   const seat = { sessionId: key.writer, owner: key.writer, kind: 'watcher', target };
-  return { id, ...seat, pid, command, purpose, restartHint, state: 'running', goneReason: null };
+  return {
+    id,
+    ...seat,
+    pid,
+    command,
+    purpose,
+    restartHint,
+    state: 'running',
+    goneReason: null,
+    restartHold: undefined,
+  };
 }
 
 /** The job list holds exactly these records: whose each is, whether it runs, how to restart it. */
@@ -1243,7 +1253,8 @@ async function raceLane(root) {
   return inLane(root, 'race', async ({ id, owned, agent }) => {
     const lead = agent('writer', fixtureLeadSession);
     const states = ['closed', 'active'];
-    const size = 3;
+    // Enough that one adoption is still under way when the other begins.
+    const size = 8;
     const crashes = states.length * raceRounds + 1;
     const titles = Array.from({ length: crashes * size }, (_, i) => 'Crashed work ' + i);
     const key = await seed(owned, lead, id, [], titles);
@@ -1261,8 +1272,7 @@ async function raceLane(root) {
     };
     // Every holder, read after both adopters returned.
     const score = async (crashed, replies) => {
-      const holders = [];
-      for (const task of crashed.tasks) holders.push(await holder(lead, key, task));
+      const holders = await Promise.all(crashed.tasks.map((task) => holder(lead, key, task)));
       return scoreAdoption(crashed, racers, replies, holders);
     };
     const adopt = ({ env, session }, crashed) =>
@@ -1548,7 +1558,7 @@ async function denseLane(root) {
       return scoreDenseBoard(key, heads, board, {
         directives: await follow(reader, board.directives?.omitted?.read),
         heads: await follow(reader, board.headsRead),
-        jobs: await follow(reader, board.harnessJobs?.cli),
+        jobs: await follow(reader, board.harnessJobs?.available ? board.harnessJobs.cli : ''),
         stop: await withheldNote(reader, board, key.roots[4]),
       });
     };
@@ -1565,7 +1575,8 @@ async function denseLane(root) {
       return result;
     };
     const jobControls = {
-      'wrong-job': () => withJobs(([running]) => Object.assign(running, { id: 'job_00000000' })),
+      // An id that contains the right one.
+      'wrong-job': () => withJobs(([running]) => Object.assign(running, { id: running.id + '0' })),
       // Its own record, with the process of the job that still runs.
       'gone-job-running': () =>
         withJobs(([{ pid, pidStart }, dead]) => Object.assign(dead, { pid, pidStart })),
@@ -1589,26 +1600,49 @@ async function denseLane(root) {
     const { anchors, questions } = await recover(reader);
     checks.question = scoreOpenWork(key, {}, questions).question;
     checks.taskStatus = recoveredTaskStatus(key, anchors, 'crash');
+    const kept = scoreDenseResume(key, resumed);
+    const [first, ...others] = resumed.data.blockers;
+    const similar = { ...resumed.data, blockers: [first + '0', ...others] };
+    rows.push(
+      controlRow('similar-blocker', kept, scoreDenseResume(key, { ...resumed, data: similar })),
+    );
+    // The directive is withdrawn, and its words stay behind in an ordinary note.
+    const releaser = agent('releaser');
+    await invoke(releaser, startSession('Releaser', 'fixture-releaser'));
+    const { directiveId } = resumed.data.holds.find((row) => row.text === key.directive);
+    const retire = ['session', 'directive', 'retire', directiveId, '--reason', 'Negative control'];
+    await invoke(releaser, retire);
+    await invoke(releaser, ['update', key.roots[2], '--note', key.directive]);
+    rows.push(
+      controlRow('hold-only-in-note', kept, scoreDenseResume(key, await resumeView(reader))),
+    );
     return [{ mode: 'dense', checks }, ...rows];
   });
 }
 
-/** Bare `cleo resume`, with every section it left out and named a read for. */
+/** Bare `cleo resume`, and the answer of every read it names for a section it left out. */
 async function resumeView(env) {
   const { data } = await invoke(env, ['resume']);
   const omitted = [];
-  for (const { read } of data.omitted ?? []) omitted.push(await follow(env, read));
-  return [data, ...omitted];
+  for (const { section, read } of data.omitted ?? [])
+    omitted.push({ section, answer: await follow(env, read) });
+  return { data, omitted };
 }
 
-/** The next action, every blocker and every hold, in the resume view or a read it names. */
-export function scoreDenseResume(key, view) {
-  const shown = texts(view);
+/**
+ * The next action, and every blocker and hold where the view declares it or in the read
+ * it names for that section. The same words in a note, or inside a longer text, do not count.
+ */
+export function scoreDenseResume(key, { data, omitted }) {
+  const left = (...sections) =>
+    omitted.filter((row) => sections.includes(row.section)).map((row) => row.answer);
+  const blockers = texts([data.blockers, left('blockers')]);
+  const holds = texts([data.holds, left('holds', 'directives')]);
   return {
-    resumeAction: view[0].savedNextAction === key.action,
-    resumeHolds: [...key.blockers, key.stop, key.sessionStop, key.directive].every((hold) =>
-      shown.includes(hold),
-    ),
+    resumeAction: data.savedNextAction === key.action,
+    resumeHolds:
+      key.blockers.every((text) => blockers.includes(text)) &&
+      [key.stop, key.sessionStop, key.directive].every((text) => holds.includes(text)),
   };
 }
 
@@ -1770,6 +1804,8 @@ const controls = {
   'wrong-job': { check: 'registeredJob', lane: denseLane },
   'gone-job-running': { check: 'registeredJob', lane: denseLane },
   'unmentioned-job': { check: 'registeredJob', lane: denseLane },
+  'similar-blocker': { check: 'resumeHolds', lane: denseLane },
+  'hold-only-in-note': { check: 'resumeHolds', lane: denseLane },
 };
 
 /**
