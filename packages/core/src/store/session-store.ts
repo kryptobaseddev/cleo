@@ -2466,20 +2466,8 @@ export async function ensureAgentSession(
     );
     // A stale binding (to an ended session) is replaced; a live one a racing
     // process wrote first is kept.
-    if (existing) upsertBinding(db, agent, id, true);
-    else {
-      db.insert(sessionTerminalBindings)
-        .values({
-          bindingKey: agent.key,
-          keySource: agent.source,
-          keyKind: agent.kind,
-          sessionId: id,
-          boundByProvider: true,
-          boundAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
-    }
+    if (!existing || !casBinding(db, agent, id, existing.sessionId, true))
+      casBinding(db, agent, id, null, true);
     const winner = await readBinding(db, agent);
     if (winner && winner.sessionId !== id) {
       await db

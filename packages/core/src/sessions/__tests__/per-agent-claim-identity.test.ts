@@ -288,6 +288,17 @@ describe('per-agent claim identity in one shared harness session (T14269)', () =
       expect(await boundId()).toBe(again);
     });
 
+    it('gives two concurrent first writes one session after the agent’s last one ended', async () => {
+      as('lead');
+      await endSession(await started('lead'), undefined, env.tempDir);
+      const [one, two] = await Promise.all([
+        ensureAgentSession(env.tempDir),
+        ensureAgentSession(env.tempDir),
+      ]);
+      expect(one).toBe(two);
+      expect(await boundId()).toBe(one);
+    });
+
     it('gives two concurrent starts under one name one winner', async () => {
       as('shared');
       const results = await Promise.all([start('one'), start('two')]);
