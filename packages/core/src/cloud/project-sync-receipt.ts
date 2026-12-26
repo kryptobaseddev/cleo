@@ -2,10 +2,12 @@
 import { hash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CloudSyncStreamResult } from '@cleocode/contracts';
-import { getCleoHome, resolveStoreCleoDir } from '../paths.js';
+import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
+import { getCleoHome } from '../paths.js';
+import { nexusLinkPath, readNexusProjectLink } from './nexus-link-file.js';
 
 function receipt(apiUrl: string, dbPath: string, stream: string, replica: string) {
   const key = JSON.stringify([new URL(apiUrl).origin, resolve(dbPath), stream, replica]);
@@ -40,12 +42,10 @@ export async function recordProjectSync(
 
 /** Read local settings and the last completed transfer without connecting or changing the store. */
 export async function projectSyncHint(root: string, db: DatabaseSync) {
-  // Keep the cloud client off the startup path for unlinked projects.
-  const dir = resolveStoreCleoDir(root);
-  if (!existsSync(join(dir, 'nexus-link.json'))) return;
-  const { resolveNexusApiUrl } = await import('./nexus-auth.js');
-  const { readNexusProjectLink } = await import('./nexus-link.js');
-  const api = resolveNexusApiUrl();
+  // Match the origin without loading sign-in, network or sync operations at startup.
+  const path = nexusLinkPath(root);
+  if (!existsSync(path)) return;
+  const api = new URL(process.env['CLEO_NEXUS_API_URL'] ?? NEXUS_DEFAULT_API_URL).origin;
   const link = readNexusProjectLink(root, api);
   if (!link) return 'No link for this server. Check cleo cloud status.';
   const { activeReplica } = await import('../store/sync/replica.js');
@@ -57,7 +57,7 @@ export async function projectSyncHint(root: string, db: DatabaseSync) {
   const off = SYNC_FLAGS.some(
     (f) => f !== 'sync.strict' && (!flags[f] || process.env[killSwitchVar(f)] === '0'),
   );
-  const dbPath = join(dir, 'cleo.db');
+  const dbPath = join(dirname(path), 'cleo.db');
   const file = receipt(api, dbPath, link.streamId || projectStream(link.remoteProjectId), replica);
   const at = await readFile(file, 'utf8').catch(() => '');
   const elapsed = Date.now() - Date.parse(at);
