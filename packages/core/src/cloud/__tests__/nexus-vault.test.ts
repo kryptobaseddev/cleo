@@ -6485,10 +6485,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       );
     });
     process.env['CLEO_NEXUS_API_URL'] = API;
-    const { projectSyncHint } = await import('../project-sync-receipt.js');
+    const { projectSyncHint, recordProjectSync } = await import('../project-sync-receipt.js');
     const hint = () =>
       on(m, async () => (await projectSyncHint(m.root, await storeOf(dbPath))).text);
-    expect(await hint()).toContain('transfer unknown');
+    expect(await hint()).toContain('Last sync unknown. Last transfer unknown.');
     const r = await on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
     expect(r.streams).toHaveLength(1);
     expect(r.streams[0]).toMatchObject({
@@ -6505,25 +6505,52 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       conflicts: 0,
     });
     expect(r.streams[0]?.after).toBe(r.streams[0]?.head);
-    expect(await hint()).toContain('transfer 0m ago');
+    expect(await hint()).toContain('Last sync 0m ago. Last transfer 0m ago.');
     const dir = path.join(m.home, 'cache', 'project-sync');
     const files = fs.readdirSync(dir);
     expect(files).toHaveLength(1);
     const stamp = path.join(dir, files[0]!);
-    const at = fs.readFileSync(stamp, 'utf8');
+    // A legacy transfer receipt is evidence of a successful sync, too.
+    const at = new Date(Date.now() - 3_600_000).toISOString();
+    fs.writeFileSync(stamp, at);
     const saved = await on(m, async () => projectSyncHint(m.root, await storeOf(dbPath)));
     expect(saved.key).toContain(at);
-    expect(saved.ageReserve).toBe(11);
+    expect(saved.text).toContain('Last sync 60m ago. Last transfer 60m ago.');
+    expect(saved.ageReserve).toBe(20);
+    const stream = r.streams[0]!;
+    for (const gap of [
+      { held: 1 },
+      { conflicts: 1 },
+      { skipped: ['push'] },
+      { after: null, head: null },
+      { after: 0, head: 1 },
+      { status: 'failed' as const },
+      { scope: 'global' as const },
+    ]) {
+      await on(m, () =>
+        recordProjectSync({ ...stream, sent: 0, received: 0, ...gap }, API, dbPath, m.replicaId),
+      );
+    }
+    expect(await hint()).toBe(saved.text);
     const again = await on(m, () =>
       cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
     );
     expect(again.streams[0]).toMatchObject({ status: 'synced', sealed: 0, sent: 0, received: 0 });
     expect(fs.readFileSync(stamp, 'utf8')).toBe(at);
+    const idle = await on(m, async () => projectSyncHint(m.root, await storeOf(dbPath)));
+    expect(idle.key).not.toBe(saved.key);
+    expect(idle.text).toContain('Last sync 0m ago. Last transfer 60m ago.');
+    expect(idle.ageReserve).toBe(21);
+    // A later transfer advances both clocks. Future dates cannot certify a check.
+    fs.writeFileSync(stamp, new Date().toISOString());
+    expect(await hint()).toContain('Last sync 0m ago. Last transfer 0m ago.');
+    fs.writeFileSync(stamp, new Date(Date.now() + 3_600_000).toISOString());
+    expect(await hint()).toContain('Last sync 0m ago. Last transfer unknown.');
     link({ ...m, replicaId: REPLICA_B });
     expect(await hint()).toContain('Replica mismatch');
     link(m);
     fs.writeFileSync(stamp, 'invalid');
-    expect(await hint()).toContain('transfer unknown');
+    expect(await hint()).toContain('Last sync 0m ago. Last transfer unknown.');
   });
 
   it('caps checkpoint apply and refuses to snapshot past deferred transactions (T15193)', async () => {

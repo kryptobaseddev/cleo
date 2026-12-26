@@ -91,6 +91,33 @@ describe('lead startup host', () => {
     }
   });
 
+  it('T15881 refreshes cloud age on unchanged reads and drops missing or malformed evidence', async () => {
+    const at = Date.now() - 60_000;
+    const read = vi.fn(async (_root: string, params: { cursor?: string }) => {
+      const cloud = `Restore unverified. Last transfer ${Math.floor((Date.now() - at) / 60_000)}m ago.`;
+      return ok(params.cursor ? { ...status, unchanged: true, cloud } : { ...full, cloud });
+    });
+    const start = createLeadStartup(read);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      expect((await start(project)).board?.cloud).toContain('1m ago');
+      vi.setSystemTime(at + 61 * 60_000);
+      const next = await start(project);
+      expect(next.board?.cloud).toContain('61m ago');
+      expect(next.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+      expect(next.transferAuthorized).toBe(false);
+      expect(read).toHaveBeenLastCalledWith(project.projectRoot, { ...query, cursor });
+      for (const cloud of [undefined, 'invalid\nvalue']) {
+        read.mockResolvedValueOnce(ok({ ...status, unchanged: true, cloud }));
+        const result = await start(project);
+        expect(result.board?.cloud).toBeUndefined();
+        expect(result.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('T15798 retains bounded child IDs and refuses to reuse partial or malformed reports', async () => {
     const valid = { ids: ['T12'] };
     for (const reviewChildTasks of [valid, { ...valid, more: true }, { ids: ['private text'] }]) {
