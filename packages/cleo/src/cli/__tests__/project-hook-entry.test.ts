@@ -174,6 +174,30 @@ describe('native shared hook entry', () => {
     expect(lead).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['kimi', {}],
+    ['kimi', { hook_event_name: 'Stop', role: 'lead' }],
+    ['antigravity', {}],
+    ['antigravity', { hookEventName: 'SessionStart', cwd: '' }],
+    [
+      'antigravity',
+      {
+        hookEventName: 'SessionStart',
+        cwd: '/project with spaces',
+        conversationId: 'a',
+        rootConversationId: 'b',
+      },
+    ],
+  ] as const)('T15897 runs project checks without reading lead state for %s %j', async (provider, payload) => {
+    const streams = io(JSON.stringify(payload));
+    expect(
+      await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams),
+    ).toBe(0);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(lead).not.toHaveBeenCalled();
+    expect(streams.writeStderr).not.toHaveBeenCalled();
+  });
+
   it('still emits a named refusal when the project hook cannot resolve Git metadata', async () => {
     const { resolveProjectHookContext } = await import('@cleocode/core/hooks/project-state');
     vi.mocked(resolveProjectHookContext).mockImplementationOnce(() => {

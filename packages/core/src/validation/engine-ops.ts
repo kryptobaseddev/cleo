@@ -78,6 +78,7 @@ import {
   GATE_NOT_CACHED_PREFIX,
   revalidateTaskGateResults,
   runTaskGates,
+  TypedRevalidationError,
   typedGateAdmissionMs,
 } from '../tasks/gate-runner.js';
 import {
@@ -1162,7 +1163,7 @@ export async function validateGateVerify(
     if (typedExecution) {
       typedPhase = 'typed gate execution';
       typedExecution.assertActive();
-      verification.gateResults = await runTaskGates(task, initialAcRows, {
+      verification.gateResults = await runTaskGates({ ...task, verification }, initialAcRows, {
         projectRoot,
         execution: typedExecution,
         // T13525: a cache-only run keeps a stored pass that still proves its gate.
@@ -1295,7 +1296,8 @@ export async function validateGateVerify(
               { fix: `cleo verify ${taskId}` },
             );
           await revalidateTaskGateResults(
-            current,
+            // A PR validated by this write can carry a clean typed pass across a squash.
+            { ...current, verification },
             initialAcRows,
             verification.gateResults ?? [],
             {
@@ -1675,7 +1677,8 @@ export async function validateGateVerify(
             .join(': ')
         : String(err);
     return engineError(err instanceof CleoError ? err.toLAFSError().code : 'E_GENERAL', message, {
-      fix: `cleo verify ${params.taskId} --explain`,
+      fix:
+        err instanceof TypedRevalidationError ? err.fix : `cleo verify ${params.taskId} --explain`,
     });
   } finally {
     ownedVerificationExecution?.close();

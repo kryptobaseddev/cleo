@@ -1002,9 +1002,9 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   /** Last local project transfer when space permits. A restore is always unverified here. */
   cloud?: string;
   /**
-   * First when another live session holds the lead seat: names it and marks this view
-   * read-only. Every command in the view is then a read, except those under
-   * `crashedSessions` and `unknownHolders`.
+   * First when another session holds the seat or the lead mailbox is unbound.
+   * The view is read-only: every command in it is a read, except those under
+   * `crashedSessions` and `unknownHolders`. Reclaim guidance does not authorize transfer.
    */
   notice?: string;
   /** Crashed sessions whose unfinished tasks wait to be adopted, whoever leads (T15912). */
@@ -1618,7 +1618,10 @@ export interface ResumeBoard extends DuplicateSessionReport {
   mail?: {
     /** Project member work, with separate private counts when available. */
     backlog:
-      | { state: 'unknown'; reason: 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch' }
+      | {
+          state: 'unknown';
+          reason: 'unbound' | 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch';
+        }
       | {
           state: 'available';
           deliveries: number;

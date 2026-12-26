@@ -532,6 +532,33 @@ describe('leased task claims (T12502)', () => {
     expect((await env.accessor.loadSingleTask(live[1]!))?.depends).toEqual([live[0]]);
   });
 
+  it('T15889 advises a different worker in the same session to take over only after expiry', async () => {
+    await start(SES_A);
+    const worker = { sessionId: SES_A, agentId: 'agent-bbbbbb' };
+    const renew = () => env.accessor.claimTask('T001', { ...worker, mode: 'renew' });
+    const takeOver = () => env.accessor.claimTask('T001', { ...worker, mode: 'take-over' });
+    const live = await rejection(renew());
+    expect(live.code).toBe(ExitCode.TASK_CLAIMED);
+    expect(live.details).toMatchObject({
+      holder: { sessionName: session(SES_A).name, sessionStatus: 'active' },
+      expired: false,
+      override: '--force-claim',
+    });
+    expect(live.fix).toMatch(/active.*coordinate.*wait/i);
+    expect(live.fix).toMatch(
+      /wait until .*after that, if the lease is still expired, .*cleo claim T001 --take-over/i,
+    );
+    expect(live.fix).not.toMatch(/undefined|--force-claim/);
+    expect((await rejection(takeOver())).code).toBe(ExitCode.TASK_CLAIMED);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.agentId).toBe('agent-aaaaaa');
+
+    await expireLease();
+    const expired = await rejection(renew());
+    expect(expired.details).toMatchObject({ expired: true, override: '--take-over' });
+    expect(expired.fix).toContain('cleo claim T001 --take-over');
+    expect(await takeOver()).toMatchObject(worker);
+  });
+
   it('explicit renew after a lapsed wait works only for the holder and preserves authorship (T15870)', async () => {
     await start(SES_A);
     await env.accessor.updateTaskFields(

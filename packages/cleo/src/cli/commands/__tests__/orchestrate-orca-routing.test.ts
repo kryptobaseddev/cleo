@@ -1,6 +1,6 @@
 /** Product dispatch and real custody stores with an injected, offline Orca process boundary. */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { OrcaExecutionBackend, OrcaExecutionError } from '@cleocode/adapters/orca-execution';
 import type { CLEOSpawnAdapter, CLEOSpawnContext } from '@cleocode/contracts';
@@ -415,6 +415,7 @@ describe('Orca AC1 routing across product worker entry points', () => {
   it.each([
     '',
     'bad mailbox',
+    'other@machine',
     'not-held',
     false,
   ])('refuses an invalid or unheld destination %j before worker-start', async (leadMbx) => {
@@ -427,13 +428,8 @@ describe('Orca AC1 routing across product worker entry points', () => {
     expect(starts()).toHaveLength(0);
     expect(await listWorkerRecords(env.tempDir)).toHaveLength(0);
     expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
-    // Only a syntactically valid but unheld address reaches lane admission.
-    if (leadMbx === 'not-held') {
-      expect(JSON.parse(readFileSync(laneQueueFile(env.tempDir), 'utf8'))).toMatchObject({
-        entries: [],
-        reservations: [],
-      });
-    }
+    expect(governor.tryAcquire).not.toHaveBeenCalled();
+    expect(existsSync(laneQueueFile(env.tempDir))).toBe(false);
   });
 
   it('routes spawn-execute and lead-dispatched workers through one canonical preparation and persists before admitting', async () => {

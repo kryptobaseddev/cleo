@@ -26,7 +26,7 @@ import { ResourceMonitor } from '../../resources/monitor.js';
 import { spawnRegistry } from '../../spawn/adapter-registry.js';
 import { computeAgentAdmission } from '../admission.js';
 import { orchestrateReady, orchestrateWaves } from '../query-ops.js';
-import { orchestrateSpawn, orchestrateSpawnExecute } from '../spawn-ops.js';
+import { orchestrateSpawn, orchestrateSpawnExecute, SPAWN_BUDGET_MS } from '../spawn-ops.js';
 
 let TEST_ROOT: string;
 
@@ -207,6 +207,7 @@ describe('orchestrateSpawnExecute — agent-session admission gate', () => {
     expect(result.success).toBe(false);
     if (result.success) throw new Error('expected deferral');
     expect(result.error.code).toBe('E_RESOURCE_DEFERRED');
+    expect(result.error.exitCode).toBe(75);
     const details = result.error.details as { class: string; retryAfterMs: number };
     expect(details.class).toBe('agent-session');
     expect(details.retryAfterMs).toBe(2000);
@@ -218,6 +219,10 @@ describe('orchestrateSpawnExecute — agent-session admission gate', () => {
         code: 'EACCES',
       }),
     );
+    const logger = await import('../../logger.js');
+    const log = logger.getLogger('engine:orchestrate');
+    const warn = vi.spyOn(log, 'warn');
+    vi.spyOn(logger, 'getLogger').mockReturnValue(log);
     // Stop right after admission: no adapter, so nothing is ever spawned.
     vi.spyOn(spawnRegistry, 'listSpawnCapable').mockResolvedValue([]);
 
@@ -225,14 +230,30 @@ describe('orchestrateSpawnExecute — agent-session admission gate', () => {
 
     expect(result.success).toBe(false);
     if (result.success) throw new Error('expected no adapter');
+    expect(warn).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining('spawning ungated'),
+    );
     expect(result.error.code).toBe('E_SPAWN_NO_ADAPTER'); // past the gate, not deferred
   });
 
   it('any other governor error still propagates', async () => {
-    vi.spyOn(governorModule.governor, 'tryAcquire').mockRejectedValue(new TypeError('boom'));
-    await expect(orchestrateSpawnExecute('T901', undefined, undefined, TEST_ROOT)).rejects.toThrow(
-      TypeError,
+    const lane = vi.spyOn(await import('../lane-admission.js'), 'admitSpawnToLane');
+    const session = vi.spyOn(await import('../../spawn/agent-identity.js'), 'requireSpawnSession');
+    const worktree = vi.spyOn(await import('../../sentient/worktree-dispatch.js'), 'spawnWorktree');
+    const start = vi.spyOn(globalThis, 'setTimeout');
+    const clear = vi.spyOn(globalThis, 'clearTimeout');
+    const failure = new TypeError('boom');
+    vi.spyOn(governorModule.governor, 'tryAcquire').mockRejectedValue(failure);
+    await expect(orchestrateSpawnExecute('T901', undefined, undefined, TEST_ROOT)).rejects.toBe(
+      failure,
     );
+    const timer = start.mock.calls.findIndex(([, ms]) => ms === SPAWN_BUDGET_MS);
+    expect(timer).toBeGreaterThanOrEqual(0);
+    expect(clear).toHaveBeenCalledWith(start.mock.results[timer]?.value);
+    expect(lane).not.toHaveBeenCalled();
+    expect(session).not.toHaveBeenCalled();
+    expect(worktree).not.toHaveBeenCalled();
   });
 });
 

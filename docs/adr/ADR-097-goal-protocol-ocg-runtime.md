@@ -36,9 +36,9 @@ two Stop hooks fighting over the same event.
      `cleo-goal` bin and its versioned JSON output, and never reads its
      internal files (for example `run.json`).
 2. **CLEO installs CLEO Goal as an optionalDependency.** `cleo doctor` checks
-   its version and health (T13819). `cleo goal install --harness <h>` installs
-   it into a project, project-scoped and never in user-global harness config
-   (T13820).
+   its version and health (T13819). `cleo goal start` connects the harness
+   itself (T15908); `cleo goal install --harness <h>` repairs that connection.
+   Both write project config only, plus Codex's own `hooks.json` (T13820).
 3. **The protocol lives in CLEO:**
    - `goal/v1` contract, task link and outcome types in `@cleocode/contracts`
      (`goal-contract.ts`, T13792). Criteria bind to CLEO acceptance criteria
@@ -62,7 +62,7 @@ two Stop hooks fighting over the same event.
      refuses a schema version it does not recognize.
    - `cleo go` drafts a goal for the next ready wave and starts a goal run
      through the CLEO Goal bin (T13821). When CLEO Goal is missing, it points
-     at `cleo goal install`.
+     at the npm install, then `cleo goal start`.
 6. **CLEO's own goal loop is retired** (T13797).
    - Removed: the Stop hook, the judge and stub fuzzy judge, the loop, the
      continuation builder, goal arming in `cleo go`, and the

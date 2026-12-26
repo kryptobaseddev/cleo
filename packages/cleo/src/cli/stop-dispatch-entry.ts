@@ -46,6 +46,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -998,15 +999,43 @@ function stopDirectory(
 }
 
 /**
+ * Normalize a directory path for equality comparisons across symlinks,
+ * trailing separators, and case-insensitive filesystems (macOS APFS / Windows):
+ * canonicalize the deepest existing ancestor via `realpathSync.native` (which
+ * returns the on-disk canonical case, matching Rust `std::fs::canonicalize`),
+ * then re-attach any non-existent trailing segments.
+ */
+function normalizeDirectoryForCompare(dir: string): string {
+  let current = resolve(dir);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync.native(current);
+      return missing.length === 0 ? real : join(real, ...missing.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) {
+        return missing.length === 0 ? current : join(current, ...missing.reverse());
+      }
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
  * The Stop directory and its parents, nearest first, below the home directory:
- * `~/.cleo` is CLEO's global home, never a project.
+ * `~/.cleo` is CLEO's global home, never a project. Compares realpath-normalized
+ * directories so a symlinked or trailing-slash `HOME` still stops at home (T15742).
  */
 function* stopDirectories(
   input: string,
   env: Readonly<Record<string, string | undefined>>,
 ): Generator<string> {
-  const home = homedir();
-  for (let dir = stopDirectory(input, env); dir !== home; ) {
+  const rawHome =
+    process.platform === 'win32' ? env.USERPROFILE || homedir() : env.HOME || homedir();
+  const home = normalizeDirectoryForCompare(rawHome);
+  for (let dir = stopDirectory(input, env); normalizeDirectoryForCompare(dir) !== home; ) {
     yield dir;
     const up = dirname(dir);
     if (up === dir) return;
