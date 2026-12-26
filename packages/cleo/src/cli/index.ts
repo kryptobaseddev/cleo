@@ -614,6 +614,24 @@ async function runMainWithLafsEnvelope(
     // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
     // they write neither the encounter nor the heartbeat (both synced rows) first.
     const syncProbe = isSyncProbeInvocation(rawArgs);
+    // T12510 — heartbeat this device into `nexus_devices`. Throttled to one
+    // write per minute (a `stat` inside the interval); never fails the command.
+    // Run before `recordProjectEncounter` (T15803) so on a cold/expired minute
+    // the heartbeat writes first and the encounter stamp captures the post-
+    // heartbeat global store state; subsequent commands within the minute then
+    // satisfy both checks from stamps without opening `home/.cleo/cleo.db`.
+    try {
+      const outcome = syncProbe
+        ? 'skipped'
+        : await (await import('@cleocode/core/nexus/devices')).heartbeatThisDevice();
+      if (process.env['CLEO_DEBUG'])
+        process.stderr.write(`[cleo][debug] Device heartbeat: ${outcome}\n`);
+    } catch (error) {
+      if (process.env['CLEO_DEBUG'])
+        process.stderr.write(
+          `[cleo][debug] Device heartbeat not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+    }
     try {
       // T12512: real use refreshes last_opened_at; `doctor` only inspects.
       const outcome = syncProbe
@@ -625,20 +643,6 @@ async function runMainWithLafsEnvelope(
       if (process.env['CLEO_DEBUG'])
         process.stderr.write(
           `[cleo][debug] Project encounter not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-    }
-    // T12510 — heartbeat this device into `nexus_devices`. Throttled to one
-    // write per minute (a `stat` inside the interval); never fails the command.
-    try {
-      const outcome = syncProbe
-        ? 'skipped'
-        : await (await import('@cleocode/core/nexus/devices')).heartbeatThisDevice();
-      if (process.env['CLEO_DEBUG'])
-        process.stderr.write(`[cleo][debug] Device heartbeat: ${outcome}\n`);
-    } catch (error) {
-      if (process.env['CLEO_DEBUG'])
-        process.stderr.write(
-          `[cleo][debug] Device heartbeat not recorded: ${error instanceof Error ? error.message : String(error)}\n`,
         );
     }
     // T15015 — a host signed in to Cleo Nexus links its AgentMBX silently: a
