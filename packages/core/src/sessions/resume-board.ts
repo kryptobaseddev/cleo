@@ -1122,7 +1122,8 @@ async function readLeadWithWait(
   const { cloud } = read;
   if (recheckCursor && Buffer.byteLength(cloud.text) + (cloud.ageReserve ?? 0) <= leadByteLimit()) {
     recheckCursor =
-      'lead.' + hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
+      'lead.' +
+      hash('sha256', JSON.stringify([recheckCursor, cloud.key ?? cloud.text]), 'base64url');
   }
   return { ...read, board: { ...board, recheckCursor }, saved, wait, observedWait: current };
 }
