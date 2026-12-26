@@ -72,6 +72,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { StoreRestoreResult } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { getLogger } from '../logger.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import {
@@ -631,7 +632,7 @@ function readSessionEndSnapshots(projectRoot: string, backupDir: string): Backup
       run.files.push(snap.name);
       run.mtimeMs = Math.max(run.mtimeMs, snap.mtimeMs);
       // The project store's copy (tasks, brain and conduit live in one cleo.db).
-      if (prefix === 'tasks') run.store = snap.name;
+      if (prefix === 'tasks') run.store = snap.path;
       runs.set(stamp, run);
     }
   }
@@ -645,7 +646,7 @@ function readSessionEndSnapshots(projectRoot: string, backupDir: string): Backup
     ...(run.store !== null
       ? {
           contains: [...PROJECT_STORE_CONTENTS],
-          restore: `cleo restore backup --snapshot ${run.store}`,
+          restore: `cleo restore backup --snapshot ${shellQuote(run.store)}`,
         }
       : {}),
   }));

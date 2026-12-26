@@ -37,7 +37,7 @@ store per scope: `<project>/.cleo/cleo.db` for the project, and a global
 | **Code intelligence (Nexus)** | A symbol graph of your repo: callers, blast radius, impact before you edit | `cleo nexus analyze`, `cleo nexus impact <symbol>` |
 | **Release** | One command tags the newest commit on main with green CI and publishes from changesets | `cleo release cut <version> --dry-run` |
 | **Multi-agent work** | A lead splits an epic into waves; `cleo orchestrate spawn` prepares a worker's prompt for any harness, and `cleo orchestrate spawn-execute` can start a harness CLI through a provider adapter. Each worker gets its own worktree and session binding. AgentMBX is the messaging layer between agents: `--lead-mbx` names the lead's mailbox in the worker's prompt | `cleo orchestrate start <epic>`, `cleo orchestrate spawn <task>` |
-| **Autonomous runs (CLEO Goal)** | CLEO Goal (`@cleocode/goal`, bin `cleo-goal`) is the one autonomous driver: it keeps a harness working toward a goal through that harness's own hook. CLEO drafts the goal from task criteria and closes tasks from the run's evidence | `cleo goal draft`, `cleo goal install`, `cleo goal status` |
+| **Autonomous runs (CLEO Goal)** | CLEO Goal (`@cleocode/goal`, bin `cleo-goal`) is the one autonomous driver: it keeps a harness working toward a goal through that harness's own hook. CLEO drafts the goal from task criteria and closes tasks from the run's evidence | `cleo goal draft`, `cleo goal start`, `cleo goal status` |
 
 Run `cleo <command> --help` for the full flags of any command.
 

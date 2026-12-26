@@ -1003,7 +1003,9 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
         },
       });
       expect(r.success, JSON.stringify(r)).toBe(true);
-      expect(r.success && r.data.plan.changeSet.rootSource).toBe('task-worktree');
+      // T15751: the clean worktree's change is already in HEAD, so the store root is measured.
+      expect(r.success && r.data.plan.changeSet.rootSource).toBe('store');
+      expect(r.success && r.data.plan.changeSet.executionRoot).toBe(root);
       expect(r.success && r.data.toolResults).toEqual([]);
       expect(writes[0]).toMatch(/ci:42/);
     } finally {
@@ -1042,8 +1044,21 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
         deps: prDeps,
         previewEvidence: async () => ({ ok: true as const }),
       };
+      // T15751: HEAD carries a squash-merged worktree's change, so from the main
+      // checkout the typed gate runs there. An invocation inside the worktree still
+      // measures it, and a --no-ff branch tip is still selected from either tree.
+      const fromHead = mergeMode === '--squash';
       for (const cwd of [root, stale]) {
         const plan = await deriveTaskEvidence(id, { ...options, cwd });
+        if (fromHead && cwd === root) {
+          expect(plan.blockers).toEqual([]);
+          expect(plan.changeSet).toMatchObject({ rootSource: 'store', executionRoot: root });
+          // The plan executes nothing; recordTaskDone below runs the gate.
+          expect(plan.typedGates).toEqual([
+            expect.objectContaining({ req: 'MERGED-TREE', status: 'not-run' }),
+          ]);
+          continue;
+        }
         expect(plan.blockers.map((b) => b.code)).toEqual(['checkout-required']);
         expect(plan.next?.command).toContain(`switch --detach ${merge}`);
         expect(plan.next?.command).toContain(
@@ -1056,7 +1071,24 @@ describe('merged-PR CI replaces local tool runs when the project opts in (T12634
         cwd: root,
         prNumber: undefined,
       });
+      expect(discovered.blockers.map((b) => b.code)).toEqual(fromHead ? [] : ['checkout-required']);
       expect(discovered.next?.command).not.toContain('--pr');
+
+      if (fromHead) {
+        // The real typed runner: the gate passes only on a tree holding the merge.
+        process.chdir(root);
+        const fromRoot = await recordTaskDone(id, {
+          ...options,
+          cwd: root,
+          steps: { write: async () => engineSuccess({ passed: true }) },
+        });
+        expect(fromRoot.success, JSON.stringify(fromRoot)).toBe(true);
+        if (fromRoot.success) {
+          expect(fromRoot.data.plan.changeSet.executionRoot).toBe(root);
+          expect(fromRoot.data.typedGateCount).toBe(1);
+          expect(fromRoot.data.toolResults).toEqual([]);
+        }
+      }
 
       git(stale, ['switch', '-q', '--detach', merge]);
       process.chdir(stale);

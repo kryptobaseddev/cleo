@@ -252,6 +252,7 @@ export async function assertSessionHolder(
     `Session ${id} is a duplicate. ${holder}${holderBinding ? ` (${holderBinding})` : ''} holds ${role}. Stop this copy.`,
     {
       details: { field: 'sessionId', ...conflict },
+      codeName: 'E_SESSION_DUPLICATE_HOLDER',
       fix: holderBinding
         ? 'Inspect cleo session board --lead. Stop this conversation without ending the shared session.'
         : `Inspect cleo session board --lead. If ${holder} is live, end your active copy with cleo session end --session ${id}. Otherwise retry cleo session resume ${id} after ${SESSION_LIVE_TTL_MS / 3_600_000} hours without a heartbeat, or end the stale holder from another session with cleo session end --session ${holder}.`,
