@@ -165,14 +165,10 @@ export async function observeOrcaWorker(
  * the dispatch's resources are released with exact proof, its worker_done
  * report is ingested, no retry successor shares the session, and the session
  * holds no claim on the task at all, or the task is closed (done or
- * cancelled). On an open task an EXPIRED claim still keeps it: a
- * finished worker waiting for review routinely outlives its lease, and a
- * follow-up dispatch reopened on it reuses the original CLEO session (no new
- * session is allocated), renews that claim and retries, which needs the
- * session's worktree lock intact. Only a released claim (the task closed by
- * the merge sweep, or reassigned) lets the next observation retire it; nothing
- * runs at the release itself, and a session whose lease lapsed long ago is
- * left to `session gc --workers` (idle bound, settled custody). Never throws.
+ * cancelled). The first verified report releases only its dispatch's grant.
+ * Even an expired follow-up claim on an open task keeps the checkout for a
+ * retry. The next observation or `session gc --workers` handles retirement.
+ * Never throws.
  *
  * @param record - The worker after its latest observation or report ingestion.
  * @param cwd - Owning project root.
@@ -365,7 +361,7 @@ export async function readOrcaWorker(
  * @param mailboxClient - Report delivery port, injected by offline fixtures.
  * @returns The worker with its first durable canonical report and manifest link.
  * @throws For stale provenance, missing proof, unsuccessful work or an invalid manifest.
- * @remarks Report settlement never changes task gates, invokes integration or emits SubagentStop.
+ * @remarks A verified worker report releases only its original task claim. It never changes task gates, invokes integration or emits SubagentStop.
  * @example
  * ```ts
  * const settled = await ingestOrcaWorkerReport(recordId, root, backend, messageId);
@@ -409,12 +405,17 @@ export async function ingestOrcaWorkerReport(
     await recordWorkerReport(record, record.report, cwd);
     return relayOrcaWorkerReport(recordId, cwd, mailboxClient);
   }
-  const task = await (await getTaskAccessor(cwd)).loadSingleTask(record.taskId);
+  // A different delivery of a stored report must still match its original bytes.
+  // It no longer needs the worker's released grant and cannot touch a successor's.
+  const task = record.report
+    ? undefined
+    : await (await getTaskAccessor(cwd)).loadSingleTask(record.taskId);
   if (
-    !task?.claim ||
-    !isLiveClaim(task.claim) ||
-    task.claim.sessionId !== record.sessionId ||
-    task.claim.agentId !== record.agentId
+    !record.report &&
+    (!task?.claim ||
+      !isLiveClaim(task.claim) ||
+      task.claim.sessionId !== record.sessionId ||
+      task.claim.agentId !== record.agentId)
   ) {
     // @sync-invariant none:local-only a report cannot settle a reassigned or expired CLEO claim
     throw new EngineResultError({
@@ -485,9 +486,9 @@ export async function ingestOrcaWorkerReport(
     },
     cwd,
   );
-  // T15059: the dispatch reported worker_done, so the servers its worker started
-  // under supervision stop now; an idle harness would otherwise keep them alive.
-  await stopDispatchServers(cwd, record.taskId);
+  // The next worker may already own the task by the time cleanup runs.
+  if (!record.report)
+    await stopDispatchServers(cwd, record.taskId, execution.launch.workerSessionId);
   return relayOrcaWorkerReport(recordId, cwd, mailboxClient);
 }
 
@@ -497,12 +498,20 @@ export async function ingestOrcaWorkerReport(
  *
  * @param cwd - Owning project root.
  * @param taskId - The dispatch's task.
+ * @param sessionId - Limit cleanup to this dispatch's worker after claim release.
  * @returns Ids of the jobs stopped.
  */
-export async function stopDispatchServers(cwd: string, taskId: string): Promise<string[]> {
+export async function stopDispatchServers(
+  cwd: string,
+  taskId: string,
+  sessionId?: string,
+): Promise<string[]> {
   try {
     const { stopSupervisedServers } = await import('../resources/supervised-server.js');
-    return await stopSupervisedServers(cwd, taskId);
+    return await stopSupervisedServers(
+      cwd,
+      sessionId === undefined ? taskId : { taskId, sessionId },
+    );
   } catch {
     return [];
   }
