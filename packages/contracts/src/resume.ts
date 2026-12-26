@@ -946,8 +946,8 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   /** Last local project transfer when space permits. A restore is always unverified here. */
   cloud?: string;
   /**
-   * First when another live session holds the lead seat: names it and marks this view
-   * read-only. Every command in the view is then a read.
+   * First when another session holds the seat or the lead mailbox is unbound.
+   * The view is read-only. Reclaim guidance does not authorize transfer.
    */
   notice?: string;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
@@ -1533,7 +1533,10 @@ export interface ResumeBoard extends DuplicateSessionReport {
   mail?: {
     /** Project member work, with separate private counts when available. */
     backlog:
-      | { state: 'unknown'; reason: 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch' }
+      | {
+          state: 'unknown';
+          reason: 'unbound' | 'unavailable' | 'timeout' | 'invalid' | 'project-mismatch';
+        }
       | {
           state: 'available';
           deliveries: number;

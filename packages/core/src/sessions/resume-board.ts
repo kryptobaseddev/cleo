@@ -1653,6 +1653,34 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
 
+/** A released mailbox does not prove that its conversation ended or authorize succession. */
+function unboundLeadNotice(
+  seat:
+    | Awaited<ReturnType<typeof import('./resume-lead.js').observeLeadSeat>>['incumbent']
+    | { state: 'skipped' },
+) {
+  if (seat.state !== 'stale') return;
+  const { head, liveness, evidence, epoch } = seat;
+  if (
+    !head ||
+    head.kind === 'revoke' ||
+    Date.parse(head.exp) <= Date.now() ||
+    !liveness?.authoritative ||
+    liveness.scope !== 'native' ||
+    (evidence !== 'unknown' && evidence !== 'lease-lost')
+  )
+    return;
+  const gone =
+    evidence === 'lease-lost' && (liveness.state === 'dead' || liveness.state === 'pid-reused');
+  if (liveness.state !== 'released' && !gone) return;
+  const notice = 'Lead mailbox unbound. Unread unknown. Read-only. Check mbx_whoami.';
+  if (epoch > 2 ** 31 || !/^[a-z0-9][a-z0-9-]{1,39}$/.test(head.agent)) return notice;
+  return (
+    notice +
+    ` Only the authorized lead, if unbound and holds clear, may reclaim via mbx_identity with name "${head.agent}" and expected_epoch ${epoch}.`
+  );
+}
+
 /** Read the declared roots, the incumbent and the PR queue once for both projections. */
 async function leadInputs(
   projectRoot: string,
@@ -1702,9 +1730,15 @@ async function leadInputs(
       .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
   ]);
+  const notice = unboundLeadNotice(seat.incumbent);
   const ambiguous =
     saved && saved.sourceTaskIds[0] === continuation
-      ? ambiguousDirection(saved, note, handoffRead, seat.incumbent.state === 'live' && !seat.held)
+      ? ambiguousDirection(
+          saved,
+          note,
+          handoffRead,
+          !!notice || (seat.incumbent.state === 'live' && !seat.held),
+        )
       : undefined;
   return {
     projectRoot,
@@ -1714,6 +1748,7 @@ async function leadInputs(
     pages,
     target,
     observation: seat.incumbent,
+    notice,
     copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
     waitSeat,
     live,
@@ -1837,6 +1872,7 @@ async function projectLeadSnapshot(
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
       authorized: false as const,
+      ...(input.notice && { notice: input.notice }),
       reason: verifiedLive
         ? 'You cannot assume the role. The live incumbent continues.'
         : unchecked
@@ -2600,7 +2636,7 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * @param read - The lead board and its sources.
  * @param prs - Whether that read asked GitHub.
  * @param incumbent - The recorded lead, read separately.
- * @param notice - Set when another live session leads: the view then names only reads.
+ * @param notice - Read-only when another session leads or the lead mailbox is unbound.
  * @param recovery - What the caller reconciled first, if anything.
  * @returns The view, or null when the continuation root has no typed handoff.
  */
@@ -2755,7 +2791,7 @@ async function leadResumeView(
         tooLong && `Notes too long to check: ${withheld.join(', ')}.`,
         // The specific cause already says why the read is incomplete.
         !(tooLong && handoff.error.message === 'Incomplete evidence.') && handoff.error.message,
-        notice && handoff.error.message === 'PR queue not verified.'
+        notice && incumbent.state === 'live' && handoff.error.message === 'PR queue not verified.'
           ? 'Ask the incumbent to reconcile the open PRs and save the checkpoint again.'
           : handoff.error.fix,
       ]
@@ -3018,13 +3054,12 @@ export async function computeLeadContinuity(
         held: false,
         waitSeat: null,
       };
-  // The seat selects the view, never whether there is one. While another session leads,
-  // this is a read: no recovery runs and the view names no command that writes.
+  // A live incumbent elsewhere or a lost lead mailbox makes this read-only.
   const { incumbent } = seat;
   const notice =
     'head' in incumbent && incumbent.state === 'live' && !seat.held
       ? `incumbent live: ${incumbent.head?.agent}@${incumbent.head?.host}, read-only, do not take over`
-      : undefined;
+      : unboundLeadNotice(incumbent);
   let recovery: ResumeRecovery | undefined;
   if (options.reconcile && !notice) {
     const { reconcileOnResume } = await import('./orphan-recovery.js');

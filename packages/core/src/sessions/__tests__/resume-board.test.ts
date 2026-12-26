@@ -5068,6 +5068,56 @@ describe('project anchors beyond recent sessions', () => {
       }),
     });
 
+    it('T15880 reports a released mailbox with pending mail without reclaiming or reconciling', async () => {
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const recovery = await import('../orphan-recovery.js');
+      const reconcile = vi.spyOn(recovery, 'reconcileOnResume');
+      const reply = liveMailbox(12);
+      const seat = JSON.parse(reply.stdout);
+      seat.state = 'stale';
+      seat.head.agent = 'fixture-lead';
+      seat.evidence = 'unknown'; // Released while the conversation still runs.
+      seat.liveness.state = 'released';
+      const pending = ['private unread request'];
+      const run = vi.fn<MbxRunner>(async (args) => {
+        if (args[0] === 'ack') pending.pop();
+        return { ...reply, stdout: JSON.stringify(args[0] === 'inbox' ? pending : seat) };
+      });
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+      const board = await readResumeLead(root);
+      const view = await computeLeadContinuity(root, { prs: false, reconcile: true });
+      expect(board.leadTransfer.notice).toMatch(
+        /mailbox unbound.*mbx_whoami.*mbx_identity.*name "fixture-lead".*expected_epoch 3/,
+      );
+      expect(view?.notice).toBe(board.leadTransfer.notice);
+      for (const page of [board, view]) {
+        const json = JSON.stringify(page);
+        expect(json).not.toMatch(/private unread|0 unread|"unread":0/i);
+        expect(Buffer.byteLength(json)).toBeLessThanOrEqual(8192);
+      }
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(view?.transferAuthorized).toBe(false);
+      expect(reconcile).not.toHaveBeenCalled();
+      const probe = ['lead', 'state', '--project', root, '--json'];
+      expect(run.mock.calls.map(([args]) => args)).toEqual([probe, probe]);
+      expect(pending).toHaveLength(1);
+
+      seat.evidence = 'lease-lost';
+      const notice = async () => (await readResumeLead(root)).leadTransfer.notice;
+      expect(await notice()).toBe(board.leadTransfer.notice);
+      seat.liveness.state = 'dead';
+      expect(await notice()).toBe(board.leadTransfer.notice);
+      seat.liveness.state = 'stale';
+      expect(await notice()).toBeUndefined();
+      seat.liveness.state = 'released';
+      seat.liveness.scope = 'peer';
+      expect(await notice()).toBeUndefined();
+      seat.liveness.scope = 'native';
+      seat.evidence = 'unverified';
+      expect(await notice()).toBeUndefined();
+    });
+
     it.each([
       'disabled',
       'live',
@@ -8257,7 +8307,9 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
     };
   });
   const outage = await computeResumeBoard(root, { prs: false });
-  expect(outage.mail?.backlog).toEqual({ state: 'unknown', reason: 'unavailable' });
+  expect(outage.mail?.backlog).toEqual({ state: 'unknown', reason: 'unbound' });
+  expect(outage.mail?.mcp).toMatch(/mailbox unbound.*mbx_whoami.*expected_epoch/);
+  expect(outage.mail?.cli).toBe('cleo session board --lead');
   expect(searched).toEqual(['T9001']);
   expect(outage.warnings.filter((w) => w.includes('no current mailbox lease'))).toHaveLength(1);
 });
