@@ -153,7 +153,8 @@ it.each([
     });
     expect(holders(taskIds), label).toEqual(taskIds.map(() => winner.agent));
   }
-}, 180_000);
+  // Two adopters that wait on each other's store lock stall 30 s a round and miss this.
+}, 90_000);
 
 it('moves nothing when the adopter dies halfway, and the next adopter gets every task', async () => {
   const { id, taskIds } = await crash(0);
