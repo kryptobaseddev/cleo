@@ -114,6 +114,27 @@ export interface TaskQueryFilters {
    * matches on `description` or `notes` reads only the text it scores.
    */
   summaryKeep?: readonly ('description' | 'notes')[];
+  /**
+   * Urgent filter (`priority IN ('critical','high') OR severity IN ('P0','P1')`, T15805).
+   * Matches {@link isUrgentTask} in SQL so non-urgent rows are never materialized.
+   */
+  urgent?: boolean;
+  /** Exact case-sensitive title equality (`title = ?`, T15805). */
+  exactTitle?: string;
+  /** Case-insensitive ASCII substring match on `id` (`INSTR(LOWER(id), ?) > 0`, T15805). */
+  idContains?: string;
+  /**
+   * Candidate prefilter matching rows where at least one lowercase ASCII term
+   * appears in at least one listed column (T15805). Callers still run full
+   * lexical scoring on the returned candidates and fall back to an unfiltered
+   * read whenever SQL substring matching could narrow coverage.
+   */
+  anyTerms?: {
+    readonly terms: readonly string[];
+    readonly fields: readonly ('id' | 'title' | 'description' | 'notes')[];
+  };
+  /** Skip loading `task_relations` for callers that never inspect `task.relates` (T15805). */
+  skipRelations?: boolean;
   limit?: number;
   offset?: number;
   orderBy?: 'position' | 'createdAt' | 'updatedAt' | 'priority';

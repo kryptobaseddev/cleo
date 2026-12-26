@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { bareTaskIds, findTasks } from '../find.js';
+import { coreTaskNext } from '../task-next.js';
 
 describe('bareTaskIds', () => {
   it('lists the id as typed first, then the zero-stripped form, and rejects everything else', () => {
@@ -172,5 +173,196 @@ describe('findTasks with a bare id', () => {
   it('--id keeps its prefix/substring meaning', async () => {
     const res = await findTasks({ id: 'T852' }, env.tempDir, accessor);
     expect(res.results.map((r) => r.id).sort()).toEqual(['T852', 'T8520']);
+  });
+});
+
+describe('T15805: summary candidate filter pushdown for find and next', () => {
+  let env: TestDbEnv;
+  let accessor: DataAccessor;
+  const now = new Date().toISOString();
+
+  beforeEach(async () => {
+    env = await createTestDb();
+    accessor = env.accessor;
+    const bulkDone = Array.from({ length: 30 }, (_, i) => ({
+      id: `T${100 + i}`,
+      title: `Completed background item ${i}`,
+      status: 'done' as const,
+      priority: 'low' as const,
+      createdAt: now,
+    }));
+    await seedTasks(accessor, [
+      ...bulkDone,
+      {
+        id: 'T200',
+        title: 'Wire the claims report',
+        description: 'Generate structured claims summary',
+        status: 'pending',
+        priority: 'high',
+        createdAt: now,
+      },
+      {
+        id: 'T201',
+        title: 'Closed claims report',
+        status: 'done',
+        priority: 'low',
+        createdAt: now,
+      },
+      {
+        id: 'T202',
+        title: 'Severity P1 non-high task',
+        status: 'pending',
+        priority: 'low',
+        severity: 'P1',
+        createdAt: now,
+      },
+      {
+        id: 'T203',
+        title: 'Café résumé sync',
+        status: 'pending',
+        priority: 'medium',
+        createdAt: now,
+      },
+      {
+        id: 'T204',
+        title: 'Notes quote edge case',
+        notes: ['verify "token" header'],
+        status: 'pending',
+        priority: 'medium',
+        createdAt: now,
+      },
+      {
+        id: 'T205',
+        title: 'Cancelled prerequisite',
+        status: 'cancelled',
+        priority: 'medium',
+        createdAt: now,
+      },
+      {
+        id: 'T206',
+        title: 'Ready task depending on done T100',
+        status: 'pending',
+        priority: 'critical',
+        depends: ['T100'],
+        createdAt: now,
+      },
+      {
+        id: 'T207',
+        title: 'Blocked task depending on cancelled T205',
+        status: 'pending',
+        priority: 'critical',
+        depends: ['T205'],
+        createdAt: now,
+      },
+      {
+        id: 'T208',
+        title: 'Archived claims archive record',
+        status: 'archived',
+        priority: 'low',
+        createdAt: now,
+      },
+    ]);
+  });
+
+  afterEach(async () => {
+    await env.cleanup();
+  });
+
+  it('AC1/AC2: lexical, urgent, exact, and id find materialize only matching summary rows while preserving hiddenTerminal and ranking', async () => {
+    let materialized = 0;
+    let lastFilters: Parameters<DataAccessor['queryTasks']>[0] | undefined;
+    const spyAccessor: DataAccessor = {
+      ...accessor,
+      async queryTasks(filters) {
+        lastFilters = filters;
+        const res = await accessor.queryTasks(filters);
+        materialized = res.tasks.length;
+        return res;
+      },
+    };
+
+    const lexical = await findTasks({ query: 'claims', openOnly: true }, env.tempDir, spyAccessor);
+    expect(lastFilters?.anyTerms).toEqual({
+      terms: ['claims'],
+      fields: ['title', 'description'],
+    });
+    expect(lastFilters?.skipRelations).toBe(true);
+    expect(materialized).toBe(2);
+    expect(lexical.results.map((r) => r.id)).toEqual(['T200']);
+    expect(lexical.hiddenTerminal).toBe(1);
+
+    const urgent = await findTasks({ urgent: true }, env.tempDir, spyAccessor);
+    expect(lastFilters?.urgent).toBe(true);
+    expect(materialized).toBe(4);
+    expect(urgent.results.map((r) => r.id).sort()).toEqual(['T200', 'T202', 'T206', 'T207']);
+
+    const exact = await findTasks(
+      { query: 'Wire the claims report', exact: true },
+      env.tempDir,
+      spyAccessor,
+    );
+    expect(lastFilters?.exactTitle).toBe('Wire the claims report');
+    expect(materialized).toBe(1);
+    expect(exact.results.map((r) => r.id)).toEqual(['T200']);
+
+    const byId = await findTasks({ id: 'T206' }, env.tempDir, spyAccessor);
+    expect(lastFilters?.idContains).toBe('T206');
+    expect(materialized).toBe(1);
+    expect(byId.results.map((r) => r.id)).toEqual(['T206']);
+  });
+
+  it('AC3: retains full fallback for fuzzy, non-ASCII, JSON-escapable notes, and archive searches', async () => {
+    let lastFilters: Parameters<DataAccessor['queryTasks']>[0] | undefined;
+    const spyAccessor: DataAccessor = {
+      ...accessor,
+      async queryTasks(filters) {
+        lastFilters = filters;
+        return accessor.queryTasks(filters);
+      },
+    };
+
+    const fuzzy = await findTasks({ query: 'wclms', fuzzy: true }, env.tempDir, spyAccessor);
+    expect(lastFilters?.anyTerms).toBeUndefined();
+    expect(fuzzy.results.map((r) => r.id)).toContain('T200');
+
+    const unicode = await findTasks({ query: 'CAFÉ' }, env.tempDir, spyAccessor);
+    expect(lastFilters?.anyTerms).toBeUndefined();
+    expect(unicode.results.map((r) => r.id)).toEqual(['T203']);
+
+    const notesQuote = await findTasks(
+      { query: '"token"', field: 'notes' },
+      env.tempDir,
+      spyAccessor,
+    );
+    expect(lastFilters?.anyTerms).toBeUndefined();
+    expect(notesQuote.results.map((r) => r.id)).toEqual(['T204']);
+
+    const archived = await findTasks(
+      { query: 'claims', includeArchive: true },
+      env.tempDir,
+      spyAccessor,
+    );
+    expect(lastFilters?.summary).toBeUndefined();
+    expect(archived.results.map((r) => r.id)).toContain('T208');
+  });
+
+  it('AC1/AC2: coreTaskNext excludes terminal rows from the summary scan while preserving done/cancelled dependency readiness', async () => {
+    const next = await coreTaskNext(env.tempDir, { count: 10, brain: false });
+    const ids = next.suggestions.map((s) => s.id);
+    // T206 depends on done T100 (ready, critical -> first); T207 depends on cancelled T205 (blocked).
+    expect(ids[0]).toBe('T206');
+    expect(ids).not.toContain('T207');
+    expect(ids).not.toContain('T100');
+    expect(ids).not.toContain('T201');
+    expect(ids).not.toContain('T205');
+    expect(ids).not.toContain('T208');
+    // Verify the SQLite summary query with excludeStatus materializes only open rows (6 vs 38 total).
+    const openOnly = await accessor.queryTasks({
+      summary: true,
+      excludeStatus: ['done', 'cancelled', 'archived'],
+      skipRelations: true,
+    });
+    expect(openOnly.tasks.length).toBe(6);
+    expect(openOnly.total).toBe(6);
   });
 });

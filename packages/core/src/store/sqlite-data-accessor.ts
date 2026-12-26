@@ -137,7 +137,6 @@ import {
   taskConflictError,
   taskVersion,
 } from './task-version.js';
-import type { TaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
 import { assertTwinCollapseWritable, bareCounterOf, mirrorCounterToBare } from './twin-collapse.js';
 import { runHeartbeatWrite, withWriteRetry } from './with-retry.js';
@@ -1693,15 +1692,6 @@ const {
 /** Ids bound per query by `loadTaskText` (T15079), under SQLite's variable cap. */
 const TASK_TEXT_CHUNK = 500;
 
-/** The left-out text of a summary row, read back as empty. */
-const SUMMARY_TASK_TEXT = {
-  description: null,
-  notesJson: null,
-  acceptanceJson: null,
-  filesJson: null,
-  verificationJson: null,
-} as const satisfies Partial<TaskRow>;
-
 /**
  * Session columns without the debrief and handoff blobs (T14888): a list of
  * every session read with them reached 779 MB on one store and died building
@@ -2658,15 +2648,51 @@ async function createOwnedSqliteDataAccessor(
         conditions.push(inArray(schema.tasks.id, labelMatchIds));
       }
 
-      const where = conditions.length > 0 ? and(...conditions) : undefined;
+      // T15805: push safe candidate filters into SQL so unneeded summary rows
+      // are filtered before Drizzle materializes and maps them.
+      if (filters.urgent) {
+        conditions.push(
+          or(
+            inArray(schema.tasks.priority, ['critical', 'high']),
+            inArray(schema.tasks.severity, ['P0', 'P1']),
+          )!,
+        );
+      }
 
-      // Count total matching rows (before pagination)
-      const countResult = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(schema.tasks)
-        .where(where)
-        .get();
-      const total = countResult?.count ?? 0;
+      if (filters.exactTitle !== undefined) {
+        conditions.push(eq(schema.tasks.title, filters.exactTitle));
+      }
+
+      if (filters.idContains !== undefined) {
+        const needle = filters.idContains.toLowerCase();
+        conditions.push(sql`INSTR(LOWER(${schema.tasks.id}), ${needle}) > 0`);
+      }
+
+      if (
+        filters.anyTerms &&
+        filters.anyTerms.terms.length > 0 &&
+        filters.anyTerms.fields.length > 0
+      ) {
+        const termChecks: ReturnType<typeof sql>[] = [];
+        for (const field of filters.anyTerms.fields) {
+          const col =
+            field === 'id'
+              ? schema.tasks.id
+              : field === 'title'
+                ? schema.tasks.title
+                : field === 'description'
+                  ? schema.tasks.description
+                  : schema.tasks.notesJson;
+          for (const term of filters.anyTerms.terms) {
+            termChecks.push(sql`INSTR(LOWER(COALESCE(${col}, '')), ${term}) > 0`);
+          }
+        }
+        if (termChecks.length > 0) {
+          conditions.push(or(...termChecks)!);
+        }
+      }
+
+      const where = conditions.length > 0 ? and(...conditions) : undefined;
 
       // Build ordered query
       let orderClause: ReturnType<typeof sql>;
@@ -2694,7 +2720,15 @@ async function createOwnedSqliteDataAccessor(
       const limit = filters.limit ?? -1;
       const offset = filters.offset ?? 0;
       const keep = filters.summaryKeep ?? [];
-      const rows: TaskRow[] = filters.summary
+      // T15805: avoid running a separate COUNT(*) scan when the query already
+      // returns every matching row (no pagination window), and map summary rows
+      // directly through rowToTask without an intermediate per-row spread copy.
+      const needsCountQuery = filters.limit !== undefined || offset > 0;
+      const countTotal = needsCountQuery
+        ? ((await db.select({ count: sql<number>`count(*)` }).from(schema.tasks).where(where).get())
+            ?.count ?? 0)
+        : undefined;
+      const tasks = filters.summary
         ? (
             await db
               .select({
@@ -2708,22 +2742,26 @@ async function createOwnedSqliteDataAccessor(
               .limit(limit)
               .offset(offset)
               .all()
-          ).map((row) => ({ ...SUMMARY_TASK_TEXT, ...row }))
-        : await db
-            .select()
-            .from(schema.tasks)
-            .where(where)
-            .orderBy(orderClause)
-            .limit(limit)
-            .offset(offset)
-            .all();
-      const tasks = rows.map(rowToTask);
+          ).map(rowToTask)
+        : (
+            await db
+              .select()
+              .from(schema.tasks)
+              .where(where)
+              .orderBy(orderClause)
+              .limit(limit)
+              .offset(offset)
+              .all()
+          ).map(rowToTask);
+      const total = countTotal ?? tasks.length;
 
       // Load dependencies and relations with full ID set for cross-task refs
       if (tasks.length > 0) {
         const allIds = await getAllTaskIds();
         await loadDependenciesForTasks(db, tasks, allIds);
-        await loadRelationsForTasks(db, tasks);
+        if (!filters.skipRelations) {
+          await loadRelationsForTasks(db, tasks);
+        }
       }
 
       return { tasks, total };

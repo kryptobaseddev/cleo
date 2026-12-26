@@ -69,9 +69,14 @@ export async function coreTaskNext(
   totalCandidates: number;
 }> {
   const accessor = await getTaskAccessor(projectRoot);
-  // T15079: ranking reads no free text, so summary rows (no description,
-  // notes, acceptance, files or verification to read and parse).
-  const { tasks: allTasks } = await accessor.queryTasks({ summary: true });
+  // T15079 / T15805: ranking reads no free text and ignores terminal tasks in
+  // both candidate selection and leverage (external done/cancelled/archived
+  // dependencies are resolved canonically by loadReadinessDependencyLookup).
+  const { tasks: allTasks } = await accessor.queryTasks({
+    summary: true,
+    excludeStatus: [...TERMINAL_TASK_STATUSES],
+    skipRelations: true,
+  });
   const { ranked, totalCandidates } = await rankReadyTasks(accessor, allTasks, {
     currentPhase: await resolveRankingPhase(accessor, projectRoot),
     // Pattern factors have zero weight and are only printed by --explain.
