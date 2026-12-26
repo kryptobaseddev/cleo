@@ -134,6 +134,10 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
   const surrogateId = generateSessionId();
   const floatStatsId = generateSessionId();
   const nullScopeId = generateSessionId();
+  const intKeyScopeId = generateSessionId();
+  const intKeyNotesId = generateSessionId();
+  const intKeyFocusId = generateSessionId();
+  const nonStrFocusId = generateSessionId();
   const missingId = generateSessionId();
   const hugeDebrief = JSON.stringify({ handoff: { note: '界'.repeat(10000) } });
 
@@ -239,6 +243,21 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
       notes: [],
       agentHandle: null,
     });
+    for (const [id, name] of [
+      [intKeyScopeId, 'int-key-scope-parity'],
+      [intKeyNotesId, 'int-key-notes-parity'],
+      [intKeyFocusId, 'int-key-focus-parity'],
+      [nonStrFocusId, 'non-str-focus-parity'],
+    ] as const) {
+      await acc.upsertSingleSession({
+        ...baseSession,
+        id,
+        name,
+        status: 'active',
+        notes: [],
+        agentHandle: null,
+      });
+    }
 
     await acc.upsertSingleTask({
       id: 'T1',
@@ -306,6 +325,22 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
     );
     // `scope_json = 'null'` (Node defaults scope to `{type:"global"}`).
     db.prepare('UPDATE tasks_sessions SET scope_json = ? WHERE id = ?').run('null', nullScopeId);
+    // Canonical JS array-index object keys (`"2"`, `"7"`, `"10"`) reordered by Node JSON.stringify.
+    db.prepare('UPDATE tasks_sessions SET scope_json = ? WHERE id = ?').run(
+      '{"type":"global","10":"x","2":"y"}',
+      intKeyScopeId,
+    );
+    db.prepare('UPDATE tasks_sessions SET notes_json = ? WHERE id = ?').run(
+      '[{"b":1,"7":2}]',
+      intKeyNotesId,
+    );
+    db.prepare(
+      'INSERT INTO tasks_schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    ).run(`focus_state:${intKeyFocusId}`, '{"currentTask":"T1","10":1,"2":2}');
+    // Truthy non-string `currentTask` emits `{taskId:5,status:"missing"}` in Node.
+    db.prepare(
+      'INSERT INTO tasks_schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    ).run(`focus_state:${nonStrFocusId}`, '{"currentTask":5}');
     db.close();
   });
 
@@ -484,6 +519,48 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
         expectedExit: 0,
       },
       {
+        label: 'integer-like object keys in scope_json match JS property order via fallback',
+        args: ['session', 'status'],
+        env: { CLEO_SESSION_ID: intKeyScopeId },
+        expectedExit: 0,
+      },
+      {
+        label: 'integer-like object keys in notes_json match JS property order via fallback',
+        args: ['session', 'status'],
+        env: { CLEO_SESSION_ID: intKeyNotesId },
+        expectedExit: 0,
+      },
+      {
+        label: 'integer-like object keys in focus_state match JS property order via fallback',
+        args: ['session', 'status'],
+        env: { CLEO_SESSION_ID: intKeyFocusId },
+        expectedExit: 0,
+      },
+      {
+        label: 'truthy non-string focus_state.currentTask matches Node staleFocus via fallback',
+        args: ['session', 'status'],
+        env: { CLEO_SESSION_ID: nonStrFocusId },
+        expectedExit: 0,
+      },
+      {
+        label: 'empty --field "" falls back to Node compact envelope',
+        args: ['session', 'status', '--field', ''],
+        env: { CLEO_SESSION_ID: activeId },
+        expectedExit: 0,
+      },
+      {
+        label: 'empty --field= falls back to Node compact envelope',
+        args: ['session', 'status', '--field='],
+        env: { CLEO_SESSION_ID: activeId },
+        expectedExit: 0,
+      },
+      {
+        label: 'show --field "" falls back to Node compact envelope (T15412 parity fix)',
+        args: ['show', 'T1', '--field', ''],
+        env: { CLEO_SESSION_ID: activeId },
+        expectedExit: 0,
+      },
+      {
         label: 'ambiguous / unprovable CLEO_AGENT_ID without provider falls back identically',
         args: ['session', 'status'],
         env: { CLEO_AGENT_ID: 'agent-active' },
@@ -554,13 +631,34 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
     expect(legacyAfter).toBeDefined();
     expect(JSON.parse(legacyAfter!.value).currentTask).toBeNull();
 
-    // 2b. Edge-case JSON rows (unpaired surrogate, float 0.000001, null scope) all trigger Node fallback.
-    for (const sid of [surrogateId, floatStatsId, nullScopeId]) {
+    // 2b. Edge-case JSON rows (unpaired surrogate, float 0.000001, null scope,
+    //     integer-like object keys, non-string currentTask) all trigger Node fallback.
+    for (const sid of [
+      surrogateId,
+      floatStatsId,
+      nullScopeId,
+      intKeyScopeId,
+      intKeyNotesId,
+      intKeyFocusId,
+      nonStrFocusId,
+    ]) {
       const spy = runNative(['session', 'status'], {
         CLEO_SESSION_ID: sid,
         PATH: `${fakeNodeDir}:/bin:/usr/bin`,
       });
       expect(spy.exit, `expected fallback for ${sid}`).toBe(97);
+    }
+    for (const emptyFieldArgs of [
+      ['session', 'status', '--field', ''],
+      ['session', 'status', '--field='],
+      ['show', 'T1', '--field', ''],
+      ['show', 'T1', '--field='],
+    ]) {
+      const spy = runNative(emptyFieldArgs, {
+        CLEO_SESSION_ID: activeId,
+        PATH: `${fakeNodeDir}:/bin:/usr/bin`,
+      });
+      expect(spy.exit, `expected fallback for ${emptyFieldArgs.join(' ')}`).toBe(97);
     }
 
     // 3. Stale claim-lease heartbeat renews T3's lease via Node fallback for heartbeatId.

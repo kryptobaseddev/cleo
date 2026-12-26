@@ -1623,6 +1623,10 @@ fn session_status_falls_back_on_bare_schema_meta_drain_surrogates_and_unsafe_js_
     let big_int_stats_id = "ses_20261225060007_111111";
     let null_scope_id = "ses_20261225060008_222222";
     let bad_override_id = "ses_20261225060009_333333";
+    let int_key_scope_id = "ses_20261225060010_444444";
+    let int_key_notes_id = "ses_20261225060011_555555";
+    let int_key_focus_id = "ses_20261225060012_666666";
+    let non_str_focus_id = "ses_20261225060013_777777";
 
     {
         let conn = seed_real_drizzle_project_db(&db_path)?;
@@ -1668,12 +1672,40 @@ fn session_status_falls_back_on_bare_schema_meta_drain_surrogates_and_unsafe_js_
         )?;
         insert_sess(null_scope_id, "null", "[]", None)?;
         insert_sess(bad_override_id, r#"{"type":"global"}"#, "[]", None)?;
+        insert_sess(
+            int_key_scope_id,
+            r#"{"type":"global","10":"x","2":"y"}"#,
+            "[]",
+            None,
+        )?;
+        insert_sess(
+            int_key_notes_id,
+            r#"{"type":"global"}"#,
+            r#"[{"b":1,"7":2}]"#,
+            None,
+        )?;
+        insert_sess(int_key_focus_id, r#"{"type":"global"}"#, "[]", None)?;
+        insert_sess(non_str_focus_id, r#"{"type":"global"}"#, "[]", None)?;
 
         conn.execute(
             "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, ?2)",
             rusqlite::params![
                 format!("focus_state:{surr_focus_id}"),
                 r#"{"currentTask":null,"sessionNotes":["\ud83d"]}"#
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                format!("focus_state:{int_key_focus_id}"),
+                r#"{"currentTask":"T1","10":1,"2":2}"#
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                format!("focus_state:{non_str_focus_id}"),
+                r#"{"currentTask":5}"#
             ],
         )?;
     }
@@ -1736,6 +1768,54 @@ fn session_status_falls_back_on_bare_schema_meta_drain_surrogates_and_unsafe_js_
         assert!(matches!(
             run_for(&store, bad_override_id),
             Err(StoreError::Unsupported("json-parse-fallback"))
+        ));
+        assert!(matches!(
+            run_for(&store, int_key_scope_id),
+            Err(StoreError::Unsupported("js-array-index-object-key"))
+        ));
+        assert!(matches!(
+            run_for(&store, int_key_notes_id),
+            Err(StoreError::Unsupported("js-array-index-object-key"))
+        ));
+        assert!(matches!(
+            run_for(&store, int_key_focus_id),
+            Err(StoreError::Unsupported("js-array-index-object-key"))
+        ));
+        assert!(matches!(
+            run_for(&store, non_str_focus_id),
+            Err(StoreError::Unsupported("non-string-focus-current-task"))
+        ));
+        assert!(matches!(
+            execute_session_status_with_hooks(
+                &store,
+                &SessionStatusRequest {
+                    explicit_session_id: None,
+                    full: false,
+                    field_pointer: Some(""),
+                    project_root_display: Some("~/fixture"),
+                    project_root: dir.path(),
+                    caller_worktree_root: None,
+                },
+                now,
+                &|k| (k == "CLEO_SESSION_ID").then(|| clean_id.to_owned()),
+                &|| AncestorKind::None,
+            ),
+            Err(StoreError::Unsupported("non-pointer-field"))
+        ));
+        assert!(matches!(
+            execute_show_with_env(
+                &store,
+                &ShowRequest {
+                    raw_task_id: "T1",
+                    full: false,
+                    field_pointer: Some(""),
+                    project_root_display: Some("~/fixture"),
+                    cleo_dir: &cleo_dir,
+                    caller_worktree_root: None,
+                },
+                |_| None,
+            ),
+            Err(StoreError::Unsupported("legacy-field-name"))
         ));
     }
 

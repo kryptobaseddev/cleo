@@ -113,7 +113,7 @@ fn parse_native_show_args(args: &[String]) -> Option<NativeShowArgs<'_>> {
             "--json" => {}
             "--field" => {
                 let val = args.get(idx + 1)?.as_str();
-                if field_pointer.is_some() || !is_json_pointer(val) {
+                if field_pointer.is_some() || val.is_empty() || !is_json_pointer(val) {
                     return None;
                 }
                 field_pointer = Some(val);
@@ -121,7 +121,7 @@ fn parse_native_show_args(args: &[String]) -> Option<NativeShowArgs<'_>> {
             }
             _ if arg.starts_with("--field=") => {
                 let val = arg.strip_prefix("--field=")?;
-                if field_pointer.is_some() || !is_json_pointer(val) {
+                if field_pointer.is_some() || val.is_empty() || !is_json_pointer(val) {
                     return None;
                 }
                 field_pointer = Some(val);
@@ -187,7 +187,7 @@ fn parse_native_session_status_args(args: &[String]) -> Option<NativeSessionStat
             }
             "--field" => {
                 let val = args.get(idx + 1)?.as_str();
-                if field_pointer.is_some() || !is_json_pointer(val) {
+                if field_pointer.is_some() || val.is_empty() || !is_json_pointer(val) {
                     return None;
                 }
                 field_pointer = Some(val);
@@ -195,7 +195,7 @@ fn parse_native_session_status_args(args: &[String]) -> Option<NativeSessionStat
             }
             _ if arg.starts_with("--field=") => {
                 let val = arg.strip_prefix("--field=")?;
-                if field_pointer.is_some() || !is_json_pointer(val) {
+                if field_pointer.is_some() || val.is_empty() || !is_json_pointer(val) {
                     return None;
                 }
                 field_pointer = Some(val);
@@ -1418,6 +1418,22 @@ mod tests {
         );
         assert_eq!(
             parse_native_session_status_args(&s(&["session", "status", "--field", "session"])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--field", ""])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--field="])),
+            None
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T1", "--field", ""])),
+            None
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T1", "--field="])),
             None
         );
         assert_eq!(

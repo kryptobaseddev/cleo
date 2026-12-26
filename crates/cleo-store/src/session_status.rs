@@ -211,7 +211,7 @@ where
     FAncestor: Fn() -> AncestorKind,
 {
     if let Some(ptr) = req.field_pointer
-        && !is_json_pointer(ptr)
+        && (ptr.is_empty() || !is_json_pointer(ptr))
     {
         return Err(StoreError::Unsupported("non-pointer-field"));
     }
@@ -529,10 +529,22 @@ fn opt_str_or_null(value: Option<&str>) -> OrderedJson {
     }
 }
 
-/// Reject any JSON number whose `serde_json` stringification can diverge from
-/// JavaScript `JSON.stringify` (floats like `0.000001` / `1.0`, exponents,
-/// `-0`, or integers outside `±Number.MAX_SAFE_INTEGER`).
-fn ensure_js_safe_numbers(val: &OrderedJson) -> Result<(), StoreError> {
+/// Whether `key` is a canonical ECMAScript array-index property name (`"0"` ..
+/// `"4294967294"`). JavaScript's `OrdinaryOwnPropertyKeys` emits array-index
+/// keys in ascending numeric order before insertion-ordered string keys, so any
+/// DB JSON object carrying one must fall back to Node for byte-identical output.
+fn is_js_array_index_key(key: &str) -> bool {
+    if key.is_empty() || (key.len() > 1 && key.starts_with('0')) {
+        return false;
+    }
+    key.parse::<u32>().is_ok_and(|n| n < u32::MAX)
+}
+
+/// Reject any JSON value whose `serde_json` stringification can diverge from
+/// JavaScript `JSON.stringify`:
+/// - floats (`0.000001`, `1.0`), exponents, `-0`, or integers outside `±Number.MAX_SAFE_INTEGER`
+/// - objects with canonical array-index keys (`"0"`, `"2"`, `"10"`, …) that JS reorders numerically
+fn ensure_js_safe_json(val: &OrderedJson) -> Result<(), StoreError> {
     match val {
         OrderedJson::Null | OrderedJson::Bool(_) | OrderedJson::String(_) => Ok(()),
         OrderedJson::Number(num) => {
@@ -550,25 +562,29 @@ fn ensure_js_safe_numbers(val: &OrderedJson) -> Result<(), StoreError> {
         }
         OrderedJson::Array(items) => {
             for item in items {
-                ensure_js_safe_numbers(item)?;
+                ensure_js_safe_json(item)?;
             }
             Ok(())
         }
         OrderedJson::Object(entries) => {
-            for (_, v) in entries {
-                ensure_js_safe_numbers(v)?;
+            for (k, v) in entries {
+                if is_js_array_index_key(k) {
+                    return Err(StoreError::Unsupported("js-array-index-object-key"));
+                }
+                ensure_js_safe_json(v)?;
             }
             Ok(())
         }
     }
 }
 
-/// Strictly parse non-empty JSON and verify every number formats identically to JS.
-/// Any parse failure (e.g. unpaired UTF-16 surrogates) returns `Unsupported`.
+/// Strictly parse non-empty JSON and verify every number and object key formats
+/// identically to JS. Any parse failure (e.g. unpaired UTF-16 surrogates)
+/// returns `Unsupported`.
 fn parse_strict_js_safe_json(raw: &str) -> Result<OrderedJson, StoreError> {
     let parsed =
         OrderedJson::parse(raw).map_err(|_| StoreError::Unsupported("json-parse-fallback"))?;
-    ensure_js_safe_numbers(&parsed)?;
+    ensure_js_safe_json(&parsed)?;
     Ok(parsed)
 }
 
@@ -757,6 +773,22 @@ fn stale_focus_pointer(task_id: &str, live_status: Option<&str>) -> Option<(Stri
 /// [`read_live_focus_readonly`].
 type LiveFocusRead = (Option<OrderedJson>, Option<(String, String)>);
 
+/// Extract `currentTask` from a `focus_state` object, falling back to Node
+/// whenever `currentTask` is a non-null, non-string value (e.g. `5`, `true`,
+/// `{}`), since Node checks JS truthiness and emits `staleFocus` with the raw value.
+fn extract_focus_pointer(entries: &[(String, OrderedJson)]) -> Result<Option<String>, StoreError> {
+    match entries
+        .iter()
+        .find(|(k, _)| k == "currentTask")
+        .map(|(_, v)| v)
+    {
+        None | Some(OrderedJson::Null) => Ok(None),
+        Some(OrderedJson::String(s)) if s.is_empty() => Ok(None),
+        Some(OrderedJson::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(StoreError::Unsupported("non-string-focus-current-task")),
+    }
+}
+
 /// Mirror `readLiveFocus` strictly read-only against `main.tasks_schema_meta`.
 ///
 /// Falls back to Node whenever bare `main.schema_meta` has undrained rows
@@ -774,16 +806,15 @@ fn read_live_focus_readonly(
     let key = format!("{LEGACY_FOCUS_STATE_KEY}:{session_id}");
     let own = read_meta_json(conn, &key)?;
     let Some(state) = own else {
-        if adopt_legacy
-            && let Some(legacy) = read_meta_json(conn, LEGACY_FOCUS_STATE_KEY)?
-            && let Some(pointer) = legacy
-                .get("currentTask")
-                .and_then(OrderedJson::as_str)
-                .filter(|s| !s.is_empty())
-        {
-            let status = load_task_status(conn, pointer)?;
-            if stale_focus_pointer(pointer, status.as_deref()).is_none() {
-                return Err(StoreError::Unsupported("legacy-focus-adopt-write"));
+        if adopt_legacy && let Some(legacy) = read_meta_json(conn, LEGACY_FOCUS_STATE_KEY)? {
+            let OrderedJson::Object(legacy_entries) = legacy else {
+                return Err(StoreError::Unsupported("non-object-focus-state"));
+            };
+            if let Some(pointer) = extract_focus_pointer(&legacy_entries)? {
+                let status = load_task_status(conn, &pointer)?;
+                if stale_focus_pointer(&pointer, status.as_deref()).is_none() {
+                    return Err(StoreError::Unsupported("legacy-focus-adopt-write"));
+                }
             }
         }
         return Ok((None, None));
@@ -793,12 +824,7 @@ fn read_live_focus_readonly(
         return Err(StoreError::Unsupported("non-object-focus-state"));
     };
 
-    let pointer = entries
-        .iter()
-        .find(|(k, _)| k == "currentTask")
-        .and_then(|(_, v)| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let pointer = extract_focus_pointer(&entries)?;
 
     let (current_task_val, stale_focus) = match pointer {
         None => (OrderedJson::Null, None),
