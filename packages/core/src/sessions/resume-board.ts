@@ -2649,13 +2649,15 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * They displace notes, tasks and PR heads, which stay counted, but never the action,
  * a hold or a blocker. Their count and the command that lists them always stay.
  * Holders of unknown liveness may still be working, so they go in only while the
- * action, holds, blockers, directives and status stay exactly as they are. A view
- * that STOPs already fill leaves them to the board (`more.board`) and the briefing.
+ * action, holds, blockers, directives and status stay exactly as they are and the
+ * owner wait, added later, keeps its room. A view that STOPs already fill leaves
+ * them to the board (`more.board`) and the briefing.
  */
 async function fitHeldWork(
   projectRoot: string,
   uncut: LeadViewSource,
   liveLead: string | undefined,
+  ownerWait: ResumeLeadCheckpointAge['ownerWait'],
   fitLeadView: (source: LeadViewSource) => ResumeLeadView,
 ) {
   const { readHeldWork, previewHeldWork, leadDecidesLine } = await import('./orphan-recovery.js');
@@ -2682,11 +2684,33 @@ async function fitHeldWork(
     }
   }
   if (!unknownHolders) return best;
-  const firm = ({ savedNextAction, status, holds, blockers, directives }: ResumeLeadView) =>
-    JSON.stringify([savedNextAction, status, holds, blockers, directives.length]);
+  const firm = (view: ResumeLeadView) =>
+    JSON.stringify([
+      view.savedNextAction,
+      view.status,
+      view.holds,
+      view.blockers,
+      view.directives.length,
+      view.cursor === null,
+    ]);
+  // Whether the view still takes the owner wait without giving anything up.
+  const waitFits = ({ source, floor }: ReturnType<typeof fit>) => {
+    const next = fitLeadView({ ...source, checkpoint: { ...source.checkpoint, ownerWait } });
+    return (
+      firm(next) === firm(floor) &&
+      next.budget.limitBytes <= floor.budget.limitBytes &&
+      next.budget.bytes + 48 <= 8192
+    );
+  };
+  const waitFitted = waitFits(best);
   for (const rows of [3, 1, 0]) {
     const page = fit({ ...best.source, ...previewHeldWork({ unknownHolders }, rows) });
-    if (firm(page.floor) === firm(best.floor) && page.floor.budget.bytes + 48 <= 8192) return page;
+    if (
+      firm(page.floor) === firm(best.floor) &&
+      page.floor.budget.bytes + 48 <= 8192 &&
+      (!waitFitted || waitFits(page))
+    )
+      return page;
   }
   return best;
 }
@@ -3029,6 +3053,7 @@ async function leadResumeView(
     projectRoot,
     uncut,
     incumbent.state === 'live' && notice && head ? `${head.agent}@${head.host}` : undefined,
+    read.wait,
     fitLeadView,
   );
   // The no-wait view decides which holds, directives, and tasks are shown.
