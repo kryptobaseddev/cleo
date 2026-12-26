@@ -31,6 +31,7 @@ import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -83,6 +84,38 @@ export interface WarmRunPaths {
   readonly state: string;
   /** The daemon's stdout/stderr log. */
   readonly log: string;
+  /** Per-socket signing broker Unix socket path (T15753). */
+  readonly brokerSocket: string;
+}
+
+/** Pre-T15741 legacy warm daemon files directly under `<cleoHome>/run/` (T15753). */
+export interface LegacyWarmRunPaths {
+  /** Legacy `<cleoHome>/run/warm.sock` socket path. */
+  readonly socket: string;
+  /** Legacy `<cleoHome>/run/warm.token` token path. */
+  readonly token: string;
+  /** Legacy `<cleoHome>/run/warm.lock` lock path. */
+  readonly lock: string;
+  /** Legacy `<cleoHome>/run/warm.json` state path. */
+  readonly state: string;
+}
+
+/** Live pre-upgrade daemon still listening on `<cleoHome>/run/warm.sock` (T15753). */
+export interface LegacyWarmDaemonStatus {
+  /** Legacy daemon pid (from `run/warm.json`), or null. */
+  readonly pid: number | null;
+  /** Legacy daemon version, or null. */
+  readonly version: string | null;
+  /** When the legacy daemon started (ISO), or null. */
+  readonly startedAt: string | null;
+  /** Requests served by the legacy daemon, or null. */
+  readonly served: number | null;
+  /** Live resident set (else last recorded), MB, or null. */
+  readonly rssMb: number | null;
+  /** When the last request finished (ISO), or null. */
+  readonly lastRequestAt: string | null;
+  /** Legacy socket path (`<cleoHome>/run/warm.sock`). */
+  readonly socket: string;
 }
 
 /** What the daemon records about itself in {@link WarmRunPaths.state}. */
@@ -123,6 +156,8 @@ export interface WarmDaemonStatus {
   readonly socket: string;
   /** Log path. */
   readonly log: string;
+  /** Live pre-upgrade daemon still listening on `<cleoHome>/run/warm.sock`, or null (T15753). */
+  readonly legacyDaemon: LegacyWarmDaemonStatus | null;
 }
 
 /** Result of {@link spawnWarmDaemon}. */
@@ -144,13 +179,59 @@ export interface WarmStopResult {
   readonly reason: 'terminated' | 'killed' | 'not running';
 }
 
+/** Maximum UTF-8 byte length for a warm signing-broker Unix socket path (T15753). */
+const BROKER_SOCKET_MAX_BYTES = process.platform === 'darwin' ? 96 : 100;
+
+/**
+ * Derive the signing broker Unix socket path for a warm daemon, keyed by
+ * {@link getWarmSocketKey} of its warm socket so multiple warm daemons sharing
+ * one `CLEO_HOME` (e.g. different `XDG_RUNTIME_DIR` values) never unlink or
+ * delete each other's broker socket or private directory (T15753).
+ *
+ * Uses `<runDir>/signing-broker-<key>/broker.sock` when it fits within POSIX
+ * `sun_path` limits (or on Windows), and otherwise places the private broker
+ * directory beside the already hash-shortened warm socket at
+ * `<dirname(socket)>/sb-<key>/s.sock` (strictly under 80 bytes).
+ *
+ * @param runDir - The CLEO home's `run` directory.
+ * @param socketPath - Resolved warm socket path.
+ * @returns Absolute signing broker socket path in its own keyed directory.
+ */
+export function warmBrokerSocketPath(runDir: string, socketPath: string): string {
+  const key = getWarmSocketKey(socketPath);
+  const inRunDir = join(runDir, `signing-broker-${key}`, 'broker.sock');
+  if (
+    process.platform === 'win32' ||
+    Buffer.byteLength(inRunDir, 'utf8') <= BROKER_SOCKET_MAX_BYTES
+  ) {
+    return inRunDir;
+  }
+  return join(dirname(socketPath), `sb-${key}`, 's.sock');
+}
+
+/**
+ * Pre-T15741 legacy warm daemon paths directly under `<cleoHome>/run/` (T15753).
+ *
+ * @param runDir - The CLEO home's `run` directory.
+ * @returns Legacy socket, token, lock, and state file paths.
+ */
+export function legacyWarmRunPaths(runDir: string): LegacyWarmRunPaths {
+  return {
+    socket: join(runDir, WARM_SOCKET_NAME),
+    token: join(runDir, WARM_TOKEN_NAME),
+    lock: join(runDir, WARM_LOCK_NAME),
+    state: join(runDir, WARM_STATE_NAME),
+  };
+}
+
 /**
  * The warm daemon's files under a CLEO home.
  *
- * Token, lock, and state files are keyed by {@link getWarmSocketKey} of the
- * resolved socket path so daemons on different sockets (e.g. differing
- * `XDG_RUNTIME_DIR` or a legacy `run/warm.sock` daemon idling out after
- * upgrade) never clobber or unlink each other's files (T15741).
+ * Token, lock, state, and signing-broker paths are keyed by
+ * {@link getWarmSocketKey} of the resolved socket path so daemons on different
+ * sockets (e.g. differing `XDG_RUNTIME_DIR` or a legacy `run/warm.sock` daemon
+ * idling out after upgrade) never clobber or unlink each other's files
+ * (T15741, T15753).
  *
  * @param cleoHome - CLEO home. @defaultValue getCleoHome()
  * @param env - Environment used to resolve `XDG_RUNTIME_DIR`. @defaultValue process.env
@@ -170,6 +251,7 @@ export function warmRunPaths(
     lock: join(runDir, `warm-${key}.lock`),
     state: join(runDir, `warm-${key}.json`),
     log: join(runDir, WARM_LOG_NAME),
+    brokerSocket: warmBrokerSocketPath(runDir, socket),
   };
 }
 
@@ -329,9 +411,96 @@ export function resolveWarmDaemonEntry(): string {
   throw new Error('bin/warm-daemon.js not found above the CLI');
 }
 
+/** Socket error codes that prove no legacy daemon listens on the path. */
+const LEGACY_DEAD_SOCKET_CODES = new Set([
+  'ENOENT',
+  'ECONNREFUSED',
+  'ENOTSOCK',
+  'EINVAL',
+  'ENAMETOOLONG',
+]);
+
+/** Inspect the legacy `<runDir>/warm.sock` socket state without modifying it. */
+async function probeLegacySocket(
+  socketPath: string,
+): Promise<'absent' | 'dead' | 'live' | 'unsafe'> {
+  const stats = lstatSync(socketPath, { throwIfNoEntry: false });
+  if (!stats) return 'absent';
+  if (stats.isSymbolicLink() || !stats.isSocket()) return 'unsafe';
+  try {
+    return (await socketIsLive(socketPath)) ? 'live' : 'dead';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code && LEGACY_DEAD_SOCKET_CODES.has(code) ? 'dead' : 'unsafe';
+  }
+}
+
 /**
- * Report the warm daemon: running or starting, and its pid, version, served
- * count and resident set.
+ * Remove pre-T15741 legacy `run/warm.{sock,token,json,lock}` files once no
+ * legacy daemon is live and no active legacy start lock is held (T15753).
+ *
+ * Never removes active per-socket files, symlinks, or non-socket files at the
+ * legacy socket path, and never throws on filesystem errors.
+ *
+ * @param paths - Active warm daemon paths whose `runDir` to inspect.
+ * @returns `true` if at least one dead legacy file was removed.
+ */
+export async function cleanupLegacyWarmFiles(
+  paths: Pick<WarmRunPaths, 'runDir' | 'socket' | 'token' | 'lock' | 'state'>,
+): Promise<boolean> {
+  const legacy = legacyWarmRunPaths(paths.runDir);
+  if (legacy.socket === paths.socket) return false;
+  const present = [legacy.socket, legacy.token, legacy.lock, legacy.state].some((p) =>
+    Boolean(lstatSync(p, { throwIfNoEntry: false })),
+  );
+  if (!present) return false;
+
+  const sockState = await probeLegacySocket(legacy.socket);
+  if (sockState === 'live' || sockState === 'unsafe') return false;
+  if (
+    legacy.lock !== paths.lock &&
+    existsSync(legacy.lock) &&
+    !startLockIsStale(legacy.lock, Date.now())
+  ) {
+    return false;
+  }
+
+  let removed = false;
+  for (const [legacyPath, activePath] of [
+    [legacy.token, paths.token],
+    [legacy.state, paths.state],
+    [legacy.lock, paths.lock],
+  ] as const) {
+    if (legacyPath === activePath) continue;
+    try {
+      const st = lstatSync(legacyPath, { throwIfNoEntry: false });
+      if (st && !st.isSymbolicLink() && st.isFile()) {
+        rmSync(legacyPath, { force: true });
+        removed = true;
+      }
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+  if (sockState === 'dead') {
+    try {
+      const st = lstatSync(legacy.socket, { throwIfNoEntry: false });
+      if (st && !st.isSymbolicLink() && st.isSocket()) {
+        rmSync(legacy.socket, { force: true });
+        removed = true;
+      }
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+  return removed;
+}
+
+/**
+ * Report the warm daemon: running or starting, its pid, version, served count
+ * and resident set, and any pre-upgrade legacy `run/warm.sock` daemon still
+ * live (cleaning dead legacy `run/warm.*` files once no legacy daemon runs)
+ * (T15091, T15753).
  *
  * @param paths - The daemon's files. @defaultValue warmRunPaths()
  */
@@ -339,6 +508,25 @@ export async function warmDaemonStatus(paths = warmRunPaths()): Promise<WarmDaem
   const running = await socketIsLive(paths.socket).catch(() => false);
   const state = running ? readWarmState(paths.state) : null;
   const starting = !running && existsSync(paths.lock) && !startLockIsStale(paths.lock, Date.now());
+  let legacyDaemon: LegacyWarmDaemonStatus | null = null;
+  const legacy = legacyWarmRunPaths(paths.runDir);
+  if (legacy.socket !== paths.socket) {
+    const legacyState = await probeLegacySocket(legacy.socket);
+    if (legacyState === 'live') {
+      const info = readWarmState(legacy.state);
+      legacyDaemon = {
+        pid: info?.pid ?? null,
+        version: info?.version ?? null,
+        startedAt: info?.startedAt ?? null,
+        served: info?.served ?? null,
+        rssMb: info ? (liveRssMb(info.pid) ?? info.rssMb) : null,
+        lastRequestAt: info?.lastRequestAt ?? null,
+        socket: legacy.socket,
+      };
+    } else if (legacyState === 'absent' || legacyState === 'dead') {
+      await cleanupLegacyWarmFiles(paths).catch(() => false);
+    }
+  }
   return {
     running,
     starting,
@@ -350,6 +538,7 @@ export async function warmDaemonStatus(paths = warmRunPaths()): Promise<WarmDaem
     lastRequestAt: state?.lastRequestAt ?? null,
     socket: paths.socket,
     log: paths.log,
+    legacyDaemon,
   };
 }
 
@@ -443,10 +632,33 @@ async function waitUntilLive(
   throw new Error(`the warm daemon (pid ${pid}) did not start; see ${paths.log}`);
 }
 
+/** Stop one warm daemon bound to `socketPath`, if it answers and its pid is live. */
+async function stopDaemonAt(
+  socketPath: string,
+  statePath: string,
+  waitMs: number,
+): Promise<WarmStopResult> {
+  const pid = readWarmState(statePath)?.pid ?? null;
+  if (pid === null || !(await socketIsLive(socketPath).catch(() => false)) || !pidAlive(pid)) {
+    return { stopped: false, pid: null, reason: 'not running' };
+  }
+  process.kill(pid, 'SIGTERM');
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline && pidAlive(pid)) await new Promise((r) => setTimeout(r, 100));
+  if (!pidAlive(pid)) return { stopped: true, pid, reason: 'terminated' };
+  process.kill(pid, 'SIGKILL');
+  const killDeadline = Date.now() + 500;
+  while (Date.now() < killDeadline && pidAlive(pid)) await new Promise((r) => setTimeout(r, 50));
+  // Leave stale files for the next guarded bind. A successor may already own the socket.
+  return { stopped: true, pid, reason: 'killed' };
+}
+
 /**
- * Stop the warm daemon: SIGTERM, then SIGKILL when it is still alive after
- * `waitMs`. Only a daemon that answers on the socket is signalled, so a
- * recycled pid in a leftover state file is never touched.
+ * Stop the warm daemon (and any live pre-upgrade legacy `run/warm.sock` daemon):
+ * SIGTERM, then SIGKILL when it is still alive after `waitMs`. Only a daemon
+ * that answers on the socket is signalled, so a recycled pid in a leftover
+ * state file is never touched. Once no legacy daemon is live, cleans up dead
+ * legacy `run/warm.{sock,token,json,lock}` files (T15091, T15753).
  *
  * @param paths - The daemon's files. @defaultValue warmRunPaths()
  * @param waitMs - Wait for a clean exit. @defaultValue 8000
@@ -455,15 +667,12 @@ export async function stopWarmDaemon(
   paths = warmRunPaths(),
   waitMs = 8000,
 ): Promise<WarmStopResult> {
-  const pid = readWarmState(paths.state)?.pid ?? null;
-  if (pid === null || !(await socketIsLive(paths.socket).catch(() => false)) || !pidAlive(pid)) {
-    return { stopped: false, pid: null, reason: 'not running' };
+  const current = await stopDaemonAt(paths.socket, paths.state, waitMs);
+  const legacy = legacyWarmRunPaths(paths.runDir);
+  let legacyResult: WarmStopResult = { stopped: false, pid: null, reason: 'not running' };
+  if (legacy.socket !== paths.socket) {
+    legacyResult = await stopDaemonAt(legacy.socket, legacy.state, waitMs);
+    await cleanupLegacyWarmFiles(paths).catch(() => false);
   }
-  process.kill(pid, 'SIGTERM');
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline && pidAlive(pid)) await new Promise((r) => setTimeout(r, 100));
-  if (!pidAlive(pid)) return { stopped: true, pid, reason: 'terminated' };
-  process.kill(pid, 'SIGKILL');
-  // Leave stale files for the next guarded bind. A successor may already own the socket.
-  return { stopped: true, pid, reason: 'killed' };
+  return current.stopped ? current : legacyResult.stopped ? legacyResult : current;
 }
