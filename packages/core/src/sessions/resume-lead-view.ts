@@ -11,6 +11,7 @@ import type {
   ResumeLeadOmission,
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
+import { isSessionHold } from './handoff.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -247,7 +248,7 @@ function build(
     const saved = Date.parse(source.checkpoint.savedAt);
     holds = holds.filter(({ taskId, noteNumber, at, text }) => {
       if (!taskId || !noteNumber || !at || !(Date.parse(at) < saved)) return true;
-      const line = text.split(/[\r\n\u2028\u2029]/).find((row) => /\b(?:STOP|HOLD)\b/i.test(row));
+      const line = text.split(/[\r\n\u2028\u2029]/).find(isSessionHold);
       omitted.push({
         ...noteOmission('holds', taskId, [noteNumber]),
         warning: firstLine(line ?? text, 120),
@@ -536,13 +537,15 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     // A preview is never a cleared hold. Its pinned read keeps the action partial.
     const paged = { ...priority, compactOmissions: true, pageHistory: true };
     const history = { ...paged, holds: source.holds.filter((hold) => !hold.rule) };
-    if (fits(history, limit)) return withJobs(history, limit);
-    if (fits(paged, limit)) return withJobs(paged, limit);
-    for (const blocker of source.blockers) {
-      if (size(blocker) > limit) continue;
-      const blockers = [...kept.blockers, blocker];
-      const page = options.find((option) => fits({ ...option, blockers }, limit));
-      if (page) kept = { ...page, blockers };
+    if (fits(history, limit)) kept = history;
+    else if (fits(paged, limit)) kept = paged;
+    else {
+      for (const blocker of source.blockers) {
+        if (size(blocker) > limit) continue;
+        const blockers = [...kept.blockers, blocker];
+        const page = options.find((option) => fits({ ...option, blockers }, limit));
+        if (page) kept = { ...page, blockers };
+      }
     }
   }
   addHolds(true);
