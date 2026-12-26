@@ -1610,9 +1610,21 @@ export function dirtyTreeBlocker(root: string, landed = false): DonePlanBlocker 
   );
 }
 
+/**
+ * Read HEAD commit SHA and abbreviated branch name in one `git rev-parse`
+ * spawn (T15802), shared through `execQuerySync` across change-set and plan checks.
+ */
+function readHeadState(root: string): { sha: string; branch: string } | null {
+  const out = git(root, ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD']);
+  if (!out) return null;
+  const [sha = '', branch = ''] = out.split('\n');
+  return sha && branch ? { sha, branch } : null;
+}
+
 function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
   const root = cs.executionRoot;
-  const current = git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const headState = readHeadState(root);
+  const current = headState?.branch ?? git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
   let headRef: string | null = null;
   if (current && current !== 'HEAD' && citesTask(current, taskId)) headRef = 'HEAD';
   else if (git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/task/${taskId}`]) !== null)
@@ -1627,7 +1639,10 @@ function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
     return false;
   }
   const baseRef = resolvedBase.ref;
-  const commitSha = git(root, ['rev-parse', headRef]);
+  const commitSha =
+    headRef === 'HEAD'
+      ? (headState?.sha ?? git(root, ['rev-parse', 'HEAD']))
+      : git(root, ['rev-parse', headRef]);
   const mergeBase = git(root, ['merge-base', baseRef, headRef]);
   if (!commitSha || !mergeBase || commitSha === mergeBase) return false;
 
@@ -1653,7 +1668,7 @@ function deriveBranchChangeSet(cs: TaskChangeSet, taskId: string): boolean {
   cs.deletedFiles = deleted;
   // T14059: a root checked out at the commit by another ref (detached at the
   // task branch's tip) is the tree the tools measure, so it must be clean too.
-  if (headRef === 'HEAD' || git(root, ['rev-parse', 'HEAD']) === commitSha) {
+  if (headRef === 'HEAD' || headState?.sha === commitSha) {
     const dirty = dirtyTreeBlocker(root);
     if (dirty) cs.blockers.push(dirty);
   }
@@ -1703,7 +1718,7 @@ export async function taskOwnWorkPaths(
   deps: Pick<ChangeSetDeps, 'listMergedPrHeads'> = {},
 ): Promise<TaskOwnWork> {
   const { root, source } = resolveChangeSetRoot(storeRoot, taskId, cwd);
-  const head = git(root, ['rev-parse', 'HEAD']);
+  const head = readHeadState(root)?.sha ?? null;
   if (head === null) return { ok: true, paths: [] };
   // T14006: one search per task per checkout state, reused for a minute in
   // this process (verify asks twice; release plan asks for every task).
@@ -1845,13 +1860,13 @@ function deriveCommitChangeSet(
     cs.blockers.push(blocker('no-change-set', message, `cleo done ${taskId}`, why));
     return false;
   };
-  const sha = git(root, ['rev-parse', '--verify', '--quiet', `${commit}^{commit}`]);
+  const revParents = git(root, ['rev-list', '--parents', '-n', '1', `${commit}^{commit}`]);
+  const [sha = '', parent = ''] = revParents ? revParents.split(' ') : [];
   if (!sha)
     return refuse(
       `--commit ${commit} is not a commit in ${root}.`,
       'Name a commit that exists here (git fetch first).',
     );
-  const parent = git(root, ['rev-parse', '--verify', '--quiet', `${sha}^1`]);
   if (!parent)
     return refuse(
       `--commit ${sha.slice(0, 12)} has no parent, so it has no diff to record.`,
@@ -1946,9 +1961,11 @@ function checkLocalRevertOnBase(
   if (log === null) return { ok: false };
   if (log === '') return { ok: true, revertedBy: null };
 
-  const landingSubject = git(root, ['log', '-1', '--format=%s', landingSha]) ?? '';
+  const landingMeta = git(root, ['log', '-1', '--format=%P%x00%s', landingSha]) ?? '';
+  const [landingParentsRaw = '', landingSubject = ''] = landingMeta.split('\x00');
+  const landingParents = landingParentsRaw.trim() ? landingParentsRaw.trim().split(' ') : [];
   const mergedSideCommits =
-    git(root, ['rev-parse', '--verify', '--quiet', `${landingSha}^2`]) !== null
+    landingParents.length >= 2
       ? (git(root, ['rev-list', '--no-merges', `${landingSha}^1..${landingSha}^2`]) ?? '')
           .split('\n')
           .filter(Boolean)
@@ -2035,9 +2052,10 @@ function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boo
     deleted: readonly string[],
   ): boolean => {
     if (files.length + deleted.length === 0) return false;
-    if (git(root, ['rev-parse', '--verify', '--quiet', `${mergeSha}^2`]) === null) return false;
-    // Reject octopus merges (^3+ parents): M^1..M bundles unrelated files from ^3+ parents.
-    if (git(root, ['rev-parse', '--verify', '--quiet', `${mergeSha}^3`]) !== null) return false;
+    // Exact two-parent merge check in one rev-list spawn (rejects non-merges and ^3+ octopus merges).
+    const mergeParents =
+      git(root, ['rev-list', '--parents', '-n', '1', mergeSha])?.split(' ') ?? [];
+    if (mergeParents.length !== 3) return false;
     // Tip must come from the merged side branch, never already on first-parent history before mergeSha.
     if (isAncestorCommit(root, tipSha, `${mergeSha}^1`)) return false;
     if (!isAncestorCommit(root, tipSha, `${mergeSha}^2`)) return false;
@@ -2054,13 +2072,17 @@ function deriveLocalMergedChangeSet(cs: TaskChangeSet, task: ChangeSetTask): boo
   let landingSha: string | null = null;
 
   // 1. Task branch already merged into local default branch (e.g. --no-ff merge).
-  const current = git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const headState = readHeadState(root);
+  const current = headState?.branch ?? git(root, ['rev-parse', '--abbrev-ref', 'HEAD']);
   let branchRef: string | null = null;
   if (current && current !== 'HEAD' && citesTask(current, taskId)) branchRef = 'HEAD';
   else if (git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/task/${taskId}`]) !== null)
     branchRef = `task/${taskId}`;
   if (branchRef !== null) {
-    const tipSha = git(root, ['rev-parse', '--verify', '--quiet', `${branchRef}^{commit}`]);
+    const tipSha =
+      branchRef === 'HEAD'
+        ? (headState?.sha ?? git(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']))
+        : git(root, ['rev-parse', '--verify', '--quiet', `${branchRef}^{commit}`]);
     if (tipSha && isAncestorCommit(root, tipSha, baseRef)) {
       const candidate = landingCommitOn(root, tipSha, baseRef);
       if (candidate !== null) {

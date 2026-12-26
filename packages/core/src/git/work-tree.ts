@@ -124,6 +124,43 @@ function canonical(path: string): string {
   }
 }
 
+/** Batched repository layout info resolved in one `git rev-parse` probe (T15802). */
+export interface GitWorkTreeInfo {
+  /** Canonical absolute toplevel directory of the work tree. */
+  readonly toplevel: string;
+  /** Canonical absolute git common directory shared by all worktrees of the repo. */
+  readonly commonDir: string;
+}
+
+/**
+ * Resolve work-tree membership, toplevel, and git common dir in one batched
+ * `git rev-parse` spawn (T15802). Returns `null` outside a git work tree
+ * (including bare repositories and `.git` admin directories).
+ *
+ * @param dir - Directory to inspect.
+ * @returns Canonical work-tree layout info, or `null` when `dir` is not inside a work tree.
+ * @task T15802
+ */
+export function gitWorkTreeInfo(dir: string): GitWorkTreeInfo | null {
+  const out = gitProbe(dir, [
+    'rev-parse',
+    '--path-format=absolute',
+    '--is-inside-work-tree',
+    '--show-toplevel',
+    '--git-common-dir',
+  ]);
+  if (out === null) return null;
+  const lines = out.split('\n');
+  if (lines.length < 3 || lines[0] !== 'true') return null;
+  const toplevel = lines[1]?.trim() ?? '';
+  const commonDir = lines[2]?.trim() ?? '';
+  if (toplevel.length === 0 || commonDir.length === 0) return null;
+  return {
+    toplevel: canonical(toplevel),
+    commonDir: canonical(commonDir),
+  };
+}
+
 /**
  * True when `dir` is inside a git work tree of its own — its own checkout or a
  * descendant of one, since git walks up. False when the directory is missing,
@@ -136,7 +173,7 @@ function canonical(path: string): string {
  * @task gh#1462
  */
 export function isGitWorkTree(dir: string): boolean {
-  return gitProbe(dir, ['rev-parse', '--is-inside-work-tree']) === 'true';
+  return gitWorkTreeInfo(dir) !== null;
 }
 
 /**
@@ -181,8 +218,7 @@ export function brokenWorkTreeReason(
  * @task T12308
  */
 export function gitToplevel(dir: string): string | null {
-  const top = gitProbe(dir, ['rev-parse', '--show-toplevel']);
-  return top === null || top.length === 0 ? null : canonical(top);
+  return gitWorkTreeInfo(dir)?.toplevel ?? null;
 }
 
 /**
@@ -193,6 +229,8 @@ export function gitToplevel(dir: string): string | null {
  * @task T14012
  */
 export function gitCommonDir(dir: string): string | null {
+  const batched = gitWorkTreeInfo(dir);
+  if (batched !== null) return batched.commonDir;
   const common = gitProbe(dir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   return common === null || common.length === 0 ? null : canonical(common);
 }
@@ -233,23 +271,51 @@ export function gitHeadHasPath(toplevel: string, relPath: string): boolean {
  */
 export function gitDefaultBranchRefs(toplevel: string): string[] {
   const refs: string[] = [];
-  const remoteHead = gitProbe(toplevel, ['rev-parse', '--abbrev-ref', 'origin/HEAD']);
-  if (remoteHead !== null && remoteHead.startsWith('origin/') && remoteHead !== 'origin/HEAD') {
-    refs.push(remoteHead);
-    const local = remoteHead.slice('origin/'.length);
-    if (gitProbe(toplevel, ['rev-parse', '--verify', '--quiet', `refs/heads/${local}`]) !== null) {
-      refs.push(local);
-    }
-    return refs;
+  // T15802: enumerate origin/HEAD and standard default-branch refs in one
+  // for-each-ref spawn instead of up to four separate rev-parse calls.
+  const out = gitProbe(toplevel, [
+    'for-each-ref',
+    '--format=%(refname)\t%(symref)\t%(objecttype)',
+    'refs/remotes/origin/HEAD',
+    'refs/heads/main',
+    'refs/heads/master',
+    'refs/remotes/origin/main',
+    'refs/remotes/origin/master',
+  ]);
+  if (out === null) return refs;
+
+  const byRef = new Map<string, { symref: string; objecttype: string }>();
+  for (const line of out.split('\n')) {
+    if (!line) continue;
+    const [refname = '', symref = '', objecttype = ''] = line.split('\t');
+    if (refname) byRef.set(refname, { symref, objecttype });
   }
-  for (const local of ['main', 'master']) {
-    if (gitProbe(toplevel, ['rev-parse', '--verify', '--quiet', `refs/heads/${local}`]) !== null) {
+
+  const originHead = byRef.get('refs/remotes/origin/HEAD');
+  const originPrefix = 'refs/remotes/origin/';
+  if (
+    originHead &&
+    originHead.objecttype.length > 0 &&
+    originHead.symref.startsWith(originPrefix)
+  ) {
+    const local = originHead.symref.slice(originPrefix.length);
+    if (local.length > 0 && local !== 'HEAD') {
+      refs.push(`origin/${local}`);
+      const localFull = `refs/heads/${local}`;
+      const localPresent =
+        local === 'main' || local === 'master'
+          ? byRef.has(localFull)
+          : gitProbe(toplevel, ['rev-parse', '--verify', '--quiet', localFull]) !== null;
+      if (localPresent) refs.push(local);
+      return refs;
+    }
+  }
+
+  for (const local of ['main', 'master'] as const) {
+    if (byRef.has(`refs/heads/${local}`)) {
       refs.push(local);
-      const remote = `origin/${local}`;
-      if (
-        gitProbe(toplevel, ['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}`]) !== null
-      ) {
-        refs.push(remote);
+      if (byRef.has(`refs/remotes/origin/${local}`)) {
+        refs.push(`origin/${local}`);
       }
       break;
     }

@@ -19,7 +19,7 @@
  */
 
 import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
-import { discoveryEnv } from './work-tree.js';
+import { discoveryEnv, isGitWorkTree } from './work-tree.js';
 
 /** Safe git branch name: prevents ref traversal or option injection (T15381). */
 const SAFE_BRANCH_NAME = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
@@ -171,7 +171,7 @@ export function resolveDefaultBranch(
   root: string,
   opts: ResolveDefaultBranchOptions = {},
 ): DefaultBranchResolution {
-  if (git(root, ['rev-parse', '--is-inside-work-tree']) !== 'true') {
+  if (!isGitWorkTree(root)) {
     return {
       kind: 'none',
       notGit: true,
@@ -180,8 +180,32 @@ export function resolveDefaultBranch(
     };
   }
 
+  // T15802: probe refs/remotes/origin/HEAD, origin/main, and origin/master in
+  // one for-each-ref spawn instead of three separate git calls.
+  const originRefMap = new Map<string, { symref: string; objecttype: string }>();
+  const originBatch = git(root, [
+    'for-each-ref',
+    '--format=%(refname)\t%(symref)\t%(objecttype)',
+    'refs/remotes/origin/HEAD',
+    'refs/remotes/origin/main',
+    'refs/remotes/origin/master',
+  ]);
+  if (originBatch !== null) {
+    for (const line of originBatch.split('\n')) {
+      if (!line) continue;
+      const [refname = '', symref = '', objecttype = ''] = line.split('\t');
+      if (refname) originRefMap.set(refname, { symref, objecttype });
+    }
+  }
+
   // 1. refs/remotes/origin/HEAD — MUST point under refs/remotes/origin/ (never refs/heads/*).
-  const originHead = git(root, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
+  const batchedOriginHead = originRefMap.get('refs/remotes/origin/HEAD');
+  const originHead =
+    batchedOriginHead && batchedOriginHead.symref.length > 0
+      ? batchedOriginHead.symref
+      : batchedOriginHead
+        ? null
+        : git(root, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']);
   if (originHead !== null) {
     const originPrefix = 'refs/remotes/origin/';
     const shortName = originHead.startsWith(originPrefix)
@@ -196,7 +220,11 @@ export function resolveDefaultBranch(
         reason: `refs/remotes/origin/HEAD points to "${originHead}", outside refs/remotes/origin/`,
       };
     }
-    if (git(root, ['rev-parse', '--verify', '--quiet', `${originHead}^{commit}`]) === null) {
+    const targetResolves =
+      batchedOriginHead?.symref === originHead && batchedOriginHead.objecttype === 'commit'
+        ? true
+        : git(root, ['rev-parse', '--verify', '--quiet', `${originHead}^{commit}`]) !== null;
+    if (!targetResolves) {
       return {
         kind: 'none',
         notGit: false,
@@ -217,7 +245,14 @@ export function resolveDefaultBranch(
   // 2. Existing origin/main or origin/master tracking refs.
   for (const branch of STANDARD_DEFAULT_BRANCHES) {
     const fullRef = `refs/remotes/origin/${branch}`;
-    if (git(root, ['rev-parse', '--verify', '--quiet', `${fullRef}^{commit}`]) !== null) {
+    const entry = originRefMap.get(fullRef);
+    const resolves =
+      originBatch !== null
+        ? entry !== undefined &&
+          (entry.objecttype === 'commit' ||
+            git(root, ['rev-parse', '--verify', '--quiet', `${fullRef}^{commit}`]) !== null)
+        : git(root, ['rev-parse', '--verify', '--quiet', `${fullRef}^{commit}`]) !== null;
+    if (resolves) {
       return {
         kind: 'origin',
         ref: `origin/${branch}`,
@@ -425,7 +460,7 @@ export function resolveDefaultBranchRef(root: string): ResolvedDefaultBranchRef 
  * @task T15353
  */
 export function isLocalOnlyGitRepo(root: string): boolean {
-  if (git(root, ['rev-parse', '--is-inside-work-tree']) !== 'true') return false;
+  if (!isGitWorkTree(root)) return false;
   const remotes = git(root, ['remote']);
   if (remotes === null || remotes !== '') return false;
   const remoteRefs = git(root, ['for-each-ref', '--count=1', 'refs/remotes']);

@@ -294,7 +294,7 @@ function checkoutBlocker(
   context: TaskCommandContext,
 ): DonePlanBlocker | null {
   const root = cs.executionRoot;
-  const head = gitRead(root, ['rev-parse', 'HEAD']);
+  const head = gitRead(root, ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'])?.split('\n')[0] ?? null;
   const short = (sha: string | null | undefined): string => (sha ?? 'nothing').slice(0, 12);
   if (cs.source === 'branch') {
     if (head !== null && head === cs.commitSha) return null;

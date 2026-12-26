@@ -14,7 +14,12 @@ import { addTask } from '../../tasks/add.js';
 import { defaultListMergedPrs } from '../../tasks/change-set.js';
 import { planTaskDone } from '../../tasks/done-plan.js';
 import { captureTreeHash } from '../../tasks/tool-cache.js';
-import { resolveOriginDefault } from '../base-ref.js';
+import {
+  resolveDefaultBranch,
+  resolveDefaultBranchRef,
+  resolveOriginDefault,
+} from '../base-ref.js';
+import { gitCommonDir, gitDefaultBranchRefs, gitToplevel, isGitWorkTree } from '../work-tree.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -204,5 +209,53 @@ it('keeps an inherited repository pointer separate from checkout discovery', asy
     expect(getGitRoot(root)).toBe(root);
     vi.stubEnv('GIT_DIR', join(root, 'missing'));
     expect(() => getGitRoot(root)).toThrow();
+  });
+});
+
+it('T15802: batches work-tree layout and default-branch ref probes and refreshes after ref changes', async () => {
+  git('remote', 'add', 'origin', root);
+  git('update-ref', 'refs/remotes/origin/main', 'main');
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  vi.clearAllMocks();
+
+  await withQueryCache(async () => {
+    expect(isGitWorkTree(root)).toBe(true);
+    expect(gitToplevel(root)).toBe(root);
+    expect(gitCommonDir(root)).toBe(join(root, '.git'));
+    expect(gitDefaultBranchRefs(root)).toEqual(['origin/main', 'main']);
+    expect(resolveDefaultBranch(root)).toMatchObject({ kind: 'origin', ref: 'origin/main' });
+    expect(resolveDefaultBranchRef(root)).toMatchObject({ mode: 'origin', ref: 'origin/main' });
+
+    const cmds = queries();
+    expect(cmds.length).toBeLessThanOrEqual(3);
+    expect(
+      cmds.some((c) => c.includes('--is-inside-work-tree --show-toplevel --git-common-dir')),
+    ).toBe(true);
+    expect(cmds.some((c) => c.endsWith('rev-parse --show-toplevel'))).toBe(false);
+    expect(cmds.some((c) => c.includes('symbolic-ref --quiet refs/remotes/origin/HEAD'))).toBe(
+      false,
+    );
+
+    // Linked worktree resolves its own toplevel and the shared common dir in one batched probe.
+    const wt = join(root, '..', `wt-${Date.now()}`);
+    execGitSync(['worktree', 'add', '-q', '-b', 'feat-t15802', wt], { cwd: root });
+    try {
+      const realWt = realpathSync(wt);
+      vi.clearAllMocks();
+      expect(isGitWorkTree(realWt)).toBe(true);
+      expect(gitToplevel(realWt)).toBe(realWt);
+      expect(gitCommonDir(realWt)).toBe(join(root, '.git'));
+      expect(queries()).toHaveLength(1);
+    } finally {
+      execGitSync(['worktree', 'remove', '--force', wt], { cwd: root });
+    }
+
+    // Ref mutation invalidates cached default-branch discovery immediately.
+    execGitSync(['update-ref', 'refs/remotes/origin/develop', 'HEAD'], { cwd: root });
+    execGitSync(['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop'], {
+      cwd: root,
+    });
+    expect(resolveDefaultBranchRef(root)).toMatchObject({ mode: 'origin', ref: 'origin/develop' });
+    expect(gitDefaultBranchRefs(root)).toEqual(['origin/develop']);
   });
 });
