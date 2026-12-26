@@ -312,6 +312,7 @@ function build(
     }),
     ...(source.crashedSessions && { crashedSessions: source.crashedSessions }),
     ...(kept.action && { savedNextAction: kept.action }),
+    ...(source.pendingQuestions && { pendingQuestions: source.pendingQuestions }),
     ...(source.historicalContext && {
       historicalContext: {
         ...source.historicalContext,
@@ -572,6 +573,7 @@ export function leadViewIncomplete(view: ResumeLeadView): string[] {
   if (view.clipped) gaps.add('action text');
   if (view.incumbent.state !== 'live') gaps.add('incumbent');
   if (!view.cursor) gaps.add('cursor');
+  if (view.pendingQuestions?.count === null) gaps.add('owner questions');
   if (view.reviewChildTasks === 'incomplete' || view.reviewChildTasks?.more)
     gaps.add('child task updates');
   const { governed } = view.workers;

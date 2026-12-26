@@ -9,7 +9,7 @@
  * @task T13913
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,8 @@ import {
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_NEXUS_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
+  NATIVE_OWNER_ANSWER_COMMAND,
+  NATIVE_OWNER_PARK_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
   NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
@@ -65,14 +67,37 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     await provider.registerNativeHooks(projectDir);
     for (const key of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied']) {
       const rows = read().hooks[key]?.filter((row) =>
-        row.hooks.some((h) => h.command === NATIVE_OWNER_WAIT_COMMAND),
+        row.hooks.some(
+          (h) =>
+            h.command ===
+            (key === 'PreToolUse'
+              ? NATIVE_OWNER_PARK_COMMAND
+              : key === 'PostToolUse'
+                ? NATIVE_OWNER_ANSWER_COMMAND
+                : NATIVE_OWNER_WAIT_COMMAND),
+        ),
       );
       expect(rows).toHaveLength(1);
       expect(rows?.[0]).toMatchObject({ matcher: 'AskUserQuestion' });
     }
     expect(NATIVE_OWNER_WAIT_COMMAND).toContain('>/dev/null 2>&1; exit 0');
+    expect(NATIVE_OWNER_PARK_COMMAND).toContain('>/dev/null || exit 2');
     await provider.unregisterNativeHooks();
     expect(read().hooks).toEqual({ PreToolUse: [user] });
+  });
+
+  it('T15872 warns on a missing CLI, allows main dialogs and still blocks subagents', () => {
+    const run = (input: string) =>
+      spawnSync('/bin/sh', ['-c', NATIVE_OWNER_PARK_COMMAND], {
+        env: { PATH: root },
+        input,
+        encoding: 'utf8',
+      });
+    const main = run('{}');
+    expect(main.status).toBe(0);
+    expect(main.stdout).toBe('');
+    expect(main.stderr).toMatch(/warning/);
+    expect(run('{"agent_id": "child"}').status).toBe(2);
   });
 
   it('T15705 skips the CLI on normal prompts and checks just the marked conversation', () => {
@@ -102,7 +127,19 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
       join(projectDir, '.claude', 'settings.local.json'),
       JSON.stringify({
         hooks: {
-          PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [observer] }],
+          PreToolUse: [
+            {
+              matcher: 'AskUserQuestion',
+              hooks: [
+                {
+                  type: 'command',
+                  command:
+                    'cleo hook ask-enforce --provider claude-code --park >/dev/null || exit 2 # cleo-owner-park',
+                },
+              ],
+            },
+          ],
+          PostToolUse: [{ matcher: 'AskUserQuestion', hooks: [observer] }],
           Interrupt: [{ hooks: [observer] }],
           UserPromptSubmit: [user, { hooks: [observer] }],
         },
@@ -123,10 +160,18 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
         row.hooks.some(
           (h) =>
             h.command ===
-            (event === 'UserPromptSubmit' ? NATIVE_PROMPT_WAIT_COMMAND : observer.command),
+            (event === 'PreToolUse'
+              ? NATIVE_OWNER_PARK_COMMAND
+              : event === 'PostToolUse'
+                ? NATIVE_OWNER_ANSWER_COMMAND
+                : event === 'UserPromptSubmit'
+                  ? NATIVE_PROMPT_WAIT_COMMAND
+                  : observer.command),
         ),
       );
       expect(rows).toHaveLength(1);
+      if (event === 'PreToolUse' || event === 'PostToolUse')
+        expect(rows?.[0]?.hooks[0]).not.toHaveProperty('timeout');
       if (event === 'Interrupt' || event === 'UserPromptSubmit')
         expect(rows?.[0]).not.toHaveProperty('matcher');
     }
@@ -188,7 +233,7 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     expect(after.hooks.PostToolUse?.flatMap((e) => e.hooks.map((h) => h.command))).toEqual([
       NATIVE_OBSERVE_HOOK_COMMAND,
       NATIVE_NEXUS_HOOK_COMMAND,
-      NATIVE_OWNER_WAIT_COMMAND,
+      NATIVE_OWNER_ANSWER_COMMAND,
     ]);
     // Idempotent once migrated.
     const bytes = readFileSync(join(projectDir, '.claude', 'settings.local.json'), 'utf-8');

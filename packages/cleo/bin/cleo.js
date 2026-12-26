@@ -152,11 +152,12 @@ if (warmExitCode !== null) {
   // T12983: `cleo hook heavy-command` runs before every shell command an agent
   // issues, so it skips the re-exec and the CLI bootstrap and loads only the
   // hook runtime (`cleo hook --help` still goes through the CLI). Hooks are
-  // fail-open: a failure here exits 0 and the agent's command runs unchanged.
+  // fail-open except when an owner dialog explicitly requires a durable park.
   try {
     const { runHookCli } = await import(resolve(__dirname, '../dist/cli/hook-entry.js'));
     process.exitCode = await runHookCli(args.slice(1));
   } catch (err) {
+    if (args[1] === 'ask-enforce' && args.includes('--park')) process.exitCode = 2;
     process.stderr.write(`[cleo hook] skipped: ${err instanceof Error ? err.message : err}\n`);
   }
 } else if (args[0] === 'hook' && args[1] === 'run' && !args.includes('--help') && !args.includes('-h')) {

@@ -27,6 +27,7 @@ import type {
   SessionEndStep,
   SessionGcParams,
   SessionGcResult,
+  SessionResumeResult,
   SessionStartWarnings,
   SessionSummaryInput,
   TaskWorkState,
@@ -234,12 +235,34 @@ export interface SessionStartBinding {
   exportCommand?: string;
 }
 
-/** The {@link SessionStartBinding} a resume reports (T14869). */
-function resumeBinding(sessionId: string, boundTo: TerminalKeyKind[]): SessionStartBinding {
-  return {
+type SessionResumeBinding = SessionStartBinding & Pick<SessionResumeResult, 'focusClaim'>;
+
+/** Report the new binding and read the remembered task's lease without acquiring it. */
+async function resumeBinding(
+  projectRoot: string,
+  session: Session,
+  boundTo: TerminalKeyKind[],
+): Promise<SessionResumeBinding> {
+  const binding: SessionResumeBinding = {
     boundTo,
-    ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
+    ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${session.id}` } : {}),
   };
+  const taskId = session.taskWork?.taskId;
+  if (!taskId) return binding;
+
+  const check = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)
+    ? `cleo claim show ${taskId}`
+    : 'cleo claim show <taskId>';
+  const observation = await import('../tasks/engine-wrap-ops.js')
+    .then(({ taskClaimShow }) => taskClaimShow(projectRoot, { taskId }))
+    .catch(() => null);
+  const lease = observation?.success ? observation.data : null;
+  // Explicit adoption can target a different session from the one bound to the caller.
+  const state =
+    lease?.live && lease.claim?.sessionId !== session.id
+      ? 'other'
+      : (lease?.callerState ?? 'unknown');
+  return { ...binding, focusClaim: { taskId, state, check } };
 }
 
 /**
@@ -1449,7 +1472,7 @@ async function afterSessionEnd(
 export async function sessionResume(
   projectRoot: string,
   sessionId: string,
-): Promise<EngineResult<Session & SessionStartBinding>> {
+): Promise<EngineResult<Session & SessionResumeBinding>> {
   try {
     const accessor = await getTaskAccessor(projectRoot);
     // T14853: read only the target row (whole-table reads exhausted the heap).
@@ -1469,7 +1492,11 @@ export async function sessionResume(
       // nothing did, so a resume that cannot reach later calls says so.
       return engineSuccess({
         ...session,
-        ...resumeBinding(sessionId, await resumeAsHolder(projectRoot, accessor, sessionId)),
+        ...(await resumeBinding(
+          projectRoot,
+          session,
+          await resumeAsHolder(projectRoot, accessor, sessionId),
+        )),
       });
     }
 
@@ -1540,11 +1567,11 @@ export async function sessionResume(
     const enrichedSession = {
       ...session,
       ...(memoryContext && { memoryContext }),
-      ...resumeBinding(sessionId, boundTo),
+      ...(await resumeBinding(projectRoot, session, boundTo)),
       ...(resume && { resume }),
     };
 
-    return engineSuccess(enrichedSession as Session & SessionStartBinding);
+    return engineSuccess(enrichedSession);
   } catch (err) {
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
