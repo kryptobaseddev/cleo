@@ -8,12 +8,12 @@
  *
  *   - `cleo goal draft <taskId> [--tasks …] [--out <path>]` — write a goal/v1
  *     draft from task acceptance criteria (T13793).
- *   - `cleo goal start <slug>` — review and start a goal
+ *   - `cleo goal start <slug>` — connect the harness, review and start a goal
  *     as the owner, an orchestrator or a lead; a worker may only request one (T15448).
  *   - `cleo goal close <slug> --outcome <file>` — record a run's per-AC
  *     evidence and complete fully proven tasks via `cleo done` (T13794).
- *   - `cleo goal install --harness <h>` — register the CLEO Goal runtime with a
- *     harness for this project (T13820).
+ *   - `cleo goal install --harness <h>` — repair the harness registration that
+ *     `cleo goal start` makes by itself (T13820, T15908).
  *   - `cleo goal status [--task T123]` — the drafted goals and the live run
  *     from `cleo-goal status --json`, read-only (T13821).
  *   - `cleo goal wait record|show|due|outcome|resume|cancel` — durable external waits
@@ -99,7 +99,7 @@ const startCommand = defineCommand({
   meta: {
     name: 'start',
     description:
-      'Validate, review and start a goal through CLEO Goal, as the owner, an orchestrator or a lead (a worker requests one).',
+      'Validate, review and start a goal through CLEO Goal, connecting the harness Stop hook itself, as the owner, an orchestrator or a lead (a worker requests one).',
   },
   args: {
     slug: { type: 'positional', description: 'Goal slug to start' },
@@ -206,7 +206,7 @@ const installCommand = defineCommand({
   meta: {
     name: 'install',
     description:
-      'Register cleo-goal with OpenCode or install Stop for Claude Code, Antigravity, Codex (user-global) or Kimi (use the returned launch command for its separate project home).',
+      'Repair the harness connection cleo goal start makes by itself: register cleo-goal with OpenCode or install Stop for Claude Code, Antigravity, Codex (user-global) or Kimi (use the returned launch command for its separate project home).',
   },
   args: {
     harness: {

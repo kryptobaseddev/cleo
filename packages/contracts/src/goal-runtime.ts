@@ -45,7 +45,7 @@ export type GoalStartRole = 'owner' | 'orchestrator' | 'lead';
  * - `epic-spawn`: an orchestrator or lead spawned the session for an epic or saga
  * - `spawned-sessions`: a root session that spawned other sessions
  * - `agent-role`: a root session that declares its role in `CLEO_AGENT_ROLE`
- * - `project-lead`: AgentMBX names the session as the project's live lead
+ * - `project-lead`: the session is AgentMBX's live project lead, or holds the project office
  */
 export type GoalStartDelegationKind =
   | 'owner-session'
@@ -67,6 +67,18 @@ export interface GoalStartProvenance {
   readonly source: 'command';
   readonly command: string;
   readonly authority: 'guardrail';
+}
+
+/** How `cleo goal start` connected the harness's end-of-turn (Stop) hook to the goal (T15908). */
+export interface GoalStartWiring {
+  /** The harness as `cleo goal install --harness` names it; `null` when CLEO has no Stop hook for it. */
+  readonly harness: string | null;
+  /** What the start changed; `not-wired` when CLEO could not connect a hook. */
+  readonly status: 'installed' | 'updated' | 'unchanged' | 'not-wired';
+  /** The hook config file; `null` when not wired. */
+  readonly target: string | null;
+  /** What a person must still do, or check, for the goal to continue. */
+  readonly nextStep?: string;
 }
 
 /** A start in `.cleo/audit/goal-start.jsonl`. */

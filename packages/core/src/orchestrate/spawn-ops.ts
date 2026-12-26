@@ -759,6 +759,16 @@ export async function composeSpawnForTask(
     atomicityScope?: 'orchestrator-defer';
   } = {},
 ): Promise<SpawnPayload> {
+  return composeTaskPrompt(taskId, root, options);
+}
+
+// Only an internal caller can reuse the destination it just verified.
+async function composeTaskPrompt(
+  taskId: string,
+  root: string,
+  options: NonNullable<Parameters<typeof composeSpawnForTask>[2]>,
+  verifiedLead?: string,
+): Promise<SpawnPayload> {
   const accessor = await getTaskAccessor(root);
   const task = await accessor.loadSingleTask(taskId);
   if (!task) {
@@ -782,7 +792,7 @@ export async function composeSpawnForTask(
   // Verdict-only prechecks have no report destination and omit the explicit dispatch mailbox.
   const leadMailbox = options.verdictOnly
     ? undefined
-    : await resolveLeadMailbox(root, options.leadMailbox);
+    : (verifiedLead ?? (await resolveLeadMailbox(root, options.leadMailbox)));
   const db = await openAgentRegistryDbForComposer();
   try {
     return await composeSpawnPayload(db, task, {
@@ -937,6 +947,27 @@ function codedError(
   };
 }
 
+function spawnExecutionError(error: unknown): EngineResult {
+  // T14490 — a thrown CleoError keeps its own code name, exit code and fix.
+  // The custody read opens the store before adapter preflight, so a store
+  // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
+  // it must not collapse to E_SPAWN_FAILED with its fix dropped.
+  if (error instanceof CleoError) return cleoErrorToEngineResult(error);
+  // T14363 — keep a coded refusal's own code (e.g. E_LEAD_TOOLS_UNSTRIPPED).
+  const coded = codedError(error);
+  // @sync-invariant none:local-only the spawn threw before an agent ran; the finally hands the claim back
+  return {
+    success: false,
+    error: {
+      code: coded?.code ?? 'E_SPAWN_FAILED',
+      message: error instanceof Error ? error.message : 'Unknown spawn error',
+      exitCode: coded?.exitCode ?? 60,
+      ...(coded?.fix ? { fix: coded.fix } : {}),
+      ...(coded?.details !== undefined ? { details: coded.details } : {}),
+    },
+  };
+}
+
 /**
  * How {@link orchestrateSpawnExecute} spawns a lead (T14363).
  *
@@ -1002,6 +1033,21 @@ export async function orchestrateSpawnExecute(
   const cwd = getProjectRoot(projectRoot);
   // T14363: a lead does no work of its own, so there is nothing to integrate.
   const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
+  let verifiedLead: string | undefined;
+  try {
+    const custodyBudget = new AbortController();
+    const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
+    const external = await raceAgainstAbort(
+      findOrcaWorker(taskId, cwd),
+      custodyBudget.signal,
+      'validate-readiness',
+    ).finally(() => clearTimeout(custodyTimer));
+    if (external) return orcaCustodyRefusal(external);
+    verifiedLead = opts.leadMailbox ? await resolveLeadMailbox(cwd, opts.leadMailbox) : undefined;
+  } catch (error) {
+    return spawnExecutionError(error);
+  }
+
   // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
   // process is provisioned, so a denial under memory pressure leaves NO partial
   // artifacts behind — the orchestrator gets a structured, retryable deferral
@@ -1045,14 +1091,6 @@ export async function orchestrateSpawnExecute(
   let execLane: LaneSpawnState | null = null;
   let keepExecReservation = false;
   try {
-    const custodyBudget = new AbortController();
-    const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
-    const external = await raceAgainstAbort(
-      findOrcaWorker(taskId, cwd),
-      custodyBudget.signal,
-      'validate-readiness',
-    ).finally(() => clearTimeout(custodyTimer));
-    if (external) return orcaCustodyRefusal(external);
     const leadInOrca = opts.lead !== undefined && opts.orca?.hasContextHints() === true;
     if (leadInOrca && (!opts.orca?.startLead || (adapterId && adapterId !== 'claude-code'))) {
       // @sync-invariant none:input-shape only the guarded Claude Code terminal route can host an Orca lead
@@ -1158,18 +1196,23 @@ export async function orchestrateSpawnExecute(
     // mailbox: its prompt says to claim it, and spawn posts it to the hub directory.
     const workerMailbox =
       opts.lead === undefined && hostPresenceEnrolled() ? workerMailboxName(taskId) : null;
-    let payload = await composeSpawnForTask(taskId, cwd, {
-      tier,
-      sessionId: activeSessionId,
-      workerSession,
-      coordinatorSessionId,
-      protocol: protocolType,
-      ...(orca ? { harnessHint: 'generic' as const } : {}),
-      ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
-      ...(workerMailbox ? { workerMailbox } : {}),
-      // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
-      ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
-    });
+    let payload = await composeTaskPrompt(
+      taskId,
+      cwd,
+      {
+        tier,
+        sessionId: activeSessionId,
+        workerSession,
+        coordinatorSessionId,
+        protocol: protocolType,
+        ...(orca ? { harnessHint: 'generic' as const } : {}),
+        ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+        ...(workerMailbox ? { workerMailbox } : {}),
+        // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
+        ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
+      },
+      verifiedLead,
+    );
 
     // Atomicity violations short-circuit the spawn so the adapter never sees
     // a rejected payload. Full verdict is preserved under `error.details`.
@@ -1968,24 +2011,7 @@ export async function orchestrateSpawnExecute(
   } catch (error) {
     // T14359 — the spawn threw, so the pre-spawn record's worker never ran.
     if (pendingWorker) await abandonWorkerRecord(pendingWorker, cwd).catch(() => undefined);
-    // T14490 — a thrown CleoError keeps its own code name, exit code and fix.
-    // The custody read opens the store before adapter preflight, so a store
-    // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
-    // it must not collapse to E_SPAWN_FAILED with its fix dropped.
-    if (error instanceof CleoError) return cleoErrorToEngineResult(error);
-    // T14363 — keep a coded refusal's own code (e.g. E_LEAD_TOOLS_UNSTRIPPED).
-    const coded = codedError(error);
-    // @sync-invariant none:local-only the spawn threw before an agent ran; the finally hands the claim back
-    return {
-      success: false,
-      error: {
-        code: coded?.code ?? 'E_SPAWN_FAILED',
-        message: error instanceof Error ? error.message : 'Unknown spawn error',
-        exitCode: coded?.exitCode ?? 60,
-        ...(coded?.fix ? { fix: coded.fix } : {}),
-        ...(coded?.details !== undefined ? { details: coded.details } : {}),
-      },
-    };
+    return spawnExecutionError(error);
   } finally {
     if (execLock && !keepExecLock) {
       releaseWorktreeTaskLock(execLock.projectHash, taskId, execLock.token);
@@ -2297,6 +2323,15 @@ export async function orchestrateSpawn(
       'validate-readiness',
     );
     if (!precheck.atomicity.allowed) return atomicityRefusal(taskId, precheck);
+
+    // Refuse an explicit destination before reserving a lane, session, lease or worktree.
+    const verifiedLead = leadMailbox
+      ? await raceAgainstAbort(
+          resolveLeadMailbox(root, leadMailbox),
+          budgetCtrl.signal,
+          'validate-readiness',
+        )
+      : undefined;
 
     // T10448 — Pre-spawn hygiene gate: validate changesets before composing
     // the prompt. Fail fast so malformed entries are caught before any
@@ -2656,22 +2691,27 @@ export async function orchestrateSpawn(
         sessionId: activeSessionId,
       });
     const payload = await raceAgainstAbort(
-      composeSpawnForTask(taskId, root, {
-        tier,
-        sessionId: activeSessionId,
-        workerSession: spawnSession.identity,
-        coordinatorSessionId,
-        protocol: protocolType,
-        worktreePath,
-        worktreeBranch,
-        ...(leadMailbox ? { leadMailbox } : {}),
-        spawnCloneExclude: appliedWorktreeExcludePatterns,
-        ...(localOnlyCheck.localOnly ? { localOnly: localOnlyCheck.localOnly } : {}),
-        // T10430 — forward the atomicity waiver into the composer's scope
-        // option so workers without explicit AC.files can be spawned when
-        // an orchestrator passes `--orchestrator-defer`.
-        ...(atomicityScope ? { atomicityScope } : {}),
-      }),
+      composeTaskPrompt(
+        taskId,
+        root,
+        {
+          tier,
+          sessionId: activeSessionId,
+          workerSession: spawnSession.identity,
+          coordinatorSessionId,
+          protocol: protocolType,
+          worktreePath,
+          worktreeBranch,
+          ...(leadMailbox ? { leadMailbox } : {}),
+          spawnCloneExclude: appliedWorktreeExcludePatterns,
+          ...(localOnlyCheck.localOnly ? { localOnly: localOnlyCheck.localOnly } : {}),
+          // T10430 — forward the atomicity waiver into the composer's scope
+          // option so workers without explicit AC.files can be spawned when
+          // an orchestrator passes `--orchestrator-defer`.
+          ...(atomicityScope ? { atomicityScope } : {}),
+        },
+        worktreePath ? undefined : verifiedLead,
+      ),
       budgetCtrl.signal,
       'compose-prompt',
     );

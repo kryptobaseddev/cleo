@@ -727,7 +727,8 @@ export interface GoalInstallResult {
 }
 
 /**
- * Register CLEO Goal with one harness for this project. Writes only
+ * Register CLEO Goal with one harness for this project. `cleo goal start` calls
+ * this itself (T15908); `cleo goal install` repairs a registration. Writes only
  * project-level config, never `~/.claude` or `~/.config`; Codex's Stop
  * dispatcher goes to its user-global `$CODEX_HOME/hooks.json`, where Codex
  * trusts it once per machine (T14999).
@@ -790,7 +791,9 @@ export async function installGoalForHarness(
     // @sync-invariant none:local-only the goal bin failed writing project config; no cleo.db write
     return engineError('E_GOAL_INSTALL_FAILED', installed.error.message, {
       exitCode: installed.error.exitCode ?? ExitCode.GENERAL_ERROR,
-      ...(installed.error.fix === undefined ? {} : { fix: installed.error.fix }),
+      fix:
+        installed.error.fix ??
+        'Repair .opencode/opencode.json, then run cleo goal install --harness opencode',
     });
   }
   const { loadHeavyHookDelivery } = await import('../resources/heavy-command-hook-delivery.js');
@@ -827,7 +830,8 @@ export async function installGoalForHarness(
       {
         exitCode: ExitCode.GENERAL_ERROR,
         details: delivery,
-        ...(delivery.remedy === undefined ? {} : { fix: delivery.remedy }),
+        fix:
+          delivery.remedy ?? `Repair ${delivery.target}, then run cleo goal install --harness ${h}`,
       },
     );
   }

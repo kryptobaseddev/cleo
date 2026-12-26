@@ -534,6 +534,44 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
     expect(await read(false)).toBeNull();
   });
 
+  it.each([
+    false,
+    true,
+  ])('T15898 retains the latest paged STOP when it fits (oversized=%s)', async (oversized) => {
+    const blockers = Array.from(
+      { length: 14 },
+      (_, i) => `Condition ${i}. ${'Check. '.repeat(30)}End.`,
+    );
+    const prefix = `STOP: keep the lead until ${'review "Δ" '.repeat(14)}`;
+    const latest = prefix + (oversized ? 'Δ'.repeat(3600) : 'approval of #334');
+    note(
+      'T4010',
+      ...[prefix + 'one', prefix + 'two', prefix + 'three', latest].map((line, i) =>
+        `2026-11-30 12:00:0${i} UTC: Context\n${line}\n`.padEnd(1540, 'x'),
+      ),
+    );
+    await updateTask(
+      { taskId: 'T4009', notes: ACTION, checkpointPr: 334, checkpointBlockers: blockers },
+      root,
+    );
+    const view = (await read())!;
+    expect(view.blockers).toEqual(blockers);
+    const paged = view.omitted?.filter((item) => item.section === 'holds');
+    expect(paged).toHaveLength(4);
+    const last = paged?.find((item) => item.read.includes('--before-note 4'));
+    expect(last?.read).toContain('cleo show T4010 --recent-notes 1 --before-note 4');
+    expect(last?.warning).toEqual(oversized ? expect.stringMatching(/…$/) : latest);
+    expect(
+      paged?.filter((item) => item !== last).every((item) => item.warning?.endsWith('…')),
+    ).toBe(true);
+    expect(view.status).toBe(oversized ? 'unconfirmed' : 'partial');
+    if (oversized) expect(view.partial).toBe(true);
+    expect(view.transferAuthorized).toBe(false);
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+    const { budget, ...body } = view;
+    expect(budget.bytes).toBe(bytes(body));
+  });
+
   it('review 1: shows every STOP and HOLD verbatim, whatever was noted after it', async () => {
     const stop = `STOP. Do not merge #334.\n${'Wait for the lab. '.repeat(120)}End.`;
     append('T4009', '2099-01-01 10:00:00', stop);

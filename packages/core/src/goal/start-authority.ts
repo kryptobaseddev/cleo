@@ -4,7 +4,8 @@
  * request one.
  *
  * The role comes from what CLEO already records: the owner's session mark, lead
- * records and the spawn edge only a spawn writes. A spawned session is a worker
+ * records, the spawn edge only a spawn writes, and the project lead seat
+ * (AgentMBX's live lead, else the project office). A spawned session is a worker
  * unless its spawner made it a lead, so neither `CLEO_AGENT_ROLE` nor spawning a
  * child promotes it. This is a guardrail with an audit trail, not a
  * cryptographic boundary: until agents have their own keys (T15383), a process
@@ -21,7 +22,7 @@ import {
   getSessionOwnerAuth,
   isChildSession,
   isImplicitSession,
-  readProviderBinding,
+  listProviderSessions,
   resolveBoundSession,
 } from '../store/session-store.js';
 
@@ -107,6 +108,54 @@ async function recordedAuthority(
     : null;
 }
 
+/** Whether a spawned session is anywhere above this one: a worker's successor stays a worker (T15825). */
+async function hasSpawnedAncestor(root: string, session: Session): Promise<boolean> {
+  const seen = new Set([session.id]);
+  let id = session.parentSessionId;
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const parent = await getSession(id, root);
+    if (parent && isSpawnedWorkerSession(parent)) return true;
+    id = parent?.parentSessionId;
+  }
+  return false;
+}
+
+/**
+ * Whether the session holds the project office (T15825), for a project whose lead
+ * AgentMBX does not name. The office names an agent, so only the handle recorded with
+ * `--agent` counts, never the `CLEO_AGENT_ID` fallback, and no other live session may
+ * share that name or this harness.
+ */
+async function holdsProjectOffice(root: string, session: Session): Promise<boolean> {
+  const agent = session.agentHandle;
+  if (!agent) return false;
+  const { currentOfficeProjectId, openOfficeStore, parseOfficeScope, showOffice } = await import(
+    '../agents/office.js'
+  );
+  const projectId = await currentOfficeProjectId(root);
+  if (!projectId) return false;
+  const scope = parseOfficeScope('project', projectId);
+  const { office } = showOffice(await openOfficeStore(), scope, { eventLimit: 1 });
+  // A lapsed office keeps its holder's name, but the designation behind it has expired.
+  if (office.state !== 'held' || office.holder !== agent) return false;
+  // A current designation is the owner's own record, so it suffices once AgentMBX answers that
+  // it has no lead, or that its lead's term ended. A live or stale lead contests the seat, and
+  // no answer (unreachable, or disabled by the caller's own environment) is not a vacancy.
+  const { observeLead } = await import('../sessions/resume-lead.js');
+  const lead = await observeLead(root, projectId);
+  const vacant =
+    lead.state === 'unknown'
+      ? lead.reason === 'no-local-record'
+      : lead.state === 'expired' || lead.state === 'revoked';
+  if (!vacant) return false;
+  const { harnessDoubt } = await import('../sessions/lead-checkpoint.js');
+  if (await harnessDoubt(root, session, agent)) return false;
+  const { duplicateSessions } = await import('../sessions/role-guard.js');
+  const { duplicateSessions: copies = [] } = await duplicateSessions(root, true);
+  return !copies.some((c) => c.role === `agent:${agent}`);
+}
+
 /** Take the session id and its provider from the same lead record or terminal key. */
 function harnessSessionOf(root: string, sessionId: string | null) {
   const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
@@ -122,22 +171,41 @@ function harnessSessionOf(root: string, sessionId: string | null) {
   };
 }
 
-/** Resolve an explicit delegation only from an unambiguous active project binding. */
+/**
+ * The provider of the harness session a `--session` start names, from what CLEO already
+ * records: lead records and provider bindings, agent-qualified ones included.
+ *
+ * @returns `undefined` unless every active CLEO session recorded there runs one provider.
+ */
 export async function delegatedGoalProvider(
   root: string,
   target: string,
 ): Promise<string | undefined> {
   // An agent-qualified key is not a harness session id.
   if (target.includes('|')) return;
-  let provider: string | undefined;
+  const providers = new Set<string>();
+  const leads = listLeadRecords(root).filter((r) => r.providerSessionId === target);
   for (const source of TERMINAL_KEY_SOURCES) {
     if (source.kind !== 'provider') continue;
-    const owner = await readProviderBinding(`env:${source.envVar}=${target}`, root);
-    if (!owner || (await getSession(owner, root))?.status !== 'active') continue;
-    if (provider) return;
-    provider = source.origin;
+    const sessions = [
+      ...leads.filter((r) => r.providerCli === source.mailboxCli).map((r) => r.cleoSessionId),
+      ...(await listProviderSessions(`env:${source.envVar}=${target}`, root)),
+    ];
+    for (const id of sessions)
+      if ((await getSession(id, root))?.status === 'active') providers.add(source.origin);
   }
-  return provider;
+  const [provider] = providers;
+  return providers.size === 1 ? provider : undefined;
+}
+
+/**
+ * The shell command that records which harness `target` runs in. It acts only where `target`
+ * is the one harness session id exported, so no other conversation can bind itself instead.
+ */
+export function recordHarnessCommand(target: string): string {
+  const ids = TERMINAL_KEY_SOURCES.filter((s) => s.kind === 'provider').map((s) => `$${s.envVar}`);
+  const quoted = `'${target.replaceAll("'", `'\\''`)}'`;
+  return `[ "${ids.join('')}" = ${quoted} ] && env -u CLEO_SESSION_ID cleo session resume "$CLEO_SESSION_ID"`;
 }
 
 /**
@@ -199,7 +267,11 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
         delegation: { kind: 'agent-role', epicId: null },
       },
     };
-  if (await isLeadSession(projectRoot, session))
+  if (
+    !(await hasSpawnedAncestor(projectRoot, session)) &&
+    ((await isLeadSession(projectRoot, session)) ||
+      (await holdsProjectOffice(projectRoot, session)))
+  )
     return {
       allowed: true,
       harnessSessionId,

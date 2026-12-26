@@ -121,6 +121,13 @@ beforeEach(async () => {
     })),
   );
   // The lead started its session in the harness tab: the plain provider key is its.
+  // Simulate the Claude parent too, so a nested host harness cannot reclassify it.
+  sim.table = {
+    1: simProc(1, 0, 'launchd'),
+    100: simProc(100, 1, 'node', 'node /usr/local/bin/claude'),
+    200: simProc(200, 100, 'bash', "/bin/bash -c 'cleo start T001'"),
+  };
+  sim.ppid = 200;
   const now = new Date().toISOString();
   await createSession(
     {
@@ -456,5 +463,7 @@ describe('claim compare on (session, agent) (T14269)', () => {
     // An unnamed side matches as before.
     expect(claimAllows(lease, 'acquire', 'ses_shared', now)).toBe(true);
     expect(sameClaimAgent(null, 'lane-b')).toBe(true);
+    expect(claimAllows(lease, 'renew', 'ses_shared', now, [], 'lane-b')).toBe(false);
+    expect(claimAllows(lease, 'renew', 'ses_shared', now, [], 'lane-a')).toBe(true);
   });
 });
