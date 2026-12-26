@@ -3336,7 +3336,71 @@ describe('done --plan reports a cached typed pass (T14138)', () => {
     const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
     expect(plan.typedGates.map((g) => g.status)).toEqual(['not-run']);
     expect(plan.typedGates[0]?.cacheMiss).toBeUndefined();
+    expect(plan.typedGates[0]?.reason).toBeUndefined();
     expect(plan.blockers.map((b) => b.code)).toContain('typed-gate-not-run');
+  });
+
+  it('T15860: a directory in task.files with a passing typed gate names the path and fix in done --plan', async () => {
+    const id = await typedTask();
+    const dir = join(root, 'inputs');
+    mkdirSync(dir, { recursive: true });
+    const loaded = await env.accessor.loadSingleTask(id);
+    if (!loaded) throw new Error('missing task fixture');
+    await env.accessor.transaction(async (tx) => {
+      await tx.upsertSingleTask({ ...loaded, files: ['src/a.ts', 'inputs'] });
+    });
+
+    const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+    expect(plan.ready).toBe(false);
+    expect(plan.typedGates).toEqual([
+      expect.objectContaining({
+        status: 'not-run',
+        reason: expect.stringContaining(dir),
+        fix: expect.stringMatching(/cleo update --files/),
+      }),
+    ]);
+    const blocker = plan.blockers.find((b) => b.code === 'typed-gate-not-run');
+    expect(blocker?.message).toContain(dir);
+    expect(blocker?.message).toMatch(/cleo update --files/);
+    expect(blocker?.next.why).toMatch(/cleo update --files/);
+  });
+
+  it('T15860: an external script escaping the gate tree names the script path and cleo req replace fix', async () => {
+    const id = await seedTask(['Change src/a.ts']);
+    commitOnTaskBranch(id);
+    const outside = join(dirname(root), `outside-${randomUUID()}.mjs`);
+    writeFileSync(outside, 'process.exit(0);\n');
+    try {
+      await reqAdd(
+        root,
+        id,
+        {
+          kind: 'command',
+          cmd: process.execPath,
+          args: [outside],
+          exitCode: 0,
+          description: 'External script passes',
+          req: 'OUT-1',
+        },
+        env.accessor,
+      );
+
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root, deps });
+      expect(plan.ready).toBe(false);
+      expect(plan.typedGates).toEqual([
+        expect.objectContaining({
+          status: 'not-run',
+          reason: expect.stringContaining(outside),
+          fix: expect.stringMatching(/cleo req replace/),
+        }),
+      ]);
+      const blocker = plan.blockers.find((b) => b.code === 'typed-gate-not-run');
+      expect(blocker?.message).toContain(outside);
+      expect(blocker?.message).toMatch(/cleo req replace/);
+      expect(blocker?.next.why).toMatch(/cleo req replace/);
+    } finally {
+      rmSync(outside, { force: true });
+    }
   });
 });
 

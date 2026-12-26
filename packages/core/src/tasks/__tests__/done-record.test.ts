@@ -1741,9 +1741,109 @@ describe('a closure waiver on a task two merged PRs cite (T14821; VidaPeps T242,
     // Planned with no --pr, the plan judges through the waiver's PR and no longer blocks.
     await cacheTestResult(root);
     const after = await plan();
-    expect(after.blockers.map((b) => b.code)).not.toContain('pr-ambiguous');
     expect(after.blockers.map((b) => b.code)).not.toContain('pr-unverified');
+    expect(after.blockers.map((b) => b.code)).not.toContain('pr-ambiguous');
     expect(after.commands.at(-1)).toBe(plannedCleo(root, `cleo done ${id} --pr 41`));
     expect(after.commands.some((c) => c.includes(`cleo complete ${id}`))).toBe(false);
+  });
+});
+
+describe('cleo done surfaces typed-gate cache unavailable reasons and fixes (T15860)', () => {
+  const passingGate = {
+    kind: 'command' as const,
+    cmd: 'node',
+    args: ['-e', '0'],
+    exitCode: 0,
+    description: 'Passing typed gate',
+    req: 'G-15860',
+  };
+
+  async function taskWithDirectoryInput(): Promise<{ id: string; dir: string }> {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    commitOnTaskBranch(id);
+    await reqAdd(root, id, passingGate, env.accessor);
+    const dir = join(root, 'inputs');
+    mkdirSync(dir, { recursive: true });
+    const loaded = await env.accessor.loadSingleTask(id);
+    if (!loaded) throw new Error('missing task fixture');
+    await env.accessor.transaction(async (tx) => {
+      await tx.upsertSingleTask({ ...loaded, files: ['src/a.ts', 'inputs'] });
+    });
+    return { id, dir };
+  }
+
+  it('plain cleo done stops with the offending directory path and cleo update --files fix', async () => {
+    const { id, dir } = await taskWithDirectoryInput();
+    const r = await recordTaskDone(id, opts({ runTyped: false }));
+    expect(r.success).toBe(false);
+    if (r.success) return;
+    expect(r.error.code).toBe('E_DONE_BLOCKED');
+    expect(r.error.message).toContain(dir);
+    expect(r.error.message).toMatch(/cleo update --files/);
+    const details = r.error.details as DoneBlockedDetails;
+    expect(details.blocker).toBe('typed-gate-not-run');
+    expect(details.next.why).toMatch(/cleo update --files/);
+    expect(details.plan.typedGates[0]?.reason).toContain(dir);
+    expect(details.plan.typedGates[0]?.fix).toMatch(/cleo update --files/);
+  });
+
+  it('cleo done --run-typed preserves preview.cache reasons and fix when capture is refused', async () => {
+    const { id, dir } = await taskWithDirectoryInput();
+    const r = await recordTaskDone(id, opts({ runTyped: true }));
+    expect(r.success).toBe(false);
+    if (r.success) return;
+    expect(r.error.code).toBe('E_DONE_BLOCKED');
+    expect(r.error.message).toContain(dir);
+    expect(r.error.message).toMatch(/cleo update --files/);
+    const details = r.error.details as DoneBlockedDetails;
+    expect(details.blocker).toBe('typed-gate-failed');
+    expect(details.next.why).toMatch(/cleo update --files/);
+  });
+
+  it('cleo done --run-typed surfaces preview.cache reasons when write fails with E_GATE_NOT_CACHED', async () => {
+    const id = await seedTask(['Change src/a.ts to return 2']);
+    commitOnTaskBranch(id);
+    await reqAdd(root, id, passingGate, env.accessor);
+    const badPath = join(root, 'inputs');
+    const fix =
+      'For a task directory, use cleo update --files to list individual files. For a script, use cleo req replace with a repo-relative regular file';
+    const r = await recordTaskDone(
+      id,
+      opts({
+        runTyped: true,
+        steps: {
+          runTypedGates: async () => ({
+            gateCount: 1,
+            passed: true,
+            failing: [],
+            uncached: [
+              {
+                index: 1,
+                req: 'G-15860',
+                reason: `Typed input is not an unambiguous regular file: ${badPath}`,
+                fix,
+              },
+            ],
+          }),
+          write: async () => ({
+            success: false,
+            error: {
+              code: 'E_GATE_NOT_CACHED',
+              message: 'typed gate not cached: gate "G-15860" has no cached pass',
+              exitCode: 1,
+            },
+          }),
+        },
+      }),
+    );
+    expect(r.success).toBe(false);
+    if (r.success) return;
+    expect(r.error.code).toBe('E_DONE_BLOCKED');
+    expect(r.error.message).toContain(badPath);
+    expect(r.error.message).toContain(fix);
+    const details = r.error.details as DoneBlockedDetails;
+    expect(details.blocker).toBe('evidence-refused');
+    expect(details.cause).toBe('E_GATE_NOT_CACHED');
+    expect(details.next.why).toContain(fix);
   });
 });

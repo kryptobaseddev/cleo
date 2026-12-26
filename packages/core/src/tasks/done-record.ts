@@ -70,11 +70,29 @@ export type DoneToolRunner = (
   killed?: string;
 }>;
 
+/** One typed gate whose `previewTaskGates` result could not be cached (T15860). */
+export interface DoneTypedGateUncached {
+  /** Criterion index in `task.acceptance`. */
+  index: number;
+  /** Requirement id, when declared. */
+  req?: string;
+  /** Why `previewTaskGates` did not cache the result. */
+  reason: string;
+  /** Actionable remediation when the refusal names a fixable input path. */
+  fix?: string;
+}
+
 /** Typed-gate execution before the write; injectable for tests. */
 export type DoneTypedGateRunner = (
   storeRoot: string,
   taskId: string,
-) => Promise<{ gateCount: number; passed: boolean; failing: string[] }>;
+) => Promise<{
+  gateCount: number;
+  passed: boolean;
+  failing: string[];
+  /** Uncached entries from `previewTaskGates` (`preview.cache.entries`, T15860). */
+  uncached?: DoneTypedGateUncached[];
+}>;
 
 /** The single multi-gate write; injectable for tests. */
 export type DoneGateWriter = (
@@ -219,14 +237,35 @@ async function toolOutcome(
 const defaultRunTypedGates: DoneTypedGateRunner = async (storeRoot, taskId) => {
   const { previewTaskGates } = await import('./gate-preview.js');
   const preview = await previewTaskGates(storeRoot, { taskId });
+  const uncached: DoneTypedGateUncached[] = (preview.cache?.entries ?? [])
+    .filter((e): e is typeof e & { reason: string } => !e.cached && typeof e.reason === 'string')
+    .map((e) => ({
+      index: e.index,
+      ...(e.req ? { req: e.req } : {}),
+      reason: e.reason,
+      ...(e.fix ? { fix: e.fix } : {}),
+    }));
   return {
     gateCount: preview.gateCount,
     passed: preview.passed,
     failing: preview.results
       .filter((r) => r.result === 'fail' || r.result === 'error')
       .map((r) => `${r.req ?? `#${r.index}`} (${r.kind}): ${r.errorMessage ?? r.result}`),
+    ...(uncached.length > 0 ? { uncached } : {}),
   };
 };
+
+/** Format uncached `preview.cache.entries` items with their reason and fix (T15860). */
+function formatUncachedCacheEntries(entries: readonly DoneTypedGateUncached[]): {
+  details: string[];
+  fixes: string[];
+} {
+  const details = entries.map(
+    (e) => `${e.req ?? `#${e.index}`}: ${e.reason}${e.fix ? `. ${e.fix}` : ''}`,
+  );
+  const fixes = [...new Set(entries.flatMap((e) => (e.fix ? [e.fix] : [])))];
+  return { details, fixes };
+}
 
 /** Default writer: the existing gate write, with per-gate evidence. */
 const defaultWrite: DoneGateWriter = async (storeRoot, params) => {
@@ -384,12 +423,24 @@ export async function recordTaskDone(
       ? await (steps.runTypedGates ?? defaultRunTypedGates)(storeRoot, taskId)
       : { gateCount: 0, passed: true, failing: [] };
   if (!typed.passed) {
+    const uncached = formatUncachedCacheEntries(typed.uncached ?? []);
+    const failingText = typed.failing.join('; ');
+    const extraUncached = (typed.uncached ?? [])
+      .filter((e) => !failingText.includes(e.reason))
+      .map((e) => `${e.req ?? `#${e.index}`}: ${e.reason}${e.fix ? `. ${e.fix}` : ''}`);
+    const message =
+      extraUncached.length > 0
+        ? `Typed gate(s) failed: ${failingText} (not cached: ${extraUncached.join('; ')})`
+        : `Typed gate(s) failed: ${failingText}`;
     return blocked(plan, {
       code: 'typed-gate-failed',
-      message: `Typed gate(s) failed: ${typed.failing.join('; ')}`,
+      message,
       next: {
         command: context.cleo(`cleo verify ${taskId} --run`),
-        why: 'Fix the failing typed gate and re-run.',
+        why:
+          uncached.fixes.length > 0
+            ? `${uncached.fixes.join('; ')}.`
+            : 'Fix the failing typed gate and re-run.',
       },
     });
   }
@@ -431,14 +482,26 @@ export async function recordTaskDone(
     });
     if (!written.success) {
       // T13521: a typed gate with no cached pass names the command that runs it.
+      // T15860: when preview.cache already explained why a pass was not cached,
+      // surface its reason (path) and fix instead of a bare cache-miss hint.
       const notCached = written.error.code === 'E_GATE_NOT_CACHED';
+      const uncached =
+        notCached && typed.uncached?.length
+          ? formatUncachedCacheEntries(typed.uncached)
+          : undefined;
       return blocked(plan, {
         code: 'evidence-refused',
-        message: written.error.message,
+        message: uncached
+          ? `${written.error.message} (preview cache: ${uncached.details.join('; ')})`
+          : written.error.message,
         next: notCached
           ? {
               command: context.cleo(`cleo verify ${taskId} --run`, `cleo done ${taskId}`),
-              why: 'cleo done executes no typed gate: run them with cleo verify --run (it caches each pass), or pass --run-typed.',
+              why: uncached
+                ? uncached.fixes.length > 0
+                  ? `${uncached.fixes.join('; ')}.`
+                  : `Typed gate pass was not cached: ${uncached.details.join('; ')}.`
+                : 'cleo done executes no typed gate: run them with cleo verify --run (it caches each pass), or pass --run-typed.',
             }
           : {
               command: context.cleo(`cleo done ${taskId} --plan`),

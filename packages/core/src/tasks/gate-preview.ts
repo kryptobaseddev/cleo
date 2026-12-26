@@ -49,19 +49,12 @@ import {
 import {
   captureGateInputs,
   extractTypedGates,
+  gateInputFix,
   gateTreeFor,
   resolveTypedGateRoot,
   runGates,
   typedGateAdmissionMs,
 } from './gate-runner.js';
-
-function gateInputFix(reason: string | undefined): string | undefined {
-  if (reason?.startsWith('Typed input escapes the captured project:'))
-    return 'Move the input inside the gate tree and use cleo req replace with a repo-relative path';
-  if (reason?.startsWith('Typed input is not an unambiguous regular file:'))
-    return 'For a task directory, use cleo update --files to list individual files. For a script, use cleo req replace with a repo-relative regular file';
-  return undefined;
-}
 
 /** Outcome of a typed-gate preview run. */
 export interface TaskGatePreview extends ValidateGateRunResult {

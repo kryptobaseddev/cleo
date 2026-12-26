@@ -306,11 +306,16 @@ export interface DonePlanTypedGate {
    */
   cacheMiss?: string;
   /**
-   * Why a stored pass is `not-run`: the refusal `cleo complete` would raise
-   * from this tree and environment (T14063).
+   * Why a `not-run` gate cannot proceed: the refusal `cleo complete` would
+   * raise for a stored pass from this tree and environment (T14063), or why
+   * `probeTypedGateCache` reported the gate's cache unavailable (T15860).
    */
   reason?: string;
-  /** Command that re-binds that pass without re-running the test suite (T14063). */
+  /**
+   * Command that re-binds a refused stored pass without re-running the test
+   * suite (T14063), or remediation guidance when a gate's inputs cannot be
+   * captured (T15860).
+   */
   fix?: string;
   /**
    * The gate is advisory: it never blocks `cleo done` or the merge sweep, and

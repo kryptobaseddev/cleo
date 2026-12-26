@@ -85,6 +85,7 @@ import { PROFILE_WAIVED_GATES } from './gate-notes.js';
 import {
   ciProofFor,
   extractTypedGates,
+  gateInputFix,
   mergedGateVerifyCommand,
   probeTypedGateCache,
   type TypedResultDrift,
@@ -581,8 +582,15 @@ async function planTypedGates(
     : new Map<number, TypedResultDrift>();
   const checked = planned.map(({ entry, originalIndex }) => {
     const refused = entry.status === 'pass' ? drift.get(originalIndex) : undefined;
+    if (!refused) return { entry, originalIndex };
+    const fix = refused.fix ?? gateInputFix(refused.reason);
     return {
-      entry: refused ? { ...entry, status: 'not-run' as const, ...refused } : entry,
+      entry: {
+        ...entry,
+        status: 'not-run' as const,
+        reason: refused.reason,
+        ...(fix ? { fix } : {}),
+      },
       originalIndex,
     };
   });
@@ -597,10 +605,30 @@ async function planTypedGates(
 }
 
 /**
+ * Tracks `DonePlanTypedGate` entries whose `reason` came from
+ * `probeTypedGateCache` returning `unavailable` (T15860) rather than a stored
+ * pass refused by `planTypedDrift` (T14063).
+ */
+const cacheUnavailableGates = new WeakSet<DonePlanTypedGate>();
+
+/**
+ * Whether a `probeTypedGateCache` `unavailable` reason describes an actionable
+ * refusal (e.g. uncapturable input path) rather than a benign uncached state
+ * (non-cacheable gate kind or no machine key written yet on a fresh host).
+ */
+function isActionableCacheUnavailable(reason: string): boolean {
+  if (!reason) return false;
+  if (/^a \S+ gate is never cached$/.test(reason)) return false;
+  if (reason.startsWith('no readable machine key at ')) return false;
+  return true;
+}
+
+/**
  * T14138: a typed gate with nothing stored may still have a pass that `cleo
  * verify --run` cached, which the next evidence write binds without running
  * it. Probe the cache read-only for each such gate: a hit is `cached`; a miss
- * names the key part that moved, when a recent entry explains it.
+ * names the key part that moved, when a recent entry explains it; an
+ * actionable `unavailable` refusal surfaces its reason and remediation (T15860).
  */
 async function planTypedCache(
   task: Task,
@@ -635,6 +663,16 @@ async function planTypedCache(
         probed.set(originalIndex, { ...current, status: 'cached', cachedAt: probe.cachedAt });
       } else if (probe.status === 'miss' && probe.why)
         probed.set(originalIndex, { ...entry, cacheMiss: probe.why });
+      else if (probe.status === 'unavailable' && isActionableCacheUnavailable(probe.reason)) {
+        const fix = entry.fix ?? gateInputFix(probe.reason);
+        const updated: DonePlanTypedGate = {
+          ...entry,
+          reason: entry.reason ?? probe.reason,
+          ...(fix ? { fix } : {}),
+        };
+        if (!entry.reason) cacheUnavailableGates.add(updated);
+        probed.set(originalIndex, updated);
+      }
     }
   } catch {
     // A probe is advisory: a failure leaves the gate `not-run`, as before.
@@ -899,25 +937,41 @@ function toolAndTypedGateBlockers(
       // (never run, or stale), so the plan must not call the task ready.
       // T14063: a stored pass completion would refuse names completion's
       // reason and the command that re-binds it.
+      // T15860: an uncapturable or unavailable cache probe names its reason
+      // (including the offending path) and remediation instead of bare not-run.
+      const isCacheUnavailable = cacheUnavailableGates.has(typed);
+      const inputFix = gateInputFix(typed.reason);
+      const rebindFix =
+        typed.fix !== undefined && !isCacheUnavailable && typed.fix !== inputFix
+          ? typed.fix
+          : undefined;
+      const suffixFix = !rebindFix && typed.fix ? ` ${typed.fix}.` : '';
+      const message = typed.reason
+        ? isCacheUnavailable
+          ? `${label} cannot be cached: ${typed.reason}.${suffixFix}`
+          : `${label}'s stored pass would be refused by cleo complete: ${typed.reason}.${suffixFix}`
+        : `${label} has no current passing result; cleo complete refuses it until it passes.` +
+          (typed.cacheMiss ? ` Its cached pass does not match: ${typed.cacheMiss}` : '');
       out.push({
         code: 'typed-gate-not-run',
-        message: typed.reason
-          ? `${label}'s stored pass would be refused by cleo complete: ${typed.reason}.`
-          : `${label} has no current passing result; cleo complete refuses it until it passes.` +
-            (typed.cacheMiss ? ` Its cached pass does not match: ${typed.cacheMiss}` : ''),
+        message,
         next: mergedRun
           ? step(
               mergedRun,
               'Run this requirement on the merge tree in a clean checkout; any checkout of this project may cache the pass.',
             )
-          : typed.fix
+          : rebindFix
             ? step(
-                typed.fix,
+                rebindFix,
                 'Re-binds the typed result in this tree and environment; only typed gates with no current pass run again.',
               )
             : step(
                 context.cleo(`cleo verify ${taskId} --run`, retry),
-                'cleo done executes no typed gate: run them with cleo verify --run (it caches each pass), or pass --run-typed.',
+                typed.fix
+                  ? `${typed.fix}.`
+                  : isCacheUnavailable
+                    ? 'Resolve the typed-gate cache refusal above, then run cleo verify --run (it caches each pass), or pass --run-typed.'
+                    : 'cleo done executes no typed gate: run them with cleo verify --run (it caches each pass), or pass --run-typed.',
               ),
       });
     }

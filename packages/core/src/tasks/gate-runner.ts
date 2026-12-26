@@ -348,6 +348,29 @@ function readEvidenceCacheKey(): Buffer | null {
   return readVerifiedEvidenceCacheKeySync(evidenceCacheKeyPath());
 }
 
+/**
+ * Return remediation guidance when a typed-gate input capture failure is caused
+ * by an uncapturable path (escaping the gate tree or a non-regular file such as
+ * a directory in `task.files`). Accepts either raw capture errors or the
+ * wrapped `probeTypedGateCache` `unavailable` reason.
+ *
+ * @param reason - Capture or cache-probe refusal message.
+ * @returns Actionable remediation guidance when the reason names a fixable path, else undefined.
+ * @task T14574
+ * @task T15860
+ */
+export function gateInputFix(reason: string | undefined): string | undefined {
+  if (!reason) return undefined;
+  const bare = reason.startsWith('its inputs could not be captured: ')
+    ? reason.slice('its inputs could not be captured: '.length)
+    : reason;
+  if (bare.startsWith('Typed input escapes the captured project:'))
+    return 'Move the input inside the gate tree and use cleo req replace with a repo-relative path';
+  if (bare.startsWith('Typed input is not an unambiguous regular file:'))
+    return 'For a task directory, use cleo update --files to list individual files. For a script, use cleo req replace with a repo-relative regular file';
+  return undefined;
+}
+
 /** What {@link probeTypedGateCache} found for one typed gate (T14138). */
 export type TypedGateCacheProbe =
   | { readonly status: 'hit'; readonly cachedAt: string }
@@ -391,12 +414,6 @@ export async function probeTypedGateCache(
   const state = await captureGateCacheState(gateRoot, mergedGateCommit(gateRoot), task.id);
   if (state === null)
     return { status: 'unavailable', reason: 'the gate tree is not a git checkout' };
-  const key = readEvidenceCacheKey();
-  if (key === null)
-    return {
-      status: 'unavailable',
-      reason: `no readable machine key at ${evidenceCacheKeyPath()}`,
-    };
   const { invocation, refusal } = resolveInvocation(gate, gateRoot, { ...env });
   if (refusal !== undefined) return { status: 'unavailable', reason: refusal };
   let artifacts: AcceptanceGateArtifact[];
@@ -408,6 +425,12 @@ export async function probeTypedGateCache(
       reason: `its inputs could not be captured: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
+  const key = readEvidenceCacheKey();
+  if (key === null)
+    return {
+      status: 'unavailable',
+      reason: `no readable machine key at ${evidenceCacheKeyPath()}`,
+    };
   const inputsHash = gateInputsHash(invocation, artifacts);
   const lookup = readGateCacheEntry(
     root,
