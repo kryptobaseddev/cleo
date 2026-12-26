@@ -266,11 +266,37 @@ const PWSH_COMMAND_SWITCHES: [&str; 7] = [
     "-encodedcommand",
 ];
 
+/// How a bound session was resolved on the read-only path (`env` vs `terminal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingVia {
+    /// Explicit environment variable (`CLEO_SESSION_ID` & co.).
+    Env,
+    /// Read-only `session_terminal_bindings` row (`agent`/`worktree`/`provider`/`pane`/`tab`).
+    Terminal,
+}
+
+impl BindingVia {
+    /// Wire value matching `SessionStatusResult['bindingSource']` in `status-op.ts`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
 /// Resolved session identity and lineage inputs for LAFS envelope `meta`.
 #[derive(Debug, Clone)]
 pub struct ResolvedSession {
     /// Bound session ID validated against `main.tasks_sessions` (if any).
     pub bound_session_id: Option<String>,
+    /// How `bound_session_id` was bound (`Env` or `Terminal`), if bound.
+    pub binding_via: Option<BindingVia>,
+    /// True when the terminal binding came from an owned `agent` or `provider`
+    /// tier where Node's `lookupTerminalBinding` may call `recordHarness` if a
+    /// harness ancestor is present (`T14741`, `T15801`).
+    pub may_record_harness: bool,
     /// Raw env session ID from `SESSION_ENV_KEYS` (used by `createCliMeta`).
     pub env_session_id: Option<String>,
     /// Explicit `CLEO_ORIGIN_SESSION_ID` / `CLEO_SESSION_ORIGIN_ID` override.
@@ -906,36 +932,44 @@ where
         get_env,
     );
 
-    let (bound_session_id, grade_mode) = if let Some(ref env_id) = env_session_id {
-        // Tier 1: Explicit env session ID (`CLEO_SESSION_ID` & co.).
-        // Matches `resolveBoundSession` in session-store.ts:2061.
-        let Some(meta) = load_session_meta(conn, env_id)? else {
-            return Err(StoreError::Unsupported("env-session-not-found"));
-        };
-        if let Some(ref aid) = agent_id {
-            let by_env_agent = meta
-                .agent_handle
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| meta.agent_identifier.as_deref().filter(|s| !s.is_empty()));
-            if by_env_agent != Some(aid.as_str()) {
-                // Mismatched CLEO_AGENT_ID can redirect to a child agent
-                // session via terminal bindings — fall back to Node.
-                return Err(StoreError::Unsupported("agent-id-redirect-check"));
+    let (bound_session_id, binding_via, may_record_harness, grade_mode) =
+        if let Some(ref env_id) = env_session_id {
+            // Tier 1: Explicit env session ID (`CLEO_SESSION_ID` & co.).
+            // Matches `resolveBoundSession` in session-store.ts:2061.
+            let Some(meta) = load_session_meta(conn, env_id)? else {
+                return Err(StoreError::Unsupported("env-session-not-found"));
+            };
+            if let Some(ref aid) = agent_id {
+                let by_env_agent = meta
+                    .agent_handle
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| meta.agent_identifier.as_deref().filter(|s| !s.is_empty()));
+                if by_env_agent != Some(aid.as_str()) {
+                    // Mismatched CLEO_AGENT_ID can redirect to a child agent
+                    // session via terminal bindings — fall back to Node.
+                    return Err(StoreError::Unsupported("agent-id-redirect-check"));
+                }
             }
-        }
-        (Some(env_id.clone()), meta.grade_mode)
-    } else {
-        // Tier 2: Read-only `session_terminal_bindings` lookup matching
-        // `resolveTerminalKeys` + `splitTerminalKeys` + `resolveTerminalBinding`.
-        resolve_terminal_binding_readonly(
-            conn,
-            caller_worktree_root,
-            agent_id.as_deref(),
-            get_env,
-            detect_ancestor,
-        )?
-    };
+            (
+                Some(env_id.clone()),
+                Some(BindingVia::Env),
+                false,
+                meta.grade_mode,
+            )
+        } else {
+            // Tier 2: Read-only `session_terminal_bindings` lookup matching
+            // `resolveTerminalKeys` + `splitTerminalKeys` + `resolveTerminalBinding`.
+            let (sid, may_record, gm) = resolve_terminal_binding_readonly(
+                conn,
+                caller_worktree_root,
+                agent_id.as_deref(),
+                get_env,
+                detect_ancestor,
+            )?;
+            let via = sid.as_ref().map(|_| BindingVia::Terminal);
+            (sid, via, may_record, gm)
+        };
 
     if grade_mode {
         return Err(StoreError::Unsupported("grade-mode"));
@@ -953,6 +987,8 @@ where
 
     Ok(ResolvedSession {
         bound_session_id,
+        binding_via,
+        may_record_harness,
         env_session_id,
         origin_override,
         execution_override,
@@ -960,8 +996,8 @@ where
 }
 
 /// Mirror `resolveTerminalBinding` (`packages/core/src/store/session-store.ts`)
-/// strictly read-only. Returns `Ok((Some(session_id), grade_mode))` when
-/// provably bound, `Ok((None, false))` when provably unbound, or
+/// strictly read-only. Returns `Ok((Some(session_id), may_record_harness, grade_mode))`
+/// when provably bound, `Ok((None, false, false))` when provably unbound, or
 /// `Err(StoreError::Unsupported(_))` whenever Node must handle the case.
 fn resolve_terminal_binding_readonly<FEnv, FAncestor>(
     conn: &Connection,
@@ -969,7 +1005,7 @@ fn resolve_terminal_binding_readonly<FEnv, FAncestor>(
     agent_id: Option<&str>,
     get_env: &FEnv,
     detect_ancestor: &FAncestor,
-) -> Result<(Option<String>, bool), StoreError>
+) -> Result<(Option<String>, bool, bool), StoreError>
 where
     FEnv: Fn(&str) -> Option<String>,
     FAncestor: Fn() -> AncestorKind,
@@ -1026,12 +1062,12 @@ where
         };
         let agent_key = format!("{shared_key}|agent:{aid}");
         let Some(row) = read_binding(conn, &agent_key)? else {
-            return Ok((None, false));
+            return Ok((None, false, false));
         };
         let Some((sid, gm)) = load_active_session(conn, &row.session_id)? else {
-            return Ok((None, false));
+            return Ok((None, false, false));
         };
-        return Ok((Some(sid), gm));
+        return Ok((Some(sid), true, gm));
     }
 
     // 0b. Linked worktree tier (T14869): outranks provider/pane/tab when bound
@@ -1044,7 +1080,7 @@ where
         if session_has_process_binding(conn, &sid)? {
             return Err(StoreError::Unsupported("session-has-process-binding"));
         }
-        return Ok((Some(sid), gm));
+        return Ok((Some(sid), false, gm));
     }
 
     // 1. Provider tier (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, ...).
@@ -1058,7 +1094,7 @@ where
             if row.bound_by_provider && session_has_process_binding(conn, &sid)? {
                 return Err(StoreError::Unsupported("provider-crash-resume-check"));
             }
-            return Ok((Some(sid), gm));
+            return Ok((Some(sid), row.bound_by_provider, gm));
         }
         // Unbound (or ended) provider falls through to `coarse = pane ?? tab`.
         if let Some(coarse_key) = multiplexer_key.or(terminal_key)
@@ -1072,7 +1108,7 @@ where
             // stays strictly read-only without dropping Node's write.
             return Err(StoreError::Unsupported("provider-adoption-write"));
         }
-        return Ok((None, false));
+        return Ok((None, false, false));
     }
 
     // 2 & 3. Coarse tier (`pane ?? tab`, no provider key).
@@ -1090,25 +1126,25 @@ where
             }
         }
         let Some(row) = read_binding(conn, coarse_key)? else {
-            return Ok((None, false));
+            return Ok((None, false, false));
         };
         let Some((sid, gm)) = load_active_session(conn, &row.session_id)? else {
-            return Ok((None, false));
+            return Ok((None, false, false));
         };
-        return Ok((Some(sid), gm));
+        return Ok((Some(sid), false, gm));
     }
 
     // 4. No env keys at all (and worktree absent or unbound).
     if !has_any_terminal_binding_row(conn)? {
-        return Ok((None, false));
+        return Ok((None, false, false));
     }
     match detect_ancestor() {
-        AncestorKind::None => Ok((None, false)),
+        AncestorKind::None => Ok((None, false, false)),
         AncestorKind::Shell => {
             if has_any_process_binding_row(conn)? {
                 Err(StoreError::Unsupported("process-binding-lookup"))
             } else {
-                Ok((None, false))
+                Ok((None, false, false))
             }
         }
         AncestorKind::Harness => Err(StoreError::Unsupported("harness-ancestor-present")),

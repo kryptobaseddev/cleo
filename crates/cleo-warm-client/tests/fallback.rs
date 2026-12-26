@@ -991,3 +991,221 @@ fn xdg_runtime_dir_uses_per_socket_token_file() {
     let _ = std::fs::remove_dir_all(&short_xdg);
     let _ = std::fs::remove_dir_all(&xdg);
 }
+
+#[test]
+fn native_session_status_avoids_node_when_bound_and_falls_back_when_ineligible() {
+    let f = Fixture::new();
+    let project = f.root.join("proj");
+    std::fs::create_dir_all(project.join(".cleo")).unwrap();
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(
+        project.join(".cleo/project-info.json"),
+        r#"{"projectId":"proj_status_1"}"#,
+    )
+    .unwrap();
+    std::fs::copy(
+        env!("CARGO_BIN_EXE_cleo-warm"),
+        f.root.join("bin/cleo-warm"),
+    )
+    .unwrap();
+
+    let sid = "ses_20261225060017_19ab4e";
+    let huge_sid = "ses_20261225050000_abcdef";
+    {
+        let conn = rusqlite::Connection::open(project.join(".cleo/cleo.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE main.__drizzle_migrations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hash TEXT NOT NULL,
+                created_at NUMERIC,
+                name TEXT,
+                applied_at TEXT
+            );
+            CREATE TABLE main.tasks_tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                claimed_by_session TEXT,
+                lease_expires_at TEXT
+            );
+            CREATE TABLE main.tasks_schema_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE main.tasks_sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                scope_json TEXT NOT NULL DEFAULT '{}',
+                current_task TEXT,
+                task_started_at TEXT,
+                agent TEXT,
+                notes_json TEXT DEFAULT '[]',
+                tasks_completed_json TEXT DEFAULT '[]',
+                tasks_created_json TEXT DEFAULT '[]',
+                handoff_json TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                previous_session_id TEXT,
+                next_session_id TEXT,
+                parent_session_id TEXT,
+                spawned_by_session_id TEXT,
+                agent_identifier TEXT,
+                handoff_consumed_at TEXT,
+                handoff_consumed_by TEXT,
+                debrief_json TEXT,
+                stats_json TEXT,
+                resume_count INTEGER,
+                grade_mode INTEGER,
+                agent_handle TEXT,
+                scope_kind TEXT,
+                scope_id TEXT,
+                last_activity TEXT,
+                injection_version TEXT
+            );
+            CREATE TABLE main.session_terminal_bindings (
+                binding_key TEXT PRIMARY KEY,
+                key_source TEXT NOT NULL,
+                key_kind TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                bound_by_provider INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        for (name, hash) in cleo_store::schema_versions::PROJECT_REQUIRED_MIGRATIONS {
+            conn.execute(
+                "INSERT INTO main.__drizzle_migrations (hash, created_at, name) VALUES (?1, 1, ?2)",
+                rusqlite::params![hash, name],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO main.tasks_tasks (id, title, status) VALUES ('T1', 'native focus task', 'pending')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, '{\"currentTask\":\"T1\",\"sessionNotes\":[]}')",
+            [format!("focus_state:{sid}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (id, name, status, scope_json, started_at)
+             VALUES (?1, 'native-status', 'active', '{\"type\":\"global\"}', '2026-12-25T06:00:17.000Z')",
+            [sid],
+        )
+        .unwrap();
+        let big = format!("{{\"note\":\"{}\"}}", "z".repeat(9500));
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (id, name, status, scope_json, started_at, ended_at, debrief_json)
+             VALUES (?1, 'huge', 'ended', '{\"type\":\"global\"}', '2026-12-25T05:00:00.000Z', '2026-12-25T05:10:00.000Z', ?2)",
+            rusqlite::params![huge_sid, big],
+        )
+        .unwrap();
+    }
+
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_status = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cleo-warm"));
+        cmd.args(args)
+            .current_dir(&project)
+            .env("HOME", &f.root)
+            .env("CLEO_HOME", &f.home)
+            .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+            .env("CLEO_WARM", "0")
+            .env("PATH", &path)
+            .env_remove("CLEO_NATIVE")
+            .env_remove("CLEO_DIR")
+            .env_remove("CLEO_ROOT")
+            .env_remove("CLEO_PROJECT_ROOT")
+            .env_remove("CLEO_WORKTREE_ROOT")
+            .env_remove("CLEO_SESSION_ID")
+            .env_remove("CLEO_SESSION")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("AIDER_SESSION_ID")
+            .env_remove("CLEO_AGENT_ID")
+            .env_remove("CLEO_SESSION_GRADE");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. Explicitly bound active session answers natively (exit 0, never invokes fake node exit 7).
+    let ok = run_status(&["session", "status"], &[("CLEO_SESSION_ID", sid)]);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(parsed["success"], true);
+    assert_eq!(parsed["data"]["session"]["hasActiveSession"], true);
+    assert_eq!(parsed["data"]["session"]["session"]["id"], sid);
+    assert_eq!(parsed["data"]["session"]["bindingSource"], "env");
+    assert_eq!(parsed["data"]["session"]["taskWork"]["currentTask"], "T1");
+    assert_eq!(parsed["meta"]["operation"], "session.status");
+
+    // 2. Launcher routes `session status` natively unless CLEO_NATIVE=0.
+    let launcher_sh =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/cleo/bin/launcher.sh");
+    let launched = Command::new("/bin/sh")
+        .current_dir(&project)
+        .env("HOME", &f.root)
+        .env("CLEO_HOME", &f.home)
+        .env("CLEO_PKG_DIR", &f.root)
+        .env("CLEO_WARM", "0")
+        .env("CLEO_SESSION_ID", sid)
+        .env("PATH", &path)
+        .env_remove("CLEO_NATIVE")
+        .env_remove("CLEO_DIR")
+        .env_remove("CLEO_ROOT")
+        .env_remove("CLEO_PROJECT_ROOT")
+        .env_remove("CLEO_WORKTREE_ROOT")
+        .env_remove("CLEO_AGENT_ID")
+        .arg(&launcher_sh)
+        .args(["session", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(launched.status.code(), Some(0));
+    let launched_json: serde_json::Value = serde_json::from_slice(&launched.stdout).unwrap();
+    assert_eq!(launched_json["data"]["session"]["session"]["id"], sid);
+
+    // 3. Ineligible cases fall back cleanly to fake node (exit 7) before printing stdout.
+    for (args, env) in [
+        (
+            &["session", "status"][..],
+            vec![("CLEO_SESSION_ID", sid), ("CLEO_NATIVE", "0")],
+        ),
+        (
+            &["session", "status", "--human"],
+            vec![("CLEO_SESSION_ID", sid)],
+        ),
+        (
+            &["session", "status", "--help"],
+            vec![("CLEO_SESSION_ID", sid)],
+        ),
+        (&["session", "status"], vec![]), // unbound
+        (
+            &["session", "status", "--session", huge_sid],
+            vec![("CLEO_SESSION_ID", sid)],
+        ), // >8192 B cap
+        (
+            &["session", "status", "--session", "bad"],
+            vec![("CLEO_SESSION_ID", sid)],
+        ),
+    ] {
+        let out = run_status(args, &env);
+        assert_eq!(
+            out.status.code(),
+            Some(7),
+            "expected fallback for args={args:?} env={env:?}, got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

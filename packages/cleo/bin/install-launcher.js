@@ -74,6 +74,8 @@ export function launcherPrelude(heapMb, shebang = SH_SHEBANG) {
     'show) if { [ "${CLEO_NATIVE-}" != 0 ] || { [ "${CLEO_WARM-}" != 0 ] && { [ "${CLEO_WARM-}" = 1 ] || [ "${CLEO_WARM_AUTOSTART-}" = 1 ] || ' +
     '{ [ -z "${CI-}${VITEST-}${NODE_TEST_CONTEXT-}${JEST_WORKER_ID-}" ] && [ "${NODE_ENV-}" != test ]; }; }; }; } && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then ' +
     'CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="$CLEO_LAUNCH_HEAP_MB" exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"; fi ;; ' +
+    'session) if [ "${2-}" = status ] && [ "${CLEO_NATIVE-}" != 0 ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then ' +
+    'CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="$CLEO_LAUNCH_HEAP_MB" exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"; fi ;; ' +
     'find|current|next|list) if [ "${CLEO_WARM-}" != 0 ] && { [ "${CLEO_WARM-}" = 1 ] || [ "${CLEO_WARM_AUTOSTART-}" = 1 ] || ' +
     '{ [ -z "${CI-}${VITEST-}${NODE_TEST_CONTEXT-}${JEST_WORKER_ID-}" ] && [ "${NODE_ENV-}" != test ]; }; } && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then ' +
     'CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="$CLEO_LAUNCH_HEAP_MB" exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"; fi ;; esac; ' +

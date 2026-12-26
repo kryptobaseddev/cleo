@@ -17,6 +17,7 @@
 pub mod ordered_json;
 pub mod project;
 pub mod session;
+pub mod session_status;
 pub mod show;
 
 use rusqlite::{Connection, OpenFlags};

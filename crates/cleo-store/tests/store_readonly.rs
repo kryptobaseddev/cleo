@@ -13,6 +13,7 @@ use cleo_store::session::{
     AncestorKind, ProcessRow, classify_ancestor_anchor, is_command_string_shell, program_name,
     resolve_env_terminal_keys,
 };
+use cleo_store::session_status::{SessionStatusRequest, execute_session_status_with_hooks};
 use cleo_store::show::{
     ShowRequest, execute_show_with_all_hooks, execute_show_with_env, execute_show_with_hooks,
     normalize_task_id,
@@ -1227,5 +1228,622 @@ fn show_handles_mvi_full_field_archived_and_not_found() -> Result<(), Box<dyn st
     );
     assert_eq!(normalize_task_id("t042").ok().as_deref(), Some("T042"));
     assert!(normalize_task_id("T1000000").is_err());
+    Ok(())
+}
+
+/// Seed a temporary `SQLite` store by executing the real Drizzle project
+/// migration SQL files in `packages/core/migrations/drizzle-cleo-project`
+/// (catches twin-table drift such as `main.tasks_schema_meta` vs `schema_meta`).
+fn seed_real_drizzle_project_db(path: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "CREATE TABLE main.__drizzle_migrations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            hash TEXT NOT NULL,
+            created_at NUMERIC,
+            name TEXT,
+            applied_at TEXT
+        );",
+    )?;
+    let migrations_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/core/migrations/drizzle-cleo-project");
+    for (name, hash) in schema_versions::PROJECT_REQUIRED_MIGRATIONS {
+        let sql_path = migrations_dir.join(name).join("migration.sql");
+        let sql = std::fs::read_to_string(&sql_path)
+            .map_err(|e| format!("failed to read migration {}: {e}", sql_path.display()))?;
+        for stmt in sql.split("--> statement-breakpoint") {
+            let trimmed = stmt.trim();
+            if !trimmed.is_empty() {
+                conn.execute_batch(trimmed).map_err(|e| {
+                    format!(
+                        "migration {name} failed on `{}`: {e}",
+                        &trimmed[..trimmed.len().min(120)]
+                    )
+                })?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO main.__drizzle_migrations (hash, created_at, name) VALUES (?1, 1, ?2)",
+            rusqlite::params![hash, name],
+        )?;
+    }
+    Ok(conn)
+}
+
+#[test]
+fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(cleo_dir.join("audit"))?;
+    let db_path = cleo_dir.join("cleo.db");
+    let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_798_156_800);
+
+    let active_id = "ses_20261225060017_19ab4e";
+    let ended_id = "ses_20261225050000_abcdef";
+    let huge_id = "ses_20261225040000_123456";
+    let legacy_id = "ses_20261225030000_654321";
+
+    {
+        let conn = seed_real_drizzle_project_db(&db_path)?;
+        conn.execute(
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+             VALUES ('T1', 'live task', 'live body', 'pending', 'medium', 'work', 'feature', '2026-12-25T00:00:00.000Z', 0)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version, pipeline_stage)
+             VALUES ('T2', 'done task', 'done body', 'done', 'medium', 'work', 'feature', '2026-12-25T00:00:00.000Z', 0, 'contribution')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (
+                id, name, status, scope_json, started_at, notes_json, tasks_completed_json,
+                tasks_created_json, agent_handle, scope_kind
+             ) VALUES (
+                ?1, 'active-sess', 'active', '{\"type\":\"global\"}', '2026-12-25T06:00:17.000Z',
+                '[\"note-1\"]', '[]', '[]', 'worker-a', 'global'
+             )",
+            [active_id],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (
+                id, name, status, scope_json, started_at, ended_at, notes_json
+             ) VALUES (
+                ?1, 'ended-sess', 'ended', '{\"type\":\"global\"}', '2026-12-25T05:00:00.000Z',
+                '2026-12-25T05:30:00.000Z', '[]'
+             )",
+            [ended_id],
+        )?;
+        let big_debrief = format!("{{\"handoff\":{{\"note\":\"{}\"}}}}", "x".repeat(9500));
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (
+                id, name, status, scope_json, started_at, ended_at, debrief_json
+             ) VALUES (
+                ?1, 'huge-sess', 'ended', '{\"type\":\"global\"}', '2026-12-25T04:00:00.000Z',
+                '2026-12-25T04:30:00.000Z', ?2
+             )",
+            rusqlite::params![huge_id, big_debrief],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (
+                id, name, status, scope_json, started_at
+             ) VALUES (
+                ?1, 'legacy-sess', 'active', '{\"type\":\"global\"}', '2026-12-25T03:00:00.000Z'
+             )",
+            [legacy_id],
+        )?;
+        // Per-session focus in main.tasks_schema_meta (T12535 twin table):
+        // active_id points to live T1; ended_id points to stale done T2.
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, '{\"currentTask\":\"T1\",\"sessionNotes\":[]}')",
+            [format!("focus_state:{active_id}")],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, '{\"currentTask\":\"T2\",\"sessionNotes\":[]}')",
+            [format!("focus_state:{ended_id}")],
+        )?;
+        // Legacy global focus points to live T1 (triggers adoption fallback for legacy_id).
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES ('focus_state', '{\"currentTask\":\"T1\"}')",
+            [],
+        )?;
+        // Provider binding to active_id (`bound_by_provider = 1`) for recordHarness guard check.
+        conn.execute(
+            "INSERT INTO main.session_terminal_bindings (binding_key, key_source, key_kind, session_id, bound_by_provider)
+             VALUES ('env:CLAUDE_CODE_SESSION_ID=prov-1', 'CLAUDE_CODE_SESSION_ID', 'provider', ?1, 1)",
+            [active_id],
+        )?;
+    }
+
+    std::fs::write(
+        cleo_dir.join(format!("audit/session-override-count.{active_id}.json")),
+        r#"{"sessionId":"ses_20261225060017_19ab4e","count":3}"#,
+    )?;
+
+    let store = ProjectStore::open_readonly(&db_path)?;
+
+    // 1. Bound active session via CLEO_SESSION_ID.
+    let active_res = execute_session_status_with_hooks(
+        &store,
+        &SessionStatusRequest {
+            explicit_session_id: None,
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            project_root: dir.path(),
+            caller_worktree_root: None,
+        },
+        now,
+        &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+        &|| AncestorKind::None,
+    )?;
+    assert_eq!(active_res.exit_code, 0);
+    let parsed = OrderedJson::parse(&active_res.stdout)?;
+    assert_eq!(
+        extract_by_json_pointer(&parsed, "/data/session/hasActiveSession"),
+        Some(&OrderedJson::Bool(true))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed, "/data/session/bindingSource"),
+        Some(&OrderedJson::string("env"))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed, "/data/session/taskWork/currentTask"),
+        Some(&OrderedJson::string("T1"))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed, "/data/session/overrideCount"),
+        Some(&OrderedJson::uint(3))
+    );
+    // Empty arrays are omitted (matching safeParseJsonArray); non-empty notes stay.
+    assert_eq!(
+        extract_by_json_pointer(&parsed, "/data/session/session/tasksCompleted"),
+        None
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed, "/data/session/session/notes/0"),
+        Some(&OrderedJson::string("note-1"))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed, "/meta/sessionId"),
+        Some(&OrderedJson::string(active_id))
+    );
+
+    // 2. Explicit --session on ended row with stale focus pointer (T2 is done).
+    let ended_res = execute_session_status_with_hooks(
+        &store,
+        &SessionStatusRequest {
+            explicit_session_id: Some(ended_id),
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            project_root: dir.path(),
+            caller_worktree_root: None,
+        },
+        now,
+        &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+        &|| AncestorKind::None,
+    )?;
+    let parsed_ended = OrderedJson::parse(&ended_res.stdout)?;
+    assert_eq!(
+        extract_by_json_pointer(&parsed_ended, "/data/session/hasActiveSession"),
+        Some(&OrderedJson::Bool(false))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed_ended, "/data/session/callerSessionId"),
+        Some(&OrderedJson::string(active_id))
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed_ended, "/data/session/bindingSource"),
+        None
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed_ended, "/data/session/taskWork/currentTask"),
+        Some(&OrderedJson::Null)
+    );
+    assert_eq!(
+        extract_by_json_pointer(&parsed_ended, "/data/session/staleFocus/status"),
+        Some(&OrderedJson::string("done"))
+    );
+
+    // 3. Oversized (> 8192 B) session falls back on default, succeeds with --full and --field.
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: Some(huge_id),
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+            &|| AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("envelope-byte-cap"))
+    ));
+    let full_huge = execute_session_status_with_hooks(
+        &store,
+        &SessionStatusRequest {
+            explicit_session_id: Some(huge_id),
+            full: true,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            project_root: dir.path(),
+            caller_worktree_root: None,
+        },
+        now,
+        &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+        &|| AncestorKind::None,
+    )?;
+    assert!(full_huge.stdout.len() > 9500);
+    let field_huge = execute_session_status_with_hooks(
+        &store,
+        &SessionStatusRequest {
+            explicit_session_id: Some(huge_id),
+            full: false,
+            field_pointer: Some("/data/session/session/id"),
+            project_root_display: Some("~/fixture"),
+            project_root: dir.path(),
+            caller_worktree_root: None,
+        },
+        now,
+        &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+        &|| AncestorKind::None,
+    )?;
+    assert_eq!(field_huge.stdout, format!("{huge_id}\n"));
+
+    // 4. Legacy focus adoption guard: legacy_id has no focus_state:<id> and legacy focus points to live T1.
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: None,
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| (k == "CLEO_SESSION_ID").then(|| legacy_id.to_owned()),
+            &|| AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("legacy-focus-adopt-write"))
+    ));
+
+    // 5. Unbound, missing, invalid (including multi-byte UTF-8), and harness-record-write-check fall back cleanly.
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: None,
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|_| None,
+            &|| AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("unbound-session"))
+    ));
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: Some("bad"),
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+            &|| AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("invalid-session-id"))
+    ));
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: Some("ses_1234567890123é_abcde"),
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+            &|| AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("invalid-session-id"))
+    ));
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: Some("ses_20261225099999_000000"),
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+            &|| AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("session-not-found"))
+    ));
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: None,
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| (k == "CLAUDE_CODE_SESSION_ID").then(|| "prov-1".to_owned()),
+            &|| AncestorKind::Harness,
+        ),
+        Err(StoreError::Unsupported("harness-record-write-check"))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn session_status_falls_back_on_bare_schema_meta_drain_surrogates_and_unsafe_js_numbers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(cleo_dir.join("audit"))?;
+    let db_path = cleo_dir.join("cleo.db");
+    let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_798_156_800);
+
+    let clean_id = "ses_20261225060001_aaaaaa";
+    let surr_notes_id = "ses_20261225060002_bbbbbb";
+    let surr_stats_id = "ses_20261225060003_cccccc";
+    let surr_focus_id = "ses_20261225060004_dddddd";
+    let float_stats_id = "ses_20261225060005_eeeeee";
+    let negzero_stats_id = "ses_20261225060006_ffffff";
+    let big_int_stats_id = "ses_20261225060007_111111";
+    let null_scope_id = "ses_20261225060008_222222";
+    let bad_override_id = "ses_20261225060009_333333";
+    let int_key_scope_id = "ses_20261225060010_444444";
+    let int_key_notes_id = "ses_20261225060011_555555";
+    let int_key_focus_id = "ses_20261225060012_666666";
+    let non_str_focus_id = "ses_20261225060013_777777";
+
+    {
+        let conn = seed_real_drizzle_project_db(&db_path)?;
+        let insert_sess = |id: &str, scope: &str, notes: &str, stats: Option<&str>| {
+            conn.execute(
+                "INSERT INTO main.tasks_sessions (
+                    id, name, status, scope_json, started_at, notes_json, stats_json
+                 ) VALUES (?1, ?1, 'active', ?2, '2026-12-25T06:00:00.000Z', ?3, ?4)",
+                rusqlite::params![id, scope, notes, stats],
+            )
+        };
+        insert_sess(clean_id, r#"{"type":"global"}"#, "[]", None)?;
+        insert_sess(
+            surr_notes_id,
+            r#"{"type":"global"}"#,
+            r#"["lone-\ud83d"]"#,
+            None,
+        )?;
+        insert_sess(
+            surr_stats_id,
+            r#"{"type":"global"}"#,
+            "[]",
+            Some(r#"{"tag":"\udc00"}"#),
+        )?;
+        insert_sess(surr_focus_id, r#"{"type":"global"}"#, "[]", None)?;
+        insert_sess(
+            float_stats_id,
+            r#"{"type":"global"}"#,
+            "[]",
+            Some(r#"{"ratio":0.000001}"#),
+        )?;
+        insert_sess(
+            negzero_stats_id,
+            r#"{"type":"global"}"#,
+            "[]",
+            Some(r#"{"z":-0}"#),
+        )?;
+        insert_sess(
+            big_int_stats_id,
+            r#"{"type":"global"}"#,
+            "[]",
+            Some(r#"{"big":9007199254740992}"#),
+        )?;
+        insert_sess(null_scope_id, "null", "[]", None)?;
+        insert_sess(bad_override_id, r#"{"type":"global"}"#, "[]", None)?;
+        insert_sess(
+            int_key_scope_id,
+            r#"{"type":"global","10":"x","2":"y"}"#,
+            "[]",
+            None,
+        )?;
+        insert_sess(
+            int_key_notes_id,
+            r#"{"type":"global"}"#,
+            r#"[{"b":1,"7":2}]"#,
+            None,
+        )?;
+        insert_sess(int_key_focus_id, r#"{"type":"global"}"#, "[]", None)?;
+        insert_sess(non_str_focus_id, r#"{"type":"global"}"#, "[]", None)?;
+
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                format!("focus_state:{surr_focus_id}"),
+                r#"{"currentTask":null,"sessionNotes":["\ud83d"]}"#
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                format!("focus_state:{int_key_focus_id}"),
+                r#"{"currentTask":"T1","10":1,"2":2}"#
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO main.tasks_schema_meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                format!("focus_state:{non_str_focus_id}"),
+                r#"{"currentTask":5}"#
+            ],
+        )?;
+    }
+
+    std::fs::write(
+        cleo_dir.join(format!(
+            "audit/session-override-count.{bad_override_id}.json"
+        )),
+        r#"{"sessionId":"\ud83d","count":1}"#,
+    )?;
+
+    let run_for = |store: &ProjectStore, sid: &str| {
+        execute_session_status_with_hooks(
+            store,
+            &SessionStatusRequest {
+                explicit_session_id: None,
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| (k == "CLEO_SESSION_ID").then(|| sid.to_owned()),
+            &|| AncestorKind::None,
+        )
+    };
+
+    {
+        let store = ProjectStore::open_readonly(&db_path)?;
+        assert!(run_for(&store, clean_id).is_ok());
+        assert!(matches!(
+            run_for(&store, surr_notes_id),
+            Err(StoreError::Unsupported("json-parse-fallback"))
+        ));
+        assert!(matches!(
+            run_for(&store, surr_stats_id),
+            Err(StoreError::Unsupported("json-parse-fallback"))
+        ));
+        assert!(matches!(
+            run_for(&store, surr_focus_id),
+            Err(StoreError::Unsupported("json-parse-fallback"))
+        ));
+        assert!(matches!(
+            run_for(&store, float_stats_id),
+            Err(StoreError::Unsupported("non-safe-js-number"))
+        ));
+        assert!(matches!(
+            run_for(&store, negzero_stats_id),
+            Err(StoreError::Unsupported("non-safe-js-number"))
+        ));
+        assert!(matches!(
+            run_for(&store, big_int_stats_id),
+            Err(StoreError::Unsupported("non-safe-js-number"))
+        ));
+        assert!(matches!(
+            run_for(&store, null_scope_id),
+            Err(StoreError::Unsupported("null-scope-json"))
+        ));
+        assert!(matches!(
+            run_for(&store, bad_override_id),
+            Err(StoreError::Unsupported("json-parse-fallback"))
+        ));
+        assert!(matches!(
+            run_for(&store, int_key_scope_id),
+            Err(StoreError::Unsupported("js-array-index-object-key"))
+        ));
+        assert!(matches!(
+            run_for(&store, int_key_notes_id),
+            Err(StoreError::Unsupported("js-array-index-object-key"))
+        ));
+        assert!(matches!(
+            run_for(&store, int_key_focus_id),
+            Err(StoreError::Unsupported("js-array-index-object-key"))
+        ));
+        assert!(matches!(
+            run_for(&store, non_str_focus_id),
+            Err(StoreError::Unsupported("non-string-focus-current-task"))
+        ));
+        assert!(matches!(
+            execute_session_status_with_hooks(
+                &store,
+                &SessionStatusRequest {
+                    explicit_session_id: None,
+                    full: false,
+                    field_pointer: Some(""),
+                    project_root_display: Some("~/fixture"),
+                    project_root: dir.path(),
+                    caller_worktree_root: None,
+                },
+                now,
+                &|k| (k == "CLEO_SESSION_ID").then(|| clean_id.to_owned()),
+                &|| AncestorKind::None,
+            ),
+            Err(StoreError::Unsupported("non-pointer-field"))
+        ));
+        assert!(matches!(
+            execute_show_with_env(
+                &store,
+                &ShowRequest {
+                    raw_task_id: "T1",
+                    full: false,
+                    field_pointer: Some(""),
+                    project_root_display: Some("~/fixture"),
+                    cleo_dir: &cleo_dir,
+                    caller_worktree_root: None,
+                },
+                |_| None,
+            ),
+            Err(StoreError::Unsupported("legacy-field-name"))
+        ));
+    }
+
+    // Non-carried `backfill:*` rows in bare main.schema_meta (seeded by legacy migrations)
+    // do NOT force fallback; only uncollapsed carried rows do.
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS main.schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO main.schema_meta (key, value) VALUES ('backfill:t877', '1');",
+        )?;
+    }
+    let store_backfill = ProjectStore::open_readonly(&db_path)?;
+    assert!(run_for(&store_backfill, clean_id).is_ok());
+
+    // Uncollapsed carried row in bare main.schema_meta forces fallback so Node collapses it.
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute(
+            "INSERT INTO main.schema_meta (key, value) VALUES ('focus_state', '{\"currentTask\":\"T1\"}')",
+            [],
+        )?;
+    }
+    let store_after = ProjectStore::open_readonly(&db_path)?;
+    assert!(matches!(
+        run_for(&store_after, clean_id),
+        Err(StoreError::Unsupported("legacy-schema-meta-drain"))
+    ));
+
     Ok(())
 }
