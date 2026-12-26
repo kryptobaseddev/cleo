@@ -184,7 +184,12 @@ function parseCheckpoint(value: unknown): LeadCrashCheckpoint | null {
   return parsed.success ? parsed.data : null;
 }
 
-/** The recorded local incumbent, without a remote probe or a claim to transfer authority. */
+/**
+ * Read the recorded incumbent without probing remote services or transferring authority.
+ * @param projectRoot - Project directory.
+ * @returns The validated active checkpoint, or null when there is none.
+ * @example Read the incumbent ID with `(await readActiveLeadSeat(root))?.sessionId`.
+ */
 export async function readActiveLeadSeat(projectRoot: string) {
   const accessor = await getTaskAccessor(projectRoot);
   const seat = parseCheckpoint(await accessor.getMetaValue(LEAD_CHECKPOINT_KEY));

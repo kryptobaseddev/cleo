@@ -133,7 +133,15 @@ async function conflicts(root: string, target?: string) {
   return duplicates;
 }
 
-/** Serialize the check, activation and binding in the accessor's BEGIN IMMEDIATE. */
+/**
+ * Serialize the check, activation and binding in the accessor's BEGIN IMMEDIATE.
+ * @param root - Project directory.
+ * @param accessor - Accessor for that project.
+ * @param sessionId - Session being resumed.
+ * @param activate - Write activation and focus changes after winning the seat.
+ * @returns The terminal key kinds that now identify this caller.
+ * @example Adopt an active session with `await resumeAsHolder(root, accessor, id)`.
+ */
 export function resumeAsHolder(
   root: string,
   accessor: DataAccessor,
@@ -149,7 +157,13 @@ export function resumeAsHolder(
   );
 }
 
-/** List local active copies, excluding sessions proven gone. Omit empty diagnostics. */
+/**
+ * List local active copies, excluding sessions proven gone.
+ * @param root - Project directory.
+ * @param all - Include every copy for the detailed worker inventory.
+ * @returns A bounded report by default, with empty diagnostics omitted.
+ * @example Read the full inventory with `await duplicateSessions(root, true)`.
+ */
 export async function duplicateSessions(
   root: string,
   all = false,
@@ -175,7 +189,13 @@ export async function duplicateSessions(
       };
 }
 
-/** Refuse the losing copy before any side effect, including explicit env or adapter bindings. */
+/**
+ * Refuse a duplicate before the caller acts on an explicit or inferred binding.
+ * @param root - Project directory, defaulting to the caller's project.
+ * @param sessionId - Resolved session ID, or omit to resolve without rebinding.
+ * @throws CleoError naming the holder when another conversation owns the seat.
+ * @example Check the current sender with `await assertSessionHolder()` before transport.
+ */
 export async function assertSessionHolder(
   root = getProjectRoot(),
   sessionId?: string,
