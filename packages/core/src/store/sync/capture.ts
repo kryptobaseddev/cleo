@@ -53,7 +53,7 @@ import {
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
-import { tableColumns } from '../sqlite-native.js';
+import { prefetchTableColumns, tableColumns } from '../sqlite-native.js';
 import { classifyTable, retiredSyncColumns } from '../table-classification.js';
 import { readSyncFlags, setSyncFlag, syncSetTables } from './flags.js';
 import { mergeGroupsOf } from './merge/rules.js';
@@ -671,8 +671,10 @@ export function captureRekeyAnnouncement(
 
 /** Every capture trigger for the store's sync set. */
 export function generateCaptureTriggers(db: DatabaseSync, scope: TableScope): CaptureTrigger[] {
+  const tables = syncSetTables(scope);
+  prefetchTableColumns(db, tables);
   const out: CaptureTrigger[] = [];
-  for (const table of syncSetTables(scope)) {
+  for (const table of tables) {
     const def = captureTableDef(db, scope, table);
     if (def) out.push(...captureTriggers(def));
   }
