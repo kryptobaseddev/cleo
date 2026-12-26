@@ -1556,6 +1556,181 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
       expect(recycledReal.status).toBe(recycledNode.status);
       expect(normalizeEnvelope(recycledReal.stdout)).toBe(normalizeEnvelope(recycledNode.stdout));
 
+      // T15427 MEDIUM-1: Real OwnHarness path (`cleo` spawned directly under a named
+      // `claude.js` ancestor so `programName` resolves to `claude` in both Node and Rust).
+      // Verifies both: (a) recorded OwnHarness row answers natively byte-for-byte with
+      // identical `session_terminal_bindings` rows; (b) unrecorded OwnHarness row falls
+      // back to Node so Node records the `harness:claude:<pid>@<lstart>` row.
+      const claudeScriptPath = join(rootDir, 'claude.js');
+      writeFileSync(
+        claudeScriptPath,
+        [
+          "const { spawnSync } = require('node:child_process');",
+          'const spec = JSON.parse(process.env.T15427_HARNESS_SPEC);',
+          'const results = [];',
+          'for (const step of spec.steps) {',
+          '  const r = spawnSync(step.cmd, step.args, { cwd: step.cwd, env: step.env, encoding: "utf8", timeout: 30000 });',
+          '  results.push({ label: step.label, status: r.status, stdout: r.stdout, stderr: r.stderr });',
+          '}',
+          'const lstart = spawnSync("ps", ["-o", "lstart=", "-p", String(process.pid)], { encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C", LANG: "C" } }).stdout.trim().replace(/\\s+/g, " ");',
+          'process.stdout.write(JSON.stringify({ pid: process.pid, lstart, results }));',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      const ownHarnessEnv = { CLAUDE_CODE_SESSION_ID: 't15427-own-harness-1' };
+      const cli = nodeCli as NonNullable<typeof nodeCli>;
+      const ownHarnessRun = spawnSync(process.execPath, [claudeScriptPath], {
+        cwd: bindProject,
+        env: {
+          ...process.env,
+          T15427_HARNESS_SPEC: JSON.stringify({
+            steps: [
+              // 1. Start session directly under `claude.js` -> Node writes exact OwnHarness row.
+              {
+                label: 'start',
+                cmd: cli.cmd,
+                args: [
+                  ...cli.prefixArgs,
+                  'session',
+                  'start',
+                  '--scope',
+                  'global',
+                  '--name',
+                  't15427-own-harness',
+                ],
+                cwd: bindProject,
+                env: baseEnv(fixtureHome, ownHarnessEnv),
+              },
+              // 2. Native strict (fake node) answers from the OwnHarness branch with exit 0.
+              {
+                label: 'native',
+                cmd: nativeBin as string,
+                args: ['show', activeTaskId],
+                cwd: bindProject,
+                env: baseEnv(fixtureHome, {
+                  CLEO_NATIVE: '1',
+                  CLEO_WARM_DIRECT: BIN_DIR,
+                  PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+                  ...ownHarnessEnv,
+                }),
+              },
+              // 3. Direct Node answers identically.
+              {
+                label: 'node',
+                cmd: cli.cmd,
+                args: [...cli.prefixArgs, 'show', activeTaskId],
+                cwd: bindProject,
+                env: baseEnv(fixtureHome, ownHarnessEnv),
+              },
+            ],
+          }),
+        },
+        encoding: 'utf8',
+        timeout: 45_000,
+      });
+      expect(ownHarnessRun.status, ownHarnessRun.stderr).toBe(0);
+      const ownPayload = JSON.parse(ownHarnessRun.stdout) as {
+        pid: number;
+        lstart: string;
+        results: Array<{ label: string; status: number | null; stdout: string; stderr: string }>;
+      };
+      const [ownStart, ownNative, ownNode] = ownPayload.results;
+      expect(ownStart?.status, ownStart?.stderr).toBe(0);
+      const sesOwnHarness = (JSON.parse(ownStart!.stdout) as { data: { id: string } }).data.id;
+      expect(ownNative?.status, `OwnHarness native stderr=${ownNative?.stderr}`).toBe(0);
+      expect(ownNode?.status, `OwnHarness node stderr=${ownNode?.stderr}`).toBe(0);
+      expect(normalizeEnvelope(ownNative!.stdout), 'OwnHarness byte parity').toBe(
+        normalizeEnvelope(ownNode!.stdout),
+      );
+      expect(JSON.parse(ownNative!.stdout).meta.sessionId).toBe(sesOwnHarness);
+
+      // Verify the exact OwnHarness binding row exists and neither call added unexpected rows.
+      const ownCheckDb = new DatabaseSync(join(bindProject, '.cleo/cleo.db'), { readOnly: true }); // db-open-allowed: verify OwnHarness binding rows
+      const ownRows = ownCheckDb
+        .prepare(
+          'SELECT binding_key, key_source, key_kind, session_id, bound_by_provider FROM session_terminal_bindings WHERE session_id = ? ORDER BY binding_key',
+        )
+        .all(sesOwnHarness) as Array<{
+        binding_key: string;
+        key_source: string;
+        key_kind: string;
+        session_id: string;
+        bound_by_provider: number;
+      }>;
+      ownCheckDb.close();
+      expect(ownRows).toEqual([
+        {
+          binding_key: `env:CLAUDE_CODE_SESSION_ID=${ownHarnessEnv.CLAUDE_CODE_SESSION_ID}`,
+          key_source: 'CLAUDE_CODE_SESSION_ID',
+          key_kind: 'provider',
+          session_id: sesOwnHarness,
+          bound_by_provider: 1,
+        },
+        {
+          binding_key: `harness:claude:${ownPayload.pid}@${ownPayload.lstart}|env:CLAUDE_CODE_SESSION_ID=${ownHarnessEnv.CLAUDE_CODE_SESSION_ID}`,
+          key_source: 'process',
+          key_kind: 'harness',
+          session_id: sesOwnHarness,
+          bound_by_provider: 1,
+        },
+      ]);
+
+      // Unrecorded OwnHarness ancestor (new claude.js PID resuming existing session):
+      // native must fall back (`harness-record-write`, spy=91) so Node records its new harness row.
+      const unrecordedRun = spawnSync(process.execPath, [claudeScriptPath], {
+        cwd: bindProject,
+        env: {
+          ...process.env,
+          T15427_HARNESS_SPEC: JSON.stringify({
+            steps: [
+              {
+                label: 'spy',
+                cmd: nativeBin as string,
+                args: ['show', activeTaskId],
+                cwd: bindProject,
+                env: baseEnv(fixtureHome, {
+                  CLEO_NATIVE: '1',
+                  CLEO_WARM_DIRECT: BIN_DIR,
+                  PATH: `${fakeNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+                  ...ownHarnessEnv,
+                }),
+              },
+              {
+                label: 'real',
+                cmd: nativeBin as string,
+                args: ['show', activeTaskId],
+                cwd: bindProject,
+                env: baseEnv(fixtureHome, {
+                  CLEO_NATIVE: '1',
+                  CLEO_WARM_DIRECT: cli.directBinDir,
+                  PATH: `${realNodeDir}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
+                  ...ownHarnessEnv,
+                }),
+              },
+            ],
+          }),
+        },
+        encoding: 'utf8',
+        timeout: 45_000,
+      });
+      expect(unrecordedRun.status, unrecordedRun.stderr).toBe(0);
+      const unrecPayload = JSON.parse(unrecordedRun.stdout) as {
+        pid: number;
+        lstart: string;
+        results: Array<{ label: string; status: number | null; stdout: string; stderr: string }>;
+      };
+      expect(unrecPayload.results[0]?.status, 'unrecorded OwnHarness must fall back').toBe(91);
+      expect(unrecPayload.results[1]?.status, unrecPayload.results[1]?.stderr).toBe(0);
+      const unrecCheckDb = new DatabaseSync(join(bindProject, '.cleo/cleo.db'), { readOnly: true }); // db-open-allowed: verify Node fallback recorded new OwnHarness row
+      const recordedNewRow = unrecCheckDb
+        .prepare('SELECT binding_key FROM session_terminal_bindings WHERE binding_key = ?')
+        .get(
+          `harness:claude:${unrecPayload.pid}@${unrecPayload.lstart}|env:CLAUDE_CODE_SESSION_ID=${ownHarnessEnv.CLAUDE_CODE_SESSION_ID}`,
+        ) as { binding_key: string } | undefined;
+      unrecCheckDb.close();
+      expect(recordedNewRow).toBeDefined();
+
       // AC3: unset HOME and empty HOME="" must fall back to Node and match byte-for-byte.
       const envWithoutHome = baseEnv(fixtureHome, {
         CLEO_NATIVE: '1',

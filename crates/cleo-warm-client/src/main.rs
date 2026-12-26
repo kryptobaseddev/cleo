@@ -377,7 +377,7 @@ fn read_macos_process_entry(pid: u32) -> Option<ProcessEntry> {
             .next()
             .unwrap_or(token)
             .trim_start_matches('-')
-            .to_ascii_lowercase()
+            .to_owned()
     };
     let command = args
         .as_deref()

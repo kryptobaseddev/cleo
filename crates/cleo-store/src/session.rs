@@ -506,8 +506,9 @@ pub fn is_command_string_shell(args: &str) -> bool {
     false
 }
 
-/// Classify the caller's ancestor anchor (when `CLEO_AGENT_ID` is unset) using
-/// an injectable process-row reader so tests can exercise every branch
+/// Classify the caller's ancestor anchor when `CLEO_AGENT_ID` is unset.
+///
+/// Uses an injectable process-row reader so tests can exercise every branch
 /// deterministically. `launcher_pids` are CLEO's own launcher shells, which are
 /// skipped (T15661).
 #[must_use]
@@ -829,12 +830,16 @@ fn read_live_process_entry(pid: u32) -> Option<ProcessEntry> {
     let fields: Vec<&str> = after.split_whitespace().collect();
     let ppid: u32 = fields.get(1)?.parse().ok()?;
     // Field 22 of `/proc/<pid>/stat` is index 19 after `)` (`state`=0, `ppid`=1, ..., `starttime`=19).
+    // Assumes Linux `USER_HZ` / `CLK_TCK = 100` (standard on Linux x86_64/arm64);
+    // any clock/rounding divergence is caught by `compare_start_time_with_drift_guard`'s
+    // ±2 s `ps -o lstart=` fallback.
+    const LINUX_CLK_TCK: u64 = 100;
     let start_epoch_secs = fields
         .get(19)
         .and_then(|s| s.parse::<u64>().ok())
         .and_then(|ticks| {
             let btime = read_linux_boot_time()?;
-            let secs = i64::try_from(ticks / 100).ok()?;
+            let secs = i64::try_from(ticks / LINUX_CLK_TCK).ok()?;
             Some(btime + secs)
         });
     let started_at = start_epoch_secs.and_then(format_utc_lstart);

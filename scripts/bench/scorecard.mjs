@@ -926,8 +926,12 @@ export async function runScorecard(opts = {}) {
     );
   };
 
-  // Set up a provider-bound session carrying a live `harness:` process-binding
-  // row (T15427 AC2) for `bare:show-harness` and `native:show-harness`.
+  // Set up a real named harness ancestor (`claude.js`, resolved by `programName`
+  // to `claude`) carrying a provider-bound session whose `harness:claude:<pid>@<lstart>`
+  // row was recorded by `cleo session start` itself (T15427 AC2). Running both
+  // `bare:show-harness` and `native:show-harness` directly under this persistent
+  // `claude.js` worker exercises the real OwnHarness ancestor-walk + exact-row
+  // lookup path with zero wrapper-startup overhead in the measured wall time.
   const harnessBaseEnv = {
     ...sandbox.env,
     CLEO_WARM: '0',
@@ -946,55 +950,54 @@ export async function runScorecard(opts = {}) {
     timeout: 60_000,
     maxBuffer: 64 * 1024 * 1024,
   };
-  const harnessSessStart = runCheckedTimed(
-    process.execPath,
+
+  const claudeHarnessScript = join(sandbox.root, 'claude.js');
+  writeFileSync(
+    claudeHarnessScript,
     [
-      ...bareBaseArgs,
-      'session',
-      'start',
-      '--scope',
-      'global',
-      '--name',
-      'scorecard-harness',
-      '--agent',
-      'scorecard-harness',
-    ],
-    harnessBareExecOpts,
+      "const { spawnSync } = require('node:child_process');",
+      "const { createInterface } = require('node:readline');",
+      "const { performance } = require('node:perf_hooks');",
+      'process.stdout.write(JSON.stringify({ ready: true, pid: process.pid }) + "\\n");',
+      'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+      'rl.on("line", (line) => {',
+      '  if (!line) return;',
+      '  const req = JSON.parse(line);',
+      '  const t0 = performance.now();',
+      '  const r = spawnSync(req.cmd, req.args, { cwd: req.cwd, env: req.env, encoding: "utf8", timeout: 60000, maxBuffer: 64 * 1024 * 1024 });',
+      '  const wallMs = performance.now() - t0;',
+      '  process.stdout.write(JSON.stringify({ status: r.status, wallMs, stdout: r.stdout ?? "", stderr: r.stderr ?? "", error: r.error ? r.error.message : null }) + "\\n");',
+      '});',
+    ].join('\n'),
+    { encoding: 'utf8', mode: 0o755 },
   );
-  const harnessSessionId = JSON.parse(harnessSessStart.stdout)?.data?.id;
-  assert.ok(
-    typeof harnessSessionId === 'string' && harnessSessionId.startsWith('ses_'),
-    `harness session start failed: ${harnessSessStart.stdout.slice(0, 300)}`,
-  );
-  if (process.platform !== 'win32') {
-    const lstartOut = spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], {
-      encoding: 'utf8',
-      env: { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
-      timeout: 5_000,
-    })
-      .stdout.trim()
-      .replace(/\s+/g, ' ');
-    assert.ok(
-      lstartOut.length > 0,
-      'failed to read scorecard process lstart for T15427 harness row',
-    );
-    const hDb = new DatabaseSync(join(sandbox.project, '.cleo/cleo.db')); // db-open-allowed: scorecard sandbox fixture seeding (T15427)
-    try {
-      hDb
-        .prepare(
-          `INSERT OR REPLACE INTO session_terminal_bindings
-             (binding_key, key_source, key_kind, session_id, bound_by_provider, bound_at)
-           VALUES (?, 'process', 'harness', ?, 1, ?)`,
-        )
-        .run(
-          `harness:claude:${process.pid}@${lstartOut}|env:CLAUDE_CODE_SESSION_ID=scorecard-harness-claude`,
-          harnessSessionId,
-          new Date().toISOString(),
-        );
-    } finally {
-      hDb.close();
+  const harnessProc = spawn(process.execPath, [claudeHarnessScript], {
+    cwd: sandbox.project,
+    env: harnessBaseEnv,
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const harnessLines = createInterface({ input: harnessProc.stdout });
+  const harnessIter = harnessLines[Symbol.asyncIterator]();
+  const readyLine = await harnessIter.next();
+  assert.ok(!readyLine.done, 'claude.js harness worker exited before ready');
+  const harnessReady = JSON.parse(readyLine.value);
+  const harnessWorkerPid = harnessReady.pid;
+  assert.ok(typeof harnessWorkerPid === 'number' && harnessWorkerPid > 0);
+
+  const runUnderHarness = async (cmd, args, opts) => {
+    harnessProc.stdin.write(`${JSON.stringify({ cmd, args, cwd: opts.cwd, env: opts.env })}\n`);
+    const next = await harnessIter.next();
+    assert.ok(!next.done, `claude.js harness worker exited while running ${cmd} ${args.join(' ')}`);
+    const res = JSON.parse(next.value);
+    if (res.error || res.status !== 0) {
+      throw new Error(
+        `harness command failed (${cmd} ${args.join(' ')}): status=${res.status} error=${res.error ?? 'none'}\nstderr: ${res.stderr.slice(0, 500)}\nstdout: ${res.stdout.slice(0, 500)}`,
+      );
     }
-  }
+    return { wallMs: res.wallMs, stdout: res.stdout, stderr: res.stderr };
+  };
+
+  let harnessSessionId = '';
   const verifyHarnessSession = (stdout, label) => {
     const parsed = JSON.parse(stdout);
     assert.equal(
@@ -1005,6 +1008,44 @@ export async function runScorecard(opts = {}) {
   };
 
   try {
+    const harnessSessStart = await runUnderHarness(
+      process.execPath,
+      [
+        ...bareBaseArgs,
+        'session',
+        'start',
+        '--scope',
+        'global',
+        '--name',
+        'scorecard-harness',
+        '--agent',
+        'scorecard-harness',
+      ],
+      harnessBareExecOpts,
+    );
+    harnessSessionId = JSON.parse(harnessSessStart.stdout)?.data?.id;
+    assert.ok(
+      typeof harnessSessionId === 'string' && harnessSessionId.startsWith('ses_'),
+      `harness session start failed: ${harnessSessStart.stdout.slice(0, 300)}`,
+    );
+    if (process.platform !== 'win32') {
+      const hDb = new DatabaseSync(join(sandbox.project, '.cleo/cleo.db'), { readOnly: true }); // db-open-allowed: verify Node wrote exact OwnHarness row (T15427)
+      try {
+        const row = hDb
+          .prepare(
+            "SELECT binding_key FROM session_terminal_bindings WHERE session_id = ? AND key_kind = 'harness'",
+          )
+          .get(harnessSessionId);
+        assert.ok(
+          typeof row?.binding_key === 'string' &&
+            row.binding_key.startsWith(`harness:claude:${harnessWorkerPid}@`),
+          `expected Node to record harness:claude:${harnessWorkerPid}@... for ${harnessSessionId}, got ${String(row?.binding_key)}`,
+        );
+      } finally {
+        hDb.close();
+      }
+    }
+
     // Obtain a real page-2 cursor for `bare:resume-paged` from page 1 of this store.
     const page1 = runCheckedTimed(
       process.execPath,
@@ -1043,46 +1084,42 @@ export async function runScorecard(opts = {}) {
         if (w.harnessBound) verifyHarnessSession(stdout, w.id);
       };
       for (let i = 0; i < warmup; i++) {
-        const { stdout } = runCheckedTimed(
-          process.execPath,
-          [...bareBaseArgs, ...w.args],
-          execOpts,
-        );
+        const { stdout } = w.harnessBound
+          ? await runUnderHarness(process.execPath, [...bareBaseArgs, ...w.args], execOpts)
+          : runCheckedTimed(process.execPath, [...bareBaseArgs, ...w.args], execOpts);
         checkOut(stdout);
       }
       const samples = [];
       let lastStdout = '';
       for (let i = 0; i < runs; i++) {
-        const { wallMs, stdout } = runCheckedTimed(
-          process.execPath,
-          [...bareBaseArgs, ...w.args],
-          execOpts,
-        );
+        const { wallMs, stdout } = w.harnessBound
+          ? await runUnderHarness(process.execPath, [...bareBaseArgs, ...w.args], execOpts)
+          : runCheckedTimed(process.execPath, [...bareBaseArgs, ...w.args], execOpts);
         checkOut(stdout);
         samples.push(roundTo(wallMs, 2));
         lastStdout = stdout;
       }
       const spawnLog = join(sandbox.root, `spawns-${w.id.replace(/[^a-z0-9_-]/gi, '_')}.jsonl`);
       rmSync(spawnLog, { force: true });
-      const traceRes = runCheckedTimed(
-        process.execPath,
-        [
-          `--max-old-space-size=${heapCapMb}`,
-          '--disable-warning=ExperimentalWarning',
-          '--import',
-          tracerHref,
-          cleoEntry,
-          ...w.args,
-        ],
-        {
-          ...execOpts,
-          env: {
-            ...execOpts.env,
-            CLEO_SCORECARD_SPAWN_LOG: spawnLog,
-            CLEO_SCORECARD_CP_SHIM: cpShimHref,
-          },
+      const traceOpts = {
+        ...execOpts,
+        env: {
+          ...execOpts.env,
+          CLEO_SCORECARD_SPAWN_LOG: spawnLog,
+          CLEO_SCORECARD_CP_SHIM: cpShimHref,
         },
-      );
+      };
+      const traceArgs = [
+        `--max-old-space-size=${heapCapMb}`,
+        '--disable-warning=ExperimentalWarning',
+        '--import',
+        tracerHref,
+        cleoEntry,
+        ...w.args,
+      ];
+      const traceRes = w.harnessBound
+        ? await runUnderHarness(process.execPath, traceArgs, traceOpts)
+        : runCheckedTimed(process.execPath, traceArgs, traceOpts);
       checkOut(traceRes.stdout);
       const { child, commands } = parseSpawnLog(spawnLog);
       const peakRssKb = measurePeakRssKb(process.execPath, [...bareBaseArgs, ...w.args], execOpts);
@@ -1144,6 +1181,16 @@ export async function runScorecard(opts = {}) {
         timeout: 30_000,
         maxBuffer: 64 * 1024 * 1024,
       };
+      // Prove `native:show-harness` answers natively under `claude.js` without starting Node.
+      const fakeNodeDir = join(sandbox.root, 'fake-node-harness');
+      if (process.platform !== 'win32') {
+        mkdirSync(fakeNodeDir, { recursive: true });
+        writeFileSync(
+          join(fakeNodeDir, 'node'),
+          '#!/bin/sh\necho "UNEXPECTED_NODE_FALLBACK_IN_NATIVE_HARNESS" >&2\nexit 91\n',
+          { encoding: 'utf8', mode: 0o755 },
+        );
+      }
       for (const w of catalog.filter((entry) => entry.mode === 'native')) {
         process.stderr.write(`  [scorecard] ${w.id}: ${w.command}\n`);
         const runOpts = w.agentWorktree
@@ -1156,14 +1203,28 @@ export async function runScorecard(opts = {}) {
           if (w.agentWorktree) verifyAgentSession(stdout, w.id);
           if (w.harnessBound) verifyHarnessSession(stdout, w.id);
         };
+        if (w.harnessBound && process.platform !== 'win32') {
+          const strictRes = await runUnderHarness(warmClient.path, w.args, {
+            ...runOpts,
+            env: {
+              ...runOpts.env,
+              PATH: `${fakeNodeDir}:${runOpts.env.PATH ?? '/usr/bin:/bin'}`,
+            },
+          });
+          checkOut(strictRes.stdout);
+        }
         for (let i = 0; i < warmup; i++) {
-          const { stdout } = runCheckedTimed(warmClient.path, w.args, runOpts);
+          const { stdout } = w.harnessBound
+            ? await runUnderHarness(warmClient.path, w.args, runOpts)
+            : runCheckedTimed(warmClient.path, w.args, runOpts);
           checkOut(stdout);
         }
         const samples = [];
         let lastStdout = '';
         for (let i = 0; i < runs; i++) {
-          const { wallMs, stdout } = runCheckedTimed(warmClient.path, w.args, runOpts);
+          const { wallMs, stdout } = w.harnessBound
+            ? await runUnderHarness(warmClient.path, w.args, runOpts)
+            : runCheckedTimed(warmClient.path, w.args, runOpts);
           checkOut(stdout);
           samples.push(roundTo(wallMs, 2));
           lastStdout = stdout;
@@ -1419,6 +1480,9 @@ export async function runScorecard(opts = {}) {
     scorecard.citation = formatBaselineCitation(scorecard);
     return scorecard;
   } finally {
+    harnessLines.close();
+    harnessProc.stdin.end();
+    harnessProc.kill();
     if (!opts.keep) sandbox.cleanup();
     else process.stderr.write(`  [scorecard] sandbox kept: ${sandbox.root}\n`);
   }
