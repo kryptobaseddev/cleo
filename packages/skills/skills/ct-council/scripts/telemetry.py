@@ -244,7 +244,7 @@ def _extract_chairman(md: str) -> dict:
     open_q_match = re.search(r"###\s+Open questions for the owner\s*\n(.+?)(?=\n###|\Z)", body, re.DOTALL)
     open_q_count = 0
     if open_q_match:
-        open_q_count = len(re.findall(r"^\s*[-*]\s+", open_q_match.group(1), re.MULTILINE))
+        open_q_count = len(re.findall(r"^\s*(?:[-*+]|\d+[.)])\s+", open_q_match.group(1), re.MULTILINE))
 
     return {
         "confidence": conf,
