@@ -14,6 +14,12 @@ type ReadBoard = (projectRoot: string, params: LeadQuery) => Promise<unknown>;
 // Accept the installed board without leadTransfer as well as the newer explicit refusal.
 // Keep the original note strings and checkpoint fields, including a split note's JSON target.
 const observation = z.object({
+  cloud: z
+    .string()
+    .max(128)
+    .regex(/^[ -~]+$/)
+    .optional()
+    .catch(undefined),
   authority: z.literal('evidence-only'),
   projectId: z.string().min(1),
   incumbent: z.looseObject({
@@ -85,12 +91,6 @@ const runs = z
   })
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
-  cloud: z
-    .string()
-    .max(128)
-    .regex(/^[ -~]+$/)
-    .optional()
-    .catch(undefined),
   governed: runs.nullish().catch(null),
   reviewChildTasks: z
     .object({
@@ -333,7 +333,8 @@ export function createLeadStartup(read: ReadBoard) {
           const check = checked.safeParse(reply.data);
           if (check.success) {
             const { unchanged: _, ...fresh } = check.data;
-            value = { ...previous, ...fresh };
+            // An older or budget-limited reader may omit the current age. Never reuse a stale one.
+            value = { ...previous, ...fresh, cloud: fresh.cloud };
           } else if (previous.refreshCursor) {
             // Replace the entire snapshot. No old note, hold or cursor can
             // cross into the new evidence, even if it is a refusal.
