@@ -84,7 +84,7 @@ const startCommand = defineCommand({
     session: {
       type: 'string',
       description:
-        "Harness session id to tie the goal to, not a CLEO session id (default: this harness's own; OpenCode exports none, so pass it there)",
+        "Harness session id (defaults to this harness). To delegate, supply the target's active project-bound harness session id.",
     },
   },
   async run({ args }) {
@@ -152,6 +152,7 @@ const closeCommand = defineCommand({
         const commit = task.completionCommit ? { commit: task.completionCommit } : {};
         for (const { taskId, result } of await recordTasksDone([task.taskId], {
           projectRoot,
+          runTyped: true,
           ...commit,
         })) {
           completions.push(await doneBatchEntry(taskId, result, { taskId }));
@@ -161,10 +162,10 @@ const closeCommand = defineCommand({
     cliOutput(
       {
         ...closed.data,
-        tasks: closed.data.tasks.map((t) => ({
-          ...t,
-          completion: completions.find((c) => c.taskId === t.taskId) ?? null,
-        })),
+        tasks: closed.data.tasks.map((t) => {
+          const completion = completions.find((c) => c.taskId === t.taskId) ?? null;
+          return { ...t, ready: t.ready && completion?.completed === true, completion };
+        }),
       },
       { command: 'goal close', operation: 'goal.close' },
     );
@@ -183,12 +184,12 @@ const installCommand = defineCommand({
   meta: {
     name: 'install',
     description:
-      'Register cleo-goal with OpenCode or install the Stop dispatcher for Claude Code, Codex (user-global) or Kimi (use the returned launch command for its separate project home).',
+      'Register cleo-goal with OpenCode or install Stop for Claude Code, Antigravity, Codex (user-global) or Kimi (use the returned launch command for its separate project home).',
   },
   args: {
     harness: {
       type: 'string',
-      description: 'Harness: opencode, claude, codex, hermes or kimi',
+      description: 'Harness: opencode, claude, codex, hermes, kimi or antigravity',
       required: true,
     },
     'dry-run': {

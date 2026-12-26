@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { checkGoalRuntime } from '../../system/health.js';
 import {
@@ -63,6 +63,22 @@ afterEach(() => {
 });
 
 describe('cleo doctor goal_runtime check', () => {
+  it('explains how to provision signing when an orchestrator cannot close a goal', async () => {
+    bin(
+      'cleo-goal',
+      'case "$1" in --version) echo "cleo-goal 0.5.0";; *) echo \'{"schemaVersion":1,"goal":null,"status":"none"}\';; esac',
+    );
+    vi.stubEnv('PATH', dir);
+    vi.stubEnv('CLEO_HOME', dir);
+    vi.stubEnv('CLEO_AGENT_ROLE', 'orchestrator');
+    vi.stubEnv('CLEO_SIGNING_BROKER_SOCKET', undefined);
+    expect(await checkGoalRuntime(dir)).toMatchObject({
+      status: 'warning',
+      message: expect.stringContaining('signing broker'),
+      fix: expect.stringMatching(/cleo orchestrate lead .*CLEO_SIGNING_BROKER_SOCKET/),
+    });
+  });
+
   it('bare doctor never spawns npm; --check-updates does', async () => {
     bin('npm', `: > "${dir}/npm-ran"; echo 0.6.0`);
     bin(
@@ -226,6 +242,7 @@ describe('cleo goal install --harness', () => {
 
   it.each([
     ['claude', 'project', '.claude/settings.local.json'],
+    ['antigravity', 'project', '.agents/hooks.json'],
     // Codex's hooks are user-global, trusted once per machine (T14999).
     ['codex', 'home', '.codex/hooks.json'],
   ] as const)('%s: installs only the Stop dispatcher, in its %s config', async (harness, where, file) => {
@@ -247,6 +264,42 @@ describe('cleo goal install --harness', () => {
     for (const global of where === 'home' ? others : [...others, file.split('/')[0] ?? '']) {
       expect(existsSync(join(home, global))).toBe(false);
     }
+  });
+
+  it('merges the flat Antigravity Stop once and leaves malformed or redirected config alone', async () => {
+    bin('cleo-goal', 'exit 0');
+    const install = () => installGoalForHarness(dir, 'antigravity', { PATH: dir });
+    const config = join(dir, '.agents', 'hooks.json');
+    mkdirSync(join(dir, '.agents'));
+    const user = { type: 'command', command: 'echo ok' };
+    writeFileSync(config, JSON.stringify({ hooks: { Stop: [user] }, custom: 1 }));
+    expect(await install()).toMatchObject({
+      data: { delivery: { provider: 'antigravity', status: 'installed', target: config } },
+    });
+    expect(await install()).toMatchObject({ data: { delivery: { status: 'unchanged' } } });
+    expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({
+      custom: 1,
+      hooks: {
+        Stop: [
+          user,
+          { type: 'command', command: 'cleo hook stop --provider antigravity', timeout: 120 },
+        ],
+      },
+    });
+    for (const bad of ['{', '{"hooks":{"Stop":{}}}']) {
+      writeFileSync(config, bad);
+      expect(await install()).toMatchObject({ error: { code: 'E_GOAL_INSTALL_FAILED' } });
+      expect(readFileSync(config, 'utf8')).toBe(bad);
+    }
+    const elsewhere = join(dir, 'elsewhere');
+    mkdirSync(elsewhere);
+    rmSync(config);
+    symlinkSync(join(elsewhere, 'hooks.json'), config);
+    expect(await install()).toMatchObject({ error: { code: 'E_GOAL_INSTALL_FAILED' } });
+    rmSync(dirname(config), { recursive: true });
+    symlinkSync(elsewhere, dirname(config), 'dir');
+    expect(await install()).toMatchObject({ error: { code: 'E_GOAL_INSTALL_FAILED' } });
+    expect(readdirSync(elsewhere)).toEqual([]);
   });
 
   it('diagnoses a missing bin without assuming a global install is needed', async () => {

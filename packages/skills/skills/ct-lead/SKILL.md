@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.19.0
+  version: 1.22.0
   tier: core
   install: harness
   covers:
@@ -39,6 +39,8 @@ and dependencies before resuming it. A saved assignment grants no authority.
 If Cleo cannot confirm the exit, it retains the lead record for the reaper.
 Wait for a confirmed end before replacing that lead.
 
+For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision.
+
 When you end your own session, `cleo session end` must return `ended: true`.
 An error names the `failedStep` and leaves you the active lead with your claims;
 follow its `fix`. Pass `rearm` and any `unchecked` mailbox on to your successor.
@@ -51,6 +53,9 @@ An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
 Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
 reports its age and `checkpointAge.recovery` previews saved intent, work and mail.
+Check `ownerWait` on the current board or inside `checkpointAge`. A pending question
+belongs to the verified live lead, who may differ from the checkpoint writer. An unknown
+wait requires a fresh check. A tool return alone never establishes owner approval.
 Use `cleo session board --lead --crash-checkpoint` for every saved item and exact
 expansion commands. Age is not death proof, and the snapshot never authorizes takeover.
 Only the verified project lead (the `board --lead` incumbent) writes the checkpoint. An epic
@@ -141,7 +146,7 @@ above are enforced by your tool list, not by your discipline (T14363):
 | Your instructions | Your prompt is the appended system prompt (you cannot Read files) |
 | Your session | You run under your OWN CLEO session (`CLEO_SESSION_ID`, also passed to the runner), so `review verdict` and `merge train` act as you. Ending the run ends that session and frees the epic |
 | One command tool | `mcp__cleo-lead__cleo_run` runs one argv (never a shell string) when it matches the lead allow-list: read, plan, dispatch and review verbs of `cleo` and `gh`. Anything else, including pipes and redirection, is refused before a process starts |
-| Your mailbox | Your first action is to claim the exact epic mailbox from your prompt through `mbx_identity`, or register it with role `lead` if absent. Registration also holds it in your running provider session; never pre-claim a provider that has not started or take over a live holder. The runner refuses dispatch until `agentmbx status` confirms your exact session holds that name with role `lead`, and rechecks on each dispatch. On exit, require a matching release receipt. A detached co-user can leave the mailbox held. An unconfirmed release keeps the record until the reaper can verify the mailbox is clear. Check `mailboxWarning` and `mailboxReleased` separately. A lead record keeps one lead per epic while your `claude` process or the `cleo` CLI lives (each recorded with its start time, so a reused pid never counts) (`E_LEAD_RUNNING` for a second one); different epics have independent mailboxes. Dead leads are reaped by the next `cleo orchestrate lead` or `status`, with cleanup reported under `reaped`/`reapedLeads`. Unproven cleanup keeps the record with `keptReason` and refuses a replacement with `E_LEAD_RECORD_KEPT`. `data.lead.mailbox` reports a verified holder or pending bootstrap |
+| Your mailbox | Run `mbx_whoami` first, even if a startup hint says the session is unbound. Keep the exact epic mailbox if already held. If another name is bound or the check fails, stop and report it. Wait for a pending identity to resume. Only if `agent: null` and nothing is pending, claim the prompted name through `mbx_identity` or register it with role `lead` if absent. Never pre-claim a provider or take over a live holder. The runner refuses dispatch until `agentmbx status` confirms your exact session holds that name with role `lead`, and rechecks on each dispatch. On exit, require a matching release receipt. A detached co-user can leave the mailbox held. An unconfirmed release keeps the record until the reaper can verify the mailbox is clear. Check `mailboxWarning` and `mailboxReleased` separately. A lead record keeps one lead per epic while your `claude` process or the `cleo` CLI lives (each recorded with its start time, so a reused pid never counts) (`E_LEAD_RUNNING` for a second one); different epics have independent mailboxes. Dead leads are reaped by the next `cleo orchestrate lead` or `status`, with cleanup reported under `reaped`/`reapedLeads`. Unproven cleanup keeps the record with `keptReason` and refuses a replacement with `E_LEAD_RECORD_KEPT`. `data.lead.mailbox` reports a verified holder or pending bootstrap |
 | Background dispatch | `cleo orchestrate fanout` / `spawn-execute` start workers in the background. Each worker gets its own worktree (a provisioning failure refuses the spawn, never the project root), a durable worker record, and your mailbox in its prompt |
 | Report contract | A worker returns the Return Format Contract: `conclusion:`, `blocker:` and one `proof:` line per item, 100 words at most. A report with no proof is not a completion; detail belongs in the PR body |
 
@@ -201,6 +206,8 @@ Project and epic names follow AgentMBX's exact 2–40 character lowercase
 letter/digit/hyphen rule. Epic names normalize the configured base and epic id,
 with a hash of the full inputs retained through truncation. Unheld defaults
 are omitted with a warning; the CLI never claims before the provider starts.
+Without a lead address, the tier 1 and 2 prompts direct workers to check the
+three latest task notes and report a missing address in their return.
 These coordinator identities do not designate, replace or claim AgentMBX's
 owner-designated project lead; that owner-controlled identity stays separate.
 Claude Code

@@ -24,7 +24,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { NexusFleetGitSummary } from '@cleocode/contracts';
 import { eq } from 'drizzle-orm';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { replicaRemoteState } from '../../cloud/presence.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
 import { getCleoHome } from '../../paths.js';
@@ -521,15 +521,33 @@ describe('the process never outlives the deadline (T12511 review)', () => {
     );
     chmodSync(bin, 0o755);
     const pipesBefore = process.getActiveResourcesInfo().filter((r) => r === 'PipeWrap').length;
-    const row = await probeGitState(target(repo), { timeoutMs: 300, gitBin: bin });
-    expect(row.probeErrorCode).toBe('E_GIT_TIMEOUT');
-    await new Promise((r) => setTimeout(r, 50));
-    const pipesAfter = process.getActiveResourcesInfo().filter((r) => r === 'PipeWrap').length;
+    // Start the real process tree before firing the deadline, even on a busy runner.
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const probing = probeGitState(target(repo), { timeoutMs: 10_000, gitBin: bin });
+    let pid = 0;
     try {
-      expect(pipesAfter).toBeLessThanOrEqual(pipesBefore);
+      await vi.waitFor(
+        () => {
+          pid = Number(readFileSync(pidFile, 'utf8').trim());
+          expect(pid).toBeGreaterThan(1);
+        },
+        { timeout: 5_000 },
+      );
+      vi.advanceTimersByTime(10_000);
+      expect((await probing).probeErrorCode).toBe('E_GIT_TIMEOUT');
+      vi.useRealTimers();
+      await vi.waitFor(() => {
+        expect(
+          process.getActiveResourcesInfo().filter((r) => r === 'PipeWrap').length,
+        ).toBeLessThanOrEqual(pipesBefore);
+      });
+      expect(alive(pid)).toBe(true);
     } finally {
-      const pid = Number(readFileSync(pidFile, 'utf8').trim());
-      if (alive(pid)) process.kill(pid, 'SIGKILL');
+      if (vi.isFakeTimers()) {
+        vi.advanceTimersByTime(10_000);
+        vi.useRealTimers();
+      }
+      if (pid > 1 && alive(pid)) process.kill(pid, 'SIGKILL');
     }
   });
 

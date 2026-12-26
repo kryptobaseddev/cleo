@@ -213,7 +213,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'claimCommand',
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
   {
@@ -727,6 +727,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
         .doctorWorktreeStoresCommand as CommandDef,
   },
   {
+    exportName: 'doctorWorktreesCommand',
+    name: 'worktrees',
+    description:
+      'List dirty and untracked files, local-only commits, merges, rebases and missing upstreams by worktree and task. Uses local remote-tracking refs without fetching.',
+    load: async () =>
+      (await import('../commands/doctor-worktrees.js')).doctorWorktreesCommand as CommandDef,
+  },
+  {
     exportName: 'doctorCommand',
     name: 'doctor',
     description: 'Run system diagnostics and health checks',
@@ -1233,7 +1241,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'reviewCommand',
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion review by a non-author, bound to a PR head or local evidence (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {

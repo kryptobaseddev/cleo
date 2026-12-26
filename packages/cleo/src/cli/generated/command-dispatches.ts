@@ -234,7 +234,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
     dispatches: ['tasks.claim', 'tasks.claim.show'],
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
@@ -775,6 +775,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () =>
       (await import('../commands/doctor-worktree-stores.js'))
         .doctorWorktreeStoresCommand as CommandDef,
+  },
+  {
+    name: 'worktrees',
+    description:
+      'List dirty and untracked files, local-only commits, merges, rebases and missing upstreams by worktree and task. Uses local remote-tracking refs without fetching.',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-worktrees.js')).doctorWorktreesCommand as CommandDef,
   },
   {
     name: 'doctor',
@@ -1497,7 +1505,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion review by a non-author, bound to a PR head or local evidence (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     dispatches: [],
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },

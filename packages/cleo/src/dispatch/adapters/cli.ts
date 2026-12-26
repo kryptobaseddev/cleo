@@ -206,11 +206,15 @@ const BARREL_FREE_OPERATIONS: ReadonlySet<string> = new Set([
   'query:tasks.find',
   'query:tasks.list',
   'query:tasks.current',
+  // T15800: ranking (including --explain) and worktree classification read
+  // tasks, patterns or git state without hooks, release rules or skills.
+  'query:tasks.next',
+  'query:worktree.list',
   'query:session.status',
   'query:session.briefing.show',
-  // T15077: a read of one doc; without this the CAAMP skill library loaded
-  // gray-matter and two js-yaml copies beside core's `yaml`.
+  // Both read through DocsReadModel without the CAAMP skill catalog or its parsers.
   'query:docs.fetch',
+  'query:docs.list',
 ]);
 
 /**

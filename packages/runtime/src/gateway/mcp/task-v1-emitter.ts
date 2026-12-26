@@ -20,7 +20,7 @@ import {
   projectTaskV1Result,
   type TaskV1Codec,
   taskV1CodecFrom,
-} from './task-v1.js';
+} from './task-v1-projection.js';
 
 /** Dependencies of {@link createTaskV1ProjectionEmitter}. */
 export interface TaskV1ProjectionEmitterOptions {
@@ -36,6 +36,38 @@ export interface TaskV1ProjectionEmitterOptions {
   as?: string;
   /** Relay project slug, when the host is linked to one. */
   project?: string;
+}
+
+/** Dependencies of {@link createTaskV1ResultReporter}. */
+export interface TaskV1ResultReporterOptions {
+  /** Host AgentMBX idempotency-key builder. */
+  codec: TaskV1Codec;
+  /** Resolve the live task group address. */
+  taskAddress: (task: string) => string;
+  /** Signed transport used for the group report. */
+  transport: AgentMbxTransport;
+  /** Bare authority mailbox; defaults to cleo-rpc. */
+  as?: string;
+}
+
+/** Report an actual inbound result to its orchestrator group with retry-safe identity. */
+export function createTaskV1ResultReporter(
+  options: TaskV1ResultReporterOptions,
+): (result: TaskV1ResultMessage) => Promise<void> {
+  return async (result) => {
+    const task = result.metadata.task;
+    const sent = await options.transport.send({
+      as: options.as ?? 'cleo-rpc',
+      to: options.taskAddress(task.task),
+      subject: result.subject,
+      body: result.body,
+      kind: kindOf(result.kind),
+      needsReply: result.needsReply,
+      idempotencyKey: `orchestrator:${options.codec.idempotencyKey(task)}`,
+      metadata: result.metadata,
+    });
+    if (!sent.ok) throw new Error(sent.warning);
+  };
 }
 
 function kindOf(value: string): MbxKind {

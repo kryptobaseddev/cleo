@@ -65,6 +65,7 @@ describe('native shared hook entry', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain('exact blockers');
     expect(output.hookSpecificOutput.additionalContext).toContain('board.directives.current');
     expect(output.hookSpecificOutput.additionalContext).toContain('board.openPrHeads');
+    expect(output.hookSpecificOutput.additionalContext).toContain('skipped mbx_whoami');
     expect(output.hookSpecificOutput.additionalContext).toContain(
       'Open PRs (unordered) #431, #445.',
     );
@@ -159,6 +160,7 @@ describe('native shared hook entry', () => {
     await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
     const output = vi.mocked(streams.writeStdout).mock.calls[0]?.[0];
     expect(output).toContain('unavailable');
+    expect(output).toContain('skipped mbx_whoami');
     expect(output).not.toContain('private path');
   });
 

@@ -10,7 +10,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -20,6 +20,8 @@ import {
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_NEXUS_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
+  NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
   NATIVE_STOP_HOOK_COMMAND,
 } from '../hooks.js';
@@ -52,6 +54,86 @@ const sessionEndCommands = (s: Settings) =>
   (s.hooks.SessionEnd ?? []).flatMap((e) => e.hooks.map((h) => h.command));
 
 describe('Claude Code Stop dispatcher hook (T13796)', () => {
+  it('T15705 observes only the native question and preserves a user hook on upgrade and removal', async () => {
+    const user = { matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: 'my-wait' }] };
+    writeFileSync(
+      join(projectDir, '.claude', 'settings.local.json'),
+      JSON.stringify({ hooks: { PreToolUse: [user] } }),
+    );
+    const provider = new ClaudeCodeHookProvider();
+    await provider.registerNativeHooks(projectDir);
+    await provider.registerNativeHooks(projectDir);
+    for (const key of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied']) {
+      const rows = read().hooks[key]?.filter((row) =>
+        row.hooks.some((h) => h.command === NATIVE_OWNER_WAIT_COMMAND),
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows?.[0]).toMatchObject({ matcher: 'AskUserQuestion' });
+    }
+    expect(NATIVE_OWNER_WAIT_COMMAND).toContain('>/dev/null 2>&1; exit 0');
+    await provider.unregisterNativeHooks();
+    expect(read().hooks).toEqual({ PreToolUse: [user] });
+  });
+
+  it('T15705 skips the CLI on normal prompts and checks just the marked conversation', () => {
+    const bin = join(root, 'bin');
+    const markers = join(root, '.cache', 'cleo', 'owner-wait');
+    mkdirSync(bin);
+    mkdirSync(markers, { recursive: true });
+    const called = join(root, 'called');
+    writeFileSync(join(bin, 'cleo'), '#!/bin/sh\ntouch "$HOME/called"\nexit 1\n', { mode: 0o700 });
+    const submit = (session: string) =>
+      execFileSync('/bin/sh', ['-c', NATIVE_PROMPT_WAIT_COMMAND], {
+        env: { PATH: bin + ':/usr/bin:/bin', HOME: root, CLAUDE_CODE_SESSION_ID: session },
+        encoding: 'utf8',
+      });
+    expect(submit('other')).toBe('');
+    writeFileSync(join(markers, 'open'), '');
+    expect(submit('other')).toBe('');
+    expect(existsSync(called)).toBe(false);
+    expect(submit('open')).toBe('');
+    expect(existsSync(called)).toBe(true);
+  });
+
+  it('T15705 repairs partially installed observers and leaves unrelated prompts intact', async () => {
+    const observer = { type: 'command', command: NATIVE_OWNER_WAIT_COMMAND, timeout: 5 };
+    const user = { hooks: [{ type: 'command', command: 'user-prompt' }] };
+    writeFileSync(
+      join(projectDir, '.claude', 'settings.local.json'),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [observer] }],
+          Interrupt: [{ hooks: [observer] }],
+          UserPromptSubmit: [user, { hooks: [observer] }],
+        },
+      }),
+    );
+    const provider = new ClaudeCodeHookProvider();
+    await provider.registerNativeHooks(projectDir);
+    await provider.registerNativeHooks(projectDir);
+    for (const event of [
+      'PreToolUse',
+      'PostToolUse',
+      'PostToolUseFailure',
+      'PermissionDenied',
+      'Interrupt',
+      'UserPromptSubmit',
+    ]) {
+      const rows = read().hooks[event]?.filter((row) =>
+        row.hooks.some(
+          (h) =>
+            h.command ===
+            (event === 'UserPromptSubmit' ? NATIVE_PROMPT_WAIT_COMMAND : observer.command),
+        ),
+      );
+      expect(rows).toHaveLength(1);
+      if (event === 'Interrupt' || event === 'UserPromptSubmit')
+        expect(rows?.[0]).not.toHaveProperty('matcher');
+    }
+    await provider.unregisterNativeHooks();
+    expect(read().hooks).toEqual({ UserPromptSubmit: [user] });
+  });
+
   it('registers cleo hook stop as the Stop command', async () => {
     expect(NATIVE_STOP_HOOK_COMMAND).toContain('cleo hook stop --provider claude-code 2>/dev/null');
     expect(NATIVE_STOP_HOOK_COMMAND.endsWith('exit 0 # cleo-hook')).toBe(true);
@@ -102,10 +184,11 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     // A wired project gains the SessionEnd hook that replaces the Stop's session end.
     expect(sessionEndCommands(after)).toEqual([NATIVE_SESSION_END_HOOK_COMMAND]);
     expect(JSON.stringify(after)).not.toContain(LEGACY_NATIVE_STOP_HOOK_COMMAND);
-    expect(JSON.stringify(after)).not.toContain('cleo hook ask-enforce');
+    expect(JSON.stringify(after.hooks.Stop)).not.toContain('cleo hook ask-enforce');
     expect(after.hooks.PostToolUse?.flatMap((e) => e.hooks.map((h) => h.command))).toEqual([
       NATIVE_OBSERVE_HOOK_COMMAND,
       NATIVE_NEXUS_HOOK_COMMAND,
+      NATIVE_OWNER_WAIT_COMMAND,
     ]);
     // Idempotent once migrated.
     const bytes = readFileSync(join(projectDir, '.claude', 'settings.local.json'), 'utf-8');

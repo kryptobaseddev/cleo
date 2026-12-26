@@ -38,6 +38,8 @@ import type {
   SessionBriefingShowParams,
   Task,
 } from '@cleocode/contracts';
+import type { WorktreeRecoverySummary } from '@cleocode/contracts/doctor.js';
+import { computeProjectHash, getCleoStateDir } from '@cleocode/paths';
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '../doctor/knowledge.js';
 import {
   compactKnowledgeCorrections,
@@ -50,6 +52,7 @@ import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import type { MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { pushWarning } from '../output.js';
 import { truncateString } from '../render/helpers.js';
+import { atomicWrite, safeReadFile } from '../store/atomic.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
@@ -291,6 +294,8 @@ export interface SessionBriefing {
    * the store could not be read (a warning says so).
    */
   resume?: ResumeSummary;
+  /** Checkout counts on the first briefing after an interrupted session. */
+  worktreeRecovery?: WorktreeRecoverySummary;
   /**
    * Project agents with unacked mail and prolonged inactivity while held,
    * or explicit untaken work after a wake, including idle holders (T14956).
@@ -410,6 +415,65 @@ export interface SessionBriefing {
  */
 /** @deprecated Use SessionBriefingShowParams from @cleocode/contracts. */
 export type BriefingOptions = SessionBriefingShowParams;
+
+/** Run Git probes only for a new interruption. A normal briefing leaves no receipt. */
+async function recoveryInventory(root: string, accessor: DataAccessor, window?: HandoffWindow) {
+  const { hostBackgroundJobProbe } = await import('./background-jobs.js');
+  const { sessionLastSeenMs, listSessionBindingKeys, sessionsHeldByBindings } = await import(
+    '../store/session-store.js'
+  );
+  const { bindingProcess } = await import('./terminal-identity.js');
+  const { probePidLiveness } = await import('../store/pid-alive.js');
+  const { resolveStoreOwnerRoot } = await import('../project-scope.js');
+  const owner = resolveStoreOwnerRoot(root);
+  const receipt = join(getCleoStateDir(), 'worktree-recovery', computeProjectHash(owner));
+  const seen = Number(await safeReadFile(receipt).catch(() => null)) || 0;
+  const boot = hostBackgroundJobProbe.bootAtMs();
+  const active = await accessor.loadSessions({ status: 'active', newestStarted: {}, lean: true });
+  const [crash] = await accessor.queryAuditLog({ actions: ['session_crash_resumed'], limit: 1 });
+  const [retired] = await accessor.loadSessions({
+    status: 'orphaned',
+    newestEnded: { limit: 1 },
+    lean: true,
+  });
+  let latest = Math.max(
+    Date.parse(crash?.timestamp ?? '') || 0,
+    Date.parse(retired?.endedAt ?? '') || 0,
+  );
+  for (const { handoff, session } of window?.rows ?? []) {
+    if (handoff && 'orphan' in handoff && handoff.orphan && session.endedAt) {
+      latest = Math.max(latest, Date.parse(session.endedAt) || 0);
+    }
+  }
+  const current = [];
+  for (const session of active) {
+    const at = sessionLastSeenMs(session);
+    if (at < boot) latest = Math.max(latest, at);
+    else if (at > seen) current.push(session.id);
+  }
+  // Before resume closes an orphan, require process evidence. Unknown or live bindings keep it.
+  const keys = await listSessionBindingKeys(current, root);
+  const held = await sessionsHeldByBindings(
+    current,
+    root,
+    (key) => {
+      const proc = bindingProcess(key);
+      return !proc || probePidLiveness(proc.pid) !== 'gone';
+    },
+    { judgeWorktreeByProcess: true },
+  );
+  for (const session of active) {
+    if (!held.has(session.id) && keys.get(session.id)?.some((k) => bindingProcess(k.key))) {
+      latest = Math.max(latest, sessionLastSeenMs(session));
+    }
+  }
+  if (latest <= seen) return;
+  const { auditWorktrees } = await import('../doctor/worktrees.js');
+  const { summary } = await auditWorktrees(owner);
+  // A failed receipt may repeat the notice, but must never hide recovery evidence.
+  await atomicWrite(receipt, String(latest)).catch(() => undefined);
+  return summary;
+}
 
 /**
  * Compute the complete session briefing.
@@ -670,7 +734,7 @@ export async function computeBriefing(
   let resume: ResumeSummary | undefined;
   try {
     const { computeResumeSummary } = await import('./resume-board.js');
-    resume = await computeResumeSummary(projectRoot);
+    resume = await computeResumeSummary(projectRoot, params.prs);
   } catch (error) {
     knowledgeWarnings.push(
       `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -859,6 +923,18 @@ export async function computeBriefing(
 
   // Compute warnings
   const warnings: string[] = [...knowledgeWarnings];
+  let worktreeRecovery: WorktreeRecoverySummary | undefined;
+  try {
+    worktreeRecovery = await recoveryInventory(projectRoot, accessor, handoffWindow);
+    if (worktreeRecovery) {
+      const s = worktreeRecovery;
+      warnings.unshift(
+        `W_WORKTREE_RECOVERY: After an interrupted session, ${s.total} worktrees checked, ${s.dirty} dirty, ${s.untracked} with untracked files, ${s.unpushed} with local commits, ${s.merging} merging, ${s.rebasing} rebasing, ${s.missingUpstream} missing upstream, ${s.incomplete} incomplete. Run ${s.command}`,
+      );
+    }
+  } catch {
+    warnings.push('Worktree recovery check unavailable. Run cleo doctor worktrees');
+  }
   // T12559: a missing or conflicting tracked identity is otherwise invisible
   // until a clone mints its own id; T12716 adds the legacy-only state (migrate
   // to `.cleo/project.json`). One line, only when the state is not ok.
@@ -1034,6 +1110,7 @@ export async function computeBriefing(
   // Build partial briefing for contract assertion
   const partialBriefing: SessionBriefing = {
     ...(resume && { resume }),
+    ...(worktreeRecovery && { worktreeRecovery }),
     ...(unownedClaims && { unownedClaims }),
     lastSession: cleanedLastSession,
     currentTask: currentTaskInfo,

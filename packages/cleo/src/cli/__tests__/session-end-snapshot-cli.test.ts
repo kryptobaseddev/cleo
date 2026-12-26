@@ -343,7 +343,14 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     const tasks = Array.from({ length: 30 }, (_, i) => ({
       title: 'Recovery workstream ' + i,
       type: 'epic',
-      acceptance: ['Checkpoint is visible'],
+      description: `Recover stream ${i}.`,
+      acceptance: [
+        'Checkpoint is visible',
+        'The handoff identifies the workstream',
+        'The blocker is preserved',
+        'Both next actions are available',
+        'Recovery needs no outgoing session ID',
+      ],
     }));
     const batch = ['add-batch', '--parent', parent, '--params', JSON.stringify({ tasks })];
     expect(cli([...batch, '--dry-run'], session).json.data).toMatchObject({ insertedCount: 0 });

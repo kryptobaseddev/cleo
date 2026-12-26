@@ -40,7 +40,7 @@ import type {
   TaskChangeSet,
 } from '@cleocode/contracts';
 import { PROFILE_GATE_EVIDENCE } from '@cleocode/contracts/evidence-atom-schema.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, clearQueryCache, execQuerySync } from '@cleocode/paths';
 import {
   isLocalOnlyGitRepo,
   resolveDefaultBranchRef,
@@ -194,7 +194,7 @@ export interface DeriveChangeSetInput {
 /** Run git read-only in `cwd`; `null` on any failure. */
 function git(cwd: string, args: readonly string[], timeoutMs?: number): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -584,7 +584,7 @@ export async function defaultListMergedPrs(
   const byNumber = new Map<number, MergedPrSummary>();
   for (const query of queries) {
     try {
-      const out = execFileSync(
+      const out = execQuerySync(
         'gh',
         ['pr', 'list', '--state', 'merged', ...query, '--json', fields, '--limit', '30'],
         boundedExecOptions({
@@ -641,7 +641,7 @@ function toPrDetails(row: unknown): PrDetails | null {
 function ghJson(args: readonly string[], cwd: string): unknown {
   try {
     return JSON.parse(
-      execFileSync(
+      execQuerySync(
         'gh',
         args,
         boundedExecOptions({
@@ -737,7 +737,7 @@ export async function defaultListPrsForCommit(
   if (!isGhCliAvailable()) return null;
   let out: string;
   try {
-    out = execFileSync(
+    out = execQuerySync(
       'gh',
       [
         'api',
@@ -971,6 +971,8 @@ function hasCommitAfterFetch(
   if (!state.done) {
     state.done = true;
     state.ok = (deps.fetchOrigin ?? fetchOriginDefault)(root);
+    // An injected fetch can also make a missing commit available.
+    clearQueryCache();
   }
   return state.ok && hasCommit(root, sha);
 }
@@ -1493,6 +1495,8 @@ async function deriveOnePr(
 
   cs.source = 'pr';
   cs.mergeCommitSha = pr.mergeCommitSha;
+  const head = pr.headRefOid ?? detail?.headRefOid;
+  if (head) cs.prHeadSha = head;
   // T14850: one `git fetch origin` before blocking; both checks below share its result.
   const mergeCommitLocal = hasCommitAfterFetch(root, pr.mergeCommitSha, deps);
   if (mergeCommitLocal && detail && !isOwnBranch(detail.headRefName, task.id)) {
