@@ -120,6 +120,13 @@ function firstLine(text: string, bytes: number): string {
   return kept === line && line !== whole ? `${line}…` : kept;
 }
 
+/** Every STOP or HOLD line of a text, each cut to `bytes`; the text's start when none stands alone. */
+export function holdLines(text: string, bytes: number): string[] {
+  const lines = text.split(/[\r\n\u2028\u2029]/).filter(isSessionHold);
+  if (lines.length) return lines.map((line) => firstLine(line, bytes));
+  return isSessionHold(text) ? [firstLine(text, bytes)] : [];
+}
+
 /** A job as one bounded line. A live one needs no command; a `notice` view names only reads. */
 function jobRow(job: ResumeHarnessJobs['items'][number], readOnly: boolean): ResumeLeadJob {
   const field = (text?: string) => text && firstLine(text, JOB_FIELD_BYTES);
@@ -528,6 +535,7 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
       }
     }
   };
+  const settled = kept;
   addHolds(false);
   // The last blocker removes its omission marker, so try the complete set first.
   // Root previews and optional field selectors give way before a parked decision.
@@ -550,6 +558,48 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
         const blockers = [...kept.blockers, blocker];
         const page = options.find((option) => fits({ ...option, blockers }, limit));
         if (page) kept = { ...page, blockers };
+      }
+    }
+  }
+  // One long hold must not push another out of sight (T15916): give each a line, keeping the
+  // texts and blockers above when they fit beside it, then restore whole texts. A cut hold is
+  // not in `source.holds`, so `omitted` counts it.
+  const holds = source.holds.filter((hold) => !hold.rule);
+  if (kept.holds.length < holds.length) {
+    const before = kept;
+    const quote = (hold: LeadHoldSource, bytes: number): LeadHoldSource => {
+      const text = holdLines(hold.text, bytes)[0] ?? firstLine(hold.text, bytes);
+      return size(text) < size(hold.text) ? { ...hold, text } : hold;
+    };
+    const tries: [blockers: readonly string[], whole: readonly LeadHoldSource[]][] = [
+      [source.blockers, before.holds],
+      [source.blockers, []],
+      [before.blockers, before.holds],
+      [[], []],
+    ];
+    const pages = tries.map(([blockers, whole]) =>
+      [240, 120, 60].map((bytes) => ({
+        ...settled,
+        directives: false,
+        compactOmissions: true,
+        reason: refusal,
+        blockers,
+        holds: holds.map((hold) => (whole.includes(hold) ? hold : quote(hold, bytes))),
+      })),
+    );
+    // A shorter line before a dropped PR head, and a dropped head before a cut text.
+    const lines = pages
+      .flatMap((set) => [...set.map((page) => ({ ...page, heads })), ...set])
+      .find((page) => fits(page, limit));
+    if (lines) {
+      kept = { ...lines, heads: settled.heads };
+      for (const [i, hold] of holds.entries()) {
+        const next = { ...kept, holds: kept.holds.with(i, hold) };
+        if (fits(next, limit)) kept = next;
+      }
+      for (const blocker of kept.blockers.length ? [] : source.blockers) {
+        const next = { ...kept, blockers: [...kept.blockers, blocker] };
+        if (fits(next, limit)) kept = next;
       }
     }
   }

@@ -828,6 +828,34 @@ export interface ResumeTaskHandoff extends Pick<ResumeLeadHandoff, 'blockers' | 
 /** A checked local observation, with the original PR encoding preserved. */
 export type ResumeLeadCheckpoint = ResumeLeadHandoff | ResumeTaskHandoff;
 
+/** A saved PR against GitHub now (T15916). Open and still at the saved head are separate facts. */
+export interface ResumeSavedPr {
+  number: number;
+  state: 'open' | 'merged' | 'closed' | 'not-open' | 'unknown';
+  revision: 'saved-head' | 'moved since the checkpoint' | 'unknown';
+  /** The head when the checkpoint was saved. Never evidence of the current one. */
+  savedHead: string;
+  /** The head now, when it differs. */
+  currentHead?: string;
+  /** The saved action names this PR: recheck it before acting. */
+  actionDependsOnIt?: boolean;
+}
+
+/** A saved handoff whose evidence no longer matches (T15916). Shown and marked, never verified. */
+export interface ResumeSavedHandoff {
+  warning: 'Not verified. Recheck before acting.';
+  recheck: 'cleo session board --lead --prs';
+  savedNextAction?: string;
+  blockers?: readonly string[];
+  /** Set instead of the action and blockers when the visible saved note already carries them. */
+  shownAt?:
+    | '/roots/0/note'
+    | '/roots/0/history/historicalCheckpoint'
+    | '/roots/0/queueRead/historical';
+  /** The action's PR, then each other saved PR not at its saved head. */
+  prs?: ResumeSavedPr[];
+}
+
 /** One task note as the lead resume shows it (T15646). A cut note names the read that returns it whole. */
 export interface ResumeLeadNote {
   /** When it was written (ISO-8601); null when the note has no valid stamp. */
@@ -987,7 +1015,17 @@ export interface ResumeLeadView extends DuplicateSessionReport {
     /** Native tool lifecycle for the last recorded lead. Never approval. */
     ownerWait?: ResumeLeadCheckpointAge['ownerWait'];
     /** The checkpoint PR with its saved head and live state, for a PR handoff. */
-    pr?: { number: number; head: string; state: ActionPrStatus };
+    pr?: {
+      number: number;
+      /** The head when the checkpoint was saved, not necessarily the current one. */
+      head: string;
+      /** Whether the PR is open or closed now. Says nothing about its revision. */
+      state: ActionPrStatus;
+      /** Whether it is still at the saved head. Absent when PRs were not read. */
+      revision?: ResumeSavedPr['revision'];
+      /** The head now, when it moved. */
+      currentHead?: string;
+    };
     /** The checkpoint task and its saved status, for a task handoff. */
     task?: { id: string; status: TaskStatus };
   };

@@ -652,7 +652,9 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
       recheckCursor: null,
     });
     const view = await read();
-    const left = 70 - (view?.holds.length ?? 0);
+    // Each hold keeps at least a line. A cut one is counted as not shown (T15916).
+    expect(view?.holds).toHaveLength(70);
+    const left = view!.holds.filter((hold) => hold.text.endsWith('…')).length;
     expect(left).toBeGreaterThan(0);
     expect(view).toMatchObject({
       savedNextAction: ACTION,
@@ -832,21 +834,21 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
   });
 
   it('T15865 counts missing heads and opens the same listing through Cleo', async () => {
-    github('OPEN', 44);
+    github('OPEN', 99);
     const view = await read();
     const shown = view?.prs.heads?.length ?? 0;
-    expect(view?.prs.open).toBe(45);
+    expect(view?.prs.open).toBe(100);
     expect(shown).toBeGreaterThan(0);
-    expect(shown).toBeLessThan(45);
+    expect(shown).toBeLessThan(100);
     expect(view?.omitted).toContainEqual({
       section: 'prHeads',
-      count: 45 - shown,
+      count: 100 - shown,
       read: expect.stringMatching(/^cleo session board --lead --cursor heads\.0\./),
     });
     const command = view?.omitted?.find((row) => row.section === 'prHeads')?.read;
     const cursor = command!.split(' ').at(-1)!;
     const page = await readLeadHeadPage(root, cursor);
-    expect(page?.openPrHeads).toHaveLength(45);
+    expect(page?.openPrHeads).toHaveLength(100);
     expect(page?.openPrHeads.slice(0, shown)).toEqual(view?.prs.heads);
     // Heads outrank the notes and task rows, which stay reachable.
     expect(shown).toBeGreaterThan(20);
@@ -1261,7 +1263,10 @@ describe('fitLeadView', () => {
       expect(view.holds).toEqual([{ taskId: 'T4010', at: AT, text: `STOP. ${'x'.repeat(room)}` }]);
       expect(view).not.toHaveProperty('omitted');
       const past = fitLeadView(source({ ...over, holds: stop(room + 1), harnessJobs }));
-      expect(past.holds).toEqual([]);
+      // One byte past it, the hold keeps its first line and is counted with its read (T15916).
+      expect(past.holds).toEqual([
+        { taskId: 'T4010', at: AT, text: expect.stringMatching(/^STOP\. x+…$/) },
+      ]);
       expect(past.omitted).toMatchObject([{ section: 'holds', count: 1 }]);
     }
   });
@@ -1493,7 +1498,10 @@ describe('fitLeadView', () => {
       blockers,
       prs: { heads },
     });
-    expect(view.holds.map((h) => h.text)).toEqual(holds.slice(0, 3).map((h) => h.text));
+    // Three whole holds as before, then the fourth as a line, never out of sight (T15916).
+    expect(view.holds).toHaveLength(holds.length);
+    expect(view.holds.slice(0, 3).map((h) => h.text)).toEqual(holds.slice(0, 3).map((h) => h.text));
+    expect(view.holds[3]?.text).toMatch(/^STOP 4\. x+…$/);
     if (!declared) {
       for (const hold of view.holds) expect(hold).toMatchObject({ taskId: 'T4010', at: AT });
     }
@@ -1516,7 +1524,8 @@ describe('fitLeadView', () => {
       count: 1,
       read: input.handoffRead,
     });
-    expect(partial.holds).toEqual(view.holds);
+    expect(partial.holds.slice(0, 3)).toEqual(view.holds.slice(0, 3));
+    expect(partial.holds[3]?.text).toMatch(/^STOP 4\. x+…$/);
     expect(bytes(partial)).toBeLessThanOrEqual(8192);
   });
 
@@ -1530,15 +1539,18 @@ describe('fitLeadView', () => {
     const view = fitLeadView(source({ holds }));
     expect(bytes(view)).toBeLessThanOrEqual(8192);
     expect(view.savedNextAction).toBe(ACTION);
-    expect(view.holds.length).toBeGreaterThan(5);
-    expect(view.holds.map((hold) => hold.text)).toEqual(
-      holds.slice(0, view.holds.length).map((hold) => hold.text),
-    );
-    const last = 30 - view.holds.length;
+    // Every hold has a line. Whole texts come first, in order (T15916).
+    expect(view.holds).toHaveLength(30);
+    const whole = view.holds.findIndex((hold) => hold.text.endsWith('…'));
+    expect(whole).toBeGreaterThan(0);
+    for (const [i, hold] of view.holds.entries())
+      if (i < whole) expect(hold.text).toBe(holds[i]!.text);
+      else expect(hold.text).toMatch(new RegExp(`^STOP ${i}\\. x+…$`));
+    const last = 30 - whole;
     expect(view.omitted).toContainEqual({
       section: 'holds',
       count: last,
-      read: `cleo show T4010 --recent-notes ${Math.min(last, 20)} --before-note ${last} --field /data/task/notePage`,
+      read: `cleo show T4010 --recent-notes ${Math.min(last, 20)} --before-note ${last}`,
       ...(last > 20 && { warning: 'Follow nextBeforeNote through note 1.' }),
     });
   });

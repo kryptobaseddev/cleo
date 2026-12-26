@@ -1426,6 +1426,18 @@ describe('project anchors beyond recent sessions', () => {
       expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
       return board;
     };
+    /** A verified handoff whose notes are partly withheld: shown, partial, never reusable (T15916). */
+    const shortened = async () => {
+      const board = await read();
+      expect(board).toMatchObject({
+        handoff: { success: true },
+        handoffState: 'partial',
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+      });
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      return board;
+    };
     beforeEach(() => {
       writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9002', 'T9003'] }));
       continuation();
@@ -2358,8 +2370,15 @@ describe('project anchors beyond recent sessions', () => {
 
     it('T15683 omits lookup help before a hold even with a withheld root', async () => {
       note('T9003', 'x'.repeat(9000));
-      const before = await refused();
       const row = { sessionId: 'ses_withheld', endedAt: PAST, note: 'STOP: keep the lead' };
+      // Ordinary notes make way for a long hold, so size against the roots shown beside one.
+      row.note = row.note.padEnd(5900, 'x');
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session(row.sessionId, 'ended'),
+        handoffJson: JSON.stringify({ note: row.note }),
+      });
+      const before = await shortened();
       const roots = before.roots.map((r) => ({ ...r, title: undefined }));
       const withHint = {
         ...before,
@@ -2372,11 +2391,11 @@ describe('project anchors beyond recent sessions', () => {
       };
       expect(before.withheldRead).toBeTruthy();
       row.note += 'x'.repeat(8192 + 40 - Buffer.byteLength(JSON.stringify(withHint)));
-      await (await getTaskAccessor(root)).upsertSingleSession({
+      await accessor.upsertSingleSession({
         ...session(row.sessionId, 'ended'),
         handoffJson: JSON.stringify({ note: row.note }),
       });
-      const board = await refused();
+      const board = await shortened();
       expect(board.recentSessionHolds).toEqual([row]);
       expect(board.roots).toEqual(roots);
       expect(board.roots[2]).toMatchObject({ id: 'T9003', withheld: true, beforeNote: 1 });
@@ -2585,10 +2604,15 @@ describe('project anchors beyond recent sessions', () => {
       expect(JSON.stringify(board)).not.toContain('Historical instruction');
       expect(JSON.stringify((await computeResumeSummary(root)).projectAnchors)).not.toContain(hold);
       note('T9007', 'x'.repeat(9000));
-      const large = await refused();
-      expect(large.recheckCursor).toBeNull();
+      const large = await shortened();
+      expect(large.leadTransfer.reviewHoldsOn).toContain('T9007');
       expect(large.roots).toContainEqual(
-        expect.objectContaining({ id: 'T9007', withheld: true, beforeNote: 1 }),
+        expect.objectContaining({
+          id: 'T9007',
+          withheld: true,
+          beforeNote: 1,
+          read: 'cleo show T9007 --recent-notes 1 --before-note 1',
+        }),
       );
     });
 
@@ -3528,7 +3552,11 @@ describe('project anchors beyond recent sessions', () => {
               if (movement !== 'none') {
                 expect(board.handoff.success, label).toBe(false);
                 expect(board.recheckCursor, label).toBeNull();
-              } else if (!baseline) expect(board.handoff.success).toBe(sourceBytes === 0);
+              } else if (!baseline) {
+                // A long source note no longer refuses a verified handoff (T15916).
+                expect(board.handoff.success, label).toBe(true);
+                if (sourceBytes) expect(board.handoffState, label).toBe('partial');
+              }
               if (
                 baseline &&
                 sessionBytes &&
@@ -3857,8 +3885,14 @@ describe('project anchors beyond recent sessions', () => {
                       /^cleo session board --lead --cursor heads\.0\./,
                     );
                   expect(board.roots.map((row) => row.id)).toEqual(['T9001', 'T9002', 'T9003']);
+                  // A moved PR may show the saved action marked, in place of its note (T15916).
                   if ((moved || !compact) && older / 5 < threeNotes)
-                    expect(board.roots.every((row) => row.note)).toBe(true);
+                    expect(
+                      board.roots.every(
+                        (row) =>
+                          row.note || (row.id === 'T9001' && board.savedHandoff?.savedNextAction),
+                      ),
+                    ).toBe(true);
                 }
                 const view = await computeLeadContinuity(root, { mbx: false, prs: true });
                 const minimum = resumeMin[older / 5]!;
@@ -4054,7 +4088,7 @@ describe('project anchors beyond recent sessions', () => {
             expect(board.roots[1]?.withheld).toBe(true);
             if (kind === 'root') expect(board.roots[2]?.note).toBe(hold);
             else expect(board).toMatchObject({ recentSessionHolds: [{ note: hold }] });
-            expect(board.handoff.success).toBe(false);
+            expect(board).toMatchObject({ handoff: { success: true }, handoffState: 'partial' });
             expect(board.recheckCursor).toBeNull();
             expect(board.leadTransfer.authorized).toBe(false);
             expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
@@ -4573,12 +4607,13 @@ describe('project anchors beyond recent sessions', () => {
                 authorized: false,
                 reviewHoldsOn: expect.arrayContaining(['T9002']),
               });
-              expect(board.handoff.success).toBe(false);
+              // Only the moved head refuses. The withheld note alone does not (T15916).
+              expect(board.handoff.success).toBe(expected === 'matches');
               expect(board.recheckCursor).toBeNull();
               expect(JSON.stringify(board)).not.toContain('private background');
               expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
             }
-            expect((await refused()).prCheck).toMatchObject({
+            expect((await shortened()).prCheck).toMatchObject({
               state: 'unchecked',
               savedPrQueue: declared,
             });
@@ -4823,7 +4858,10 @@ describe('project anchors beyond recent sessions', () => {
           note('T9001', entry);
           const changed = await read();
           expect(changed.roots[0]?.noteParts).toBeUndefined();
-          expect(changed.roots[0]?.note).toBe(entry);
+          // It is shown whole or withheld with its read, never as an inexact copy.
+          if (changed.roots[0]?.withheld)
+            expect(changed.roots[0].read).toBe('cleo show T9001 --recent-notes 1 --before-note 1');
+          else expect(changed.roots[0]?.note).toBe(entry);
           expect(changed.recheckCursor).not.toBe(board.recheckCursor);
           expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         }
@@ -5226,7 +5264,7 @@ describe('project anchors beyond recent sessions', () => {
         const holds = [];
         for (let i = 1; i <= 3; i++) {
           const sessionId = 'ses_0' + i;
-          const note = ('STOP release ' + i + ' ').padEnd(1200, 'x');
+          const note = ('STOP release ' + i + ' ').padEnd(1175, 'x');
           await accessor.upsertSingleSession({
             ...session(sessionId, 'ended'),
             endedAt: '2026-12-21T12:00:0' + i + '.000Z',
@@ -5321,8 +5359,12 @@ describe('project anchors beyond recent sessions', () => {
         note('T9003', '界'.repeat(4000));
         const withheld = await atAge(3);
         expect(withheld.roots[2]?.withheld).toBe(true);
-        expect(withheld.prCheck).toMatchObject({ state: 'live', open: 2, headsOmitted: true });
-        expect(withheld).not.toHaveProperty('openPrHeads');
+        // The withheld note leaves room for the action and the live heads (T15916).
+        expect(withheld).toMatchObject({
+          handoff: { success: true, data: saved },
+          handoffState: 'partial',
+          openPrHeads: nodes,
+        });
         expect(withheld.recheckCursor).toBeNull();
       } finally {
         runner.mockRestore();
@@ -5425,8 +5467,13 @@ describe('project anchors beyond recent sessions', () => {
           const texts = local.holds.map((h) => h.text);
           expect(texts).toContain(directive);
           if (id === 'T9002') {
-            expect(texts).toContain(stop);
-            if (size === 5600) expect(texts).toContain(hold);
+            // Every hold has at least a line, so the longest one may be cut and counted (T15916).
+            expect(texts).toHaveLength(3);
+            if (size === 5600) expect(texts).toEqual(expect.arrayContaining([stop, hold]));
+            else
+              expect(texts.includes(stop)).toBe(
+                !local.omitted?.some((item) => item.read.includes('cleo show T9002')),
+              );
           }
           const shown = offline.holds.map((h) => h.text);
           for (const text of texts) {
@@ -6362,9 +6409,16 @@ describe('project anchors beyond recent sessions', () => {
 
     it('never truncates data or drops a note to fit the extra copy', async () => {
       continuation({ savedNextAction: '💡'.repeat(1000) });
-      const full = await refused();
-      expect(full.roots[0]?.note).toContain('💡'.repeat(1000));
-      expect(full.recheckCursor).toBeTruthy();
+      const full = await shortened();
+      // The action is shown once, whole. Its long note is withheld with its read (T15916).
+      expect(full.handoff).toMatchObject({
+        success: true,
+        data: { savedNextAction: '💡'.repeat(1000) },
+      });
+      expect(full.roots[0]).toMatchObject({
+        withheld: true,
+        read: 'cleo show T9001 --recent-notes 1 --before-note 1',
+      });
       note('T9002', '💡'.repeat(3300));
       expect((await refused()).recheckCursor).toBeNull();
     });
