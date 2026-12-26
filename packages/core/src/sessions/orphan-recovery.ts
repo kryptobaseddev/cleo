@@ -999,6 +999,17 @@ export async function readCrashedSessions(
 }
 
 /**
+ * Say who decides on adoption while another live session leads (T15912).
+ *
+ * @param lead - The live lead's `agent@host`.
+ * @returns The line shown beside the adopt commands.
+ * @task T15912
+ */
+export function leadDecidesAdoption(lead: string): string {
+  return `${lead} is the live lead and decides who runs these adopt commands.`;
+}
+
+/**
  * Cut crashed sessions to `rows`. The count and the command that prints the
  * rest always stay (T15912).
  *

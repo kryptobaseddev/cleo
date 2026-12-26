@@ -1153,6 +1153,11 @@ describe('crash-safe sessions (T14996)', () => {
 
     expect(clean.recovery?.closed).toEqual([]);
     expect(clean.orphans).toEqual([]);
+    expect(clean.summary.crashedSessions).toBeUndefined();
+    expect(crashed.summary.crashedSessions).toMatchObject({
+      count: 1,
+      sessions: [{ sessionId: HOLDER, tasks: ['T001', 'T002'] }],
+    });
     expect(crashed.recovery?.closed.map((o) => [o.sessionId, o.reason, o.claims])).toEqual([
       [HOLDER, 'harness-gone', ['T001', 'T002']],
     ]);

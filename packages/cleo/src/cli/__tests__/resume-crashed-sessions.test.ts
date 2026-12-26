@@ -12,7 +12,11 @@ import { capEnvelopeData } from '@cleocode/core/dispatch/mvi-projection';
 import { sessionBriefing, sessionEnd } from '@cleocode/core/session/engine-ops';
 import { computeBriefingRecoverySection } from '@cleocode/core/sessions/briefing';
 import * as recovery from '@cleocode/core/sessions/orphan-recovery';
-import { readProcessEntry, type TerminalKey } from '@cleocode/core/sessions/terminal-identity';
+import {
+  isBindingProcessLive,
+  readProcessEntry,
+  type TerminalKey,
+} from '@cleocode/core/sessions/terminal-identity';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { captureSessionHolds } from '@cleocode/core/store/lead-directives';
@@ -23,6 +27,7 @@ import { updateTask } from '@cleocode/core/tasks/update';
 import { formatProjectManifest } from '@cleocode/paths';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { claimCommand } from '../commands/claim.js';
 import { resumeCommand } from '../commands/resume.js';
 
 const output = vi.hoisted(() => vi.fn());
@@ -245,6 +250,59 @@ it('drops a finished task, and drops the session once the printed command adopte
   expect((await briefing()).resume).not.toHaveProperty('crashedSessions');
 });
 
+it('adopts from a crashed session nothing ever closed, which reading left open', async () => {
+  const status = async () =>
+    (await (await getTaskAccessor(root)).loadSessions({ id: CRASHED }))[0]?.status;
+  await resume();
+  await briefing();
+  expect(await status()).toBe('active');
+  await addSession('ses_20261226100009_fresh1', [], []);
+  vi.stubEnv('CLEO_SESSION_ID', 'ses_20261226100009_fresh1');
+  output.mockClear();
+  await runCommand(claimCommand, { rawArgs: ['adopt', CRASHED] });
+  expect(output.mock.calls[0]![0]).toEqual({
+    sessionId: CRASHED,
+    adopted: ['T5001', 'T5002'],
+    skipped: [],
+  });
+  expect(await status()).toBe('ended');
+});
+
+it('tells a reused pid from the crashed process by its start time', async () => {
+  // This live process runs under the pid the crashed session recorded, seconds ago.
+  const reused = 'ses_20261226100011_reuse1';
+  await addSession(
+    reused,
+    [provider('old'), harness('old', process.pid, 'Thu Jan 1 00:00:00 1970')],
+    ['T5011'],
+  );
+  await (await getTaskAccessor(root)).upsertSingleSession({
+    ...(await (await getTaskAccessor(root)).loadSessions({ id: reused }))[0]!,
+    lastActivity: new Date().toISOString(),
+  });
+  // The old session is offered at once. The session of the process now on that pid never is.
+  const { crashedSessions } = (await resume()) as ResumeLeadView;
+  expect(crashedSessions?.sessions.map((s) => s.sessionId).sort()).toEqual([CRASHED, reused]);
+  await addSession('ses_20261226100009_fresh1', [], []);
+  vi.stubEnv('CLEO_SESSION_ID', 'ses_20261226100009_fresh1');
+  expect(await recovery.adoptSessionClaims(root, reused)).toMatchObject({ adopted: ['T5011'] });
+  expect(await recovery.adoptSessionClaims(root, LIVE)).toMatchObject({
+    adopted: [],
+    skipped: [{ taskId: LIVE, reason: expect.stringContaining('live') }],
+  });
+});
+
+it('counts a live pid whose start time cannot be read as alive, never as dead', async () => {
+  const key = harness('x', process.pid, 'Thu Jan 1 00:00:00 1970').key;
+  expect(
+    isBindingProcessLive(
+      key,
+      () => true,
+      () => null,
+    ),
+  ).toBe(true);
+});
+
 it('still names a crash that CLEO already closed, and never the caller itself', async () => {
   await recovery.closeOrphanedSessions(root);
   expect((await resume()).crashedSessions).toMatchObject({ count: 1, sessions: [row] });
@@ -254,18 +312,22 @@ it('still names a crash that CLEO already closed, and never the caller itself', 
   expect((await resume()).crashedSessions).toMatchObject({ count: 1, sessions: [row] });
 });
 
-it('stays a read that offers no takeover while another lead holds the seat', async () => {
+it('agrees on both commands while another lead is live: shows adopt, and that the lead decides', async () => {
   seat('live');
   const before = ownership();
-  const { adopt: _, ...named } = row;
+  const leadDecides = 'the-lead@box is the live lead and decides who runs these adopt commands.';
   for (let i = 0; i < 2; i++) {
     const view = (await resume()) as ResumeLeadView;
     expect(view.notice).toContain('read-only');
-    expect(view.crashedSessions).toMatchObject({ count: 1, sessions: [named] });
-    expect(JSON.stringify(view)).not.toMatch(/cleo claim/);
-    expect((await briefing()).resume?.crashedSessions?.sessions).toEqual([row]);
+    expect(view.transferAuthorized).toBe(false);
+    expect(view.crashedSessions).toMatchObject({ count: 1, sessions: [row], leadDecides });
+    expect((await briefing()).resume?.crashedSessions).toEqual(view.crashedSessions);
   }
   expect(ownership()).toEqual(before);
+  // No live lead, so nobody else decides.
+  seat('none');
+  expect((await resume()).crashedSessions).not.toHaveProperty('leadDecides');
+  expect((await briefing()).resume?.crashedSessions).not.toHaveProperty('leadDecides');
 });
 
 it('names it on the board too when the project has no typed lead handoff', async () => {

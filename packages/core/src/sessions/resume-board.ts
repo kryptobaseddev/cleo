@@ -57,6 +57,7 @@ import type {
 import type {
   ActionPrStatus,
   ResumeCheckpointFreshness,
+  ResumeCrashedSessions,
   ResumeDirectives,
   ResumeLeadCheckpoint,
   ResumeLeadCheckpointAge,
@@ -2633,16 +2634,15 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
 async function fitCrashedSessions(
   projectRoot: string,
   uncut: LeadViewSource,
-  readOnly: boolean,
+  liveLead: string | undefined,
   fitLeadView: (source: LeadViewSource) => ResumeLeadView,
 ) {
-  const { readCrashedSessions, previewCrashedSessions } = await import('./orphan-recovery.js');
+  const { readCrashedSessions, previewCrashedSessions, leadDecidesAdoption } = await import(
+    './orphan-recovery.js'
+  );
   const found = await readCrashedSessions(projectRoot);
   if (!found) return { source: uncut, floor: fitLeadView(uncut) };
-  // While another live session leads, the view names no command that writes.
-  const all = readOnly
-    ? { ...found, sessions: found.sessions.map(({ adopt: _, ...session }) => session) }
-    : found;
+  const all = liveLead ? { ...found, leadDecides: leadDecidesAdoption(liveLead) } : found;
   const fit = (rows: number) => {
     const source = { ...uncut, crashedSessions: previewCrashedSessions(all, rows) };
     return { source, floor: fitLeadView(source) };
@@ -2997,7 +2997,7 @@ async function leadResumeView(
   const { source, floor } = await fitCrashedSessions(
     projectRoot,
     uncut,
-    !!notice && incumbent.state === 'live',
+    notice && head ? `${head.agent}@${head.host}` : undefined,
     fitLeadView,
   );
   // The no-wait view decides which holds, directives, and tasks are shown.
@@ -3098,7 +3098,7 @@ export async function computeLeadContinuity(
         waitSeat: null,
       };
   // The seat selects the view, never whether there is one. While another session leads,
-  // this is a read: no recovery runs and the view names no command that writes.
+  // this is a read: no recovery runs, and that lead decides who adopts crashed work.
   const { incumbent } = seat;
   const notice =
     'head' in incumbent && incumbent.state === 'live' && !seat.held
@@ -3406,6 +3406,27 @@ function checkpointEvidence(
   return { ...result, age };
 }
 
+/**
+ * Whether any session could have left crashed work: an open one holding a claim, or
+ * one closed as an orphan. When neither exists, recovery is never loaded (T15912).
+ */
+function mayHaveCrashed(db: DatabaseSync): boolean {
+  try {
+    const row = db
+      .prepare(
+        `SELECT EXISTS (SELECT 1 FROM tasks_tasks t JOIN tasks_sessions s ON s.id = t.claimed_by_session
+           WHERE s.status = 'active')
+         OR EXISTS (SELECT 1 FROM tasks_sessions
+           WHERE status = 'ended' AND handoff_json GLOB '*"[oO][rR][pP][hH][aA][nN]":{*') AS found`,
+      )
+      .get();
+    return row?.['found'] !== 0;
+  } catch {
+    // The full check reports the failure as an unknown count, never as none.
+    return true;
+  }
+}
+
 async function summarize(
   projectRoot: string,
   db: DatabaseSync,
@@ -3435,8 +3456,9 @@ async function summarize(
   const found: AnchorEvidence = {};
   const anchors = await readProjectAnchors(projectRoot, db, now, undefined, found);
   const bindings = await readCheckpointBindings(projectRoot, Date.parse(now), found);
-  const { readCrashedSessions } = await import('./orphan-recovery.js');
-  const crashedSessions = await readCrashedSessions(projectRoot);
+  const crashedSessions = mayHaveCrashed(db)
+    ? await (await import('./orphan-recovery.js')).readCrashedSessions(projectRoot)
+    : undefined;
   const summary: ResumeSummary = {
     ...(crashedSessions && { crashedSessions }),
     projectAnchors: {
@@ -3499,7 +3521,22 @@ export async function computeResumeSummary(
       : undefined;
   summary.leadCheckpoint = checkpointEvidence(bindings, live, summary, true).age;
   if (jobs.registeredJobs) summary.registeredJobs = jobs.registeredJobs;
+  if (summary.crashedSessions) await nameLiveLead(projectRoot, summary.crashedSessions);
   return summary;
+}
+
+/** Say that another live session leads, read by the same rule as the lead view (T15912). */
+async function nameLiveLead(projectRoot: string, crashed: ResumeCrashedSessions): Promise<void> {
+  const [{ observeLeadSeat }, { leadDecidesAdoption }] = await Promise.all([
+    import('./resume-lead.js'),
+    import('./orphan-recovery.js'),
+  ]);
+  const { incumbent, held } = await observeLeadSeat(
+    projectRoot,
+    readDeclaredProjectIdentity(projectRoot)?.projectId ?? null,
+  );
+  if (incumbent.state === 'live' && !held && 'head' in incumbent && incumbent.head)
+    crashed.leadDecides = leadDecidesAdoption(`${incumbent.head.agent}@${incumbent.head.host}`);
 }
 
 async function readRegisteredJobs(projectRoot: string, warnings: string[], harnessBudget?: number) {
@@ -4903,6 +4940,7 @@ async function readResumeBoardSnapshot(
     ]);
   const { summary, bindings } = local;
   if (summary.crashedSessions) {
+    if (options.mbx !== false) await nameLiveLead(projectRoot, summary.crashedSessions);
     const { previewCrashedSessions } = await import('./orphan-recovery.js');
     summary.crashedSessions = previewCrashedSessions(summary.crashedSessions, 5);
   }

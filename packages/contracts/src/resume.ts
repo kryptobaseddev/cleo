@@ -601,9 +601,11 @@ export interface ResumeCrashedSessions {
     tasks: string[];
     /** Tasks beyond the ones shown. */
     moreTasks?: number;
-    /** The command that claims them for the caller. Absent while another live session leads. */
-    adopt?: string;
+    /** The command that claims them for the caller. It checks the session is gone first. */
+    adopt: string;
   }[];
+  /** Set while another live session leads: that lead decides who runs an `adopt` command. */
+  leadDecides?: string;
   /** The read-only command that prints every session and task. */
   read: string;
 }
@@ -969,7 +971,7 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   cloud?: string;
   /**
    * First when another live session holds the lead seat: names it and marks this view
-   * read-only. Every command in the view is then a read.
+   * read-only. Every command in the view is then a read, except `crashedSessions[].adopt`.
    */
   notice?: string;
   /** Crashed sessions whose unfinished tasks wait to be adopted, whoever leads (T15912). */
