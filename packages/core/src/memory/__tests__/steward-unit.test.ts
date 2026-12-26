@@ -18,13 +18,16 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   capStewardLog,
   cliRefusal,
   defaultGlobalRoots,
+  defaultStewardUnitEnv,
   ensureStewardUnit,
+  homeRefusal,
   installRefusal,
+  isScheduledPass,
   readStewardRun,
   readStewardUnitRecord,
   readStewardUnitRefusal,
@@ -480,10 +483,46 @@ describe('T15926: the unit on disk is the one the owner installed', () => {
     expect(readFileSync(plist, 'utf8')).toBe(before);
   });
 
-  it('refuses temporary XDG dirs on Linux', () => {
-    const env = makeEnv('linux', { env: { XDG_STATE_HOME: join(root, 'xdg') } });
-    expect(ensureStewardUnit({ env }).reason).toMatch(/^XDG_STATE_HOME .* temporary directory$/);
+  it.each([
+    [{ XDG_STATE_HOME: '/srv/sandbox' }, /^XDG_STATE_HOME .* is not the default/],
+    [{ XDG_DATA_HOME: '/srv/sandbox' }, /^XDG_DATA_HOME .* is not the default/],
+    [{ XDG_CONFIG_HOME: join(tmpdir(), 'xdg') }, /^XDG_CONFIG_HOME .* temporary directory$/],
+  ])('refuses redirected XDG dirs on Linux: %j', (xdg, reason) => {
+    const env = makeEnv('linux', { env: xdg });
+    expect(ensureStewardUnit({ env }).reason).toMatch(reason);
+    expect(uninstallStewardUnit(env).status).toBe('skipped');
     expect(calls).toEqual([]);
+    const { homeDir } = makeEnv('linux');
+    const standard = { XDG_STATE_HOME: join(homeDir, '.local', 'state') };
+    expect(ensureStewardUnit({ env: makeEnv('linux', { env: standard }) }).status).toBe(
+      'installed',
+    );
+  });
+
+  it('reads the redirected CLEO home from the real environment', () => {
+    vi.stubEnv('CLEO_HOME', join(root, 'sandbox'));
+    const env = defaultStewardUnitEnv('/x/cleo.js');
+    vi.unstubAllEnvs();
+    expect(env.cleoHomeDir).toBe(join(root, 'sandbox'));
+    expect(env.defaultCleoHomeDir).not.toBe(env.cleoHomeDir);
+    expect(homeRefusal({ ...env, homeDir: '/home/u', realHomeDir: '/home/u' })).toContain(
+      join(root, 'sandbox'),
+    );
+  });
+
+  it('knows a pass its scheduler started from one run by hand', () => {
+    expect(isScheduledPass({ XPC_SERVICE_NAME: 'io.cleocode.maintain' }, 7)).toBe(true);
+    expect(isScheduledPass({ SYSTEMD_EXEC_PID: '7' }, 7)).toBe(true);
+    expect(isScheduledPass({ XPC_SERVICE_NAME: '0', SYSTEMD_EXEC_PID: '6' }, 7)).toBe(false);
+    expect(isScheduledPass({}, 7)).toBe(false);
+  });
+
+  it('ignores a run from before the unit was installed again', () => {
+    const env = makeEnv('darwin');
+    const old = new Date(Date.now() - 30 * STEWARD_SILENT_MS).toISOString();
+    recordStewardRun({ startedAt: old, ok: false, error: 'old' }, env.stateDir);
+    ensureStewardUnit({ env });
+    expect(stewardUnitBriefingLine(env.stateDir)).toBeNull();
   });
 
   it.each([

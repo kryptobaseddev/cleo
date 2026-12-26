@@ -79,10 +79,14 @@ export const maintainCommand = defineCommand({
       );
       process.exit(ExitCode.INVALID_INPUT);
     }
-    const { capStewardLog, recordStewardRun } = await import('@cleocode/core/memory/steward-unit');
+    const { capStewardLog, isScheduledPass, recordStewardRun } = await import(
+      '@cleocode/core/memory/steward-unit'
+    );
+    // Only the scheduler's own passes count, or one run by hand would hide a dead schedule.
+    const recordRun = isScheduledPass() ? recordStewardRun : () => {};
     const startedAt = new Date().toISOString();
     // T15926: recorded before any work, so a pass that dies early is reported.
-    recordStewardRun({ startedAt });
+    recordRun({ startedAt });
     try {
       // T14750: keep the log the scheduler unit appends to bounded.
       capStewardLog();
@@ -95,11 +99,18 @@ export const maintainCommand = defineCommand({
           ...(rssMb !== undefined && { maxRssBytes: rssMb * 1024 * 1024 }),
         },
       });
-      recordStewardRun({ startedAt, finishedAt: new Date().toISOString(), ok: true });
+      const { total, failed, checked, succeeded } = result.summary;
+      const ok = failed === 0 || checked + succeeded > 0;
+      recordRun({
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        ok,
+        ...(!ok && { error: `none of the ${total} registered projects could be read` }),
+      });
       cliOutput(result, { command: 'maintain', operation: 'maintain.run' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      recordStewardRun({
+      recordRun({
         startedAt,
         finishedAt: new Date().toISOString(),
         ok: false,

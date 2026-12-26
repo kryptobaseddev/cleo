@@ -549,14 +549,18 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
   const stopAfter = (done: number, stoppedInside: MaintainStopReason | null) => {
     if (stoppedInside) return stoppedInside;
     if (done >= ordered.length) return 'complete';
-    if (!options.checkOnly && done >= budget.maxProjects) return 'batch-budget';
+    if (!options.checkOnly && visited >= budget.maxProjects) return 'batch-budget';
     return budgetStop() ?? 'complete';
   };
 
   const projects: MaintainProjectReport[] = [];
   let stoppedBy: MaintainStopReason = 'complete';
+  // A project with no store costs nothing, so it uses no place in the batch;
+  // missing ones sort first and would otherwise fill every pass (T15926).
+  let visited = 0;
   for (const target of ordered) {
     const done = projects.length + 1;
+    if (existsSync(join(target.path, '.cleo'))) visited++;
     const report = await maintainProject(target, {
       budgetStop,
       checkOnly: options.checkOnly,
@@ -570,7 +574,17 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
           ...ordered.slice(done).map((t) => t.path),
         ],
       }),
-    });
+    }).catch(
+      (err: unknown): MaintainProjectReport => ({
+        // One unusable project (a removed worktree, say) never ends the pass.
+        ...target,
+        status: 'failed',
+        code: MAINTAIN_FAIL_STORE,
+        message: err instanceof Error ? err.message : String(err),
+        staleAttemptsFailed: 0,
+        durationMs: 0,
+      }),
+    );
     projects.push(report);
     const reason = report.stoppedBefore?.reason;
     stoppedBy = stopAfter(

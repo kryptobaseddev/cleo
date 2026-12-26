@@ -482,7 +482,7 @@ describe('cleo maintain core (T14749)', () => {
     const result = await runMaintain({
       targets: [good, damaged, missing],
       checkOnly: true,
-      budget: { maxProjects: 1 },
+      budget: { maxProjects: 1, maxRssBytes: Number.MAX_SAFE_INTEGER },
     });
     const status = (path: string) => result.projects.find((p) => p.path === path)?.status;
     expect([good, damaged, missing].map(({ path }) => status(path))).toEqual([
@@ -492,6 +492,37 @@ describe('cleo maintain core (T14749)', () => {
     ]);
     expect(result.summary).toMatchObject({ total: 3, checked: 1, failed: 2 });
     expect([await listing(), await readFile(join(good.path, '.cleo', 'cleo.db'))]).toEqual(before);
+  });
+
+  it('MT-14: missing projects and a removed worktree cost other projects nothing (T15926)', async () => {
+    const { getCleoWorktreesRoots } = await import('@cleocode/paths');
+    const removed = {
+      projectId: 'removed',
+      name: 'removed',
+      path: join(getCleoWorktreesRoots()[0] ?? '', 'mt14-no-project', 'T1'),
+    };
+    const gone = Array.from({ length: 3 }, (_, i) => ({
+      projectId: `gone-${i}`,
+      name: `gone-${i}`,
+      path: join(tmpdir(), `cleo-mt14-gone-${i}`),
+    }));
+    const live = [await makeProject('live-a'), await makeProject('live-b')];
+    lifecycle.standIn = async () => undefined;
+    const { runMaintain } = await import('../maintain.js');
+    const result = await runMaintain({
+      targets: [removed, ...gone, ...live],
+      // The test process itself can outgrow the default memory budget.
+      budget: { maxProjects: 1, maxRssBytes: Number.MAX_SAFE_INTEGER },
+    });
+    const status = (path: string) => result.projects.find((p) => p.path === path);
+    expect(status(removed.path)).toMatchObject({
+      status: 'failed',
+      message: expect.stringContaining('E_WT_STORE_ROOT_GONE'),
+    });
+    // The missing ones used no place in the batch of one; the second live one waits.
+    expect(status(live[0]?.path ?? '')?.status).toBe('succeeded');
+    expect(result.stoppedBy).toBe('batch-budget');
+    expect(result.remaining).toEqual([live[1]?.path]);
   });
 
   it('MT-12: a store that opening would migrate is skipped untouched (T15926)', async () => {

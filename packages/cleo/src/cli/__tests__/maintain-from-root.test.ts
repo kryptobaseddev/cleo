@@ -23,7 +23,7 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 /** Run the built CLI with every CLEO path inside the temp directory. */
-function cleo(cwd: string, ...args: string[]) {
+function cleo(cwd: string, args: string[], scheduled = false) {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: join(dir, 'home'),
@@ -33,12 +33,18 @@ function cleo(cwd: string, ...args: string[]) {
     XDG_CACHE_HOME: join(dir, 'cache'),
     CLEO_STEWARD_UNIT_DISABLE: '1',
   };
-  return spawnSync(process.execPath, [CLI, ...args], {
-    cwd,
-    env,
-    encoding: 'utf8',
-    timeout: 120_000,
-  });
+  // What launchd and systemd set for the process they start; `exec` keeps the pid.
+  const marks = 'export XPC_SERVICE_NAME=io.cleocode.maintain SYSTEMD_EXEC_PID=$$; exec "$@"';
+  return spawnSync(
+    'sh',
+    ['-c', scheduled ? marks : 'exec "$@"', 'sh', process.execPath, CLI, ...args],
+    {
+      cwd,
+      env,
+      encoding: 'utf8',
+      timeout: 120_000,
+    },
+  );
 }
 
 it.skipIf(!BUILT || process.platform === 'win32')(
@@ -47,20 +53,22 @@ it.skipIf(!BUILT || process.platform === 'win32')(
     const project = join(dir, 'project');
     for (const path of [project, join(dir, 'home')]) mkdirSync(path);
     expect(spawnSync('git', ['init', '-q'], { cwd: project }).status).toBe(0);
-    const init = cleo(project, 'init');
+    const init = cleo(project, ['init']);
     expect(init.status, init.stderr + init.stdout).toBe(0);
 
-    const run = cleo('/', 'maintain');
+    const state = process.platform === 'darwin' ? join(dir, 'cleo-home') : join(dir, 'state');
+    const stewardDir = join(state, process.platform === 'darwin' ? 'state' : 'cleo', 'steward');
+    expect(cleo('/', ['maintain']).status).toBe(0);
+    // A pass run by hand must not hide a schedule that never runs.
+    expect(readStewardRun(stewardDir)).toBeNull();
+
+    const run = cleo('/', ['maintain'], true);
     expect(run.status, run.stderr + run.stdout).toBe(0);
     const { data } = JSON.parse(run.stdout) as {
       data: { projects: Array<{ path: string; status: string }> };
     };
     expect(data.projects).toEqual([expect.objectContaining({ path: project, status: 'checked' })]);
-    const state = process.platform === 'darwin' ? join(dir, 'cleo-home') : join(dir, 'state');
-    const record = readStewardRun(
-      join(state, process.platform === 'darwin' ? 'state' : 'cleo', 'steward'),
-    );
-    expect(record).toMatchObject({ ok: true });
+    expect(readStewardRun(stewardDir)).toMatchObject({ ok: true });
   },
   240_000,
 );

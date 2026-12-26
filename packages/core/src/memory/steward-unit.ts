@@ -48,7 +48,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir, userInfo } from 'node:os';
+import { homedir, tmpdir, uptime, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { getCleoHome, getCleoStateDir, getDefaultCleoHome } from '@cleocode/paths';
 
@@ -304,8 +304,11 @@ function inTempDir(dir: string): boolean {
   return isInside(dir, tmpdir());
 }
 
-/** XDG base dirs that place CLEO's data, state and units on Linux. */
-const XDG_DIR_VARS = ['XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CONFIG_HOME'] as const;
+/** XDG base dirs that place CLEO's data and state on Linux, and their defaults under `HOME`. */
+const XDG_DIRS = [
+  ['XDG_DATA_HOME', '.local/share'],
+  ['XDG_STATE_HOME', '.local/state'],
+] as const;
 
 /**
  * Why `HOME` or the CLEO data dir is a sandbox, or null.
@@ -331,10 +334,15 @@ export function homeRefusal(
     return `the CLEO home (${env.cleoHomeDir}) is not the default one (${env.defaultCleoHomeDir}) a scheduled run uses`;
   }
   if (env.platform === 'linux') {
-    for (const name of XDG_DIR_VARS) {
+    // The unit logs to the state dir, and both dirs are the ones the pass uses.
+    for (const [name, fallback] of XDG_DIRS) {
       const dir = env.env[name];
-      if (dir && inTempDir(dir)) return `${name} (${dir}) is a temporary directory`;
+      const standard = join(env.homeDir, fallback);
+      if (dir && realOrSelf(resolve(dir)) !== realOrSelf(standard))
+        return `${name} (${dir}) is not the default (${standard}) a scheduled run uses`;
     }
+    const config = env.env['XDG_CONFIG_HOME'];
+    if (config && inTempDir(config)) return `XDG_CONFIG_HOME (${config}) is a temporary directory`;
   }
   return null;
 }
@@ -539,7 +547,7 @@ export function renderStewardSystemdService(
 ): string {
   const log = join(env.stateDir, 'maintain.log');
   return `[Unit]
-Description=CLEO steward: one bounded BRAIN maintenance pass (cleo maintain)
+Description=CLEO steward: one bounded maintenance pass (cleo maintain)
 Documentation=https://github.com/kryptobaseddev/cleocode
 
 [Service]
@@ -892,13 +900,29 @@ export function capStewardLog(
   }
 }
 
-/** The last `cleo maintain` pass on this machine, whatever started it. */
+/**
+ * Whether the scheduler unit started this process, so that a pass run by hand
+ * does not hide a dead schedule. launchd names the job in the environment;
+ * systemd names the process it started, which a child or a terminal under
+ * systemd is not.
+ *
+ * @param env - Process environment.
+ * @param pid - Process id.
+ * @returns True for a pass launchd or systemd started.
+ */
+export function isScheduledPass(env: NodeJS.ProcessEnv = process.env, pid = process.pid): boolean {
+  return (
+    env['XPC_SERVICE_NAME'] === STEWARD_LAUNCHD_LABEL || env['SYSTEMD_EXEC_PID'] === String(pid)
+  );
+}
+
+/** The last `cleo maintain` pass the scheduler started on this machine. */
 export interface StewardRunRecord {
   /** ISO start of the pass. */
   startedAt: string;
   /** ISO end; absent while it runs or after it was killed. */
   finishedAt?: string;
-  /** Whether the pass itself finished; per-project failures are in each store. */
+  /** Whether the pass finished and could read at least one project, if any is registered. */
   ok?: boolean;
   /** Why the pass failed. */
   error?: string;
@@ -972,14 +996,19 @@ function unitDrift(rec: StewardUnitRecord, stateDir: string): string | null {
 
 /** Why the scheduled pass is not doing its work, or null. */
 function runProblem(rec: StewardUnitRecord, stateDir: string, now: number): string | null {
-  const run = readStewardRun(stateDir);
+  const installed = Date.parse(rec.installedAt ?? '') || 0;
+  const last = readStewardRun(stateDir);
+  // A run from before the unit was reinstalled says nothing about this one.
+  const run = last !== null && Date.parse(last.startedAt) >= installed ? last : null;
   if (run?.ok === false)
     return `the last pass (${run.startedAt}) failed: ${run.error ?? 'unknown'}`;
   const started = Date.parse(run?.startedAt ?? '');
   if (run !== null && run.finishedAt === undefined && now - started > STEWARD_STUCK_MS)
     return `the last pass (${run.startedAt}) never finished: it was killed or hangs`;
-  const since = Date.parse(run?.startedAt ?? rec.installedAt ?? '');
-  if (Number.isNaN(since) || now - since <= STEWARD_SILENT_MS) return null;
+  const since = run === null ? installed : started;
+  // Nothing runs while the machine is off, so silence counts from the last boot.
+  const booted = Date.now() - uptime() * 1000;
+  if (since === 0 || now - Math.max(since, booted) <= STEWARD_SILENT_MS) return null;
   return run === null
     ? `no pass has run since the unit was installed (${rec.installedAt})`
     : `no pass has run since ${run.startedAt}`;
