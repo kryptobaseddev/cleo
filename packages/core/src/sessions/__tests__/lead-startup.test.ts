@@ -65,7 +65,7 @@ describe('lead startup host', () => {
   };
 
   it('T15666 keeps a bounded sync line through host startup and drops malformed text', async () => {
-    const line = 'Sync disabled. Last project transfer unknown. Check cleo cloud status.';
+    const line = 'Sync disabled. Last transfer unknown. Check cleo cloud status.';
     for (const cloud of [line, line.repeat(3), line + '\nnext']) {
       const start = createLeadStartup(async () => ok({ ...full, cloud }));
       const result = await start(project);

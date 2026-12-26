@@ -71,6 +71,7 @@ import type {
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
 import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
+import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -817,6 +818,13 @@ function checkSummaries(ci: ResumeLeadChecks) {
   ];
 }
 
+// Only a visible receipt participates in the recheck, never the age on the reader's clock.
+function cloudCursor(cursor: string | null, hint: ProjectSyncHint) {
+  return (
+    cursor && 'lead.' + hash('sha256', JSON.stringify([cursor, hint.key ?? hint.text]), 'base64url')
+  );
+}
+
 /**
  * Opt-in passive lead view. One bounded read of declared roots, never a guess
  * from titles, the newest worker or mailbox text. No recovery or transfers.
@@ -890,9 +898,14 @@ export async function readResumeLead(
   };
   const finish = async (page: Parameters<typeof explain>[0]) => {
     const result = await withChecks(page);
-    if (!cloud) return result;
-    const expanded = { ...result, cloud };
-    return Buffer.byteLength(JSON.stringify(expanded)) <= limit ? expanded : result;
+    const expanded = {
+      ...result,
+      cloud: cloud.text,
+      recheckCursor: cloudCursor(result.recheckCursor, cloud),
+    };
+    return Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
+      ? expanded
+      : result;
   };
   if (!saved) return finish(board);
   const { recovery, ...age } = saved;
@@ -1419,7 +1432,7 @@ async function leadInputs(projectRoot: string, mbx: boolean, prs: boolean) {
       : undefined,
     import('../cloud/project-sync-receipt.js')
       .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
-      .catch(() => 'Project sync unknown. Check cleo cloud status.'),
+      .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
   ]);
   return {
     projectRoot,
@@ -1869,7 +1882,6 @@ async function projectLeadSnapshot(
     const snapshot = JSON.stringify([
       a.sha256,
       live,
-      ...(input.cloud ? [input.cloud] : []),
       visible.map((r) => r.task?.status),
       ...(queueReference ? [notes.get(continuation)] : []),
       { ...projected, incumbent: role },
@@ -2592,6 +2604,14 @@ async function leadResumeView(
   return fallback ?? view;
 }
 
+function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
+  const { budget, ...body } = view;
+  const expanded = { ...body, cloud: hint.text, cursor: cloudCursor(view.cursor, hint) };
+  const bytes = Buffer.byteLength(JSON.stringify(expanded));
+  if (bytes + 48 + (hint.ageReserve ?? 0) > budget.limitBytes) return view;
+  return { ...expanded, budget: { ...budget, bytes } };
+}
+
 /**
  * The lead's typed handoff, first and within a few KB (T15646). An ended session
  * adds only a STOP or HOLD it left, so none can displace the handoff.
@@ -2645,7 +2665,8 @@ export async function computeLeadContinuity(
   }
   const read = await readLeadBoard(projectRoot, false, prs, false);
   const view = await leadResumeView(projectRoot, read, prs, incumbent, notice, recovery);
-  if (!view || (!read.governed && !read.reviewChildTasks && !read.cloud)) return view;
+  if (!view) return view;
+  if (!read.governed && !read.reviewChildTasks) return withProjectSync(view, read.cloud);
   // Only spend spare bytes on worker counts and child IDs after fitting the original evidence.
   const { budget, ...base } = view;
   let expanded = {
@@ -2685,19 +2706,13 @@ export async function computeLeadContinuity(
       cursor: null,
       budget: { ...budget, bytes: Buffer.byteLength(JSON.stringify({ ...base, cursor: null })) },
     };
-  // Worker reports and holds take precedence over the sync hint.
-  if (read.cloud) {
-    const withCloud = { ...expanded, cloud: read.cloud };
-    const size = Buffer.byteLength(JSON.stringify(withCloud));
-    if (size + 48 <= 8192) {
-      expanded = withCloud;
-      bytes = size;
-    }
-  }
-  return {
-    ...expanded,
-    budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
-  };
+  return withProjectSync(
+    {
+      ...expanded,
+      budget: { bytes, limitBytes: bytes + 48 > budget.limitBytes ? 8192 : budget.limitBytes },
+    },
+    read.cloud,
+  );
 }
 
 /**

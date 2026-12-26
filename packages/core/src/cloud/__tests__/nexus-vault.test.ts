@@ -6486,7 +6486,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
     process.env['CLEO_NEXUS_API_URL'] = API;
     const { projectSyncHint } = await import('../project-sync-receipt.js');
-    const hint = () => on(m, async () => projectSyncHint(m.root, await storeOf(dbPath)));
+    const hint = () =>
+      on(m, async () => (await projectSyncHint(m.root, await storeOf(dbPath))).text);
     expect(await hint()).toContain('transfer unknown');
     const r = await on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
     expect(r.streams).toHaveLength(1);
@@ -6510,6 +6511,9 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(files).toHaveLength(1);
     const stamp = path.join(dir, files[0]!);
     const at = fs.readFileSync(stamp, 'utf8');
+    const saved = await on(m, async () => projectSyncHint(m.root, await storeOf(dbPath)));
+    expect(saved.key).toContain(at);
+    expect(saved.ageReserve).toBe(11);
     const again = await on(m, () =>
       cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
     );
