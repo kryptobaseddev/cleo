@@ -19,6 +19,7 @@ import type {
   GoalStartProvenance,
   GoalStartRecord,
   GoalStartRefusalRecord,
+  GoalStartWiring,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -27,8 +28,9 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { z } from 'zod';
 import { isWithin } from '../nexus/stored-roots.js';
 import { safeParseJson } from '../store/parsers.js';
-import { GOAL_HARNESSES, resolveGoalStartBin } from './runtime.js';
+import { resolveGoalStartBin } from './runtime.js';
 import type { GoalStartDecision } from './start-authority.js';
+import { goalHarnessOf, wireGoalHarness } from './start-wiring.js';
 
 /** The typed refusal of a caller with no delegation, naming how to get one. */
 function refuseUndelegated(
@@ -66,7 +68,7 @@ function refuseUndelegated(
         : `Session ${refused.sessionId} is not recorded as the owner's, an orchestrator's or a lead's.`,
     {
       exitCode: ExitCode.VALIDATION_ERROR,
-      fix: 'A lead starts from the session cleo orchestrate lead <epicId> gave it; an orchestrator from the session it spawns workers in; the owner from cleo session start --scope global --name owner --owner',
+      fix: 'The project lead starts from the session that holds the seat (cleo session board --lead shows it); an epic lead from the session cleo orchestrate lead <epicId> gave it; an orchestrator from the session it spawns workers in; any other root session, not spawned and alone in its harness, by declaring its role: CLEO_AGENT_ROLE=lead cleo goal start <slug>; the owner from cleo session start --scope global --name owner --owner',
     },
   );
 }
@@ -196,19 +198,21 @@ function boundStderr(text: string): string {
 }
 
 /**
- * Validate a goal, print its launch review and start it through the runtime,
- * recording who started it, for whom and under which delegation.
+ * Validate a goal, connect the harness's Stop hook, print the launch review and
+ * start the goal through the runtime, recording who started it, for whom and under which delegation.
  *
  * @param slug - Goal to start.
  * @param projectRoot - Project that holds the goal.
  * @param harnessSession - Harness session to tie the goal to; the caller's own when omitted.
- * @returns The runtime's receipt with its provenance, or a typed refusal.
+ * @returns The runtime's receipt with its provenance and wiring, or a typed refusal.
  */
 export async function startGoal(
   slug: string,
   projectRoot: string,
   harnessSession?: string,
-): Promise<EngineResult<GoalRuntimeStart & GoalStartProvenance>> {
+): Promise<
+  EngineResult<GoalRuntimeStart & GoalStartProvenance & { readonly wiring: GoalStartWiring }>
+> {
   if (!GOAL_SLUG_REGEX.test(slug)) {
     // @sync-invariant none:input-shape never treat a slug as a path or CLI option
     return engineError(
@@ -245,7 +249,21 @@ export async function startGoal(
         code: 'E_GOAL_NOT_DELEGATED',
         reason: decision.reason,
       });
-      return refuseUndelegated(slug, decision);
+      const refusal = refuseUndelegated(slug, decision);
+      if (refusal.success || harnessSession === undefined) return refusal;
+      // Two things can fail a --session start; say which one did, and check the other (T15825).
+      const harness = await delegatedGoalProvider(projectRoot, harnessSession);
+      const { message, fix } = refusal.error;
+      return {
+        ...refusal,
+        error: {
+          ...refusal.error,
+          message: `Your own session's authority failed, not the --session target: ${message}`,
+          fix: harness
+            ? `${fix}. The target ${harnessSession} is ready (${harness}).`
+            : `${fix}. The target ${harnessSession} also needs a CLEO session: run cleo session start in it.`,
+        },
+      };
     }
     const delegated = harnessSession !== undefined && harnessSession !== decision.harnessSessionId;
     const provenance: GoalStartProvenance = {
@@ -308,7 +326,7 @@ export async function startGoal(
         if (!missingVerifier) steps.push('This harness lacks turn-by-turn continuation.');
         steps.push(
           'Find active project sessions with cleo session list --status active. In the target session, run cleo session start if unbound.',
-          'For Codex use cleo goal install --harness codex and printenv CODEX_THREAD_ID. For Claude Code use cleo goal install --harness claude and printenv CLAUDE_CODE_SESSION_ID.',
+          'Print its id there: printenv CODEX_THREAD_ID in Codex, printenv CLAUDE_CODE_SESSION_ID in Claude Code.',
           `As lead or orchestrator, delegate the whole goal with cleo goal start ${slug} --session <target harness session id> using the printed ID.`,
         );
       }
@@ -319,6 +337,20 @@ export async function startGoal(
       refuse(bin.error.code, bin.error.message);
       return bin;
     }
+    // Before any run exists: a goal never starts where its turns cannot reach it (T15908).
+    const wired = await wireGoalHarness(
+      projectRoot,
+      provider,
+      slug,
+      delegated ? session : undefined,
+    );
+    if (!wired.success) {
+      const { code, message, fix } = wired.error;
+      refuse(code, message);
+      if (code !== 'E_CAPABILITY' || provider === undefined) return wired;
+      return { ...wired, error: { ...wired.error, fix: `${fix} ${capabilityFix()}` } };
+    }
+    const wiring = wired.data;
     const review = [
       `Launch review — ${slug} @ ${lock}`,
       contract.title,
@@ -329,6 +361,8 @@ export async function startGoal(
       `Protected paths: ${contract.protect.join(', ') || 'none'}`,
       `Budget: ${JSON.stringify(contract.budget)}`,
       `Autonomy: ${JSON.stringify(contract.autonomy)}`,
+      `Stop hook: ${wiring.status}${wiring.target ? ` in ${wiring.target}` : ''}`,
+      ...(wiring.nextStep ? [`Next step: ${wiring.nextStep}`] : []),
       formatIssues(issues),
     ];
     process.stderr.write(`${review.map((line) => line.replace(/\p{Cc}/gu, ' ')).join('\n')}\n`);
@@ -427,8 +461,7 @@ export async function startGoal(
     }
     const parsed = result.status === 0 ? receipt.safeParse(body) : null;
     const run = parsed?.success ? parsed.data : null;
-    const expectedHarness =
-      provider === 'claude-code' ? 'claude' : GOAL_HARNESSES.find((h) => h === provider);
+    const expectedHarness = goalHarnessOf(provider);
     const confirmed =
       run !== null &&
       run.slug === slug &&
@@ -462,7 +495,7 @@ export async function startGoal(
         },
       );
     }
-    if (confirmed) return engineSuccess({ ...run, ...provenance });
+    if (confirmed) return engineSuccess({ ...run, ...provenance, wiring });
     // @sync-invariant none:local-only a missing or mismatched receipt cannot prove the run started
     return engineError(
       'E_GOAL_RUNTIME_FAILED',

@@ -4,13 +4,15 @@
  * request one.
  *
  * The role comes from what CLEO already records: the owner's session mark, lead
- * records and the spawn edge only a spawn writes. A spawned session is a worker
+ * records, the spawn edge only a spawn writes, and the project lead seat
+ * (AgentMBX's live lead, else the project office). A spawned session is a worker
  * unless its spawner made it a lead, so neither `CLEO_AGENT_ROLE` nor spawning a
  * child promotes it. This is a guardrail with an audit trail, not a
  * cryptographic boundary: until agents have their own keys (T15383), a process
  * can still name another session.
  */
 import type { GoalStartProvenance, Session } from '@cleocode/contracts';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { listLeadRecords } from '../orchestrate/lead-records.js';
 import { isOwnerSessionMark } from '../security/owner-override-auth.js';
 import { isSpawnedWorkerSession, spawnHandleTaskId } from '../sessions/retire-worker-session.js';
@@ -107,6 +109,28 @@ async function recordedAuthority(
     : null;
 }
 
+/**
+ * Whether the session holds the project office (T15825), for a project whose lead
+ * AgentMBX does not name. A live AgentMBX lead always wins. The office names an agent,
+ * so only the handle recorded with `--agent` counts, never the `CLEO_AGENT_ID`
+ * fallback, and no other live session may share that name or this harness. A lead that
+ * restarted under its name keeps the seat; a spawned session or a live session's child does not.
+ */
+async function holdsProjectOffice(root: string, session: Session): Promise<boolean> {
+  const agent = session.agentHandle;
+  if (!agent) return false;
+  const { readSessionSeat } = await import('../sessions/session-end-release.js');
+  if ((await readSessionSeat(root, agent)) === null) return false;
+  const { observeLeadSeat } = await import('../sessions/resume-lead.js');
+  const projectId = readDeclaredProjectIdentity(root)?.projectId ?? null;
+  if ((await observeLeadSeat(root, projectId)).incumbent.state === 'live') return false;
+  const { harnessDoubt } = await import('../sessions/lead-checkpoint.js');
+  if (await harnessDoubt(root, session, agent)) return false;
+  const { duplicateSessions } = await import('../sessions/role-guard.js');
+  const { duplicateSessions: copies = [] } = await duplicateSessions(root, true);
+  return !copies.some((c) => c.role === `agent:${agent}`);
+}
+
 /** Take the session id and its provider from the same lead record or terminal key. */
 function harnessSessionOf(root: string, sessionId: string | null) {
   const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
@@ -199,7 +223,10 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
         delegation: { kind: 'agent-role', epicId: null },
       },
     };
-  if (await isLeadSession(projectRoot, session))
+  if (
+    (await isLeadSession(projectRoot, session)) ||
+    (await holdsProjectOffice(projectRoot, session))
+  )
     return {
       allowed: true,
       harnessSessionId,

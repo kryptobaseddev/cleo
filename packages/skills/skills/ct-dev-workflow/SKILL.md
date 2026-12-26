@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.30.0
+version: 3.31.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.30.0
+  version: 3.31.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-25
+  lastReviewed: 2026-12-26
   stability: stable
 ---
 
@@ -730,10 +730,13 @@ below the home directory (`~/.cleo` is never a project). The tick runs in the di
 (`CLEO_GOAL_TICK_TIMEOUT_MS`, default 30 s, maximum 60 s), it sends the group SIGTERM and
 allows 250 ms for cleanup before SIGKILL. Two consecutive interruptions can block a session.
 The third warns and falls through to ask-enforce, as do missing and failed ticks.
-For Kimi, run `cleo goal install --harness kimi` and use the receipt's launch command.
+`cleo goal start <slug>` installs this Stop hook itself and reports it under `data.wiring`;
+`cleo goal install --harness <h>` only repairs it. Follow `wiring.nextStep` when present: Codex
+skips a new hook until a person trusts it in `/hooks`.
+For Kimi, the first start prepares the launch home and refuses with the launch command.
 It selects a separate project `KIMI_CODE_HOME` with its own login and history. Kimi allows
 one continuation. Check `cleo goal status` for goals that need another prompt.
-For Antigravity, `cleo goal install --harness antigravity` adds a project Stop command to
+For Antigravity, the start adds a project Stop command to
 `.agents/hooks.json`. Live continuation still needs confirmation. If open-goal refuses
 independent verification, a lead or orchestrator can delegate the goal with
 `cleo goal start <slug> --session <id>` using an active Claude Code or Codex harness
