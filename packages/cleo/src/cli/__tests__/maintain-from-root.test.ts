@@ -62,6 +62,10 @@ it.skipIf(!BUILT || process.platform === 'win32')(
     // A pass run by hand must not hide a schedule that never runs.
     expect(readStewardRun(stewardDir)).toBeNull();
 
+    // Consolidation says what it would do and does not start by itself.
+    const plan = cleo('/', ['maintain', '--consolidate']);
+    expect(JSON.parse(plan.stdout)).toMatchObject({ data: { started: false, modelCalls: 0 } });
+
     const run = cleo('/', ['maintain'], true);
     expect(run.status, run.stderr + run.stdout).toBe(0);
     const { data } = JSON.parse(run.stdout) as {

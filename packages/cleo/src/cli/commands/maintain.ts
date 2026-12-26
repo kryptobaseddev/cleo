@@ -45,7 +45,11 @@ export const maintainCommand = defineCommand({
     consolidate: {
       type: 'boolean',
       description:
-        'Also consolidate BRAIN memory in every visited store: merge, promote, decay and deactivate memories. Heavy, and hides merged memories from search (reversible); the scheduled pass never does it.',
+        'Also consolidate BRAIN memory in every visited store: merge, promote, decay and deactivate memories. Heavy, and hides merged memories from search (reversible); the scheduled pass never does it. Says what it would do; add --yes to start.',
+    },
+    yes: {
+      type: 'boolean',
+      description: 'Start --consolidate. Without it, --consolidate only says what it would do.',
     },
     'install-unit': {
       type: 'boolean',
@@ -78,6 +82,21 @@ export const maintainCommand = defineCommand({
         { name: 'E_VALIDATION', fix: 'cleo maintain --max-seconds 300 --max-projects 25' },
       );
       process.exit(ExitCode.INVALID_INPUT);
+    }
+    if (args.consolidate && !args.yes) {
+      cliOutput(
+        {
+          started: false,
+          changes: `merges, promotes, decays and deactivates memories in up to ${maxProjects ?? 25} registered project stores`,
+          backup: 'none is taken; merges keep a rollback receipt, score and tier changes do not',
+          modelCalls: 0,
+          cost: 0,
+          knownProblems: 'can overrun its time budget and hide verified memories (T15928)',
+          start: 'cleo maintain --consolidate --yes',
+        },
+        { command: 'maintain', operation: 'maintain.plan' },
+      );
+      return;
     }
     const { capStewardLog, isScheduledPass, recordStewardRun } = await import(
       '@cleocode/core/memory/steward-unit'

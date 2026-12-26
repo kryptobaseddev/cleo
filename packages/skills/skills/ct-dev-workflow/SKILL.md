@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.31.0
+version: 3.32.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.31.0
+  version: 3.32.0
   tier: core
   install: harness
   covers:
@@ -183,8 +183,8 @@ with the flag off they neither probe nor name one (T14379, T14448).
 `cleo init` and `cleo upgrade` also install or re-pin the machine's steward unit (a launchd
 LaunchAgent or a systemd user timer running `cleo maintain` every six hours, with the absolute
 node and CLI paths of the running CLI) and return it as `stewardUnit`. That pass checks every
-registered store and changes no memory; `cleo maintain --consolidate` consolidates, on request
-only (T15928). Only a global install
+registered store and changes no memory; `cleo maintain --consolidate` says what consolidating
+would change and starts only with `--yes` (T15928). Only a global install
 (the package under `npm root -g`, `pnpm root -g`, the node prefix or Volta, outside any CLEO
 worktree or source checkout) with the real `HOME` touches the unit, so a worktree build or a
 sandbox test never does; CI jobs and `CLEO_STEWARD_UNIT_DISABLE=1` skip it too. Refusals are
