@@ -29,6 +29,7 @@ import type {
   AcceptanceGateResult,
   EvidenceAtom,
   GhPrViewPayload,
+  LifecycleEnforcementMode,
   MergeSweepReclaimedLock,
   MergeSweepResult,
   ReviewVerdict,
@@ -51,6 +52,7 @@ import { recordClosureWaiver } from '../closure-waiver.js';
 import { createTaskCommandContext } from '../command-context.js';
 import { completeTaskStrict } from '../complete.js';
 import { deriveTaskEvidence } from '../done-plan.js';
+import { composeGateEvidence } from '../evidence.js';
 import { previewTaskGates } from '../gate-preview.js';
 import { type GateCacheEntry, gateInputsHash } from '../gate-result-cache.js';
 import {
@@ -91,7 +93,7 @@ import {
   sweepRegisteredProjects,
 } from '../merge-close.js';
 import { reqAdd } from '../req.js';
-import { REVIEW_VERDICT_ACTION } from '../review-verdict.js';
+import { localReviewBlocker, REVIEW_VERDICT_ACTION } from '../review-verdict.js';
 import { proveTypedGatesByCi, readTestResultsArtifacts } from '../typed-gate-ci.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -848,13 +850,13 @@ describe('receipt without a task store (T14101)', () => {
 });
 
 describe('sweep closes the tasks a merged PR names (T14101)', () => {
-  async function verifiedDocsTask() {
+  async function verifiedDocsTask(mode: LifecycleEnforcementMode = 'strict', enabled = true) {
     writeFileSync(
       join(env.cleoDir, 'config.json'),
       JSON.stringify({
         enforcement: { session: { requiredForMutate: false }, acceptance: { mode: 'off' } },
-        lifecycle: { mode: 'strict' },
-        verification: { enabled: true, requiredGates: ['implemented'] },
+        lifecycle: { mode },
+        verification: { enabled, requiredGates: ['implemented'] },
       }),
     );
     git(root, 'init', '-q', '-b', 'main');
@@ -903,6 +905,60 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     );
     return { id, head, merge, lookup };
   }
+
+  it('T15832: a task citation on PR evidence proves no criterion was reviewed', async () => {
+    const id = await seedTask(['first criterion', 'second criterion', 'third criterion']);
+    const task = (await env.accessor.loadSingleTask(id))!;
+    const atom: EvidenceAtom = {
+      kind: 'pr',
+      taskId: id,
+      citesTask: true,
+      prNumber: 42,
+      headSha: 'a'.repeat(40),
+      mergeCommitSha: 'b'.repeat(40),
+      mergedAt: '2026-10-28T10:00:00Z',
+      successCount: 1,
+      totalChecks: 1,
+    };
+    task.verification = {
+      passed: true,
+      round: 1,
+      gates: { implemented: true },
+      lastAgent: null,
+      lastUpdated: null,
+      failureLog: [],
+      evidence: { implemented: composeGateEvidence([atom], 'author') },
+    };
+    const rows = await env.accessor.getAcRows(id);
+    const blocker = await localReviewBlocker(root, env.accessor, task, rows);
+    expect(blocker?.code).toBe('review-required');
+    for (const ac of ['AC1', 'AC2', 'AC3']) expect(blocker?.message).toContain(`${ac}: no verdict`);
+  });
+
+  it('T15832: advisory mode still accepts commit evidence with verification enabled', async () => {
+    const { id, lookup } = await verifiedDocsTask('advisory');
+    try {
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root });
+      expect.soft(plan.blockers.map((b) => b.code)).not.toContain('review-required');
+      expect(await completeTaskStrict(root, id)).toMatchObject({ success: true });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('T15832: strict mode requires review even with verification disabled', async () => {
+    const { id, lookup } = await verifiedDocsTask('strict', false);
+    try {
+      const plan = await deriveTaskEvidence(id, { projectRoot: root, cwd: root });
+      expect.soft(plan.blockers.map((b) => b.code)).toContain('review-required');
+      expect(await completeTaskStrict(root, id)).toMatchObject({
+        success: false,
+        error: { fix: expect.stringContaining('cleo review verdict local') },
+      });
+    } finally {
+      lookup.mockRestore();
+    }
+  });
 
   it('T15832: --pr with an unrelated green merge cannot replace local review', async () => {
     const { id, merge, lookup } = await verifiedDocsTask();

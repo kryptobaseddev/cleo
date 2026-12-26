@@ -1787,7 +1787,7 @@ export async function deriveTaskEvidence(
   ]);
   const cleared = blockerCodesClearedBy(waivedGates);
   const blockers = planBlockers.filter((b) => !cleared.has(b.code));
-  if (policy.enabled && task.status !== 'done' && task.status !== 'cancelled') {
+  if (policy.lifecycleMode === 'strict' && task.status !== 'done' && task.status !== 'cancelled') {
     const { localReviewBlocker } = await import('./review-verdict.js');
     const review = await localReviewBlocker(storeRoot, accessor, task, rows, changeSet);
     if (review) {

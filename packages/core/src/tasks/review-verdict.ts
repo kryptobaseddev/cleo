@@ -781,7 +781,6 @@ export async function localReviewBlocker(
   if (task.verification?.gates.implemented) {
     for (const atom of task.verification.evidence?.implemented?.atoms ?? []) {
       if (atom.kind !== 'pr' || atom.taskId !== task.id) continue;
-      if (atom.citesTask === true) return;
       if (atom.headSha) heads.set(atom.prNumber, atom.headSha);
     }
   }
