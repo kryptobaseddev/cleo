@@ -27,11 +27,12 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { MACOS_SHARDS } from './ci-platform-matrix.mjs';
 
 /** Artifact name prefix the unit shards upload their timings under. */
 export const TIMINGS_ARTIFACT_PREFIX = 'test-timings-';
 
-/** Completed main runs `fetch` tries, newest first, before giving up. */
+/** Completed Linux CI runs to try, newest first. */
 export const MAX_RUNS_TRIED = 5;
 
 /**
@@ -203,8 +204,8 @@ function jsonFiles(/** @type {string} */ dir) {
 }
 
 /**
- * Read main's measurements. Only successful macOS runs have all the shards,
- * including the slow files that would be missing after a timeout.
+ * Read main's measurements. A failed macOS run can still have all the timings.
+ * Skip partial snapshots so a missing shard cannot hide the slowest files.
  *
  * @param {boolean} macos - Prefer macos-main.yml over Linux CI (T12768).
  * @returns {{ files: Record<string, number>, runId: number | null }}
@@ -218,7 +219,7 @@ export function fetchTimings(macos = false) {
     '--branch',
     'main',
     '--status',
-    macos ? 'success' : 'completed',
+    'completed',
     '--limit',
     '20',
     '--json',
@@ -231,9 +232,9 @@ export function fetchTimings(macos = false) {
   } catch {
     runs = [];
   }
-  const candidates = runs
-    .filter((r) => r.event === 'schedule' || r.event === (macos ? 'workflow_dispatch' : 'push'))
-    .slice(0, MAX_RUNS_TRIED);
+  const candidates = macos
+    ? runs
+    : runs.filter((r) => r.event === 'schedule' || r.event === 'push').slice(0, MAX_RUNS_TRIED);
   for (const run of candidates) {
     const dir = mkdtempSync(path.join(tmpdir(), 'shard-timings-'));
     try {
@@ -247,14 +248,21 @@ export function fetchTimings(macos = false) {
         dir,
       ]);
       if (ok === null) continue;
-      const files = mergeTimings(jsonFiles(dir).map((f) => readTimingsFile(f) ?? {}));
+      const paths = macos
+        ? Array.from({ length: MACOS_SHARDS }, (_, i) =>
+            path.join(dir, `${TIMINGS_ARTIFACT_PREFIX}macos-latest-${i + 1}`, 'test-timings.json'),
+          )
+        : jsonFiles(dir);
+      const maps = paths.map(readTimingsFile);
+      if (macos && maps.includes(null)) continue;
+      const files = mergeTimings(maps.filter((m) => m !== null));
       if (Object.keys(files).length > 0) return { files, runId: run.databaseId };
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }
   if (macos) {
-    console.warn('No macOS timings on main yet. Trying Linux CI timings.');
+    console.warn('No complete macOS timings on main. Trying Linux CI timings.');
     return fetchTimings();
   }
   return { files: {}, runId: null };

@@ -150,7 +150,7 @@ jobs:
             --timings "$RUNNER_TEMP/test-timings.json" \
             -- --shard=${{ matrix.shard }}/10 --retry=2
       - name: Upload macOS test timings
-        if: github.ref == 'refs/heads/main'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-timings-macos-latest-${{ matrix.shard }}

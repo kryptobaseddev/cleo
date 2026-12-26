@@ -20,6 +20,7 @@ import {
   resultsFromVitestReport,
   timingsFromVitestReport,
 } from '../ci-duration-shards.mjs';
+import { MACOS_SHARDS } from '../ci-platform-matrix.mjs';
 
 const SCRIPT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -188,7 +189,10 @@ const a = process.argv.slice(2), d = ${JSON.stringify(dir)};
 if (a[1] === 'list') {
   const runs = JSON.parse(fs.readFileSync(path.join(d, 'runs.json'), 'utf8'));
   const workflow = a[a.indexOf('--workflow') + 1];
-  process.stdout.write(JSON.stringify(runs.filter(r => (r.workflow ?? 'ci.yml') === workflow)));
+  const status = a[a.indexOf('--status') + 1];
+  process.stdout.write(JSON.stringify(runs.filter(r =>
+    (r.workflow ?? 'ci.yml') === workflow && (status === 'completed' || status === r.conclusion)
+  )));
   process.exit(0);
 }
 const arts = JSON.parse(fs.readFileSync(path.join(d, 'artifacts.json'), 'utf8'))[a[2]];
@@ -229,25 +233,52 @@ for (const [name, files] of Object.entries(arts)) {
     expect(fetch(bin)).toEqual({ runId: 7, files: { 'a.test.ts': 10, 'b.test.ts': 20 } });
   });
 
-  it.each(['schedule', 'workflow_dispatch'])('uses macOS %s timings only for macOS', (event) => {
+  const macosArtifacts = Object.fromEntries(
+    Array.from({ length: MACOS_SHARDS }, (_, i) => [
+      `test-timings-macos-latest-${i + 1}`,
+      { [`file${i + 1}.test.ts`]: i + 1 },
+    ]),
+  );
+
+  it.each([
+    'schedule',
+    'workflow_dispatch',
+    'push',
+  ])('uses complete macOS %s timings only for macOS', (event) => {
     const bin = fakeGh(
       [
         { databaseId: 9, event: 'push' },
-        { databaseId: 8, workflow: 'macos-main.yml', event },
+        { databaseId: 8, workflow: 'macos-main.yml', event, conclusion: 'failure' },
       ],
       {
         9: { 'test-timings-ubuntu-1': { 'worktree.test.ts': 6000 } },
-        8: {
-          'test-timings-macos-1': { 'worktree.test.ts': 455000 },
-          'test-timings-macos-2': { 'other.test.ts': 5000 },
-        },
+        8: macosArtifacts,
       },
     );
     expect(fetch(bin, '--macos')).toEqual({
       runId: 8,
-      files: { 'worktree.test.ts': 455000, 'other.test.ts': 5000 },
+      files: Object.assign({}, ...Object.values(macosArtifacts)),
     });
     expect(fetch(bin)).toEqual({ runId: 9, files: { 'worktree.test.ts': 6000 } });
+  });
+
+  it('skips incomplete snapshots even when another artifact brings the count to ten', () => {
+    const incomplete = { ...macosArtifacts, 'test-timings-macos-latest-11': { extra: 123 } };
+    delete incomplete['test-timings-macos-latest-2'];
+    const bin = fakeGh(
+      [10, 9, 8].map((databaseId) => ({
+        databaseId,
+        workflow: 'macos-main.yml',
+        event: 'schedule',
+        conclusion: 'success',
+      })),
+      {
+        10: incomplete,
+        9: { ...macosArtifacts, 'test-timings-macos-latest-2': {} },
+        8: macosArtifacts,
+      },
+    );
+    expect(fetch(bin, '--macos').runId).toBe(8);
   });
 
   it('uses main CI measurements while macOS has no history', () => {

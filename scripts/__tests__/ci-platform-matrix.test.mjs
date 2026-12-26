@@ -467,7 +467,9 @@ describe('macos-main.yml scheduled validation (T15791)', () => {
     expect(run.env.VITEST_SHARD_TIMINGS).toBe('${{ runner.temp }}/build-output/shard-timings.json');
     expect(run.run).toContain('--timings "$RUNNER_TEMP/test-timings.json"');
     const timings = job.steps.find((s) => s.with?.name?.startsWith('test-timings-'));
-    expect(timings.with.name).toContain('matrix.shard');
+    expect(timings.if).toBe('always()');
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal GitHub Actions expression
+    expect(timings.with.name).toBe('test-timings-macos-latest-${{ matrix.shard }}');
     expect(timings.with.path).toMatch(/\/test-timings\.json$/);
     expect(run['timeout-minutes']).toBe(45);
     expect(job['timeout-minutes']).toBe(55);

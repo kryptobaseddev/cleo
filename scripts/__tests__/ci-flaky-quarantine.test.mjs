@@ -7,7 +7,15 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { devNull, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -426,7 +434,7 @@ describe('planFiling and planExpiry', () => {
 describe('the run and file subcommands', () => {
   let dir;
   beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), 'flaky-quarantine-'));
+    dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'flaky-quarantine-')));
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
