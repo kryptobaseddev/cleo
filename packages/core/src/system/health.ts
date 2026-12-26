@@ -647,6 +647,24 @@ export async function getSystemHealth(
     }
   }
 
+  // T15925: the machine-wide self-check of the last `cleo maintain` passes.
+  const { readStewardChecks, stewardCheckLines } = await import('../memory/maintain-health.js');
+  const selfCheck = stewardCheckLines();
+  const checkStates = Object.values(readStewardChecks());
+  checks.push({
+    name: 'steward_self_check',
+    status: checkStates.some((state) => state.finding)
+      ? 'warn'
+      : checkStates.length > 0
+        ? 'pass'
+        : 'info',
+    message:
+      selfCheck.join('. ') ||
+      (checkStates.length > 0
+        ? `${checkStates.length} self-check(s) found no problem`
+        : 'no self-check has run yet; cleo maintain runs it'),
+  });
+
   // T13787: the owner enrollment behind evidence.overrideCapPerSession —
   // fingerprint, when, which session and terminal — so the owner can spot an
   // enrollment an agent made, and any tampered or unanchored owner settings.

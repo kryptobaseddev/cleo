@@ -22,6 +22,10 @@
  * open, never `getDb` (which creates, migrates or restores a store), so the
  * briefing and doctor never write the store they report on.
  *
+ * It also reads what the steward self-check recorded (`steward-check.ts`,
+ * T15925) and turns it into briefing and doctor lines, for the same reason: the
+ * readers load no check and no repair.
+ *
  * @task T14751
  * @epic T14723
  */
@@ -29,6 +33,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { getCleoStateDir } from '@cleocode/paths';
 
 /** `background_jobs.operation` of a maintain attempt row (written by `maintain.ts`). */
 export const MAINTAIN_OPERATION = 'brain.maintain';
@@ -312,4 +317,112 @@ export async function readProjectMaintainHealth(
   } finally {
     snapshot.close();
   }
+}
+
+/** How long briefing and doctor mention a repair that was made. */
+const REPAIR_NOTICE_MS = 24 * 60 * 60 * 1000;
+
+/** Most unresolved findings briefing lists one by one. */
+const BRIEFING_MAX_FINDINGS = 3;
+
+/** Id prefix of the per-store integrity checks. */
+export const STORE_CHECK_PREFIX = 'store_integrity:';
+
+/** Files copied before a repair, journaled so a killed repair can be settled. */
+export interface StewardBackup {
+  /** Directory of the copies. */
+  dir: string;
+  /** Each file and its copy's name; null when the file did not exist. */
+  files: Array<{ path: string; copy: string | null }>;
+}
+
+/** What is remembered of one check between passes. */
+export interface StewardCheckState {
+  /** ISO time the check last ran to an answer. */
+  checkedAt?: string;
+  /** The unresolved problem, absent when healthy. */
+  finding?: { message: string; fix: string; since: string };
+  /** Why the check could not tell, absent when it could. */
+  inconclusive?: string;
+  /** Repairs tried since the check was last healthy for `STEWARD_REPAIR_RESET_MS`. */
+  attempts?: number;
+  /** ISO time of the last repair attempt. */
+  attemptedAt?: string;
+  /** ISO time since when the check has been healthy without a break. */
+  healthySince?: string;
+  /** Why the last repair attempt was undone. */
+  repairError?: string;
+  /** The last repair that worked. */
+  repaired?: { at: string; message: string };
+  /** Backup of a repair in progress; still present after a pass was killed in it. */
+  pending?: StewardBackup;
+}
+
+/** The self-check record: one state per check id. */
+export type StewardCheckRecord = Record<string, StewardCheckState>;
+
+/** Default steward state dir. */
+export function stewardStateDir(): string {
+  return join(getCleoStateDir(), 'steward');
+}
+
+/** Path of the self-check record. */
+export function stewardCheckRecordPath(stateDir: string): string {
+  return join(stateDir, 'self-check.json');
+}
+
+/**
+ * Read the self-check record.
+ *
+ * @param stateDir - Steward state dir (default: the machine's).
+ * @returns The record; empty when none was written or it is unreadable.
+ */
+export function readStewardChecks(stateDir = stewardStateDir()): StewardCheckRecord {
+  try {
+    return JSON.parse(readFileSync(stewardCheckRecordPath(stateDir), 'utf8')) as StewardCheckRecord;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Briefing and doctor lines: each unresolved problem with its fix command, and
+ * the repairs made in the last day.
+ *
+ * @param stateDir - Steward state dir (default: the machine's).
+ * @param now - Clock.
+ * @param store - Only this project store, beside the machine-wide checks; every store when absent.
+ * @returns The lines; empty when all is well.
+ */
+export function stewardCheckLines(
+  stateDir = stewardStateDir(),
+  now = Date.now(),
+  store?: string,
+): string[] {
+  const states = Object.entries(readStewardChecks(stateDir))
+    .filter(
+      ([id]) =>
+        store === undefined ||
+        !id.startsWith(STORE_CHECK_PREFIX) ||
+        id === `${STORE_CHECK_PREFIX}${store}`,
+    )
+    .map(([, state]) => state);
+  const lines: string[] = [];
+  const findings = states.filter((state) => state.finding);
+  for (const { finding, attempts, repairError } of findings.slice(0, BRIEFING_MAX_FINDINGS)) {
+    if (!finding) continue;
+    const tried = repairError ? ` (${attempts ?? 0} repair(s) undone: ${repairError})` : '';
+    lines.push(`W_STEWARD_CHECK ${finding.message}${tried}; fix: ${finding.fix}`);
+  }
+  if (findings.length > BRIEFING_MAX_FINDINGS) {
+    lines.push(
+      `W_STEWARD_CHECK ${findings.length - BRIEFING_MAX_FINDINGS} more problem(s); see: cleo maintain --dry-run`,
+    );
+  }
+  for (const { repaired } of states) {
+    if (repaired && now - Date.parse(repaired.at) < REPAIR_NOTICE_MS) {
+      lines.push(`CLEO repaired itself at ${repaired.at}: ${repaired.message}`);
+    }
+  }
+  return lines;
 }

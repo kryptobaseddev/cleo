@@ -15,6 +15,9 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 
 const CLI = resolve(fileURLToPath(new URL('../../../bin/cleo.js', import.meta.url)));
 const BUILT = existsSync(fileURLToPath(new URL('../../../dist/cli/index.js', import.meta.url)));
+/** The self-check part of the `cleo maintain` output. */
+type SelfCheck = { checks: Array<{ id: string; status: string }>; error?: string };
+
 let dir: string;
 
 beforeEach(() => {
@@ -58,7 +61,15 @@ it.skipIf(!BUILT || process.platform === 'win32')(
 
     const state = process.platform === 'darwin' ? join(dir, 'cleo-home') : join(dir, 'state');
     const stewardDir = join(state, process.platform === 'darwin' ? 'state' : 'cleo', 'steward');
-    expect(cleo('/', ['maintain']).status).toBe(0);
+    const manual = cleo('/', ['maintain']);
+    expect(manual.status, manual.stderr + manual.stdout).toBe(0);
+    // T15925: the first pass checked this project's store too; it is due again in a week.
+    const { selfCheck } = (JSON.parse(manual.stdout) as { data: { selfCheck: SelfCheck } }).data;
+    expect(selfCheck.error).toBeUndefined();
+    expect(selfCheck.checks).toContainEqual({
+      id: `store_integrity:${join(project, '.cleo', 'cleo.db')}`,
+      status: 'healthy',
+    });
     // A pass run by hand must not hide a schedule that never runs.
     expect(readStewardRun(stewardDir)).toBeNull();
 
@@ -69,7 +80,9 @@ it.skipIf(!BUILT || process.platform === 'win32')(
     const run = cleo('/', ['maintain'], true);
     expect(run.status, run.stderr + run.stdout).toBe(0);
     const { data } = JSON.parse(run.stdout) as {
-      data: { projects: Array<{ path: string; status: string }> };
+      data: {
+        projects: Array<{ path: string; status: string }>;
+      };
     };
     expect(data.projects).toEqual([expect.objectContaining({ path: project, status: 'checked' })]);
     expect(readStewardRun(stewardDir)).toMatchObject({ ok: true });
