@@ -847,6 +847,7 @@ function refusedBy(
   if (!_warnedHolders.has(key)) {
     _warnedHolders.add(key);
     pushWarning({
+      // @sync-invariant none:local-only a lease is one machine's; a refused open wrote nothing
       code: 'W_LEASE_UNAVAILABLE',
       severity: 'warn',
       message: `Parts of this answer may be missing: the ${scope} store was busy. ${error.fix}`,
@@ -1533,6 +1534,7 @@ async function performFirstAcquire(
         if (enqueued) dequeueWaiter(native, scope, lane, holderId, opts?.execution !== undefined);
         opts?.execution?.assertActive();
         if (mode === 'require' || opts?.execution) {
+          // @sync-invariant none:local-only a lease is one machine's; a refused open wrote nothing
           throw refusedBy(
             scope,
             lane,
@@ -2265,6 +2267,7 @@ async function runColdOpenLease<T>(
         if (enqueued) dequeueWaiter(nativeDb, scope, lane, holderId, opts?.execution !== undefined);
         opts?.execution?.assertActive();
         if (mode === 'require' || opts?.execution) {
+          // @sync-invariant none:local-only a lease is one machine's; a refused open wrote nothing
           throw refusedBy(
             scope,
             lane,
