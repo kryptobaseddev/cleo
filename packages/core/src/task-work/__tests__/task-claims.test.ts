@@ -465,6 +465,24 @@ describe('leased task claims (T12502)', () => {
     expect((await env.accessor.loadSingleTask(live[1]!))?.depends).toEqual([live[0]]);
   });
 
+  it('T15889 renew refuses a different agent in the same session with an audited take-over fix', async () => {
+    await start(SES_A);
+    const err = await rejection(
+      env.accessor.claimTask('T001', {
+        sessionId: SES_A,
+        agentId: 'agent-bbbbbb',
+        mode: 'renew',
+      }),
+    );
+    expect(err.code).toBe(ExitCode.TASK_CLAIMED);
+    expect(err.details).toMatchObject({ override: '--take-over' });
+    expect(err.fix).toContain('cleo claim T001 --take-over');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toMatchObject({
+      sessionId: SES_A,
+      agentId: 'agent-aaaaaa',
+    });
+  });
+
   it('explicit renew after a lapsed wait works only for the holder and preserves authorship (T15870)', async () => {
     await start(SES_A);
     await env.accessor.updateTaskFields(

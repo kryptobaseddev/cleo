@@ -456,5 +456,7 @@ describe('claim compare on (session, agent) (T14269)', () => {
     // An unnamed side matches as before.
     expect(claimAllows(lease, 'acquire', 'ses_shared', now)).toBe(true);
     expect(sameClaimAgent(null, 'lane-b')).toBe(true);
+    expect(claimAllows(lease, 'renew', 'ses_shared', now, [], 'lane-b')).toBe(false);
+    expect(claimAllows(lease, 'renew', 'ses_shared', now, [], 'lane-a')).toBe(true);
   });
 });

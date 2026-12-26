@@ -365,7 +365,15 @@ export function claimAllows(
   // @sync-invariant task.claim.stale-epoch a mismatched expected generation is a stale writer
   if (expectedEpoch !== undefined && (stored?.epoch ?? 0) !== expectedEpoch) return false;
   if (mode === 'force') return true;
-  if (mode === 'renew' || mode === 'release') {
+  if (mode === 'renew') {
+    return (
+      stored !== undefined &&
+      sessionId !== null &&
+      stored.sessionId === sessionId &&
+      sameClaimAgent(stored.agentId, agentId)
+    );
+  }
+  if (mode === 'release') {
     return stored !== undefined && sessionId !== null && stored.sessionId === sessionId;
   }
   if (!stored) return true;
@@ -454,7 +462,11 @@ export function taskClaimedError(
   session?: Pick<Session, 'name' | 'status'>,
 ): CleoError {
   const expired = isClaimExpired(holder, now);
-  const takeover = expired || isClosedClaimHolder(session?.status);
+  const agentTakeover =
+    renew &&
+    holder.sessionId === requester.sessionId &&
+    !sameClaimAgent(holder.agentId, requester.agentId);
+  const takeover = expired || isClosedClaimHolder(session?.status) || agentTakeover;
   const details: TaskClaimedDetails = {
     field: 'claimedBySession',
     taskId,
@@ -473,7 +485,7 @@ export function taskClaimedError(
   const lease = expired
     ? `its lease expired at ${holder.leaseExpiresAt}`
     : `lease expires ${holder.leaseExpiresAt}`;
-  if (renew) {
+  if (renew && !agentTakeover) {
     // T14546: the caller asked for its OWN lease back and another claimant has
     // the task, so the remedy is a hand-off, never an override.
     // @sync-invariant none:local-only refuses before any write; lease liveness is this device's coordination
