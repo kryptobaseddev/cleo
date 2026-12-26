@@ -703,16 +703,433 @@ function packetHash(
     .digest('hex');
 }
 
-/** A local review covers the recorded proof, including non-git evidence and typed results. */
-async function localReviewHead(accessor: DataAccessor, task: Task, rows: readonly AcRow[]) {
+/** Result of building the local review payload for a task (T15867). */
+interface LocalReviewPayload {
+  diff: string;
+  headSha: string;
+  withheldPaths: string[];
+  commits: string[];
+  hasWork: boolean;
+}
+
+/** Run read-only local git in `cwd`, returning stdout or null on failure. */
+function localGit(cwd: string, args: readonly string[]): string | null {
+  try {
+    return execFileSync(
+      'git',
+      ['--no-replace-objects', ...args],
+      boundedExecOptions({
+        cwd,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 64 * 1024 * 1024,
+        timeout: 10_000,
+      }),
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Discover a task's local git commits, changed files and canonical diff from
+ * worktree and claim history without touching the network (T15867).
+ *
+ * Used when a strict project disables verification gates (or before evidence
+ * is recorded) so `cleo review packet local` carries real work instead of an
+ * empty `{bindings:[],evidence:{},gateResults:[]}` packet.
+ */
+async function discoverLocalGitWork(
+  projectRoot: string,
+  task: Task,
+  claimRows: readonly ClaimAuthorRow[],
+): Promise<{ commits: string[]; files: string[]; diff: string; withheldPaths: string[] }> {
+  const empty = { commits: [], files: [], diff: '', withheldPaths: [] as string[] };
+  const { resolveChangeSetRoot, isAncestorCommit } = await import('./change-set.js');
+  const { resolveDefaultBranchRef } = await import('../git/base-ref.js');
+  const { landingCommitOn } = await import('./component-pr.js');
+  const { enumerateWorktrees, readSentinelIndex, worktreeTaskId } = await import(
+    '../worktree/sentinel-index.js'
+  );
+
+  const root = resolveChangeSetRoot(projectRoot, task.id).root;
+  if (localGit(root, ['rev-parse', '--git-dir']) === null) return empty;
+  if (localGit(root, ['rev-parse', '--verify', '--quiet', 'HEAD']) === null) return empty;
+
+  const escapedId = task.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const taskPattern = new RegExp(`(^|[^A-Za-z0-9])${escapedId}([^A-Za-z0-9]|$)`, 'i');
+  const citesThisTask = (text: string): boolean => taskPattern.test(text);
+  const citesOtherTaskOnly = (text: string): boolean => {
+    if (citesThisTask(text)) return false;
+    if (trailerValues([text], 'Cleo-Task').length > 0) return true;
+    const subject = text.split('\n', 1)[0] ?? '';
+    return /(^|[^A-Za-z0-9])T\d+([^A-Za-z0-9]|$)/i.test(subject);
+  };
+
+  // Claim history: every session/agent that claimed this task and when.
+  const claimant = reviewAuthors(task, claimRows, []);
+  const claimSessionKeys = new Set(claimant.sessionIds.map(identityKey).filter(Boolean));
+  const claimAgentKeys = new Set(claimant.agentIds.map(identityKey).filter(Boolean));
+  const hasClaimant = claimSessionKeys.size > 0 || claimAgentKeys.size > 0;
+  const claimTimes: number[] = [];
+  const addTime = (iso: string | null | undefined): void => {
+    if (typeof iso !== 'string' || iso === '') return;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms)) claimTimes.push(ms);
+  };
+  addTime(task.claim?.claimedAt);
+  for (const row of claimRows) addTime(row.timestamp);
+  const earliestClaimMs = claimTimes.length > 0 ? Math.min(...claimTimes) : null;
+
+  const matchesClaimant = (message: string): boolean => {
+    if (!hasClaimant || citesOtherTaskOnly(message)) return false;
+    for (const sid of trailerValues([message], COMMIT_SESSION_TRAILER)) {
+      if (claimSessionKeys.has(identityKey(sid))) return true;
+    }
+    for (const aid of trailerValues([message], COMMIT_AGENT_TRAILER)) {
+      if (claimAgentKeys.has(identityKey(aid))) return true;
+    }
+    return false;
+  };
+
+  const baseRef = resolveDefaultBranchRef(root)?.ref ?? null;
+  const commitSet = new Set<string>();
+  const orderedCommits: string[] = [];
+  const addCommit = (sha: string | null | undefined): void => {
+    const trimmed = sha?.trim() ?? '';
+    if (!/^[0-9a-f]{40}$/i.test(trimmed) || commitSet.has(trimmed)) return;
+    commitSet.add(trimmed);
+    orderedCommits.push(trimmed);
+  };
+
+  // 1. Worktree and task-branch history: branches/worktrees bound to this task.
+  const taskBranchRefs = new Set<string>();
+  const currentBranch = localGit(root, ['rev-parse', '--abbrev-ref', 'HEAD'])?.trim() ?? '';
+  if (currentBranch && currentBranch !== 'HEAD' && citesThisTask(currentBranch)) {
+    taskBranchRefs.add(currentBranch);
+  }
+  const detachedTaskHeads = new Set<string>();
+  const sentinelByPath = new Map(
+    readSentinelIndex(projectRoot).map((entry) => [entry.path, entry]),
+  );
+  let worktrees: ReturnType<typeof enumerateWorktrees> = [];
+  try {
+    worktrees = enumerateWorktrees(root);
+  } catch {
+    worktrees = [];
+  }
+  for (const wt of worktrees) {
+    const adopted = sentinelByPath.get(wt.path);
+    const owner = adopted?.taskId ?? worktreeTaskId(wt.branch, wt.path);
+    if (owner?.toUpperCase() !== task.id.toUpperCase()) continue;
+    if (wt.branch && wt.branch !== 'HEAD') taskBranchRefs.add(wt.branch);
+    else if (wt.head) detachedTaskHeads.add(wt.head);
+  }
+  for (const entry of sentinelByPath.values()) {
+    if (entry.taskId?.toUpperCase() !== task.id.toUpperCase()) continue;
+    if (entry.branch && entry.branch !== 'HEAD') {
+      if (localGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${entry.branch}`])) {
+        taskBranchRefs.add(entry.branch);
+      }
+    }
+  }
+  const localBranches =
+    localGit(root, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])
+      ?.split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean) ?? [];
+  for (const branch of localBranches) {
+    if (citesThisTask(branch)) taskBranchRefs.add(branch);
+  }
+
+  let singleCleanBranch: { base: string; tip: string; commits: string[] } | null = null;
+  const taskHeadsToInspect = [...taskBranchRefs, ...detachedTaskHeads];
+  for (const ref of taskHeadsToInspect) {
+    if (baseRef !== null) {
+      const ahead = (
+        localGit(root, [
+          'rev-list',
+          '--first-parent',
+          '--no-merges',
+          '--reverse',
+          `${baseRef}..${ref}`,
+        ]) ?? ''
+      )
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (ahead.length > 0) {
+        for (const sha of ahead) addCommit(sha);
+        if (taskHeadsToInspect.length === 1) {
+          const merges = (
+            localGit(root, ['rev-list', '--first-parent', '--merges', `${baseRef}..${ref}`]) ?? ''
+          ).trim();
+          const mergeBase = localGit(root, ['merge-base', baseRef, ref])?.trim() ?? '';
+          const tip =
+            localGit(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])?.trim() ?? '';
+          if (merges === '' && /^[0-9a-f]{40}$/i.test(mergeBase) && /^[0-9a-f]{40}$/i.test(tip)) {
+            singleCleanBranch = { base: mergeBase, tip, commits: ahead };
+          }
+        }
+        continue;
+      }
+      // Branch/worktree tip already merged into baseRef (e.g., --no-ff local merge).
+      const tipSha =
+        localGit(root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])?.trim() ?? '';
+      if (tipSha && isAncestorCommit(root, tipSha, baseRef)) {
+        const landing = landingCommitOn(root, tipSha, baseRef);
+        if (
+          landing !== null &&
+          landing !== tipSha &&
+          localGit(root, ['rev-parse', '--verify', '--quiet', `${landing}^2`]) !== null &&
+          localGit(root, ['rev-parse', '--verify', '--quiet', `${landing}^3`]) === null &&
+          !isAncestorCommit(root, tipSha, `${landing}^1`) &&
+          isAncestorCommit(root, tipSha, `${landing}^2`)
+        ) {
+          const side = (
+            localGit(root, [
+              'rev-list',
+              '--no-merges',
+              '--reverse',
+              `${landing}^1..${landing}^2`,
+            ]) ?? ''
+          )
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          for (const sha of side) addCommit(sha);
+        } else if (landing === tipSha) {
+          const msg = localGit(root, ['log', '-1', '--format=%B', tipSha]) ?? '';
+          if (citesThisTask(msg) || matchesClaimant(msg)) addCommit(tipSha);
+        }
+      }
+    } else {
+      const all = (
+        localGit(root, ['rev-list', '--first-parent', '--no-merges', '--reverse', ref]) ?? ''
+      )
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const sha of all) addCommit(sha);
+    }
+  }
+
+  // 2. Unmerged commits across local branches and worktrees citing the task or matching claim trailers.
+  if (baseRef !== null) {
+    const extraHeads: string[] = [];
+    for (const wt of worktrees) {
+      if (wt.branch === 'HEAD' && wt.head !== null && /^[0-9a-f]{40}$/i.test(wt.head)) {
+        extraHeads.push(wt.head);
+      }
+    }
+    const unmergedLog =
+      localGit(root, [
+        'log',
+        '--no-merges',
+        '--reverse',
+        '-n',
+        '500',
+        '--format=%H%x00%B%x01',
+        'HEAD',
+        '--branches',
+        ...extraHeads,
+        '--not',
+        baseRef,
+      ]) ?? '';
+    for (const rawEntry of unmergedLog.split('\x01')) {
+      const entry = rawEntry.trim();
+      if (!entry) continue;
+      const sep = entry.indexOf('\x00');
+      if (sep < 0) continue;
+      const sha = entry.slice(0, sep);
+      const body = entry.slice(sep + 1);
+      if (citesThisTask(body) || matchesClaimant(body)) addCommit(sha);
+    }
+  }
+
+  // 3. Commits on the default branch (or HEAD when no default branch exists) citing the task
+  //    or carrying a claimant's Cleo-Session/Cleo-Agent trailer within the claim window.
+  const historyRef = baseRef ?? 'HEAD';
+  const citedLog =
+    localGit(root, [
+      'log',
+      historyRef,
+      '--no-merges',
+      '--reverse',
+      '-n',
+      '200',
+      '-i',
+      `--grep=${task.id}`,
+      '--format=%H%x00%B%x01',
+    ]) ?? '';
+  for (const rawEntry of citedLog.split('\x01')) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    const sep = entry.indexOf('\x00');
+    if (sep < 0) continue;
+    const sha = entry.slice(0, sep);
+    const body = entry.slice(sep + 1);
+    if (citesThisTask(body)) addCommit(sha);
+  }
+  if (hasClaimant && earliestClaimMs !== null) {
+    // Allow 60s skew because git commit timestamps have 1-second granularity.
+    const minMs = earliestClaimMs - 60_000;
+    const sinceSec = Math.max(0, Math.floor(minMs / 1000));
+    const claimedLog =
+      localGit(root, [
+        'log',
+        historyRef,
+        '--no-merges',
+        '--reverse',
+        '-n',
+        '200',
+        `--since=${sinceSec}`,
+        '--format=%H%x00%ct%x00%B%x01',
+      ]) ?? '';
+    for (const rawEntry of claimedLog.split('\x01')) {
+      const entry = rawEntry.trim();
+      if (!entry) continue;
+      const firstSep = entry.indexOf('\x00');
+      const secondSep = firstSep >= 0 ? entry.indexOf('\x00', firstSep + 1) : -1;
+      if (firstSep < 0 || secondSep < 0) continue;
+      const sha = entry.slice(0, firstSep);
+      const ctSec = Number(entry.slice(firstSep + 1, secondSep));
+      const body = entry.slice(secondSep + 1);
+      if (Number.isFinite(ctSec) && ctSec * 1000 >= minMs && matchesClaimant(body)) {
+        addCommit(sha);
+      }
+    }
+  }
+
+  if (orderedCommits.length === 0) return empty;
+
+  // Collect changed paths and unified diff without commit messages.
+  const allFiles = new Set<string>();
+  for (const sha of orderedCommits) {
+    const changed =
+      localGit(root, [
+        'diff-tree',
+        '--no-commit-id',
+        '--name-only',
+        '-r',
+        '--diff-merges=first-parent',
+        '--root',
+        sha,
+      ]) ?? '';
+    for (const file of changed.split('\n')) {
+      const trimmed = file.trim();
+      if (trimmed) allFiles.add(trimmed);
+    }
+  }
+
+  let rawDiff = '';
+  const exactSingleBranch =
+    singleCleanBranch !== null &&
+    orderedCommits.length === singleCleanBranch.commits.length &&
+    orderedCommits.every((sha, idx) => sha === singleCleanBranch.commits[idx]);
+  if (exactSingleBranch && singleCleanBranch !== null && allFiles.size > 0) {
+    rawDiff =
+      localGit(root, [
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        singleCleanBranch.base,
+        singleCleanBranch.tip,
+        '--',
+        ...[...allFiles].sort(),
+      ]) ?? '';
+  } else {
+    const patches: string[] = [];
+    for (const sha of orderedCommits) {
+      const patch =
+        localGit(root, [
+          'diff-tree',
+          '-p',
+          '--no-commit-id',
+          '--no-color',
+          '--no-ext-diff',
+          '--diff-merges=first-parent',
+          '--root',
+          sha,
+        ]) ?? '';
+      if (patch.trim() !== '') patches.push(patch);
+    }
+    rawDiff = patches.join('');
+  }
+
+  const { diff, withheldPaths } = withholdDiffPaths(canonicalDiff(visibleEscapes(rawDiff)));
+  const files = [...allFiles].filter((file) => !WITHHELD_PATH.test(file)).sort();
+  const withheldSet = new Set(withheldPaths);
+  for (const file of allFiles) {
+    if (WITHHELD_PATH.test(file)) withheldSet.add(file);
+  }
+  const sortedWithheld = [...withheldSet].sort();
+  if (files.length === 0 && diff.trim() === '') {
+    return { commits: [], files: [], diff: '', withheldPaths: sortedWithheld };
+  }
+  return {
+    commits: orderedCommits,
+    files,
+    diff,
+    withheldPaths: sortedWithheld,
+  };
+}
+
+/**
+ * A local review covers the recorded proof (including non-git evidence and typed
+ * results), or — when no verification proof is recorded (such as strict projects
+ * with `verification.enabled: false`) — the task's commits, changed files and
+ * unified diff discovered from claim and worktree history (T15867).
+ */
+async function localReviewHead(
+  projectRoot: string,
+  accessor: DataAccessor,
+  task: Task,
+  rows: readonly AcRow[],
+  claimRows?: readonly ClaimAuthorRow[],
+): Promise<LocalReviewPayload> {
   // Criterion-only receipts change the proof without changing a verification gate.
   const bindings = await accessor.getAcBindings(rows.map((row) => row.id));
-  const diff = canonicalJson({
-    bindings: bindings.filter((b) => !b.stale).sort((a, b) => a.id.localeCompare(b.id)),
-    evidence: task.verification?.evidence ?? {},
-    gateResults: task.verification?.gateResults ?? [],
-  });
-  return { diff, headSha: createHash('sha256').update(diff).digest('hex') };
+  const activeBindings = bindings.filter((b) => !b.stale).sort((a, b) => a.id.localeCompare(b.id));
+  const evidence = task.verification?.evidence ?? {};
+  const gateResults = task.verification?.gateResults ?? [];
+  const hasEvidence = Object.values(evidence).some(
+    (entry) => entry !== undefined && entry !== null,
+  );
+  if (activeBindings.length > 0 || hasEvidence || gateResults.length > 0) {
+    const diff = canonicalJson({ bindings: activeBindings, evidence, gateResults });
+    return {
+      diff,
+      headSha: createHash('sha256').update(diff).digest('hex'),
+      withheldPaths: [],
+      commits: [],
+      hasWork: true,
+    };
+  }
+  const claims = claimRows ?? (await claimHistory(accessor, task.id));
+  const work = await discoverLocalGitWork(projectRoot, task, claims);
+  if (work.commits.length > 0 && (work.files.length > 0 || work.diff.trim() !== '')) {
+    const diff = canonicalJson({
+      commits: work.commits,
+      files: work.files,
+      diff: work.diff,
+    });
+    return {
+      diff,
+      headSha: createHash('sha256').update(diff).digest('hex'),
+      withheldPaths: work.withheldPaths,
+      commits: work.commits,
+      hasWork: true,
+    };
+  }
+  const emptyDiff = canonicalJson({ bindings: [], evidence: {}, gateResults: [] });
+  return {
+    diff: emptyDiff,
+    headSha: createHash('sha256').update(emptyDiff).digest('hex'),
+    withheldPaths: work.withheldPaths,
+    commits: [],
+    hasWork: false,
+  };
 }
 
 function localVerdictFix(taskId: string, ac: string): string {
@@ -791,19 +1208,33 @@ export async function localReviewBlocker(
     if (!judgeReviewVerdicts(reviews, acs, head, texts).gaps.length) return;
   }
   const verdicts = await verdictRows(accessor, task.id, LOCAL_REVIEW, REVIEW_VERDICT_ACTION);
+  const claims = await claimHistory(accessor, task.id);
+  const localHead = await localReviewHead(projectRoot, accessor, task, rows, claims);
+  if (!localHead.hasWork) {
+    const firstAc = acs[0] ?? 'AC1';
+    const why = localVerdictFix(task.id, firstAc);
+    return {
+      code: 'review-required',
+      message: `${task.id} has no recorded evidence or local git work to review. ${why}`,
+      next: { command: `cleo review packet local --task ${task.id}`, why },
+    };
+  }
+  const commitMessages =
+    verdicts.length && localHead.commits.length
+      ? ((await localCommitMessages(projectRoot, task, localHead.commits)) ?? [])
+      : [];
   // A reviewer who subsequently takes over the work is now an author too.
   const authors = verdicts.length
     ? reviewAuthors(
         task,
-        await claimHistory(accessor, task.id),
-        [],
+        claims,
+        commitMessages,
         undefined,
         null,
         await localEvidenceWriters(projectRoot, accessor, task.id),
       )
     : undefined;
-  const { headSha } = await localReviewHead(accessor, task, rows);
-  const { gaps } = judgeReviewVerdicts(verdicts, acs, headSha, texts, authors);
+  const { gaps } = judgeReviewVerdicts(verdicts, acs, localHead.headSha, texts, authors);
   const first = gaps[0];
   if (!first) return;
   const why = localVerdictFix(task.id, first.ac);
@@ -814,10 +1245,15 @@ export async function localReviewBlocker(
   };
 }
 
-async function localCommitMessages(projectRoot: string, task: Task): Promise<string[] | null> {
-  const commits = (task.verification?.evidence?.implemented?.atoms ?? []).flatMap((atom) =>
+async function localCommitMessages(
+  projectRoot: string,
+  task: Task,
+  discoveredCommits: readonly string[] = [],
+): Promise<string[] | null> {
+  const recorded = (task.verification?.evidence?.implemented?.atoms ?? []).flatMap((atom) =>
     atom.kind === 'commit' ? [atom.sha] : [],
   );
+  const commits = [...new Set([...recorded, ...discoveredCommits])];
   if (!commits.length) return [];
   if (!commits.every((sha) => /^[0-9a-f]{7,40}$/i.test(sha))) return null;
   const { resolveChangeSetRoot } = await import('./change-set.js');
@@ -858,14 +1294,19 @@ export async function buildReviewPacket(
     .sort((a, b) => a.ordinal - b.ordinal)
     .map((r) => ({ alias: `AC${r.ordinal}`, text: normalizeAcText(r.text) }));
   if (prNumber === LOCAL_REVIEW) {
-    const { diff, headSha } = await localReviewHead(accessor, task, rows);
+    const { diff, headSha, withheldPaths } = await localReviewHead(
+      projectRoot,
+      accessor,
+      task,
+      rows,
+    );
     return {
       prNumber,
       headSha,
       taskId,
       acs,
       diff,
-      withheldPaths: [],
+      withheldPaths,
       packetSha256: packetHash(headSha, '', taskId, acs, diff),
     };
   }
@@ -1238,7 +1679,35 @@ export async function recordReviewVerdict(
 
   const local = input.prNumber === LOCAL_REVIEW;
   const target = local ? 'local' : input.prNumber;
-  const packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  const task = await accessor.loadSingleTask(input.taskId);
+  if (task === null)
+    // @sync-invariant none:input-shape an unknown task is refused before anything is written
+    throw new CleoError(ExitCode.NOT_FOUND, `Task ${input.taskId} not found`, {
+      fix: 'cleo find "<title words>" --include-archive',
+    });
+  const claimRows = await claimHistory(accessor, input.taskId);
+  let packet: ReviewPacket;
+  let localHead: LocalReviewPayload | null = null;
+  if (local) {
+    const rows = await accessor.getAcRows(input.taskId);
+    const acs = [...rows]
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .map((r) => ({ alias: `AC${r.ordinal}`, text: normalizeAcText(r.text) }));
+    localHead = await localReviewHead(projectRoot, accessor, task, rows, claimRows);
+    packet = {
+      prNumber: LOCAL_REVIEW,
+      headSha: localHead.headSha,
+      taskId: input.taskId,
+      acs,
+      diff: localHead.diff,
+      withheldPaths: localHead.withheldPaths,
+      packetSha256: packetHash(localHead.headSha, '', input.taskId, acs, localHead.diff),
+    };
+  } else {
+    packet = await buildReviewPacket(projectRoot, input.prNumber, input.taskId, opts.deps);
+  }
   const criterion = packet.acs.find((a) => a.alias === input.ac);
   if (criterion === undefined) {
     // @sync-invariant none:input-shape an unknown criterion alias is refused before anything is written
@@ -1258,23 +1727,24 @@ export async function recordReviewVerdict(
       },
     );
   }
+  if (localHead !== null && !localHead.hasWork) {
+    // @sync-invariant none:input-shape a local review packet with no recorded evidence or git work is refused before any verdict is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `${input.taskId} has no recorded evidence or local git work to review, so a local review verdict cannot be recorded`,
+      {
+        fix: `Commit the task's changes on its branch or worktree (or record verification evidence), then rebuild the packet with \`cleo review packet local --task ${input.taskId}\`.`,
+      },
+    );
+  }
 
-  const { getTaskAccessor } = await import('../store/data-accessor.js');
-  const accessor = await getTaskAccessor(projectRoot);
-  const task = await accessor.loadSingleTask(input.taskId);
-  if (task === null)
-    // @sync-invariant none:input-shape an unknown task is refused before anything is written
-    throw new CleoError(ExitCode.NOT_FOUND, `Task ${input.taskId} not found`, {
-      fix: 'cleo find "<title words>" --include-archive',
-    });
-  const claimRows = await claimHistory(accessor, input.taskId);
   const createdRows = await accessor.queryAuditLog({
     taskIds: [input.taskId],
     actions: ['task_created'],
   });
   const deps = opts.deps ?? defaultReviewDeps;
   const commitMessages = local
-    ? await localCommitMessages(projectRoot, task)
+    ? await localCommitMessages(projectRoot, task, localHead?.commits ?? [])
     : await deps.prCommitMessages(projectRoot, input.prNumber);
   if (commitMessages === null) {
     // @sync-invariant none:input-shape unreadable commits prevent proving review independence

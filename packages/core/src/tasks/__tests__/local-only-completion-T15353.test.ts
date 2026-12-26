@@ -45,7 +45,12 @@ import { deriveTaskChangeSet, isAncestorCommit, isLandedOnDefaultBranch } from '
 import { completeTask, completeTaskStrict } from '../complete.js';
 import { satisfyGatesFromMergedCi } from '../complete-ci.js';
 import { deriveTaskEvidence } from '../done-plan.js';
-import { buildReviewPacket, LOCAL_REVIEW, recordReviewVerdict } from '../review-verdict.js';
+import {
+  buildReviewPacket,
+  LOCAL_REVIEW,
+  localReviewBlocker,
+  recordReviewVerdict,
+} from '../review-verdict.js';
 import { captureTreeHash } from '../tool-cache.js';
 
 function git(cwd: string, args: readonly string[]): string {
@@ -930,5 +935,281 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     } finally {
       rmSync(bare, { recursive: true, force: true });
     }
+  });
+
+  describe('T15867: local review packet when verification is disabled', () => {
+    function disableVerification(): void {
+      writeFileSync(
+        join(env.cleoDir, 'config.json'),
+        JSON.stringify({
+          enforcement: { session: { requiredForMutate: false }, acceptance: { mode: 'off' } },
+          lifecycle: { mode: 'strict' },
+          verification: { enabled: false },
+        }),
+      );
+    }
+
+    it('AC1: carries worktree commits, changed files and diff without commit prose or changesets, enforces author independence, and invalidates on new commits', async () => {
+      disableVerification();
+      initLocalOnlyRepo(root);
+      const taskId = await createTask('Verification-disabled local review from worktree', [
+        'src/a.ts exports 42',
+      ]);
+
+      const authorSession = await bindTestSession(env, 'ses_author_t15867');
+      const committerSession = await bindTestSession(env, 'ses_committer_t15867');
+      const reviewerSession = await bindTestSession(env, 'ses_reviewer_t15867');
+      await accessor.claimTask(taskId, {
+        sessionId: authorSession,
+        agentId: 'author-a',
+        mode: 'acquire',
+      });
+
+      const worktreeDir = join(reportDir, `wt-${taskId}`);
+      git(root, ['worktree', 'add', '-q', '-b', `task/${taskId}`, worktreeDir]);
+      try {
+        writeFileSync(join(worktreeDir, 'src', 'a.ts'), 'export const a = 42;\n');
+        mkdirSync(join(worktreeDir, '.changeset'), { recursive: true });
+        writeFileSync(join(worktreeDir, '.changeset', 'note.md'), 'author prose summary\n');
+        git(worktreeDir, ['add', 'src/a.ts', '.changeset/note.md']);
+        git(worktreeDir, [
+          'commit',
+          '-q',
+          '-m',
+          `feat(${taskId}): secret commit prose\n\nCleo-Session: ${committerSession}`,
+        ]);
+        const commitSha = git(worktreeDir, ['rev-parse', 'HEAD']);
+
+        // No cleo verify recorded — packet still carries real work from the task worktree.
+        const packet = await buildReviewPacket(root, LOCAL_REVIEW, taskId);
+        expect(packet.withheldPaths).toEqual(['.changeset/note.md']);
+        const parsed = JSON.parse(packet.diff) as {
+          commits?: string[];
+          files?: string[];
+          diff?: string;
+        };
+        expect(parsed.commits).toEqual([commitSha]);
+        expect(parsed.files).toEqual(['src/a.ts']);
+        expect(parsed.diff).toContain('diff --git a/src/a.ts b/src/a.ts');
+        expect(parsed.diff).toContain('+export const a = 42;');
+        expect(parsed.diff).not.toContain('secret commit prose');
+        expect(parsed.diff).not.toContain('author prose summary');
+
+        // Both the claimant and the commit-trailer author are refused as reviewers.
+        await expect(
+          recordReviewVerdict(
+            root,
+            {
+              taskId,
+              prNumber: LOCAL_REVIEW,
+              ac: 'AC1',
+              verdict: 'met',
+              reason: 'Self review attempt by claimant.',
+              packetSha256: packet.packetSha256,
+            },
+            { env: { CLEO_SESSION_ID: authorSession, CLEO_AGENT_ID: 'author-a' } },
+          ),
+        ).rejects.toThrow(/author/i);
+        await expect(
+          recordReviewVerdict(
+            root,
+            {
+              taskId,
+              prNumber: LOCAL_REVIEW,
+              ac: 'AC1',
+              verdict: 'met',
+              reason: 'Self review attempt by committer.',
+              packetSha256: packet.packetSha256,
+            },
+            { env: { CLEO_SESSION_ID: committerSession, CLEO_AGENT_ID: 'committer-c' } },
+          ),
+        ).rejects.toThrow(/author/i);
+
+        // An independent reviewer approves the packet.
+        const firstVerdict = await recordReviewVerdict(
+          root,
+          {
+            taskId,
+            prNumber: LOCAL_REVIEW,
+            ac: 'AC1',
+            verdict: 'met',
+            reason: 'Verified src/a.ts exports 42 in the worktree diff.',
+            packetSha256: packet.packetSha256,
+          },
+          { env: { CLEO_SESSION_ID: reviewerSession, CLEO_AGENT_ID: 'reviewer-r' } },
+        );
+        expect(firstVerdict.verdict).toBe('met');
+
+        // A follow-up commit changes the packet digest and makes the prior verdict stale.
+        writeFileSync(join(worktreeDir, 'src', 'a.ts'), 'export const a = 43;\n');
+        git(worktreeDir, ['commit', '-q', '-am', `fix(${taskId}): adjust value`]);
+        const secondCommitSha = git(worktreeDir, ['rev-parse', 'HEAD']);
+        const storedTask = await accessor.loadSingleTask(taskId);
+        expect(storedTask).not.toBeNull();
+        const acRows = await accessor.getAcRows(taskId);
+        if (storedTask === null) throw new Error('expected stored task');
+        const staleBlocker = await localReviewBlocker(root, accessor, storedTask, acRows);
+        expect(staleBlocker?.code).toBe('review-required');
+        expect(staleBlocker?.message).toMatch(/stale/i);
+
+        const refreshed = await buildReviewPacket(root, LOCAL_REVIEW, taskId);
+        expect(refreshed.headSha).not.toBe(packet.headSha);
+        const refreshedParsed = JSON.parse(refreshed.diff) as {
+          commits?: string[];
+          files?: string[];
+          diff?: string;
+        };
+        expect(refreshedParsed.commits).toEqual([commitSha, secondCommitSha]);
+        expect(refreshedParsed.diff).toContain('+export const a = 43;');
+
+        await recordReviewVerdict(
+          root,
+          {
+            taskId,
+            prNumber: LOCAL_REVIEW,
+            ac: 'AC1',
+            verdict: 'met',
+            reason: 'Verified updated diff.',
+            packetSha256: refreshed.packetSha256,
+          },
+          { env: { CLEO_SESSION_ID: reviewerSession, CLEO_AGENT_ID: 'reviewer-r' } },
+        );
+        expect(await localReviewBlocker(root, accessor, storedTask, acRows)).toBeUndefined();
+      } finally {
+        git(root, ['worktree', 'remove', '--force', worktreeDir]);
+      }
+    });
+
+    it('AC1: discovers commits from claim history trailers on the default branch without pulling other tasks', async () => {
+      disableVerification();
+      initLocalOnlyRepo(root);
+      const taskId = await createTask('Claim-history local commit without task branch', [
+        'src/a.ts updated via claimed session commit',
+      ]);
+
+      const authorSession = await bindTestSession(env, 'ses_claim_author');
+      const reviewerSession = await bindTestSession(env, 'ses_claim_reviewer');
+      await accessor.claimTask(taskId, {
+        sessionId: authorSession,
+        agentId: 'claim-author',
+        mode: 'acquire',
+      });
+
+      // Commit belonging to a different task by the same session must be excluded.
+      writeFileSync(join(root, 'src', 'other.ts'), 'export const other = 999;\n');
+      git(root, ['add', 'src/other.ts']);
+      git(root, [
+        'commit',
+        '-q',
+        '-m',
+        `chore(T99999): unrelated task\n\nCleo-Session: ${authorSession}`,
+      ]);
+
+      // Commit with no task ID in message, linked only via the claimant's Cleo-Session trailer.
+      writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 77;\n');
+      git(root, ['add', 'src/a.ts']);
+      git(root, ['commit', '-q', '-m', `update module value\n\nCleo-Session: ${authorSession}`]);
+      const claimedSha = git(root, ['rev-parse', 'HEAD']);
+
+      const packet = await buildReviewPacket(root, LOCAL_REVIEW, taskId);
+      const parsed = JSON.parse(packet.diff) as {
+        commits?: string[];
+        files?: string[];
+        diff?: string;
+      };
+      expect(parsed.commits).toEqual([claimedSha]);
+      expect(parsed.files).toEqual(['src/a.ts']);
+      expect(parsed.diff).toContain('+export const a = 77;');
+      expect(parsed.diff).not.toContain('src/other.ts');
+
+      const verdict = await recordReviewVerdict(
+        root,
+        {
+          taskId,
+          prNumber: LOCAL_REVIEW,
+          ac: 'AC1',
+          verdict: 'met',
+          reason: 'Verified claimed-session commit diff on src/a.ts.',
+          packetSha256: packet.packetSha256,
+        },
+        { env: { CLEO_SESSION_ID: reviewerSession, CLEO_AGENT_ID: 'claim-reviewer' } },
+      );
+      expect(verdict.verdict).toBe('met');
+
+      const storedTask = await accessor.loadSingleTask(taskId);
+      expect(storedTask).not.toBeNull();
+      const acRows = await accessor.getAcRows(taskId);
+      if (storedTask === null) throw new Error('expected stored task');
+      expect(await localReviewBlocker(root, accessor, storedTask, acRows)).toBeUndefined();
+    });
+
+    it('AC2: refuses a local review verdict when verification is disabled and the packet has no work to review', async () => {
+      disableVerification();
+      initLocalOnlyRepo(root);
+      const taskId = await createTask('Empty task with no work to review', [
+        'Must not accept review verdicts on an empty packet',
+      ]);
+
+      const authorSession = await bindTestSession(env, 'ses_empty_author');
+      const reviewerSession = await bindTestSession(env, 'ses_empty_reviewer');
+      await accessor.claimTask(taskId, {
+        sessionId: authorSession,
+        agentId: 'empty-author',
+        mode: 'acquire',
+      });
+
+      const emptyPacket = await buildReviewPacket(root, LOCAL_REVIEW, taskId);
+      expect(JSON.parse(emptyPacket.diff)).toEqual({
+        bindings: [],
+        evidence: {},
+        gateResults: [],
+      });
+
+      await expect(
+        recordReviewVerdict(
+          root,
+          {
+            taskId,
+            prNumber: LOCAL_REVIEW,
+            ac: 'AC1',
+            verdict: 'met',
+            reason: 'Rubber-stamp attempt on empty packet.',
+            packetSha256: emptyPacket.packetSha256,
+          },
+          { env: { CLEO_SESSION_ID: reviewerSession, CLEO_AGENT_ID: 'empty-reviewer' } },
+        ),
+      ).rejects.toMatchObject({
+        message: expect.stringMatching(/no recorded evidence or local git work to review/i),
+      });
+
+      // An empty commit on the task branch still produces no diff and is also refused.
+      git(root, ['switch', '-q', '-c', `task/${taskId}`]);
+      git(root, ['commit', '--allow-empty', '-q', '-m', `chore(${taskId}): empty commit`]);
+      const emptyCommitPacket = await buildReviewPacket(root, LOCAL_REVIEW, taskId);
+      await expect(
+        recordReviewVerdict(
+          root,
+          {
+            taskId,
+            prNumber: LOCAL_REVIEW,
+            ac: 'AC1',
+            verdict: 'met',
+            reason: 'Rubber-stamp attempt on empty commit.',
+            packetSha256: emptyCommitPacket.packetSha256,
+          },
+          { env: { CLEO_SESSION_ID: reviewerSession, CLEO_AGENT_ID: 'empty-reviewer' } },
+        ),
+      ).rejects.toMatchObject({
+        message: expect.stringMatching(/no recorded evidence or local git work to review/i),
+      });
+
+      const storedTask = await accessor.loadSingleTask(taskId);
+      expect(storedTask).not.toBeNull();
+      const acRows = await accessor.getAcRows(taskId);
+      if (storedTask === null) throw new Error('expected stored task');
+      const blocker = await localReviewBlocker(root, accessor, storedTask, acRows);
+      expect(blocker?.code).toBe('review-required');
+      expect(blocker?.message).toMatch(/no recorded evidence or local git work to review/i);
+    });
   });
 });
