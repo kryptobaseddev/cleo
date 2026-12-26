@@ -28,6 +28,7 @@ import {
 } from '../paths.js';
 import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
 import { backupInspectSubCommand } from './backup-inspect.js';
+import { backupPruneSubCommand } from './backup-prune.js';
 import { backupRecoverSubCommand } from './backup-recover.js';
 import { backupVerifySubCommand } from './backup-verify.js';
 
@@ -612,6 +613,7 @@ export const backupCommand = defineCommand({
     // 'create' is an alias for 'add' (citty duplicate-key pattern)
     create: addCommand,
     list: listCommand,
+    prune: backupPruneSubCommand,
     export: exportCommand,
     import: importCommand,
     inspect: backupInspectSubCommand,

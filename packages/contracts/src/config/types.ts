@@ -44,11 +44,24 @@ export interface BackupConfig {
   /** Whether to compress backup files to reduce disk usage. */
   compressionEnabled: boolean;
   /**
-   * Byte cap on `.cleo/backups/sqlite` (T14278). After every snapshot the
-   * oldest provably redundant sets are removed until the directory fits;
-   * unset or 0: five times the live store's size.
+   * Byte cap on `.cleo/backups/sqlite` (T14278, T15784). After every snapshot
+   * the oldest provably redundant sets are removed until the directory fits;
+   * unset or 0: five times the live store's size capped at the default byte
+   * ceiling (10 GiB).
    */
   maxBytes?: number;
+  /**
+   * Maximum number of snapshot sets retained across `.cleo/backups/sqlite`
+   * (T15784). Defaults to 10.
+   */
+  maxCount?: number;
+  /**
+   * Minimum interval in milliseconds between full session-end SQLite
+   * snapshots (T15784). Repeated session ends within this window reuse or
+   * skip a full copy only when a verified snapshot still covers the unchanged store.
+   * Set to 0 to disable cooldown. Defaults to 1_800_000 (30 minutes).
+   */
+  sessionEndCooldownMs?: number;
 }
 
 /** Hierarchy enforcement profile preset. */

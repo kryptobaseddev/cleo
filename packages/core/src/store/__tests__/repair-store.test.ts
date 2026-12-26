@@ -1,4 +1,5 @@
 import { type SpawnSyncOptions, type SpawnSyncReturns, spawn, spawnSync } from 'node:child_process';
+import './fixtures/backup-processes.js';
 import {
   appendFileSync,
   copyFileSync,

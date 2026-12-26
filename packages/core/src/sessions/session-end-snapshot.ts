@@ -48,6 +48,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -60,9 +61,13 @@ import { boundedExecOptions } from '@cleocode/paths';
 import { getLogger } from '../logger.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import { resolveStoreOwnerRoot, withoutWorktreeScope } from '../project-scope.js';
+import { normalizeBackupStamp } from '../store/backup-sidecar.js';
+import { openStoreRecoverySnapshot, storeSnapshotIdentity } from '../store/recover-malformed-db.js';
 import {
   describeSnapshotMiss,
+  readSnapshotGeneration,
   SESSION_END_LOCK_WAIT_RETRIES,
+  SNAPSHOT_COVERAGE_FILE,
   type SnapshotGateResult,
 } from '../store/snapshot-gate.js';
 
@@ -71,6 +76,16 @@ const WORKER_SPECIFIER = '@cleocode/core/sessions/session-end-snapshot-entry.js'
 
 /** Basename of the per-project "a worker is queued" marker in the backup dir. */
 export const SESSION_END_WORKER_MARKER = '.session-end-worker.pending';
+
+/**
+ * Default minimum interval between full session-end SQLite snapshots
+ * (30 minutes, T15784 AC3). Repeated session ends within this window reuse or
+ * skip the full copy when a verified snapshot covers the unchanged store, instead
+ * of writing several multi-GB copies in quick succession. Configurable via
+ * `backup.sessionEndCooldownMs` in `.cleo/config.json` or
+ * `CLEO_SESSION_END_SNAPSHOT_COOLDOWN_MS`.
+ */
+export const DEFAULT_SESSION_END_COOLDOWN_MS = 30 * 60_000;
 
 /**
  * A marker older than this is stale whatever its holder says. The worker
@@ -104,15 +119,27 @@ export interface SessionEndSnapshotRequest {
    * `detached`: a worker was spawned to take the snapshot. `coalesced`: a
    * worker was already queued (it has not taken the lock yet), so its
    * snapshot will contain this session's writes — no new worker. `inline`:
-   * this process took the snapshot.
+   * this process took the snapshot. `reused`: a verified snapshot taken within
+   * the session-end cooldown window covers the unchanged store, so no full copy
+   * was written (T15784 AC3).
    */
-  readonly mode: 'detached' | 'coalesced' | 'inline';
+  readonly mode: 'detached' | 'coalesced' | 'inline' | 'reused';
   /** Snapshot generation observed when the request was made (`null` = unknown). */
   readonly seenGeneration: number | null;
   /** PID of the detached child. */
   readonly pid?: number;
-  /** Gate outcome, for an inline snapshot. */
+  /** Basename of the recent verified snapshot reused when `mode === 'reused'`. */
+  readonly reusedSnapshot?: string;
+  /** Gate outcome, for an inline or reused snapshot. */
   readonly result?: SnapshotGateResult | null;
+}
+
+/** Options for {@link requestSessionEndSnapshot}. */
+export interface RequestSessionEndSnapshotOptions {
+  /** Override the session-end cooldown window in milliseconds (0 disables cooldown). */
+  readonly cooldownMs?: number;
+  /** Clock override for deterministic tests. Defaults to `Date.now`. */
+  readonly now?: () => number;
 }
 
 /** Options for {@link snapshotAfterSessionEnd}. */
@@ -121,23 +148,155 @@ export interface SessionEndSnapshotOptions {
   readonly seenGeneration?: number;
   /** Never treat a prefix as covered (the worker; see the module comment). */
   readonly alwaysSnapshot?: boolean;
+  /** Override the session-end cooldown window in milliseconds (0 disables cooldown). */
+  readonly cooldownMs?: number;
+  /** Clock override for deterministic tests. Defaults to `Date.now`. */
+  readonly now?: () => number;
   /** Lock retries; defaults to {@link SESSION_END_LOCK_WAIT_RETRIES} (about 6.5 s). */
   readonly lockWaitRetries?: number;
   /** Called under the gate lock before the generation is claimed. */
   readonly onLockAcquired?: () => void;
 }
 
+/** Information about a recent verified snapshot reused within the cooldown window. */
+export interface RecentVerifiedSnapshot {
+  /** Snapshot filename (e.g. `tasks-20261225-074900.db`). */
+  readonly name: string;
+  /** Absolute path on disk. */
+  readonly path: string;
+  /** Elapsed milliseconds since the snapshot file's mtime. */
+  readonly ageMs: number;
+}
+
+/**
+ * Resolve the effective session-end snapshot cooldown window in milliseconds
+ * (T15784 AC3): explicit override, else `CLEO_SESSION_END_SNAPSHOT_COOLDOWN_MS`,
+ * else `backup.sessionEndCooldownMs` in `.cleo/config.json`, else
+ * {@link DEFAULT_SESSION_END_COOLDOWN_MS}.
+ *
+ * @param projectRoot - Project root whose `.cleo/config.json` is consulted.
+ * @param overrideMs - Optional explicit override in ms.
+ * @returns Non-negative cooldown window in milliseconds (0 disables cooldown).
+ * @task T15784
+ */
+export function resolveSessionEndCooldownMs(projectRoot: string, overrideMs?: number): number {
+  if (overrideMs !== undefined && Number.isFinite(overrideMs) && overrideMs >= 0) {
+    return overrideMs;
+  }
+  const envRaw = process.env['CLEO_SESSION_END_SNAPSHOT_COOLDOWN_MS'];
+  if (envRaw !== undefined && envRaw.trim() !== '') {
+    const parsed = Number.parseInt(envRaw, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  try {
+    const configPath = join(resolveStoreCleoDir(projectRoot), 'config.json');
+    const parsed = JSON.parse(readFileSync(configPath, 'utf-8')) as {
+      backup?: { sessionEndCooldownMs?: unknown };
+    };
+    const configured = parsed.backup?.sessionEndCooldownMs;
+    if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 0) {
+      return configured;
+    }
+  } catch {
+    // Missing or unreadable config falls back to default.
+  }
+  return DEFAULT_SESSION_END_COOLDOWN_MS;
+}
+
+/** A recent checkpoint is reusable only for its recorded generation and unchanged DB and WAL. */
+export function findRecentVerifiedSnapshot(
+  backupDir: string,
+  cooldownMs: number,
+  nowMs: number = Date.now(),
+  seenGeneration?: number | null,
+): RecentVerifiedSnapshot | null {
+  if (cooldownMs <= 0 || !seenGeneration) return null;
+  try {
+    const proof = JSON.parse(readFileSync(join(backupDir, SNAPSHOT_COVERAGE_FILE), 'utf8'));
+    if (proof.generation !== seenGeneration || typeof proof.name !== 'string') return null;
+    const name: string = proof.name;
+    const raw = /^tasks-(\d{8}-\d{6})\.db$/.exec(name)?.[1];
+    const stamp = normalizeBackupStamp(raw ?? '');
+    if (stamp === null || stamp > nowMs) return null;
+    const path = join(backupDir, name);
+    const ageMs = nowMs - statSync(path).mtimeMs;
+    if (ageMs < 0 || ageMs >= cooldownMs || proof.snapshot !== storeSnapshotIdentity(path).cacheKey)
+      return null;
+    const source = realpathSync(join(backupDir, '..', '..', 'cleo.db'));
+    if (proof.source !== storeSnapshotIdentity(source).cacheKey) return null;
+    const copy = openStoreRecoverySnapshot(path);
+    try {
+      return readSnapshotGeneration(copy) === seenGeneration ? { name, path, ageMs } : null;
+    } finally {
+      copy.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** Append one line to the worker log recording a reused recent snapshot. Never throws. */
+function logReused(
+  projectRoot: string,
+  reused: RecentVerifiedSnapshot,
+  cooldownMs: number,
+  nowMs: number,
+): void {
+  try {
+    const log = workerLogPath(projectRoot);
+    mkdirSync(dirname(log), { recursive: true });
+    appendFileSync(
+      log,
+      `${JSON.stringify({
+        event: 'session-end-snapshot-reused',
+        at: new Date(nowMs).toISOString(),
+        pid: process.pid,
+        projectRoot,
+        reusedSnapshot: reused.name,
+        ageMs: Math.round(reused.ageMs),
+        cooldownMs,
+      })}\n`,
+    );
+  } catch {
+    // Logging is best-effort.
+  }
+}
+
+/** An unreadable generation rules out reuse, but must not skip the snapshot or daily prune. */
+async function sessionEndGeneration(projectRoot: string): Promise<number | null> {
+  try {
+    const { readProjectSnapshotGeneration } = await import('../store/sqlite-backup.js');
+    return await readProjectSnapshotGeneration(projectRoot);
+  } catch {
+    return null;
+  }
+}
+
+/** Snapshot reuse does not reset the hourly global backup or daily audit prune intervals. */
+async function runSessionEndMaintenance(projectRoot: string): Promise<void> {
+  const { autoGlobalBackup } = await import('../system/backup.js');
+  await autoGlobalBackup();
+  const { autoPruneAuditLog } = await import('../audit-prune.js');
+  await autoPruneAuditLog(projectRoot);
+}
+
 /**
  * Take the session-end snapshot in THIS process through the gate's
  * `required` mode. Used by the detached worker and by the inline fallback.
+ *
+ * When a verified full copy covers the unchanged store within the session-end cooldown
+ * window (T15784 AC3), the full SQLite copy is skipped/reused (returning
+ * `skipped: 'covered'`) while hourly global backup and daily audit pruning
+ * still run.
  *
  * Never throws. A result other than a written or covered snapshot is logged
  * at warn level with its cause.
  *
  * @param projectRoot - Project root of the ended session.
- * @param opts - Request generation and lock wait.
+ * @param opts - Request generation, cooldown override, and lock wait.
  * @returns The gate outcome, or `null` when no snapshot could be attempted.
  * @task T12508
+ * @task T15784
  */
 export async function snapshotAfterSessionEnd(
   projectRoot: string,
@@ -145,24 +304,43 @@ export async function snapshotAfterSessionEnd(
 ): Promise<SnapshotGateResult | null> {
   const log = getLogger('session-end-snapshot');
   try {
-    const { vacuumIntoBackupAll } = await import('../store/sqlite-backup.js');
-    const result = await vacuumIntoBackupAll({
-      cwd: projectRoot,
-      mode: 'required',
-      lockWaitRetries: opts.lockWaitRetries ?? SESSION_END_LOCK_WAIT_RETRIES,
-      ...(opts.seenGeneration !== undefined && { seenGeneration: opts.seenGeneration }),
-      ...(opts.alwaysSnapshot !== undefined && { alwaysSnapshot: opts.alwaysSnapshot }),
-      ...(opts.onLockAcquired !== undefined && { onLockAcquired: opts.onLockAcquired }),
-    });
-    const miss = describeSnapshotMiss(result);
-    if (miss) log.warn({ projectRoot, cause: miss }, 'Session-end snapshot not taken');
-    // T13245: the global store (global brain, nexus, agent registry) had no
-    // backup at all; it gets an hourly-debounced one here.
-    const { autoGlobalBackup } = await import('../system/backup.js');
-    await autoGlobalBackup();
-    // T13828: the audit retention prune, at most once a day per project.
-    const { autoPruneAuditLog } = await import('../audit-prune.js');
-    await autoPruneAuditLog(projectRoot);
+    const nowMs = (opts.now ?? Date.now)();
+    const checkCooldown = opts.alwaysSnapshot !== true;
+    let result: SnapshotGateResult | null = null;
+    if (checkCooldown) {
+      const cooldownMs = resolveSessionEndCooldownMs(projectRoot, opts.cooldownMs);
+      const backupDir = join(resolveStoreCleoDir(projectRoot), 'backups', 'sqlite');
+      const generation = await sessionEndGeneration(projectRoot);
+      const recent = findRecentVerifiedSnapshot(backupDir, cooldownMs, nowMs, generation);
+      if (recent !== null) {
+        logReused(projectRoot, recent, cooldownMs, nowMs);
+        log.debug(
+          { projectRoot, reusedSnapshot: recent.name, ageMs: Math.round(recent.ageMs), cooldownMs },
+          'Reusing recent verified session-end snapshot within cooldown window',
+        );
+        result = {
+          snapshotted: [],
+          linked: [],
+          absent: [],
+          failed: [],
+          skipped: 'covered',
+        };
+      }
+    }
+    if (result === null) {
+      const { vacuumIntoBackupAll } = await import('../store/sqlite-backup.js');
+      result = await vacuumIntoBackupAll({
+        cwd: projectRoot,
+        mode: 'required',
+        lockWaitRetries: opts.lockWaitRetries ?? SESSION_END_LOCK_WAIT_RETRIES,
+        ...(opts.seenGeneration !== undefined && { seenGeneration: opts.seenGeneration }),
+        ...(opts.alwaysSnapshot !== undefined && { alwaysSnapshot: opts.alwaysSnapshot }),
+        ...(opts.onLockAcquired !== undefined && { onLockAcquired: opts.onLockAcquired }),
+      });
+      const miss = describeSnapshotMiss(result);
+      if (miss) log.warn({ projectRoot, cause: miss }, 'Session-end snapshot not taken');
+    }
+    await runSessionEndMaintenance(projectRoot);
     return result;
   } catch (err) {
     log.warn({ err, projectRoot }, 'Session-end snapshot failed');
@@ -474,6 +652,7 @@ function logCoalesced(projectRoot: string, markerPath: string): void {
  */
 export async function requestSessionEndSnapshot(
   sessionRoot: string,
+  opts: RequestSessionEndSnapshotOptions = {},
 ): Promise<SessionEndSnapshotRequest> {
   const log = getLogger('session-end-snapshot');
   let projectRoot: string;
@@ -483,14 +662,40 @@ export async function requestSessionEndSnapshot(
     log.warn({ err, projectRoot: sessionRoot }, 'Session-end snapshot skipped: project root gone');
     return { mode: 'inline', seenGeneration: null, result: null };
   }
-  let seenGeneration: number | null = null;
+  const seenGeneration = await sessionEndGeneration(projectRoot);
+
+  // T15784 AC3: repeated session ends within the short cooldown window reuse
+  // the recent verified snapshot instead of spawning another multi-GB copy.
+  const nowMs = (opts.now ?? Date.now)();
+  const cooldownMs = resolveSessionEndCooldownMs(projectRoot, opts.cooldownMs);
   try {
-    const { readProjectSnapshotGeneration } = await import('../store/sqlite-backup.js');
-    seenGeneration = await readProjectSnapshotGeneration(projectRoot);
+    const backupDir = join(resolveStoreCleoDir(projectRoot), 'backups', 'sqlite');
+    const recent = findRecentVerifiedSnapshot(backupDir, cooldownMs, nowMs, seenGeneration);
+    if (recent !== null) {
+      logReused(projectRoot, recent, cooldownMs, nowMs);
+      await runSessionEndMaintenance(projectRoot);
+      return {
+        mode: 'reused',
+        seenGeneration,
+        reusedSnapshot: recent.name,
+        result: {
+          snapshotted: [],
+          linked: [],
+          absent: [],
+          failed: [],
+          skipped: 'covered',
+        },
+      };
+    }
   } catch {
-    // Unknown generation: an inline snapshot is then never considered covered.
+    // Unable to resolve backup dir — fall through to normal path.
   }
-  const inlineOpts: SessionEndSnapshotOptions = seenGeneration === null ? {} : { seenGeneration };
+
+  const inlineOpts: SessionEndSnapshotOptions = {
+    ...(seenGeneration !== null && { seenGeneration }),
+    ...(opts.cooldownMs !== undefined && { cooldownMs: opts.cooldownMs }),
+    ...(opts.now !== undefined && { now: opts.now }),
+  };
 
   const entry = runInline() ? null : resolveWorkerEntry();
   if (entry !== null) {

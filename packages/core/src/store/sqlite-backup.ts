@@ -47,6 +47,7 @@ import {
   copyFileSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -55,6 +56,7 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -62,21 +64,19 @@ import type { DbInventoryEntry, DbRole } from '@cleocode/contracts';
 import { DB_INVENTORY } from '@cleocode/contracts/db-inventory.js';
 import { getLogger } from '../logger.js';
 import { getCleoDir, getCleoHome, resolveOrCwd } from '../paths.js';
-import { getTelemetryDb, getTelemetryNativeDb } from '../telemetry/sqlite.js';
-import {
-  ensureGlobalAgentRegistryDb,
-  getGlobalAgentRegistryNativeDb,
-} from './agent-registry-store.js';
-import { applyBackupByteCap } from './backup-sidecar.js';
+import { openProcessKeepReason, probeOpenBackupFiles } from './backup-open-files.js';
+import { applyBackupByteCap, normalizeBackupStamp, probeSnapshot } from './backup-sidecar.js';
 import { ensureConduitDb, getConduitNativeDb } from './conduit-sqlite.js';
-import { getGlobalSaltPath } from './global-salt.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
-import { getNexusDb, getNexusNativeDb } from './nexus-sqlite.js';
-import { snapshotRecoveryReason, stampStoreSnapshot } from './recover-malformed-db.js';
-import { getSkillsNativeDb, openSkillsDb } from './skills-db.js';
+import {
+  snapshotRecoveryReason,
+  stampStoreSnapshot,
+  storeSnapshotIdentity,
+} from './recover-malformed-db.js';
 import {
   readSnapshotGeneration,
   runGatedSnapshot,
+  SNAPSHOT_COVERAGE_FILE,
   type SnapshotGateMode,
   type SnapshotGateResult,
   type SnapshotOutcome,
@@ -259,8 +259,11 @@ async function openConduitDbForSnapshot(cwd?: string): Promise<SnapshotDbHandle 
  * @task T10316
  */
 async function openNexusDbForSnapshot(): Promise<SnapshotDbHandle | null> {
-  await getNexusDb();
-  return getNexusNativeDb();
+  const store = await import('./nexus-sqlite.js');
+  const cached = store.getNexusNativeDb();
+  if (cached) return cached;
+  await store.getNexusDb();
+  return store.getNexusNativeDb();
 }
 
 /**
@@ -270,8 +273,11 @@ async function openNexusDbForSnapshot(): Promise<SnapshotDbHandle | null> {
  * @task T10316
  */
 async function openAgentRegistryDbForSnapshot(): Promise<SnapshotDbHandle | null> {
-  await ensureGlobalAgentRegistryDb();
-  return getGlobalAgentRegistryNativeDb();
+  const store = await import('./agent-registry-store.js');
+  const cached = store.getGlobalAgentRegistryNativeDb();
+  if (cached) return cached;
+  await store.ensureGlobalAgentRegistryDb();
+  return store.getGlobalAgentRegistryNativeDb();
 }
 
 /**
@@ -285,6 +291,9 @@ async function openAgentRegistryDbForSnapshot(): Promise<SnapshotDbHandle | null
  *                (Saga T10281 / E3)
  */
 async function openTelemetryDbForSnapshot(): Promise<SnapshotDbHandle | null> {
+  const store = await import('../telemetry/sqlite.js');
+  const cached = store.getTelemetryNativeDb();
+  if (cached) return cached;
   // If the underlying file does not exist, skip without provoking creation
   // — telemetry is opt-in; we MUST NOT materialise a fresh DB on the disk
   // just to snapshot an empty one.
@@ -298,8 +307,8 @@ async function openTelemetryDbForSnapshot(): Promise<SnapshotDbHandle | null> {
   } catch {
     return null;
   }
-  await getTelemetryDb();
-  return getTelemetryNativeDb();
+  await store.getTelemetryDb();
+  return store.getTelemetryNativeDb();
 }
 
 /**
@@ -309,8 +318,11 @@ async function openTelemetryDbForSnapshot(): Promise<SnapshotDbHandle | null> {
  * @task T10317
  */
 async function openSkillsDbForSnapshot(): Promise<SnapshotDbHandle | null> {
-  await openSkillsDb();
-  return getSkillsNativeDb();
+  const store = await import('./skills-db.js');
+  const cached = store.getSkillsNativeDb();
+  if (cached) return cached;
+  await store.openSkillsDb();
+  return store.getSkillsNativeDb();
 }
 
 // ---------------------------------------------------------------------------
@@ -408,21 +420,19 @@ const CHOKEPOINT_OPENERS: Partial<
   Record<
     DbRole,
     {
-      readonly getDb: (cwd?: string) => SnapshotDbHandle | null;
-      readonly openDb: (cwd?: string) => Promise<SnapshotDbHandle | null>;
+      readonly getDb?: SnapshotTarget['getDb'];
+      readonly openDb: SnapshotTarget['openDb'];
     }
   >
 > = {
   tasks: { getDb: getNativeDb, openDb: openTasksDbForSnapshot },
   brain: { getDb: getBrainNativeDb, openDb: openBrainDbForSnapshot },
   conduit: { getDb: getConduitNativeDb, openDb: openConduitDbForSnapshot },
-  nexus: { getDb: getNexusNativeDb, openDb: openNexusDbForSnapshot },
-  'signaldock-global': {
-    getDb: getGlobalAgentRegistryNativeDb,
-    openDb: openAgentRegistryDbForSnapshot,
-  },
-  telemetry: { getDb: getTelemetryNativeDb, openDb: openTelemetryDbForSnapshot },
-  skills: { getDb: getSkillsNativeDb, openDb: openSkillsDbForSnapshot },
+  // Regular store opens load the snapshot registry. Only global captures need these modules.
+  nexus: { openDb: openNexusDbForSnapshot },
+  'signaldock-global': { openDb: openAgentRegistryDbForSnapshot },
+  telemetry: { openDb: openTelemetryDbForSnapshot },
+  skills: { openDb: openSkillsDbForSnapshot },
 };
 
 /**
@@ -515,7 +525,7 @@ function buildTarget(entry: DbInventoryEntry): SnapshotTarget {
       prefix,
       tier: entry.tier,
       strategy,
-      getDb: opener.getDb,
+      getDb: opener.getDb ?? (() => null),
       openDb: opener.openDb,
       closeDb: null,
     };
@@ -599,25 +609,49 @@ function rotateSnapshots(
 ): void {
   try {
     const pattern = snapshotPattern(prefix);
-    const names = readdirSync(backupDir).filter((f) => pattern.test(f));
+    const now = Date.now();
+    const names = readdirSync(backupDir).filter((f) => {
+      if (!pattern.test(f)) return false;
+      const stamp = normalizeBackupStamp(f.slice(prefix.length + 1, -3));
+      return stamp !== null && stamp <= now && lstatSync(join(backupDir, f)).isFile();
+    });
     const keep = selectSnapshotsToKeep(names, {
       pinned: justWritten,
       nowStamp: formatTimestamp(new Date()),
     });
-    for (const name of names) {
-      if (keep.has(name)) continue;
+    // T15784 AC1: never delete the newest verified snapshot even if justWritten
+    // failed verification or was outside the slot policy.
+    const newestFirst = [...names].sort().reverse();
+    const newestVerified = newestFirst.find((n) => probeSnapshot(join(backupDir, n)) === 'ok');
+    if (newestVerified !== undefined) keep.add(newestVerified);
+
+    const candidates = names.filter((n) => !keep.has(n));
+    if (candidates.length === 0) return;
+
+    // T15784 AC1: never delete a snapshot held by an open process.
+    const openProbe = probeOpenBackupFiles(candidates.map((n) => join(backupDir, n)));
+    for (const name of candidates) {
+      const fullPath = join(backupDir, name);
+      const openReason = openProcessKeepReason(openProbe, [fullPath]);
+      if (openReason !== null) {
+        getLogger('backup-rotation').warn(
+          { snapshot: fullPath, reason: openReason },
+          'Keeping open snapshot past time-spread retention',
+        );
+        continue;
+      }
       if (source !== null && basename(source) === 'cleo.db') {
-        const reason = snapshotRecoveryReason(source, join(backupDir, name));
+        const reason = snapshotRecoveryReason(source, fullPath);
         if (reason) {
           getLogger('backup-rotation').warn(
-            { snapshot: join(backupDir, name), reason },
+            { snapshot: fullPath, reason },
             'Keeping recovery snapshot past time-spread retention',
           );
           continue;
         }
       }
       try {
-        unlinkSync(join(backupDir, name));
+        unlinkSync(fullPath);
       } catch {
         // non-fatal — try the rest
       }
@@ -642,34 +676,40 @@ function rotateSnapshots(
  */
 function pruneLegacyProjectSnapshots(backupDir: string, prefixes: Iterable<string>): void {
   try {
-    const names = readdirSync(backupDir);
+    const now = Date.now();
     const stampOf = (name: string): string => name.slice(name.indexOf('-') + 1, -'.db'.length);
+    const names = readdirSync(backupDir).filter((name) => {
+      const stamp = normalizeBackupStamp(stampOf(name));
+      return stamp !== null && stamp <= now && lstatSync(join(backupDir, name)).isFile();
+    });
     const tasksPattern = snapshotPattern('tasks');
     const oldestTasks = names
       .filter((f) => tasksPattern.test(f))
       .map(stampOf)
       .sort()[0];
     if (oldestTasks === undefined) return;
-    for (const prefix of prefixes) {
-      const pattern = snapshotPattern(prefix);
-      for (const name of names) {
-        if (!pattern.test(name) || stampOf(name) >= oldestTasks) continue;
-        const reason = snapshotRecoveryReason(
-          join(backupDir, '..', '..', 'cleo.db'),
-          join(backupDir, name),
+    const patterns = [...prefixes].map(snapshotPattern);
+    const candidates = names.filter(
+      (name) => patterns.some((pattern) => pattern.test(name)) && stampOf(name) < oldestTasks,
+    );
+    const openProbe = probeOpenBackupFiles(candidates.map((name) => join(backupDir, name)));
+    for (const name of candidates) {
+      if (openProcessKeepReason(openProbe, [join(backupDir, name)]) !== null) continue;
+      const reason = snapshotRecoveryReason(
+        join(backupDir, '..', '..', 'cleo.db'),
+        join(backupDir, name),
+      );
+      if (reason) {
+        getLogger('backup-rotation').warn(
+          { snapshot: join(backupDir, name), reason },
+          'Keeping legacy recovery snapshot',
         );
-        if (reason) {
-          getLogger('backup-rotation').warn(
-            { snapshot: join(backupDir, name), reason },
-            'Keeping legacy recovery snapshot',
-          );
-          continue;
-        }
-        try {
-          unlinkSync(join(backupDir, name));
-        } catch {
-          // non-fatal — try the rest
-        }
+        continue;
+      }
+      try {
+        unlinkSync(join(backupDir, name));
+      } catch {
+        // non-fatal — try the rest
       }
     }
   } catch {
@@ -774,10 +814,44 @@ async function snapshotProjectTargetsGated(
   const writtenBySource = new Map<string, string>();
   // Prefixes whose role this run found inside the unified `tasks-*` snapshot.
   const coveredByUnified = new Set<string>();
-  const result = await runGatedSnapshot(
+  const stateDb = await resolveGateStateDb(cwd);
+  const source = stateDb && sourceFileOf(stateDb);
+  let captured: string | undefined;
+  let version: number | undefined;
+  const capture = () => {
+    if (source) captured = storeSnapshotIdentity(source).cacheKey;
+  };
+  return runGatedSnapshot(
     {
       backupDir,
-      stateDb: await resolveGateStateDb(cwd),
+      stateDb,
+      onRotating() {
+        if (coveredByUnified.size > 0) pruneLegacyProjectSnapshots(backupDir, coveredByUnified);
+        applyBackupByteCap(backupDir);
+        if (!source || !stateDb || !captured || version === undefined) return;
+        const dest = writtenBySource.get(source);
+        if (!dest || !basename(dest).startsWith('tasks-')) return;
+        // No other writes between VACUUM and the gate's own final bookkeeping.
+        try {
+          if (storeSnapshotIdentity(source).cacheKey !== captured) return;
+        } catch {
+          return;
+        }
+        return (generation) => {
+          const proof = {
+            generation,
+            name: basename(dest),
+            snapshot: storeSnapshotIdentity(dest).cacheKey,
+            source: storeSnapshotIdentity(source).cacheKey,
+          };
+          // data_version on this same connection catches other writers during VACUUM or publication.
+          if (stateDb.prepare('PRAGMA data_version').get()?.data_version !== version) return;
+          const path = join(backupDir, SNAPSHOT_COVERAGE_FILE);
+          const tmp = tempSnapshotPath(path);
+          writeFileSync(tmp, JSON.stringify(proof), { mode: 0o600, flag: 'wx' });
+          renameSync(tmp, path);
+        };
+      },
       prefixes: [...byPrefix.keys()],
       mode: opts.mode ?? 'routine',
       ...(opts.seenGeneration !== undefined && { seenGeneration: opts.seenGeneration }),
@@ -787,15 +861,35 @@ async function snapshotProjectTargetsGated(
     },
     async (prefix) => {
       const target = byPrefix.get(prefix);
-      return target
-        ? snapshotOne(target, backupDir, writtenBySource, coveredByUnified, cwd, opts.mode)
-        : 'absent';
+      if (!target) return 'absent';
+      if (prefix === 'tasks' && stateDb && opts.mode === 'required') {
+        // Opening a second domain can migrate the shared store. Include those writes in the copy.
+        for (const other of byPrefix.values()) {
+          if (other === target || other.strategy !== 'chokepoint-opener') continue;
+          try {
+            if (!other.getDb(cwd)) await other.openDb(cwd);
+          } catch {
+            // Each prefix still reports its own opener failure through the gate.
+          }
+        }
+        try {
+          const value = stateDb.prepare('PRAGMA data_version').get()?.data_version;
+          if (typeof value === 'number') version = value;
+        } catch {
+          // Missing change tracking disables reuse, never the snapshot itself.
+        }
+      }
+      return snapshotOne(
+        target,
+        backupDir,
+        writtenBySource,
+        coveredByUnified,
+        cwd,
+        opts.mode,
+        version === undefined ? undefined : capture,
+      );
     },
   );
-  if (coveredByUnified.size > 0) pruneLegacyProjectSnapshots(backupDir, coveredByUnified);
-  // T14278: one byte cap over every snapshot family in the directory.
-  applyBackupByteCap(backupDir);
-  return result;
 }
 
 /**
@@ -994,6 +1088,7 @@ async function snapshotOne(
   coveredByUnified: Set<string>,
   cwd?: string,
   mode: SnapshotGateMode = 'routine',
+  capture?: () => void,
 ): Promise<SnapshotOutcome> {
   if (target.strategy === 'skip-derived') {
     // Derived row — file is rebuildable from the blob CAS. Inventory row
@@ -1075,6 +1170,13 @@ async function snapshotOne(
     }
 
     if (source !== null) writtenBySource.set(source, dest);
+    if (filePrefix === 'tasks') {
+      try {
+        capture?.();
+      } catch {
+        // No proof, no reuse.
+      }
+    }
     rotateSnapshots(backupDir, filePrefix, destName, source);
     if (filePrefix === 'tasks' && target.prefix !== 'tasks') coveredByUnified.add(target.prefix);
     return 'written';
@@ -1377,9 +1479,22 @@ export async function vacuumIntoGlobalBackup(
           mtime: statSync(join(backupDir, name)).mtimeMs,
         }))
         .sort((a, b) => a.mtime - b.mtime);
+      const excessCount = Math.max(0, existing.length - Math.max(0, maxSnaps - 1));
+      const openProbe =
+        excessCount > 0
+          ? probeOpenBackupFiles(existing.slice(0, excessCount).map((e) => e.path))
+          : null;
       while (existing.length > Math.max(0, maxSnaps - 1)) {
         const oldest = existing.shift();
         if (!oldest) break;
+        const openReason = openProbe ? openProcessKeepReason(openProbe, [oldest.path]) : null;
+        if (openReason !== null) {
+          getLogger('backup-rotation').warn(
+            { snapshot: oldest.path, reason: openReason },
+            'Keeping open global snapshot',
+          );
+          continue;
+        }
         const reason =
           source !== null && basename(source) === 'cleo.db'
             ? snapshotRecoveryReason(source, oldest.path)
@@ -1638,7 +1753,7 @@ export async function backupGlobalSalt(opts?: {
     const cleoHome = opts?.cleoHomeOverride ?? getCleoHome();
     const saltSourcePath = opts?.cleoHomeOverride
       ? join(cleoHome, 'global-salt')
-      : getGlobalSaltPath();
+      : (await import('./global-salt.js')).getGlobalSaltPath();
 
     if (!existsSync(saltSourcePath)) {
       return { snapshotPath: '', rotated: [] };

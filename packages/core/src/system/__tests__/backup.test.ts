@@ -30,6 +30,7 @@
  *   silently dropped.
  */
 
+import '../../store/__tests__/fixtures/backup-processes.js';
 import {
   existsSync,
   mkdirSync,
@@ -622,7 +623,7 @@ describe('system/backup — rotation (T9194)', () => {
     const canonicalDir = join(cleoDir, 'backups', 'sqlite');
     mkdirSync(canonicalDir, { recursive: true });
     for (let i = 1; i <= 3; i++) {
-      writeFileSync(join(canonicalDir, `config.json.snapshot-old-${i}`), `old-${i}`);
+      writeFileSync(join(canonicalDir, `config.json.snapshot-20250101-00000${i}`), `old-${i}`);
     }
 
     // Create a new backup with maxSnapshots=3 — should rotate 1 old file out.
@@ -681,7 +682,7 @@ describe('system/backup — rotation (T9194)', () => {
     const canonicalDir = join(cleoDir, 'backups', 'sqlite');
     mkdirSync(canonicalDir, { recursive: true });
     for (let i = 1; i <= 3; i++) {
-      writeFileSync(join(canonicalDir, `config.json.snapshot-old-${i}`), `old-${i}`);
+      writeFileSync(join(canonicalDir, `config.json.snapshot-20250101-00000${i}`), `old-${i}`);
     }
     const destination = join(testDir, 'elsewhere');
 
@@ -693,9 +694,9 @@ describe('system/backup — rotation (T9194)', () => {
     );
     // The window is untouched: nothing new, nothing rotated despite maxSnapshots 1.
     expect(readdirSync(canonicalDir).sort()).toEqual([
-      'config.json.snapshot-old-1',
-      'config.json.snapshot-old-2',
-      'config.json.snapshot-old-3',
+      'config.json.snapshot-20250101-000001',
+      'config.json.snapshot-20250101-000002',
+      'config.json.snapshot-20250101-000003',
     ]);
   });
 
@@ -792,7 +793,7 @@ describe('system/backup — rotation (T9194)', () => {
     // produces. With maxSnapshots=1 the rotation MUST evict only the createBackup
     // entries — vacuum-snapshot files must stay.
     for (let i = 1; i <= 5; i++) {
-      writeFileSync(join(canonicalDir, `config.json.snapshot-old-${i}`), `cb-${i}`);
+      writeFileSync(join(canonicalDir, `config.json.snapshot-20250101-00000${i}`), `cb-${i}`);
       writeFileSync(join(canonicalDir, `tasks-2026040${i}-120000.db`), `vacuum-${i}`);
     }
 

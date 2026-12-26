@@ -19,6 +19,7 @@
  * @epic T4867
  */
 
+import './fixtures/backup-processes.js';
 import { chmodSync, existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
