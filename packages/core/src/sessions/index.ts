@@ -39,7 +39,7 @@ import {
   sessionsHeldByBindings,
   unbindSessionTerminals,
 } from '../store/session-store.js';
-import { resolveAuditActor, runWithWriteActorOp } from '../store/sync/write-actor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
 import type { AgentSessionHandle } from './agent-session-adapter.js';
 import { closeAgentSession, openAgentSession } from './agent-session-adapter.js';
@@ -591,22 +591,17 @@ export async function resumeSession(
     });
   }
 
-  if (session.status === 'active') {
-    // T12500: resuming an active session is how a new terminal adopts it.
-    await bindCallingTerminal(session.id, projectRoot);
-    return session; // Already active
-  }
+  if (session.status === 'active' || session.status === 'orphaned' || session.status === 'ended') {
+    const { resumeAsHolder } = await import('./role-guard.js');
+    await resumeAsHolder(projectRoot, accessor, session.id, async () => {
+      if (session.status === 'active') return;
+      session.status = 'active';
+      session.endedAt = undefined;
+      if (!session.notes) session.notes = [];
+      session.notes.push(`Resumed at ${new Date().toISOString()}`);
 
-  if (session.status === 'orphaned' || session.status === 'ended') {
-    session.status = 'active';
-    session.endedAt = undefined;
-    if (!session.notes) session.notes = [];
-    session.notes.push(`Resumed at ${new Date().toISOString()}`);
-
-    // The resume is the explicit leave of a terminal status (T12940): its
-    // transaction names the command, so receivers accept it.
-    await runWithWriteActorOp('session.resume', () => accessor.upsertSingleSession(session));
-    await bindCallingTerminal(session.id, projectRoot);
+      await accessor.upsertSingleSession(session);
+    });
   }
 
   return session;

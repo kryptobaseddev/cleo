@@ -1016,6 +1016,8 @@ export async function resolveReviewer(
       },
     );
   }
+  const { assertSessionHolder } = await import('../sessions/role-guard.js');
+  await assertSessionHolder(projectRoot, bound.session.id);
   // T14852: the reviewer's agent is the handle its bound session registered under; CLEO_AGENT_ID
   // is only the fallback for a session that carries no handle. A caller sets CLEO_AGENT_ID freely,
   // so a value that names a different agent than the session handle is refused, never trusted.

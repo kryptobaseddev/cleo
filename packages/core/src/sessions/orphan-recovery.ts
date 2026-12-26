@@ -1389,6 +1389,10 @@ export async function reconcileOnResume(
     ? null
     : await soft(() => resolveBoundSession(projectRoot), null);
   const callerSessionId = opts.callerSessionId ?? bound?.session.id ?? null;
+  if (callerSessionId) {
+    const { assertSessionHolder } = await import('./role-guard.js');
+    await assertSessionHolder(projectRoot, callerSessionId);
+  }
   const caller = harnessSignature(opts.keys ?? resolveTerminalKeys());
   const outcome = await closeOrphans(projectRoot, { ...opts, callerSessionId }, caller);
   let continued: ResumeRecovery['continued'] = null;

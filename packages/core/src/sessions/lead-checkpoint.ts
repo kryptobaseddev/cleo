@@ -184,6 +184,13 @@ function parseCheckpoint(value: unknown): LeadCrashCheckpoint | null {
   return parsed.success ? parsed.data : null;
 }
 
+/** The recorded local incumbent, without a remote probe or a claim to transfer authority. */
+export async function readActiveLeadSeat(projectRoot: string) {
+  const accessor = await getTaskAccessor(projectRoot);
+  const seat = parseCheckpoint(await accessor.getMetaValue(LEAD_CHECKPOINT_KEY));
+  return seat?.phase === 'active' ? seat : null;
+}
+
 function size(checkpoint: LeadCrashCheckpoint): number {
   return Buffer.byteLength(JSON.stringify(checkpoint));
 }

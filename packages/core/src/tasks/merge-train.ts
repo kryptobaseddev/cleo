@@ -837,6 +837,10 @@ export async function runMergeTrain(
   deps?: MergeTrainDeps,
 ): Promise<MergeTrainResult> {
   const execute = opts.execute === true;
+  if (execute) {
+    const { assertSessionHolder } = await import('../sessions/role-guard.js');
+    await assertSessionHolder(root);
+  }
   const d = deps ?? (await defaultMergeTrainDeps(root));
   const clock = d.now ?? Date.now;
   const result: MergeTrainResult = { dryRun: !execute, ran: false, decisions: [], sweeps: [] };

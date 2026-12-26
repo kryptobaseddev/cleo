@@ -82,7 +82,19 @@ export function createSessionResolver(
   onUnboundMutation?: (req: DispatchRequest) => Promise<void>,
   startImplicit?: (req: DispatchRequest) => Promise<string | null>,
 ): Middleware {
-  return async (req: DispatchRequest, next: DispatchNext): Promise<DispatchResponse> => {
+  return async (req: DispatchRequest, dispatch: DispatchNext): Promise<DispatchResponse> => {
+    const next = async () => {
+      if (req.gateway === 'mutate' && req.sessionId) {
+        const { assertSessionHolder } = await import('@cleocode/core/sessions/role-guard.js');
+        try {
+          await assertSessionHolder(undefined, req.sessionId);
+        } catch (error) {
+          if (error instanceof CleoError) return ambiguousSession(req, error);
+          throw error;
+        }
+      }
+      return dispatch();
+    };
     if (!req.executionSessionId) {
       req.executionSessionId = resolveExecutionSessionId();
     }

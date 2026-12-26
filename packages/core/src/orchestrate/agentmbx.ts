@@ -478,6 +478,19 @@ function provesRelease(
   );
 }
 
+async function duplicateSender(): Promise<MbxOutcome<never> | null> {
+  try {
+    const { assertSessionHolder } = await import('../sessions/role-guard.js');
+    await assertSessionHolder();
+    return null;
+  } catch (error) {
+    return {
+      ok: false,
+      warning: `${String(error)} Check cleo session board --lead before sending.`,
+    };
+  }
+}
+
 /**
  * Create the adapter.
  *
@@ -636,6 +649,8 @@ export function createAgentMbxClient(
       return (await call(['--version'])).ok;
     },
     async send(input) {
+      const blocked = await duplicateSender();
+      if (blocked) return blocked;
       if (input.metadata) {
         return {
           ok: false,
@@ -1694,6 +1709,8 @@ function coreWarning(op: string, err: unknown): string {
 export function createAgentMbxCoreTransport(open: AgentMbxCoreOpener): AgentMbxTransport {
   return {
     async send(input: MbxSendInput): Promise<MbxOutcome<MbxSendResult>> {
+      const blocked = await duplicateSender();
+      if (blocked) return blocked;
       if (!MBX_NAME.test(input.as)) {
         return { ok: false, warning: 'invalid sender mailbox: ' + input.as };
       }

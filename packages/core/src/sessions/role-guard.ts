@@ -1,0 +1,200 @@
+/** Local duplicate conversations after a crash (T15875). No seat transfer or process control. */
+import { hash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import type { DataAccessor } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { DuplicateSession, DuplicateSessionReport } from '@cleocode/contracts/resume.js';
+import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { CleoError } from '../errors.js';
+import { getProjectRoot } from '../project-scope.js';
+import { tasksGoal } from '../store/schema/goal.js';
+import { sessionTerminalBindings as bindings } from '../store/session-binding-schema.js';
+import {
+  bindCallingTerminalKinds,
+  isSessionProvenGone,
+  resolveBoundSession,
+} from '../store/session-store.js';
+import { getDb, getDbPath } from '../store/sqlite.js';
+import { runWithWriteActorOp } from '../store/sync/write-actor.js';
+import { sessions } from '../store/tasks-schema.js';
+import { bindingProcess, isBindingProcessLive, resolveTerminalKeys } from './terminal-identity.js';
+
+/**
+ * Inspect narrow identity columns only. An inactive target (explicit resume or a
+ * stale env id) always comes after incumbents. Activity and retries never vote.
+ */
+async function conflicts(root: string, target?: string) {
+  const db = await getDb(root);
+  const active = eq(sessions.status, 'active');
+  const rows = db
+    .select({
+      id: sessions.id,
+      handle: sessions.agentHandle,
+      identifier: sessions.agentIdentifier,
+      agent: sessions.agent,
+      owner: tasksGoal.agentId,
+      goal: sql<string | null>`json_extract(${tasksGoal.goalKind}, '$.targetTaskId')`,
+      intent: tasksGoal.intent,
+    })
+    .from(sessions)
+    .leftJoin(tasksGoal, and(eq(tasksGoal.sessionId, sessions.id), eq(tasksGoal.status, 'active')))
+    .where(target ? or(active, eq(sessions.id, target)) : active)
+    .orderBy(sql`${sessions.status} <> 'active'`, sessions.startedAt, sessions.id)
+    .all();
+  const { readActiveLeadSeat } = await import('./lead-checkpoint.js');
+  const seat = await readActiveLeadSeat(root);
+  const roles = new Map<string, Set<string>>();
+  for (const row of rows) {
+    const keys = roles.get(row.id) ?? new Set<string>();
+    for (const name of [row.handle, row.identifier, row.agent, row.owner]) {
+      if (name?.trim()) keys.add(`agent:${name.trim()}`);
+    }
+    if (row.id === seat?.sessionId) keys.add(seat.agent ? `agent:${seat.agent}` : 'lead');
+    if (row.goal) keys.add(`goal:${row.goal}`);
+    // Never print private free-form goal text on a shared board.
+    else if (row.intent?.trim()) keys.add(`goal:${hash('sha256', row.intent.trim(), 'hex')}`);
+    if (keys.size) roles.set(row.id, keys);
+  }
+  const duplicates: DuplicateSession[] = [];
+  const wanted = target ? roles.get(target) : undefined;
+  if (!roles.size || (target && !wanted)) return duplicates;
+
+  const groups = new Map<string, string[]>();
+  for (const [id, keys] of roles) {
+    for (const key of keys) {
+      if (wanted && !wanted.has(key)) continue;
+      const group = groups.get(key) ?? [];
+      group.push(id);
+      groups.set(key, group);
+    }
+  }
+  for (const [role, ids] of groups) {
+    if (ids.length < 2) continue;
+    // The checkpoint wins while active. A dead session being resumed never displaces a live one.
+    const live: string[] = [];
+    for (const id of ids) {
+      if (await isSessionProvenGone(id, root)) continue;
+      if (id === seat?.sessionId) live.unshift(id);
+      else live.push(id);
+    }
+    if (target && !live.includes(target)) live.push(target);
+    const [holder, ...others] = live;
+    if (holder) for (const duplicate of others) duplicates.push({ role, holder, duplicate });
+  }
+
+  // A repeated bind updates boundAt in place. Keep insertion order so retries
+  // cannot change which harness owns an already duplicated session.
+  const bound = db
+    .select({ id: bindings.sessionId, key: bindings.bindingKey, kind: bindings.keyKind })
+    .from(bindings)
+    .where(
+      and(
+        or(
+          eq(bindings.keyKind, 'harness'),
+          and(inArray(bindings.keyKind, ['provider', 'agent']), eq(bindings.boundByProvider, true)),
+        ),
+        target ? eq(bindings.sessionId, target) : inArray(bindings.sessionId, [...roles.keys()]),
+      ),
+    )
+    .orderBy(sql`rowid`)
+    .all();
+  const keys = target ? resolveTerminalKeys() : [];
+  const caller =
+    keys.find((k) => k.kind === 'harness') ??
+    keys.find((k) => k.kind === 'agent' || k.kind === 'provider');
+  if (target && caller && !bound.some((row) => row.key === caller.key))
+    bound.push({ id: target, key: caller.key, kind: caller.kind });
+  for (const [id, copies] of Map.groupBy(bound, (row) => row.id)) {
+    if (copies.length < 2) continue;
+    // A provider and the harness scoped to it identify ONE copy. Historical
+    // owner rows and proven dead processes cannot hold a role.
+    const scoped = new Set(copies.map((row) => bindingProcess(row.key)?.under));
+    let holderBinding: string | undefined;
+    for (const { key, kind } of copies) {
+      if (scoped.has(key) || key.includes('|session:')) continue;
+      const pid = bindingProcess(key)?.pid;
+      if (pid && key !== caller?.key && !isBindingProcessLive(key)) continue;
+      // Shared harness servers may host distinct provider conversations on one PID.
+      const label =
+        pid && holderBinding !== `pid ${pid}`
+          ? `pid ${pid}`
+          : `${kind} ${hash('sha256', key, 'hex').slice(0, 12)}`;
+      if (!holderBinding) holderBinding = label;
+      else if (holderBinding !== label && (!target || key === caller?.key))
+        duplicates.push({
+          role: [...roles.get(id)!][0]!,
+          holder: id,
+          duplicate: id,
+          holderBinding,
+          duplicateBinding: label,
+        });
+    }
+  }
+  return duplicates;
+}
+
+/** Serialize the check, activation and binding in the accessor's BEGIN IMMEDIATE. */
+export function resumeAsHolder(
+  root: string,
+  accessor: DataAccessor,
+  sessionId: string,
+  activate?: () => Promise<void>,
+) {
+  return runWithWriteActorOp('session.resume', () =>
+    accessor.transaction(async () => {
+      await assertSessionHolder(root, sessionId);
+      await activate?.();
+      return bindCallingTerminalKinds(sessionId, root);
+    }),
+  );
+}
+
+/** List local active copies, excluding sessions proven gone. Omit empty diagnostics. */
+export async function duplicateSessions(
+  root: string,
+  all = false,
+): Promise<DuplicateSessionReport> {
+  if (!existsSync(getDbPath(root))) return {};
+  const rows = await conflicts(root);
+  if (!rows.length) return {};
+  if (all) return { duplicateSessions: rows };
+  // Reserve space for STOP and HOLD evidence on the 8 KiB lead board.
+  let bytes = 0;
+  const overflow = rows.findIndex((row) => {
+    bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
+    return bytes > 1024;
+  });
+  return overflow < 0
+    ? { duplicateSessions: rows }
+    : {
+        duplicateSessions: rows.slice(0, overflow),
+        moreDuplicates: {
+          count: rows.length - overflow,
+          read: 'cleo doctor workers --skip-orca --skip-git --field /data/duplicateSessions',
+        },
+      };
+}
+
+/** Refuse the losing copy before any side effect, including explicit env or adapter bindings. */
+export async function assertSessionHolder(
+  root = getProjectRoot(),
+  sessionId?: string,
+): Promise<void> {
+  if (!existsSync(getDbPath(root))) return;
+  const id =
+    sessionId ??
+    (await resolveBoundSession(root, undefined, { readOnly: true, skipRestart: true }))?.session.id;
+  if (!id) return;
+  const conflict = (await conflicts(root, id)).find((row) => row.duplicate === id);
+  if (!conflict) return;
+  const { role, holder, holderBinding } = conflict;
+  // @sync-invariant none:local-only duplicate resumed callers cannot act under a held identity
+  throw new CleoError(
+    ExitCode.SESSION_AMBIGUOUS,
+    `Session ${id} is a duplicate. ${holder}${holderBinding ? ` (${holderBinding})` : ''} holds ${role}. Stop this copy.`,
+    {
+      details: { field: 'sessionId', ...conflict },
+      fix: 'Inspect cleo session board --lead. Stop the duplicate conversation and continue only in the holder.',
+    },
+  );
+}
