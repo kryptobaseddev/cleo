@@ -899,6 +899,11 @@ async function runCommand(/** @type {string[]} */ argv) {
     const files = timingsFromVitestReport(raw, repoRoot);
     const results = resultsFromVitestReport(raw, repoRoot);
     writeFileSync(timingsOut, `${JSON.stringify({ files, results })}\n`);
+    const slowest = Object.entries(files)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([file, ms]) => `    ${(ms / 1000).toFixed(1)}s  ${file.replace(/[\r\n]/g, ' ')}`);
+    if (slowest.length) summary(`### Slowest test files in this shard\n\n${slowest.join('\n')}\n`);
   }
 
   if (firstRun.hung) return reportHang(firstRun.hangReport);
