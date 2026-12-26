@@ -2553,6 +2553,72 @@ describe('project anchors beyond recent sessions', () => {
       expect(prose).toEqual(await read());
     });
 
+    it('T15901 points a refused board to the exact hidden warning without promoting it', async () => {
+      const blockers = Array.from({ length: 15 }, (_, i) => ('Review ' + i).padEnd(210, 'x'));
+      continuation({ blockers });
+      const warning = 'STOP: retain the incumbent until every worker confirms. ' + 'Δ'.repeat(103);
+      const read = 'cleo show T9003 --recent-notes 1 --before-note 2 --field /data/task/notePage';
+      const put = (line: string) =>
+        note(
+          'T9003',
+          'STOP: stale',
+          '2026-12-21 00:00:00 UTC: Pins\n' + line + '\n' + 'y'.repeat(4100),
+        );
+      put(warning);
+      const board = await refused();
+      expect(board.roots[0]?.note).toContain(JSON.stringify(blockers));
+      expect(board.roots[1]?.note).toContain(JSON.stringify(pr));
+      expect(board.roots[2]).toMatchObject({
+        id: 'T9003',
+        beforeNote: 2,
+        withheld: true,
+        historicalWarning: warning,
+      });
+      expect(board.handoff).toMatchObject({ error: { fix: read } });
+      expect(board.recheckCursor).toBeNull();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.handoffState).toBeUndefined();
+      expect(JSON.stringify(board)).not.toContain('STOP: stale');
+
+      put('HOLD: ' + '🐾'.repeat(3000));
+      const huge = await refused();
+      expect(huge.handoff).toMatchObject({ error: { fix: read } });
+      expect(huge.roots[2]).not.toHaveProperty('historicalWarning');
+      put('Review the inventory');
+      const plain = await refused();
+      expect(plain.roots[2]).not.toHaveProperty('historicalWarning');
+      expect(JSON.stringify(plain)).not.toContain('STOP: stale');
+    });
+
+    it('T15901 finishes only the pinned hold when earlier notes have the same clipped prefix', async () => {
+      const prefix = 'STOP: keep this session until ' + 'review '.repeat(35);
+      const warning = prefix + 'of the latest PR.';
+      note(
+        'T9003',
+        '2026-12-23 01:00:00 UTC: ' + prefix + 'of the previous PR.',
+        '2026-12-24 01:00:00 UTC: Pins\n' + warning + '\n' + 'x'.repeat(8300),
+      );
+      const board = await refused();
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+        handoff: {
+          error: {
+            fix: 'cleo show T9003 --recent-notes 1 --before-note 2 --field /data/task/notePage',
+          },
+        },
+        holds: {
+          total: 2,
+          notes: [
+            { taskId: 'T9003', beforeNote: 2, text: warning },
+            { taskId: 'T9003', beforeNote: 1, text: expect.stringMatching(/…$/) },
+          ],
+        },
+      });
+      expect(board.roots[2]).not.toHaveProperty('historicalWarning');
+    });
+
     it('T15572 flags the full legacy queue even when a newer hold leaves the receipt intact', async () => {
       const first = await read();
       const revised =
