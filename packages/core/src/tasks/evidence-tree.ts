@@ -33,7 +33,18 @@ function canonical(path: string): string {
   }
 }
 
-/** Read Git in the evidence checkout without ambient repo pointers. Failure returns null. */
+/**
+ * Read Git in the evidence checkout.
+ * @param dir - Checkout selected for this evidence.
+ * @param args - Arguments for a read-only Git command.
+ * @returns Trimmed stdout, or null when the command fails.
+ * @remarks Ignore inherited repository pointers so another checkout cannot supply the result.
+ * @example
+ * ```typescript
+ * const args = ['rev-parse', 'HEAD'];
+ * const head = gitOut(root, args);
+ * ```
+ */
 export function gitOut(dir: string, args: readonly string[]): string | null {
   try {
     return execFileSync(
@@ -51,7 +62,19 @@ export function gitOut(dir: string, args: readonly string[]): string | null {
   }
 }
 
-/** Paths changed by base..head that differ in target, or null without a readable change. */
+/**
+ * Compare the paths of a verified change against a candidate merge or checkout.
+ * @param dir - Repository holding the commits.
+ * @param base - Fork point of the verified change.
+ * @param head - Commit that passed verification.
+ * @param target - Commit or ref being checked for the change.
+ * @returns Paths that differ, or null for an empty change or failed comparison.
+ * @remarks An empty array proves every changed path still matches, including deletions.
+ * @example
+ * ```typescript
+ * const carried = evidenceChangeDrift(root, base, head, 'HEAD')?.length === 0;
+ * ```
+ */
 export function evidenceChangeDrift(
   dir: string,
   base: string,
@@ -170,6 +193,12 @@ function* candidates(
  * @param accept - Narrows the candidates (typed gates take only this project's
  *   checkouts); the first accepted wins, else the store root.
  * @returns The tree and its source tag.
+ * @remarks A clean task worktree yields to the main checkout when HEAD already
+ * holds the task's changes after a squash or rebase. An explicit linked checkout still wins.
+ * @example
+ * ```typescript
+ * const selected = resolveEvidenceTree(root, task.id, cwd, env, accept);
+ * ```
  * @task T14058
  */
 export function resolveEvidenceTree(
@@ -201,11 +230,15 @@ function isRepositoryDeclaration(value: unknown): value is EvidenceRepositoryDec
 
 /**
  * The further evidence repositories a project declares in
- * `.cleo/project-context.json` (`evidence.repositories`, T14078). A malformed
- * entry is skipped, so a gate naming it is refused as undeclared.
+ * `.cleo/project-context.json` (`evidence.repositories`, T14078).
  *
  * @param storeRoot - CLEO store root.
  * @returns The well-formed declarations, in file order.
+ * @remarks A gate naming a malformed entry is refused as undeclared.
+ * @example
+ * ```typescript
+ * const repositories = declaredEvidenceRepositories(root);
+ * ```
  * @task T14078
  */
 export function declaredEvidenceRepositories(storeRoot: string): EvidenceRepositoryDeclaration[] {
@@ -224,12 +257,16 @@ export function declaredEvidenceRepositories(storeRoot: string): EvidenceReposit
 
 /**
  * The checkout a declared evidence repository names (T14078): the root of a
- * git work tree at the declared path. Refused, with the fix, when the name is
- * not declared or the path is not a checkout's root.
+ * git work tree at the declared path.
  *
  * @param storeRoot - CLEO store root; a relative path resolves against it.
  * @param name - The repository name a typed gate's `repo` field gives.
  * @returns The checkout root, or why it cannot be used.
+ * @remarks A gate naming another repository must always verify in that checkout.
+ * @example
+ * ```typescript
+ * const repository = resolveEvidenceRepository(root, 'client');
+ * ```
  * @task T14078
  */
 export function resolveEvidenceRepository(
