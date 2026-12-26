@@ -1211,6 +1211,56 @@ export interface ResumeDirectives {
   cli: 'cleo session directive list';
 }
 
+/**
+ * Comparison between the shared primary root's portable declaration and the
+ * invoking linked git worktree's `.cleo/project.json` on passive reads (T15868).
+ *
+ * The shared live store and primary project identity always remain authoritative;
+ * branch-specific declarations in a linked worktree are surfaced for visibility
+ * without being adopted as authority or authorizing transfer/recovery.
+ */
+export interface ResumeCheckoutDeclaration {
+  /** Which checkout supplied the resolved `projectAnchors` fields (always the shared primary root). */
+  sourceCheckout: 'shared-root';
+  /** Invoking linked git worktree root whose `.cleo/project.json` was inspected read-only. */
+  checkoutRoot: string;
+  /** Exact manifest path inspected in the invoking linked worktree. */
+  file: string;
+  /** Declaration status read from the invoking linked worktree against the shared expectedProjectId. */
+  status: 'valid' | 'absent' | 'malformed' | 'unsupported' | 'foreign' | 'unavailable';
+  /** Portable project identity read from the invoking linked worktree's manifest, or null. */
+  projectId: string | null;
+  /** Hash of the invoking linked worktree's manifest bytes, or null when missing or unreadable. */
+  sha256: string | null;
+  /** Whether the linked worktree's declaration matches the shared primary root's declaration. */
+  matchesShared: boolean;
+  /**
+   * Classification of the difference between the invoking linked worktree and shared primary root:
+   * - `'none'`: both checkouts agree (same declaration status and manifest hash, or both missing).
+   * - `'checkout-only'`: only the linked worktree declares valid resume anchors; shared root is absent.
+   * - `'shared-only'`: only the shared primary root declares valid resume anchors; linked worktree is absent.
+   * - `'diverged'`: the two checkouts differ in manifest bytes or declaration state under the same project ID.
+   * - `'foreign-project'`: the linked worktree's manifest declares a different project ID (or shared root has none); never authorizes local recovery.
+   */
+  mismatch: 'none' | 'checkout-only' | 'shared-only' | 'diverged' | 'foreign-project';
+  /** Branch-specific declarations are never adopted as authority or recovery proof. */
+  adopted: false;
+  authority: 'unassessed';
+  transferAuthorized: false;
+  /** Concise diagnostic explaining the difference when `matchesShared` is false. */
+  reason?: string;
+  /**
+   * Unassessed anchor IDs declared in the linked worktree when it holds a valid same-project
+   * declaration that differs from the shared primary root (never resolved as authority).
+   */
+  declaredAnchors?: {
+    rootTaskIds: string[];
+    continuation?: ResumeProjectAnchorReference;
+    index?: ResumeProjectAnchorReference;
+    source: ResumeProjectAnchorReference;
+  };
+}
+
 /** Project-owned declarations and their sourced current metadata before output budgeting. */
 export interface ResumeProjectAnchors {
   /** Standing directives, independent of the declaration and of any task note (T15642). */
@@ -1227,6 +1277,12 @@ export interface ResumeProjectAnchors {
   sha256: string | null;
   /** Missing coverage and invalid/unavailable sources remain explicit. */
   reason?: string;
+  /**
+   * Present on passive reads invoked from a linked git worktree: names the source
+   * checkout (`shared-root`) and reports whether the linked worktree's `.cleo/project.json`
+   * matches or diverges from the shared primary root without adopting it as authority (T15868).
+   */
+  checkoutDeclaration?: ResumeCheckoutDeclaration;
   /** Syntax, existence and stored verification do not assess current owner authority or conflicts. */
   authority: 'unassessed';
   conflicts: 'unassessed';

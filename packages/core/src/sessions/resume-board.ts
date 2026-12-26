@@ -18,8 +18,9 @@
  */
 
 import { createHash, hash } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
 import { access } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type {
   EvidenceAtom,
@@ -56,6 +57,7 @@ import type {
 } from '@cleocode/contracts';
 import type {
   ActionPrStatus,
+  ResumeCheckoutDeclaration,
   ResumeCheckpointFreshness,
   ResumeDirectives,
   ResumeLeadCheckpoint,
@@ -70,9 +72,17 @@ import type {
   ResumeProjectAnchorResolution,
   ResumeProjectAnchors,
 } from '@cleocode/contracts/resume.js';
-import { BACKGROUND_JOBS_FILE, readDeclaredProjectIdentity } from '@cleocode/paths';
+import {
+  BACKGROUND_JOBS_FILE,
+  parseProjectManifest,
+  parseProjectResumeAnchors,
+  projectManifestPath,
+  readDeclaredProjectIdentity,
+} from '@cleocode/paths';
 import type { ProjectSyncHint } from '../cloud/project-sync-receipt.js';
 import { readProjectLessonPreview, readTaskMemoryPreview } from '../memory/lessons.js';
+import { resolveInvokingCheckout } from '../paths.js';
+import { linkedWorktreeMainRoot } from '../project-scope.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
@@ -377,6 +387,214 @@ interface AnchorEvidence {
   savedAt?: string | null;
 }
 
+function canonicalCheckoutPath(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+/**
+ * Return the invoking linked git worktree root when it belongs to `projectRoot`
+ * and differs from the shared primary checkout; null otherwise (T15868).
+ */
+function linkedCheckoutFor(projectRoot: string): string | null {
+  const canonicalProject = canonicalCheckoutPath(projectRoot);
+  const candidates: string[] = [];
+  try {
+    candidates.push(resolveInvokingCheckout());
+  } catch {
+    // Invocation cwd outside any project — fall back to env hint if present.
+  }
+  const envWorktree = !(process.env['CLEO_ROOT'] ?? process.env['CLEO_PROJECT_ROOT'])
+    ? process.env['CLEO_WORKTREE_ROOT']
+    : undefined;
+  if (envWorktree) candidates.push(envWorktree);
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const canonicalCandidate = canonicalCheckoutPath(candidate);
+    if (canonicalCandidate === canonicalProject) continue;
+    const mainRoot = linkedWorktreeMainRoot(canonicalCandidate);
+    if (mainRoot !== null && canonicalCheckoutPath(mainRoot) === canonicalProject) {
+      return canonicalCandidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Read-only comparison between the invoking linked worktree's `.cleo/project.json`
+ * and the shared primary root's portable declaration (T15868).
+ *
+ * Uses a lock-free file read so neither checkout is modified and no `.cleo/` directory
+ * or second project store is ever created.
+ */
+function inspectLinkedCheckoutDeclaration(
+  checkoutRoot: string,
+  shared: {
+    expectedProjectId: string | null;
+    status: ResumeProjectAnchors['status'];
+    sha256: string | null;
+  },
+): ResumeCheckoutDeclaration {
+  const file = projectManifestPath(checkoutRoot);
+  const base = {
+    sourceCheckout: 'shared-root' as const,
+    checkoutRoot,
+    file,
+    adopted: false as const,
+    authority: 'unassessed' as const,
+    transferAuthorized: false as const,
+  };
+  let raw: string | null = null;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      return {
+        ...base,
+        status: 'unavailable',
+        projectId: null,
+        sha256: null,
+        matchesShared: false,
+        mismatch: 'diverged',
+        reason:
+          error instanceof Error
+            ? `Linked worktree manifest could not be read: ${error.message}`
+            : 'Linked worktree manifest could not be read.',
+      };
+    }
+  }
+  const sha256 = raw === null ? null : createHash('sha256').update(raw).digest('hex');
+  const manifest = raw === null ? null : parseProjectManifest(raw);
+  const projectId = manifest?.status === 'valid' ? manifest.manifest.id : null;
+
+  if (shared.expectedProjectId === null) {
+    if (raw === null) {
+      const matchesShared = shared.status === 'absent' && shared.sha256 === null;
+      return {
+        ...base,
+        status: 'absent',
+        projectId: null,
+        sha256: null,
+        matchesShared,
+        mismatch: matchesShared ? 'none' : 'diverged',
+        ...(!matchesShared && {
+          reason: 'Linked worktree has no portable project manifest while the shared root differs.',
+        }),
+      };
+    }
+    if (projectId !== null) {
+      return {
+        ...base,
+        status: 'foreign',
+        projectId,
+        sha256,
+        matchesShared: false,
+        mismatch: 'foreign-project',
+        reason: `Shared root has no declared project identity; linked worktree manifest (${projectId}) never authorizes local recovery.`,
+      };
+    }
+    return {
+      ...base,
+      status: 'malformed',
+      projectId: null,
+      sha256,
+      matchesShared: false,
+      mismatch: 'diverged',
+      reason:
+        manifest?.status === 'invalid'
+          ? `Linked worktree manifest is invalid: ${manifest.reason}`
+          : 'Linked worktree manifest is malformed.',
+    };
+  }
+
+  const declaration =
+    raw === null
+      ? ({ status: 'absent' } as const)
+      : parseProjectResumeAnchors(raw, shared.expectedProjectId);
+  const foreignProject =
+    declaration.status === 'foreign' ||
+    (projectId !== null && projectId !== shared.expectedProjectId);
+  if (foreignProject) {
+    return {
+      ...base,
+      status: 'foreign',
+      projectId,
+      sha256,
+      matchesShared: false,
+      mismatch: 'foreign-project',
+      reason: `Linked worktree manifest declares a different project ID (${projectId ?? 'unknown'} vs shared ${shared.expectedProjectId}); a different project ID never authorizes local recovery.`,
+    };
+  }
+
+  const status: ResumeCheckoutDeclaration['status'] = declaration.status;
+  const matchesShared = status === shared.status && sha256 === shared.sha256;
+  if (matchesShared) {
+    return {
+      ...base,
+      status,
+      projectId,
+      sha256,
+      matchesShared: true,
+      mismatch: 'none',
+    };
+  }
+
+  const declaredAnchors =
+    declaration.status === 'valid'
+      ? {
+          rootTaskIds: [...declaration.anchors.rootTaskIds],
+          ...(declaration.anchors.continuation && {
+            continuation: declaration.anchors.continuation,
+          }),
+          ...(declaration.anchors.index && { index: declaration.anchors.index }),
+          source: declaration.anchors.source,
+        }
+      : undefined;
+
+  if (shared.status === 'absent' && declaration.status === 'valid') {
+    return {
+      ...base,
+      status,
+      projectId,
+      sha256,
+      matchesShared: false,
+      mismatch: 'checkout-only',
+      reason:
+        'Linked worktree declares portable resume anchors while the shared root has none; branch-specific anchors are not adopted as authority.',
+      ...(declaredAnchors && { declaredAnchors }),
+    };
+  }
+  if (shared.status === 'valid' && status === 'absent') {
+    return {
+      ...base,
+      status,
+      projectId,
+      sha256,
+      matchesShared: false,
+      mismatch: 'shared-only',
+      reason:
+        'Shared root declares portable resume anchors while the linked worktree has none; shared root identity and live store remain authoritative.',
+    };
+  }
+  return {
+    ...base,
+    status,
+    projectId,
+    sha256,
+    matchesShared: false,
+    mismatch: 'diverged',
+    reason:
+      declaration.status === 'malformed' || declaration.status === 'unsupported'
+        ? `Linked worktree manifest differs from the shared root (${declaration.reason}); shared root remains authoritative.`
+        : 'Linked worktree manifest differs from the shared root declaration; branch-specific declarations are not adopted as authority.',
+    ...(declaredAnchors && { declaredAnchors }),
+  };
+}
+
 /** Resolve only the bounded references in the explicit project's portable declaration. */
 async function readProjectAnchors(
   projectRoot: string,
@@ -385,7 +603,27 @@ async function readProjectAnchors(
   leadPages?: Map<string, LeadPage | null>,
   found?: AnchorEvidence,
 ): Promise<ResumeProjectAnchors> {
-  const { projectManifestPath, readPortableProjectId } = await import('@cleocode/paths');
+  const { readPortableProjectId } = await import('@cleocode/paths');
+  const checkoutRoot = linkedCheckoutFor(projectRoot);
+  const withCheckout = (anchors: ResumeProjectAnchors): ResumeProjectAnchors => {
+    if (checkoutRoot === null) return anchors;
+    const checkoutDeclaration = inspectLinkedCheckoutDeclaration(checkoutRoot, {
+      expectedProjectId: anchors.expectedProjectId,
+      status: anchors.status,
+      sha256: anchors.sha256,
+    });
+    const reason =
+      !checkoutDeclaration.matchesShared &&
+      anchors.status === 'absent' &&
+      checkoutDeclaration.reason
+        ? `${anchors.reason ?? 'This project has no portable resume declaration at the shared root.'} ${checkoutDeclaration.reason}`
+        : anchors.reason;
+    return {
+      ...anchors,
+      ...(reason !== undefined && { reason }),
+      checkoutDeclaration,
+    };
+  };
   const origin: ResumeProjectAnchors = {
     status: 'unavailable',
     projectRoot,
@@ -401,14 +639,14 @@ async function readProjectAnchors(
     const identity = readDeclaredProjectIdentity(projectRoot);
     if (identity === null) {
       const portable = readPortableProjectId(projectRoot);
-      return {
+      return withCheckout({
         ...origin,
         status: portable.status === 'absent' ? 'absent' : 'unavailable',
         reason:
           portable.status === 'invalid'
             ? portable.reason
             : 'No declared project identity is available to bind resume anchors.',
-      };
+      });
     }
     origin.expectedProjectId = identity.projectId;
     const { readProjectResumeAnchors } = await import('../project-info.js');
@@ -417,14 +655,14 @@ async function readProjectAnchors(
     origin.sha256 = snapshot.sha256;
     const declaration = snapshot.declaration;
     if (declaration.status !== 'valid')
-      return {
+      return withCheckout({
         ...origin,
         status: declaration.status,
         reason:
           declaration.status === 'absent'
             ? 'This project has no portable resume declaration; recent handoffs are historical only.'
             : declaration.reason,
-      };
+      });
 
     const anchors = declaration.anchors;
     const continuationId = anchors.continuation?.kind === 'task' ? anchors.continuation.id : null;
@@ -708,9 +946,12 @@ async function readProjectAnchors(
         result.continuation = { ...result.continuation, latestNote };
       }
     }
-    return result;
+    return withCheckout(result);
   } catch (error) {
-    return { ...origin, reason: error instanceof Error ? error.message : String(error) };
+    return withCheckout({
+      ...origin,
+      reason: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 
@@ -1880,6 +2121,7 @@ async function projectLeadSnapshot(
       | undefined,
     projectId,
     anchors: a.status,
+    ...(a.checkoutDeclaration && { checkoutDeclaration: a.checkoutDeclaration }),
     source: a.source?.status,
     index: a.index?.status,
     open,

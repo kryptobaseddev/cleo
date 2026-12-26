@@ -898,6 +898,9 @@ function reserveResume(
     if (typeof text === 'string' && text.length > 100) record[key] = text.slice(0, 96) + '…';
   };
   shortenText(anchors, 'reason');
+  if (isRecord(anchors['checkoutDeclaration'])) {
+    shortenText(anchors['checkoutDeclaration'], 'reason');
+  }
   const roots = Array.isArray(anchors['roots']) ? anchors['roots'] : [];
   const continuation = anchors['continuation'];
   for (const resolution of [

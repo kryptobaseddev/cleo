@@ -2645,6 +2645,7 @@ export type {
   ResumeBoard,
   ResumeBranch,
   ResumeBudgetFit,
+  ResumeCheckoutDeclaration,
   ResumeClaim,
   ResumeCoverage,
   ResumeDirectives,

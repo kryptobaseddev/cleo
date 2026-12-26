@@ -379,6 +379,7 @@ async function sessionBoardOp(
         unchanged: true,
         authority: board.authority,
         projectId: board.projectId,
+        ...(board.checkoutDeclaration && { checkoutDeclaration: board.checkoutDeclaration }),
         incumbent: board.incumbent,
         prCheck: board.prCheck,
         ...(board.headsRead && { headsRead: board.headsRead, omittedFields: board.omittedFields }),
