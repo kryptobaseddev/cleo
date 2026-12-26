@@ -85,6 +85,7 @@ export async function runProjectHookCli(
         }),
       ]),
       io.cwd,
+      leadStartup !== undefined,
     );
     if (request.nativeEvent !== 'SessionStart') leadStartup = undefined;
     const { resolveProjectHookContext } = await import('@cleocode/core/hooks/project-state');
