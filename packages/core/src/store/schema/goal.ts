@@ -1,6 +1,6 @@
 /**
- * Drizzle schema for the `tasks_goal` table — CLEO's DB-persisted, per-agent
- * goal store (Layer 4 of SG-COGNITIVE-SUBSTRATE).
+ * Drizzle schema for the `tasks_goal` table and its durable external-wait
+ * descriptor/outcome tables — CLEO's DB-persisted goal state.
  *
  * Pattern A (ADR-068 / the SQLite-consolidation decision): one file per scope
  * (this table lives INSIDE the project `cleo.db`, opened via
@@ -27,9 +27,14 @@
  * @adr ADR-068
  */
 
-import type { GoalJudgeVerdict, GoalKind } from '@cleocode/contracts';
+import type {
+  GoalExternalWait,
+  GoalJudgeVerdict,
+  GoalKind,
+  GoalWaitOutcome,
+} from '@cleocode/contracts';
 import { sql } from 'drizzle-orm';
-import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 import { jsonb } from './jsonb.js';
 
 /**
@@ -108,3 +113,77 @@ export const tasksGoal = sqliteTable(
 export type TasksGoalRow = typeof tasksGoal.$inferSelect;
 /** Row type for `tasks_goal` INSERT operations (T11377). */
 export type NewTasksGoalRow = typeof tasksGoal.$inferInsert;
+
+/** Durable external-wait descriptor and its current terminal/resume state. */
+export const tasksGoalWait = sqliteTable(
+  'tasks_goal_wait',
+  {
+    /** Stable wait identity and local primary key. */
+    waitId: text('wait_id').primaryKey(),
+    /** Goal slug that owns the wait. */
+    goalSlug: text('goal_slug').notNull(),
+    /** Exact goal run that owns the wait. */
+    runId: text('run_id').notNull(),
+    /** Per-holder compare-and-swap generation. */
+    generation: integer('generation').notNull(),
+    /** External condition discriminant retained for indexed inspection. */
+    kind: text('kind').notNull(),
+    /** Full versioned descriptor, read through `json(descriptor)`. */
+    descriptor: jsonb<GoalExternalWait>('descriptor').notNull(),
+    /** Lifecycle state: `waiting`, `outcome`, or `resumed`. */
+    status: text('status').notNull().default('waiting'),
+    /** Current terminal outcome once observed, read through `json(outcome)`. */
+    outcome: jsonb<GoalWaitOutcome>('outcome'),
+    /** Next UTC epoch-millisecond evaluation instant. */
+    nextCheckAt: integer('next_check_at').notNull(),
+    /** UTC epoch-millisecond creation instant. */
+    createdAt: integer('created_at').notNull(),
+    /** UTC epoch-millisecond last mutation instant. */
+    updatedAt: integer('updated_at').notNull(),
+    /** Portable natural row identity. */
+    uid: text('uid'),
+    /** Portable row birth fingerprint. */
+    birthFp: text('birth_fp'),
+  },
+  (table) => [
+    index('idx_tasks_goal_wait_due').on(
+      table.goalSlug,
+      table.runId,
+      table.status,
+      table.nextCheckAt,
+    ),
+    uniqueIndex('idx_tasks_goal_wait_uid').on(table.uid),
+  ],
+);
+
+/** Append-only terminal observation recorded for a durable external wait. */
+export const tasksGoalWaitOutcome = sqliteTable(
+  'tasks_goal_wait_outcome',
+  {
+    /** Stable event identity and local primary key. */
+    eventId: text('event_id').primaryKey(),
+    /** Wait this terminal observation belongs to. */
+    waitId: text('wait_id').notNull(),
+    /** Per-holder generation observed by the evaluator. */
+    generation: integer('generation').notNull(),
+    /** Terminal outcome discriminant retained for indexed inspection. */
+    outcomeKind: text('outcome_kind').notNull(),
+    /** UTC epoch-millisecond observation instant. */
+    observedAt: integer('observed_at').notNull(),
+    /** Full outcome payload, read through `json(payload)`. */
+    payload: jsonb<GoalWaitOutcome>('payload').notNull(),
+    /** Portable natural row identity. */
+    uid: text('uid'),
+    /** Portable row birth fingerprint. */
+    birthFp: text('birth_fp'),
+  },
+  (table) => [
+    uniqueIndex('idx_tasks_goal_wait_outcome_once').on(table.waitId, table.generation),
+    uniqueIndex('idx_tasks_goal_wait_outcome_uid').on(table.uid),
+  ],
+);
+
+/** Row type for `tasks_goal_wait` SELECT queries (T15869). */
+export type TasksGoalWaitRow = typeof tasksGoalWait.$inferSelect;
+/** Row type for `tasks_goal_wait_outcome` SELECT queries (T15869). */
+export type TasksGoalWaitOutcomeRow = typeof tasksGoalWaitOutcome.$inferSelect;

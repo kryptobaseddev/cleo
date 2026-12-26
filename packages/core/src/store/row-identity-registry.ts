@@ -561,6 +561,18 @@ function commandLogs(): RowIdentitySpec[] {
 export const ROW_IDENTITY: Readonly<Record<TableScope, readonly RowIdentitySpec[]>> = {
   project: [
     {
+      table: 'tasks_goal_wait',
+      kind: 'natural',
+      key: ['wait_id'],
+      task: 'T15869',
+    },
+    {
+      table: 'tasks_goal_wait_outcome',
+      kind: 'natural',
+      key: ['event_id'],
+      task: 'T15869',
+    },
+    {
       table: TASKS,
       kind: 'minted',
       key: ['id'],
