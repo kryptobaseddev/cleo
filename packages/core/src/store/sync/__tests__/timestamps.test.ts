@@ -149,6 +149,11 @@ describe('SYNC_TIMESTAMP_COLUMNS', () => {
     brain_decisions: ['validator_run_at'],
     brain_session_narrative: ['last_updated_at'],
   };
+  const PROJECT_EPOCH_MS_COLUMNS: Record<string, string[]> = {
+    ...EPOCH_MS_COLUMNS,
+    tasks_goal_wait: ['created_at', 'next_check_at', 'updated_at'],
+    tasks_goal_wait_outcome: ['observed_at'],
+  };
 
   /** Every captured `*_at` column of the scope's sync set, split by declared type. */
   const capturedStamps = (db: DatabaseSync, scope: 'project' | 'global') => {
@@ -175,7 +180,7 @@ describe('SYNC_TIMESTAMP_COLUMNS', () => {
   it('lists exactly the captured *_at columns of the project sync set', async () => {
     const { text, epoch } = capturedStamps(await store(), 'project');
     expect(sorted(SYNC_TIMESTAMP_COLUMNS.project)).toEqual(text);
-    expect(epoch).toEqual(EPOCH_MS_COLUMNS);
+    expect(epoch).toEqual(PROJECT_EPOCH_MS_COLUMNS);
     expect(CANON_EXCLUDED_COLUMNS.project).toEqual({ tasks_tasks: ['updated_at'] });
   });
 

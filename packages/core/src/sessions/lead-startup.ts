@@ -85,6 +85,12 @@ const runs = z
   })
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
+  cloud: z
+    .string()
+    .max(128)
+    .regex(/^[ -~]+$/)
+    .optional()
+    .catch(undefined),
   governed: runs.nullish().catch(null),
   reviewChildTasks: z
     .object({
@@ -97,6 +103,16 @@ const board = observation.extend({
     .or(z.literal('incomplete'))
     .optional()
     .catch('incomplete'),
+  pendingQuestions: z
+    .object({
+      count: count.nullable(),
+      read: z.union([
+        z.string().regex(/^cleo ask show D[0-9]+$/),
+        z.literal('cleo briefing --field /data/openQuestions'),
+      ]),
+    })
+    .optional()
+    .catch({ count: null, read: 'cleo briefing --field /data/openQuestions' }),
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),
@@ -156,6 +172,11 @@ const board = observation.extend({
   harnessJobs: harnessJobs
     .optional()
     .catch({ available: false, items: [], omitted: 0, cli: JOB_LOOKUP }),
+  headsRead: z
+    .string()
+    .regex(/^cleo session board --lead --cursor heads\.0\.[A-Za-z0-9_-]{43}$/)
+    .optional()
+    .catch(undefined),
   openPrHeads: z
     .array(
       z.object({
@@ -220,6 +241,7 @@ function projectEvidence(value: Board) {
   if (data.index != null && data.index !== 'resolved') incomplete.push('index');
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
+  if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;
   if (
@@ -353,6 +375,7 @@ export function createLeadStartup(read: ReadBoard) {
       const result = projectEvidence(value);
       if (
         value.recheckCursor &&
+        value.pendingQuestions?.count !== null &&
         !result.incomplete.includes('governed runs') &&
         !result.incomplete.includes('child task updates')
       )

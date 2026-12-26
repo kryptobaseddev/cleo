@@ -665,6 +665,30 @@ export async function readProviderBinding(key: string, cwd?: string): Promise<st
 }
 
 /**
+ * Every session recorded to a provider key, whatever its status (T15908): the key's own
+ * row, and the qualified `<key>|agent:<id>` rows of agents that share the harness.
+ *
+ * @param key - The provider's binding key.
+ * @param cwd - Project root.
+ * @returns The session ids.
+ * @task T15908
+ */
+export async function listProviderSessions(key: string, cwd?: string): Promise<string[]> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const db = await getDb(scope.worktreeRoot);
+    const { bindingKey, sessionId } = sessionTerminalBindings;
+    const prefix = `${key}|`;
+    return db
+      .select({ sessionId })
+      .from(sessionTerminalBindings)
+      .where(or(eq(bindingKey, key), sql`substr(${bindingKey}, 1, length(${prefix})) = ${prefix}`))
+      .all()
+      .map((row) => row.sessionId);
+  });
+}
+
+/**
  * Every terminal key recorded to a session (T15648).
  *
  * @param sessionId - The session.
@@ -2860,28 +2884,32 @@ export function sessionLastSeenMs(session: {
 export const SESSION_ACTIVITY_THROTTLE_MS = 60 * 1000;
 
 /**
- * Session activity heartbeat (T12540 · epic T12497): refresh an ACTIVE
- * session's `lastActivity`, at most once per {@link SESSION_ACTIVITY_THROTTLE_MS}.
+ * Refresh an active session's `lastActivity` at most once per throttle window
+ * (T12540 · epic T12497).
  *
- * Cheap and best-effort by construction:
- * - one primary-key read decides whether the window has elapsed, so a
- *   throttled beat takes no write lock at all;
- * - the write is ONE single-row UPDATE by primary key, whose `WHERE` repeats
- *   the throttle so two racing processes cannot both land a beat;
- * - it runs through {@link runHeartbeatWrite}: a short `busy_timeout`, and a
- *   contended lock or an open transaction skips the beat instead of waiting.
+ * @remarks
+ * One primary-key read skips a throttled beat without taking a write lock.
+ * The update repeats the throttle so two racing processes cannot both write.
+ * Ordinary beats use `runHeartbeatWrite` to skip a contended lock or an open
+ * transaction. Resume already owns the lock and renews before releasing it.
  *
  * @param sessionId - The bound session that just did work.
  * @param cwd - Working directory for DB resolution.
  * @param nowMs - Clock override for tests.
+ * @param mode - Use `resume` only inside the winning resume transaction.
  * @returns `true` when `lastActivity` was written, `false` when throttled,
  *   skipped, or the session is not active.
- * @task T12540
+ * @example
+ * ```typescript
+ * const renewed = await touchSessionActivity(sessionId, projectRoot, Date.now(), 'best-effort');
+ * ```
+ * @see {@link SESSION_ACTIVITY_THROTTLE_MS}
  */
 export async function touchSessionActivity(
   sessionId: string,
   cwd?: string,
   nowMs: number = Date.now(),
+  mode: 'best-effort' | 'resume' = 'best-effort',
 ): Promise<boolean> {
   const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
   return worktreeScope.run(scope, async () => {
@@ -2895,7 +2923,7 @@ export async function touchSessionActivity(
     if (row?.status !== 'active') return false;
     const due = nowMs - SESSION_ACTIVITY_THROTTLE_MS;
     if ((Date.parse(row.lastActivity ?? '') || 0) > due) return false;
-    const changes = runHeartbeatWrite(db, getNativeTasksDb(scope.worktreeRoot), () =>
+    const write = () =>
       Number(
         db
           .update(schema.sessions)
@@ -2911,8 +2939,11 @@ export async function touchSessionActivity(
             ),
           )
           .run().changes,
-      ),
-    );
+      );
+    const changes =
+      mode === 'resume'
+        ? write()
+        : runHeartbeatWrite(db, getNativeTasksDb(scope.worktreeRoot), write);
     return (changes ?? 0) > 0;
   });
 }

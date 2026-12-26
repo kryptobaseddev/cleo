@@ -250,13 +250,8 @@ describe('cleoGo driver (T11494)', () => {
       expect(outcome?.action).toBe('goalHandoff');
       if (outcome?.action !== 'goalHandoff') throw new Error('expected goalHandoff');
       expect(outcome.runtime.installed).toBe(false);
-      expect(outcome.runtime.install).toEqual([
-        'npm i -g @cleocode/goal@latest',
-        'cleo goal install --harness opencode',
-      ]);
-      expect(outcome.runtime.next).toMatch(
-        /not installed.*then in your harness run: \/goal start t201-t202/,
-      );
+      expect(outcome.runtime.install).toEqual(['npm i -g @cleocode/goal@latest']);
+      expect(outcome.runtime.next).toMatch(/not installed.*then run: cleo goal start t201-t202/);
       expect(JSON.stringify(outcome.runtime)).not.toContain('opencode plugin add');
     });
 

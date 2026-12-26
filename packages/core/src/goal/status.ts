@@ -104,7 +104,7 @@ export async function goalStatus(
     if (live.error.code !== 'E_GOAL_RUNTIME_MISSING') return live;
     return engineSuccess({
       runtime: 'not-installed',
-      install: [GOAL_INSTALL_COMMAND, 'cleo goal install --harness opencode'],
+      install: [GOAL_INSTALL_COMMAND],
       live: null,
       goals,
     });

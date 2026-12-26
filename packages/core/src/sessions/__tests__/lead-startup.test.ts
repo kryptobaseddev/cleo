@@ -57,12 +57,39 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('T15865 retains only an exact first-page command while flagging missing revisions', async () => {
+    const command = 'cleo session board --lead --cursor heads.0.' + 'a'.repeat(43);
+    for (const headsRead of [command, command + ' extra']) {
+      const response = ok({
+        ...full,
+        openPrHeads: undefined,
+        prCheck: { ...status.prCheck, headsOmitted: true },
+        headsRead,
+      });
+      const result = await createLeadStartup(async () => response)(project);
+      expect(result.incomplete).toContain('PR heads');
+      expect(result.board?.headsRead).toBe(headsRead === command ? command : undefined);
+      expect(result.board?.roots).toEqual(full.roots);
+      expect(result.transferAuthorized).toBe(false);
+    }
+  });
+
   const counts = { active: 2, waiting: 1, historical: 0, unknown: 0, unregistered: 0 };
   const lookup = {
     cli: 'cleo session board --workers',
     mcp: 'cleo_session_board',
     params: { workers: true },
   };
+
+  it('T15666 keeps a bounded sync line through host startup and drops malformed text', async () => {
+    const line = 'Sync disabled. Last transfer unknown. Check cleo cloud status.';
+    for (const cloud of [line, line.repeat(3), line + '\nnext']) {
+      const start = createLeadStartup(async () => ok({ ...full, cloud }));
+      const result = await start(project);
+      expect(result.board?.cloud).toBe(cloud === line ? line : undefined);
+      expect(result.board?.roots[2]?.note).toBe(full.roots[2]!.note);
+    }
+  });
 
   it('T15798 retains bounded child IDs and refuses to reuse partial or malformed reports', async () => {
     const valid = { ids: ['T12'] };
@@ -82,6 +109,16 @@ describe('lead startup host', () => {
         reviewChildTasks === valid ? { ...query, cursor } : query,
       );
     }
+  });
+
+  it('T15872 keeps the open decision read but never an arbitrary command', async () => {
+    const pendingQuestions = { count: 1, read: 'cleo ask show D123' };
+    const read = () => createLeadStartup(async () => ok({ ...full, pendingQuestions }))(project);
+    expect((await read()).board).toMatchObject({ pendingQuestions });
+    pendingQuestions.read = 'cleo ask show D123 && private';
+    const refused = await read();
+    expect(refused.incomplete).toContain('owner questions');
+    expect(JSON.stringify(refused)).not.toContain('private');
   });
 
   it('T15763 retains local counts on a verified cursor and discards them on replacement', async () => {

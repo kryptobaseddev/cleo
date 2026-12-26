@@ -245,8 +245,75 @@ describe('leased task claims (T12502)', () => {
     expect(JSON.parse(audit[0]?.detailsJson ?? '{}')).toMatchObject({ leaseExpired: true });
   });
 
+  it('T15905 acquires a restored expired lease from an ended session once and audits both holders', async () => {
+    const leaseExpiresAt = '2000-01-01T00:00:00.000Z';
+    await env.accessor.upsertSingleSession({ ...session(SES_A), status: 'ended' });
+    await env.accessor.updateTaskFields('T001', {
+      claimedBySession: SES_A,
+      leaseExpiresAt,
+      claimEpoch: 7,
+    });
+    const stale = await as(SES_B, () =>
+      taskClaim(env.tempDir, { taskId: 'T001', expectedEpoch: 6 }),
+    );
+    expect(stale.error?.code).toBe('E_TASK_CLAIMED');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(SES_A);
+
+    const acquired = await as(SES_B, () => taskClaim(env.tempDir, { taskId: 'T001' }));
+    expect(acquired.success).toBe(true);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toMatchObject({
+      sessionId: SES_B,
+      epoch: 8,
+    });
+    const audit = await env.accessor.queryAuditLog({
+      taskIds: ['T001'],
+      actions: ['task_claim_takeover'],
+    });
+    expect(audit).toHaveLength(1);
+    expect(JSON.parse(audit[0]?.beforeJson ?? '{}')).toMatchObject({
+      sessionId: SES_A,
+      leaseExpiresAt,
+      epoch: 7,
+    });
+    expect(JSON.parse(audit[0]?.afterJson ?? '{}')).toMatchObject({ sessionId: SES_B, epoch: 8 });
+    expect(JSON.parse(audit[0]?.detailsJson ?? '{}')).toMatchObject({
+      mode: 'acquire',
+      leaseExpired: true,
+    });
+  });
+
+  it('T15905 respects a reservation even if an ended worker’s expired claim is restored', async () => {
+    await start(SES_A);
+    await env.accessor.unclaimTask('T001', {
+      sessionId: SES_A,
+      reserveFor: 'other@local',
+      reserveUntil: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await env.accessor.upsertSingleSession({ ...session(SES_A), status: 'ended' });
+    await env.accessor.updateTaskFields('T001', {
+      claimedBySession: SES_A,
+      leaseExpiresAt: '2000-01-01T00:00:00.000Z',
+    });
+    const result = await as(SES_B, () => taskClaim(env.tempDir, { taskId: 'T001' }));
+    expect(result.error?.code).toBe('E_TASK_RESERVED');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(SES_A);
+  });
+
+  it('T15905 refuses an ended lease without proof of expiry', async () => {
+    await env.accessor.upsertSingleSession({ ...session(SES_A), status: 'ended' });
+    await env.accessor.updateTaskFields('T001', { claimedBySession: SES_A, leaseExpiresAt: null });
+    await expect(
+      env.accessor.updateTaskFields('T001', { leaseExpiresAt: 'invalid' }),
+    ).rejects.toThrow(/ISO-8601/);
+    const result = await as(SES_B, () => taskClaim(env.tempDir, { taskId: 'T001' }));
+    expect(result.error?.code).toBe('E_TASK_CLAIMED');
+  });
+
   it.each([
     ['active', true, true],
+    ['missing', true, true],
+    ['suspended', true, true],
+    ['orphaned', true, true],
     ['ended', false, true],
     ['orphaned', false, true],
     ['active', false, false],
@@ -323,13 +390,22 @@ describe('leased task claims (T12502)', () => {
     expect(audit).toHaveLength(1);
   });
 
-  it('the heartbeat extends every lease the session holds, without a version change', async () => {
+  it.each([
+    ['active', { status: 'active' }],
+    ['pending', { status: 'pending' }],
+    ['blocked', { status: 'blocked' }],
+    ['waiting', { status: 'pending', waitingOn: 'ci', waitingFor: 'run-1' }],
+  ] as const)('the heartbeat extends an expired %s claim without changing its version (T15870)', async (_state, fields) => {
     await start(SES_A);
+    await env.accessor.updateTaskFields('T001', { ...fields }, { keepVersion: true });
     await expireLease();
-    const v = taskVersion(await env.accessor.loadSingleTask('T001'));
+    const before = await env.accessor.loadSingleTask('T001');
+    const v = taskVersion(before);
     expect(await renewClaimsForSession(env.accessor, SES_A)).toBe(1);
     const task = await env.accessor.loadSingleTask('T001');
     expect(Date.parse(task?.claim?.leaseExpiresAt ?? '')).toBeGreaterThan(Date.now());
+    expect(task?.claim).toMatchObject({ sessionId: SES_A, agentId: 'agent-aaaaaa' });
+    expect(task?.claim?.claimedAt).toBe(before?.claim?.claimedAt);
     expect(taskVersion(task)).toBe(v);
     expect(await renewClaimsForSession(env.accessor, SES_B)).toBe(0);
   });
@@ -456,18 +532,62 @@ describe('leased task claims (T12502)', () => {
     expect((await env.accessor.loadSingleTask(live[1]!))?.depends).toEqual([live[0]]);
   });
 
-  it('explicit renew works only for the holder', async () => {
+  it('T15889 advises a different worker in the same session to take over only after expiry', async () => {
     await start(SES_A);
+    const worker = { sessionId: SES_A, agentId: 'agent-bbbbbb' };
+    const renew = () => env.accessor.claimTask('T001', { ...worker, mode: 'renew' });
+    const takeOver = () => env.accessor.claimTask('T001', { ...worker, mode: 'take-over' });
+    const live = await rejection(renew());
+    expect(live.code).toBe(ExitCode.TASK_CLAIMED);
+    expect(live.details).toMatchObject({
+      holder: { sessionName: session(SES_A).name, sessionStatus: 'active' },
+      expired: false,
+      override: '--force-claim',
+    });
+    expect(live.fix).toMatch(/active.*coordinate.*wait/i);
+    expect(live.fix).toMatch(
+      /wait until .*after that, if the lease is still expired, .*cleo claim T001 --take-over/i,
+    );
+    expect(live.fix).not.toMatch(/undefined|--force-claim/);
+    expect((await rejection(takeOver())).code).toBe(ExitCode.TASK_CLAIMED);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.agentId).toBe('agent-aaaaaa');
+
+    await expireLease();
+    const expired = await rejection(renew());
+    expect(expired.details).toMatchObject({ expired: true, override: '--take-over' });
+    expect(expired.fix).toContain('cleo claim T001 --take-over');
+    expect(await takeOver()).toMatchObject(worker);
+  });
+
+  it('explicit renew after a lapsed wait works only for the holder and preserves authorship (T15870)', async () => {
+    await start(SES_A);
+    await env.accessor.updateTaskFields(
+      'T001',
+      { waitingOn: 'ci', waitingFor: 'run-1' },
+      { keepVersion: true },
+    );
+    const before = await env.accessor.loadSingleTask('T001');
+    await expireLease();
     const err = await rejection(
       env.accessor.claimTask('T001', { sessionId: SES_B, agentId: null, mode: 'renew' }),
     );
     expect(err.code).toBe(ExitCode.TASK_CLAIMED);
     const renewed = await env.accessor.claimTask('T001', {
       sessionId: SES_A,
-      agentId: null,
+      agentId: 'agent-aaaaaa',
       mode: 'renew',
     });
-    expect(renewed?.sessionId).toBe(SES_A);
+    expect(renewed).toMatchObject({
+      sessionId: SES_A,
+      agentId: 'agent-aaaaaa',
+      claimedAt: before?.claim?.claimedAt,
+    });
+    expect(Date.parse(renewed?.leaseExpiresAt ?? '')).toBeGreaterThan(Date.now());
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      waitingOn: 'ci',
+      waitingFor: 'run-1',
+      claim: { sessionId: SES_A, agentId: 'agent-aaaaaa' },
+    });
   });
 
   it('stop releases the caller’s lease; starting another task releases the previous one', async () => {

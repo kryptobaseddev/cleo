@@ -2535,6 +2535,10 @@ export async function sweepMergedClosures(
 ): Promise<MergeSweepResult> {
   // T15505: sweep the store owner, never a worktree path that may be removed mid-sweep.
   const owner = mergeSweepStoreRoot(storeRoot);
+  if (owner && !opts.dryRun) {
+    const { assertSessionHolder } = await import('../sessions/role-guard.js');
+    await assertSessionHolder(owner);
+  }
   const result =
     owner === null
       ? {
@@ -2848,11 +2852,21 @@ async function runSweep(
     // PRs a previous sweep left waiting come back on their backoff (sooner
     // when their verdicts changed); one gh could not view stays listed.
     const known = new Set(prs.map((pr) => pr.number));
-    for (const [key, entry] of Object.entries(waitingIn)) {
+    // Reserve half the remaining time to judge PRs. Untouched retries keep their place.
+    const retryStart = clock();
+    const retryDeadline = retryStart + (deadline - retryStart) / 2;
+    const retries = Object.entries(waitingIn).sort(
+      ([, a], [, b]) => Date.parse(a.nextAt) - Date.parse(b.nextAt),
+    );
+    for (const [key, entry] of retries) {
       const n = Number(key);
       if (known.has(n)) continue;
       if (clock() - Date.parse(entry.firstAt) > MERGE_WAITING_MAX_AGE_MS) {
         agedOut.push([n, entry]);
+        continue;
+      }
+      if (clock() >= retryDeadline) {
+        waitingOut[key] = entry;
         continue;
       }
       const verdictKey = await verdictKeyFor(storeRoot, deps, n, entry.lines);

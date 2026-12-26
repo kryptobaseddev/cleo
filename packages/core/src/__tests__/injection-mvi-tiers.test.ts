@@ -237,7 +237,10 @@ describe('CLEO-INJECTION CLI-only template', () => {
           /goes through the ask tool \(`AskUserQuestion` or the provider equivalent\) with concrete selectable options, recommended first/,
           /Never ask in prose or bury a question in a response/,
           /Subagents never ask the human; they return the question and options to their orchestrator, which asks/,
-          /park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`/,
+          /First park it with `cleo ask <taskId> --request '<question JSON>'`/,
+          /Await its ID before display/,
+          /No reply\? `cleo next`/,
+          /cleo ask answer <decisionId> --option <label> --via ask-tool/,
         ],
       },
     ])('retains $rule', ({ clauses }) => {

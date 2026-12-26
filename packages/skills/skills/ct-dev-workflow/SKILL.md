@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.29.0
+version: 3.31.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.29.0
+  version: 3.31.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-25
+  lastReviewed: 2026-12-26
   stability: stable
 ---
 
@@ -456,6 +456,14 @@ in PR number order. Detailed resume uses the same preview. It can read migration
 files from the exact local commit for a same-repository PR. Branch tips and
 unavailable files still come from GitHub.
 
+After a restart, check `duplicateSessions` on `cleo resume` or
+`cleo session board --lead`. Only the named holder should claim work, send
+mail, record a verdict or run `cleo merge train --execute`. A duplicate with
+its own ID can run `cleo session end` or `cleo session suspend <id>`. For a
+shared ID, use `holderBinding` and `duplicateBinding` to stop only the extra
+conversation. A holder without a live process binding yields after 24 hours
+without a heartbeat. Retry `cleo session resume <id>` to take the vacant role.
+
 `cleo merge train --execute` handles one PR at a time and checks the lock
 before each PR. It merges only the exact head that was reviewed (pinned with
 `--match-head-commit`), when the required checks are green on that sha in each
@@ -675,6 +683,13 @@ CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-comma
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
 (SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
+Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
+saves the question or finds its existing decision before display. A failed write or a subagent
+blocks the dialog. Without a bound main session or available CLI, the hook warns and allows
+display without recovery. PostToolUse records only exact choices for that call. Check unmatched
+answers with `cleo ask show <decisionId>`. After a crash, follow `pendingQuestions.read` on the
+lead board. On other providers, run `cleo ask` before invoking the ask tool.
+
 Codex's PreToolUse and Stop hooks live in the user-global `$CODEX_HOME/hooks.json` (default
 `~/.codex/hooks.json`, T14999): Codex keys hook trust by the declaring file's path, so a project
 `.codex/hooks.json` was asked about again in every new worktree. They act only inside a CLEO project
@@ -722,10 +737,13 @@ below the home directory (`~/.cleo` is never a project). The tick runs in the di
 (`CLEO_GOAL_TICK_TIMEOUT_MS`, default 30 s, maximum 60 s), it sends the group SIGTERM and
 allows 250 ms for cleanup before SIGKILL. Two consecutive interruptions can block a session.
 The third warns and falls through to ask-enforce, as do missing and failed ticks.
-For Kimi, run `cleo goal install --harness kimi` and use the receipt's launch command.
+`cleo goal start <slug>` installs this Stop hook itself and reports it under `data.wiring`;
+`cleo goal install --harness <h>` only repairs it. Follow `wiring.nextStep` when present: Codex
+skips a new hook until a person trusts it in `/hooks`.
+For Kimi, the first start prepares the launch home and refuses with the launch command.
 It selects a separate project `KIMI_CODE_HOME` with its own login and history. Kimi allows
 one continuation. Check `cleo goal status` for goals that need another prompt.
-For Antigravity, `cleo goal install --harness antigravity` adds a project Stop command to
+For Antigravity, the start adds a project Stop command to
 `.agents/hooks.json`. Live continuation still needs confirmation. If open-goal refuses
 independent verification, a lead or orchestrator can delegate the goal with
 `cleo goal start <slug> --session <id>` using an active Claude Code or Codex harness

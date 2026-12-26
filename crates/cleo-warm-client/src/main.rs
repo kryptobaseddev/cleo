@@ -20,6 +20,8 @@
 //! the platform data directory `@cleocode/paths` resolves (macOS
 //! `~/Library/Application Support/cleo`, Linux `${XDG_DATA_HOME:-~/.local/share}/cleo`).
 
+mod native_stop;
+
 use cleo_store::ordered_json::is_json_pointer;
 use cleo_store::project::resolve_project_paths;
 use cleo_store::show::{ShowRequest, execute_show};
@@ -65,10 +67,20 @@ fn main() -> ExitCode {
         {
             return ExitCode::from(std::io::stdout().write_all(output.as_bytes()).is_err() as u8);
         }
-        if native_enabled()
-            && let Some(code) = try_native(args)
-        {
-            return ExitCode::from(code);
+        if native_enabled() {
+            match native_stop::try_native_stop(args, bin_dir().as_deref()) {
+                native_stop::StopOutcome::NotStop => {
+                    if let Some(code) = try_native(args) {
+                        return ExitCode::from(code);
+                    }
+                }
+                native_stop::StopOutcome::Handled(code) => {
+                    return ExitCode::from(code);
+                }
+                native_stop::StopOutcome::Fallback(stdin_bytes) => {
+                    return direct(false, Some(stdin_bytes));
+                }
+            }
         }
         if warm_enabled()
             && let Some(code) = warm(args, started_ms, &mut prime)
@@ -76,7 +88,7 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     }
-    direct(prime)
+    direct(prime, None)
 }
 
 /// Whether the native read-only hot path is enabled.
@@ -778,7 +790,11 @@ fn resolve_launch_heap_mb(default_mb: &str) -> String {
 /// binary directly, skipping `launcher.sh`), supervise the fallback `node`
 /// child: set the default libuv threadpool, forward `SIGINT`/`SIGTERM`/`SIGHUP`,
 /// and turn a `SIGABRT` heap abort into the `E_CLI_ABORTED` envelope.
-fn direct(prime: bool) -> ExitCode {
+///
+/// When `stdin_bytes` is `Some(bytes)`, stdin was already drained by a native
+/// pre-check (e.g., `hook stop`), so the fallback MUST spawn `node` with a
+/// piped stdin and replay `bytes` instead of `exec`ing directly.
+fn direct(prime: bool, stdin_bytes: Option<Vec<u8>>) -> ExitCode {
     let dir = bin_dir();
     let Some(dir) = dir else {
         eprintln!("[cleo] cannot locate the cleo package for the direct path");
@@ -815,7 +831,10 @@ fn direct(prime: bool) -> ExitCode {
         if let Some(ref mb) = heap
             && launch_default.is_some()
         {
-            return supervise_direct(cmd, mb);
+            return supervise_direct(cmd, mb, stdin_bytes);
+        }
+        if let Some(bytes) = stdin_bytes {
+            return spawn_with_piped_stdin(cmd, bytes);
         }
         use std::os::unix::process::CommandExt;
         let error = cmd.exec();
@@ -824,11 +843,43 @@ fn direct(prime: bool) -> ExitCode {
     }
     #[cfg(not(unix))]
     {
+        if let Some(bytes) = stdin_bytes {
+            return spawn_with_piped_stdin(cmd, bytes);
+        }
         match cmd.status() {
             Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
             Err(_) => ExitCode::from(1),
         }
     }
+}
+
+/// Spawn a fallback `node` child with buffered `stdin_bytes` piped to its stdin
+/// and wait for its exit status.
+fn spawn_with_piped_stdin(mut cmd: std::process::Command, stdin_bytes: Vec<u8>) -> ExitCode {
+    cmd.stdin(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("[cleo] could not start node: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&stdin_bytes);
+        })
+    });
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("[cleo] failed waiting for node: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    ExitCode::from(status.code().unwrap_or(1) as u8)
 }
 
 #[cfg(unix)]
@@ -864,7 +915,11 @@ mod unix_supervise {
 /// Supervise the fallback `node` process so `exec cleo-warm` keeps full
 /// signal-forwarding and `E_CLI_ABORTED` parity with `bin/launcher.sh`.
 #[cfg(unix)]
-fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
+fn supervise_direct(
+    mut cmd: std::process::Command,
+    heap_mb: &str,
+    stdin_bytes: Option<Vec<u8>>,
+) -> ExitCode {
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::Ordering;
     use unix_supervise::{
@@ -877,6 +932,9 @@ fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
             unix_supervise::signal(sig, Some(forward_signal));
         }
     }
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -884,6 +942,13 @@ fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let writer = stdin_bytes.and_then(|bytes| {
+        child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            })
+        })
+    });
     let pid = child.id() as i32;
     CHILD_PID.store(pid, Ordering::SeqCst);
     let pending = PENDING_SIG.swap(0, Ordering::SeqCst);
@@ -901,6 +966,9 @@ fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
         }
     };
     CHILD_PID.store(0, Ordering::SeqCst);
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
     if let Some(sig) = status.signal() {
         if sig == SIGABRT {
             let msg = format!(
