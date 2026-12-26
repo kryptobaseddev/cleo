@@ -213,7 +213,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'claimCommand',
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
   {
@@ -710,6 +710,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
       (await import('../commands/doctor-type-matrix.js')).doctorTypeMatrixCommand as CommandDef,
   },
   {
+    exportName: 'doctorWorkersCommand',
+    name: 'workers',
+    description:
+      'List every dispatched worker in flight at the last unclean stop with task, last reported SHA, last heartbeat, provider failure kind, and outcome (read-only).',
+    load: async () =>
+      (await import('../commands/doctor-workers.js')).doctorWorkersCommand as CommandDef,
+  },
+  {
     exportName: 'doctorWorktreeStoresCommand',
     name: 'worktree-stores',
     description:
@@ -717,6 +725,14 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () =>
       (await import('../commands/doctor-worktree-stores.js'))
         .doctorWorktreeStoresCommand as CommandDef,
+  },
+  {
+    exportName: 'doctorWorktreesCommand',
+    name: 'worktrees',
+    description:
+      'List dirty and untracked files, local-only commits, merges, rebases and missing upstreams by worktree and task. Uses local remote-tracking refs without fetching.',
+    load: async () =>
+      (await import('../commands/doctor-worktrees.js')).doctorWorktreesCommand as CommandDef,
   },
   {
     exportName: 'doctorCommand',
@@ -819,7 +835,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'goalCommand',
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal or show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal, show status or manage durable external waits.',
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
   {
@@ -1225,7 +1241,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'reviewCommand',
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion review by a non-author, bound to a PR head or local evidence (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
   {

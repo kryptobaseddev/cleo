@@ -32,8 +32,8 @@
 import { randomUUID } from 'node:crypto';
 import * as readline from 'node:readline';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
-import { getLogger } from '@cleocode/core';
 import { withErrorRecovery } from '@cleocode/core/errors';
+import { getLogger } from '@cleocode/core/logger';
 import { useBrainWriterThread } from '@cleocode/core/memory/brain-writer-thread';
 import type { GatewayHandler } from '../index.js';
 import { toolNameToOperationKey } from './tool-naming.js';

@@ -178,8 +178,20 @@ export function parsePorcelainV2Status(raw: string): ParsedStatus {
   return parsed;
 }
 
-/** Remote a branch tracks, every remote's URL, and every filter driver name. */
-function parseProbeConfig(raw: string): {
+/**
+ * Remote a branch tracks, every remote's URL, and every filter driver name.
+ *
+ * @remarks
+ * Filter names let read-only status probes disable repository-defined drivers.
+ *
+ * @param raw - NUL-terminated Git configuration records.
+ * @returns Branch and remote maps and filter names to disable before status.
+ * @example
+ * ```ts
+ * parseProbeConfig('filter.demo.clean\ncat\0').filters.has('demo');
+ * ```
+ */
+export function parseProbeConfig(raw: string): {
   branchRemote: Map<string, string>;
   remoteUrl: Map<string, string>;
   filters: Set<string>;

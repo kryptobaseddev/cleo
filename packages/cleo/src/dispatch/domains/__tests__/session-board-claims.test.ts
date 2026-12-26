@@ -55,15 +55,22 @@ it('T15342 checks the same holder on both sides of a real lease renewal', async 
     const initial = await claim(past);
     const handler = new SessionHandler();
     const checkClaim = 'cleo claim show T001';
+    const renewClaim = 'cleo claim T001 --renew';
     const readBoth = async (paused: boolean) => {
       const stateClass = paused ? 'paused' : 'active';
       const task = {
         id,
         stateClass,
         spawn: null,
-        ...(paused && { checkClaim, pauseReason: 'holder-unverified' }),
+        ...(paused && { checkClaim, renewClaim, pauseReason: 'lease-expired' }),
       };
-      const check = { taskId: id, reason: 'holder-unverified', spawn: null, checkClaim };
+      const check = {
+        taskId: id,
+        reason: 'lease-expired',
+        spawn: null,
+        checkClaim,
+        renewClaim,
+      };
       const expected = {
         summary: {
           open: { paused: Number(paused), active: Number(!paused) },

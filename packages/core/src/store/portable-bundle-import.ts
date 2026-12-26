@@ -39,9 +39,11 @@ import type {
   PortableSectionBase,
   PortableTableComparison,
 } from '@cleocode/contracts';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { extract as tarExtract, list as tarList } from 'tar';
 import { generateProjectHash } from '../nexus/hash.js';
 import { getCleoConfigDir, getCleoHome } from '../paths.js';
+import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import {
   decryptFileStream,
   encryptedBundleVersion,
@@ -946,7 +948,7 @@ export async function importPortableBundle(
           } catch (err) {
             result.registry = {
               status: 'failed',
-              detail: `${err instanceof Error ? err.message : String(err)} — run \`cleo nexus projects register ${plan.destRoot}\``,
+              detail: `${err instanceof Error ? err.message : String(err)}. Check the identity at destinationRoot. From that project run \`cleo briefing\`, then \`cleo nexus projects list\`. Do not repeat the import.`,
             };
           }
         } else {
@@ -980,6 +982,9 @@ export async function importPortableBundle(
       }
     }
     const result: PortableImportResult = {
+      ...(sections.some((s) => s.registry?.status === 'failed') && {
+        registrationFailed: true as const,
+      }),
       bundlePath: path.resolve(input.bundlePath),
       scope: manifest.backup.scope,
       sections,
@@ -1016,21 +1021,30 @@ export async function registerRelocatedProject(
   projectId: string | null,
   newRoot: string,
 ): Promise<NonNullable<PortableImportSectionResult['registry']>> {
-  const registry = await import('../nexus/registry.js');
-  if (projectId) {
-    const rows = await registry.nexusList();
-    const existing = rows.find((r) => r.projectId === projectId);
-    if (existing) {
-      if (existing.path === newRoot) {
-        return { status: 'unchanged', detail: `already registered at ${newRoot}` };
-      }
-      await registry.nexusMoveProject(projectId, newRoot);
-      return {
-        status: 'updated',
-        detail: `registry row ${projectId}: ${existing.path} -> ${newRoot}`,
-      };
+  // The first registry lookup opens the project store, even before nexusRegister binds it.
+  const root = fs.realpathSync(newRoot);
+  const scope = captureProjectScope(root, worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    if (projectId && readDeclaredProjectIdentity(root)?.projectId !== projectId) {
+      // @sync-invariant none:local-only The destination path must belong to the imported project before this device registers it.
+      throw new Error('Restored project identity does not match the bundle');
     }
-  }
-  await registry.nexusRegister(newRoot, { path: newRoot });
-  return { status: 'registered', detail: `registered ${newRoot}` };
+    const registry = await import('../nexus/registry.js');
+    if (projectId) {
+      const rows = await registry.nexusList();
+      const existing = rows.find((r) => r.projectId === projectId);
+      if (existing) {
+        if (existing.path === root) {
+          return { status: 'unchanged', detail: `already registered at ${root}` };
+        }
+        await registry.nexusMoveProject(projectId, root);
+        return {
+          status: 'updated',
+          detail: `registry row ${projectId}: ${existing.path} -> ${root}`,
+        };
+      }
+    }
+    await registry.nexusRegister(root, { path: root });
+    return { status: 'registered', detail: `registered ${root}` };
+  });
 }

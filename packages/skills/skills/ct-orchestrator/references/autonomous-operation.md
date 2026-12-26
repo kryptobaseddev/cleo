@@ -126,6 +126,8 @@ cleo orchestrate next <epic_id>
   epics, once decided with a decision tool (`ct-council`, `ct-consensus-voter`,
   non-author review, goal engine) and the rationale is recorded
 
+For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision.
+
 ### Requires HITL
 
 Ask the owner ONLY for this closed list, through the ask tool:
@@ -134,7 +136,7 @@ Ask the owner ONLY for this closed list, through the ask tool:
 - irreversible harm or data loss on ANY data, the owner's own included (force or
   destructive operations, deletions without a backup, public posts as the owner);
 - secrets or credentials;
-- owner-reserved items: force/takeOver grants (never self-issued), branch-protection or
+- owner-reserved items: branch-protection or
   deploy bypasses, kind:human goal criteria that name the owner, and anything the owner
   explicitly reserved.
 

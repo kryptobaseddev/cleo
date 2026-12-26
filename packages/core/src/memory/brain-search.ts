@@ -624,12 +624,23 @@ function searchWithFts5(
           ${memoryEligibilityClause('observations', 'o', includeHistory)}
           ${autoRowExclusionClause('observations', 'o')}
           ${clause}
-        ORDER BY CASE WHEN o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%' THEN 1 ELSE 0 END, bm25(brain_observations_fts)
+        ORDER BY CASE WHEN o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%' THEN 1 ELSE 0 END,
+          (instr(lower(o.title), ?) > 0) DESC, bm25(brain_observations_fts)
         LIMIT ?
       `);
+      // Apply the title preference before LIMIT. The final cross-source rank
+      // cannot restore a long lesson displaced by short narrative matches.
+      const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
       const rows = matchConjunctiveFirst<BrainObservationRow>(
         (matchExpr) =>
-          typedAll<BrainObservationRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          typedAll<BrainObservationRow>(
+            stmt,
+            matchExpr,
+            QUALITY_SCORE_THRESHOLD,
+            ...params,
+            phrase,
+            limit,
+          ),
         fts5Queries,
         () => partialTypes.push('observation'),
       );
@@ -821,13 +832,14 @@ function likeSearchObservations(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY created_at DESC
+    ORDER BY (instr(lower(title), ?) > 0) DESC, created_at DESC
     LIMIT ?
   `),
     likePattern,
     likePattern,
     QUALITY_SCORE_THRESHOLD,
     ...params,
+    query.trim().toLowerCase().replace(/\s+/g, ' '),
     limit,
   );
 }

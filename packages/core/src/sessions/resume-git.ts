@@ -59,6 +59,34 @@ export async function readResumeRefs(root: string): Promise<string | null> {
   return result.code === 0 && !result.overflowed && !result.timedOut ? result.stdout : null;
 }
 
+/**
+ * Parse the local tips and configured remote upstreams, including upstreams that disappeared.
+ *
+ * @remarks
+ * Upstream names are retained even when no tip exists so callers can detect a deleted ref.
+ *
+ * @param raw - Output of readResumeRefs, or null on probe failure.
+ * @returns Ref tips, configured upstream names and the symbolic origin HEAD.
+ * @example
+ * ```ts
+ * parseResumeRefs('refs/heads/topic abc  refs/remotes/origin/topic').upstream.get('refs/heads/topic');
+ * ```
+ */
+export function parseResumeRefs(raw: string | null) {
+  const heads = new Map<string, string>();
+  const upstream = new Map<string, string>();
+  let originHead: string | undefined;
+  for (const line of raw?.split('\n') ?? []) {
+    const [ref, sha, alias, tracking] = line.split(' ');
+    if (!ref || !sha) continue;
+    if (ref === ORIGIN + 'HEAD') originHead = alias;
+    if (alias) continue;
+    heads.set(ref, sha);
+    if (tracking?.startsWith('refs/remotes/')) upstream.set(ref, tracking);
+  }
+  return { heads, upstream, originHead };
+}
+
 /** Read the full ref index but probe only the requested page, with a fresh deadline per call. */
 export async function readResumeGit(
   root: string,
@@ -86,17 +114,7 @@ export async function readResumeGit(
         ...namespaces,
       ]),
   ]);
-  const heads = new Map<string, string>();
-  const upstream = new Map<string, string>();
-  let originHead: string | undefined;
-  for (const line of raw?.split('\n') ?? []) {
-    const [ref, sha, alias, tracking] = line.split(' ');
-    if (!ref || !sha) continue;
-    if (ref === ORIGIN + 'HEAD') originHead = alias;
-    if (alias) continue;
-    heads.set(ref, sha);
-    if (tracking?.startsWith('refs/remotes/')) upstream.set(ref, tracking);
-  }
+  const { heads, upstream, originHead } = parseResumeRefs(raw);
   const base = [
     originHead,
     ORIGIN + 'main',

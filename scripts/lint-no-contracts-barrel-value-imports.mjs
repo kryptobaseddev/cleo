@@ -62,7 +62,6 @@ export const BARREL_ENTRIES = Object.freeze([
  * skill next changes, and delete its entry.
  */
 export const BASELINE = Object.freeze([
-  'packages/cleo/src/cli/commands/docs.ts',
   'packages/cleo/src/cli/commands/nexus.ts',
   'packages/cleo/src/cli/commands/sticky.ts',
   'packages/cleo/src/cli/commands/verify.ts',

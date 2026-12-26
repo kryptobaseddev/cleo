@@ -1,7 +1,7 @@
 /**
  * The lead's prompt is composed for a LEAD (T14363): `cleo orchestrate lead`
- * passes role `lead` explicitly, so the real composer embeds the tier-1 lead
- * skill excerpts (ct-cleo + ct-lead) and dispatch rules. Nothing in the
+ * passes role `lead` explicitly, so the real composer embeds role-selected
+ * ct-lead + ct-orchestrator sections and dispatch rules. Nothing in the
  * composer is mocked here; only the provider delegate is.
  *
  * @task T14363
@@ -11,6 +11,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AdapterSpawnProvider, SpawnContext, SpawnResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildTierSkillExcerpts } from '../../orchestration/spawn-prompt.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 
 const { provider } = vi.hoisted(() => {
@@ -113,8 +114,24 @@ describe('lead prompt (T14363)', () => {
     const result = await orchestrateLead('T200', { projectRoot: env.tempDir });
     expect(result.success).toBe(true);
     const prompt = provider.state.seen[0]?.prompt ?? '';
-    expect(prompt).toContain('## Skill Excerpts (tier 1 — lead)');
-    expect(prompt).toContain('### ct-lead (phase lead orchestration)');
+    const skillText = buildTierSkillExcerpts(1, 'lead', env.tempDir);
+    expect(skillText).toContain('## Skill Excerpts (tier 1 — lead)');
+    expect(prompt).toContain(skillText);
+    expect(Buffer.byteLength(skillText, 'utf8')).toBeLessThanOrEqual(6000);
+    expect(skillText).toContain('### ct-lead (phase lead orchestration)');
+    expect(skillText).toContain('### ct-orchestrator (review and handoff)');
+    expect(skillText).toContain('Name your mailbox BEFORE spawn');
+    expect(skillText).toContain('Parallel fanout');
+    expect(skillText).toContain('Convergence over polling');
+    expect(skillText).toContain('cleo review verdict');
+    expect(skillText).toContain('#### Handoff Chain Protocol');
+    expect(prompt).not.toMatch(
+      /signing broker|broker\.sock|cleo complete|Closing the Task|Quality Gates/i,
+    );
+    expect(prompt).not.toMatch(/Commit on your branch|Write code that satisfies|Commit atomically/);
+    expect(prompt).toContain('HITL: never ask the human');
+    expect(prompt).toContain('## Owner decisions (interactive lead)');
+    expect(prompt).toContain('Never ask in prose');
     expect(result.success ? (result.data as { role?: string }).role : null).toBe('lead');
   });
 });

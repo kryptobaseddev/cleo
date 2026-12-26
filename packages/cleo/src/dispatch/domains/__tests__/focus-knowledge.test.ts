@@ -89,14 +89,14 @@ describe('focus knowledge assessment', () => {
       truncated: false,
     });
   });
-  it('retains missing coverage and calls bounded automatic maintenance', async () => {
+  it('retains missing coverage and only reads knowledge, never repairs it', async () => {
     const result = await new FocusHandler().query('show', { id: 'T123' });
     expect(result.success).toBe(true);
     expect(result.data).toMatchObject({
       coverage: { status: 'missing' },
       knowledgeHealth: { coverageRef: '/coverage' },
     });
-    expect(runKnowledgeDoctor).toHaveBeenCalledWith('/fixture', { fix: true, budgetMs: 2000 });
+    expect(runKnowledgeDoctor).toHaveBeenCalledWith('/fixture', { budgetMs: 2000 });
   });
 
   it('emits the coverage object once and references it from knowledgeHealth (T12522)', async () => {

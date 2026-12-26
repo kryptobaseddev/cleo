@@ -325,6 +325,8 @@ function caughtToEngineError<T>(
   return cleoErrorToEngineResult<T>(err, fallbackCode, fallbackMsg);
 }
 
+const MAX_RECENT_NOTES = 20;
+
 /**
  * Operation-shaped `tasks.show` wrapper used by dispatch.
  *
@@ -346,7 +348,7 @@ export async function taskShowOperation(
     recentNotes === undefined ||
     !Number.isSafeInteger(recentNotes) ||
     recentNotes < 1 ||
-    recentNotes > 20 ||
+    recentNotes > MAX_RECENT_NOTES ||
     (beforeNote !== undefined && (!Number.isSafeInteger(beforeNote) || beforeNote < 1))
   ) {
     // @sync-invariant none:input-shape page size and position are query arguments
@@ -372,10 +374,17 @@ export async function taskShowOperation(
   // Count from the start so a concurrent append cannot shift an older page.
   // Keep task.notes intact for --full and --field, including conflicting evidence.
   const start = Math.max(0, end - recentNotes);
+  const count = notes.length - end;
+  // Pin the next contiguous range too. An append between reads must not move
+  // its start past the first correction or cause the old page to repeat.
+  const size = Math.min(count, MAX_RECENT_NOTES);
   task.notePage = {
     items: notes.slice(start, end),
     total: notes.length,
     nextBeforeNote: start || null,
+    ...(count > 0 && {
+      newer: { count, params: { taskId: task.id, recentNotes: size, beforeNote: end + size } },
+    }),
   };
   return result;
 }

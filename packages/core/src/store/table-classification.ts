@@ -1227,6 +1227,18 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'cleo-dev ruling 2026-09-28 (round 2)',
     note: 'per-agent goal state (turn budget, verdict); an agent resuming on another device needs it. No bare `goal` twin exists',
   },
+  tasks_goal_wait: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T15869 CLEO/OpenGoal durable-wait contract',
+    note: 'goal waits must survive harness and device transitions without losing the holder or generation fence',
+  },
+  tasks_goal_wait_outcome: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T15869 CLEO/OpenGoal durable-wait contract',
+    note: 'terminal wait observations are portable evidence and must replay once after a restart or device move',
+  },
   tasks_identity_quarantine: {
     class: 'local-only',
     status: 'resolved',
@@ -1405,6 +1417,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'resolved',
     source: 'T14981 bounded task/v1 handoff reservation',
     note: 'one live target reservation per task; only the named persona may acquire before the bounded expiry',
+  },
+  tasks_lead_records: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T15642 standing directives (design lead-continuity-crash-proof-design §3.2)',
+    note: 'append-only lead intent; rows merge as a union, so a directive written on one device is never lost to another',
   },
   tasks_rpc_grant_usage: {
     class: 'portable-project',

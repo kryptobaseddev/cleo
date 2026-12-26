@@ -1116,10 +1116,11 @@ export async function memoryFind(
       | Array<'decisions' | 'patterns' | 'learnings' | 'observations'>
       | undefined;
     const docsOnly = withDocs && brainTables?.length === 0;
-    // T14930: each source reads one hit past the limit, so the merged ranking
-    // has candidates to choose from and a cut is known to have happened.
     const limit = params.limit ?? 10;
-    const pool = limit + 1;
+    // T15733: give short reads the same candidates as a 25-hit page. The
+    // sources rank differently from the merged title and evidence ranking.
+    // Keep one extra candidate per source to detect truncation (T14930).
+    const pool = Math.max(25, limit) + 1;
     const result: SearchBrainCompactResult = docsOnly
       ? { results: [], total: 0, tokensEstimated: 0 }
       : await searchBrainCompact(
@@ -1210,8 +1211,7 @@ export async function memoryFind(
       result.unavailableScopes = [...unavailable];
       result.fix = unreadableStoreFix(unavailable);
     }
-    // T14930: every source above returns up to the limit; rank the merged hits
-    // and cut them to it, so a broad term never returns several limits.
+    // Apply the display limit once, after ranking the merged candidates.
     const capped = rankAndCapFindHits(result.results, params.query, limit, lessonScores);
     result.results = capped.results;
     result.tokensEstimated = result.results.length * 50;

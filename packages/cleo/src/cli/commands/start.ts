@@ -11,7 +11,7 @@ import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
  * Native citty command for `cleo start` — sets a task as the current active
  * task in the active session and takes that session's leased claim on it.
  * Another session's claim refuses the start with `E_TASK_CLAIMED`;
- * `--take-over` (expired lease) and `--force-claim` (live lease) override it,
+ * `--take-over` (expired lease or closed holder) and `--force-claim` (live holder) override it,
  * audited (T12502).
  *
  * @task T4756
@@ -33,11 +33,12 @@ export const startCommand = defineCommand({
     },
     'take-over': {
       type: 'boolean',
-      description: "Take over another session's EXPIRED claim lease on the task (audited)",
+      description:
+        'Take over an expired lease or a claim left by an ended or orphaned session (audited)',
     },
     'force-claim': {
       type: 'boolean',
-      description: "Take over another session's LIVE claim lease on the task (audited)",
+      description: 'Override a live claim with an owner decision (audited)',
     },
   },
   async run({ args }) {

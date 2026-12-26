@@ -95,6 +95,13 @@ export function compactKnowledgeHealth(
   for (const finding of health.findings) {
     findingStates[finding.state] = (findingStates[finding.state] ?? 0) + 1;
   }
+  // A read only reports a repair; the caller runs the command that applies it.
+  const repairs = health.findings.filter(
+    (finding) =>
+      finding.repairClass === 'automatic' &&
+      finding.state === 'pending' &&
+      finding.proposedAction?.operation.startsWith('knowledge.'),
+  ).length;
   return {
     structure: diagnostic(health.structure),
     semantics: diagnostic(health.semantics),
@@ -104,6 +111,9 @@ export function compactKnowledgeHealth(
     findingCount: health.findingCount ?? health.findings.length,
     findingStates: health.findingStates ?? findingStates,
     detailsCommand: DETAILS_COMMAND,
+    ...(repairs > 0
+      ? { pendingRepairs: { count: repairs, command: `${DETAILS_COMMAND} --fix --actor <agent>` } }
+      : {}),
   };
 }
 

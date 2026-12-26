@@ -278,6 +278,8 @@ export interface KnowledgeHealthSummary extends Omit<KnowledgeHealth, 'coverage'
    * `/coverage` (focus). Prefix `/data` for `cleo ... --field`.
    */
   coverageRef: string;
+  /** Automatic repairs waiting for an explicit command; absent when there are none. */
+  pendingRepairs?: { count: number; command: string };
 }
 
 /** Responsibility for resolving a knowledge defect. */
@@ -684,6 +686,18 @@ export interface KnowledgeDoctorOptions {
   budgetMs?: number;
 }
 
+/** One automatic repair that `cleo doctor knowledge --fix` did not apply. */
+export interface KnowledgeWithheldRepair {
+  /** Proposal that was not applied. */
+  proposalId: string;
+  /** Finding the proposal would resolve. */
+  findingId: string;
+  /** Why it was not applied, and what a caller can do about it. */
+  reason: string;
+  /** Retained receipt that explains it (rolled back or failed), or null. */
+  receipt: KnowledgeRepairReceipt | null;
+}
+
 /** Inspectable assessment, repair proposals, and committed receipts. */
 export interface KnowledgeDoctorResult {
   /** Separate structural, semantic, extraction, and graph coverage assessments. */
@@ -694,6 +708,8 @@ export interface KnowledgeDoctorResult {
   proposals: KnowledgeRepairProposal[];
   /** Durable receipts for mutations performed by this invocation. */
   receipts: KnowledgeRepairReceipt[];
+  /** Automatic repairs `--fix` skips or could not apply, each with its reason. */
+  withheld?: KnowledgeWithheldRepair[];
   /** Whether this invocation previewed changes only. */
   dryRun: boolean;
 }

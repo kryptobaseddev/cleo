@@ -195,6 +195,32 @@ describe('Brain Search', () => {
       expect(await accessor.getDecision('D-retired')).not.toBeNull();
     });
 
+    it('does not reread each current decision to look for a successor (T15737)', async () => {
+      const { searchBrainCompact } = await import('../retrieval/search.js');
+      const { BrainDataAccessor, getBrainAccessor } = await import(
+        '../../store/memory-accessor.js'
+      );
+      const accessor = await getBrainAccessor(tempDir);
+      await accessor.addDecision({
+        id: 'D-current',
+        type: 'architecture',
+        decision: 'Database policy',
+        rationale: 'Owner sourced',
+        confidence: 'high',
+      });
+      const reads = vi.spyOn(BrainDataAccessor.prototype, 'getDecision');
+      try {
+        const result = await searchBrainCompact(tempDir, {
+          query: 'Database',
+          tables: ['decisions'],
+        });
+        expect(result.results.map((row) => row.id)).toEqual(['D-current']);
+        expect(reads).not.toHaveBeenCalled();
+      } finally {
+        reads.mockRestore();
+      }
+    });
+
     it('resolves obsolete wording to the explicitly sourced successor without rewriting history', async () => {
       const { searchBrainCompact } = await import('../retrieval/search.js');
       const { getBrainAccessor } = await import('../../store/memory-accessor.js');

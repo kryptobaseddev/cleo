@@ -157,11 +157,14 @@ async function sessionBoardOp(
     lead?: boolean;
     resume?: boolean;
     compact?: boolean;
+    crashCheckpoint?: boolean;
   },
 ) {
   const {
     computeFittedResumeBoard,
     computeLeadContinuity,
+    readLeadHeadPage,
+    readLeadCheckpointRecovery,
     readResumeEpicPage,
     readResumeJobs,
     ResumeCursorStaleError,
@@ -188,6 +191,7 @@ async function sessionBoardOp(
         'lead',
         'resume',
         'compact',
+        'crashCheckpoint',
       ].includes(key),
   );
   if (extra !== undefined) return invalid(`Unsupported project board parameter: ${extra}`);
@@ -209,6 +213,8 @@ async function sessionBoardOp(
     return invalid('compact must be a boolean');
   if (params.lead !== undefined && typeof params.lead !== 'boolean')
     return invalid('lead must be a boolean');
+  if (params.crashCheckpoint !== undefined && typeof params.crashCheckpoint !== 'boolean')
+    return invalid('crashCheckpoint must be a boolean');
   if (params.workers !== undefined && typeof params.workers !== 'boolean')
     return invalid('workers must be a boolean');
   if (params.resume !== undefined && typeof params.resume !== 'boolean')
@@ -223,6 +229,7 @@ async function sessionBoardOp(
   if (params.workers) {
     if (
       params.lead ||
+      params.crashCheckpoint ||
       params.jobs ||
       params.compact ||
       state !== undefined ||
@@ -232,9 +239,14 @@ async function sessionBoardOp(
       prs ||
       mbx
     )
-      return invalid('Use workers alone or with its recheck cursor');
-    if (cursor !== undefined && !/^workers\.[A-Za-z0-9_-]{43}$/.test(cursor))
-      return invalid('Pass recheckCursor from the retained worker list or omit cursor');
+      return invalid('Use workers alone or with its recheck, retry review or release page cursor');
+    if (
+      cursor !== undefined &&
+      !/^(?:workers|ack-retries|releases\.[1-9]\d{0,14})\.[A-Za-z0-9_-]{43}$/.test(cursor)
+    )
+      return invalid(
+        'Pass a worker recheck cursor or a cursor from reviewRetries or finishedOmitted',
+      );
     const [{ readResumeWorkers }, { OrcaExecutionBackend }] = await Promise.all([
       import('@cleocode/core/sessions/resume-workers.js'),
       import('@cleocode/adapters/orca-execution'),
@@ -245,7 +257,37 @@ async function sessionBoardOp(
       cursor,
     );
   }
+  if (params.crashCheckpoint && !params.lead) return invalid('crashCheckpoint requires lead');
   if (params.lead) {
+    if (params.crashCheckpoint) {
+      if (
+        params.jobs ||
+        state !== undefined ||
+        (cursor !== undefined && !['previous', 'tasks', 'workers'].includes(cursor)) ||
+        gitCursor !== undefined ||
+        limit !== undefined ||
+        gitPage !== undefined ||
+        prs !== undefined ||
+        mbx !== undefined ||
+        params.compact !== undefined
+      )
+        return invalid(
+          'Use crashCheckpoint with lead alone, or with cursor=previous, tasks or workers',
+        );
+      if (cursor === 'tasks' || cursor === 'workers') {
+        const { readLeadCheckpointItems } = await import(
+          '@cleocode/core/sessions/lead-checkpoint.js'
+        );
+        return {
+          success: true as const,
+          data: await readLeadCheckpointItems(getProjectRoot(), cursor),
+        };
+      }
+      return {
+        success: true as const,
+        data: await readLeadCheckpointRecovery(getProjectRoot(), cursor === 'previous'),
+      };
+    }
     if (
       params.jobs ||
       state !== undefined ||
@@ -256,6 +298,22 @@ async function sessionBoardOp(
       return invalid(
         'Use lead with only an optional recheck cursor, compact, prs and mbx settings',
       );
+    if (cursor?.startsWith('heads.')) {
+      if (prs === false) return invalid('A PR head cursor requires a live PR read');
+      const page = await readLeadHeadPage(getProjectRoot(), cursor);
+      return page
+        ? { success: true as const, data: page }
+        : {
+            success: false as const,
+            error: {
+              // @sync-invariant none:local-only A read cannot validate a changed listing.
+              code: 'E_CURSOR_STALE',
+              exitCode: 6,
+              message: 'PR heads changed or could not be verified. Discard the retained listing.',
+              fix: 'Run cleo session board --lead --prs or cleo_session_board with lead=true, prs=true and no cursor.',
+            },
+          };
+    }
     if (cursor?.startsWith('holds.')) {
       const { readSessionHoldPage } = await import('@cleocode/core/sessions/handoff.js');
       const page = await readSessionHoldPage(getProjectRoot(), cursor);
@@ -319,11 +377,14 @@ async function sessionBoardOp(
       data: {
         leadTransfer: board.leadTransfer,
         unchanged: true,
+        ...(board.cloud && { cloud: board.cloud }),
         authority: board.authority,
         projectId: board.projectId,
         incumbent: board.incumbent,
         prCheck: board.prCheck,
+        ...(board.headsRead && { headsRead: board.headsRead, omittedFields: board.omittedFields }),
         actionPrStatus: board.actionPrStatus,
+        ...('checkpointAge' in board && { checkpointAge: board.checkpointAge }),
       },
     };
   }
@@ -537,7 +598,39 @@ async function sessionJobReleaseOp(
   return releaseBackgroundJob(getProjectRoot(), params.id, params.holdId);
 }
 
+async function sessionDirectiveListOp(
+  params: SessionContracts['directive.list'][0],
+): Promise<SessionContracts['directive.list'][1]> {
+  const { listLeadDirectives } = await import('@cleocode/core/store/lead-directives.js');
+  return { directives: await listLeadDirectives(getProjectRoot(), params.taskId) };
+}
+
+async function sessionDirectiveAddOp(
+  params: SessionContracts['directive.add'][0],
+): Promise<SessionContracts['directive.add'][1]> {
+  const { addLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return addLeadDirective(getProjectRoot(), params);
+}
+
+async function sessionDirectiveReplaceOp(
+  params: SessionContracts['directive.replace'][0],
+): Promise<SessionContracts['directive.replace'][1]> {
+  const { replaceLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return replaceLeadDirective(getProjectRoot(), params);
+}
+
+async function sessionDirectiveRetireOp(
+  params: SessionContracts['directive.retire'][0],
+): Promise<SessionContracts['directive.retire'][1]> {
+  const { retireLeadDirective } = await import('@cleocode/core/store/lead-directives.js');
+  return retireLeadDirective(getProjectRoot(), params);
+}
+
 const coreOps = {
+  'directive.list': sessionDirectiveListOp,
+  'directive.add': sessionDirectiveAddOp,
+  'directive.replace': sessionDirectiveReplaceOp,
+  'directive.retire': sessionDirectiveRetireOp,
   'job.list': sessionJobListOp,
   'job.hold': sessionJobHoldOp,
   'job.release': sessionJobReleaseOp,
@@ -573,6 +666,14 @@ type SessionOps = OpsFromCore<typeof coreOps>;
 // ---------------------------------------------------------------------------
 
 const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
+  'directive.list': async (params) =>
+    lafsSuccess(await coreOps['directive.list'](params), 'directive.list'),
+  'directive.add': async (params) =>
+    lafsSuccess(await coreOps['directive.add'](params), 'directive.add'),
+  'directive.replace': async (params) =>
+    lafsSuccess(await coreOps['directive.replace'](params), 'directive.replace'),
+  'directive.retire': async (params) =>
+    lafsSuccess(await coreOps['directive.retire'](params), 'directive.retire'),
   'job.list': async (params) => lafsSuccess(await coreOps['job.list'](params), 'job.list'),
   'job.hold': async (params) => lafsSuccess(await coreOps['job.hold'](params), 'job.hold'),
   'job.release': async (params) => lafsSuccess(await coreOps['job.release'](params), 'job.release'),
@@ -670,6 +771,9 @@ const _sessionTypedHandler = defineTypedHandler<SessionOps>('session', {
         String(result.error?.code ?? 'E_INTERNAL'),
         result.error?.message ?? 'Unknown error',
         'start',
+        // T15649: the conflict's fix names the resume or replace commands.
+        result.error?.fix,
+        result.error?.details as Record<string, unknown> | undefined,
       );
     }
     if (!result.data) {
@@ -872,12 +976,16 @@ const QUERY_OPS = new Set<string>([
   'briefing.show',
   'board',
   'job.list',
+  'directive.list',
   'lint',
 ]);
 
 const MUTATE_OPS = new Set<string>([
   'job.hold',
   'job.release',
+  'directive.add',
+  'directive.replace',
+  'directive.retire',
   'start',
   'end',
   'resume',

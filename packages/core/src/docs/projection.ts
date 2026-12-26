@@ -36,6 +36,7 @@ import { getDb } from '../store/sqlite.js';
  * @param actor - Foreground caller provenance.
  * @param idempotencyKey - Immutable operation key; explicit resume reuses the prepared job identity.
  * @param budgetMs - Shared foreground budget, defaulting to two seconds.
+ * @param startedAt - Dispatch time in milliseconds, including any lazy module loading.
  * @returns Captured scope or explicit missing coverage; no guessed project identity.
  * @throws RangeError when the caller supplies an invalid foreground budget.
  * @remarks The metadata read is read-only. Its elapsed time is charged to the same
@@ -51,10 +52,11 @@ export async function captureDocumentProjection(
   actor: string,
   idempotencyKey: string,
   budgetMs = 2000,
+  startedAt = Date.now(),
 ): Promise<DocsProjectionCapture> {
   if (!Number.isSafeInteger(budgetMs) || budgetMs < 0)
     throw new RangeError('Document projection budget must be a nonnegative safe integer');
-  const deadlineAt = Date.now() + budgetMs;
+  const deadlineAt = Math.min(startedAt, Date.now()) + budgetMs;
   try {
     const info = await worktreeScope.run(
       { worktreeRoot: projectRoot, projectHash: generateProjectHash(projectRoot) },

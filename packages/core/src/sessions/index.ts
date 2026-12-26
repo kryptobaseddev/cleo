@@ -34,11 +34,12 @@ import {
   getSession,
   requireOwnedSessionForEnd,
   resolveBoundSession,
+  resolveHarnessParent,
   sessionLastSeenMs,
   sessionsHeldByBindings,
   unbindSessionTerminals,
 } from '../store/session-store.js';
-import { resolveAuditActor, runWithWriteActorOp } from '../store/sync/write-actor.js';
+import { resolveAuditActor } from '../store/sync/write-actor.js';
 import { sessionsHoldingLiveClaims } from '../task-work/claims.js';
 import type { AgentSessionHandle } from './agent-session-adapter.js';
 import { closeAgentSession, openAgentSession } from './agent-session-adapter.js';
@@ -198,10 +199,14 @@ export async function startSession(
   // Fork-tree PARENT session edge (T11639 · T11629): the supervisor stamps
   // CLEO_PARENT_SESSION_ID on every worker it spawns (PR #996). Capture it at
   // start so the session row records the orchestrator→worker spawn edge.
-  const parentSessionId = resolveParentSessionIdFromEnv();
+  // Without one, a session inside another's harness records that owner (T15649).
+  const id = generateSessionId();
+  const parentSessionId =
+    resolveParentSessionIdFromEnv() ??
+    (await resolveHarnessParent(id, projectRoot)).parentSessionId;
 
   const session: Session = {
-    id: generateSessionId(),
+    id,
     name: params.name ?? `session-${Date.now()}`,
     status: 'active',
     scope,
@@ -213,7 +218,7 @@ export async function startSession(
     notes: [],
     tasksCompleted: [],
     tasksCreated: [],
-    parentSessionId: parentSessionId ?? null,
+    parentSessionId,
   };
 
   // If grade mode enabled, mark session and set env vars for audit middleware
@@ -586,22 +591,17 @@ export async function resumeSession(
     });
   }
 
-  if (session.status === 'active') {
-    // T12500: resuming an active session is how a new terminal adopts it.
-    await bindCallingTerminal(session.id, projectRoot);
-    return session; // Already active
-  }
+  if (session.status === 'active' || session.status === 'orphaned' || session.status === 'ended') {
+    const { resumeAsHolder } = await import('./role-guard.js');
+    await resumeAsHolder(projectRoot, accessor, session.id, async () => {
+      if (session.status === 'active') return;
+      session.status = 'active';
+      session.endedAt = undefined;
+      if (!session.notes) session.notes = [];
+      session.notes.push(`Resumed at ${new Date().toISOString()}`);
 
-  if (session.status === 'orphaned' || session.status === 'ended') {
-    session.status = 'active';
-    session.endedAt = undefined;
-    if (!session.notes) session.notes = [];
-    session.notes.push(`Resumed at ${new Date().toISOString()}`);
-
-    // The resume is the explicit leave of a terminal status (T12940): its
-    // transaction names the command, so receivers accept it.
-    await runWithWriteActorOp('session.resume', () => accessor.upsertSingleSession(session));
-    await bindCallingTerminal(session.id, projectRoot);
+      await accessor.upsertSingleSession(session);
+    });
   }
 
   return session;
@@ -671,6 +671,17 @@ export interface GcSessionsOptions {
   isAlive?: (pid: number) => boolean;
 }
 
+/** Sessions an open worker record names with a running process. */
+export function sessionsWithRunningWorker(
+  records: readonly WorkerRecord[],
+  isAlive: (pid: number) => boolean,
+): Set<string> {
+  const live = new Set<string>();
+  for (const { sessionId, stoppedAt, pid } of records)
+    if (sessionId && stoppedAt === null && pid !== null && isAlive(pid)) live.add(sessionId);
+  return live;
+}
+
 /**
  * Sessions a live agent still runs (T14690): an open worker record naming the
  * session with a live pid, or an unexpired agent-session lease. Read-only.
@@ -680,17 +691,7 @@ async function sessionsWithLiveAgent(
   now: number,
   isAlive: (pid: number) => boolean,
 ): Promise<Set<string>> {
-  const live = new Set<string>();
-  for (const worker of records) {
-    if (
-      worker.sessionId &&
-      worker.stoppedAt === null &&
-      worker.pid !== null &&
-      isAlive(worker.pid)
-    ) {
-      live.add(worker.sessionId);
-    }
-  }
+  const live = sessionsWithRunningWorker(records, isAlive);
   const { AGENT_LEASE_MAX_LIFETIME_MS, readAgentLeasesForCleanup } = await import(
     '../resources/agent-lease.js'
   );

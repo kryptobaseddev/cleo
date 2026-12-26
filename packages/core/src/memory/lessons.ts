@@ -97,6 +97,8 @@ function preview(row: Record<string, SQLOutputValue>) {
  * Read a bounded project preview by explicit context, link or whole task id.
  *
  * @remarks Match private incident text in SQLite without returning it to the board.
+ * A whole task ID must occur in one column because the fields are joined with a space.
+ * Check the live columns first. FTS5 can miss IDs next to non-ASCII letters or after a missed update.
  *
  * @param db - The open project connection.
  * @param taskId - The live focus, continuation or first task on the board.
@@ -118,12 +120,12 @@ export function readTaskMemoryPreview(
   for (const type of ['decision', 'lesson'] as const) {
     const source =
       type === 'decision'
-        ? `SELECT id, decision AS title, decision || ' ' || rationale AS body,
+        ? `SELECT id, decision AS title, rationale AS detail,
            context_task_id AS task, context_epic_id AS epic, created_at,
            confirmation_state = 'proposed' AS proposed,
            superseded_by IS NOT NULL OR confirmation_state = 'superseded' AS superseded
          FROM main.brain_decisions WHERE (invalid_at IS NULL OR superseded_by IS NOT NULL)`
-        : `SELECT id, title, title || ' ' || COALESCE(narrative, '') AS body,
+        : `SELECT id, title, COALESCE(narrative, '') AS detail,
            NULL AS task, NULL AS epic, created_at, 0 AS proposed, superseded_by IS NOT NULL AS superseded
          FROM main.brain_observations WHERE type = 'lesson' AND (invalid_at IS NULL OR superseded_by IS NOT NULL)`;
     const rows = db
@@ -135,9 +137,11 @@ export function readTaskMemoryPreview(
         SELECT id, title, proposed, superseded, created_at,
           CASE
             WHEN task = :task OR epic = :task OR id IN (SELECT memory_id FROM links WHERE task_id = :task)
-              OR (' ' || body || ' ') GLOB :taskMention THEN 1
+              OR (:taskMention IS NOT NULL AND (INSTR(title, :task) OR INSTR(detail, :task))
+                  AND (' ' || title || ' ' || detail || ' ') GLOB :taskMention) THEN 1
             WHEN epic = :epic OR task = :epic OR id IN (SELECT memory_id FROM links WHERE task_id = :epic)
-              OR (' ' || body || ' ') GLOB :epicMention THEN 2
+              OR (:epicMention IS NOT NULL AND (INSTR(title, :epic) OR INSTR(detail, :epic))
+                  AND (' ' || title || ' ' || detail || ' ') GLOB :epicMention) THEN 2
           END AS relevance
         FROM candidates
       )
@@ -246,10 +250,9 @@ function lessonRetiredError(id: string, successor?: unknown): CleoError {
 }
 
 /**
- * Retire a current lesson, keeping its row as history (T15658). A project
- * lesson with a successor points at it and hands over its citations; the main
- * brain's table has no successor column, so there the link is the successor's
- * `provenance_chain`.
+ * Retire a current lesson, keeping its row as history (T15658). In either
+ * store a replacement points the old row at its immediate successor and
+ * transfers citations. Derivation alone never establishes a replacement.
  *
  * @param projectRoot - Project whose brain holds a project lesson.
  * @param id - Lesson id.
@@ -267,11 +270,15 @@ export async function retireLesson(
   const store = await import('../store/memory-accessor.js');
   const at = new Date().toISOString().replace('T', ' ').slice(0, 19);
   let retired: number;
-  if (scope === 'global') {
+  if (successorId) {
+    const replace = (db: DatabaseSync) =>
+      store.supersedeObservationsNative(db, [{ id, survivorId: successorId }], at).length;
+    retired =
+      scope === 'global'
+        ? await store.inGlobalCaptureFrame(replace)
+        : replace(await projectBrain(projectRoot));
+  } else if (scope === 'global') {
     retired = (await store.setGlobalInvalidAtWhere('observations', [id], at, null)).length;
-  } else if (successorId) {
-    const db = await projectBrain(projectRoot);
-    retired = store.supersedeObservationsNative(db, [{ id, survivorId: successorId }], at).length;
   } else {
     const accessor = await store.getBrainAccessor(projectRoot);
     retired = (await accessor.setInvalidAtWhere('observations', [id], at, null)).length;

@@ -19,6 +19,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, '..');
@@ -101,16 +102,86 @@ function findWrappers(text, spans) {
  */
 const DECL_RE = /^(?:export\s+)?(?:const|let|var|async\s+function|function|class)\s+([A-Za-z_$][\w$]*)/gm;
 
-function declSpans(text) {
+function declarationIndex(text, file) {
   const found = [];
   let m;
   DECL_RE.lastIndex = 0;
   while ((m = DECL_RE.exec(text)) !== null) found.push({ name: m[1], start: m.index });
-  return found.map((d, i) => ({
+  const spans = found.map((d, i) => ({
     name: d.name,
     start: d.start,
     end: i + 1 < found.length ? found[i + 1].start : text.length,
   }));
+  const byName = new Map(spans.map((span) => [span.name, span]));
+  indexFactoryCalls(text, byName);
+  return { byName, wrappers: findWrappers(text, spans), imports: importsOf(text, file) };
+}
+
+/**
+ * A factory passes options.gateway and options.operation to a fixed domain.
+ * Parse just these files so only real references and top-level literal options count.
+ */
+function indexFactoryCalls(text, declarations) {
+  if (!/dispatch(?:FromCli|Raw)\(\s*\w+\.gateway\b/.test(text)) return;
+  const source = ts.createSourceFile('commands.ts', text, ts.ScriptTarget.Latest);
+  const factories = new Map();
+  for (const stmt of source.statements) {
+    if (!ts.isFunctionDeclaration(stmt) || !stmt.name || !stmt.body) continue;
+    const parameter = stmt.parameters[0]?.name.getText(source);
+    function visit(node) {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        /^dispatch(?:FromCli|Raw)$/.test(node.expression.text)
+      ) {
+        const [gateway, domain, operation] = node.arguments;
+        if (
+          gateway?.getText(source) === parameter + '.gateway' &&
+          domain &&
+          ts.isStringLiteral(domain) &&
+          operation?.getText(source) === parameter + '.operation'
+        ) {
+          factories.set(stmt.name.text, domain.text);
+        }
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(stmt.body);
+  }
+  if (!factories.size) return;
+  for (const stmt of source.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      const span = declarations.get(decl.name.getText(source));
+      if (!span || !decl.initializer) continue;
+      const refs = new Set();
+      function visit(node) {
+        if (ts.isPropertyAssignment(node)) return visit(node.initializer);
+        if (ts.isPropertyAccessExpression(node)) return visit(node.expression);
+        if (ts.isIdentifier(node)) refs.add(node.text);
+        ts.forEachChild(node, visit);
+      }
+      visit(decl.initializer);
+      span.refs = refs;
+      const call = decl.initializer;
+      if (!ts.isCallExpression(call)) continue;
+      const domain = factories.get(call.expression.getText(source));
+      const opts = call.arguments[0];
+      if (!domain || !opts || !ts.isObjectLiteralExpression(opts)) continue;
+      const values = new Map();
+      for (const prop of opts.properties) {
+        // A later spread or computed name can override either literal.
+        if (ts.isSpreadAssignment(prop) || ts.isComputedPropertyName(prop.name)) values.clear();
+        else if (ts.isPropertyAssignment(prop) && ts.isStringLiteral(prop.initializer))
+          values.set(prop.name.text, prop.initializer.text);
+        else values.delete(prop.name.text);
+      }
+      const gateway = values.get('gateway');
+      const operation = values.get('operation');
+      if ((gateway === 'query' || gateway === 'mutate') && operation)
+        span.factoryKey = domain + '.' + operation;
+    }
+  }
 }
 
 /**
@@ -119,32 +190,37 @@ function declSpans(text) {
  * gets the dispatches of the code it actually wires in, not of whatever sits next
  * to it in the file (T14857 review: docs.* were credited to llm-output).
  */
-function dispatchesFor(text, spans, rootName, file) {
+function dispatchesFor(text, index, rootName, file) {
   const keys = new Set();
   const seen = new Set();
-  const queue = [{ file, text, spans, name: rootName }];
+  const queue = [{ file, text, index, name: rootName }];
+  function follow(target, name) {
+    // Shared library calls do not make every importing command a dispatcher.
+    const entry = isCommandFile(target) ? loadFile(target) : null;
+    if (entry) queue.push({ file: target, ...entry, name });
+  }
   while (queue.length > 0) {
     const cur = queue.pop();
     const id = cur.file + '#' + cur.name;
     if (seen.has(id)) continue;
     seen.add(id);
-    const wrappers = findWrappers(cur.text, cur.spans);
-    const byName = new Map(cur.spans.map((sp) => [sp.name, sp]));
+    const { byName, wrappers, imports } = cur.index;
     const span = byName.get(cur.name);
     if (!span) continue;
+    if (span.factoryKey) keys.add(span.factoryKey);
     const body = cur.text.slice(span.start, span.end);
     for (const k of extractDispatches(body, wrappers)) keys.add(k);
-    const imports = importsOf(cur.text, cur.file);
-    for (const ident of body.match(/[A-Za-z_$][\w$]*/g) ?? []) {
+    // Lazy handlers have no file-wide binding. Follow only loaders in this declaration.
+    const lazy = /=>\s*\(\s*await\s+import\(\s*['"](\.[^'"]+)['"]\s*\)\s*\)\s*\.\s*([\w$]+)/g;
+    for (const [, specifier, name] of body.matchAll(lazy)) {
+      follow(resolve(dirname(cur.file), specifier.replace(/\.js$/, '.ts')), name);
+    }
+    for (const ident of span.refs ?? body.match(/[A-Za-z_$][\w$]*/g) ?? []) {
       if (byName.has(ident)) {
         queue.push({ ...cur, name: ident });
       } else if (imports.has(ident)) {
-        // A subcommand imported from a sibling command file (docs.ts -> docs/rot.ts).
         const imp = imports.get(ident);
-        // Only command-tree files: a shared lib helper that happens to call an operation is not
-        // a link from every command that imports it.
-        const target = isCommandFile(imp.file) ? loadFile(imp.file) : null;
-        if (target) queue.push({ file: imp.file, ...target, name: imp.name });
+        follow(imp.file, imp.name);
       }
     }
   }
@@ -153,14 +229,15 @@ function dispatchesFor(text, spans, rootName, file) {
 
 const fileCache = new Map();
 function isCommandFile(path) {
-  return path.includes('/src/cli/commands/') && !path.includes('/__tests__/');
+  const normalized = path.replaceAll('\\', '/');
+  return normalized.includes('/src/cli/commands/') && !normalized.includes('/__tests__/');
 }
 function loadFile(path) {
   if (fileCache.has(path)) return fileCache.get(path);
   let entry = null;
   try {
     const text = readFileSync(path, 'utf8');
-    entry = { text, spans: declSpans(text) };
+    entry = { text, index: declarationIndex(text, path) };
   } catch {
     entry = null;
   }
@@ -183,9 +260,10 @@ function importsOf(text, file) {
   return out;
 }
 
-function extractFromFile(file) {
+/** Read command metadata and the dispatches reachable from each export. */
+export function extractFromFile(file) {
   const text = readFileSync(file, 'utf8');
-  const spans = declSpans(text);
+  const index = declarationIndex(text, file);
   const results = [];
   let match;
   COMMAND_BLOCK_RE.lastIndex = 0;
@@ -199,7 +277,7 @@ function extractFromFile(file) {
       exportName,
       name: nameMatch[1],
       description: descMatch ? descMatch[2] : '',
-      dispatches: dispatchesFor(text, spans, exportName, file),
+      dispatches: dispatchesFor(text, index, exportName, file),
     });
   }
   return results;
@@ -439,4 +517,4 @@ function formatSource(source) {
 }
 
 
-main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

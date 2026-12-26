@@ -3435,7 +3435,7 @@ async function syncOneStream(
   if (mode === 'checkpoint' && apply?.deferred) {
     refused.push(`${apply.deferred} staged transactions still await apply`);
   }
-  return syncStreamResult(scope, {
+  const result = syncStreamResult(scope, {
     streamId,
     status: legs.disabled
       ? 'disabled'
@@ -3463,6 +3463,16 @@ async function syncOneStream(
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
   });
+  if (scope === 'project' && mode === 'sync') {
+    const replica = pull.rebind?.replicaId ?? session.t.replicaId;
+    // A local receipt failure cannot invalidate a committed transfer.
+    await import('./project-sync-receipt.js')
+      .then(({ recordProjectSync }) =>
+        recordProjectSync(result, shared.conn.apiUrl, session.t.dbPath, replica),
+      )
+      .catch(() => undefined);
+  }
+  return result;
 }
 
 async function cloudSyncImpl(

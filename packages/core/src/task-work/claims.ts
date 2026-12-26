@@ -13,22 +13,29 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import type { TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
-import { and, eq, gt, inArray, or } from 'drizzle-orm';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { Session, TaskAuditLogRow, TaskClaim, TaskClaimMode } from '@cleocode/contracts';
+import { boundedExecOptions, readPortableProjectId } from '@cleocode/paths';
+import { and, eq, gt, inArray, isNull, lte, or } from 'drizzle-orm';
+import type { LeadCrashCheckpoint } from '../sessions/lead-checkpoint.js';
+import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import {
   bindCallerWorktreeIfFree,
   ensureAgentSession,
   getSession,
   resolveBoundSession,
+  SESSION_ACTIVITY_THROTTLE_MS,
   sessionHoldsStaleClaim,
   setSessionSpawnedBy,
   touchSessionActivity,
   updateSession,
 } from '../store/session-store.js';
-import { getDb } from '../store/sqlite.js';
+import { getDb, getNativeTasksDb } from '../store/sqlite.js';
 import {
   claimClockNow,
   DISPATCH_TAKEOVER_WINDOW_MS,
@@ -39,6 +46,7 @@ import {
   taskClaimLeaseMs,
 } from '../store/task-claim.js';
 import * as schema from '../store/tasks-schema.js';
+import { runHeartbeatWrite } from '../store/with-retry.js';
 
 /** The identity a claim is recorded under. */
 export interface Claimant {
@@ -54,6 +62,26 @@ export interface ClaimOverrideFlags {
   takeOver?: boolean;
   /** Take over even a LIVE lease (`--force-claim`). Audited. */
   forceClaim?: boolean;
+}
+
+/**
+ * Resolve the same worker identity for read-only inspection and claim writes.
+ *
+ * @param session - Caller's bound session, if any.
+ * @param agentId - Explicit agent override.
+ * @returns The worker identity or null for an unnamed caller.
+ */
+export function resolveClaimAgent(
+  session: Session | undefined,
+  agentId?: string | null,
+): string | null {
+  return (
+    agentId ||
+    session?.agentIdentifier ||
+    session?.agentHandle ||
+    process.env['CLEO_AGENT_ID'] ||
+    null
+  );
 }
 
 /**
@@ -77,16 +105,15 @@ export async function resolveClaimant(cwd?: string, agentId?: string | null): Pr
   await ensureAgentSession(cwd);
   const bound = await resolveBoundSession(cwd);
   const session = bound?.session;
+  if (session) {
+    const { assertSessionHolder } = await import('../sessions/role-guard.js');
+    await assertSessionHolder(cwd, session.id);
+  }
   // T14869: a claim from a linked worktree binds it to the claimant's session.
   if (session && !bound?.adopted) await bindCallerWorktreeIfFree(session.id, cwd);
   return {
     sessionId: session?.id ?? null,
-    agentId:
-      agentId ||
-      session?.agentIdentifier ||
-      session?.agentHandle ||
-      process.env['CLEO_AGENT_ID'] ||
-      null,
+    agentId: resolveClaimAgent(session, agentId),
   };
 }
 
@@ -184,14 +211,18 @@ export interface SessionHeartbeatResult {
 /**
  * The ONE activity heartbeat a bound session's successful mutation triggers
  * (T12540 · T12502): refresh the session's `lastActivity` (throttled to once
- * per `SESSION_ACTIVITY_THROTTLE_MS`) and extend its claim leases. Both halves
- * are best-effort, cheap in the common case (an indexed read, no write lock),
- * and skip rather than wait on a contended lock; a failure of one never stops
- * the other.
+ * per `SESSION_ACTIVITY_THROTTLE_MS`), extend its claim leases, and refresh a
+ * lead's crash checkpoint: at once when a claim, PR, worker or job changed, else
+ * when its own minute throttle expires. An active lead's first mutation seeds an
+ * empty-intent checkpoint, or takes the seat of a holder that ended or died.
+ * Activity and claims are best-effort, cheap in the common case (an indexed
+ * read, no write lock), and skip rather than wait on a contended lock; a failure
+ * of one never stops the other. Checkpoint code loads only for that lead session.
  *
  * @param projectRoot - Project root.
  * @param sessionId - The session that just did work.
  * @param nowMs - Clock override for tests.
+ * @param source - Only a mutation that landed an activity beat may update worker rows.
  * @returns What the beat did.
  * @example
  * ```ts
@@ -203,12 +234,47 @@ export async function heartbeatProjectSession(
   projectRoot: string,
   sessionId: string,
   nowMs: number = Date.now(),
+  source: 'mutation' | 'read' = 'mutation',
 ): Promise<SessionHeartbeatResult> {
   const activityTouched = await touchSessionActivity(sessionId, projectRoot, nowMs).catch(
     () => false,
   );
+  if (activityTouched && source === 'mutation') {
+    try {
+      const db = await getDb(projectRoot);
+      const due = and(
+        eq(tasksAgentInstances.sessionId, sessionId),
+        eq(tasksAgentInstances.agentType, 'executor'),
+        isNull(tasksAgentInstances.stoppedAt),
+        lte(
+          tasksAgentInstances.lastHeartbeat,
+          new Date(nowMs - SESSION_ACTIVITY_THROTTLE_MS).toISOString(),
+        ),
+      );
+      // Probe the session index first. Even a zero-row UPDATE takes the writer lock.
+      if (
+        db
+          .select({ id: tasksAgentInstances.id })
+          .from(tasksAgentInstances)
+          .where(due)
+          .limit(1)
+          .get()
+      ) {
+        runHeartbeatWrite(db, getNativeTasksDb(projectRoot), () =>
+          db
+            .update(tasksAgentInstances)
+            .set({ lastHeartbeat: new Date(nowMs).toISOString() })
+            .where(due)
+            .run(),
+        );
+      }
+    } catch {
+      // An unavailable worker registry must not prevent claim renewal.
+    }
+  }
+  const accessor = await getTaskAccessor(projectRoot);
   const leasesRenewed = await renewClaimsForSession(
-    await getTaskAccessor(projectRoot),
+    accessor,
     sessionId,
     new Date(nowMs).toISOString(),
   );
@@ -244,7 +310,74 @@ export async function heartbeatProjectSession(
   } catch {
     // Best-effort: without a recorded process the worker ends with its session.
   }
+  try {
+    const checkpoint = await accessor.getMetaValue<LeadCrashCheckpoint>('lead_checkpoint');
+    // The role only decides whether to ask: check the live AgentMBX seat lightly
+    // first so non-lead sessions never load lead-checkpoint or resume-lead (T15739).
+    const holdsActiveSeat = checkpoint?.sessionId === sessionId && checkpoint.phase !== 'ended';
+    if (
+      holdsActiveSeat ||
+      (process.env['CLEO_AGENT_ROLE'] === 'lead' && holdsLiveLeadSeat(projectRoot))
+    ) {
+      const { refreshLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+      await refreshLeadCrashCheckpoint(projectRoot, sessionId, { nowMs });
+    }
+  } catch {
+    // The next mutation retries; transactional intent remains durable.
+  }
   return { activityTouched, leasesRenewed };
+}
+
+/**
+ * Lightweight pre-check before importing `lead-checkpoint.js` when
+ * `CLEO_AGENT_ROLE=lead` is set without an active checkpoint seat (T15739).
+ *
+ * Mirrors `observeLeadSeat` in `resume-lead.ts` without pulling `zod`,
+ * `resume-lead`, or `lead-checkpoint` into plain mutations from non-lead
+ * terminals or epic leads.
+ */
+function holdsLiveLeadSeat(projectRoot: string): boolean {
+  if (process.env['CLEO_AGENTMBX_DISABLE'] === '1') return false;
+  const own = TERMINAL_KEY_SOURCES.flatMap(({ kind, envVar }) =>
+    kind === 'provider' && process.env[envVar] ? [process.env[envVar]] : [],
+  );
+  if (own.length === 0) return false;
+  const project = readPortableProjectId(projectRoot);
+  if (project.status !== 'valid') return false;
+  const override = process.env['CLEO_AGENTMBX_BIN']?.trim();
+  const launcher = join(homedir(), '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
+  const bin =
+    override && override.length > 0 ? override : existsSync(launcher) ? launcher : 'agentmbx';
+  try {
+    const stdout = execFileSync(bin, ['lead', 'state', '--project', projectRoot, '--json'], {
+      ...boundedExecOptions({ timeout: 1500 }),
+      encoding: 'utf8',
+    });
+    const parsed = JSON.parse(stdout) as {
+      key?: unknown;
+      state?: unknown;
+      head?: { agent?: unknown } | null;
+      liveness?: {
+        authoritative?: unknown;
+        scope?: unknown;
+        session?: { session_id?: unknown } | null;
+      } | null;
+    };
+    if (
+      parsed.state !== 'live' ||
+      parsed.key !== project.projectId ||
+      parsed.liveness?.authoritative !== true ||
+      parsed.liveness?.scope !== 'native'
+    ) {
+      return false;
+    }
+    const agent = process.env['CLEO_AGENT_ID'];
+    if (agent && agent !== parsed.head?.agent) return false;
+    const seatSessionId = parsed.liveness?.session?.session_id;
+    return typeof seatSessionId === 'string' && own.every((id) => id === seatSessionId);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -253,7 +386,7 @@ export async function heartbeatProjectSession(
  * waiting on CI or a review round makes no mutation for longer than a lease,
  * so its claim lapsed while its dispatch was live.
  *
- * Runs the full {@link heartbeatProjectSession} only when a lease the session
+ * Runs {@link heartbeatProjectSession} without updating workers only when a lease the session
  * holds has less than half its length left (or has already lapsed; the probe
  * is `sessionHoldsStaleClaim`), so an
  * agent whose mutations keep its leases fresh pays one indexed read and no
@@ -279,7 +412,7 @@ export async function renewStaleSessionClaims(
   if (!(await sessionHoldsStaleClaim(sessionId, projectRoot, nowMs))) return 0;
   const { storeWriteBlock } = await import('../store/store-write-guard.js');
   if (await storeWriteBlock(projectRoot, { domain: 'tasks', operation: 'claim' })) return 0;
-  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs)).leasesRenewed;
+  return (await heartbeatProjectSession(projectRoot, sessionId, nowMs, 'read')).leasesRenewed;
 }
 
 /**

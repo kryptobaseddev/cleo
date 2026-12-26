@@ -651,7 +651,9 @@ function resolveMcpModules(cliDir) {
  * Mirrors `withDaemon` in `scripts/bench/installed-warm.mjs`.
  */
 async function withWarmDaemon(cliDir, cwd, env, expectedVersion, heapCapMb, extraNodeArgs, fn) {
-  const statePath = join(env.CLEO_HOME, 'run/warm.json');
+  const { getWarmSocketKey, getWarmSocketPath } = await import('@cleocode/paths');
+  const socketPath = getWarmSocketPath(env.CLEO_HOME, { xdgRuntimeDir: env.XDG_RUNTIME_DIR });
+  const statePath = join(env.CLEO_HOME, 'run', `warm-${getWarmSocketKey(socketPath)}.json`);
   const daemon = spawn(
     process.execPath,
     [

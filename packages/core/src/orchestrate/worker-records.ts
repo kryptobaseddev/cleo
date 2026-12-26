@@ -32,7 +32,7 @@
 
 import { createHash } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import type { AgentSuiteOwnership } from '@cleocode/contracts';
+import type { AgentSuiteOwnership, TaskClaim, TaskStatus } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   type OrcaAttempt,
@@ -44,7 +44,7 @@ import {
   orcaWorkerReportSchema,
   orcaWorkerSettlementSchema,
 } from '@cleocode/contracts/orca-execution.js';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { generateAgentId } from '../agents/registry.js';
 import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
@@ -98,8 +98,12 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   sessionId: string | null;
   /** ISO time the worker was spawned. */
   startedAt: string;
+  /** ISO time of the worker's last recorded heartbeat. */
+  lastHeartbeat?: string;
   /** ISO time of observed exit or atomic retirement of a resource-free Orca predecessor. */
   stoppedAt: string | null;
+  /** Recorded exit status when a local worker closed via `markWorkerExited` or sweep. */
+  exitStatus?: WorkerExitStatus;
   /** External execution custody; a nullable PID never settles this attempt. */
   execution?: OrcaAttempt;
   /** Canonical report settlement, independent of acceptance and resource release. */
@@ -109,7 +113,13 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
 /** Input for {@link recordWorker}: a {@link WorkerRecord} before it is stored. */
 export type NewWorkerRecord = Omit<
   WorkerRecord,
-  'recordId' | 'startedAt' | 'stoppedAt' | 'report' | keyof OrcaWorkerSettlement
+  | 'recordId'
+  | 'startedAt'
+  | 'lastHeartbeat'
+  | 'stoppedAt'
+  | 'report'
+  | 'exitStatus'
+  | keyof OrcaWorkerSettlement
 >;
 
 /** Metadata keys stored in `agent_instances.metadata_json` for a worker. */
@@ -122,7 +132,10 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   pgid: number | null;
   worktree: string;
   leadMailbox?: string | null;
+  exitStatus?: WorkerExitStatus;
   execution?: OrcaAttempt;
+  /** Grant this exact dispatch may release. Absent on legacy records and leads. */
+  dispatchClaimEpoch?: number;
   report?: OrcaWorkerReport;
 }
 
@@ -204,7 +217,9 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     leadMailbox: meta.leadMailbox ?? null,
     sessionId: row.sessionId,
     startedAt: row.startedAt,
+    lastHeartbeat: row.lastHeartbeat,
     stoppedAt: row.stoppedAt,
+    ...(meta.exitStatus !== undefined ? { exitStatus: meta.exitStatus } : {}),
     ...(meta.execution ? { execution: meta.execution } : {}),
     ...(meta.report ? { report: meta.report } : {}),
     ...orcaWorkerSettlementSchema.parse(meta),
@@ -330,14 +345,17 @@ export async function recordWorker(
     parentAgentId: null,
   };
   const db = await getDb(cwd);
-  try {
-    reserveWorkerRow(db, worker, row, predecessor, now);
-  } catch (err) {
-    if (predecessor && isSqliteWriteConflict(err)) {
-      // @sync-invariant none:local-only another process wrote after this reservation read; its retry owns the predecessor
+  for (const behavior of ['deferred', 'immediate'] as const) {
+    try {
+      reserveWorkerRow(db, worker, row, metadata, predecessor, now, behavior);
+      break;
+    } catch (err) {
+      if (!predecessor || !isSqliteWriteConflict(err)) throw err;
+      // An unrelated WAL commit can invalidate both readers. Recheck custody once under the writer lock.
+      if (behavior === 'deferred') continue;
+      // @sync-invariant none:local-only contention cannot authorize a launch without a committed reservation
       throw new Error('Orca retry reservation lost; no new launch is authorized.', { cause: err });
     }
-    throw err;
   }
   return toWorkerRecord(row, metadata);
 }
@@ -376,89 +394,173 @@ function isSqliteWriteConflict(err: unknown): boolean {
 /**
  * Insert one worker row in a single transaction, retiring the exact predecessor
  * first when this is a retry.
- * @remarks Runs as a deferred transaction: a process that loses the write to
- * another after its read is refused by SQLite with `SQLITE_BUSY` or
- * `SQLITE_BUSY_SNAPSHOT`, which {@link recordWorker} reports as a lost
- * reservation.
+ * @remarks The immediate retry repeats every predecessor check before writing.
+ * The external launch follows a committed reservation and is never retried here.
  */
 function reserveWorkerRow(
   db: Awaited<ReturnType<typeof getDb>>,
   worker: NewWorkerRecord,
   row: AgentInstanceRow,
+  metadata: WorkerMetadata,
   predecessor: WorkerRecord | undefined,
   now: string,
+  behavior: 'deferred' | 'immediate',
 ): void {
-  db.transaction((tx) => {
-    const open = tx
-      .select()
-      .from(tasksAgentInstances)
-      .where(eq(tasksAgentInstances.taskId, worker.taskId))
-      .all()
-      .filter((existing) => {
-        const meta = parseWorkerMetadata(existing);
-        if (meta && isUnlaunchedRefusal(meta.execution)) {
-          // An unsent start left open by an interrupted legacy write owns nothing: close it here.
-          if (existing.stoppedAt === null)
-            tx.update(tasksAgentInstances)
-              .set({ stoppedAt: now, status: 'stopped' })
-              .where(
-                and(
-                  eq(tasksAgentInstances.id, existing.id),
-                  eq(tasksAgentInstances.metadataJson, existing.metadataJson ?? '{}'),
-                  isNull(tasksAgentInstances.stoppedAt),
-                ),
-              )
-              .run();
-          return false;
+  db.transaction(
+    (tx) => {
+      const open = tx
+        .select()
+        .from(tasksAgentInstances)
+        .where(eq(tasksAgentInstances.taskId, worker.taskId))
+        .all()
+        .filter((existing) => {
+          const meta = parseWorkerMetadata(existing);
+          if (meta && isUnlaunchedRefusal(meta.execution)) {
+            // An unsent start left open by an interrupted legacy write owns nothing: close it here.
+            if (existing.stoppedAt === null)
+              tx.update(tasksAgentInstances)
+                .set({ stoppedAt: now, status: 'stopped' })
+                .where(
+                  and(
+                    eq(tasksAgentInstances.id, existing.id),
+                    eq(tasksAgentInstances.metadataJson, existing.metadataJson ?? '{}'),
+                    isNull(tasksAgentInstances.stoppedAt),
+                  ),
+                )
+                .run();
+            return false;
+          }
+          return (
+            existing.stoppedAt === null ||
+            (meta !== null && isCurrentOrcaWorker(toWorkerRecord(existing, meta)))
+          );
+        });
+      if (predecessor) {
+        const previous = open.find((existing) => existing.id === predecessor.recordId);
+        if (
+          open.length !== 1 ||
+          !previous ||
+          JSON.stringify(parseWorkerMetadata(previous)?.execution) !==
+            JSON.stringify(predecessor.execution)
+        ) {
+          // @sync-invariant none:local-only a concurrent retry or observation invalidates this replacement reservation
+          throw new Error(
+            behavior === 'immediate'
+              ? 'Orca retry reservation lost; no new launch is authorized.'
+              : 'Orca predecessor changed; reload its exact worker record before retry.',
+          );
         }
-        return (
-          existing.stoppedAt === null ||
-          (meta !== null && isCurrentOrcaWorker(toWorkerRecord(existing, meta)))
-        );
-      });
-    if (predecessor) {
-      const previous = open.find((existing) => existing.id === predecessor.recordId);
-      if (
-        open.length !== 1 ||
-        !previous ||
-        JSON.stringify(parseWorkerMetadata(previous)?.execution) !==
-          JSON.stringify(predecessor.execution)
+        if (behavior === 'deferred') retryReservationProbe?.();
+        const retired = tx
+          .update(tasksAgentInstances)
+          .set({
+            status: 'stopped',
+            stoppedAt: previous.stoppedAt ?? now,
+            metadataJson: JSON.stringify({ ...parseWorkerMetadata(previous), retiredAt: now }),
+          })
+          .where(
+            and(
+              eq(tasksAgentInstances.id, predecessor.recordId),
+              eq(tasksAgentInstances.metadataJson, previous.metadataJson ?? '{}'),
+              previous.stoppedAt === null
+                ? isNull(tasksAgentInstances.stoppedAt)
+                : eq(tasksAgentInstances.stoppedAt, previous.stoppedAt),
+            ),
+          )
+          .run();
+        if (Number(retired.changes) !== 1) {
+          // @sync-invariant none:local-only only one successor may acquire this exact predecessor's custody
+          throw new Error('Orca retry reservation lost; no new launch is authorized.');
+        }
+      } else if (
+        open.some((existing) => worker.execution || parseWorkerMetadata(existing)?.execution)
       ) {
-        // @sync-invariant none:local-only a concurrent retry or observation invalidates this replacement reservation
-        throw new Error('Orca predecessor changed; reload its exact worker record before retry.');
+        // @sync-invariant none:local-only duplicate local execution custody cannot start another editor
+        throw new Error(
+          `Execution custody already exists for ${worker.taskId}; inspect its worker record before recovery.`,
+        );
       }
-      retryReservationProbe?.();
-      const retired = tx
-        .update(tasksAgentInstances)
-        .set({
-          status: 'stopped',
-          stoppedAt: previous.stoppedAt ?? now,
-          metadataJson: JSON.stringify({ ...parseWorkerMetadata(previous), retiredAt: now }),
-        })
-        .where(
-          and(
-            eq(tasksAgentInstances.id, predecessor.recordId),
-            eq(tasksAgentInstances.metadataJson, previous.metadataJson ?? '{}'),
-            previous.stoppedAt === null
-              ? isNull(tasksAgentInstances.stoppedAt)
-              : eq(tasksAgentInstances.stoppedAt, previous.stoppedAt),
-          ),
-        )
-        .run();
-      if (Number(retired.changes) !== 1) {
-        // @sync-invariant none:local-only only one successor may acquire this exact predecessor's custody
-        throw new Error('Orca retry reservation lost; no new launch is authorized.');
+      // Bind inside the reservation. A later grant can reuse both the session and agent.
+      let insert = row;
+      if (metadata.execution?.launch.role === 'worker' && worker.sessionId) {
+        const grant = tx
+          .select({ epoch: tasksTasks.claimEpoch })
+          .from(tasksTasks)
+          .where(
+            and(
+              eq(tasksTasks.id, worker.taskId),
+              eq(tasksTasks.claimedBySession, worker.sessionId),
+              eq(tasksTasks.claimedByAgent, worker.agentId),
+            ),
+          )
+          .get();
+        if (grant && grant.epoch > 0) {
+          insert = {
+            ...row,
+            metadataJson: JSON.stringify({ ...metadata, dispatchClaimEpoch: grant.epoch }),
+          };
+        }
       }
-    } else if (
-      open.some((existing) => worker.execution || parseWorkerMetadata(existing)?.execution)
-    ) {
-      // @sync-invariant none:local-only duplicate local execution custody cannot start another editor
+      tx.insert(tasksAgentInstances).values(insert).run();
+    },
+    { behavior },
+  );
+}
+
+/**
+ * Advance only the open dispatch holding the immediately preceding live grant.
+ * The caller holds the task claim transaction's write lock.
+ */
+export function advanceWorkerClaimEpoch(
+  db: Awaited<ReturnType<typeof getDb>>,
+  taskId: string,
+  previous: TaskClaim,
+  nextEpoch: number,
+): void {
+  const workers = db
+    .select()
+    .from(tasksAgentInstances)
+    .where(
+      and(
+        eq(tasksAgentInstances.taskId, taskId),
+        eq(tasksAgentInstances.sessionId, previous.sessionId),
+        eq(tasksAgentInstances.agentType, 'executor'),
+        isNull(tasksAgentInstances.stoppedAt),
+      ),
+    )
+    .all();
+  for (const row of workers) {
+    const meta = parseWorkerMetadata(row);
+    if (
+      !meta ||
+      meta.agentId !== previous.agentId ||
+      meta.dispatchClaimEpoch !== nextEpoch - 1 ||
+      meta.report ||
+      meta.execution?.launch.role !== 'worker' ||
+      !isCurrentOrcaWorker(toWorkerRecord(row, meta))
+    )
+      continue;
+    // @sync-side-effect task.claim.stale-epoch the dispatch grant follows the claim in this transaction
+    const advanced = db
+      .update(tasksAgentInstances)
+      .set({
+        metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch', ${nextEpoch})`,
+      })
+      .where(
+        and(
+          eq(tasksAgentInstances.id, row.id),
+          eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
+        ),
+      )
+      .run();
+    if (Number(advanced.changes) !== 1) {
+      // @sync-invariant task.claim.stale-epoch a lost dispatch update rolls the acquisition back
       throw new Error(
-        `Execution custody already exists for ${worker.taskId}; inspect its worker record before recovery.`,
+        'Worker claim changed during acquisition. Reload the dispatch before retrying.',
       );
     }
-    tx.insert(tasksAgentInstances).values(row).run();
-  });
+    return;
+  }
 }
 
 /**
@@ -522,14 +624,17 @@ export async function updateWorkerExecution(
     // @sync-invariant none:local-only stale external custody updates cannot overwrite a newer observation
     throw new Error('Worker execution changed; reload the exact record before recovery.');
   }
-  // A start never sent to Orca is recorded and retired in this one write, so no
+  // A start never sent to Orca is recorded and retired in this same write, so no
   // interruption can leave it holding custody.
   const retire = isUnlaunchedRefusal(next) && row.stoppedAt === null;
-  const stoppedAt = retire ? new Date().toISOString() : row.stoppedAt;
+  const now = new Date().toISOString();
+  const stoppedAt = retire ? now : row.stoppedAt;
+  const lastHeartbeat = next.observedAt || now;
   const result = db
     .update(tasksAgentInstances)
     .set({
       metadataJson: JSON.stringify({ ...meta, execution: next }),
+      lastHeartbeat,
       ...(retire ? { stoppedAt, status: 'stopped' } : {}),
     })
     .where(
@@ -546,18 +651,18 @@ export async function updateWorkerExecution(
     // @sync-invariant none:local-only only one caller may reserve an external execution mutation
     throw new Error('Worker execution reservation lost; no new operation is authorized.');
   }
-  return toWorkerRecord({ ...row, stoppedAt }, { ...meta, execution: next });
+  return toWorkerRecord({ ...row, stoppedAt, lastHeartbeat }, { ...meta, execution: next });
 }
 
 /**
- * Persist one validated logical report on its exact worker without releasing custody.
+ * Persist the first validated report and release its exact task grant, retaining resource custody.
  * @param record - Current worker and expected execution revision.
  * @param report - Original report bytes, transport identity and validated manifest link.
  * @param cwd - Owning project root.
  * @returns The stored record; identical duplicate reports retain the first receipt.
  * @throws When identity, content or a concurrent custody change conflicts.
- * @remarks Uses the existing local-only worker metadata transaction; no acceptance or resource hook is emitted.
- * An immediate transaction serializes report and outbox reservations before reading their current metadata.
+ * @remarks The accessor's immediate transaction covers the report, outbox, release and audit.
+ * No task acceptance or resource hook is emitted. A replay can only restore the outbox.
  * @example
  * ```ts
  * const settled = await recordWorkerReport(record, validatedReport, projectRoot);
@@ -572,6 +677,9 @@ export async function recordWorkerReport(
   const execution = record.execution;
   if (
     !execution ||
+    execution.launch.taskId !== record.taskId ||
+    execution.launch.workerSessionId !== record.sessionId ||
+    execution.launch.agentId !== record.agentId ||
     receipt.event.runtimeId !== execution.context.runtimeId ||
     receipt.event.runId !== execution.runId ||
     receipt.event.orcaTaskId !== execution.orcaTaskId ||
@@ -581,88 +689,111 @@ export async function recordWorkerReport(
     // @sync-invariant none:local-only a report cannot change its exact worker identity or original bytes
     throw new Error('Worker report identity or digest does not match its record.');
   }
-  const db = await getDb(cwd);
-  return db.transaction(
-    (tx) => {
-      const row = tx
-        .select()
-        .from(tasksAgentInstances)
-        .where(eq(tasksAgentInstances.id, record.recordId))
-        .get();
-      const meta = row ? parseWorkerMetadata(row) : null;
+  const accessor = await getTaskAccessor(cwd);
+  const tx = await getDb(cwd);
+  return accessor.transaction(async () => {
+    const row = tx
+      .select()
+      .from(tasksAgentInstances)
+      .where(eq(tasksAgentInstances.id, record.recordId))
+      .get();
+    const meta = row ? parseWorkerMetadata(row) : null;
+    if (
+      !row ||
+      !meta ||
+      !isCurrentOrcaWorker(toWorkerRecord(row, meta)) ||
+      row.taskId !== record.taskId ||
+      row.sessionId !== record.sessionId ||
+      meta.agentId !== record.agentId ||
+      JSON.stringify(meta.execution) !== JSON.stringify(execution)
+    ) {
+      // @sync-invariant none:local-only retired or concurrently changed custody cannot receive a stale report
+      throw new Error('Worker execution changed; reload the exact record before report ingestion.');
+    }
+    if (meta.report) {
       if (
-        !row ||
-        !meta ||
-        !isCurrentOrcaWorker(toWorkerRecord(row, meta)) ||
-        JSON.stringify(meta.execution) !== JSON.stringify(execution)
+        meta.report.reportDigest !== receipt.reportDigest ||
+        meta.report.manifestId !== receipt.manifestId ||
+        meta.report.manifestDigest !== receipt.manifestDigest
       ) {
-        // @sync-invariant none:local-only retired or concurrently changed custody cannot receive a stale report
-        throw new Error(
-          'Worker execution changed; reload the exact record before report ingestion.',
-        );
+        // @sync-invariant none:local-only a second delivery cannot replace the settled logical report
+        throw new Error('A different worker report is already settled for this Dispatch.');
       }
-      if (meta.report) {
-        if (
-          meta.report.reportDigest !== receipt.reportDigest ||
-          meta.report.manifestId !== receipt.manifestId ||
-          meta.report.manifestDigest !== receipt.manifestDigest
-        ) {
-          // @sync-invariant none:local-only a second delivery cannot replace the settled logical report
-          throw new Error('A different worker report is already settled for this Dispatch.');
-        }
-        if (meta.reportDelivery) return toWorkerRecord(row, meta);
+      if (meta.reportDelivery) return toWorkerRecord(row, meta);
+    }
+    if (!meta.report) {
+      const task = tx.select().from(tasksTasks).where(eq(tasksTasks.id, record.taskId)).get();
+      const claim = task ? claimFromColumns(task) : undefined;
+      if (
+        !claim ||
+        !isLiveClaim(claim) ||
+        claim.sessionId !== record.sessionId ||
+        claim.agentId !== record.agentId ||
+        (meta.dispatchClaimEpoch !== undefined && claim.epoch !== meta.dispatchClaimEpoch)
+      ) {
+        // @sync-invariant none:local-only report settlement must still own the exact claim at commit time
+        throw new Error('Worker task claim changed before report settlement.');
       }
-      if (!meta.report) {
-        const task = tx.select().from(tasksTasks).where(eq(tasksTasks.id, record.taskId)).get();
-        const claim = task ? claimFromColumns(task) : undefined;
-        if (
-          !isLiveClaim(claim) ||
-          claim?.sessionId !== record.sessionId ||
-          claim?.agentId !== record.agentId
-        ) {
-          // @sync-invariant none:local-only report settlement must still own the exact claim at commit time
-          throw new Error('Worker task claim changed before report settlement.');
-        }
+      if (
+        receipt.event.outcome === 'succeeded' &&
+        execution.launch.role === 'worker' &&
+        meta.dispatchClaimEpoch !== undefined
+      ) {
+        // @sync-side-effect task.claim.stale-epoch release only this validated worker_done grant
+        const released = await accessor.unclaimTask(record.taskId, {
+          sessionId: claim.sessionId,
+          expect: claim,
+        });
+        // @sync-invariant task.claim.stale-epoch a lost grant rolls back the report and outbox
+        if (!released) throw new Error('Worker task claim changed before report settlement.');
+        await accessor.appendLog({
+          action: 'orca_worker_claim_released',
+          taskId: record.taskId,
+          actor: record.agentId,
+          sessionId: claim.sessionId,
+          details: {
+            dispatchId: receipt.event.dispatchId,
+            recordId: record.recordId,
+            epoch: claim.epoch,
+          },
+        });
       }
-      const canonical = meta.report ?? receipt;
-      const event = canonical.event;
-      const metadata: WorkerMetadata = {
-        ...meta,
-        report: canonical,
-        reportDelivery: {
-          key: `cleo-orca-report:${createHash('sha256')
-            .update(
-              JSON.stringify([event.runtimeId, event.runId, event.dispatchId, event.messageId]),
-            )
-            .digest('hex')}`,
-          mailbox: meta.leadMailbox ?? null,
-          state: 'pending',
-          messageId: null,
-          deliveredAt: null,
-          lastError: null,
-        },
-      };
-      const updated = tx
-        .update(tasksAgentInstances)
-        .set({ metadataJson: JSON.stringify(metadata) })
-        .where(
-          and(
-            eq(tasksAgentInstances.id, record.recordId),
-            eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
-            row.stoppedAt === null
-              ? isNull(tasksAgentInstances.stoppedAt)
-              : eq(tasksAgentInstances.stoppedAt, row.stoppedAt),
-          ),
-        )
-        .run();
-      if (Number(updated.changes) !== 1) {
-        // @sync-invariant none:local-only report settlement has one winner and never changes task or resource state
-        throw new Error('Worker report settlement lost; reload the exact record.');
-      }
-      return toWorkerRecord(row, metadata);
-    },
-    { behavior: 'immediate' },
-  );
+    }
+    const canonical = meta.report ?? receipt;
+    const event = canonical.event;
+    const metadata: WorkerMetadata = {
+      ...meta,
+      report: canonical,
+      reportDelivery: {
+        key: `cleo-orca-report:${createHash('sha256')
+          .update(JSON.stringify([event.runtimeId, event.runId, event.dispatchId, event.messageId]))
+          .digest('hex')}`,
+        mailbox: meta.leadMailbox ?? null,
+        state: 'pending',
+        messageId: null,
+        deliveredAt: null,
+        lastError: null,
+      },
+    };
+    const updated = tx
+      .update(tasksAgentInstances)
+      .set({ metadataJson: JSON.stringify(metadata) })
+      .where(
+        and(
+          eq(tasksAgentInstances.id, record.recordId),
+          eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}'),
+          row.stoppedAt === null
+            ? isNull(tasksAgentInstances.stoppedAt)
+            : eq(tasksAgentInstances.stoppedAt, row.stoppedAt),
+        ),
+      )
+      .run();
+    if (Number(updated.changes) !== 1) {
+      // @sync-invariant none:local-only losing the report reservation rolls back the release
+      throw new Error('Worker report settlement lost; reload the exact record.');
+    }
+    return toWorkerRecord(row, metadata);
+  });
 }
 
 /**
@@ -966,20 +1097,42 @@ export async function listWorkerRecords(
 }
 
 /**
- * Close a worker record exactly once: set `stopped` and `stopped_at` only
- * while `stopped_at` is unset, so of several concurrent callers one wins.
- *
- * @returns The stop time this call recorded, or null when already closed.
+ * Take the writer lock before checking for an open record. Only the winner
+ * reads task status and stores the exit alongside the stop in one update.
  */
-async function claimWorkerStop(recordId: string, cwd: string): Promise<string | null> {
+async function claimWorkerStop(
+  recordId: string,
+  explicitStatus: WorkerExitStatus | undefined,
+  cwd: string,
+): Promise<WorkerRecord | null> {
   const db = await getDb(cwd);
-  const now = new Date().toISOString();
-  const result = await db
-    .update(tasksAgentInstances)
-    .set({ status: 'stopped', stoppedAt: now })
-    .where(and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt)))
-    .run();
-  return Number(result.changes) > 0 ? now : null;
+  return db.transaction(
+    (tx) => {
+      const open = and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt));
+      const row = tx.select().from(tasksAgentInstances).where(open).get();
+      const meta = row && parseWorkerMetadata(row);
+      if (!row || !meta || meta.execution) return null;
+
+      const exitStatus =
+        explicitStatus ??
+        exitStatusForTask(
+          tx
+            .select({ status: tasksTasks.status })
+            .from(tasksTasks)
+            .where(eq(tasksTasks.id, row.taskId ?? ''))
+            .get()?.status,
+        );
+      const metadata = { ...meta, exitStatus };
+      const stoppedAt = new Date().toISOString();
+      const result = tx
+        .update(tasksAgentInstances)
+        .set({ status: 'stopped', stoppedAt, metadataJson: JSON.stringify(metadata) })
+        .where(and(open, eq(tasksAgentInstances.metadataJson, row.metadataJson ?? '{}')))
+        .run();
+      return Number(result.changes) === 1 ? toWorkerRecord({ ...row, stoppedAt }, metadata) : null;
+    },
+    { behavior: 'immediate' },
+  );
 }
 
 /**
@@ -1005,7 +1158,8 @@ async function updateWorkerSpawn(
   await db
     .update(tasksAgentInstances)
     .set({ metadataJson: JSON.stringify(metadata) })
-    .where(eq(tasksAgentInstances.id, record.recordId))
+    // A fast exit hook may have already recorded the final metadata.
+    .where(and(eq(tasksAgentInstances.id, record.recordId), isNull(tasksAgentInstances.stoppedAt)))
     .run();
   return { ...record, ...spawned };
 }
@@ -1078,6 +1232,12 @@ export const WORKER_EXIT_STATUSES: readonly WorkerExitStatus[] = [
   'failed',
 ];
 
+function exitStatusForTask(status: TaskStatus | undefined): WorkerExitStatus {
+  if (status === 'done') return 'complete';
+  if (status === 'blocked' || status === 'cancelled') return 'blocked';
+  return 'partial';
+}
+
 /**
  * The stop status a worker's task implies. A process exit is not task
  * completion: an auth error, max turns or a crash also ends the session, so
@@ -1094,15 +1254,7 @@ export async function deriveWorkerExitStatus(
 ): Promise<WorkerExitStatus> {
   try {
     const task = await (await getTaskAccessor(cwd)).loadSingleTask(taskId);
-    switch (task?.status) {
-      case 'done':
-        return 'complete';
-      case 'blocked':
-      case 'cancelled':
-        return 'blocked';
-      default:
-        return 'partial';
-    }
+    return exitStatusForTask(task?.status);
   } catch {
     return 'partial';
   }
@@ -1128,14 +1280,14 @@ async function closeWorker(
   cwd: string,
   workerGone: boolean,
 ): Promise<WorkerRecord | null> {
-  const stoppedAt = await claimWorkerStop(record.recordId, cwd);
-  if (stoppedAt === null) return null;
-  await dispatchWorkerStop(record, stoppedAt, explicitStatus, cwd);
-  if (workerGone && !record.execution) {
+  const closed = await claimWorkerStop(record.recordId, explicitStatus, cwd);
+  if (!closed?.stoppedAt) return null;
+  await dispatchWorkerStop(closed, closed.stoppedAt, closed.exitStatus, cwd);
+  if (workerGone) {
     const { retireSpawnedWorkerSession } = await import('../sessions/retire-worker-session.js');
-    await retireSpawnedWorkerSession(cwd, record.sessionId);
+    await retireSpawnedWorkerSession(cwd, closed.sessionId);
   }
-  return { ...record, stoppedAt };
+  return closed;
 }
 
 /** Send the existing lifecycle hook after the relevant durable exit CAS wins. */

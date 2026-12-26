@@ -83,6 +83,102 @@ export function getCleoHome(): string {
 }
 
 /**
+ * Strict upper bound (in UTF-8 bytes) on every warm socket path derived by
+ * {@link getWarmSocketPath} (T15741).
+ *
+ * @public
+ */
+export const WARM_SOCKET_MAX_BYTES = 64;
+
+/**
+ * Optional platform/environment overrides for {@link getWarmSocketPath}.
+ *
+ * @public
+ */
+export interface WarmSocketPathOptions {
+  /** Target OS platform (`process.platform` by default). */
+  readonly platform?: NodeJS.Platform;
+  /** Override for `XDG_RUNTIME_DIR` (`process.env.XDG_RUNTIME_DIR` by default). */
+  readonly xdgRuntimeDir?: string;
+  /** Override for POSIX user id (`process.getuid?.()` by default). */
+  readonly uid?: number;
+}
+
+/**
+ * Derive the warm CLI daemon's socket path under a hash-shortened runtime
+ * directory, guaranteed to stay strictly under {@link WARM_SOCKET_MAX_BYTES}
+ * (64 UTF-8 bytes) on every platform regardless of `CLEO_HOME` length (T15741).
+ *
+ * macOS caps Unix domain socket `sun_path` at 104 bytes (`UNIX_PATH_MAX`), so
+ * placing `warm.sock` under `<CLEO_HOME>/run/` fails whenever `CLEO_HOME` is
+ * long (such as macOS's `~/Library/Application Support/cleo` or test sandboxes).
+ *
+ * Derivation (mirrored verbatim in `crates/cleo-warm-client/src/main.rs`):
+ * - `hash12`: first 12 lowercase hex chars of `SHA-256(cleoHome)` after
+ *   trimming trailing `/` and `\` (preserving root `/`).
+ * - Windows: `\\.\pipe\cleo-w-<hash12>` (28 bytes).
+ * - Unix with absolute `XDG_RUNTIME_DIR` where `<xdg>/cleo-w-<hash12>/warm.sock`
+ *   is under 64 UTF-8 bytes: uses that path.
+ * - Unix fallback: `/tmp/cleo-w-<uid>-<hash12>/warm.sock` (omitting `<uid>-`
+ *   if it would reach 64 bytes).
+ *
+ * @param cleoHome - CLEO home directory. @defaultValue getCleoHome()
+ * @param opts - Optional platform/env overrides for cross-platform tests.
+ * @returns Platform-safe socket path strictly shorter than 64 UTF-8 bytes.
+ * @public
+ * @task T15741
+ */
+export function getWarmSocketPath(
+  cleoHome: string = getCleoHome(),
+  opts: WarmSocketPathOptions = {},
+): string {
+  const platform = opts.platform ?? process.platform;
+  const trimmed = cleoHome.length > 1 ? cleoHome.replace(/[\\/]+$/, '') : cleoHome;
+  const normalized = trimmed.length > 0 ? trimmed : cleoHome;
+  const hash12 = createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, 12);
+  if (platform === 'win32') {
+    return `\\\\.\\pipe\\cleo-w-${hash12}`;
+  }
+  const rawXdg = opts.xdgRuntimeDir ?? process.env['XDG_RUNTIME_DIR'];
+  if (rawXdg?.startsWith('/')) {
+    const xdg = rawXdg.length > 1 ? rawXdg.replace(/\/+$/, '') : rawXdg;
+    const candidate = `${xdg}/cleo-w-${hash12}/warm.sock`;
+    if (Buffer.byteLength(candidate, 'utf8') < WARM_SOCKET_MAX_BYTES) {
+      return candidate;
+    }
+  }
+  const uid = opts.uid ?? (typeof process.getuid === 'function' ? process.getuid() : undefined);
+  if (uid !== undefined && Number.isInteger(uid) && uid >= 0) {
+    const candidate = `/tmp/cleo-w-${uid}-${hash12}/warm.sock`;
+    if (Buffer.byteLength(candidate, 'utf8') < WARM_SOCKET_MAX_BYTES) {
+      return candidate;
+    }
+  }
+  return `/tmp/cleo-w-${hash12}/warm.sock`;
+}
+
+/**
+ * Derive a 12-character lowercase hex key identifying a warm socket path
+ * (first 12 hex chars of `SHA-256(socketPath)`).
+ *
+ * Used to key per-socket `warm-<key>.token`, `warm-<key>.lock`, and
+ * `warm-<key>.json` files under `<CLEO_HOME>/run/` so daemons bound to
+ * different sockets (e.g. differing `XDG_RUNTIME_DIR` values or a legacy
+ * `<CLEO_HOME>/run/warm.sock` daemon idling out after upgrade) never
+ * overwrite or remove each other's token, lock, or state files (T15741).
+ *
+ * Mirrored verbatim in `crates/cleo-warm-client/src/main.rs`.
+ *
+ * @param socketPath - Resolved warm socket path from {@link getWarmSocketPath}.
+ * @returns 12-character lowercase hex digest.
+ * @public
+ * @task T15741
+ */
+export function getWarmSocketKey(socketPath: string): string {
+  return createHash('sha256').update(socketPath, 'utf8').digest('hex').slice(0, 12);
+}
+
+/**
  * Get the canonical absolute path to CLEO's global `config.json`.
  *
  * Lives in the OS config directory (`getCleoPlatformPaths().config`),

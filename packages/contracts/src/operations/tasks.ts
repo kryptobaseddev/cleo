@@ -1656,10 +1656,14 @@ export interface TasksUpdateQueryParams {
   notes?: string | string[];
   /** Bind the exact note as the next action to a PR linked to a project root. */
   checkpointPr?: number;
+  /** Digest of the ambiguous handoff to confirm for review with checkpointPr. */
+  confirmDirection?: string;
   /** Bind the action to a separate, open task in this project when no PR is in flight. */
   checkpointTask?: string;
   /** Explicit holds for this checkpoint, independent of task status. */
   checkpointBlockers?: string[];
+  /** Retire the saved lead handoff. A plain note always keeps it. */
+  retireHandoff?: boolean;
   labels?: string[];
   addLabels?: string[];
   removeLabels?: string[];
@@ -2050,6 +2054,8 @@ export interface TasksClaimShowResult {
   secondsRemaining: number;
   /** True when the caller's bound session holds the lease. Null when no session is bound or the task is unclaimed. */
   heldByCaller: boolean | null;
+  /** Live ownership for this agent. A session match alone can include a different worker. */
+  callerState: 'held' | 'other' | 'expired' | 'unclaimed' | 'unknown';
   /** The lease, absent when the task was never claimed or the claim was released. */
   claim?: TaskClaim;
 }
@@ -2844,8 +2850,10 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
       items: { type: 'string', pattern: '\\S' },
     },
     checkpointPr: { type: 'integer', minimum: 1 },
+    confirmDirection: { type: 'string', pattern: '^[a-f0-9]{64}$' },
     checkpointTask: { type: 'string', minLength: 1 },
     checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
+    retireHandoff: { type: 'boolean' },
     labels: { type: 'array', items: { type: 'string' } },
     addLabels: { type: 'array', items: { type: 'string' } },
     removeLabels: { type: 'array', items: { type: 'string' } },

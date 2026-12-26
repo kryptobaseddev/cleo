@@ -3,20 +3,20 @@
  * Decide which operating systems CI builds and tests on, and how the unit
  * tests shard on each (T13143).
  *
- * macOS shards take 32–42 min at 4 shards and are 10x the runner cost, so
+ * The five macOS runners are shared across workflows, so
  * they stay off ordinary pull requests (T12177, 2026-09-29). This script is
  * the one place that decides when they run:
  *
- * - `merge_group`: macOS always. The nightly macOS run lives in macos-main.yml
+ * - `merge_group`: macOS always. Scheduled macOS runs live in macos-main.yml
  *   (T14104), which also files a `macos-regression` issue when it fails, so
  *   ci.yml's `schedule` run is Linux only and nothing runs macOS twice.
- * - `pull_request`: a reduced macOS set ({@link MACOS_PR_SHARDS} shards) only
+ * - `pull_request`: macOS only
  *   when the pull request carries the {@link MACOS_LABEL} label (T14367, owner
  *   D11238). A darwin-specific change gets the label added by this run (the
  *   `changes` job, from `add_macos_label`) and runs the macOS legs at once;
  *   a person can add it to any other PR. The label is read when the
  *   `changes` job runs, so a hand-added label takes effect on the next push
- *   or re-run. macos-main.yml's main-push and nightly runs cover the rest: a
+ *   or re-run. Every six hours, macos-main.yml checks main for a
  *   platform-agnostic change that happens to break on macOS (realpath `/var`
  *   vs `/private/var`, spaces in "Application Support", the
  *   case-insensitive filesystem, BSD userland flags). A change is
@@ -28,13 +28,6 @@
  *     `macos-latest`), or adds or removes a platform check that is not only a
  *     `'win32'` comparison (see {@link touchesMacos}).
  * - Anything else (`push`, `schedule`, `workflow_dispatch`): Linux only.
- *
- * The free plan runs at most 5 macOS jobs at once, shared by every pull
- * request and every main push, so the full {@link MACOS_SHARDS}-shard set is
- * kept for the merge-group runs (and macos-main.yml); a labelled
- * pull request runs {@link MACOS_PR_SHARDS} shards, which start after its
- * macOS `build` and share the pool with `Build & Verify` only: one wave
- * (T13198, T14104).
  *
  * Usage (the `changes` job):
  *
@@ -50,10 +43,8 @@
  * Always exits 0; a detection error on a pull request counts as
  * darwin-specific, so macOS runs: the safe direction.
  *
- * Node (T14055, owner decision D11196; T14367): Type Check and the Linux unit
- * shards run on the engines floor ({@link NODE_FLOOR}) and on Node 26 on every
- * event except `pull_request`, which runs the floor only (see
- * {@link nodeVersions}); macOS runs the floor only.
+ * Node (T14055, owner decision D11196): {@link nodeVersions} selects Linux
+ * unit and Type Check versions separately. macOS runs the floor only.
  * `scripts/lint-node-engine-ssot.mjs` holds every version here to the root
  * `engines.node` floor.
  *
@@ -74,21 +65,10 @@ import { pathToFileURL } from 'node:url';
 export const LINUX_SHARDS = 8;
 
 /**
- * macOS unit-test shards in merge groups and in macos-main.yml. Also
- * 8: the free plan runs at most 5 macOS jobs at once, so more shards would
- * only add waves and setup.
+ * T12768: macOS run 51714927069 spent 304 minutes in Vitest. Ten shards
+ * give two waves on five runners and room for setup under 40 minutes.
  */
-export const MACOS_SHARDS = 8;
-
-/**
- * macOS unit-test shards on a darwin-specific pull request (T13198). The
- * shards start after the macOS `build` job, so they share the 5-job macOS
- * pool with `Build & Verify` only: four shards plus that job fit one wave.
- * T14104: two shards (half the suite each) hit ci.yml's 90-minute ceiling
- * on 2026-10-28 while still passing; four split the work instead. ci.yml
- * keeps these legs at 90 minutes.
- */
-export const MACOS_PR_SHARDS = 4;
+export const MACOS_SHARDS = 10;
 
 /** The root `engines.node` floor CI runs on everywhere (gate 8 checks it against root). */
 export const NODE_FLOOR = '24.16.0';
@@ -104,17 +84,17 @@ export const NODE_VERSIONS = [NODE_FLOOR, '26'];
 export const MACOS_LABEL = 'macos';
 
 /**
- * The Node versions Type Check and the Linux unit shards run on for an event
- * (T14367): a pull request runs the floor only, since its Node 26 shards
- * duplicated the floor's at about 95 runner-minutes per run; main pushes, the
- * nightly schedule, merge groups and dispatches run every {@link NODE_VERSIONS}
- * entry, so a Node-26-only break still fails main's own CI.
+ * Pull requests use only the floor (T14367). Main pushes keep both type
+ * checks but leave the extra Linux unit shards to nightly CI and release
+ * preparation (T15792). Merge groups and dispatches retain both versions.
  *
  * @param {string} event - `github.event_name`.
+ * @param {'unit-tests' | 'typecheck'} job - Which matrix to populate.
  * @returns {string[]}
  */
-export function nodeVersions(event) {
-  return event === 'pull_request' ? [NODE_FLOOR] : [...NODE_VERSIONS];
+export function nodeVersions(event, job = 'unit-tests') {
+  if (event === 'pull_request' || (event === 'push' && job === 'unit-tests')) return [NODE_FLOOR];
+  return [...NODE_VERSIONS];
 }
 
 /**
@@ -122,8 +102,8 @@ export function nodeVersions(event) {
  * {@link MACOS_LABEL} label (T14367, owner D11238): a pull request runs them
  * when it carries the label or its change is darwin-specific, and a
  * darwin-specific pull request without the label gets it, so the PR shows
- * why macOS ran and keeps running it. Merge groups always run macOS; any
- * other event runs it in macos-main.yml, not here.
+ * why macOS ran and keeps running it. Merge groups always run macOS.
+ * macos-main.yml handles scheduled and manual validation of main.
  *
  * @param {string} event - `github.event_name`.
  * @param {boolean} darwin - Whether the change is darwin-specific ({@link detectDarwin}).
@@ -156,7 +136,7 @@ const DARWIN_PATH = /(^|[/._-])(darwin|macos)([/._-]|$)/i;
 
 /**
  * Paths never treated as darwin-specific: prose, and macos-main.yml, which a
- * pull request's CI does not run (its own main-push run validates it).
+ * pull request's CI does not run. The workflow checks main on its own schedule.
  */
 const NOT_DARWIN_PATH = /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$)/;
 
@@ -258,8 +238,7 @@ export function detectDarwin(paths, patch) {
  *
  * @param {string} event - `github.event_name`.
  * @param {boolean} runMacos - Whether a pull request runs the macOS legs
- *   ({@link macosDecision}). Such a pull request gets {@link MACOS_PR_SHARDS}
- *   macOS shards; the merge-group runs get {@link MACOS_SHARDS}.
+ *   ({@link macosDecision}).
  * @returns {{ buildOs: string[], testMatrix: Array<{ os: string, shard: number, total: number, node: string }> }}
  */
 export function platformMatrix(event, runMacos) {
@@ -269,13 +248,7 @@ export function platformMatrix(event, runMacos) {
     Array.from({ length: total }, (_, i) => ({ os, shard: i + 1, total, node }));
   const testMatrix = [
     ...nodeVersions(event).flatMap((node) => shards('ubuntu-latest', LINUX_SHARDS, node)),
-    ...(macos
-      ? shards(
-          'macos-latest',
-          event === 'pull_request' ? MACOS_PR_SHARDS : MACOS_SHARDS,
-          NODE_FLOOR,
-        )
-      : []),
+    ...(macos ? shards('macos-latest', MACOS_SHARDS, NODE_FLOOR) : []),
   ];
   return { buildOs, testMatrix };
 }
@@ -312,7 +285,7 @@ function main() {
     `darwin=${detection.darwin}`,
     `build_os=${JSON.stringify(buildOs)}`,
     `test_matrix=${JSON.stringify(testMatrix)}`,
-    `node_versions=${JSON.stringify(nodeVersions(event))}`,
+    `node_versions=${JSON.stringify(nodeVersions(event, 'typecheck'))}`,
     `add_macos_label=${decision.addLabel}`,
   ];
   console.log(`${detection.reason}\n${lines.join('\n')}`);

@@ -68,12 +68,14 @@ These run beside CLEO and talk to it through the CLI or a published contract:
 - **CLEO Goal** (`@cleocode/goal`, bin `cleo-goal`) is the one autonomous
   driver (ADR-097). It keeps an agent working toward a `goal/v1` contract
   through the harness's own Stop hook, and talks to CLEO only through the CLI.
-  `cleo goal draft|install|status|close` manages it from the CLEO side.
-  `cleo goal install --harness` supports `opencode` (through
-  `cleo-goal install --project`), `claude` and `codex` (through the project
-  Stop dispatcher, `cleo hook stop`). `hermes` and `kimi` refuse with
-  `E_NOT_IMPLEMENTED` until their pilot lands (T13822;
-  `packages/core/src/goal/runtime.ts`).
+  `cleo goal draft|start|status|close` manages it from the CLEO side.
+  `cleo goal start` connects the harness's Stop hook (`cleo hook stop`) itself
+  for Claude Code, Codex and Antigravity, and names any step only a person can
+  take, such as trusting the hook in Codex. Kimi must run from its own launch
+  home and OpenCode starts goals through its plugin, so there it prepares the
+  config and refuses with the exact step; Hermes is not supported yet (T13822).
+  `cleo goal install --harness` repairs that connection
+  (`packages/core/src/goal/start-wiring.ts`).
 - **CAAMP** (`@cleocode/caamp`) is the provider registry and package manager
   for agent harnesses. It knows each provider's config, skills and instruction
   files, and owns the managed instruction blocks CLEO writes into them.

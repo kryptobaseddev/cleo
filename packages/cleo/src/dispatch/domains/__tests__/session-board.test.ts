@@ -20,6 +20,9 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const headPage = vi.hoisted(() => vi.fn());
+const crashRead = vi.hoisted(() => vi.fn());
+const itemsRead = vi.hoisted(() => vi.fn());
 const leadResume = vi.hoisted(() => vi.fn());
 const activeWorkers = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/adapters/orca-execution', () => ({
@@ -36,8 +39,14 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   ...(await original<typeof import('@cleocode/core/sessions/resume-board.js')>()),
   computeFittedResumeBoard: read,
   readResumeLead: leadRead,
+  readLeadHeadPage: headPage,
+  readLeadCheckpointRecovery: crashRead,
   computeLeadContinuity: leadResume,
   readResumeEpicPage: epicRead,
+}));
+
+vi.mock('@cleocode/core/sessions/lead-checkpoint.js', () => ({
+  readLeadCheckpointItems: itemsRead,
 }));
 
 import { SessionHandler } from '../session.js';
@@ -54,6 +63,7 @@ describe('session.board is a read-only project query (T15277)', () => {
   beforeEach(() => {
     read.mockReset().mockResolvedValue(fixture);
     leadRead.mockReset().mockResolvedValue({ authority: 'evidence-only' });
+    crashRead.mockReset().mockResolvedValue({ intent: { savedNextAction: 'Recover' }, mail: [] });
     leadResume.mockReset().mockResolvedValue(null);
   });
 
@@ -65,11 +75,8 @@ describe('session.board is a read-only project query (T15277)', () => {
       view,
       expect.objectContaining({ operation: 'resume.board' }),
     );
-    expect(leadResume).toHaveBeenLastCalledWith('/local-project', {
-      prs: false,
-      mbx: true,
-      reconcile: true,
-    });
+    // T15912: the bare read adopts, ends and claims nothing.
+    expect(leadResume).toHaveBeenLastCalledWith('/local-project', { prs: false, mbx: true });
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {
       await runCommand(sessionCommand, { rawArgs: ['board', '--resume', '--no-prs'] });
@@ -223,6 +230,34 @@ describe('session.board is a read-only project query (T15277)', () => {
     }
   });
 
+  it('T15865 routes a PR cursor through CLI and MCP without resuming or consulting the seat', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    const cursor = 'heads.0.' + 'a'.repeat(43);
+    const page = {
+      authority: 'evidence-only',
+      openPrHeads: [{ number: 1, headRefOid: 'a'.repeat(40) }],
+    };
+    try {
+      await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--cursor', cursor] });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ lead: true, cursor });
+      headPage.mockResolvedValueOnce(page).mockResolvedValueOnce(null);
+      const result = await handler.query('board', params);
+      expect(result.success).toBe(true);
+      expect(result.data).toEqual(page);
+      expect(headPage).toHaveBeenCalledExactlyOnceWith('/local-project', cursor);
+      expect(await handler.query('board', params)).toMatchObject({
+        success: false,
+        error: { code: 'E_CURSOR_STALE', fix: expect.stringContaining('board --lead --prs') },
+      });
+      expect((await handler.query('board', { ...params, prs: false })).success).toBe(false);
+      expect(headPage).toHaveBeenCalledTimes(2);
+      expect(leadRead).not.toHaveBeenCalled();
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
   it('T15426 keeps passive lead reads opt-in and routes CLI and MCP to the same operation', async () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {
@@ -286,6 +321,41 @@ describe('session.board is a read-only project query (T15277)', () => {
     }
   });
 
+  it('T15649 returns the full crash checkpoint through the shared CLI and MCP read', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    try {
+      await runCommand(sessionCommand, {
+        rawArgs: ['board', '--lead', '--crash-checkpoint'],
+      });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ lead: true, crashCheckpoint: true });
+      expect(await handler.query('board', params)).toMatchObject({
+        success: true,
+        data: { intent: { savedNextAction: 'Recover' }, mail: [] },
+      });
+      expect(crashRead).toHaveBeenCalledExactlyOnceWith('/local-project', false);
+      await handler.query('board', { ...params, cursor: 'previous' });
+      expect(crashRead).toHaveBeenLastCalledWith('/local-project', true);
+      for (const section of ['tasks', 'workers']) {
+        itemsRead.mockResolvedValueOnce({ section, total: 0, items: [] });
+        expect(await handler.query('board', { ...params, cursor: section })).toMatchObject({
+          success: true,
+          data: { section },
+        });
+        expect(itemsRead).toHaveBeenLastCalledWith('/local-project', section);
+      }
+      expect((await handler.query('board', { ...params, cursor: 'other' })).success).toBe(false);
+      expect(leadRead).not.toHaveBeenCalled();
+      expect((await handler.query('board', { crashCheckpoint: true })).success).toBe(false);
+      expect(
+        (await handler.query('board', { lead: true, crashCheckpoint: true, compact: true }))
+          .success,
+      ).toBe(false);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
   it('T15477 shares explicit live and offline PR checks across CLI and MCP, including stale recovery', async () => {
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     const cursor = 'lead.' + 'a'.repeat(43);
@@ -308,13 +378,15 @@ describe('session.board is a read-only project query (T15277)', () => {
         const params = dispatch.mock.calls.at(-1)![3];
         expect(params).toEqual({ lead: true, mbx: false, prs: active, cursor });
         const prCheck = active ? { state: 'live', open: 0 } : { state: 'unchecked' };
+        const cloud = 'Restore unverified. Last transfer 61m ago. Check cleo cloud status.';
         leadRead.mockResolvedValueOnce({
           recheckCursor: cursor,
           prCheck,
+          cloud,
           roots: [{ note: 'PRIVATE' }],
         });
         const checked = await handler.query('board', params);
-        expect(checked).toMatchObject({ success: true, data: { unchanged: true, prCheck } });
+        expect(checked).toMatchObject({ success: true, data: { unchanged: true, prCheck, cloud } });
         expect(JSON.stringify(checked)).not.toContain('PRIVATE');
         expect(leadRead).toHaveBeenCalledWith('/local-project', false, active, false, false);
         leadRead.mockResolvedValueOnce({ recheckCursor: null });
@@ -563,6 +635,19 @@ describe('session.board is a read-only project query (T15277)', () => {
     setProjectionOptOut(true);
     await runCommand(resumeCommand, { rawArgs: ['--compact'] });
     expect(output.mock.calls.at(-1)?.[0]).toEqual(board);
+  });
+
+  it.each([
+    ['--board', true],
+    ['--limit=5', true],
+    ['--no-prs', false],
+  ])('T15912: resume %s runs recovery: %s', async (flag, reconcile) => {
+    leadResume.mockResolvedValue(null);
+    await runCommand(resumeCommand, { rawArgs: [flag] });
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      '/local-project',
+      expect.objectContaining({ reconcile }),
+    );
   });
 
   it('T15303 rejects compact jobs on both transports before reading', async () => {

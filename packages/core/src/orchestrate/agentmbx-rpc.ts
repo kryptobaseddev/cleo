@@ -12,6 +12,7 @@ export const MBX_RPC_VERBS = [
   'identity.list',
   'identity.claim',
   'identity.release',
+  'identity.result',
   'agents',
   'search.tasks',
 ] as const;
@@ -55,6 +56,8 @@ export interface MbxRpcFailure {
   outcome: MbxRpcOutcome;
   /** Optional recovery command or instruction. */
   fix?: string;
+  /** Omitted on legacy peers. Null means the structured details were unreadable. */
+  receiptId?: string | null;
 }
 
 /** Validated result of an MBXRPC1 call. */
@@ -162,12 +165,19 @@ function parseResponse(encoded: string, id: string): MbxRpcResult {
       typeof error['message'] === 'string' &&
       isOutcome(error['outcome'])
     ) {
+      const details = error['details'];
       return {
         ok: false,
         code: error['code'],
         message: error['message'],
         outcome: error['outcome'],
         ...(typeof error['fix'] === 'string' ? { fix: error['fix'] } : {}),
+        ...(details !== undefined && {
+          receiptId:
+            isRecord(details) && typeof details['receipt_id'] === 'string'
+              ? details['receipt_id']
+              : null,
+        }),
       };
     }
   }

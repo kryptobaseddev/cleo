@@ -10,9 +10,10 @@
  * @task T13126 - split out of session/engine-ops.ts
  */
 
-import type { Session, TaskWorkState } from '@cleocode/contracts';
+import type { SessionStatusResult } from '@cleocode/contracts';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
-import { exodusRefusalToEngineResult } from '../errors-to-engine.js';
+import { CleoError } from '../errors.js';
+import { cleoErrorToEngineResult, exodusRefusalToEngineResult } from '../errors-to-engine.js';
 import { focusSessionIdFromRead, readLiveFocus } from '../sessions/focus-state-store.js';
 import { isValidSessionId } from '../sessions/session-id.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -40,21 +41,18 @@ export async function sessionStatus(
   projectRoot: string,
   sessionId?: string,
 ): Promise<
-  EngineResult<{
-    hasActiveSession: boolean;
-    session?: Session | null;
-    taskWork?: TaskWorkState | null;
-    /** Running CLEO_OWNER_OVERRIDE count for the active session. */
-    overrideCount: number;
-    /**
-     * `true` when this caller is NOT bound to a session and `session` is only
-     * the newest active row — possibly another agent's (T12500). Omitted when
-     * the session is the caller's own.
-     */
-    unbound?: true;
-    /** On explicit reads only, the caller's own binding, if any. */
-    callerSessionId?: string | null;
-  }>
+  EngineResult<
+    SessionStatusResult & {
+      /** Running CLEO_OWNER_OVERRIDE count for the active session. */
+      overrideCount: number;
+      /**
+       * `true` when this caller is NOT bound to a session and `session` is only
+       * the newest active row — possibly another agent's (T12500). Omitted when
+       * the session is the caller's own.
+       */
+      unbound?: true;
+    }
+  >
 > {
   try {
     const explicit = sessionId !== undefined;
@@ -99,6 +97,9 @@ export async function sessionStatus(
     return engineSuccess({
       hasActiveSession: !!active && active.status === 'active',
       session: active ?? null,
+      ...('bindingSource' in read && read.bindingSource
+        ? { bindingSource: read.bindingSource }
+        : {}),
       taskWork: focusState,
       ...(liveFocus.staleFocus ? { staleFocus: liveFocus.staleFocus } : {}),
       overrideCount,
@@ -106,12 +107,14 @@ export async function sessionStatus(
         ? {
             callerSessionId: await resolveBoundSessionId(projectRoot, undefined, {
               readOnly: true,
+              skipRestart: true,
             }),
           }
         : {}),
       ...(unbound ? { unbound: true as const } : {}),
     });
   } catch (err) {
+    if (err instanceof CleoError) return cleoErrorToEngineResult(err);
     // T13167: a write the store refused (legacy migration deferred or aborted)
     // keeps its typed code and remedy.
     return (

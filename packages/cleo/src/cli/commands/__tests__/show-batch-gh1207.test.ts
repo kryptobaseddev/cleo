@@ -140,9 +140,17 @@ describe('gh#1207 — flags are threaded to every id, not just the first', () =>
       beforeNote: 5,
     });
 
-    const notePage = { items: ['first', 'second'], total: 7, nextBeforeNote: 3 };
+    const notePage = (taskId: string) => ({
+      items: ['first', 'second'],
+      total: 7,
+      nextBeforeNote: 3,
+      newer: { count: 2, params: { taskId, recentNotes: 2, beforeNote: 7 } },
+    });
     dispatchRawMock.mockImplementation((_g, _d, _o, p: { taskId: string }) =>
-      Promise.resolve({ success: true, data: { task: { id: p.taskId, notePage } } }),
+      Promise.resolve({
+        success: true,
+        data: { task: { id: p.taskId, notePage: notePage(p.taskId) } },
+      }),
     );
     await run({ taskId: 'T1', _: ['T2'], ...flags });
     expect(dispatchRawMock.mock.calls.map((call) => call[3])).toMatchObject([
@@ -150,8 +158,8 @@ describe('gh#1207 — flags are threaded to every id, not just the first', () =>
       { taskId: 'T2', recentNotes: 2, beforeNote: 5 },
     ]);
     expect(cliOutputMock.mock.calls[0][0].tasks).toEqual([
-      { id: 'T1', notePage },
-      { id: 'T2', notePage },
+      { id: 'T1', notePage: notePage('T1') },
+      { id: 'T2', notePage: notePage('T2') },
     ]);
   });
 

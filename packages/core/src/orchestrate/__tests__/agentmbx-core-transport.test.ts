@@ -4,7 +4,9 @@
  * and always closes the mailbox it opened.
  */
 
-import { describe, expect, it } from 'vitest';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { describe, expect, it, vi } from 'vitest';
+import { CleoError } from '../../errors.js';
 import {
   AGENTMBX_CORE_TARGET,
   type AgentMbxCoreMailbox,
@@ -91,6 +93,58 @@ describe('agentmbx/core transport seam', () => {
       receiptToken: true,
     });
     expect(f.closed).toBe(1);
+  });
+
+  it('shares the in-flight role guard per transport', async () => {
+    const f = fake();
+    const guard = vi
+      .spyOn(await import('../../sessions/role-guard.js'), 'assertSessionHolder')
+      .mockResolvedValue(undefined);
+    try {
+      const t = createAgentMbxCoreTransport(f.open);
+      const input = { as: 'cleo-rpc', to: 'cleo-lead', subject: 's', body: 'b' };
+      const results = await Promise.all([t.send(input), t.send(input)]);
+      expect(results.map((result) => result.ok)).toEqual([true, true]);
+      expect(guard).toHaveBeenCalledTimes(1);
+      expect(f.sent).toHaveLength(2);
+    } finally {
+      guard.mockRestore();
+    }
+  });
+
+  it.each([
+    { name: 'allow then duplicate', sequence: ['allow', 'duplicate'], expected: [true, false] },
+    {
+      name: 'transient failure then duplicate',
+      sequence: ['unavailable', 'duplicate'],
+      expected: [true, false],
+    },
+    { name: 'duplicate then valid', sequence: ['duplicate', 'allow'], expected: [false, true] },
+  ])('rechecks the settled guard: $name', async ({ sequence, expected }) => {
+    const f = fake();
+    const outcomes = [...sequence];
+    const guard = vi
+      .spyOn(await import('../../sessions/role-guard.js'), 'assertSessionHolder')
+      .mockImplementation(async () => {
+        const next = outcomes.shift() ?? 'allow';
+        if (next === 'duplicate') {
+          throw new CleoError(ExitCode.SESSION_AMBIGUOUS, 'ses_holder holds agent:worker', {
+            codeName: 'E_SESSION_DUPLICATE_HOLDER',
+          });
+        }
+        if (next === 'unavailable') throw new Error('store unavailable');
+      });
+    try {
+      const t = createAgentMbxCoreTransport(f.open);
+      const input = { as: 'cleo-rpc', to: 'cleo-lead', subject: 's', body: 'b' };
+      const first = await t.send(input);
+      const second = await t.send(input);
+      expect([first.ok, second.ok]).toEqual(expected);
+      expect(guard).toHaveBeenCalledTimes(2);
+      expect(f.sent).toHaveLength(expected.filter(Boolean).length);
+    } finally {
+      guard.mockRestore();
+    }
   });
 
   it('routes signed task metadata through the bound node without dropping it', async () => {
@@ -202,6 +256,26 @@ describe('agentmbx/core transport seam', () => {
       idempotencyKey: 'k1',
     });
     expect(res.ok && res.value.duplicate).toBe(true);
+  });
+
+  it('returns the original message when the signed node reports an idempotent duplicate', async () => {
+    const err = Object.assign(new Error('already sent'), {
+      code: 'IDEMPOTENT_DUPLICATE',
+      id: 'm-original',
+    });
+    const f = fake({ sendThrows: err });
+    const res = await createAgentMbxCoreTransport(f.open).send({
+      as: 'cleo-rpc',
+      to: 'grok-bot',
+      subject: 's',
+      body: 'b',
+      idempotencyKey: 'k1',
+    });
+    expect(res).toEqual({
+      ok: true,
+      value: { id: 'm-original', receiptToken: null, duplicate: true },
+    });
+    expect(f.closed).toBe(1);
   });
 
   it('send fails closed (no throw) with the MbxError code, and still closes', async () => {

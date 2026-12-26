@@ -105,7 +105,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'tasks',
     operation: 'req.replace',
     description:
-      "Replace a typed requirement gate's definition in place, keeping its AC row and REQ-ID; the superseded gate is kept in AC history (T12988)",
+      'Replace a typed gate by REQ-ID or name an unnamed gate by its stored AC number. The criterion keeps its UID, ordinal and history.',
     tier: 1,
     idempotent: true,
     sessionRequired: true,
@@ -116,14 +116,15 @@ export const OPERATIONS: OperationDef[] = [
         name: 'req',
         type: 'string',
         required: true,
-        description: 'REQ-ID of the gate to replace',
+        description: 'Existing REQ-ID or the AC number of an unnamed gate, for example AC4',
         cli: { positional: true },
       },
       {
         name: 'gate',
         type: 'string',
         required: true,
-        description: 'Replacement AcceptanceGate JSON; its req must be absent or equal the REQ-ID',
+        description:
+          'Replacement gate JSON. Supply a unique non-AC "req" for an unnamed gate. For a named gate, omit "req" or repeat its ID.',
         cli: { flag: 'gate' },
       },
       {
@@ -324,7 +325,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'beforeNote',
         type: 'number',
         required: false,
-        description: 'With recentNotes, pass notePage.nextBeforeNote to read the preceding page.',
+        description:
+          'With recentNotes, use notePage.nextBeforeNote for older notes. For later updates, follow notePage.newer.params until absent.',
         cli: { flag: 'before-note' },
       },
     ] satisfies ParamDef[],
@@ -1227,6 +1229,21 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'session',
+    operation: 'directive.list',
+    description:
+      'List standing lead directives with their state: current, superseded or retired. Read only.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'taskId', type: 'string', required: false, description: 'Only this root task' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
     operation: 'board',
     description:
       'Resume or continue any project. First call with only lead=true. Check the current lead, saved next steps, holds and review order. For a separate task list, omit lead. Read only. No IDs required.',
@@ -1261,6 +1278,13 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.',
+      },
+      {
+        name: 'crashCheckpoint',
+        type: 'boolean',
+        required: false,
+        description:
+          'Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.',
       },
       {
         name: 'resume',
@@ -1741,6 +1765,7 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Store to read: project (default) or global, the synced main brain',
       },
     ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -3487,7 +3512,16 @@ export const OPERATIONS: OperationDef[] = [
         name: 'checkpointPr',
         type: 'number',
         required: false,
-        description: 'Save notes as the exact next action on the continuation task for a linked PR',
+        description:
+          'Save one PR action. Separate subsequent PRs with "Queue after it:" and constraints with "Holds:".',
+      },
+      {
+        name: 'confirmDirection',
+        type: 'string',
+        required: false,
+        description:
+          'Confirm a pinned historical direction for review on checkpointPr, preserving the original constraints',
+        cli: { flag: 'confirm-direction' },
       },
       {
         name: 'checkpointTask',
@@ -3501,6 +3535,13 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: 'Holds to retain with checkpointPr or checkpointTask',
         cli: { flag: 'blocker' },
+      },
+      {
+        name: 'retireHandoff',
+        type: 'boolean',
+        required: false,
+        description: 'Retire the saved lead handoff. A plain note always keeps it',
+        cli: { flag: 'retire-handoff' },
       },
       {
         name: 'labels',
@@ -4843,6 +4884,58 @@ export const OPERATIONS: OperationDef[] = [
         required: true,
         description: 'The current restartHold.id from session job list',
       },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.add',
+    description:
+      'Record a standing directive that every later lead read shows in full until it is replaced or retired.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['text'],
+    params: [
+      { name: 'text', type: 'string', required: true, description: 'The whole instruction' },
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Root task it stands on (default: the declared continuation root)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.replace',
+    description: 'Replace a current standing directive. The old one stays listed as superseded.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'text'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      { name: 'text', type: 'string', required: true, description: 'The whole new instruction' },
+      { name: 'reason', type: 'string', required: false, description: 'Why it changed' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.retire',
+    description: 'Withdraw a current standing directive. It stays listed as retired.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      { name: 'reason', type: 'string', required: true, description: 'Why it no longer applies' },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },

@@ -616,8 +616,15 @@ describe('preserved audit failure modes against synthetic project stores', () =>
         ?.invalid_at,
     ).toBeTypeOf('string');
     if (!receipt) throw new Error('Expected reversible repair receipt');
-    const restored = await runKnowledgeDoctor(root, { rollback: receipt.id, budgetMs: 10000 });
-    expect(restored.receipts[0]?.state).toBe('unresolved');
+    // One --fix also completes a missing decision backlink; whole-state rollback undoes newest first.
+    expect(applied.receipts.map((entry) => entry.action?.operation)).toEqual([
+      'knowledge.quarantine-stubs',
+      'knowledge.repair-supersede-links',
+    ]);
+    for (const { id } of [...applied.receipts].reverse()) {
+      const restored = await runKnowledgeDoctor(root, { rollback: id, budgetMs: 10000 });
+      expect(restored.receipts[0]?.state).toBe('unresolved');
+    }
     expect(
       db?.prepare("SELECT invalid_at FROM main.brain_observations WHERE id = 'stub'").get()
         ?.invalid_at,

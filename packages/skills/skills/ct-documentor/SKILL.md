@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.50.0
+version: 3.51.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,13 +16,13 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.50.0
+  version: 3.51.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/docs.ts
     - packages/contracts/src/docs-taxonomy.ts
-  lastReviewed: 2026-12-18
+  lastReviewed: 2026-12-25
   stability: stable
 ---
 
@@ -246,10 +246,14 @@ Before adding a new doc, ALWAYS ask: is this **a new doc**, **a change to an exi
 
 **Canonical discovery path**: `cleo docs list` (browse by owner/type) → `cleo docs fetch <slug>` (read). Reserve `cleo docs query --similar <slug>` (ADVANCED — T10163) for near-duplicate collision checks and `cleo docs query "<text>"` for semantic queries.
 
-For identity/hash/head/lineage readback, use `cleo docs fetch <slug> --no-content`:
-it omits inline text and binary bytes while preserving the metadata envelope.
-Default fetch still carries inline content; `--content` or `--decoded` emits raw
-UTF-8. An explicit `--no-content` takes precedence over either raw flag in any order.
+Use `cleo docs fetch <slug> --no-content` to check identity, hash, head and
+lineage without printing inline text or binary bytes. For raw UTF-8, use
+`--content` or `--decoded`. A missing slug suggests a retry that keeps
+`--content`. An explicit `--no-content` takes precedence in either order.
+
+Fetch and list load only the read path. Keep viewer startup, changeset parsing
+and write handlers inside the commands that use them. Check `cleo docs --help`
+for the full command list, including commands loaded on demand.
 
 ### Examples
 

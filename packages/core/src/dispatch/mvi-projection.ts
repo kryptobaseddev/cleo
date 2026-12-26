@@ -569,6 +569,20 @@ export function applyProjectionPlan(
   if (mode === 'full') return data;
   const plan = PROJECTION_PLANS[operation];
   if (!plan) return data;
+  // A note read must also withhold unrequested siblings such as AC rows and runbooks.
+  if (
+    operation === 'tasks.show' &&
+    isRecord(data) &&
+    isRecord(data.task) &&
+    isRecord(data.task.notePage)
+  ) {
+    const { id, title, status, notePage } = data.task;
+    return discloseProjection(data, {
+      task: discloseProjection(data.task, { id, title, status, notePage }),
+      ...('history' in data && { history: data.history }),
+      ...('relations' in data && { relations: data.relations }),
+    });
+  }
   let projected = applySinglePlan(data, plan);
   for (const sibling of plan.also ?? []) projected = applySinglePlan(projected, sibling);
   return projected;
@@ -875,6 +889,9 @@ function reserveResume(
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
   // Keep holds, counts and the registry lookup together, including in the minimal fallback.
   if (isRecord(summary['registeredJobs'])) paths.push(prefix + '/registeredJobs');
+  // T15912: crashed and unknown holders never disappear with a cut section.
+  for (const key of ['crashedSessions', 'unknownHolders'])
+    if (isRecord(summary[key])) paths.push(prefix + '/' + key);
   // Leave room for the cut marker and native section commands.
   const allowance = cap - 1024;
   if (jsonBytes(summary) <= allowance) return { paths };
@@ -1003,6 +1020,7 @@ function projectHandoffRead(root: Record<string, unknown>) {
 
 /** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
 function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed: string[]) {
+  if (isRecord(root['worktreeRecovery'])) paths.push('/worktreeRecovery');
   const resume = root['resume'];
   if (isRecord(resume) && Array.isArray(resume['ready'])) {
     // Match ResumeSummary's ten IDs. open.ready and next carry the total and board command.
@@ -1310,6 +1328,14 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
       jobs['preview'] = [];
       jobs['truncated'] = true;
+    }
+    // The count and the command that lists the rest stay.
+    for (const [key, rows] of [
+      ['unknownHolders', 'holders'],
+      ['crashedSessions', 'sessions'],
+    ] as const) {
+      const group = summary[key];
+      if (isRecord(group) && jsonBytes(minimal) > capBytes) group[rows] = [];
     }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }

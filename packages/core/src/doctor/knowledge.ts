@@ -21,6 +21,7 @@ import type {
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import type {
   KnowledgePreparedRepairProposal,
+  KnowledgeRepairAction,
   KnowledgeRepairAttemptFailure,
   KnowledgeRepairAttemptOutcome,
   KnowledgeRepairCancellation,
@@ -32,12 +33,14 @@ import type {
   KnowledgeRepairPreparation,
   KnowledgeRepairRecoveredState,
   KnowledgeRepairResource,
+  KnowledgeWithheldRepair,
 } from '@cleocode/contracts/knowledge-health';
 import { z } from 'zod';
 import { loadProjectInfo } from '../config/registry.js';
 import { scanBrainGraphOrphans } from '../memory/brain-doctor.js';
 import { pruneObservationStubs, restoreObservationStubs } from '../memory/brain-stub-prune.js';
 import { linkDecisionToCodeEvidence } from '../memory/decision-cross-link.js';
+import type * as SupersedeRepair from '../memory/supersede-repair.js';
 import { generateProjectHash } from '../nexus/hash.js';
 import { assessKnowledgeCoverage, readKnowledgeIndexAssessment } from '../nexus/knowledge.js';
 import { NEXUS_IDENTITY_REMEDY_COMMAND } from '../nexus/stored-roots.js';
@@ -54,9 +57,28 @@ import {
   OperationExecutionError,
 } from '../store/background-ops.js';
 import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
+import {
+  type DecisionSupersedeLinkRepair,
+  readObservationSupersedeImages,
+  repairDecisionSupersedeLinksNative,
+  restoreDecisionSupersedeSnapshotsNative,
+  restoreObservationSupersedesNative,
+  supersedeObservationsNative,
+} from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusDb } from '../store/nexus-sqlite.js';
 import { getDb, getNativeDb } from '../store/sqlite.js';
+
+/** Look-alike decision pairs listed one by one; the full count is always reported. */
+const MAX_LISTED_SIMILARITY_PAIRS = 100;
+
+/** Supersede-repair scanners and planners, loaded only when an assessment or repair runs. */
+type SupersedeRepairModule = typeof SupersedeRepair;
+
+/** Load the supersede-repair module outside any transaction; its users are synchronous. */
+function loadSupersedeRepair(): Promise<SupersedeRepairModule> {
+  return import('../memory/supersede-repair.js');
+}
 
 const evidenceSchema = z.object({
   id: z.string(),
@@ -71,6 +93,8 @@ const actionSchema = z.object({
   operation: z.enum([
     'knowledge.quarantine-stubs',
     'knowledge.supersede-decision',
+    'knowledge.repair-supersede-links',
+    'knowledge.merge-empty-session-summaries',
     'knowledge.rollback',
   ]),
   arguments: z.record(
@@ -174,7 +198,8 @@ const storedRepairSchema = z.object({
   postHash: z.string(),
   proposalHash: z.string(),
   rolledBack: z.boolean(),
-  decisions: z.array(decisionSchema),
+  // Kept out of readState: a new hashed field would strand every earlier receipt.
+  decisions: z.array(decisionSchema.extend({ outcome: z.string().nullable().optional() })),
   quarantine: z
     .object({
       applied: z.boolean(),
@@ -189,6 +214,22 @@ const storedRepairSchema = z.object({
       quarantinedIds: z.array(z.string()).optional(),
     })
     .nullable(),
+  mergedObservations: z
+    .object({
+      supersededAt: z.string(),
+      links: z.array(z.object({ id: z.string(), survivorId: z.string() })),
+      before: z.array(
+        z.object({
+          id: z.string(),
+          supersededBy: z.string().nullable(),
+          invalidAt: z.string().nullable(),
+          citationCount: z.number(),
+          updatedAt: z.string().nullable(),
+        }),
+      ),
+    })
+    .nullable()
+    .optional(),
 });
 
 const preparedProposalSchema = proposalSchema
@@ -285,6 +326,99 @@ function stateHash(db: DatabaseSync): string {
   return hash(JSON.stringify(readState(db)));
 }
 
+/** What the retained repair receipts settle for a fresh assessment. */
+interface RepairHistory {
+  /** Decision pairs, as `previousId->successorId`, a sourced review in force replaced. */
+  replaced: Set<string>;
+  /** Decision pairs a sourced review in force unlinked. */
+  released: Set<string>;
+  /** Automatic repairs a caller rolled back, keyed `operation:recordId`. */
+  rolledBack: Map<string, KnowledgeRepairReceipt>;
+}
+
+/** Read every retained repair receipt once; an unreadable one settles nothing. */
+function readRepairHistory(db: DatabaseSync): RepairHistory {
+  const history: RepairHistory = {
+    replaced: new Set(),
+    released: new Set(),
+    rolledBack: new Map(),
+  };
+  const rows = db
+    .prepare(
+      `SELECT value, EXISTS (SELECT 1 FROM main._nexus_meta b
+           WHERE b.key = 'knowledge_rollback:' || substr(r.key, length('knowledge_repair:') + 1)) AS undone
+         FROM main._nexus_meta r WHERE key LIKE 'knowledge_repair:%' ORDER BY rowid`,
+    )
+    .all();
+  for (const row of rows) {
+    if (typeof row.value !== 'string') continue;
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(row.value);
+    } catch {
+      continue;
+    }
+    const repair = storedRepairSchema.safeParse(parsedJson).data;
+    const action = repair?.receipt.action;
+    if (!repair || !action) continue;
+    const { previousId, successorId } = action.arguments;
+    const sourced = typeof previousId === 'string' && typeof successorId === 'string';
+    if (repair.rolledBack || row.undone) {
+      if (sourced) continue;
+      const recordIds =
+        repair.quarantine?.quarantinedIds ??
+        repair.mergedObservations?.links.map((link) => link.id) ??
+        repair.decisions.map((decision) => decision.id);
+      for (const id of recordIds)
+        history.rolledBack.set(`${action.operation}:${id}`, repair.receipt);
+      continue;
+    }
+    if (repair.receipt.state !== 'repaired' || !sourced) continue;
+    const pair = `${previousId}->${successorId}`;
+    if (action.operation === 'knowledge.supersede-decision') history.replaced.add(pair);
+    if (action.operation === 'knowledge.repair-supersede-links') history.released.add(pair);
+  }
+  return history;
+}
+
+/**
+ * Plan a `knowledge.repair-supersede-links` proposal. `decisionIds` names rows
+ * with a structural defect, which need no source. `previousId` and
+ * `successorId` name one intact link, removed only on a caller-reviewed source.
+ */
+function planSupersedeLinkRepairs(
+  db: DatabaseSync,
+  proposal: KnowledgeRepairProposal,
+  projectRoot: string,
+  repairModule: SupersedeRepairModule,
+): DecisionSupersedeLinkRepair[] {
+  const { decisionIds, previousId, successorId } = proposal.action.arguments;
+  const { decisions } = readState(db);
+  if (previousId === undefined && successorId === undefined) {
+    const plan = repairModule.planBrokenDecisionLinkRepairs(
+      decisions,
+      Array.isArray(decisionIds) ? decisionIds : [],
+    );
+    // @sync-invariant none:input-shape requested decisionIds must match live broken links before any write
+    if (!plan.ok) throw new KnowledgeRepairError('E_REPAIR_SOURCE', plan.reason);
+    return plan.repairs;
+  }
+  const previous = decisions.find((row) => row.id === previousId);
+  const successor = decisions.find((row) => row.id === successorId);
+  const repairs =
+    previous && successor && previous !== successor && decisionIds === undefined
+      ? repairModule.planDecisionLinkRemoval(previous, successor)
+      : [];
+  if (!previous || !successor || repairs.length === 0)
+    // @sync-invariant none:input-shape a link removal must name one link the store records
+    throw new KnowledgeRepairError(
+      'E_REPAIR_INPUT',
+      'Removing an intact link requires the previousId and successorId of one recorded link.',
+    );
+  validateAuthoritySources(db, proposal, previous, successor, projectRoot);
+  return repairs;
+}
+
 /** Read the complete authentic original snapshot; legacy receipts require their conservative recovery path. */
 function rollbackSnapshot(db: DatabaseSync, proposal: KnowledgeRepairProposal, root: string) {
   const id = proposal.action.arguments.receiptId;
@@ -319,7 +453,11 @@ function rollbackSnapshot(db: DatabaseSync, proposal: KnowledgeRepairProposal, r
       'Receipt lacks current scoped recovery authority; inspect its retained history.',
     );
   const affected = execution.resources.filter((resource) => resource.role === 'affected');
-  const expectedIds = stored.quarantine?.quarantinedIds ?? stored.decisions.map((row) => row.id);
+  const expectedIds =
+    stored.quarantine?.quarantinedIds ??
+    (stored.mergedObservations
+      ? [...new Set(stored.mergedObservations.links.flatMap((link) => [link.id, link.survivorId]))]
+      : stored.decisions.map((row) => row.id));
   if (
     !affected.length ||
     affected.some((resource) => resource.kind === 'file') ||
@@ -357,6 +495,7 @@ function repairResources(
   db: DatabaseSync,
   proposal: KnowledgeRepairProposal,
   projectRoot: string,
+  repairModule: SupersedeRepairModule,
 ): KnowledgeRepairResource[] {
   const resources: KnowledgeRepairResource[] = [];
   const capture = (kind: 'decision' | 'observation', id: string, role: 'affected' | 'source') => {
@@ -367,6 +506,22 @@ function repairResources(
         : db.prepare('SELECT * FROM main.brain_observations WHERE id = ?').get(id);
     if (!row) throw new KnowledgeRepairError('E_REPAIR_SOURCE', `Missing ${kind} resource ${id}`);
     resources.push({ kind, id, role, beforeHash: hash(JSON.stringify(row)) });
+  };
+  const captureSources = () => {
+    const { decisions } = readState(db);
+    for (const source of proposal.evidence) {
+      if (source.source === 'file') {
+        resources.push({
+          kind: 'file',
+          id: source.id,
+          role: 'source',
+          beforeHash: hash(readFileSync(resolve(projectRoot, source.id), 'utf8')),
+        });
+      } else if (source.source === 'memory') {
+        const kind = decisions.some((row) => row.id === source.id) ? 'decision' : 'observation';
+        capture(kind, source.id, 'source');
+      }
+    }
   };
   if (proposal.action.operation === 'knowledge.rollback') {
     const original = rollbackSnapshot(db, proposal, projectRoot);
@@ -389,6 +544,23 @@ function repairResources(
   } else if (proposal.action.operation === 'knowledge.quarantine-stubs') {
     for (const id of pruneObservationStubs(db, false).candidateIds ?? [])
       capture('observation', id, 'affected');
+  } else if (proposal.action.operation === 'knowledge.repair-supersede-links') {
+    for (const repair of planSupersedeLinkRepairs(db, proposal, projectRoot, repairModule))
+      capture('decision', repair.decisionId, 'affected');
+    if (proposal.action.arguments.previousId !== undefined) captureSources();
+  } else if (proposal.action.operation === 'knowledge.merge-empty-session-summaries') {
+    const decoded = repairModule.decodeObservationMergeLinks(proposal.action.arguments.links);
+    if (!decoded.ok)
+      // @sync-invariant none:input-shape session-summary merge requires valid "<id>-><survivorId>" links
+      throw new KnowledgeRepairError('E_REPAIR_INPUT', decoded.reason);
+    const valid = repairModule.validateEmptySessionSummaryMergeLinks(db, decoded.links);
+    if (!valid.ok)
+      // @sync-invariant none:input-shape session-summary merge targets must be current empty duplicate summaries
+      throw new KnowledgeRepairError('E_REPAIR_SOURCE', valid.reason);
+    for (const link of decoded.links) {
+      capture('observation', link.id, 'affected');
+      capture('observation', link.survivorId, 'affected');
+    }
   } else if (proposal.action.operation === 'knowledge.supersede-decision') {
     const previousId = proposal.action.arguments.previousId;
     const successorId = proposal.action.arguments.successorId;
@@ -409,21 +581,7 @@ function repairResources(
     validateAuthoritySources(db, proposal, previous, successor, projectRoot);
     capture('decision', previousId, 'affected');
     capture('decision', successorId, 'affected');
-    for (const source of proposal.evidence) {
-      if (source.source === 'file') {
-        resources.push({
-          kind: 'file',
-          id: source.id,
-          role: 'source',
-          beforeHash: hash(readFileSync(resolve(projectRoot, source.id), 'utf8')),
-        });
-      } else if (source.source === 'memory') {
-        const kind = state.decisions.some((row) => row.id === source.id)
-          ? 'decision'
-          : 'observation';
-        capture(kind, source.id, 'source');
-      }
-    }
+    captureSources();
   } else throw new KnowledgeRepairError('E_REPAIR_INPUT', 'Unsupported repair resource action.');
   return resources.sort(
     (left, right) => left.kind.localeCompare(right.kind) || left.id.localeCompare(right.id),
@@ -525,6 +683,7 @@ export async function prepareKnowledgeRepair(
         throw new KnowledgeRepairError('E_REPAIR_ASSESSMENT', coverage.reasons.join('; '));
       await getBrainDb(root);
       const assessment = await readKnowledgeIndexAssessment(root);
+      const repairModule = await loadSupersedeRepair();
       context.assertActive();
       const db = getBrainNativeDb(root);
       if (!db)
@@ -538,7 +697,7 @@ export async function prepareKnowledgeRepair(
           'E_REPAIR_STALE',
           'Repair preconditions changed; reassess before preparation.',
         );
-      const resources = repairResources(db, proposal, root);
+      const resources = repairResources(db, proposal, root, repairModule);
       const prepared: KnowledgePreparedRepairProposal = preparedProposalSchema.parse({
         ...proposal,
         version: 1,
@@ -1331,10 +1490,13 @@ async function executePreparedKnowledgeRepair(
         );
       const originalAssessment = assessmentBytes(db);
       const assessment = await readKnowledgeIndexAssessment(root);
-      const report = await runKnowledgeDoctor(root, {
-        dryRun: true,
-        budgetMs: context.remainingMs(),
-      });
+      const repairModule = await loadSupersedeRepair();
+      const report = await assessKnowledge(
+        root,
+        { dryRun: true, budgetMs: context.remainingMs() },
+        context.deadlineAt,
+        true,
+      );
       context.assertActive();
       if (
         report.health.coverage.maintenanceState === 'pending' ||
@@ -1360,7 +1522,7 @@ async function executePreparedKnowledgeRepair(
           (prepared.action.operation !== 'knowledge.rollback' &&
             (assessmentBytes(db) !== originalAssessment ||
               stateHash(db) !== prepared.expectedStateHash)) ||
-          JSON.stringify(repairResources(db, prepared, root)) !==
+          JSON.stringify(repairResources(db, prepared, root, repairModule)) !==
             JSON.stringify(prepared.resources) ||
           (prepared.rollback !== undefined &&
             JSON.stringify(rollbackSnapshot(db, prepared, root).reference) !==
@@ -1419,6 +1581,7 @@ async function executePreparedKnowledgeRepair(
                   root,
                   store.get(jobId)!.attempts,
                   startedAt,
+                  repairModule,
                 );
           const eventIds = ['started', 'verified', 'committed'].map(
             (stage) => `${jobId}:${lease.epoch}:${stage}`,
@@ -1670,7 +1833,9 @@ function validateAuthoritySources(
     typeof args.sourcePolicyStatement === 'string' &&
     args.sourcePolicyStatement.trim().length > 0 &&
     mappedSource?.excerpt?.includes(args.sourcePolicyStatement);
-  if (!explicitReplacement && !callerReviewed) {
+  // A replacement directive is a reason to keep a link, never to remove it.
+  const removesLink = proposal.action.operation === 'knowledge.repair-supersede-links';
+  if (!callerReviewed && (removesLink || !explicitReplacement)) {
     throw new KnowledgeRepairError(
       'E_REPAIR_SOURCE',
       'Provide an explicit replacement directive or a caller-reviewed source mapping with scope, decision hashes, exact policy statement, and rationale. CLEO validates provenance; semantic relevance remains the responsibility of the calling agent.',
@@ -1686,6 +1851,7 @@ function applyProposalBody(
   projectRoot: string,
   attempt: number,
   startedAt: string,
+  repairModule: SupersedeRepairModule,
 ): KnowledgeRepairReceipt {
   const prior = readReceipt(db, proposal.id);
   if (prior) {
@@ -1715,8 +1881,9 @@ function applyProposalBody(
     );
   }
   const previous = readState(db);
-  const snapshots: z.infer<typeof decisionSchema>[] = [];
+  const snapshots: z.infer<typeof storedRepairSchema>['decisions'] = [];
   let quarantine: z.infer<typeof storedRepairSchema>['quarantine'] = null;
+  let mergedObservations: z.infer<typeof storedRepairSchema>['mergedObservations'] = null;
   if (proposal.action.operation === 'knowledge.quarantine-stubs') {
     const applied = pruneObservationStubs(db, true);
     quarantine = {
@@ -1730,6 +1897,55 @@ function applyProposalBody(
         'Quarantine count did not match the observed candidates.',
       );
     }
+  } else if (proposal.action.operation === 'knowledge.repair-supersede-links') {
+    const repairs = planSupersedeLinkRepairs(db, proposal, projectRoot, repairModule);
+    const readOutcome = db.prepare('SELECT outcome FROM main.brain_decisions WHERE id = ?');
+    const previousById = new Map(previous.decisions.map((row) => [row.id, row]));
+    for (const { decisionId } of repairs) {
+      const row = previousById.get(decisionId);
+      const outcome = readOutcome.get(decisionId)?.outcome;
+      if (row) snapshots.push({ ...row, outcome: typeof outcome === 'string' ? outcome : null });
+    }
+    repairDecisionSupersedeLinksNative(db, repairs);
+    const verifiedById = new Map(readState(db).decisions.map((row) => [row.id, row]));
+    for (const repair of repairs) {
+      const row = verifiedById.get(repair.decisionId);
+      if (
+        !row ||
+        (repair.clearSupersededBy && (row.superseded_by !== null || row.invalid_at !== null)) ||
+        (repair.supersedes !== undefined && row.supersedes !== repair.supersedes)
+      ) {
+        // @sync-invariant none:local-only postcondition verification aborts repair transaction
+        throw new KnowledgeRepairError(
+          'E_REPAIR_VERIFY',
+          `Supersede links on ${repair.decisionId} were not corrected.`,
+        );
+      }
+    }
+  } else if (proposal.action.operation === 'knowledge.merge-empty-session-summaries') {
+    const decoded = repairModule.decodeObservationMergeLinks(proposal.action.arguments.links);
+    if (!decoded.ok) {
+      // @sync-invariant none:input-shape malformed observation merge links refused before mutation
+      throw new KnowledgeRepairError('E_REPAIR_INPUT', decoded.reason);
+    }
+    const valid = repairModule.validateEmptySessionSummaryMergeLinks(db, decoded.links);
+    if (!valid.ok) {
+      // @sync-invariant none:input-shape observation merge preconditions refused before mutation
+      throw new KnowledgeRepairError('E_REPAIR_SOURCE', valid.reason);
+    }
+    const touchedIds = [
+      ...new Set(decoded.links.flatMap((link) => [link.id, link.survivorId])),
+    ].sort();
+    const before = readObservationSupersedeImages(db, touchedIds);
+    const applied = supersedeObservationsNative(db, decoded.links, startedAt);
+    if (applied.length !== decoded.links.length) {
+      // @sync-invariant none:local-only postcondition verification aborts repair transaction
+      throw new KnowledgeRepairError(
+        'E_REPAIR_VERIFY',
+        'Merged empty session-summary count did not match proposed links.',
+      );
+    }
+    mergedObservations = { supersededAt: startedAt, links: applied, before };
   } else if (proposal.action.operation === 'knowledge.supersede-decision') {
     const oldId = proposal.action.arguments.previousId;
     const newId = proposal.action.arguments.successorId;
@@ -1808,6 +2024,7 @@ function applyProposalBody(
       rolledBack: false,
       decisions: snapshots,
       quarantine,
+      mergedObservations,
     }),
   );
   return receipt;
@@ -1818,6 +2035,7 @@ function applyProposal(
   proposal: KnowledgeRepairProposal,
   result: KnowledgeDoctorResult,
   projectRoot: string,
+  repairModule: SupersedeRepairModule,
 ): KnowledgeRepairReceipt {
   let attempt = 1;
   const startedAt = new Date().toISOString();
@@ -1825,7 +2043,15 @@ function applyProposal(
   try {
     const priorAttempt = readReceipt(db, proposal.id)?.receipt.attempt;
     if (priorAttempt !== undefined) attempt = priorAttempt + 1;
-    const receipt = applyProposalBody(db, proposal, result, projectRoot, attempt, startedAt);
+    const receipt = applyProposalBody(
+      db,
+      proposal,
+      result,
+      projectRoot,
+      attempt,
+      startedAt,
+      repairModule,
+    );
     db.exec('COMMIT');
     return receipt;
   } catch (error) {
@@ -1958,10 +2184,22 @@ function applyRollbackBody(
         'Rollback did not restore every quarantined record.',
       );
   }
-  for (const row of original.stored.decisions)
-    db.prepare(
-      'UPDATE main.brain_decisions SET invalid_at=?,superseded_by=?,supersedes=?,confirmation_state=? WHERE id=?',
-    ).run(row.invalid_at, row.superseded_by, row.supersedes, row.confirmation_state, row.id);
+  if (original.stored.mergedObservations) {
+    const restored = restoreObservationSupersedesNative(
+      db,
+      original.stored.mergedObservations.links,
+      original.stored.mergedObservations.before,
+      [],
+      original.stored.mergedObservations.supersededAt,
+    );
+    if (restored.restored !== original.stored.mergedObservations.links.length)
+      // @sync-invariant none:local-only rollback postcondition verification aborts transaction
+      throw new KnowledgeRepairError(
+        'E_REPAIR_VERIFY',
+        'Rollback did not restore every merged empty session summary.',
+      );
+  }
+  restoreDecisionSupersedeSnapshotsNative(db, original.stored.decisions);
   for (const resource of original.affected) {
     const expected = expectedImages.get(resource.id);
     if (
@@ -2048,11 +2286,22 @@ function rollback(db: DatabaseSync, id: string): KnowledgeRepairReceipt {
             'Rollback did not restore every quarantined record.',
           );
       }
-      for (const row of stored.decisions) {
-        db.prepare(
-          'UPDATE main.brain_decisions SET invalid_at = ?, superseded_by = ?, supersedes = ?, confirmation_state = ? WHERE id = ?',
-        ).run(row.invalid_at, row.superseded_by, row.supersedes, row.confirmation_state, row.id);
+      if (stored.mergedObservations) {
+        const restored = restoreObservationSupersedesNative(
+          db,
+          stored.mergedObservations.links,
+          stored.mergedObservations.before,
+          [],
+          stored.mergedObservations.supersededAt,
+        );
+        if (restored.restored !== stored.mergedObservations.links.length)
+          // @sync-invariant none:local-only rollback postcondition verification aborts transaction
+          throw new KnowledgeRepairError(
+            'E_REPAIR_VERIFY',
+            'Rollback did not restore every merged empty session summary.',
+          );
       }
+      restoreDecisionSupersedeSnapshotsNative(db, stored.decisions);
       stored.rolledBack = true;
       stored.receipt.state = 'unresolved';
       stored.receipt.reasons.push('Repair rolled back to the captured previous state.');
@@ -2117,12 +2366,154 @@ export function graphCoverageFinding(coverage: KnowledgeCoverage): KnowledgeRepa
   };
 }
 
+/** Keep the newest state of each receipt and show it on the finding it settles. */
+function settleReceipts(result: KnowledgeDoctorResult): void {
+  result.receipts = [...new Map(result.receipts.map((receipt) => [receipt.id, receipt])).values()];
+  for (const receipt of result.receipts) {
+    const finding = result.health.findings.find((entry) => entry.id === receipt.findingId);
+    if (finding) {
+      finding.state = receipt.state;
+      finding.recovery = receipt.recovery;
+    }
+  }
+}
+
+/**
+ * Apply every automatic repair the first assessment offers, each through `apply`
+ * and each against a fresh assessment, since one repair changes the state the
+ * next one guards. A refused repair is reported and the others still run; when
+ * nothing could be applied, the first refusal is thrown.
+ */
+async function repairAutomatically(
+  projectRoot: string,
+  deadline: number,
+  options: Pick<KnowledgeDoctorOptions, 'taskId' | 'decisionId'>,
+  apply: (
+    proposal: KnowledgeRepairProposal,
+    report: KnowledgeDoctorResult,
+  ) => Promise<KnowledgeRepairReceipt>,
+  proposalId?: string,
+): Promise<KnowledgeDoctorResult> {
+  const assess = (scope: KnowledgeDoctorOptions, repairsOnly: boolean) =>
+    assessKnowledge(
+      projectRoot,
+      { ...scope, dryRun: true, budgetMs: Math.max(0, deadline - Date.now()) },
+      deadline,
+      repairsOnly,
+    );
+  const result = await assess({ taskId: options.taskId, decisionId: options.decisionId }, false);
+  result.dryRun = false;
+  const withheldIds = new Set(result.withheld?.map((entry) => entry.proposalId));
+  const offered = result.proposals.filter((proposal) => !withheldIds.has(proposal.id));
+  const queue = offered.filter((proposal) => !proposalId || proposal.id === proposalId);
+  if (offered.length > 0 && queue.length === 0)
+    // @sync-invariant none:input-shape a pinned proposal id must name an assessed automatic repair
+    throw new KnowledgeRepairError(
+      'E_REPAIR_INPUT',
+      '--proposal-id differs from the assessed proposal.',
+    );
+  const applied: KnowledgeRepairReceipt[] = [];
+  let refusal: Error | undefined;
+  let report = result;
+  while (
+    queue[0] &&
+    report.health.coverage.maintenanceState !== 'pending' &&
+    report.health.structure.status !== 'failed'
+  ) {
+    const { findingId } = queue[0];
+    const proposal = report.proposals.find((entry) => entry.findingId === findingId);
+    // An earlier repair can settle a later finding; then nothing is left to apply.
+    if (proposal) {
+      try {
+        applied.push(await apply(proposal, report));
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        // Out of time, not refused: this repair stays in the queue and is reported as remaining.
+        if (Date.now() >= deadline) break;
+        refusal ??= error;
+        result.withheld?.push({
+          proposalId: proposal.id,
+          findingId,
+          reason: error.message,
+          receipt: null,
+        });
+        const finding = result.health.findings.find((entry) => entry.id === findingId);
+        if (finding) finding.state = 'failed';
+      }
+    }
+    queue.shift();
+    if (queue.length > 0) report = await assess({}, true);
+  }
+  if (refusal && applied.length === 0 && queue.length === 0) throw refusal;
+  result.receipts.push(...applied);
+  settleReceipts(result);
+  const { coverage } = result.health;
+  const unfinished = (result.withheld ?? [])
+    .filter((entry) => !entry.receipt || entry.receipt.state === 'failed')
+    .map((entry) => entry.reason);
+  const command = 'cleo doctor knowledge --fix --actor <agent> --budget-ms 30000';
+  if (queue.length > 0)
+    unfinished.push(`${queue.length} automatic repair(s) remain; run ${command} to continue.`);
+  // Too little time even to assess: the default budget would end the same way.
+  if (coverage.maintenanceState === 'pending' && result.proposals.length === 0)
+    coverage.nextAction = command;
+  if (unfinished.length > 0) {
+    coverage.maintenanceState = 'pending';
+    coverage.nextAction = queue.length > 0 ? command : 'cleo doctor knowledge';
+    coverage.reasons.push(...unfinished.filter((reason) => !coverage.reasons.includes(reason)));
+  }
+  return result;
+}
+
+/**
+ * Apply every automatic knowledge repair through the durable prepare and apply
+ * lifecycle, so each one leaves its own job, receipt and rollback.
+ * @param projectRoot - Canonical project identity root.
+ * @param actor - Stable repair caller recorded on every job.
+ * @param deadlineAt - Absolute deadline shared by all repairs of this run.
+ * @param options - Findings to include, and a proposal id that limits the run to one repair.
+ * @returns The first assessment with every new receipt, what was withheld and why, and how many repairs remain.
+ * @throws KnowledgeRepairError when nothing could be applied and a repair was refused.
+ * @remarks A repair whose receipt was rolled back is withheld; the others still run.
+ * @example
+ * ```ts
+ * const report = await fixKnowledge(projectRoot, 'agent-1', Date.now() + 30_000);
+ * ```
+ */
+export async function fixKnowledge(
+  projectRoot: string,
+  actor: string,
+  deadlineAt: number,
+  options: Pick<KnowledgeDoctorOptions, 'taskId' | 'decisionId'> & { proposalId?: string } = {},
+): Promise<KnowledgeDoctorResult> {
+  return repairAutomatically(
+    projectRoot,
+    deadlineAt,
+    options,
+    async (proposal) => {
+      const context = await createKnowledgeRepairInvocation(
+        projectRoot,
+        actor,
+        proposal.id,
+        deadlineAt,
+      );
+      try {
+        const prepared = await prepareKnowledgeRepair(context, proposal);
+        return await applyPreparedKnowledgeRepair(context, prepared.jobId);
+      } finally {
+        context.close();
+      }
+    },
+    options.proposalId,
+  );
+}
+
 /**
  * Assess project knowledge and optionally apply verified foreground repairs.
  * @param projectRoot - Canonical project identity root; source-root selection stays explicit.
  * @param options - Assessment budget, deterministic fix mode, sourced proposal, or receipt recovery.
  * @returns Separate health dimensions, actionable findings, proposals, and durable repair receipts.
- * @remarks Rollback conservatively checks the entire substantive project state, including unrelated later edits. Automatic repair is capped at 25 confirmed stubs and checked against the maintenance deadline before mutation.
+ * @remarks Rollback conservatively checks the entire substantive project state, including unrelated later edits. Only `fix`, `proposal` and `rollback` write; every other call is a read. `fix` applies each automatic repair with its own receipt, withholds a rolled-back one and more than 25 confirmed stubs, and stops at the deadline.
  * @example
  * ```ts
  * const options = { fix: true, dryRun: true };
@@ -2134,6 +2525,29 @@ export async function runKnowledgeDoctor(
   options: KnowledgeDoctorOptions = {},
 ): Promise<KnowledgeDoctorResult> {
   const deadline = Date.now() + Math.max(0, options.budgetMs ?? 2000);
+  if (options.fix && !options.dryRun && !options.proposal && !options.rollback)
+    return repairAutomatically(projectRoot, deadline, options, async (proposal, report) => {
+      const repairModule = await loadSupersedeRepair();
+      const db = getBrainNativeDb(projectRoot);
+      if (!db)
+        // @sync-invariant none:local-only an unavailable store refuses the repair before any write
+        throw new KnowledgeRepairError('E_REPAIR_STORE', 'Project knowledge store is unavailable.');
+      return applyProposal(db, proposal, report, projectRoot, repairModule);
+    });
+  return assessKnowledge(projectRoot, options, deadline);
+}
+
+/**
+ * Run one assessment, or the sourced proposal or rollback in `options`.
+ * `repairsOnly` skips the review-only scans, which no repair depends on, so the
+ * assessments around each repair leave the budget to the repairs.
+ */
+async function assessKnowledge(
+  projectRoot: string,
+  options: KnowledgeDoctorOptions,
+  deadline: number,
+  repairsOnly = false,
+): Promise<KnowledgeDoctorResult> {
   const coverage = await assessKnowledgeCoverage(
     projectRoot,
     undefined,
@@ -2167,6 +2581,7 @@ export async function runKnowledgeDoctor(
     stateHash: '',
     proposals: [],
     receipts: [],
+    withheld: [],
     dryRun: options.dryRun ?? false,
   };
   const defer = (reason: string): KnowledgeDoctorResult => {
@@ -2190,7 +2605,9 @@ export async function runKnowledgeDoctor(
         'SELECT (SELECT COUNT(*) FROM main.brain_decisions) + (SELECT COUNT(*) FROM main.brain_observations) AS total',
       )
       .get();
+    // A repair already under way is bounded by its deadline, not by this guard for default reads.
     if (
+      !repairsOnly &&
       !options.proposal &&
       !options.rollback &&
       (options.budgetMs ?? 2000) <= 2000 &&
@@ -2253,71 +2670,390 @@ export async function runKnowledgeDoctor(
         ],
         recovery: null,
       });
-    const decisionIds = new Set(state.decisions.map((row) => row.id));
-    const dangling = state.decisions.filter(
-      (row) => row.superseded_by && !decisionIds.has(row.superseded_by),
+    const repairModule = await loadSupersedeRepair();
+    const history = readRepairHistory(db);
+    const brokenLinks = repairModule.scanBrokenDecisionLinks(state.decisions);
+    const questionableLinks = repairModule.scanQuestionableDecisionLinks(
+      state.decisions,
+      history.replaced,
     );
+    const declaredReplacements = repairModule.scanDeclaredDecisionReplacements(
+      state.decisions,
+      history.released,
+    );
+    // Half the time left at most, so the review-only scans never cost the repairs their turn.
+    const reviewUntil = repairsOnly ? 0 : Date.now() + Math.max(0, deadline - Date.now()) / 2;
+    const observationEdges = repairModule.scanObservationSupersedeEdges(db, reviewUntil);
+    const similarity = repairModule.scanSimilarityOnlyDecisionPairs(
+      state.decisions,
+      declaredReplacements,
+      reviewUntil,
+    );
+    // Building and printing the report is outside the budget, so its size is capped.
+    const similarityPairs = [...similarity.pairs]
+      .sort((left, right) => right.score - left.score)
+      .slice(0, MAX_LISTED_SIMILARITY_PAIRS);
+    const partialScans = [
+      ...(similarity.scanned < similarity.total
+        ? [
+            `Similarity check stopped at its time budget: scanned ${similarity.scanned} of ${similarity.total} current decisions. Run cleo doctor knowledge --budget-ms 30000 for the rest.`,
+          ]
+        : []),
+      ...(observationEdges.scanned < observationEdges.total
+        ? [
+            `Observation edge check stopped at its time budget: scanned ${observationEdges.scanned} of ${observationEdges.total} supersedes targets. Run cleo doctor knowledge --budget-ms 30000 for the rest.`,
+          ]
+        : []),
+    ];
+    const emptySessionSummaries = repairModule.scanEmptySessionSummaryDuplicates(db);
+    const semanticReasons: string[] = [
+      ...brokenLinks.map((item) => item.reason),
+      ...questionableLinks.map((item) => item.reason),
+      ...(declaredReplacements.length
+        ? [
+            `${declaredReplacements.length} current decision pair(s) declare replacement or amendment wording and require sourced agent resolution.`,
+          ]
+        : []),
+      ...(similarityPairs.length
+        ? [
+            `${similarity.pairs.length} similarity-only current decision pair(s) flagged for review; never replaced automatically.${similarity.pairs.length > similarityPairs.length ? ` Only the ${similarityPairs.length} most similar are listed.` : ''}`,
+          ]
+        : []),
+      ...(observationEdges.totalCurrentObservations > 0
+        ? [
+            `${observationEdges.totalCurrentObservations} current observation(s) sit on the older side of extractor-inferred supersedes edges; flagged for review and never retired automatically.`,
+          ]
+        : []),
+    ];
     result.health.semantics = {
-      status: dangling.length ? 'findings' : 'unavailable',
-      reasons: dangling.length
-        ? dangling.map((row) => `Decision ${row.id} references a missing successor.`)
-        : [
-            'Explicit successor references checked; semantic reconciliation requires the calling agent.',
-          ],
+      status: semanticReasons.length ? 'findings' : 'unavailable',
+      reasons: [
+        ...partialScans,
+        ...(semanticReasons.length
+          ? semanticReasons
+          : [
+              'Explicit successor references checked; semantic reconciliation requires the calling agent.',
+            ]),
+      ],
       evidence: [],
     };
     const graphFinding = graphCoverageFinding(coverage);
     if (graphFinding) result.health.findings.push(graphFinding);
-    const preview = pruneObservationStubs(db, false);
-    if (preview.matched) {
-      const evidence: [KnowledgeEvidenceRef, ...KnowledgeEvidenceRef[]] = [
-        {
-          id: 'confirmed-observation-stubs',
-          projectId: coverage.projectId,
-          source: 'memory',
-          revision: coverage.assessedRevision,
-          precision: 'record',
-        },
-      ];
+    const recordEvidence = (id: string): KnowledgeEvidenceRef => ({
+      id,
+      projectId: coverage.projectId,
+      source: 'memory',
+      revision: coverage.assessedRevision,
+      precision: 'record',
+    });
+    /** List one automatic repair; `withheld` keeps --fix from applying it, never a caller. */
+    const propose = (repair: {
+      idPrefix: string;
+      findingId: string;
+      action: KnowledgeRepairAction;
+      evidenceIds: readonly string[];
+      affectedRecordIds: string[];
+      description: string;
+      verification: string[];
+      withheld?: Pick<KnowledgeWithheldRepair, 'reason' | 'receipt'>;
+    }): void => {
+      const [first, ...rest] = repair.evidenceIds.map(recordEvidence);
+      if (!first) return;
       const proposal: KnowledgeRepairProposal = {
-        id: `quarantine-${result.stateHash.slice(0, 24)}`,
-        findingId: `observation-stubs:${coverage.projectId}`,
+        id: repair.idPrefix,
+        findingId: repair.findingId,
         projectId: coverage.projectId,
         expectedRevision: coverage.assessedRevision,
         expectedStateHash: result.stateHash,
+        action: repair.action,
+        evidence: [first, ...rest],
+      };
+      // Use the same complete resource images that preparation guards. Retrieval
+      // changes usage metadata outside readState; a fresh assessment must not
+      // reuse the immutable pending job whose full-row preconditions are stale.
+      proposal.id = `${repair.idPrefix}-${hash(
+        JSON.stringify([
+          proposal.projectId,
+          proposal.expectedRevision,
+          proposal.expectedStateHash,
+          repairResources(db, proposal, projectRoot, repairModule),
+        ]),
+      ).slice(0, 24)}`;
+      result.proposals.push(proposal);
+      const previousAttempt = readReceipt(db, proposal.id)?.receipt;
+      const failed = previousAttempt?.state === 'failed' ? previousAttempt : undefined;
+      if (failed) result.receipts.push(failed);
+      const withheld =
+        repair.withheld ??
+        (failed && failed.attempt >= 3
+          ? {
+              reason:
+                'Automatic repair failed three times for unchanged source state; inspect the failed receipt before retrying.',
+              receipt: failed,
+            }
+          : undefined);
+      if (withheld)
+        result.withheld?.push({
+          proposalId: proposal.id,
+          findingId: proposal.findingId,
+          ...withheld,
+        });
+      result.health.findings.push({
+        id: proposal.findingId,
+        projectId: coverage.projectId,
+        affectedRecordIds: repair.affectedRecordIds,
+        description: repair.withheld
+          ? `${repair.description} ${repair.withheld.reason}`
+          : repair.description,
+        evidence: proposal.evidence,
+        repairClass: 'automatic',
+        state: failed ? 'failed' : withheld ? 'unresolved' : 'pending',
+        proposedAction: proposal.action,
+        verification: repair.verification,
+        recovery: null,
+      });
+    };
+    /** Split records so a rolled-back repair is withheld without holding back the others. */
+    const splitRolledBack = <T>(
+      operation: string,
+      items: readonly T[],
+      idOf: (item: T) => string,
+    ) => {
+      const receiptOf = (item: T) => history.rolledBack.get(`${operation}:${idOf(item)}`);
+      const held = items.filter((item) => receiptOf(item));
+      const receipt = held[0] && receiptOf(held[0]);
+      return [
+        { items: items.filter((item) => !receiptOf(item)), suffix: '', withheld: undefined },
+        {
+          items: held,
+          suffix: ':rolled-back',
+          withheld: receipt && {
+            reason: `Receipt ${receipt.id} was rolled back, so --fix skips this repair; to apply it again, submit the proposal with --prepare under a new id.`,
+            receipt,
+          },
+        },
+      ].filter((group) => group.items.length > 0);
+    };
+    const preview = pruneObservationStubs(db, false);
+    if (preview.matched) {
+      const stubIds = [...(preview.candidateIds ?? preview.sample.map((row) => row.id))];
+      // The quarantine predicate takes every stub, so one rolled-back stub withholds it whole.
+      const undone = splitRolledBack('knowledge.quarantine-stubs', stubIds, (id) => id).find(
+        (group) => group.withheld,
+      );
+      propose({
+        idPrefix: 'quarantine',
+        findingId: `observation-stubs:${coverage.projectId}`,
         action: {
           operation: 'knowledge.quarantine-stubs',
           arguments: {},
           prerequisites: ['Only the existing narrow stub predicates may match.'],
         },
-        evidence,
-      };
-      // Use the same complete resource images that preparation guards. Retrieval
-      // changes usage metadata outside readState; a fresh assessment must not
-      // reuse the immutable pending job whose full-row preconditions are stale.
-      proposal.id = `quarantine-${hash(
-        JSON.stringify([
-          proposal.projectId,
-          proposal.expectedRevision,
-          proposal.expectedStateHash,
-          repairResources(db, proposal, projectRoot),
-        ]),
-      ).slice(0, 24)}`;
-      result.proposals.push(proposal);
-      const previousAttempt = readReceipt(db, proposal.id);
-      if (previousAttempt?.receipt.state === 'failed')
-        result.receipts.push(previousAttempt.receipt);
-      result.health.findings.push({
-        id: proposal.findingId,
-        projectId: coverage.projectId,
-        affectedRecordIds: [...(preview.candidateIds ?? preview.sample.map((row) => row.id))],
+        evidenceIds: ['confirmed-observation-stubs'],
+        affectedRecordIds: stubIds,
         description: `${preview.matched} confirmed content-free observation stubs.`,
-        evidence,
-        repairClass: 'automatic',
-        state: previousAttempt?.receipt.state ?? 'pending',
-        proposedAction: proposal.action,
         verification: [
           'All matched rows are retained with a quarantine timestamp and excluded from current retrieval.',
+        ],
+        withheld:
+          undone?.withheld ??
+          (preview.matched > 25
+            ? {
+                reason: 'More than 25 confirmed stubs require explicit proposal submission.',
+                receipt: null,
+              }
+            : undefined),
+      });
+    }
+    for (const group of splitRolledBack(
+      'knowledge.repair-supersede-links',
+      brokenLinks,
+      (item) => item.decisionId,
+    )) {
+      const decisionIds = group.items.map((item) => item.decisionId);
+      propose({
+        idPrefix: 'supersede-links',
+        findingId: `supersede-broken-links:${coverage.projectId}${group.suffix}`,
+        action: {
+          operation: 'knowledge.repair-supersede-links',
+          arguments: { decisionIds },
+          prerequisites: [
+            'Only self-links, links to missing decisions, and missing backlinks are corrected.',
+          ],
+        },
+        evidenceIds: decisionIds,
+        affectedRecordIds: decisionIds,
+        description: `${decisionIds.length} broken decision supersede link(s): ${group.items.map((item) => `${item.decisionId} (${item.kind})`).join(', ')}.`,
+        verification: ['Only the broken columns change; the receipt restores every prior value.'],
+        withheld: group.withheld,
+      });
+    }
+    for (const group of splitRolledBack(
+      'knowledge.merge-empty-session-summaries',
+      emptySessionSummaries.links,
+      (link) => link.id,
+    )) {
+      const survivorIds = [...new Set(group.items.map((link) => link.survivorId))].sort();
+      propose({
+        idPrefix: 'merge-session-summaries',
+        findingId: `empty-session-summaries:${coverage.projectId}${group.suffix}`,
+        action: {
+          operation: 'knowledge.merge-empty-session-summaries',
+          arguments: { links: repairModule.encodeObservationMergeLinks(group.items) },
+          prerequisites: [
+            'Only session summaries that say nothing, or are exact copies, are merged; a summary with content of its own is kept.',
+          ],
+        },
+        evidenceIds: survivorIds,
+        affectedRecordIds: [
+          ...new Set(group.items.flatMap((link) => [link.id, link.survivorId])),
+        ].sort(),
+        description: `${group.items.length} duplicate empty session summaries can be merged into ${survivorIds.length} survivor(s) with a reversible receipt.`,
+        verification: [
+          'Every retired duplicate carries superseded_by and invalid_at pointing at its group survivor; rollback restores exact pre-merge images.',
+        ],
+        withheld: group.withheld,
+      });
+    }
+    for (const link of questionableLinks) {
+      result.health.findings.push({
+        id: `supersede-questionable-link:${link.previousId}:${link.successorId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: [link.previousId, link.successorId],
+        description: `${link.reason} Listed for review only; never changed automatically.`,
+        evidence: [
+          {
+            id: link.previousId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          },
+          {
+            id: link.successorId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          'Read both decisions. If the link is not a replacement, submit knowledge.repair-supersede-links with previousId, successorId and the caller-reviewed source fields of knowledge.supersede-decision; otherwise leave it.',
+        ],
+        recovery: null,
+      });
+    }
+    const decisionsById = new Map(state.decisions.map((row) => [row.id, row]));
+    for (const pair of declaredReplacements) {
+      const previousRow = decisionsById.get(pair.previousId);
+      const successorRow = decisionsById.get(pair.successorId);
+      if (!previousRow || !successorRow) continue;
+      result.health.findings.push({
+        id: `supersede-declared:${pair.previousId}:${pair.successorId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: [pair.previousId, pair.successorId],
+        description: `Current decision ${pair.successorId} says "${pair.excerpt}" while ${pair.previousId} is still current; supply verified source evidence for agent resolution.`,
+        evidence: [
+          {
+            id: pair.previousId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+            contentHash: hash(previousRow.decision),
+          },
+          {
+            id: pair.successorId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+            contentHash: hash(successorRow.decision),
+            excerpt: pair.excerpt,
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: {
+          operation: 'knowledge.supersede-decision',
+          arguments: {
+            previousId: pair.previousId,
+            successorId: pair.successorId,
+            authorityResolution: 'caller-reviewed',
+            scope: coverage.projectId,
+            previousContentHash: hash(previousRow.decision),
+            successorContentHash: hash(successorRow.decision),
+          },
+          prerequisites: [
+            ...(pair.successorAccepted
+              ? []
+              : [
+                  `Successor ${pair.successorId} is not yet in accepted confirmation_state; confirm authority before superseding ${pair.previousId}.`,
+                ]),
+            'Calling agent must verify full replacement vs partial narrowing and supply verified source evidence (sourceId, sourcePolicyStatement, rationale, contentHash, excerpt).',
+            'Submit via cleo doctor knowledge --prepare <proposal.json> --actor <agent> then --apply <jobId>; never applied automatically.',
+          ],
+        },
+        verification: [
+          'Verify successor is accepted, source hashes match, and superseded decision preserves historical text.',
+        ],
+        recovery: null,
+      });
+    }
+    for (const pair of similarityPairs) {
+      result.health.findings.push({
+        id: `supersede-similarity:${pair.olderId}:${pair.newerId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: [pair.olderId, pair.newerId],
+        description: `Similarity-only current decision pair (${pair.olderId}, ${pair.newerId}, overlap ${pair.score.toFixed(2)}) flagged for review only; never replaced automatically without an explicit source.`,
+        evidence: [
+          {
+            id: pair.olderId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          },
+          {
+            id: pair.newerId,
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'record',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          'Review both decisions; only submit knowledge.supersede-decision if an explicit external source authorizes replacement.',
+        ],
+        recovery: null,
+      });
+    }
+    if (observationEdges.totalCurrentObservations > 0) {
+      result.health.findings.push({
+        id: `supersede-observation-edges:${coverage.projectId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: observationEdges.sampleIds,
+        description: `${observationEdges.totalCurrentObservations} current observation(s) sit on the older side of extractor-inferred supersedes graph edges; flagged for review only and never retired automatically.`,
+        evidence: [
+          {
+            id: 'brain_page_edges',
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'project',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          'Extractor-inferred supersedes edges require explicit review before retiring any observation.',
         ],
         recovery: null,
       });
@@ -2378,35 +3114,19 @@ export async function runKnowledgeDoctor(
     }
     if (Date.now() >= deadline)
       return defer('Knowledge maintenance exceeded its budget; no automatic repair was applied.');
-    if (options.fix && !options.proposal && preview.matched > 25)
-      return defer(
-        'More than 25 confirmed stubs require explicit proposal submission; no automatic repair was applied.',
-      );
     if (options.dryRun) return result;
-    const exhausted = result.receipts.find(
-      (receipt) => receipt.state === 'failed' && receipt.attempt >= 3,
-    );
-    if (options.fix && exhausted && !options.proposal)
-      return defer(
-        'Automatic repair failed three times for unchanged source state; inspect the failed receipt before retrying.',
-      );
     if (options.rollback) result.receipts.push(rollback(db, options.rollback));
     else if (options.proposal)
       result.receipts.push(
-        applyProposal(db, proposalSchema.parse(options.proposal), result, projectRoot),
+        applyProposal(
+          db,
+          proposalSchema.parse(options.proposal),
+          result,
+          projectRoot,
+          repairModule,
+        ),
       );
-    else if (options.fix && result.proposals[0])
-      result.receipts.push(applyProposal(db, result.proposals[0], result, projectRoot));
-    result.receipts = [
-      ...new Map(result.receipts.map((receipt) => [receipt.id, receipt])).values(),
-    ];
-    for (const receipt of result.receipts) {
-      const finding = result.health.findings.find((entry) => entry.id === receipt.findingId);
-      if (finding) {
-        finding.state = receipt.state;
-        finding.recovery = receipt.recovery;
-      }
-    }
+    settleReceipts(result);
     return result;
   } catch (error) {
     if (error instanceof KnowledgeRepairError) throw error;

@@ -7,6 +7,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MbxRunner } from '../../orchestrate/agentmbx.js';
+import { type MbxRpcClient, MbxRpcTransportError } from '../../orchestrate/agentmbx-rpc.js';
 
 const fault = vi.hoisted(() => ({
   decisions: null as Error | null,
@@ -17,6 +18,7 @@ const fault = vi.hoisted(() => ({
   /** Project id the office lookup returns; null means no office. */
   project: null as string | null,
   mbx: null as MbxRunner | null,
+  rpc: null as MbxRpcClient | null,
 }));
 
 vi.mock('../../sessions/decisions.js', async (original) => {
@@ -51,23 +53,34 @@ vi.mock('../../agents/office.js', async (original) => {
     },
   };
 });
+// Isolate the synthetic provider from the test runner's real harness ancestry.
+vi.mock('../../sessions/terminal-identity.js', async (original) => {
+  const real = await original<typeof import('../../sessions/terminal-identity.js')>();
+  return {
+    ...real,
+    resolveTerminalKeys: (options: Parameters<typeof real.resolveTerminalKeys>[0]) =>
+      real.resolveTerminalKeys({ ...options, ppid: 0 }),
+  };
+});
 vi.mock('../../orchestrate/agentmbx.js', async (original) => {
   const real = await original<typeof import('../../orchestrate/agentmbx.js')>();
   // The real adapter over a fake `agentmbx`: every receipt goes through CLEO's own check.
   return {
     ...real,
     createAgentMbxClient: () =>
-      fault.mbx ? real.createAgentMbxClient(fault.mbx, null) : real.createAgentMbxClient(),
+      fault.mbx ? real.createAgentMbxClient(fault.mbx, fault.rpc) : real.createAgentMbxClient(),
   };
 });
 
 import { writeLeadRecord } from '../../orchestrate/lead-records.js';
 import { allocateScratch, releaseScratch } from '../../paths.js';
 import { registerBackgroundJob } from '../../sessions/background-jobs.js';
-import { getHandoff } from '../../sessions/handoff.js';
+import { getHandoff, readSessionHoldPage } from '../../sessions/handoff.js';
+import { TERMINAL_KEY_SOURCES } from '../../sessions/terminal-identity.js';
 import { awaitBackgroundOps } from '../../store/background-ops.js';
 import { getTaskAccessor } from '../../store/data-accessor.js';
 import { ExodusRunInProgressError } from '../../store/exodus/abort-events.js';
+import { listLeadDirectives } from '../../store/lead-directives.js';
 import { readSessionEnd } from '../../store/session-store.js';
 import { closeAllDatabases, getNativeTasksDb } from '../../store/sqlite.js';
 import { sessionEnd, sessionResume } from '../engine-ops.js';
@@ -78,14 +91,18 @@ const NOTE = 'HOLD for inventory Δ';
 const MAILBOX = 'probe-lead';
 let root: string;
 
-/** A genuine release receipt (AgentMBX 0.5.107). */
+const PROOF = { generation: 'a'.repeat(64), seat_epoch: 0 };
+/** A release receipt bound to the issuing lease. */
 const RECEIPT = {
   id: '5f0c2f0e-7f0a-4c55-9d0a-0e6f0f6f1a01',
   action: 'release',
   status: 'completed',
-  target: { cli: 'claude', session_id: HARNESS, agent: MAILBOX },
-  result: { agent: MAILBOX, released: true, detached: true },
+  expected_epoch: PROOF.seat_epoch,
+  expected_generation: PROOF.generation,
+  target: { cli: 'claude', session_id: HARNESS, agent: MAILBOX, generation: PROOF.generation },
+  result: { agent: MAILBOX, released: true, detached: true, seat_epoch: PROOF.seat_epoch },
 };
+const PENDING_RELEASE = { ...RECEIPT, status: 'pending', result: undefined };
 
 /**
  * A fake `agentmbx` holding {@link MAILBOX} for one provider session.
@@ -109,6 +126,8 @@ function agentmbx({
     idle,
     released: [] as string[],
     /** What `identity result` finds for a release; null when it has no such receipt. */
+    callerIds: false,
+    proof: PROOF as typeof PROOF | null,
     receipt: answer,
     runner: null as MbxRunner | null,
   };
@@ -120,6 +139,7 @@ function agentmbx({
   });
   box.runner = async (args) => {
     const arg = (flag: string) => args[args.indexOf(flag) + 1];
+    if (args[0] === '--version') return { ...ok(''), stdout: '0.5.111' };
     const mine = arg('--cli') === cli && arg('--session') === session;
     if (args[0] === 'status') {
       const bound = mine && box.held && !box.unbound;
@@ -129,7 +149,14 @@ function agentmbx({
       const state = box.held
         ? { state: 'held', holder: box.holder }
         : { state: 'available', claimable: true };
-      return ok({ identities: [{ name, registered: true, retired: false, ...state }] });
+      return ok({
+        project: arg('--project'),
+        ...(args.includes('--release-for') && {
+          release_proof: box.proof,
+          release_request_id: box.callerIds,
+        }),
+        identities: [{ name, registered: true, retired: false, ...state }],
+      });
     }
     if (args[1] === 'result') {
       expect(args[2]).toBe(RECEIPT.id);
@@ -137,6 +164,8 @@ function agentmbx({
     }
     expect(args.slice(0, 2)).toEqual(['identity', 'release']);
     box.released.push(`${arg('--cli')}:${arg('--session')}`);
+    expect(arg('--expected-generation')).toBe(PROOF.generation);
+    expect(arg('--expected-epoch')).toBe('0');
     if (mine && frees) box.held = false;
     return ok(answer);
   };
@@ -172,6 +201,7 @@ beforeEach(async () => {
     seat: false,
     project: null,
     mbx: null,
+    rpc: null,
   });
   root = allocateScratch({ owner: 'session.end', purpose: 'atomic' });
   mkdirSync(join(root, '.cleo'));
@@ -183,6 +213,10 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_DISABLE_AUTO_SYNC', '1');
   vi.stubEnv('CLEO_SESSION_ID', SID);
   vi.stubEnv('CLEO_AGENT_ID', undefined);
+  // A host running Vitest inside an agent must not supply a second provider to the fixture.
+  for (const source of TERMINAL_KEY_SOURCES) {
+    if (source.kind === 'provider') vi.stubEnv(source.envVar, undefined);
+  }
   vi.stubEnv('CLAUDE_CODE_SESSION_ID', HARNESS);
   const store = await getTaskAccessor(root);
   await store.upsertSingleSession({
@@ -217,6 +251,85 @@ afterEach(async () => {
 });
 
 describe('session end (T15648)', () => {
+  it('records the STOPs of its note as standing directives in the same commit (T15642)', async () => {
+    agentmbx();
+    const note = 'Reviewed the queue.\n\nSTOP: no merges until review.\n\nHOLD the tag.';
+    exec(
+      "CREATE TRIGGER refuse_end BEFORE UPDATE ON tasks_sessions WHEN NEW.status = 'ended' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    expect(await sessionEnd(root, note)).toMatchObject({ success: false });
+    expect(await listLeadDirectives(root)).toEqual([]);
+    exec('DROP TRIGGER refuse_end;');
+    expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
+    expect(await listLeadDirectives(root)).toMatchObject([
+      { text: 'STOP: no merges until review.', source: 'session-end', sessionId: SID },
+      { text: 'HOLD the tag.', source: 'session-end', agent: 'lead' },
+    ]);
+    // The same session, resumed and ended again with the same note, adds nothing.
+    expect((await sessionResume(root, SID)).success).toBe(true);
+    const again = await sessionEnd(root, note);
+    expect(again.success ? null : again.error).toBeNull();
+    expect(await listLeadDirectives(root)).toHaveLength(2);
+  });
+
+  it('T15902 checks the remembered task separately from session adoption', async () => {
+    const store = await getTaskAccessor(root);
+    const [session] = await store.loadSessions({ id: SID });
+    if (!session) throw new Error('Missing fixture session');
+    const taskId = 'T001';
+    await store.upsertSingleSession({
+      ...session,
+      taskWork: { taskId, setAt: session.startedAt },
+    });
+    const check = async (state: string) => {
+      const result = await sessionResume(root, SID);
+      expect(result).toMatchObject({
+        success: true,
+        data: { focusClaim: { taskId, state, check: 'cleo claim show ' + taskId } },
+      });
+    };
+
+    await check('expired');
+    expect((await sessionEnd(root, NOTE)).success).toBe(true);
+    await check('unclaimed');
+    expect((await store.loadSingleTask('T001'))?.claim).toBeUndefined();
+    const own = await store.claimTask('T001', { sessionId: SID, agentId: 'lead', mode: 'acquire' });
+    await check('held');
+    expect((await store.loadSingleTask('T001'))?.claim).toEqual(own);
+    await store.unclaimTask('T001', { sessionId: SID, force: false });
+    const other = await store.claimTask('T001', {
+      sessionId: SID,
+      agentId: 'other',
+      mode: 'acquire',
+    });
+    await check('other');
+    expect((await store.loadSingleTask('T001'))?.claim).toEqual(other);
+    const tasks = await import('../../tasks/engine-wrap-ops.js');
+    const offline = vi
+      .spyOn(tasks, 'taskClaimShow')
+      .mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      await check('unknown');
+    } finally {
+      offline.mockRestore();
+    }
+  });
+
+  it('still ends when a STOP cannot be recorded, and says so (T15642)', async () => {
+    agentmbx();
+    exec(
+      "CREATE TRIGGER refuse_hold BEFORE INSERT ON tasks_lead_records BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    );
+    expect(await sessionEnd(root, 'STOP: no merges.')).toMatchObject({
+      success: true,
+      data: {
+        ended: true,
+        warnings: expect.arrayContaining([expect.stringContaining('cleo session directive add')]),
+      },
+    });
+    expect((await readSessionHoldPage(root))?.holds).toMatchObject([{ note: 'STOP: no merges.' }]);
+  });
+
   it('commits handoff, debrief, status and claims together and reports what it released', async () => {
     agentmbx();
     const job = { command: 'watch.sh', purpose: 'watch CI', restartHint: 'run watch.sh' };
@@ -275,7 +388,14 @@ describe('session end (T15648)', () => {
       () => exec('DROP TRIGGER probe'),
     ],
     ['save.verify', () => (fault.readBack = 1), () => (fault.readBack = 0)],
-    ['mail.release', () => void agentmbx({ answer: {}, frees: false }), () => void agentmbx()],
+    [
+      'mail.release',
+      () => void agentmbx({ answer: PENDING_RELEASE, frees: false }),
+      () => {
+        // The original request completed while the end was interrupted.
+        agentmbx().held = false;
+      },
+    ],
     ['seat.release', () => (fault.seat = true), () => (fault.seat = false)],
     [
       'commit',
@@ -395,6 +515,58 @@ describe('session end mailbox (T15648)', () => {
   /** Advice that would end a session with its mailbox unproven. */
   const BYPASS = /agentmbx identity release|CLEO_AGENTMBX_DISABLE|yourself/;
 
+  it('protects a replacement on the very first session end for an old lead', async () => {
+    const box = agentmbx();
+    const { writeLeadRecord } = await import('../../orchestrate/lead-records.js');
+    writeLeadRecord(root, {
+      epicId: 'T100',
+      processes: [],
+      mode: 'detached',
+      cleoSessionId: SID,
+      providerSessionId: HARNESS,
+      providerCli: 'claude',
+      mailbox: MAILBOX,
+      mailboxProof: { generation: 'b'.repeat(64), seatEpoch: 0 },
+      tempDir: null,
+      startedAt: new Date().toISOString(),
+    });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(box.released).toEqual([]);
+    expect(await status()).toBe('active');
+  });
+
+  it('does not release a live legacy lease when the issuing proof is missing', async () => {
+    const box = agentmbx();
+    box.proof = null;
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(box.released).toEqual([]);
+    expect(await status()).toBe('active');
+  });
+
+  it.each([
+    { ...PROOF, generation: 'b'.repeat(64) },
+    { ...PROOF, seat_epoch: 1 },
+  ])('does not retry a refused release against a replacement claim %o', async (next) => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    box.receipt = { ...RECEIPT, status: 'failed', result: undefined };
+    box.proof = next;
+    expect(await sessionEnd(root)).toMatchObject(refused);
+    expect(box.released).toHaveLength(1);
+    expect(box.held).toBe(true);
+  });
+
+  it('does not settle a pending release from a different lease receipt even after unbinding', async () => {
+    const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    box.held = false;
+    box.receipt = { ...RECEIPT, target: { ...RECEIPT.target, generation: 'b'.repeat(64) } };
+    expect(await sessionEnd(root)).toMatchObject(refused);
+    box.receipt = RECEIPT;
+    expect(await sessionEnd(root)).toMatchObject({ success: true });
+    expect(box.released).toHaveLength(1);
+  });
+
   // Each bad receipt comes with exit 0, and the mailbox even reads unbound afterwards.
   it.each<[kind: string, answer: unknown]>([
     ['empty', ''],
@@ -412,6 +584,8 @@ describe('session end mailbox (T15648)', () => {
         result: { ...RECEIPT.result, agent: 'other-lead' },
       },
     ],
+    ['wrong generation', { ...RECEIPT, expected_generation: 'b'.repeat(64) }],
+    ['wrong epoch', { ...RECEIPT, expected_epoch: 1 }],
     ['another session', { ...RECEIPT, target: { ...RECEIPT.target, session_id: 'harness-2' } }],
     ['another provider', { ...RECEIPT, target: { ...RECEIPT.target, cli: 'codex' } }],
     ['no result', { action: 'release', status: 'completed', target: RECEIPT.target }],
@@ -490,6 +664,54 @@ describe('session end mailbox (T15648)', () => {
     expect(freshProcess()).toMatchObject({ handoff: { note: NOTE } });
   });
 
+  it.each([
+    'completed',
+    'missing',
+  ] as const)('saves the id before dispatch and reconciles a lost response (%s)', async (outcome) => {
+    const box = agentmbx();
+    box.callerIds = true;
+    const runner = box.runner!;
+    const ids: string[] = [];
+    fault.mbx = async (args) => {
+      if (args[1] === 'release') {
+        const id = args[args.indexOf('--request-id') + 1]!;
+        ids.push(id);
+        const saved = readSessionEnd(SID, `session_end:${SID}`, root);
+        expect(saved.readerPid).not.toBe(process.pid);
+        expect(JSON.parse(saved.savedJson!)).toMatchObject({
+          mailboxes: [{ receiptId: id, proof: { generation: PROOF.generation, seatEpoch: 0 } }],
+        });
+        if (ids.length === 1) {
+          box.held = outcome === 'missing';
+          return { missing: false, exitCode: null, stdout: '', stderr: 'connection lost' };
+        }
+        box.held = false;
+        return {
+          missing: false,
+          exitCode: 0,
+          stdout: JSON.stringify({ ...RECEIPT, id }),
+          stderr: '',
+        };
+      }
+      if (args[1] === 'result') {
+        expect(args[2]).toBe(ids[0]);
+        return outcome === 'missing'
+          ? { missing: false, exitCode: 3, stdout: '', stderr: 'no identity request with that id' }
+          : {
+              missing: false,
+              exitCode: 0,
+              stdout: JSON.stringify({ ...RECEIPT, id: ids[0] }),
+              stderr: '',
+            };
+      }
+      return runner(args);
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(ids[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(await sessionEnd(root)).toMatchObject(released);
+    expect(ids).toEqual(outcome === 'missing' ? [ids[0], ids[0]] : [ids[0]]);
+  });
+
   it('never submits a pending release twice, and accepts it once it completes', async () => {
     const pending = { ...RECEIPT, status: 'pending', result: undefined };
     const box = agentmbx({ answer: pending, frees: false });
@@ -510,6 +732,63 @@ describe('session end mailbox (T15648)', () => {
     box.held = false;
     expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
     expect(box.released).toHaveLength(1);
+  });
+
+  it.each([
+    'pending',
+    'lost',
+    'malformed',
+    'wrong mailbox',
+  ])('does not reissue an uncertain RPC release on session end (%s)', async (mode) => {
+    const box = agentmbx({ frees: false });
+    const runner = box.runner;
+    if (!runner) throw new Error('no runner');
+    box.receipt =
+      mode === 'wrong mailbox'
+        ? { ...RECEIPT, status: 'failed', target: { ...RECEIPT.target, agent: 'another' } }
+        : { ...RECEIPT, status: 'pending', result: undefined };
+    const lookups: string[] = [];
+    fault.mbx = async (args) => {
+      if (args[1] === 'result') lookups.push(args[2]!);
+      return runner(args);
+    };
+    let releases = 0;
+    fault.rpc = {
+      capabilities: async () => ({
+        agentmbx: '0.5.111',
+        rpc: [1],
+        rpcRevision: 1,
+        verbs: ['identity.release'],
+      }),
+      async call() {
+        releases++;
+        if (mode === 'lost') throw new MbxRpcTransportError('lost response', true);
+        const id = mode === 'malformed' ? '--all' : RECEIPT.id;
+        return {
+          ok: false,
+          code: 'IDENTITY_PENDING',
+          outcome: 'unknown',
+          message: `identity request ${id} is still pending; do not resubmit`,
+          fix: `agentmbx identity result ${id} --json`,
+        };
+      },
+    };
+    expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+    expect(await sessionEnd(root)).toMatchObject({
+      ...refused,
+      error: { ...refused.error, details: { mailbox: { state: 'unresolved' } } },
+    });
+    expect(await status()).toBe('active');
+    const identifiable = mode === 'pending' || mode === 'wrong mailbox';
+    expect(lookups).toEqual(identifiable ? [RECEIPT.id] : []);
+    if (mode === 'pending') {
+      box.receipt = RECEIPT;
+      box.held = false;
+      expect(await sessionEnd(root)).toMatchObject({ success: true, data: { ended: true } });
+      expect(lookups).toEqual([RECEIPT.id, RECEIPT.id]);
+    }
+    expect(releases).toBe(1);
+    expect(box.released).toEqual([]);
   });
 
   it.each<[proof: string, receipt: unknown]>([
@@ -564,8 +843,11 @@ describe('session end mailbox (T15648)', () => {
     expect(box.released).toHaveLength(1);
   });
 
-  it('says that nothing can be looked up when AgentMBX returned no receipt id', async () => {
-    const box = agentmbx({ answer: '', frees: true });
+  it.each([
+    { answer: '', frees: true },
+    { answer: {}, frees: false },
+  ])('keeps an end without a receipt id unresolved even on retry (frees=$frees)', async (input) => {
+    const box = agentmbx(input);
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(await sessionEnd(root)).toMatchObject({
       ...refused,
@@ -663,13 +945,13 @@ describe('session end mailbox (T15648)', () => {
     };
     claim();
     const epoch = seat().epoch;
-    agentmbx({ answer: {}, frees: false });
+    agentmbx({ answer: PENDING_RELEASE, frees: false });
     expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
     expect(seat()).toMatchObject({ holder: 'lead', epoch });
 
     office.releaseOffice(db, { scope, agent: 'lead' });
     claim();
-    agentmbx();
+    agentmbx().held = false;
     expect(await sessionEnd(root)).toMatchObject({
       success: false,
       error: {
@@ -746,7 +1028,7 @@ describe('session end mailbox (T15648)', () => {
     const box = agentmbx({
       cli: 'kimi',
       session: 'kimi-9',
-      answer: { ...RECEIPT, target: { cli: 'kimi', session_id: 'kimi-9', agent: MAILBOX } },
+      answer: { ...RECEIPT, target: { ...RECEIPT.target, cli: 'kimi', session_id: 'kimi-9' } },
     });
     expect(await sessionEnd(root, NOTE)).toMatchObject(released);
     expect(box.released).toEqual(['kimi:kimi-9']);
@@ -762,7 +1044,7 @@ describe('session end mailbox (T15648)', () => {
     exec('DELETE FROM session_terminal_bindings');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
     bind(`env:${envVar}=conv-1`, SID, 'provider');
-    const target = { cli, session_id: 'conv-1', agent: MAILBOX };
+    const target = { ...RECEIPT.target, cli, session_id: 'conv-1' };
     const box = agentmbx({ cli, session: 'conv-1', answer: { ...RECEIPT, target } });
     expect(await sessionEnd(root, NOTE)).toMatchObject(released);
     expect(box.released).toEqual([`${cli}:conv-1`]);
@@ -823,6 +1105,7 @@ describe('session end mailbox (T15648)', () => {
       providerSessionId: HARNESS,
       providerCli: 'claude',
       mailbox: MAILBOX,
+      mailboxProof: { generation: PROOF.generation, seatEpoch: PROOF.seat_epoch },
       tempDir: null,
       startedAt: '2026-12-24T00:00:00.000Z',
     });

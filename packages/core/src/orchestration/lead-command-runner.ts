@@ -26,7 +26,11 @@ import {
   LEAD_RUNNER_TOOL_NAME,
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { type AgentMbxClient, createAgentMbxClient } from '../orchestrate/agentmbx.js';
-import { type LeadRecord, listLeadRecords } from '../orchestrate/lead-records.js';
+import {
+  type LeadRecord,
+  listLeadRecords,
+  rememberLeadMailbox,
+} from '../orchestrate/lead-records.js';
 import { getProjectRoot } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 
@@ -274,7 +278,8 @@ export async function runLeadCommand(
         reason:
           'Dispatch requires the mailbox recorded for this lead session; start with cleo orchestrate lead <epicId>.',
       };
-    const status = await (options.mbxClient ?? createAgentMbxClient()).status({
+    const client = options.mbxClient ?? createAgentMbxClient();
+    const status = await client.status({
       cli: lead.providerCli,
       session: lead.providerSessionId,
     });
@@ -294,6 +299,12 @@ export async function runLeadCommand(
       return {
         allowed: false,
         reason: `Dispatch must report to this lead's held mailbox ${lead.mailbox}; remove --lead-mbx or use that name.`,
+      };
+    if (!(await rememberLeadMailbox(lead, getProjectRoot(options.cwd), client)))
+      return {
+        allowed: false,
+        reason:
+          'The original mailbox claim could not be verified. Check the lead and AgentMBX version before dispatch.',
       };
     env = { ...env, CLEO_LEAD_MAILBOX: lead.mailbox };
   }

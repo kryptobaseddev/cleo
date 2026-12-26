@@ -1,0 +1,2287 @@
+{
+  "timestamp": "2026-12-25T19:53:37.149Z",
+  "cleoVersion": "2026.12.19",
+  "cli": "<staged-main>/node_modules/@cleocode/cleo",
+  "node": "v26.12.1",
+  "runs": 10,
+  "nodeFloor": {
+    "p50": 94.9,
+    "p95": 97.8
+  },
+  "store": {
+    "snapshot": "snapshot-20261225-112936",
+    "sessionId": "<sandbox-session>",
+    "blobsCopied": 2,
+    "globalPathsFenced": 3173
+  },
+  "notes": [
+    "query includes every StatementSync call and every iterate() step (rows consumed lazily)",
+    "work includes the JS side of the store open pass; see hottestFunctions"
+  ],
+  "commands": [
+    {
+      "name": "version",
+      "args": [
+        "--version"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 5.5,
+        "p95": 6.7
+      },
+      "nodeWall": {
+        "p50": 132,
+        "p95": 138.8
+      },
+      "tracedWall": {
+        "p50": 130,
+        "p95": 134
+      },
+      "startup": {
+        "p50": 44.2,
+        "p95": 47
+      },
+      "open": {
+        "p50": 0,
+        "p95": 0
+      },
+      "query": {
+        "p50": 0,
+        "p95": 0
+      },
+      "work": {
+        "p50": 0,
+        "p95": 0
+      },
+      "outside": {
+        "p50": 85.6,
+        "p95": 87.5
+      },
+      "modules": 46,
+      "modulesAfterOpen": 0,
+      "modulesByPackage": {
+        "packages": 44,
+        "env-paths": 1,
+        "is-safe-filename": 1
+      },
+      "handles": [],
+      "maxRssMb": 56,
+      "slowestSql": [],
+      "hottestFiles": [
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 7.3
+        },
+        {
+          "file": "node:internal/bootstrap/realm",
+          "ms": 5.1
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 2.3
+        },
+        {
+          "file": "node:internal/modules/esm/resolve",
+          "ms": 2.2
+        },
+        {
+          "file": "packages/cleo/dist/cli/index.js",
+          "ms": 1.6
+        },
+        {
+          "file": "(open)",
+          "ms": 1.2
+        },
+        {
+          "file": "node:internal/modules/esm/loader",
+          "ms": 1
+        },
+        {
+          "file": "(parse)",
+          "ms": 1
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 1
+        },
+        {
+          "file": "node:fs",
+          "ms": 1
+        },
+        {
+          "file": "(lstat)",
+          "ms": 0.9
+        },
+        {
+          "file": "(getPackageScopeConfig)",
+          "ms": 0.7
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 7.3
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:425 compileForInternalLoader",
+          "ms": 3.8
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 1
+        },
+        {
+          "fn": "node:internal/modules/esm/resolve:344 resolvePackageTargetString",
+          "ms": 0.9
+        },
+        {
+          "fn": "node:internal/modules/esm/resolve:195 finalizeResolution",
+          "ms": 0.7
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:169 internalBinding",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/bootstrap/switches/is_main_thread:50 createWritableStdioStream",
+          "ms": 0.6
+        },
+        {
+          "fn": "packages/cleo/dist/cli/index.js:1 (anonymous)",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/modules/esm/resolve:729 packageResolve",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:fs:3358 realpathSync",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/crypto/random:166 randomFillSync",
+          "ms": 0.6
+        },
+        {
+          "fn": "node:internal/validators:47 isInt32",
+          "ms": 0.5
+        }
+      ],
+      "moduleLoaderMs": 12.2,
+      "gcMs": 2.3
+    },
+    {
+      "name": "show",
+      "args": [
+        "show",
+        "T15058"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 49.7,
+        "p95": 52.1
+      },
+      "nodeWall": {
+        "p50": 658.7,
+        "p95": 776
+      },
+      "tracedWall": {
+        "p50": 562.1,
+        "p95": 579.4
+      },
+      "startup": {
+        "p50": 126.5,
+        "p95": 137.2
+      },
+      "open": {
+        "p50": 66.7,
+        "p95": 71
+      },
+      "query": {
+        "p50": 21.2,
+        "p95": 22.4
+      },
+      "work": {
+        "p50": 253.1,
+        "p95": 262.2
+      },
+      "outside": {
+        "p50": 92.5,
+        "p95": 94.7
+      },
+      "modules": 393,
+      "modulesAfterOpen": 145,
+      "modulesByPackage": {
+        "packages": 266,
+        "drizzle-orm": 78,
+        "pino": 12,
+        "pino-std-serializers": 7,
+        "thread-stream": 4,
+        "proper-lockfile": 4,
+        "graceful-fs": 4,
+        "signal-exit": 4
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 198,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 47.2,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 6.7,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "select \"id\" from \"tasks_tasks\"",
+          "ms": 2.5,
+          "n": 6,
+          "open": false
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 2,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT 1 FROM main.\"tasks_task_acceptance_criteria_history\" WHERE \"ac_uid\" IS NULL AND (SELECT _r.\"uid\" FROM main.\"tasks_task_acceptance_criteria\" AS _r WHERE _",
+          "ms": 1.6,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 1.4,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1.4,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT key, value FROM _sync_meta WHERE key LIKE ? ORDER BY key",
+          "ms": 1.1,
+          "n": 16,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 47.9
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 40
+        },
+        {
+          "file": "packages/core/dist/store/sync/trigger-classes.js",
+          "ms": 22.4
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 21.1
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 19.1
+        },
+        {
+          "file": "(lstat)",
+          "ms": 18.4
+        },
+        {
+          "file": "packages/core/dist/store/sync/capture.js",
+          "ms": 16.8
+        },
+        {
+          "file": "packages/core/dist/store/dual-scope-db.js",
+          "ms": 15.6
+        },
+        {
+          "file": "(RegExp: \\s*;\\s*$)",
+          "ms": 14
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 13.4
+        },
+        {
+          "file": "(open)",
+          "ms": 12.5
+        },
+        {
+          "file": "(stat)",
+          "ms": 10.4
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 47.5
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 40
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 19.2
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 11.8
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 9.1
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 7.5
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 7.3
+        },
+        {
+          "fn": "node:fs:3358 realpathSync",
+          "ms": 5.4
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 5.4
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-data-accessor.js:1860 loadSingleTask",
+          "ms": 4.4
+        },
+        {
+          "fn": "packages/core/dist/store/twin-collapse.js:272 readState",
+          "ms": 3.9
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1910 close",
+          "ms": 3.9
+        }
+      ],
+      "moduleLoaderMs": 78,
+      "gcMs": 19.1
+    },
+    {
+      "name": "find",
+      "args": [
+        "find",
+        "benchmark"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 629,
+        "p95": 674
+      },
+      "nodeWall": {
+        "p50": 686,
+        "p95": 769.9
+      },
+      "tracedWall": {
+        "p50": 644.2,
+        "p95": 696.3
+      },
+      "startup": {
+        "p50": 124.2,
+        "p95": 150.8
+      },
+      "open": {
+        "p50": 67,
+        "p95": 70.3
+      },
+      "query": {
+        "p50": 58.1,
+        "p95": 64.3
+      },
+      "work": {
+        "p50": 297.1,
+        "p95": 331.9
+      },
+      "outside": {
+        "p50": 87.9,
+        "p95": 96.8
+      },
+      "modules": 381,
+      "modulesAfterOpen": 133,
+      "modulesByPackage": {
+        "packages": 254,
+        "drizzle-orm": 78,
+        "pino": 12,
+        "pino-std-serializers": 7,
+        "thread-stream": 4,
+        "proper-lockfile": 4,
+        "graceful-fs": 4,
+        "signal-exit": 4
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 220,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 48.3,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "select \"id\", \"title\", \"status\", \"priority\", \"type\", \"role\", \"scope\", \"severity\", \"parent_id\", \"phase\", \"size\", \"position\", \"position_version\", \"labels_json\", \"o",
+          "ms": 31.2,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 6.3,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "select \"task_id\", \"depends_on\", \"uid\" from \"tasks_task_dependencies\" where \"tasks_task_dependencies\".\"task_id\" in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+          "ms": 4.4,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "select \"task_id\", \"related_to\", \"relation_type\", \"reason\", \"uid\" from \"tasks_task_relations\" where \"tasks_task_relations\".\"task_id\" in (?, ?, ?, ?, ?, ?, ?, ?, ",
+          "ms": 3.9,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 2.1,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+          "ms": 2.1,
+          "n": 2,
+          "open": true
+        },
+        {
+          "sql": "SELECT 1 FROM main.\"tasks_task_acceptance_criteria_history\" WHERE \"ac_uid\" IS NULL AND (SELECT _r.\"uid\" FROM main.\"tasks_task_acceptance_criteria\" AS _r WHERE _",
+          "ms": 1.5,
+          "n": 4,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 52
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 51.8
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 49.4
+        },
+        {
+          "file": "packages/core/dist/store/dual-scope-db.js",
+          "ms": 33.9
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 27.6
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 25.5
+        },
+        {
+          "file": "packages/core/dist/store/sync/trigger-classes.js",
+          "ms": 24.1
+        },
+        {
+          "file": "drizzle-orm/utils.js",
+          "ms": 17.9
+        },
+        {
+          "file": "packages/core/dist/store/sync/capture.js",
+          "ms": 17
+        },
+        {
+          "file": "(lstat)",
+          "ms": 14.2
+        },
+        {
+          "file": "packages/core/dist/store/row-identity.js",
+          "ms": 14.2
+        },
+        {
+          "file": "(RegExp: \\s*;\\s*$)",
+          "ms": 13.4
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 51.8
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 50.6
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 49.4
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1910 close",
+          "ms": 22
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 21.2
+        },
+        {
+          "fn": "drizzle-orm/utils.js:153 (anonymous)",
+          "ms": 13.2
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 10.6
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 9.2
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 8.9
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 8.1
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-data-accessor.js:2046 (anonymous)",
+          "ms": 7
+        },
+        {
+          "fn": "packages/core/dist/store/row-identity.js:1115 db.prepare",
+          "ms": 6.1
+        }
+      ],
+      "moduleLoaderMs": 86.6,
+      "gcMs": 27.6
+    },
+    {
+      "name": "next",
+      "args": [
+        "next"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 693.3,
+        "p95": 796.2
+      },
+      "nodeWall": {
+        "p50": 784.5,
+        "p95": 878.6
+      },
+      "tracedWall": {
+        "p50": 676.9,
+        "p95": 825.3
+      },
+      "startup": {
+        "p50": 117.4,
+        "p95": 159.6
+      },
+      "open": {
+        "p50": 61.5,
+        "p95": 71.4
+      },
+      "query": {
+        "p50": 52.1,
+        "p95": 55.1
+      },
+      "work": {
+        "p50": 352.2,
+        "p95": 445.1
+      },
+      "outside": {
+        "p50": 86.2,
+        "p95": 97.7
+      },
+      "modules": 698,
+      "modulesAfterOpen": 450,
+      "modulesByPackage": {
+        "packages": 419,
+        "drizzle-orm": 78,
+        "zod": 76,
+        "js-yaml": 31,
+        "@iarna/toml": 14,
+        "pino": 12,
+        "gray-matter": 9,
+        "pino-std-serializers": 7
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 243,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 47.4,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "select \"id\", \"title\", \"status\", \"priority\", \"type\", \"role\", \"scope\", \"severity\", \"parent_id\", \"phase\", \"size\", \"position\", \"position_version\", \"labels_json\", \"o",
+          "ms": 28.4,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 6.1,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "select \"task_id\", \"depends_on\", \"uid\" from \"tasks_task_dependencies\" where \"tasks_task_dependencies\".\"task_id\" in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+          "ms": 4.5,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "select \"task_id\", \"related_to\", \"relation_type\", \"reason\", \"uid\" from \"tasks_task_relations\" where \"tasks_task_relations\".\"task_id\" in (?, ?, ?, ?, ?, ?, ?, ?, ",
+          "ms": 4.3,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "select \"id\" from \"tasks_tasks\"",
+          "ms": 2.1,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 2,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT 1 FROM main.\"tasks_task_acceptance_criteria_history\" WHERE \"ac_uid\" IS NULL AND (SELECT _r.\"uid\" FROM main.\"tasks_task_acceptance_criteria\" AS _r WHERE _",
+          "ms": 1.5,
+          "n": 4,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 68.9
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 47.9
+        },
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 37.5
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 25.2
+        },
+        {
+          "file": "(lstat)",
+          "ms": 24.2
+        },
+        {
+          "file": "(open)",
+          "ms": 24
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 23.4
+        },
+        {
+          "file": "packages/core/dist/store/sync/trigger-classes.js",
+          "ms": 22.1
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 16.2
+        },
+        {
+          "file": "packages/core/dist/store/dual-scope-db.js",
+          "ms": 15.6
+        },
+        {
+          "file": "packages/core/dist/store/sync/capture.js",
+          "ms": 15.4
+        },
+        {
+          "file": "node:internal/modules/cjs/loader",
+          "ms": 12.2
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 68.9
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 47.6
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 36.8
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 19.2
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 13.4
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 12.5
+        },
+        {
+          "fn": "node:internal/modules/cjs/loader:1858 wrapSafe",
+          "ms": 8.9
+        },
+        {
+          "fn": "drizzle-orm/utils.js:153 (anonymous)",
+          "ms": 8.8
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 8
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 7.9
+        },
+        {
+          "fn": "drizzle-orm/entity.js:4 is",
+          "ms": 6.6
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 4.7
+        }
+      ],
+      "moduleLoaderMs": 123.1,
+      "gcMs": 25.2
+    },
+    {
+      "name": "current",
+      "args": [
+        "current"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 520.2,
+        "p95": 640.4
+      },
+      "nodeWall": {
+        "p50": 568.8,
+        "p95": 612.1
+      },
+      "tracedWall": {
+        "p50": 493.7,
+        "p95": 551.4
+      },
+      "startup": {
+        "p50": 115,
+        "p95": 152.7
+      },
+      "open": {
+        "p50": 62.7,
+        "p95": 70.7
+      },
+      "query": {
+        "p50": 15.3,
+        "p95": 16.8
+      },
+      "work": {
+        "p50": 213.6,
+        "p95": 230.7
+      },
+      "outside": {
+        "p50": 83.6,
+        "p95": 90.2
+      },
+      "modules": 384,
+      "modulesAfterOpen": 137,
+      "modulesByPackage": {
+        "packages": 257,
+        "drizzle-orm": 78,
+        "pino": 12,
+        "pino-std-serializers": 7,
+        "thread-stream": 4,
+        "proper-lockfile": 4,
+        "graceful-fs": 4,
+        "signal-exit": 4
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 193,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 48.9,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 6.8,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 2,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 1.6,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+          "ms": 1.4,
+          "n": 2,
+          "open": true
+        },
+        {
+          "sql": "SELECT 1 FROM main.\"tasks_task_acceptance_criteria_history\" WHERE \"ac_uid\" IS NULL AND (SELECT _r.\"uid\" FROM main.\"tasks_task_acceptance_criteria\" AS _r WHERE _",
+          "ms": 1.4,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1.2,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT value FROM main.tasks_schema_meta WHERE key = ?",
+          "ms": 1,
+          "n": 76,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 50.3
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 39.4
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 24.4
+        },
+        {
+          "file": "packages/core/dist/store/sync/trigger-classes.js",
+          "ms": 23.3
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 17.8
+        },
+        {
+          "file": "packages/core/dist/store/sync/capture.js",
+          "ms": 17.7
+        },
+        {
+          "file": "(RegExp: \\s*;\\s*$)",
+          "ms": 15.3
+        },
+        {
+          "file": "(lstat)",
+          "ms": 15.1
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 14.1
+        },
+        {
+          "file": "(open)",
+          "ms": 13.6
+        },
+        {
+          "file": "node:internal/timers",
+          "ms": 10.2
+        },
+        {
+          "file": "(readFileUtf8)",
+          "ms": 10.1
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 50.3
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 39.4
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 20.3
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 11.1
+        },
+        {
+          "fn": "node:internal/timers:426 insert",
+          "ms": 9.9
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 9.3
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 8.6
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 8.2
+        },
+        {
+          "fn": "node:fs:3358 realpathSync",
+          "ms": 5.7
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 4.8
+        },
+        {
+          "fn": "node:internal/modules/cjs/loader:1858 wrapSafe",
+          "ms": 3.8
+        },
+        {
+          "fn": "packages/core/dist/store/twin-collapse.js:272 readState",
+          "ms": 3.7
+        }
+      ],
+      "moduleLoaderMs": 76.1,
+      "gcMs": 17.8
+    },
+    {
+      "name": "resume",
+      "args": [
+        "resume"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 1317.1,
+        "p95": 1408.5
+      },
+      "nodeWall": {
+        "p50": 1396.2,
+        "p95": 1453.8
+      },
+      "tracedWall": {
+        "p50": 1292.5,
+        "p95": 1347.8
+      },
+      "startup": {
+        "p50": 137.4,
+        "p95": 142.7
+      },
+      "open": {
+        "p50": 75.3,
+        "p95": 78.8
+      },
+      "query": {
+        "p50": 197.5,
+        "p95": 207.4
+      },
+      "work": {
+        "p50": 795.6,
+        "p95": 822.3
+      },
+      "outside": {
+        "p50": 96.8,
+        "p95": 102.7
+      },
+      "modules": 591,
+      "modulesAfterOpen": 343,
+      "modulesByPackage": {
+        "packages": 387,
+        "drizzle-orm": 78,
+        "zod": 76,
+        "pino": 12,
+        "pino-std-serializers": 7,
+        "thread-stream": 4,
+        "proper-lockfile": 4,
+        "graceful-fs": 4
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 237,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 50.9,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "WITH board AS ( SELECT id, state, CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 WHEN 'waiting-on-owner' THEN 2 WHEN 'blocked' THEN 3 WHEN 'ready' THEN 4 ",
+          "ms": 47,
+          "n": 10,
+          "open": false
+        },
+        {
+          "sql": "WITH candidates AS (SELECT id, title, title || ' ' || COALESCE(narrative, '') AS body, NULL AS task, NULL AS epic, created_at, 0 AS proposed, superseded_by IS N",
+          "ms": 35.2,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "WITH RECURSIVE up(task_id, anc_id, depth) AS ( SELECT t.id, t.parent_id, 1 FROM tasks_tasks t WHERE t.status NOT IN ('done', 'cancelled', 'archived') AND t.pare",
+          "ms": 22.8,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "select \"id\" from \"tasks_tasks\" where ((\"tasks_tasks\".\"id\" in (?, ?, ?, ?, ?, ?, ?, ?)) and ((\"tasks_tasks\".\"claimed_by_session\" is null)) and (\"tasks_tasks\".\"st",
+          "ms": 13.5,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "SELECT t.id, t.title, t.status, t.claimed_by_session, t.claimed_by_agent, t.claimed_at, t.lease_expires_at, t.claim_epoch, s.status AS holder_status,s.started_a",
+          "ms": 13.1,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "select \"id\", \"name\", \"status\", \"scope_json\", \"current_task\", \"task_started_at\", \"agent\", \"notes_json\", \"tasks_completed_json\", \"tasks_created_json\", \"handoff_js",
+          "ms": 10.1,
+          "n": 350,
+          "open": false
+        },
+        {
+          "sql": "select \"id\", \"type\", \"decision\", \"rationale\", \"confidence\", \"outcome\", \"alternatives_json\", \"context_epic_id\", \"context_task_id\", \"context_phase\", \"quality_scor",
+          "ms": 6.7,
+          "n": 102,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "((idle))",
+          "ms": 244.6
+        },
+        {
+          "file": "packages/core/dist/sessions/resume-board.js",
+          "ms": 85
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 84.8
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 53.6
+        },
+        {
+          "file": "node:internal/child_process",
+          "ms": 44.9
+        },
+        {
+          "file": "packages/core/dist/memory/lessons.js",
+          "ms": 41.7
+        },
+        {
+          "file": "packages/core/dist/store/row-identity.js",
+          "ms": 34.5
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 33.3
+        },
+        {
+          "file": "(lstat)",
+          "ms": 31.7
+        },
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 28.2
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 27.4
+        },
+        {
+          "file": "packages/lafs/dist/src/tokenEstimator.js",
+          "ms": 23.9
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 84.8
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 53.2
+        },
+        {
+          "fn": "packages/core/dist/memory/lessons.js:87 readTaskMemoryPreview",
+          "ms": 40.7
+        },
+        {
+          "fn": "node:internal/child_process:1160 spawnSync",
+          "ms": 32.3
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 26.3
+        },
+        {
+          "fn": "packages/core/dist/store/row-identity.js:1115 db.prepare",
+          "ms": 24.8
+        },
+        {
+          "fn": "packages/core/dist/sessions/resume-board.js:2509 rollupEpics",
+          "ms": 22.2
+        },
+        {
+          "fn": "packages/core/dist/sessions/resume-board.js:2453 readPage",
+          "ms": 21.1
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 19.7
+        },
+        {
+          "fn": "packages/core/dist/task-work/unowned-claims.js:70 readClaimed",
+          "ms": 14
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 12.6
+        },
+        {
+          "fn": "node:internal/child_process:384 spawn",
+          "ms": 11.9
+        }
+      ],
+      "moduleLoaderMs": 139.1,
+      "gcMs": 27.4
+    },
+    {
+      "name": "briefing",
+      "args": [
+        "briefing"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 1280.6,
+        "p95": 1321
+      },
+      "nodeWall": {
+        "p50": 1349.5,
+        "p95": 1379
+      },
+      "tracedWall": {
+        "p50": 1242.3,
+        "p95": 1363
+      },
+      "startup": {
+        "p50": 131.8,
+        "p95": 142.4
+      },
+      "open": {
+        "p50": 115.4,
+        "p95": 120.7
+      },
+      "query": {
+        "p50": 188.9,
+        "p95": 213.3
+      },
+      "work": {
+        "p50": 709,
+        "p95": 802.6
+      },
+      "outside": {
+        "p50": 96.7,
+        "p95": 100.5
+      },
+      "modules": 771,
+      "modulesAfterOpen": 523,
+      "modulesByPackage": {
+        "packages": 491,
+        "drizzle-orm": 78,
+        "zod": 76,
+        "js-yaml": 31,
+        "@iarna/toml": 14,
+        "pino": 12,
+        "gray-matter": 9,
+        "pino-std-serializers": 7
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db",
+        "project/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 314,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 43.2,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "PRAGMA synchronous = NORMAL",
+          "ms": 28.3,
+          "n": 3,
+          "open": true
+        },
+        {
+          "sql": "SELECT id, status, started_at, completed_at, error FROM main.background_jobs WHERE operation = ? ORDER BY started_at DESC LIMIT 1",
+          "ms": 27.5,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "WITH board AS ( SELECT id, state, CASE state WHEN 'active' THEN 0 WHEN 'paused' THEN 1 WHEN 'waiting-on-owner' THEN 2 WHEN 'blocked' THEN 3 WHEN 'ready' THEN 4 ",
+          "ms": 26.1,
+          "n": 8,
+          "open": false
+        },
+        {
+          "sql": "select \"id\", \"title\", \"status\", \"priority\", \"type\", \"role\", \"scope\", \"severity\", \"parent_id\", \"phase\", \"size\", \"position\", \"position_version\", \"labels_json\", \"o",
+          "ms": 13.1,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "ATTACH DATABASE '<sandbox>/home/.cleo/cleo.db' AS nexus_global",
+          "ms": 11.9,
+          "n": 1,
+          "open": false
+        },
+        {
+          "sql": "WITH RECURSIVE subtree(root, id) AS ( SELECT parent_id, id FROM tasks_tasks WHERE parent_id IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+          "ms": 9.7,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "SELECT id, title AS title, created_at AS created_at FROM main.brain_observations WHERE 1=1 AND brain_observations.invalid_at IS NULL AND NOT (brain_observations",
+          "ms": 8.4,
+          "n": 4,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 76.6
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 72.3
+        },
+        {
+          "file": "packages/core/dist/nexus/knowledge.js",
+          "ms": 50.6
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 40.1
+        },
+        {
+          "file": "node:internal/child_process",
+          "ms": 36.4
+        },
+        {
+          "file": "packages/core/dist/sessions/resume-board.js",
+          "ms": 34.7
+        },
+        {
+          "file": "packages/core/dist/logger.js",
+          "ms": 31.6
+        },
+        {
+          "file": "packages/core/dist/memory/maintain-health.js",
+          "ms": 30.2
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 29.3
+        },
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 27.7
+        },
+        {
+          "file": "packages/core/dist/store/row-identity.js",
+          "ms": 25
+        },
+        {
+          "file": "(lstat)",
+          "ms": 23.9
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 76.6
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 43.5
+        },
+        {
+          "fn": "packages/core/dist/logger.js:391 (anonymous)",
+          "ms": 31.4
+        },
+        {
+          "fn": "packages/core/dist/memory/maintain-health.js:68 newestAttempt",
+          "ms": 30.2
+        },
+        {
+          "fn": "node:internal/child_process:1160 spawnSync",
+          "ms": 29
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:158 applyPerfPragmas",
+          "ms": 28.9
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 24.8
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 18.1
+        },
+        {
+          "fn": "packages/core/dist/nexus/knowledge.js:222 readKnowledgeIndexAssessment",
+          "ms": 17.6
+        },
+        {
+          "fn": "packages/core/dist/store/row-identity.js:1119 db.exec",
+          "ms": 12.9
+        },
+        {
+          "fn": "node:path:92 normalizeString",
+          "ms": 12.5
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 12.4
+        }
+      ],
+      "moduleLoaderMs": 126,
+      "gcMs": 40.1
+    },
+    {
+      "name": "worktree-list",
+      "args": [
+        "worktree",
+        "list"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 665.2,
+        "p95": 758.8
+      },
+      "nodeWall": {
+        "p50": 750.9,
+        "p95": 832.4
+      },
+      "tracedWall": {
+        "p50": 625.6,
+        "p95": 691.5
+      },
+      "startup": {
+        "p50": 117.7,
+        "p95": 133.6
+      },
+      "open": {
+        "p50": 62,
+        "p95": 66.5
+      },
+      "query": {
+        "p50": 15.5,
+        "p95": 17
+      },
+      "work": {
+        "p50": 329.9,
+        "p95": 397.8
+      },
+      "outside": {
+        "p50": 87.4,
+        "p95": 92.1
+      },
+      "modules": 693,
+      "modulesAfterOpen": 445,
+      "modulesByPackage": {
+        "packages": 414,
+        "drizzle-orm": 78,
+        "zod": 76,
+        "js-yaml": 31,
+        "@iarna/toml": 14,
+        "pino": 12,
+        "gray-matter": 9,
+        "pino-std-serializers": 7
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 207,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 47.4,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 6,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 2.1,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 1.7,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT 1 FROM main.\"tasks_task_acceptance_criteria_history\" WHERE \"ac_uid\" IS NULL AND (SELECT _r.\"uid\" FROM main.\"tasks_task_acceptance_criteria\" AS _r WHERE _",
+          "ms": 1.7,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1.3,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT value FROM main.tasks_schema_meta WHERE key = ?",
+          "ms": 1.2,
+          "n": 76,
+          "open": false
+        },
+        {
+          "sql": "SELECT key, value FROM _sync_meta WHERE key LIKE ? ORDER BY key",
+          "ms": 1.1,
+          "n": 16,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 65.4
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 49.2
+        },
+        {
+          "file": "node:internal/child_process",
+          "ms": 31.2
+        },
+        {
+          "file": "packages/core/dist/store/sync/trigger-classes.js",
+          "ms": 25.4
+        },
+        {
+          "file": "(lstat)",
+          "ms": 24.1
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 23.1
+        },
+        {
+          "file": "(open)",
+          "ms": 18.6
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 18.4
+        },
+        {
+          "file": "packages/core/dist/store/sync/capture.js",
+          "ms": 17.1
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 16
+        },
+        {
+          "file": "(RegExp: \\s*;\\s*$)",
+          "ms": 12.9
+        },
+        {
+          "file": "packages/core/dist/store/dual-scope-db.js",
+          "ms": 12.4
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 65.4
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 49.2
+        },
+        {
+          "fn": "node:internal/child_process:1160 spawnSync",
+          "ms": 29.9
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 21.6
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 14.1
+        },
+        {
+          "fn": "node:internal/modules/cjs/loader:1858 wrapSafe",
+          "ms": 9.9
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 8.9
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 8.7
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 7.4
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 5.4
+        },
+        {
+          "fn": "packages/core/dist/shutdown-deadline.js:88 (anonymous)",
+          "ms": 4.4
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:425 compileForInternalLoader",
+          "ms": 3.8
+        }
+      ],
+      "moduleLoaderMs": 120.2,
+      "gcMs": 18.4
+    },
+    {
+      "name": "done-plan",
+      "args": [
+        "done",
+        "T15058",
+        "--plan"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 1229.7,
+        "p95": 1258
+      },
+      "nodeWall": {
+        "p50": 1298.6,
+        "p95": 1340.9
+      },
+      "tracedWall": {
+        "p50": 1087.7,
+        "p95": 1171.8
+      },
+      "startup": {
+        "p50": 113.7,
+        "p95": 134.3
+      },
+      "open": {
+        "p50": 65.1,
+        "p95": 66.9
+      },
+      "query": {
+        "p50": 31.8,
+        "p95": 33.1
+      },
+      "work": {
+        "p50": 794.9,
+        "p95": 848.9
+      },
+      "outside": {
+        "p50": 87.8,
+        "p95": 90.6
+      },
+      "modules": 598,
+      "modulesAfterOpen": 350,
+      "modulesByPackage": {
+        "packages": 379,
+        "drizzle-orm": 81,
+        "zod": 78,
+        "pino": 12,
+        "llmtxt": 8,
+        "pino-std-serializers": 7,
+        "thread-stream": 4,
+        "proper-lockfile": 4
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db",
+        ".cleo/blobs/manifest.db"
+      ],
+      "maxRssMb": 256,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 45.9,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "select \"conduit_attachments\".\"slug\", \"conduit_attachments\".\"conversation_id\", \"conduit_attachments\".\"from_agent_id\", \"conduit_attachments\".\"content\", \"conduit_a",
+          "ms": 6.3,
+          "n": 2,
+          "open": false
+        },
+        {
+          "sql": "select \"id\", \"sha256\", \"attachment_json\", \"created_at\", \"ref_count\", \"slug\", \"type\", \"lifecycle_status\", \"supersedes\", \"superseded_by\", \"summary\", \"keywords\", \"",
+          "ms": 6.2,
+          "n": 18,
+          "open": false
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 5.9,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT type, name FROM \"main\".sqlite_master",
+          "ms": 2.7,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 2.1,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 1.8,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT value FROM main.tasks_schema_meta WHERE key = ?",
+          "ms": 1.8,
+          "n": 152,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "node:internal/child_process",
+          "ms": 435.3
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 69.1
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 45.6
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 28.8
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 24.3
+        },
+        {
+          "file": "(open)",
+          "ms": 19.4
+        },
+        {
+          "file": "packages/core/dist/store/sync/trigger-classes.js",
+          "ms": 18.8
+        },
+        {
+          "file": "packages/core/dist/store/dual-scope-db.js",
+          "ms": 17.3
+        },
+        {
+          "file": "(lstat)",
+          "ms": 16.3
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 14.8
+        },
+        {
+          "file": "packages/core/dist/store/sync/capture.js",
+          "ms": 13.9
+        },
+        {
+          "file": "drizzle-orm/node-sqlite/session.js",
+          "ms": 13.4
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/child_process:1160 spawnSync",
+          "ms": 433.7
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 69.1
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 45
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 16
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 15
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 13.5
+        },
+        {
+          "fn": "drizzle-orm/node-sqlite/session.js:26 all",
+          "ms": 13.4
+        },
+        {
+          "fn": "packages/core/dist/git/work-tree.js:89 discoveryEnv",
+          "ms": 9
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 7.7
+        },
+        {
+          "fn": "drizzle-orm/utils.js:153 (anonymous)",
+          "ms": 7.3
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 7
+        },
+        {
+          "fn": "packages/core/dist/store/twin-collapse.js:272 readState",
+          "ms": 6.9
+        }
+      ],
+      "moduleLoaderMs": 114.8,
+      "gcMs": 28.8
+    },
+    {
+      "name": "docs-fetch",
+      "args": [
+        "docs",
+        "fetch",
+        "arch-gates-rationale"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 638.6,
+        "p95": 661.8
+      },
+      "nodeWall": {
+        "p50": 720.1,
+        "p95": 781.2
+      },
+      "tracedWall": {
+        "p50": 642.5,
+        "p95": 679.1
+      },
+      "startup": {
+        "p50": 112.8,
+        "p95": 125.6
+      },
+      "open": {
+        "p50": 62.9,
+        "p95": 66.3
+      },
+      "query": {
+        "p50": 16.6,
+        "p95": 19
+      },
+      "work": {
+        "p50": 358.9,
+        "p95": 383.6
+      },
+      "outside": {
+        "p50": 87.6,
+        "p95": 89.8
+      },
+      "modules": 699,
+      "modulesAfterOpen": 452,
+      "modulesByPackage": {
+        "packages": 409,
+        "drizzle-orm": 81,
+        "zod": 78,
+        "yaml": 72,
+        "pino": 12,
+        "llmtxt": 8,
+        "pino-std-serializers": 7,
+        "thread-stream": 4
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 260,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 44,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 5.7,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 1.7,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT 1 FROM main.\"tasks_task_acceptance_criteria_history\" WHERE \"ac_uid\" IS NULL AND (SELECT _r.\"uid\" FROM main.\"tasks_task_acceptance_criteria\" AS _r WHERE _",
+          "ms": 1.4,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 1.3,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT tbl_name AS t, sql FROM main.sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL",
+          "ms": 1.2,
+          "n": 2,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT value FROM main.tasks_schema_meta WHERE key = ?",
+          "ms": 1,
+          "n": 76,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 60
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 46.5
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 27.2
+        },
+        {
+          "file": "packages/core/dist/store/sync/trigger-classes.js",
+          "ms": 21.5
+        },
+        {
+          "file": "(lstat)",
+          "ms": 20.7
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 20.7
+        },
+        {
+          "file": "zod/v4/classic/schemas.js",
+          "ms": 20.7
+        },
+        {
+          "file": "packages/core/dist/store/sync/capture.js",
+          "ms": 18.1
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 17.2
+        },
+        {
+          "file": "(RegExp: \\s*;\\s*$)",
+          "ms": 16.1
+        },
+        {
+          "file": "(open)",
+          "ms": 14.6
+        },
+        {
+          "file": "(readFileUtf8)",
+          "ms": 11.5
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 60
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 46.5
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 19.3
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 15.6
+        },
+        {
+          "fn": "zod/v4/classic/schemas.js:8 (anonymous)",
+          "ms": 13.4
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:425 compileForInternalLoader",
+          "ms": 8.3
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 8.3
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 8.2
+        },
+        {
+          "fn": "zod/v4/core/core.js:6 init",
+          "ms": 8
+        },
+        {
+          "fn": "node:internal/modules/cjs/loader:1858 wrapSafe",
+          "ms": 6.9
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 6.4
+        },
+        {
+          "fn": "packages/core/dist/shutdown-deadline.js:80 withDeadline",
+          "ms": 6.1
+        }
+      ],
+      "moduleLoaderMs": 106,
+      "gcMs": 27.2
+    },
+    {
+      "name": "session-status",
+      "args": [
+        "session",
+        "status"
+      ],
+      "exitCodes": [
+        0
+      ],
+      "userWall": {
+        "p50": 506.6,
+        "p95": 570.1
+      },
+      "nodeWall": {
+        "p50": 577.1,
+        "p95": 614.4
+      },
+      "tracedWall": {
+        "p50": 479.6,
+        "p95": 514.6
+      },
+      "startup": {
+        "p50": 112.4,
+        "p95": 125.9
+      },
+      "open": {
+        "p50": 61.5,
+        "p95": 64.8
+      },
+      "query": {
+        "p50": 15,
+        "p95": 17.9
+      },
+      "work": {
+        "p50": 202.7,
+        "p95": 217.3
+      },
+      "outside": {
+        "p50": 84.8,
+        "p95": 89.7
+      },
+      "modules": 380,
+      "modulesAfterOpen": 133,
+      "modulesByPackage": {
+        "packages": 253,
+        "drizzle-orm": 78,
+        "pino": 12,
+        "pino-std-serializers": 7,
+        "thread-stream": 4,
+        "proper-lockfile": 4,
+        "graceful-fs": 4,
+        "signal-exit": 4
+      },
+      "handles": [
+        "home/.cleo/cleo.db",
+        "project/.cleo/cleo.db"
+      ],
+      "maxRssMb": 194,
+      "slowestSql": [
+        {
+          "sql": "PRAGMA journal_mode",
+          "ms": 41,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT m.name AS tbl, p.name AS name, p.type AS type, p.pk AS pk FROM main.sqlite_master m, pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND (m",
+          "ms": 5.1,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND substr(name, 1, length(?)) = ?",
+          "ms": 1.6,
+          "n": 8,
+          "open": true
+        },
+        {
+          "sql": "SELECT 1 FROM main.\"tasks_task_acceptance_criteria_history\" WHERE \"ac_uid\" IS NULL AND (SELECT _r.\"uid\" FROM main.\"tasks_task_acceptance_criteria\" AS _r WHERE _",
+          "ms": 1.2,
+          "n": 4,
+          "open": false
+        },
+        {
+          "sql": "SELECT type, name, (type = 'table' AND rootpage = 0) AS virtual FROM main.sqlite_master",
+          "ms": 1.1,
+          "n": 6,
+          "open": true
+        },
+        {
+          "sql": "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type = 'trigger'",
+          "ms": 1,
+          "n": 4,
+          "open": true
+        },
+        {
+          "sql": "SELECT key, value FROM _sync_meta WHERE key LIKE ? ORDER BY key",
+          "ms": 0.8,
+          "n": 16,
+          "open": false
+        },
+        {
+          "sql": "SELECT value FROM main.tasks_schema_meta WHERE key = ?",
+          "ms": 0.8,
+          "n": 76,
+          "open": false
+        }
+      ],
+      "hottestFiles": [
+        {
+          "file": "packages/core/dist/store/sqlite-pragmas.js",
+          "ms": 43.6
+        },
+        {
+          "file": "node:internal/modules/esm/utils",
+          "ms": 40.6
+        },
+        {
+          "file": "packages/core/dist/store/sqlite-native.js",
+          "ms": 20
+        },
+        {
+          "file": "packages/core/dist/store/sync/trigger-classes.js",
+          "ms": 17.7
+        },
+        {
+          "file": "packages/core/dist/store/sync/capture.js",
+          "ms": 16.9
+        },
+        {
+          "file": "((garbage collector))",
+          "ms": 13.9
+        },
+        {
+          "file": "(RegExp: \\s*;\\s*$)",
+          "ms": 13.9
+        },
+        {
+          "file": "(lstat)",
+          "ms": 12.5
+        },
+        {
+          "file": "node:internal/modules/package_json_reader",
+          "ms": 11.2
+        },
+        {
+          "file": "(open)",
+          "ms": 10.8
+        },
+        {
+          "file": "packages/core/dist/store/dual-scope-db.js",
+          "ms": 9.9
+        },
+        {
+          "file": "node:fs",
+          "ms": 8.4
+        }
+      ],
+      "hottestFunctions": [
+        {
+          "fn": "packages/core/dist/store/sqlite-pragmas.js:187 readJournalMode",
+          "ms": 43.3
+        },
+        {
+          "fn": "node:internal/modules/esm/utils:338 compileSourceTextModule",
+          "ms": 40.6
+        },
+        {
+          "fn": "packages/core/dist/store/sync/trigger-classes.js:182 normalizeSql",
+          "ms": 15.4
+        },
+        {
+          "fn": "node:internal/modules/package_json_reader:83 get",
+          "ms": 9.6
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:388 observedPrepare",
+          "ms": 7.4
+        },
+        {
+          "fn": "packages/core/dist/store/dual-scope-db.js:1270 close",
+          "ms": 7
+        },
+        {
+          "fn": "packages/core/dist/store/sqlite-native.js:526 readAllColumns",
+          "ms": 6.2
+        },
+        {
+          "fn": "drizzle-orm/migrator.js:15 (anonymous)",
+          "ms": 5.2
+        },
+        {
+          "fn": "node:events:651 once",
+          "ms": 4.5
+        },
+        {
+          "fn": "node:internal/bootstrap/realm:425 compileForInternalLoader",
+          "ms": 3.4
+        },
+        {
+          "fn": "node:path:92 normalizeString",
+          "ms": 3.2
+        },
+        {
+          "fn": "node:fs:3358 realpathSync",
+          "ms": 3.2
+        }
+      ],
+      "moduleLoaderMs": 69.2,
+      "gcMs": 13.9
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.24.0
+version: 2.27.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.24.0
+  version: 2.27.0
   tier: core
   install: harness
   covers:
@@ -30,7 +30,7 @@ metadata:
     - packages/core/src/validation/protocols/cant/implementation.cant
     - packages/core/src/validation/protocols/protocols-markdown/implementation.md
   loomStage: implementation
-  lastReviewed: 2026-12-21
+  lastReviewed: 2026-12-26
   stability: stable
 ---
 
@@ -141,6 +141,10 @@ Start a dev server, watcher or browser only with `cleo run --class server -- <co
 
 - The server runs supervised in the background, under a guard that stops it if its supervisor dies, with a heap cap derived from RAM (a stricter `--max-old-space-size` you set is kept), an idle window (default 30 min without output, `--idle-min`), a maximum lifetime (default 240 min, `--ttl-min`) and a ceiling on the physical memory footprint of its whole process tree, compressed and swapped pages included (default a quarter of RAM, `--ceiling-mb`). Over its ceiling it gets SIGTERM, then SIGKILL after a grace period. After SIGKILL the supervisor waits for the whole process group to disappear within its cleanup deadline. Descendants can outlast the guard.
 - The envelope names its job id and log file; `cleo session job list` shows it. It stops when your task completes, you report worker_done, your claim lapses, your session ends or your harness exits. A stop for any other reason is noted on your task and listed by `cleo resume --board`.
+
+- When CLEO verifies a successful Orca `worker_done` and its manifest, it releases the task claim recorded at dispatch. A new worker can run `cleo claim <id>` even while report delivery is pending. Server cleanup targets the reporting session and task. The checkout lock and acceptance gates are separate. If an older dispatch has no recorded claim epoch, inspect `cleo claim show <id>` before acting.
+
+- A failed owner probe alone does not stop a server. The registry checks the process start time so a reused PID cannot establish liveness on its own. If a job shows `unknown`, verify the original process before starting another copy.
 
 ### Post-Execution
 
@@ -383,11 +387,13 @@ stop and report that holder to your orchestrator.
 ```bash
 cleo claim T1234 --renew        # extend your lease, or revive your own expired one
 cleo claim show T1234          # read-only: holder, expiry, live or expired, heldByCaller (also: claim status)
-cleo start T1234 --take-over    # holder's lease EXPIRED (audited)
-cleo start T1234 --force-claim  # holder is LIVE: only with a clear reason (audited)
+cleo claim T1234 --take-over   # lead or orchestrator records why (audited)
+cleo claim T1234 --force-claim # live lease and live holder require an owner decision (audited)
 ```
 
-Never force a live claim to get unblocked: pick another task (`cleo next`) or
+Leads and orchestrators take over an expired lease or a live lease whose holder
+session is ended or provably dead without asking the owner. Workers should
+never force a live claim to get unblocked: pick another task (`cleo next`) or
 report the conflict to your orchestrator.
 
 After 60 minutes of silence by default (`CLEO_UNOWNED_AFTER_MINUTES`),

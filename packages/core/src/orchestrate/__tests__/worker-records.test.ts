@@ -305,6 +305,8 @@ describe('durable worker records (T14359)', () => {
       autoComplete: false,
     });
     expect(exits).toEqual([expect.objectContaining({ emitted: true })]);
+    const { listWorkerRecords } = await import('../worker-records.js');
+    expect((await listWorkerRecords(env.tempDir))[0]?.exitStatus).toBe('partial');
     const stops = stopCalls(spy);
     expect(stops).toHaveLength(1);
     // The task is still active, so the exit does not report `complete`.

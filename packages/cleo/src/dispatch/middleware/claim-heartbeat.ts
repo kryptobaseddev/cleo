@@ -1,7 +1,7 @@
 /**
  * Session activity heartbeat middleware (T12502 · T12540 · epic T12497).
  *
- * Every successful MUTATION by a bound session is that session's activity, so
+ * Except for session.resume, a successful MUTATION is the bound session's activity, so
  * after one succeeds this middleware runs ONE heartbeat for the session: it
  * refreshes the session's `lastActivity` (throttled to once a minute, T12540)
  * and extends every claim lease the session holds (T12502). A task claim is a
@@ -94,6 +94,9 @@ export function createClaimHeartbeat(
     req: DispatchRequest,
     next: () => Promise<DispatchResponse>,
   ): Promise<DispatchResponse> => {
+    // Resume marks the target active itself. A second beat could renew the previous caller's leases.
+    if (req.gateway === 'mutate' && req.domain === 'session' && req.operation === 'resume')
+      return next();
     const sessionId = req.sessionId;
     if (req.gateway === 'query' && sessionId && !isPureReadClaimOp(req)) await beat(req, sessionId);
     const response = await next();

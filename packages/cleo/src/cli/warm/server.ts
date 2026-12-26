@@ -32,7 +32,15 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
@@ -266,10 +274,65 @@ function overrideTty(stream: NodeJS.WriteStream, isTTY: boolean, columns?: numbe
  * @param opts - Socket, token, version, runner and lifecycle limits.
  * @returns A handle that closes the server.
  */
+/**
+ * Verify that `dir` is a regular directory (never a symlink) owned by the
+ * current user with exact `0700` permissions (T15741).
+ */
+function verifySecureDir(dir: string): void {
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`warm runtime directory is not a regular directory: ${dir}`);
+  }
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error(`warm runtime directory is owned by another user: ${dir}`);
+  }
+  const perms = stat.mode & 0o777;
+  if (perms !== 0o700) {
+    throw new Error(
+      `warm runtime directory has unsafe permissions 0${perms.toString(8)} (expected 0700): ${dir}`,
+    );
+  }
+}
+
+/**
+ * Create `dir` non-recursively with mode `0700` and verify ownership, type,
+ * and permissions without ever following a symlink or chmodding a symlink
+ * target (T15741).
+ */
+function ensureSecureDir(dir: string): void {
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+  }
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`warm runtime directory is not a regular directory: ${dir}`);
+  }
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+    throw new Error(`warm runtime directory is owned by another user: ${dir}`);
+  }
+  const perms = stat.mode & 0o777;
+  if ((perms & 0o077) !== 0) {
+    throw new Error(
+      `warm runtime directory has unsafe permissions 0${perms.toString(8)} (expected 0700): ${dir}`,
+    );
+  }
+  if (perms !== 0o700) {
+    chmodSync(dir, 0o700);
+  }
+  verifySecureDir(dir);
+}
+
 export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServerHandle> {
-  const runDir = dirname(opts.socketPath);
-  mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  chmodSync(runDir, 0o700);
+  if (process.platform !== 'win32') {
+    ensureSecureDir(dirname(opts.socketPath));
+  }
+  const tokenDir = dirname(opts.tokenPath);
+  if (tokenDir !== dirname(opts.socketPath) || process.platform === 'win32') {
+    mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+    chmodSync(tokenDir, 0o700);
+  }
   const token = randomBytes(32).toString('hex');
   virtualiseProcess();
   const idleMs = opts.idleMs ?? 10 * 60_000;
@@ -447,6 +510,9 @@ export async function startWarmServer(opts: WarmServerOptions): Promise<WarmServ
   if (!release)
     throw new Error(`a warm daemon already listens or is starting on ${opts.socketPath}`);
   try {
+    if (process.platform !== 'win32') {
+      verifySecureDir(dirname(opts.socketPath));
+    }
     if (await socketIsLive(opts.socketPath)) {
       throw new Error(`a warm daemon already listens on ${opts.socketPath}`);
     }

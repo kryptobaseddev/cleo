@@ -14,7 +14,9 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type * as DescribeOperation from '@cleocode/core/dispatch/describe-operation';
+import { CleoError } from '@cleocode/core/errors';
 import { hooks, RESPONSE_HOOK_BUDGET_MS } from '@cleocode/core/hooks/registry';
 import type { HookDispatchOutcome } from '@cleocode/core/hooks/types';
 import { pushWarning } from '@cleocode/core/output';
@@ -204,11 +206,15 @@ const BARREL_FREE_OPERATIONS: ReadonlySet<string> = new Set([
   'query:tasks.find',
   'query:tasks.list',
   'query:tasks.current',
+  // T15800: ranking (including --explain) and worktree classification read
+  // tasks, patterns or git state without hooks, release rules or skills.
+  'query:tasks.next',
+  'query:worktree.list',
   'query:session.status',
   'query:session.briefing.show',
-  // T15077: a read of one doc; without this the CAAMP skill library loaded
-  // gray-matter and two js-yaml copies beside core's `yaml`.
+  // Both read through DocsReadModel without the CAAMP skill catalog or its parsers.
   'query:docs.fetch',
+  'query:docs.list',
 ]);
 
 /**
@@ -312,7 +318,8 @@ export function createCliGatewayHandler(): GatewayHandler {
  * There is no newest-active-row tier: from an unbound terminal it names
  * another agent's session, so an unbound request carries NO session id.
  *
- * Returns null on any failure (many CLI commands don't need a session).
+ * Ambiguous mutations must stop before implicit start. Session commands
+ * resolve their own selectors so explicit inspection and resume still work.
  *
  * @epic T4959
  * @task T11344
@@ -327,7 +334,8 @@ export async function lookupCliSession(
       '@cleocode/core/store/session-store'
     );
     // T14863: a pure-read claim op resolves its caller without writing a binding row.
-    const readOnly = req !== undefined && isPureReadClaimOp(req);
+    const status = req?.domain === 'session' && req.operation === 'status';
+    const readOnly = status || (req !== undefined && isPureReadClaimOp(req));
     const id = await resolveBoundSessionId(
       undefined,
       undefined,
@@ -336,7 +344,14 @@ export async function lookupCliSession(
     // T14996: a session resumed after a crash under the same provider id is reported once.
     for (const notice of takeCrashResumeNotices()) reportSessionNotice(req, notice);
     return id;
-  } catch {
+  } catch (error) {
+    if (
+      req?.gateway === 'mutate' &&
+      req.domain !== 'session' &&
+      error instanceof CleoError &&
+      error.code === ExitCode.SESSION_AMBIGUOUS
+    )
+      throw error;
     return null;
   }
 }
@@ -344,10 +359,11 @@ export async function lookupCliSession(
 /**
  * Session heartbeat for the CLI (T12502 · T12540 · T14546). After a bound
  * session's mutation succeeds: refresh its `lastActivity` (at most once a
- * minute) and renew every claim lease it holds in the current project — one
- * best-effort beat, never a second write per command. Before a bound session's
- * read: renew only a lease whose time is half gone, so a worker that waited on
- * CI or a review round reads its claim as live.
+ * minute), renew every claim lease it holds in the current project, and refresh
+ * a lead's crash checkpoint — one best-effort beat, never a second write per
+ * command for ordinary workers. Before a bound session's read: renew only a
+ * lease whose time is half gone, so a worker that waited on CI or a review
+ * round reads its claim as live.
  *
  * @param req - The mutation that just succeeded, or the read about to run.
  * @param sessionId - The bound session that made it.
@@ -362,6 +378,8 @@ export async function heartbeatCliSession(req: DispatchRequest, sessionId: strin
     // loaded only for the rare read that finds a stale lease (gate 39).
     const { sessionHoldsStaleClaim } = await import('@cleocode/core/store/session-store');
     if (!(await sessionHoldsStaleClaim(sessionId, projectRoot))) return;
+    const { assertSessionHolder } = await import('@cleocode/core/sessions/role-guard.js');
+    await assertSessionHolder(projectRoot, sessionId);
     const { renewStaleSessionClaims } = await import('@cleocode/core/task-work/claims');
     await renewStaleSessionClaims(projectRoot, sessionId);
     return;

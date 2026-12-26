@@ -14,6 +14,12 @@ type ReadBoard = (projectRoot: string, params: LeadQuery) => Promise<unknown>;
 // Accept the installed board without leadTransfer as well as the newer explicit refusal.
 // Keep the original note strings and checkpoint fields, including a split note's JSON target.
 const observation = z.object({
+  cloud: z
+    .string()
+    .max(128)
+    .regex(/^[ -~]+$/)
+    .optional()
+    .catch(undefined),
   authority: z.literal('evidence-only'),
   projectId: z.string().min(1),
   incumbent: z.looseObject({
@@ -30,18 +36,95 @@ const observation = z.object({
   prCheck: z.looseObject({ state: z.string() }),
   actionPrStatus: z.string(),
   leadTransfer: z.looseObject({ authorized: z.literal(false) }).optional(),
+  holds: z.looseObject({ total: z.number(), notes: z.array(z.unknown()) }).optional(),
 });
 const checkpoint = z.looseObject({
   sourceTaskIds: z.tuple([z.string(), z.string()]),
   savedNextAction: z.string().min(1),
   blockers: z.array(z.string()),
 });
+const JOB_LOOKUP = 'cleo session job list';
+const JOB_COUNT = /^(?:\d+ jobs|Jobs unreadable): cleo session job list$/;
+const harnessJobs = z.object({
+  available: z.boolean(),
+  items: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.string().optional(),
+      owner: z.string().optional(),
+      target: z.string().optional(),
+      host: z.string().optional(),
+      remoteId: z.string().optional(),
+      status: z.enum(['live', 'gone', 'unknown']),
+      needsRearm: z.boolean(),
+      rearmCommand: z.string().optional(),
+      holdReason: z.string().optional(),
+    }),
+  ),
+  omitted: z.number().int().nonnegative(),
+  cli: z.literal(JOB_LOOKUP),
+});
+// Accept counts only. A malformed local observation is a coverage gap, never
+// a reason to discard STOPs or to project arbitrary diagnostics into a prompt.
+const count = z.number().int().nonnegative();
+const runs = z
+  .object({
+    active: count,
+    waiting: count,
+    historical: count,
+    unknown: count,
+    unregistered: count,
+    gaps: z
+      .array(
+        z.enum([
+          'admission-incomplete',
+          'runners-incomplete',
+          'project-unavailable',
+          'checkouts-unavailable',
+          'run-scope-unknown',
+          'registrations-unavailable',
+          'duplicate-runner',
+        ]),
+      )
+      .max(7)
+      .optional(),
+  })
+  .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
+  governed: runs.nullish().catch(null),
+  reviewChildTasks: z
+    .object({
+      ids: z
+        .array(z.string().regex(/^[A-Za-z0-9_-]{1,80}$/))
+        .min(1)
+        .max(8),
+      more: z.literal(true).optional(),
+    })
+    .or(z.literal('incomplete'))
+    .optional()
+    .catch('incomplete'),
+  pendingQuestions: z
+    .object({
+      count: count.nullable(),
+      read: z.union([
+        z.string().regex(/^cleo ask show D[0-9]+$/),
+        z.literal('cleo briefing --field /data/openQuestions'),
+      ]),
+    })
+    .optional()
+    .catch({ count: null, read: 'cleo briefing --field /data/openQuestions' }),
   anchors: z.string(),
   source: z.string().nullish(),
   index: z.string().nullish(),
   withheldRead: z.string().optional(),
+  directives: z
+    .looseObject({
+      current: z.array(z.looseObject({ id: z.string().optional(), text: z.string() })),
+      omitted: z.looseObject({ read: z.string() }).optional(),
+    })
+    .optional(),
   sessionHoldsIncomplete: z.string().optional(),
+  unscannedSessions: z.number().int().positive().optional(),
   recentSessionHolds: z
     .union([
       z.array(
@@ -66,9 +149,14 @@ const board = observation.extend({
       data: z.custom<z.infer<typeof checkpoint>>((value) => checkpoint.safeParse(value).success),
     }),
   ]),
+  handoffState: z.enum(['current', 'drifted', 'held', 'partial']).optional(),
   roots: z.array(z.looseObject({ id: z.string(), status: z.string() })),
   historicalBlockers: z.array(z.string()).optional(),
-  next: z.literal('cleo session board').optional().catch(undefined),
+  // A full board replaces its pointer with the job count.
+  next: z
+    .union([z.literal('cleo session board'), z.string().regex(JOB_COUNT)])
+    .optional()
+    .catch(undefined),
   mcp: z.literal('cleo_session_board').optional().catch(undefined),
   // Retain the fixed passive worker lookup only. A changed or unrecognized
   // hint must not discard the checkpoint or inject a command into the host.
@@ -78,6 +166,15 @@ const board = observation.extend({
       mcp: z.literal('cleo_session_board'),
       params: z.object({ workers: z.literal(true) }),
     })
+    .optional()
+    .catch(undefined),
+  // An unrecognized shape is a gap to look up, not a reason to lose the checkpoint.
+  harnessJobs: harnessJobs
+    .optional()
+    .catch({ available: false, items: [], omitted: 0, cli: JOB_LOOKUP }),
+  headsRead: z
+    .string()
+    .regex(/^cleo session board --lead --cursor heads\.0\.[A-Za-z0-9_-]{43}$/)
     .optional()
     .catch(undefined),
   openPrHeads: z
@@ -144,6 +241,7 @@ function projectEvidence(value: Board) {
   if (data.index != null && data.index !== 'resolved') incomplete.push('index');
   if (!data.continuation) incomplete.push('continuation');
   if (!data.roots.length) incomplete.push('roots');
+  if (data.pendingQuestions?.count === null) incomplete.push('owner questions');
   if (!recheckCursor) incomplete.push('cursor');
   const { head, liveness, state } = data.incumbent;
   if (
@@ -155,6 +253,21 @@ function projectEvidence(value: Board) {
   )
     incomplete.push('incumbent');
   if (!data.handoff.success) incomplete.push('handoff');
+  if (
+    data.governed === null ||
+    (data.governed &&
+      (!data.localOrca ||
+        data.governed.unknown ||
+        data.governed.unregistered ||
+        data.governed.gaps?.length))
+  )
+    incomplete.push('governed runs');
+  if (data.reviewChildTasks === 'incomplete' || data.reviewChildTasks?.more)
+    incomplete.push('child task updates');
+  const { harnessJobs: jobs, next } = data;
+  if ((jobs && (!jobs.available || jobs.omitted)) || (next && next !== 'cleo session board'))
+    incomplete.push('jobs');
+  if (data.directives?.omitted) incomplete.push('directives');
   if (data.sessionHoldsIncomplete || typeof data.recentSessionHolds === 'string')
     incomplete.push('session holds');
   if (
@@ -175,7 +288,21 @@ function projectEvidence(value: Board) {
         r.unreadable ||
         r.withheld ||
         r.beforeNote !== r.total ||
-        (r.total && !r.note && !r.noteParts),
+        (r.total &&
+          !r.note &&
+          !r.noteParts &&
+          !(
+            data.handoff.success &&
+            r.id === data.continuation &&
+            typeof r.queueRead === 'object' &&
+            r.queueRead !== null &&
+            'count' in r.queueRead &&
+            typeof r.queueRead.count === 'number' &&
+            Number.isSafeInteger(r.queueRead.count) &&
+            r.queueRead.count > 0 &&
+            'cli' in r.queueRead &&
+            r.queueRead.cli === `cleo show ${r.id} --recent-notes 1 --before-note ${r.beforeNote}`
+          )),
     )
   )
     incomplete.push('notes');
@@ -217,7 +344,8 @@ export function createLeadStartup(read: ReadBoard) {
           const check = checked.safeParse(reply.data);
           if (check.success) {
             const { unchanged: _, ...fresh } = check.data;
-            value = { ...previous, ...fresh };
+            // An older or budget-limited reader may omit the current age. Never reuse a stale one.
+            value = { ...previous, ...fresh, cloud: fresh.cloud };
           } else if (previous.refreshCursor) {
             // Replace the entire snapshot. No old note, hold or cursor can
             // cross into the new evidence, even if it is a refusal.
@@ -245,8 +373,15 @@ export function createLeadStartup(read: ReadBoard) {
           return unavailable;
       }
       // A consumer may manipulate its copy while composing model context.
-      if (value.recheckCursor) retained = { root: projectRoot, value: structuredClone(value) };
-      return projectEvidence(value);
+      const result = projectEvidence(value);
+      if (
+        value.recheckCursor &&
+        value.pendingQuestions?.count !== null &&
+        !result.incomplete.includes('governed runs') &&
+        !result.incomplete.includes('child task updates')
+      )
+        retained = { root: projectRoot, value: structuredClone(value) };
+      return result;
     } catch {
       // Diagnostics may include paths or process output. They are not model context.
       return unavailable;

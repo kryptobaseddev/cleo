@@ -94,6 +94,7 @@ import {
   insertNewTask,
   loadDependenciesForTasks,
   loadRelationsForTasks,
+  loadRelationsMapForTaskIds,
   noteSessionStatusWritten,
   parseLabels,
   taskWriteError,
@@ -124,8 +125,10 @@ import {
   claimFromColumns,
   derivedStatusSqlParts,
   isClaimExpired,
+  isClosedClaimHolder,
   leaseExpiresAtFrom,
   liveClaimSqlParts,
+  sameClaimAgent,
   type TaskClaimColumns,
   taskClaimedError,
   taskClaimLeaseMs,
@@ -136,7 +139,6 @@ import {
   taskConflictError,
   taskVersion,
 } from './task-version.js';
-import type { TaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
 import { assertTwinCollapseWritable, bareCounterOf, mirrorCounterToBare } from './twin-collapse.js';
 import { runHeartbeatWrite, withWriteRetry } from './with-retry.js';
@@ -297,6 +299,67 @@ export async function setMetaValue(
 ): Promise<void> {
   const accessor = await createSqliteDataAccessor(cwd);
   await accessor.setMetaValue(key, value);
+}
+
+/**
+ * Compare and replace one local metadata value without waiting for a write lock.
+ * A null expected value means the key must be absent. Busy stores and existing
+ * in-process transactions are skipped for a later heartbeat.
+ *
+ * @param cwd - Project directory.
+ * @param key - Metadata key to replace.
+ * @param expected - Value the key must still hold.
+ * @param value - Replacement value.
+ * @param options - `also`: further keys written in the same transaction;
+ *   `busyTimeoutMs`: lock wait. @defaultValue 0
+ * @returns Whether the value was written, replaced by another writer, or skipped on a lock.
+ */
+export async function tryCompareAndSetMetaValue(
+  cwd: string | undefined,
+  key: string,
+  expected: unknown,
+  value: unknown,
+  options: { also?: Readonly<Record<string, unknown>>; busyTimeoutMs?: number } = {},
+): Promise<'written' | 'superseded' | 'locked'> {
+  const db = await getDb(cwd);
+  const native = getNativeTasksDb(cwd);
+  const expectedJson = JSON.stringify(expected ?? null);
+  const writes = Object.entries({ ...options.also, [key]: value });
+  return (
+    runHeartbeatWrite(
+      db,
+      native,
+      () => {
+        if (!native) return 'locked' as const;
+        native.exec('BEGIN IMMEDIATE');
+        try {
+          const row = native
+            .prepare('SELECT value FROM main.tasks_schema_meta WHERE key = ?')
+            .get(key) as { value: string } | undefined;
+          let current: unknown = null;
+          try {
+            current = row ? (JSON.parse(row.value) as unknown) : null;
+          } catch {
+            current = null;
+          }
+          if (JSON.stringify(current) !== expectedJson) return 'superseded' as const;
+          assertTwinCollapseWritable(native, 'schema_meta');
+          for (const [metaKey, metaValue] of writes) {
+            const json = JSON.stringify(metaValue);
+            db.insert(schema.schemaMeta)
+              .values({ key: metaKey, value: json })
+              .onConflictDoUpdate({ target: schema.schemaMeta.key, set: { value: json } })
+              .run();
+          }
+          native.exec('COMMIT');
+          return 'written' as const;
+        } finally {
+          if (native.isTransaction) native.exec('ROLLBACK');
+        }
+      },
+      options.busyTimeoutMs ?? 0,
+    ) ?? 'locked'
+  );
 }
 
 /** Write metadata while the caller owns the transaction. */
@@ -1509,7 +1572,7 @@ const CLAIM_COLUMNS = {
  *
  * @param guard - The claim guard.
  * @param allowedHolders - Holders `acquire` / `take-over` may replace even
- *   while live (hand-off source, spawn-edge parent and children).
+ *   while live (spawn family, or a closed session for explicit takeover).
  */
 function claimPredicate(
   guard: TaskClaimGuard,
@@ -1630,15 +1693,6 @@ const {
 
 /** Ids bound per query by `loadTaskText` (T15079), under SQLite's variable cap. */
 const TASK_TEXT_CHUNK = 500;
-
-/** The left-out text of a summary row, read back as empty. */
-const SUMMARY_TASK_TEXT = {
-  description: null,
-  notesJson: null,
-  acceptanceJson: null,
-  filesJson: null,
-  verificationJson: null,
-} as const satisfies Partial<TaskRow>;
 
 /**
  * Session columns without the debrief and handoff blobs (T14888): a list of
@@ -1780,6 +1834,7 @@ function assertClaimAllowed(
   row: TaskClaimColumns,
   guard: TaskClaimGuard,
   allowedHolders: readonly string[],
+  holderSession?: Pick<Session, 'name' | 'status'>,
 ): void {
   const stored = claimFromColumns(row);
   if (guard.expectedEpoch !== undefined) {
@@ -1817,8 +1872,9 @@ function assertClaimAllowed(
     stored,
     { sessionId: guard.sessionId, agentId: guard.agentId ?? null },
     guard.now,
-    'start',
+    'claim',
     guard.mode === 'renew',
+    holderSession,
   );
 }
 
@@ -2594,15 +2650,51 @@ async function createOwnedSqliteDataAccessor(
         conditions.push(inArray(schema.tasks.id, labelMatchIds));
       }
 
-      const where = conditions.length > 0 ? and(...conditions) : undefined;
+      // T15805: push safe candidate filters into SQL so unneeded summary rows
+      // are filtered before Drizzle materializes and maps them.
+      if (filters.urgent) {
+        conditions.push(
+          or(
+            inArray(schema.tasks.priority, ['critical', 'high']),
+            inArray(schema.tasks.severity, ['P0', 'P1']),
+          )!,
+        );
+      }
 
-      // Count total matching rows (before pagination)
-      const countResult = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(schema.tasks)
-        .where(where)
-        .get();
-      const total = countResult?.count ?? 0;
+      if (filters.exactTitle !== undefined) {
+        conditions.push(eq(schema.tasks.title, filters.exactTitle));
+      }
+
+      if (filters.idContains !== undefined) {
+        const needle = filters.idContains.toLowerCase();
+        conditions.push(sql`INSTR(LOWER(${schema.tasks.id}), ${needle}) > 0`);
+      }
+
+      if (
+        filters.anyTerms &&
+        filters.anyTerms.terms.length > 0 &&
+        filters.anyTerms.fields.length > 0
+      ) {
+        const termChecks: ReturnType<typeof sql>[] = [];
+        for (const field of filters.anyTerms.fields) {
+          const col =
+            field === 'id'
+              ? schema.tasks.id
+              : field === 'title'
+                ? schema.tasks.title
+                : field === 'description'
+                  ? schema.tasks.description
+                  : schema.tasks.notesJson;
+          for (const term of filters.anyTerms.terms) {
+            termChecks.push(sql`INSTR(LOWER(COALESCE(${col}, '')), ${term}) > 0`);
+          }
+        }
+        if (termChecks.length > 0) {
+          conditions.push(or(...termChecks)!);
+        }
+      }
+
+      const where = conditions.length > 0 ? and(...conditions) : undefined;
 
       // Build ordered query
       let orderClause: ReturnType<typeof sql>;
@@ -2630,7 +2722,15 @@ async function createOwnedSqliteDataAccessor(
       const limit = filters.limit ?? -1;
       const offset = filters.offset ?? 0;
       const keep = filters.summaryKeep ?? [];
-      const rows: TaskRow[] = filters.summary
+      // T15805: avoid running a separate COUNT(*) scan when the query already
+      // returns every matching row (no pagination window), and map summary rows
+      // directly through rowToTask without an intermediate per-row spread copy.
+      const needsCountQuery = filters.limit !== undefined || offset > 0;
+      const countTotal = needsCountQuery
+        ? ((await db.select({ count: sql<number>`count(*)` }).from(schema.tasks).where(where).get())
+            ?.count ?? 0)
+        : undefined;
+      const tasks = filters.summary
         ? (
             await db
               .select({
@@ -2644,22 +2744,26 @@ async function createOwnedSqliteDataAccessor(
               .limit(limit)
               .offset(offset)
               .all()
-          ).map((row) => ({ ...SUMMARY_TASK_TEXT, ...row }))
-        : await db
-            .select()
-            .from(schema.tasks)
-            .where(where)
-            .orderBy(orderClause)
-            .limit(limit)
-            .offset(offset)
-            .all();
-      const tasks = rows.map(rowToTask);
+          ).map(rowToTask)
+        : (
+            await db
+              .select()
+              .from(schema.tasks)
+              .where(where)
+              .orderBy(orderClause)
+              .limit(limit)
+              .offset(offset)
+              .all()
+          ).map(rowToTask);
+      const total = countTotal ?? tasks.length;
 
       // Load dependencies and relations with full ID set for cross-task refs
       if (tasks.length > 0) {
         const allIds = await getAllTaskIds();
         await loadDependenciesForTasks(db, tasks, allIds);
-        await loadRelationsForTasks(db, tasks);
+        if (!filters.skipRelations) {
+          await loadRelationsForTasks(db, tasks);
+        }
       }
 
       return { tasks, total };
@@ -2939,9 +3043,30 @@ async function createOwnedSqliteDataAccessor(
       return text;
     },
 
-    async loadTasks(taskIds: string[]): Promise<Task[]> {
+    async loadTaskRelations(
+      taskIds: readonly string[],
+    ): Promise<Map<string, NonNullable<Task['relates']>>> {
+      if (taskIds.length === 0) return new Map();
+      const db = await getDb(cwd);
+      return loadRelationsMapForTaskIds(db, taskIds);
+    },
+
+    async loadTasks(taskIds: string[], options?: { summary?: boolean }): Promise<Task[]> {
       if (taskIds.length === 0) return [];
       const db = await getDb(cwd);
+      if (options?.summary) {
+        const tasks: Task[] = [];
+        for (let i = 0; i < taskIds.length; i += TASK_TEXT_CHUNK) {
+          const chunk = taskIds.slice(i, i + TASK_TEXT_CHUNK);
+          const rows = await db
+            .select(SUMMARY_TASK_COLUMNS)
+            .from(schema.tasks)
+            .where(inArray(schema.tasks.id, chunk))
+            .all();
+          for (const row of rows) tasks.push(rowToTask(row));
+        }
+        return tasks;
+      }
       const rows = await db
         .select()
         .from(schema.tasks)
@@ -3054,7 +3179,37 @@ async function createOwnedSqliteDataAccessor(
         // repeats the predicate, so the write itself is the compare-and-set.
         const claimGuard = guard?.claim;
         const allowedHolders = claimGuard ? await claimAllowedHolders(db, claimGuard) : [];
-        if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders);
+        const holder =
+          current.claimedBySession &&
+          (claimGuard?.mode === 'acquire' ||
+            claimGuard?.mode === 'take-over' ||
+            (claimGuard?.mode === 'renew' &&
+              !sameClaimAgent(current.claimedByAgent, claimGuard.agentId ?? null)))
+            ? await db
+                .select({
+                  id: schema.sessions.id,
+                  name: schema.sessions.name,
+                  status: schema.sessions.status,
+                })
+                .from(schema.sessions)
+                .where(eq(schema.sessions.id, current.claimedBySession))
+                .get()
+            : undefined;
+        // BEGIN IMMEDIATE keeps this proof stable through both the guard and the SQL compare-and-set.
+        if (claimGuard?.mode === 'take-over' && holder && isClosedClaimHolder(holder.status)) {
+          allowedHolders.push(holder.id);
+        } else if (
+          claimGuard?.mode === 'acquire' &&
+          holder?.status === 'ended' &&
+          claimGuard.sessionId &&
+          claimGuard.sessionId !== holder.id &&
+          fields.claimedBySession === claimGuard.sessionId &&
+          Date.parse(current.leaseExpiresAt ?? '') <= Date.parse(claimGuard.now)
+        ) {
+          // A restored lease can outlive the end trigger. Only a new bound acquisition may replace it.
+          allowedHolders.push(holder.id);
+        }
+        if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders, holder);
         const expected = guard?.expectedUpdatedAt;
         if (expected !== undefined && taskVersion(current) !== expected) {
           throw taskConflictError(
@@ -3116,7 +3271,7 @@ async function createOwnedSqliteDataAccessor(
               assertClaimEpoch(taskId, currentClaim, guard.expectedEpoch, 'write');
             }
             if (currentClaim && claimGuard) {
-              assertClaimAllowed(taskId, currentClaim, claimGuard, allowedHolders);
+              assertClaimAllowed(taskId, currentClaim, claimGuard, allowedHolders, holder);
             }
           }
           throw taskConflictError(
@@ -3718,15 +3873,15 @@ async function createOwnedSqliteDataAccessor(
             return null;
           }
           const renewing = before?.sessionId === request.sessionId;
+          const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
+          const epoch = before?.epoch ?? task.claimEpoch ?? 0;
+          const nextEpoch = request.mode === 'renew' ? epoch : epoch + 1;
           const lease: TaskClaim = {
             sessionId: request.sessionId,
-            agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
+            agentId,
             claimedAt: renewing && before ? before.claimedAt : now,
             leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
-            epoch:
-              request.mode === 'renew'
-                ? (before?.epoch ?? task.claimEpoch ?? 0)
-                : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
+            epoch: nextEpoch,
           };
           await accessor.updateTaskFields(
             taskId,
@@ -3741,6 +3896,18 @@ async function createOwnedSqliteDataAccessor(
             // move the version another writer holds for --if-match.
             { claim: guard, keepVersion: renewing },
           );
+          // Fence stale writers on every acquire, but keep this live dispatch able to report.
+          if (
+            request.mode === 'acquire' &&
+            renewing &&
+            before?.agentId === agentId &&
+            agentId !== null &&
+            epoch > 0 &&
+            !isClaimExpired(before, now)
+          ) {
+            const { advanceWorkerClaimEpoch } = await import('../orchestrate/worker-records.js');
+            advanceWorkerClaimEpoch(await getDb(cwd), taskId, before, nextEpoch);
+          }
           if (request.mode !== 'renew') {
             getNativeTasksDb(cwd)
               ?.prepare(
@@ -3759,9 +3926,8 @@ async function createOwnedSqliteDataAccessor(
           }
           const replaced = before && before.sessionId !== request.sessionId ? before : undefined;
           if (replaced) {
-            // A write the predicate allowed over a LIVE lease without `force` is
-            // a claim-family hand-off (spawn source, spawn-edge parent or child).
-            const handoff = request.mode !== 'force' && !isClaimExpired(replaced, now);
+            // An explicit takeover can also recover a live lease left by a closed session.
+            const handoff = request.mode === 'acquire' && !isClaimExpired(replaced, now);
             await accessor.appendLog({
               action: handoff
                 ? 'task_claim_handoff'

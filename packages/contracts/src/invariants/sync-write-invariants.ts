@@ -254,6 +254,14 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
     [],
     'claim lease timestamps are ISO-8601 (t12736)',
   ),
+  {
+    id: 'lead.directive.supersede-current',
+    class: 'not-sync-relevant',
+    tables: ['tasks_lead_records'],
+    sites: [],
+    reason:
+      'only a current directive can be replaced or retired on one device; two devices superseding the same one both keep their append-only row, and every reader shows both (T15642)',
+  },
   rule(
     'task.operation.idempotency-conflict',
     'T14981',

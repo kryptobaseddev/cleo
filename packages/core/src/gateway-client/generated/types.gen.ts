@@ -48,11 +48,11 @@ export type MutateTasksReqReplaceData = {
          */
         taskId: string;
         /**
-         * REQ-ID of the gate to replace
+         * Existing REQ-ID or the AC number of an unnamed gate, for example AC4
          */
         req: string;
         /**
-         * Replacement AcceptanceGate JSON; its req must be absent or equal the REQ-ID
+         * Replacement gate JSON. Supply a unique non-AC "req" for an unnamed gate. For a named gate, omit "req" or repeat its ID.
          */
         gate: string;
         /**
@@ -253,7 +253,7 @@ export type QueryTasksShowData = {
          */
         recentNotes?: number;
         /**
-         * With recentNotes, pass notePage.nextBeforeNote to read the preceding page.
+         * With recentNotes, use notePage.nextBeforeNote for older notes. For later updates, follow notePage.newer.params until absent.
          */
         beforeNote?: number;
     };
@@ -264,13 +264,13 @@ export type QueryTasksShowData = {
 
 export type QueryTasksShowResponses = {
     /**
-     * The task record is nested under `task` — use /data/task/<field>, not /data/<field>. Mutation envelopes are FLAT by contrast (/data/created/0, /data/updated/0), which is the asymmetry that produced GH #1225/#1239/#1231. `view` may be null. `acRows` and `relations` are conditional. The default (MVI) projection withholds each `acRows` UUID and names it once in `/data/_withheld` as `acRows*id` (T12523); cite a criterion by `alias` (AC1..n). `description`, `acceptance` and `verification` are withheld by the default (MVI) projection but `--field` resolves them transparently (T12108) — no `--full` needed. Evidence is NOT a task field: it lives at /data/task/verification/evidence (keyed by gate), alongside /data/task/verification/gates. T12127 (GH #1231) — the previous wording advertised `/data/task/evidence`, which does not exist, in the very text shown to an agent whose pointer had just failed.
+     * The task record is nested under `task` — use /data/task/<field>, not /data/<field>. Mutation envelopes are FLAT by contrast (/data/created/0, /data/updated/0), which is the asymmetry that produced GH #1225/#1239/#1231. `view` may be null. `acRows` and `relations` are conditional. With --recent-notes, the default response keeps task id, title, status and /data/task/notePage (including total). Add --full for the complete record. The default (MVI) projection withholds each `acRows` UUID and names it once in `/data/_withheld` as `acRows*id` (T12523); cite a criterion by `alias` (AC1..n). `description`, `acceptance` and `verification` are withheld by the default (MVI) projection but `--field` resolves them transparently (T12108) — no `--full` needed. Evidence is NOT a task field: it lives at /data/task/verification/evidence (keyed by gate), alongside /data/task/verification/gates. T12127 (GH #1231) — the previous wording advertised `/data/task/evidence`, which does not exist, in the very text shown to an agent whose pointer had just failed.
      */
     200: {
         success: true;
         data: {
             /**
-             * Full task record (id, title, status, priority, type, parentId, ...).
+             * Task identity and the requested fields.
              */
             task: {
                 id: string;
@@ -321,6 +321,17 @@ export type QueryTasksShowResponses = {
                     items: Array<string>;
                     total: number;
                     nextBeforeNote: number | null;
+                    /**
+                     * Later notes and the next tasks.show read in storage order.
+                     */
+                    newer?: {
+                        count: number;
+                        params: {
+                            taskId: string;
+                            recentNotes: number;
+                            beforeNote: number;
+                        };
+                    };
                 };
                 labels?: Array<unknown>;
                 /**
@@ -340,19 +351,19 @@ export type QueryTasksShowResponses = {
             /**
              * Canonical task view projection produced by computeTaskView. Null when unavailable.
              */
-            view: {
+            view?: {
                 [key: string]: unknown;
             } | null;
             /**
-             * Docs attachments linked to this task. Always an array (empty when none).
+             * Docs attachments linked to this task. Withheld on compact note pages.
              */
-            attachments: Array<unknown>;
+            attachments?: Array<unknown>;
             /**
              * Acceptance-criterion rows (alias AC<n>, ordinal, text; the UUID id only with --full). Optional.
              */
             acRows?: Array<unknown>;
             /**
-             * Fields the default projection withheld from list elements, e.g. `acRows*id` → UTF-8 byte total. Absent with --full.
+             * UTF-8 bytes withheld by the default projection, e.g. `acRows*id` or all of `acRows` on a note page. Absent with --full.
              */
             _withheld?: {
                 [key: string]: unknown;
@@ -1990,6 +2001,39 @@ export type QuerySessionJobListResponses = {
 
 export type QuerySessionJobListResponse = QuerySessionJobListResponses[keyof QuerySessionJobListResponses];
 
+export type QuerySessionDirectiveListData = {
+    body?: {
+        /**
+         * Only this root task
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.list';
+};
+
+export type QuerySessionDirectiveListResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QuerySessionDirectiveListResponse = QuerySessionDirectiveListResponses[keyof QuerySessionDirectiveListResponses];
+
 export type QuerySessionBoardData = {
     body?: {
         /**
@@ -2008,6 +2052,10 @@ export type QuerySessionBoardData = {
          * For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.
          */
         lead?: boolean;
+        /**
+         * Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.
+         */
+        crashCheckpoint?: boolean;
         /**
          * What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.
          */
@@ -5683,8 +5731,10 @@ export type MutateTasksUpdateData = {
         phase?: string;
         notes?: string | Array<string>;
         checkpointPr?: number;
+        confirmDirection?: string;
         checkpointTask?: string;
         checkpointBlockers?: Array<string>;
+        retireHandoff?: boolean;
         labels?: Array<string>;
         addLabels?: Array<string>;
         removeLabels?: Array<string>;
@@ -5764,6 +5814,10 @@ export type MutateTasksUpdateResponses = {
              * Post-mutation task status (add/update/complete).
              */
             status?: string;
+            /**
+             * What happened to the saved lead handoff: saved, kept, replaced or retired. Absent when the task has none.
+             */
+            handoff?: string;
             [key: string]: unknown;
         };
         /**
@@ -7551,6 +7605,121 @@ export type MutateSessionJobReleaseResponses = {
 };
 
 export type MutateSessionJobReleaseResponse = MutateSessionJobReleaseResponses[keyof MutateSessionJobReleaseResponses];
+
+export type MutateSessionDirectiveAddData = {
+    body: {
+        /**
+         * The whole instruction
+         */
+        text: string;
+        /**
+         * Root task it stands on (default: the declared continuation root)
+         */
+        taskId?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.add';
+};
+
+export type MutateSessionDirectiveAddResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveAddResponse = MutateSessionDirectiveAddResponses[keyof MutateSessionDirectiveAddResponses];
+
+export type MutateSessionDirectiveReplaceData = {
+    body: {
+        /**
+         * Current directive id
+         */
+        id: string;
+        /**
+         * The whole new instruction
+         */
+        text: string;
+        /**
+         * Why it changed
+         */
+        reason?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.replace';
+};
+
+export type MutateSessionDirectiveReplaceResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveReplaceResponse = MutateSessionDirectiveReplaceResponses[keyof MutateSessionDirectiveReplaceResponses];
+
+export type MutateSessionDirectiveRetireData = {
+    body: {
+        /**
+         * Current directive id
+         */
+        id: string;
+        /**
+         * Why it no longer applies
+         */
+        reason: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/session/directive.retire';
+};
+
+export type MutateSessionDirectiveRetireResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateSessionDirectiveRetireResponse = MutateSessionDirectiveRetireResponses[keyof MutateSessionDirectiveRetireResponses];
 
 export type MutateSessionAdoptData = {
     body?: {

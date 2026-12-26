@@ -299,7 +299,12 @@ describe('TasksHandler', () => {
 
     it('keeps an explicit MCP note page bounded without CLI middleware (T15346)', async () => {
       const notes = ['unrelated older note', 'checkpoint', 'newer note'];
-      const notePage = { items: [notes[1]], total: 3, nextBeforeNote: 1 };
+      const notePage = {
+        items: [notes[1]],
+        total: 3,
+        nextBeforeNote: 1,
+        newer: { count: 1, params: { taskId: 'T001', recentNotes: 1, beforeNote: 3 } },
+      };
       const task = {
         id: 'T001',
         title: 'Board',

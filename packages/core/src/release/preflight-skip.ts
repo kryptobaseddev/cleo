@@ -2,10 +2,8 @@
  * Decide which `release-prepare.yml` preflight test suites a `cleo release open`
  * dispatch may skip, from CI results GitHub already holds for the SAME commit.
  *
- * `release-prepare` re-runs the full Linux test sweep on the commit it
- * checks out — main's HEAD — which is the commit main's own push CI has
- * already tested. When that push run is green, the release-prepare shards
- * prove nothing new and cost ~20 minutes of the release's critical path.
+ * A verified main push covers the Linux floor shards. Release preparation
+ * still runs the Node versions absent from push CI (Node 26, T15792).
  * `release-prepare` runs no macOS shards at all (T14104): macOS is validated
  * on main by macos-main.yml and on the owner's Mac, never on the release path.
  *
@@ -469,7 +467,7 @@ export function decidePreflightSkips(
               .slice(0, -1)
               .map(shortSha)
               .join(', ')}).`;
-      linuxReason = `Linux tests skipped: every Linux Unit Tests shard of the ${MAIN_CI_WORKFLOW} push run for ${at} is green (${pushRun.url}).${via}`;
+      linuxReason = `Linux tests skipped only for the Node versions covered by main. Every Linux Unit Tests shard of the ${MAIN_CI_WORKFLOW} push run for ${at} is green (${pushRun.url}).${via}`;
       break;
     }
     if (!unitTestsGatedOff(jobs)) {

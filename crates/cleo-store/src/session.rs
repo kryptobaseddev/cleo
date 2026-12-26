@@ -821,6 +821,70 @@ fn load_active_session(
     Ok(Some((session_id.to_owned(), meta.grade_mode)))
 }
 
+/// Check whether this caller might hold an active bound session in `conn` (T15742).
+///
+/// Returns `false` when `conn` has no active session or the caller is provably
+/// unbound / bound to a non-active session; returns `true` when a detached
+/// `--refresh-lead-checkpoint` child is worth spawning.
+#[must_use]
+pub fn has_bound_active_session_candidate_with_ancestor<FAncestor>(
+    conn: &Connection,
+    now: SystemTime,
+    now_iso: &str,
+    caller_worktree_root: Option<&Path>,
+    detect_ancestor: &FAncestor,
+) -> bool
+where
+    FAncestor: Fn() -> AncestorKind,
+{
+    let has_active = conn
+        .query_row(
+            "SELECT 1 FROM main.tasks_sessions WHERE status = 'active' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if !has_active {
+        return false;
+    }
+    match resolve_session_readonly_with_hooks(
+        conn,
+        now,
+        now_iso,
+        caller_worktree_root,
+        &|k| std::env::var(k).ok(),
+        detect_ancestor,
+    ) {
+        Ok(resolved) => match resolved.bound_session_id {
+            None => false,
+            Some(ref sid) => load_active_session(conn, sid).ok().flatten().is_some(),
+        },
+        // Unprovable binding (process anchor, provider crash-resume, etc.): let
+        // Node's detached refresh decide rather than skipping a real lead.
+        Err(_) => true,
+    }
+}
+
+/// Check whether this caller might hold an active bound session in `conn` (T15742).
+#[must_use]
+pub fn has_bound_active_session_candidate(
+    conn: &Connection,
+    now: SystemTime,
+    now_iso: &str,
+    caller_worktree_root: Option<&Path>,
+) -> bool {
+    has_bound_active_session_candidate_with_ancestor(
+        conn,
+        now,
+        now_iso,
+        caller_worktree_root,
+        &detect_live_ancestor_anchor,
+    )
+}
+
 /// Resolve the caller's session strictly read-only, falling back to Node
 /// whenever any session-binding input or side effect cannot be proven
 /// identical to Node.

@@ -53,6 +53,9 @@ const CONTROL_CHAR_PATTERN = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g;
  */
 export const DEFAULT_MAX_CONTENT_LENGTH = 64 * 1024;
 
+/** Maximum document body length accepted by docs add/update (1 MiB). */
+export const MAX_DOCUMENT_CONTENT_LENGTH = 1024 * 1024;
+
 /**
  * Sanitize and validate a task ID
  */
@@ -438,7 +441,16 @@ export function sanitizeParams(
       typeof value === 'string' &&
       (key === 'title' || key === 'description' || key === 'content')
     ) {
-      const maxLen = key === 'title' ? 200 : DEFAULT_MAX_CONTENT_LENGTH;
+      const isDocumentBody =
+        key === 'content' &&
+        context?.domain === 'docs' &&
+        (context.operation === 'add' || context.operation === 'update');
+      const maxLen =
+        key === 'title'
+          ? 200
+          : isDocumentBody
+            ? MAX_DOCUMENT_CONTENT_LENGTH
+            : DEFAULT_MAX_CONTENT_LENGTH;
       sanitized[key] = sanitizeContent(value, maxLen);
       continue;
     }

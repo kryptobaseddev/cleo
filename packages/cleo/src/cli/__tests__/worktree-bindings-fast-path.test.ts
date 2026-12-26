@@ -42,7 +42,12 @@ function git(cwd: string, ...args: string[]): void {
 }
 
 function cli(...args: string[]): { status: number | null; envelope: Record<string, unknown> } {
-  const env = { ...process.env, HOME: base, XDG_DATA_HOME: join(base, 'data') };
+  const env = {
+    ...process.env,
+    HOME: base,
+    CLEO_HOME: join(base, 'cleo-home'),
+    XDG_DATA_HOME: join(base, 'data'),
+  };
   delete env['CLEO_ROOT'];
   delete env['CLEO_PROJECT_ROOT'];
   delete env['CLEO_DIR'];
@@ -100,3 +105,25 @@ describe('cleo worktree list --bindings (T15084)', () => {
     }
   });
 });
+
+it.skipIf(!CLI_DIST_AVAILABLE).each(['doctor worktrees', 'worktrees'])(
+  '%s lists task changes without startup writes (T15781)',
+  (command) => {
+    writeFileSync(join(linked, 'a.txt'), 'dirty\n');
+    const { status, envelope } = cli(...command.split(' '), '--json');
+    expect(status).toBe(0);
+    expect(envelope).toMatchObject({
+      success: true,
+      meta: { operation: 'doctor.worktrees.run' },
+      data: {
+        summary: { total: 2, dirty: 1 },
+        worktrees: expect.arrayContaining([
+          expect.objectContaining({ taskId: 'T7', path: linked, dirtyTracked: ['a.txt'] }),
+        ]),
+      },
+    });
+    expect(readdirSync(join(repo, '.cleo'))).toEqual([]);
+    const home = join(base, 'cleo-home');
+    expect(existsSync(home) ? readdirSync(home) : []).toEqual([]);
+  },
+);

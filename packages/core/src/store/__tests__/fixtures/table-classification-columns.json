@@ -1788,6 +1788,32 @@
       "turns_used",
       "updated_at"
     ],
+    "tasks_goal_wait": [
+      "abandonment_reason",
+      "birth_fp",
+      "created_at",
+      "descriptor",
+      "generation",
+      "goal_slug",
+      "kind",
+      "next_check_at",
+      "outcome",
+      "run_id",
+      "status",
+      "uid",
+      "updated_at",
+      "wait_id"
+    ],
+    "tasks_goal_wait_outcome": [
+      "birth_fp",
+      "event_id",
+      "generation",
+      "observed_at",
+      "outcome_kind",
+      "payload",
+      "uid",
+      "wait_id"
+    ],
     "tasks_identity_quarantine": [
       "birth_fp",
       "contested_id",
@@ -1796,6 +1822,18 @@
       "reason",
       "received_hlc",
       "row_json",
+      "uid"
+    ],
+    "tasks_lead_records": [
+      "agent",
+      "body_json",
+      "created_at",
+      "id",
+      "kind",
+      "office_epoch",
+      "session_id",
+      "supersedes",
+      "task_id",
       "uid"
     ],
     "tasks_lifecycle_evidence": [
@@ -2724,6 +2762,7 @@
       "source_type",
       "stability_score",
       "subtitle",
+      "superseded_by",
       "tier_promoted_at",
       "tier_promotion_reason",
       "times_derived",

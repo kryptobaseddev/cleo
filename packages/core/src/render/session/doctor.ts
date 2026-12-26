@@ -7,9 +7,44 @@
  * @task T10131
  */
 
+import type { WorktreeRecoveryEntry, WorktreeRecoverySummary } from '@cleocode/contracts/doctor.js';
 import { BOLD, DIM, GREEN, NC, RED, YELLOW } from '../colors.js';
 
+/** Show every recovery row, including unavailable checks and paths with control characters. */
+function renderWorktree(entry: WorktreeRecoveryEntry): string {
+  const lines = [
+    `${entry.taskId ?? 'unbound'}  ${JSON.stringify(entry.path)}  ${entry.branch ?? 'detached'}`,
+  ];
+  if (entry.missingUpstream) lines.push('  Missing upstream');
+  if (entry.mergeInProgress) lines.push('  Merge in progress');
+  if (entry.rebaseInProgress) lines.push('  Rebase in progress');
+  for (const path of entry.dirtyTracked ?? []) lines.push('  Tracked    ' + JSON.stringify(path));
+  for (const path of entry.untracked ?? []) lines.push('  Untracked  ' + JSON.stringify(path));
+  for (const commit of entry.localOnlyCommits ?? []) lines.push('  Local      ' + commit);
+  if (entry.unassessed.length) lines.push('  Unchecked  ' + entry.unassessed.join(', '));
+  return lines.join('\n');
+}
+
+/**
+ * Render a diagnostic report or the checkout inventory.
+ *
+ * @remarks
+ * Recovery rows quote paths so embedded line breaks cannot split a file name across rows.
+ *
+ * @param data - Doctor output.
+ * @param quiet - Return only the overall status or checkout count.
+ * @returns Human-readable diagnostic text.
+ * @example
+ * ```ts
+ * renderDoctor({ overall: 'pass' }, true);
+ * ```
+ */
 export function renderDoctor(data: Record<string, unknown>, quiet: boolean): string {
+  const summary = data['summary'] as WorktreeRecoverySummary | undefined;
+  if (summary?.command === 'cleo doctor worktrees' && Array.isArray(data['worktrees'])) {
+    const rows: WorktreeRecoveryEntry[] = data['worktrees'];
+    return quiet ? String(summary.total) : rows.map(renderWorktree).join('\n');
+  }
   // T9393-followup: dispatcher returns `overall: 'pass'|'warning'|'fail'`,
   // per-check `status: 'pass'|'warn'|'fail'`. The previous implementation read
   // `healthy` (never set) so every check rendered as red ✗ regardless of state.

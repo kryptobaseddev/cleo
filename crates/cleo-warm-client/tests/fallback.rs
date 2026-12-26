@@ -20,17 +20,78 @@ use std::thread::JoinHandle;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+fn warm_socket_key(socket_path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(socket_path.to_string_lossy().as_bytes());
+    let mut hash12 = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash12, "{byte:02x}");
+    }
+    hash12
+}
+
+/// Derive the hash-shortened warm socket path matching `@cleocode/paths` and `cleo-warm` (T15741).
+fn derive_warm_socket(cleo_home: &Path) -> PathBuf {
+    derive_warm_socket_with_xdg(cleo_home, std::env::var("XDG_RUNTIME_DIR").ok().as_deref())
+}
+
+fn derive_warm_socket_with_xdg(cleo_home: &Path, xdg_runtime_dir: Option<&str>) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let raw = cleo_home.to_string_lossy();
+    let trimmed = if raw.len() > 1 {
+        raw.trim_end_matches(['/', '\\'])
+    } else {
+        raw.as_ref()
+    };
+    let normalized = if trimmed.is_empty() {
+        raw.as_ref()
+    } else {
+        trimmed
+    };
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hash12 = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash12, "{byte:02x}");
+    }
+    if let Some(raw_xdg) = xdg_runtime_dir
+        && raw_xdg.starts_with('/')
+    {
+        let xdg = if raw_xdg.len() > 1 {
+            raw_xdg.trim_end_matches('/')
+        } else {
+            raw_xdg
+        };
+        let candidate = format!("{xdg}/cleo-w-{hash12}/warm.sock");
+        if candidate.len() < 64 {
+            return PathBuf::from(candidate);
+        }
+    }
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    let uid = unsafe { getuid() };
+    PathBuf::from(format!("/tmp/cleo-w-{uid}-{hash12}/warm.sock"))
+}
+
 /// A fresh CLEO home with a fake direct path beside it.
 struct Fixture {
     root: PathBuf,
+    home: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_home_suffix("home")
+    }
+
+    fn with_home_suffix(suffix: &str) -> Self {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir().join(format!("cwc-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("home/run")).unwrap();
+        let home = root.join(suffix);
+        std::fs::create_dir_all(home.join("run")).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::fs::create_dir_all(root.join("pkg-bin")).unwrap();
         std::fs::write(root.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
@@ -41,12 +102,19 @@ impl Fixture {
         )
         .unwrap();
         std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(root.join("home/run/warm.token"), "token").unwrap();
-        Fixture { root }
+        let sock = derive_warm_socket(&home);
+        let token_name = format!("warm-{}.token", warm_socket_key(&sock));
+        std::fs::write(home.join("run").join(token_name), "token").unwrap();
+        if let Some(parent) = sock.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+            std::fs::create_dir_all(parent).unwrap();
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Fixture { root, home }
     }
 
     fn socket(&self) -> PathBuf {
-        self.root.join("home/run/warm.sock")
+        derive_warm_socket(&self.home)
     }
 
     /// Run `cleo-warm <args>` against this home (testing the warm-daemon path).
@@ -58,7 +126,7 @@ impl Fixture {
         );
         Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
             .args(args)
-            .env("CLEO_HOME", self.root.join("home"))
+            .env("CLEO_HOME", &self.home)
             .env("CLEO_WARM_DIRECT", self.root.join("pkg-bin"))
             .env("CLEO_WARM_FIRST_FRAME_MS", "200")
             .env("CLEO_WARM", "1")
@@ -93,6 +161,11 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if let Some(parent) = self.socket().parent() {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(parent);
+            let _ = std::fs::remove_file(parent);
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -733,4 +806,613 @@ fn native_show_falls_back_on_env_overrides_worktrees_tombstone_invalid_root_and_
         "project with cleo.db.restoring must fall back to Node"
     );
     assert!(!restoring.join(".cleo/cleo.db-shm").exists());
+}
+
+#[test]
+fn long_cleo_home_engages_warm_path_under_64_bytes() {
+    let f = Fixture::with_home_suffix(
+        "Library/Application Support/cleo-very-long-nested-sandbox-directory-exceeding-103-bytes/home",
+    );
+    let legacy_len = f.home.join("run/warm.sock").as_os_str().len();
+    assert!(
+        legacy_len > 103,
+        "test fixture legacy socket path must exceed macOS 103-byte limit (got {legacy_len})"
+    );
+    let sock = f.socket();
+    assert!(
+        sock.as_os_str().len() < 64,
+        "hash-shortened warm socket must stay under 64 bytes (got {} for {})",
+        sock.as_os_str().len(),
+        sock.display()
+    );
+    let mut reply = frame(1, b"{\"warm\":true}\n");
+    reply.extend_from_slice(&frame(3, b"0"));
+    let daemon = f.daemon(Some(reply));
+    let out = f.run(&["show", "T1"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"warm\":true}\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let _ = daemon.join().unwrap();
+}
+
+#[test]
+fn unusable_socket_dir_reports_reason_once_on_stderr_and_falls_back() {
+    let f = Fixture::new();
+    let sock = f.socket();
+    let parent = sock.parent().unwrap();
+    std::fs::remove_dir_all(parent).unwrap();
+    std::os::unix::fs::symlink(f.root.join("bin"), parent).unwrap();
+
+    let out = f.run(&["show", "T1"]);
+    assert_direct(&out, &f.root.join("pkg-bin/cleo.js"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("[cleo] warm socket unavailable").count(),
+        1,
+        "expected exactly one stderr warning, got: {stderr:?}"
+    );
+    assert!(stderr.contains("not a regular directory"), "{stderr}");
+}
+
+#[test]
+fn loose_mode_socket_dir_refuses_without_connecting_or_sending_token() {
+    let f = Fixture::new();
+    let sock = f.socket();
+    let parent = sock.parent().unwrap();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let out = f.run(&["show", "T1"]);
+    assert_direct(&out, &f.root.join("pkg-bin/cleo.js"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr.matches("[cleo] warm socket unavailable").count(),
+        1,
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("0700"), "{stderr}");
+    // No connection may ever have been accepted (no token or env sent).
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "client must never connect to a socket inside a 0777 directory"
+    );
+}
+
+#[test]
+fn missing_socket_dir_allows_autostart_and_missing_xdg_base_reports_unusable() {
+    let f = Fixture::new();
+    let sock = f.socket();
+    let parent = sock.parent().unwrap();
+    // 1. Missing socket dir under valid /tmp base: treated as not-running (allows guarded autostart, no error).
+    std::fs::remove_dir_all(parent).unwrap();
+    let out = f.run(&["show", "T1"]);
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "direct {} show T1\nCLEO_WARM=1\n",
+            f.root.join("pkg-bin/cleo.js").display()
+        )
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+
+    // 2. Missing XDG_RUNTIME_DIR base (/nope/1000): reported once on stderr, no autostart (CLEO_WARM=0).
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let xdg_out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+        .args(["show", "T1"])
+        .env("CLEO_HOME", &f.home)
+        .env("XDG_RUNTIME_DIR", "/nope/1000")
+        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+        .env("CLEO_WARM_FIRST_FRAME_MS", "200")
+        .env("CLEO_WARM", "1")
+        .env("CLEO_NATIVE", "0")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert_direct(&xdg_out, &f.root.join("pkg-bin/cleo.js"));
+    let stderr = String::from_utf8_lossy(&xdg_out.stderr);
+    assert_eq!(
+        stderr.matches("[cleo] warm socket unavailable").count(),
+        1,
+        "{stderr:?}"
+    );
+    assert!(stderr.contains("/nope/1000"), "{stderr}");
+}
+
+#[test]
+fn xdg_runtime_dir_uses_per_socket_token_file() {
+    let f = Fixture::new();
+    let xdg = std::env::temp_dir().join(format!(
+        "cx-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&xdg);
+    // Use a short /tmp path so `<xdg>/cleo-w-<hash12>/warm.sock` stays under 64 bytes on macOS too.
+    let short_xdg = PathBuf::from(format!("/tmp/cx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&short_xdg);
+    std::fs::create_dir_all(&short_xdg).unwrap();
+    std::fs::set_permissions(&short_xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let xdg_sock = derive_warm_socket_with_xdg(&f.home, short_xdg.to_str());
+    assert!(
+        xdg_sock.starts_with(&short_xdg),
+        "got {}",
+        xdg_sock.display()
+    );
+    assert_ne!(xdg_sock, f.socket());
+    let xdg_parent = xdg_sock.parent().unwrap();
+    std::fs::create_dir_all(xdg_parent).unwrap();
+    std::fs::set_permissions(xdg_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let xdg_token_name = format!("warm-{}.token", warm_socket_key(&xdg_sock));
+    std::fs::write(f.home.join("run").join(xdg_token_name), "xdg-token").unwrap();
+
+    let listener = UnixListener::bind(&xdg_sock).unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let mut reply = frame(1, b"{\"xdg\":true}\n");
+        reply.extend_from_slice(&frame(3, b"0"));
+        stream.write_all(&reply).unwrap();
+        line
+    });
+
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_cleo-warm"))
+        .args(["show", "T1"])
+        .env("CLEO_HOME", &f.home)
+        .env("XDG_RUNTIME_DIR", &short_xdg)
+        .env("CLEO_WARM_DIRECT", f.root.join("pkg-bin"))
+        .env("CLEO_WARM_FIRST_FRAME_MS", "500")
+        .env("CLEO_WARM", "1")
+        .env("CLEO_NATIVE", "0")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"xdg\":true}\n");
+    let req: serde_json::Value = serde_json::from_str(&handle.join().unwrap()).unwrap();
+    assert_eq!(req["token"], "xdg-token");
+    let _ = std::fs::remove_dir_all(&short_xdg);
+    let _ = std::fs::remove_dir_all(&xdg);
+}
+
+/// Run `cleo-warm` (or `launcher.sh`) for `hook stop` with a fake `node` that
+/// echoes its arguments and stdin bytes, proving both zero-Node native exits
+/// and intact stdin replay on fallback (T15742).
+struct StopFixture {
+    root: PathBuf,
+    real_home: PathBuf,
+    home_link: PathBuf,
+}
+
+impl StopFixture {
+    fn new() -> Self {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("cwc-stop-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real_home = root.join("real-home");
+        let home_link = root.join("home-link");
+        std::fs::create_dir_all(real_home.join(".cleo/goals")).unwrap();
+        std::fs::create_dir_all(real_home.join(".opencode/goals")).unwrap();
+        std::os::unix::fs::symlink(&real_home, &home_link).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("pkg-bin")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_cleo-warm"), root.join("bin/cleo-warm")).unwrap();
+        let node = root.join("bin/node");
+        std::fs::write(
+            &node,
+            "#!/bin/sh\nprintf 'NODE_ARGS=%s\\nNODE_STDIN=' \"$*\"\ncat\nprintf '\\n'\nexit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            root,
+            real_home,
+            home_link,
+        }
+    }
+
+    fn run_stop(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        stdin_data: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        use std::process::Stdio;
+        let path = format!(
+            "{}:{}",
+            self.root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cleo-warm"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("HOME", &self.real_home)
+            .env("CLEO_WARM_DIRECT", self.root.join("pkg-bin"))
+            .env("PATH", path)
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("CLEO_NATIVE")
+            .env_remove("CLEO_ASK_ENFORCE")
+            .env_remove("CLEO_GOAL_TICK")
+            .env_remove("CLEO_AGENT_ROLE")
+            .env_remove("CLEO_LAUNCH_HEAP_MB")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_data.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+}
+
+impl Drop for StopFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn native_stop_finishes_without_node_when_no_goal_workspace_exists() {
+    let f = StopFixture::new();
+    let plain = f.real_home.join("plain");
+    let git_repo = plain.join("git-repo");
+    let cleo_repo = plain.join("cleo-repo");
+    std::fs::create_dir_all(git_repo.join(".git")).unwrap();
+    std::fs::create_dir_all(cleo_repo.join(".cleo")).unwrap();
+
+    // Symlinked and trailing-slash HOME must stop before ~/.cleo/goals and ~/.opencode/goals.
+    let trailing_real = format!("{}/", f.real_home.display());
+    let trailing_link = format!("{}/", f.home_link.display());
+    let link_str = f.home_link.to_string_lossy().into_owned();
+    for home in [&link_str, &trailing_real, &trailing_link] {
+        for dir in [&plain, &git_repo, &cleo_repo, &f.real_home, &f.home_link] {
+            let payload = serde_json::json!({
+                "session_id": "s1",
+                "cwd": dir,
+                "last_assistant_message": "All checks passed cleanly."
+            })
+            .to_string();
+            let out = f.run_stop(
+                &["hook", "stop", "--provider", "claude-code"],
+                &plain,
+                &payload,
+                &[("HOME", home)],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "home={home} dir={} stdout={} stderr={}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.stdout.is_empty(), "must not invoke fake node");
+            assert!(out.stderr.is_empty());
+        }
+    }
+}
+
+#[test]
+fn native_stop_falls_through_to_node_with_intact_stdin_when_goal_workspace_present() {
+    let f = StopFixture::new();
+    let plain = f.real_home.join("plain-goals");
+    let cleo_goals = f.real_home.join("cleo-goals");
+    let cleo_override = f.real_home.join("cleo-override");
+    std::fs::create_dir_all(plain.join(".opencode/goals")).unwrap();
+    std::fs::create_dir_all(cleo_goals.join(".cleo/goals")).unwrap();
+    std::fs::create_dir_all(cleo_override.join(".cleo")).unwrap();
+    std::fs::write(
+        cleo_override.join(".cleo/goal-store.json"),
+        r#"{"goalsDir":"x"}"#,
+    )
+    .unwrap();
+
+    for (dir, extra_env) in [
+        (&plain, vec![]),
+        (&cleo_goals, vec![("CLEO_LAUNCH_HEAP_MB", "512")]),
+        (&cleo_override, vec![("CLEO_LAUNCH_HEAP_MB", "512")]),
+    ] {
+        let payload = serde_json::json!({
+            "session_id": "goal-s1",
+            "cwd": dir,
+            "last_assistant_message": "Completed slice."
+        })
+        .to_string();
+        let out = f.run_stop(
+            &["hook", "stop", "--provider", "claude-code"],
+            dir,
+            &payload,
+            &extra_env,
+        );
+        assert_eq!(out.status.code(), Some(7), "must fall through to fake node");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("NODE_STDIN={payload}\n")),
+            "expected intact stdin payload, got: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn native_stop_preserves_ask_enforce_and_flag_fallbacks_with_intact_stdin() {
+    let f = StopFixture::new();
+    let plain = f.real_home.join("plain-ask");
+    std::fs::create_dir_all(&plain).unwrap();
+
+    // 1. Prose question falls through to Node with exact stdin.
+    let q_payload = serde_json::json!({
+        "session_id": "s2",
+        "cwd": plain,
+        "last_assistant_message": "Tests pass. Should I merge it?"
+    })
+    .to_string();
+    let out = f.run_stop(&["hook", "stop"], &plain, &q_payload, &[]);
+    assert_eq!(out.status.code(), Some(7));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("NODE_STDIN={q_payload}\n")));
+
+    // 2. Transcript-only question falls through to Node with exact stdin.
+    let transcript = plain.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","message":{"content":"ship it"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Please confirm before push."}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let t_payload = serde_json::json!({
+        "session_id": "s3",
+        "cwd": plain,
+        "transcript_path": transcript
+    })
+    .to_string();
+    let out_t = f.run_stop(&["hook", "stop"], &plain, &t_payload, &[]);
+    assert_eq!(out_t.status.code(), Some(7));
+    assert!(String::from_utf8_lossy(&out_t.stdout).contains(&format!("NODE_STDIN={t_payload}\n")));
+
+    // 3. CLEO_ASK_ENFORCE=off, stop_hook_active=true, and codex outside CLEO stay native (no Node).
+    let off = f.run_stop(
+        &["hook", "stop"],
+        &plain,
+        &q_payload,
+        &[("CLEO_ASK_ENFORCE", "off")],
+    );
+    assert_eq!(off.status.code(), Some(0));
+    assert!(off.stdout.is_empty());
+
+    let active_payload = serde_json::json!({
+        "session_id": "s4",
+        "cwd": plain,
+        "stop_hook_active": true,
+        "last_assistant_message": "Should I merge it?"
+    })
+    .to_string();
+    let active = f.run_stop(&["hook", "stop"], &plain, &active_payload, &[]);
+    assert_eq!(active.status.code(), Some(0));
+    assert!(active.stdout.is_empty());
+
+    let codex_outside = f.run_stop(
+        &["hook", "stop", "--provider", "codex"],
+        &plain,
+        &q_payload,
+        &[],
+    );
+    assert_eq!(codex_outside.status.code(), Some(0));
+    assert!(codex_outside.stdout.is_empty());
+
+    // 4. CLEO_NATIVE=0 and --refresh-lead-checkpoint fall through to Node with intact stdin.
+    let disabled = f.run_stop(
+        &["hook", "stop"],
+        &plain,
+        &q_payload,
+        &[("CLEO_NATIVE", "0")],
+    );
+    assert_eq!(disabled.status.code(), Some(7));
+    assert!(
+        String::from_utf8_lossy(&disabled.stdout).contains(&format!("NODE_STDIN={q_payload}\n"))
+    );
+
+    let refresh = f.run_stop(
+        &[
+            "hook",
+            "stop",
+            "--provider",
+            "claude-code",
+            "--refresh-lead-checkpoint",
+        ],
+        &plain,
+        "{}",
+        &[],
+    );
+    assert_eq!(refresh.status.code(), Some(7));
+}
+
+#[test]
+fn launcher_routes_hook_stop_natively_and_falls_through_on_goal_workspace() {
+    use std::process::Stdio;
+    let f = StopFixture::new();
+    let plain = f.real_home.join("launcher-plain");
+    let with_goal = f.real_home.join("launcher-goal");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(with_goal.join(".cleo/goals")).unwrap();
+
+    let launcher_sh =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/cleo/bin/launcher.sh");
+    let path = format!(
+        "{}:{}",
+        f.root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_launcher = |dir: &Path, payload: &str| {
+        let mut child = Command::new("/bin/sh")
+            .env("HOME", &f.real_home)
+            .env("CLEO_PKG_DIR", &f.root)
+            .env("PATH", &path)
+            .env_remove("CLAUDE_PROJECT_DIR")
+            .env_remove("CLEO_NATIVE")
+            .env_remove("CLEO_ASK_ENFORCE")
+            .env_remove("CLEO_AGENT_ROLE")
+            .current_dir(dir)
+            .arg(&launcher_sh)
+            .args(["hook", "stop", "--provider", "claude-code"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let no_goal_payload = serde_json::json!({
+        "session_id": "l1",
+        "cwd": plain,
+        "last_assistant_message": "Done."
+    })
+    .to_string();
+    let out_plain = run_launcher(&plain, &no_goal_payload);
+    assert_eq!(out_plain.status.code(), Some(0));
+    assert!(out_plain.stdout.is_empty());
+
+    let goal_payload = serde_json::json!({
+        "session_id": "l2",
+        "cwd": with_goal,
+        "last_assistant_message": "Done."
+    })
+    .to_string();
+    let out_goal = run_launcher(&with_goal, &goal_payload);
+    assert_eq!(out_goal.status.code(), Some(7));
+    assert!(
+        String::from_utf8_lossy(&out_goal.stdout).contains(&format!("NODE_STDIN={goal_payload}\n"))
+    );
+}
+
+#[test]
+fn native_stop_falls_back_on_unpaired_surrogates_and_unparseable_stdin_or_transcript() {
+    let f = StopFixture::new();
+    let plain = f.real_home.join("plain-surrogate");
+    let goal_proj = f.real_home.join("goal-surrogate");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(goal_proj.join(".cleo/goals")).unwrap();
+
+    // Repro A1: unpaired UTF-16 high surrogate (\ud83d) in Stop stdin JSON.
+    // serde_json rejects it while Node's JSON.parse accepts it; native MUST fall
+    // through to Node with the exact raw bytes so ask-enforce can block.
+    let repro_a1 = format!(
+        r#"{{"cwd":"{}","last_assistant_message":"Done \ud83d now. Should I merge it?"}}"#,
+        plain.display()
+    );
+    let out_a1 = f.run_stop(&["hook", "stop"], &plain, &repro_a1, &[]);
+    assert_eq!(
+        out_a1.status.code(),
+        Some(7),
+        "unpaired surrogate in stdin must fall through to Node"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_a1.stdout).contains(&format!("NODE_STDIN={repro_a1}\n")),
+        "stdout={}",
+        String::from_utf8_lossy(&out_a1.stdout)
+    );
+
+    // Repro A2: valid outer stdin JSON pointing to a transcript whose last
+    // assistant line contains an unpaired surrogate (\ud83d).
+    let transcript = plain.join("surrogate-transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","message":{"content":"ship it"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done \ud83d now. Should I merge it?"}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let repro_a2 = serde_json::json!({
+        "session_id": "s-surr-t",
+        "cwd": plain,
+        "transcript_path": transcript
+    })
+    .to_string();
+    let out_a2 = f.run_stop(&["hook", "stop"], &plain, &repro_a2, &[]);
+    assert_eq!(
+        out_a2.status.code(),
+        Some(7),
+        "unpaired surrogate in transcript line must fall through to Node"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_a2.stdout).contains(&format!("NODE_STDIN={repro_a2}\n")),
+        "stdout={}",
+        String::from_utf8_lossy(&out_a2.stdout)
+    );
+
+    // Repro B: --provider kimi, plain process cwd, payload cwd = dir with
+    // .cleo/goals, unpaired low surrogate (\udc00) in last_assistant_message,
+    // no CLAUDE_PROJECT_DIR -> MUST fall through to Node so the goal tick runs.
+    let repro_b = format!(
+        r#"{{"cwd":"{}","last_assistant_message":"Finished \udc00 cleanly."}}"#,
+        goal_proj.display()
+    );
+    let out_b = f.run_stop(
+        &["hook", "stop", "--provider", "kimi"],
+        &plain,
+        &repro_b,
+        &[],
+    );
+    assert_eq!(
+        out_b.status.code(),
+        Some(7),
+        "unpaired surrogate with goal cwd must fall through to Node"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_b.stdout).contains(&format!("NODE_STDIN={repro_b}\n")),
+        "stdout={}",
+        String::from_utf8_lossy(&out_b.stdout)
+    );
+
+    // Non-object JSON stdin (e.g. array/primitive) also falls through to Node
+    // rather than failing closed into "no payload".
+    let non_obj = "[1,2,3]";
+    let out_non_obj = f.run_stop(&["hook", "stop"], &plain, non_obj, &[]);
+    assert_eq!(out_non_obj.status.code(), Some(7));
+    assert!(
+        String::from_utf8_lossy(&out_non_obj.stdout).contains(&format!("NODE_STDIN={non_obj}\n"))
+    );
+
+    // Truly empty stdin stays native (no payload in either Rust or Node).
+    let out_empty = f.run_stop(&["hook", "stop"], &plain, "", &[]);
+    assert_eq!(out_empty.status.code(), Some(0));
+    assert!(out_empty.stdout.is_empty());
 }

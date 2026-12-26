@@ -10,6 +10,8 @@
  * @task T975 — typed-dispatch migration (Wave D · T962)
  */
 
+import type { WorktreeRecoverySummary } from '../doctor.js';
+import type { LeadDirective } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
@@ -52,6 +54,8 @@ export interface SessionStatusParams {
  * @task T963 — contract↔impl drift reconciliation (T910 audit)
  */
 export interface SessionStatusResult {
+  /** Evidence identifying the caller, omitted for an explicit selection or an unbound read. */
+  bindingSource?: 'connection' | 'env' | 'terminal' | 'agent' | 'seat' | 'mailbox';
   /** True when the selected session is active. */
   hasActiveSession: boolean;
   /** On explicit reads, the caller's own session ID, or null when unbound. */
@@ -500,6 +504,8 @@ export interface SessionBriefingCurrentTask {
  * @task T1616 — docs context pillar
  */
 export interface SessionBriefingShowResult {
+  /** Checkout counts on the first briefing after an interrupted session. */
+  worktreeRecovery?: WorktreeRecoverySummary;
   /** Last ended session info, or null when no previous session exists. */
   lastSession: SessionBriefingLastSession | null;
   /** Currently active task, or null when no task is focused. */
@@ -789,6 +795,18 @@ export interface SessionResumeParams {
 export interface SessionBackgroundJob {
   /** Registry id (`job_<8 hex>`). */
   id: string;
+  /** Kind of work, absent on legacy records. */
+  kind?: 'background' | 'watcher' | 'worker' | 'remote';
+  /** Responsible agent or session. */
+  owner?: string;
+  /** Task or PR the lead wants to track on resume. */
+  target?: string;
+  /** External identifier, such as an Orca dispatch or remote run id. */
+  remoteId?: string;
+  /** Display label for the execution host. */
+  host?: string;
+  /** Hashed local machine identity. Null marks external work, absent on legacy registrations. */
+  machineId?: string | null;
   /** The command that runs the job. */
   command: string;
   /** Why the job runs. */
@@ -806,6 +824,8 @@ export interface SessionBackgroundJob {
   };
   /** Process id of the running job, when the registering agent knew it. */
   pid: number | null;
+  /** Stable process start identity, if observable when the PID was recorded. */
+  pidStart?: string | null;
   /** Session that registered the job. */
   sessionId: string;
   /** ISO time of registration. */
@@ -873,10 +893,10 @@ export interface SessionSupervisedServer {
 
 /** A registered background job with its probed state (T14923). */
 export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
-  /** `gone`: rebooted since registration or its process exited; `unknown`: no pid to probe. */
+  /** Only a matching local process identity establishes `running`. */
   state: 'running' | 'gone' | 'unknown';
-  /** Why the job is gone: `reboot` or `exited`; `null` otherwise. */
-  goneReason: 'reboot' | 'exited' | null;
+  /** Evidence that the original process is gone. */
+  goneReason: 'reboot' | 'exited' | 'pid-reused' | null;
   /**
    * `true` when the job's command or restart hint names a session scratchpad
    * or temp directory, which a reboot or temp cleanup deletes: move the script
@@ -911,6 +931,12 @@ export interface SessionRegisteredJobs {
  * background jobs whose process is gone (T14923).
  */
 export type SessionResumeResult = Session & {
+  /** Last focused task and an independent lease observation. An unavailable read is unknown. */
+  focusClaim?: {
+    taskId: string;
+    state: import('./tasks.js').TasksClaimShowResult['callerState'];
+    check: string;
+  };
   /** Job counts and explicit restart holds from this project. */
   registeredJobs?: SessionRegisteredJobs;
   /**
@@ -1098,6 +1124,23 @@ export type SessionOps = {
   readonly 'job.release': readonly [
     { id: string; holdId: string },
     { id: string; released: string },
+  ];
+  /** Every standing directive with its state, superseded and retired ones included (T15642). */
+  readonly 'directive.list': readonly [{ taskId?: string }, { directives: LeadDirective[] }];
+  /** Record a standing directive on a root task. */
+  readonly 'directive.add': readonly [
+    { text: string; taskId?: string },
+    { directive: LeadDirective },
+  ];
+  /** Replace a current directive; the old one stays recorded as superseded. */
+  readonly 'directive.replace': readonly [
+    { id: string; text: string; reason?: string },
+    { directive: LeadDirective; superseded: LeadDirective },
+  ];
+  /** Withdraw a current directive; it stays recorded as retired. */
+  readonly 'directive.retire': readonly [
+    { id: string; reason: string },
+    { directive: LeadDirective },
   ];
   readonly status: readonly [SessionStatusParams, SessionStatusResult];
   readonly list: readonly [SessionListParams, SessionListResult];

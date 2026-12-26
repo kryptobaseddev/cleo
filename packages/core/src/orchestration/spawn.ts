@@ -901,8 +901,8 @@ export async function composeSpawnPayload(
     task,
     protocol,
     tier,
-    // T14363: the resolved role reaches the prompt, so a tier-1 lead gets the
-    // ct-cleo + ct-lead excerpts (T9213) instead of a worker prompt.
+    // T14363: the resolved role reaches the prompt, so a tier-1 lead gets
+    // role-selected ct-lead + ct-orchestrator sections instead of a worker prompt.
     role,
     projectRoot,
     sessionId,

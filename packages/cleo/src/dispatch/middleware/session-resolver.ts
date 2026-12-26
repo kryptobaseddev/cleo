@@ -16,7 +16,10 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '@cleocode/core/errors';
 import { resolveSessionIdFromEnv } from '@cleocode/core/sessions/session-id';
+import { createDispatchMeta } from '@cleocode/runtime/gateway/dispatch';
 import { getBoundSession } from '../context/session-context.js';
 import type { DispatchNext, DispatchRequest, DispatchResponse, Middleware } from '../types.js';
 
@@ -38,6 +41,28 @@ function resolveExecutionSessionId(): string {
   );
 }
 
+function ambiguousSession(req: DispatchRequest, error: CleoError): DispatchResponse {
+  // @sync-invariant none:input-shape the caller has no unambiguous session, so dispatch never starts
+  return {
+    success: false,
+    meta: createDispatchMeta(
+      req.gateway,
+      req.domain,
+      req.operation,
+      Date.now(),
+      req.source,
+      req.requestId,
+    ),
+    error: {
+      code: error.toLAFSError().code,
+      exitCode: error.code,
+      message: error.message,
+      details: error.details,
+      fix: error.fix,
+    },
+  };
+}
+
 /**
  * Creates the session resolver middleware.
  *
@@ -57,7 +82,26 @@ export function createSessionResolver(
   onUnboundMutation?: (req: DispatchRequest) => Promise<void>,
   startImplicit?: (req: DispatchRequest) => Promise<string | null>,
 ): Middleware {
-  return async (req: DispatchRequest, next: DispatchNext): Promise<DispatchResponse> => {
+  return async (req: DispatchRequest, dispatch: DispatchNext): Promise<DispatchResponse> => {
+    const next = async () => {
+      if (req.gateway === 'mutate' && req.sessionId) {
+        const { assertSessionHolder } = await import('@cleocode/core/sessions/role-guard.js');
+        try {
+          const target = req.params?.sessionId;
+          const releasingSelf =
+            req.domain === 'session' &&
+            ((req.operation === 'end' &&
+              req.params?.stale === undefined &&
+              (target === undefined || target === req.sessionId)) ||
+              (req.operation === 'suspend' && target === req.sessionId));
+          await assertSessionHolder(undefined, req.sessionId, releasingSelf);
+        } catch (error) {
+          if (error instanceof CleoError) return ambiguousSession(req, error);
+          throw error;
+        }
+      }
+      return dispatch();
+    };
     if (!req.executionSessionId) {
       req.executionSessionId = resolveExecutionSessionId();
     }
@@ -85,7 +129,9 @@ export function createSessionResolver(
           req.originSessionId ??= resolveOriginSessionId(req.sessionId, req.executionSessionId);
           return next();
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof CleoError && error.code === ExitCode.SESSION_AMBIGUOUS)
+          return ambiguousSession(req, error);
         // Silent failure — many CLI commands don't need a session
       }
     }
@@ -126,7 +172,9 @@ export function createSessionResolver(
       let started: string | null = null;
       try {
         started = startImplicit ? await startImplicit(req) : null;
-      } catch {
+      } catch (error) {
+        if (error instanceof CleoError && error.code === ExitCode.SESSION_AMBIGUOUS)
+          return ambiguousSession(req, error);
         // An implicit start that fails leaves the call unbound, as before.
       }
       if (started) {

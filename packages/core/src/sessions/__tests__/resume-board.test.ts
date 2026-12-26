@@ -6,8 +6,9 @@
  * @task T14919
  */
 
-import { execFileSync } from 'node:child_process';
+import { ChildProcess, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { existsSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -62,6 +63,7 @@ import { resolveDualScopeDbPath } from '../../store/dual-scope-db.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
 import { bindTerminalToSession } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
+import { setClaimClock } from '../../store/task-claim.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { OPEN_SCOPE_TASK_CAP } from '../../tasks/task-next.js';
@@ -72,6 +74,7 @@ import {
   fitResumeBoard,
   RESUME_SECTION_LIMIT,
   RESUME_TOKEN_CEILING,
+  readLeadHeadPage,
   readMergeQueue,
   readResumeEpicPage,
   readResumeJobs,
@@ -322,9 +325,34 @@ describe('T15342: verify ownership before offering a restart', () => {
       'ses_gone',
     );
   });
-  it('uses the same safe advice on read-only and reconciling reads when the session is active but the lease expired', async () => {
+  it('reports a lapsed lease and exact renewal on read-only and reconciling reads while the session is active', async () => {
     const db = getNativeTasksDb(root)!;
     db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_live' WHERE id='T9002'").run();
+    const headSha = 'c'.repeat(40);
+    await linkTaskPr(
+      root,
+      { taskId: 'T9002', prNumber: 902 },
+      { readPr: async () => ({ headSha, state: 'OPEN', ciState: 'success' }) },
+      { CLEO_AGENT_ID: 'fixture' },
+    );
+    const accessor = await getTaskAccessor(root);
+    await accessor.appendLog({
+      action: 'review.verdict',
+      taskId: 'T9002',
+      actor: 'fixture-reviewer',
+      timestamp: AT,
+      details: {
+        id: 'fixture-lapsed-claim-verdict',
+        taskId: 'T9002',
+        ac: 'AC1',
+        prNumber: 902,
+        headSha,
+        verdict: 'met',
+        reason: 'Fixture approval',
+        reviewer: { sessionId: 'ses_fixture_review', agentId: 'fixture-reviewer' },
+        createdAt: AT,
+      },
+    });
     for (const reconcile of [false, true]) {
       const board = await computeResumeBoard(root, {
         ...options,
@@ -333,13 +361,18 @@ describe('T15342: verify ownership before offering a restart', () => {
       });
       expect(board.summary.claimChecks?.commands).toContain('cleo claim show T9002');
       expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
-        pauseReason: 'holder-unverified',
+        stateClass: 'paused',
+        pauseReason: 'lease-expired',
         spawn: null,
+        checkClaim: 'cleo claim show T9002',
+        renewClaim: 'cleo claim T9002 --renew',
+        linkedPrs: [{ prNumber: 902, state: 'OPEN', verdicts: [{ verdict: 'met', stale: false }] }],
       });
       expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
       expect(board.respawn[0]).toMatchObject({
-        reason: 'holder-unverified',
+        reason: 'lease-expired',
         checkClaim: 'cleo claim show T9002',
+        renewClaim: 'cleo claim T9002 --renew',
         spawn: null,
       });
     }
@@ -348,6 +381,26 @@ describe('T15342: verify ownership before offering a restart', () => {
     const briefing = await computeBriefing(root, {});
     expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
     expect(briefing.unownedClaims?.items.find((item) => item.taskId === 'T9002')?.spawn).toBeNull();
+
+    const before = await accessor.loadSingleTask('T9002');
+    const renewed = await accessor.claimTask('T9002', {
+      sessionId: 'ses_live',
+      agentId: 'agent-gone',
+      mode: 'renew',
+    });
+    expect(renewed).toMatchObject({
+      sessionId: 'ses_live',
+      agentId: 'agent-gone',
+      claimedAt: before?.claim?.claimedAt,
+    });
+    expect(Date.parse(renewed?.leaseExpiresAt ?? '')).toBeGreaterThan(Date.now());
+    const resumed = await computeResumeBoard(root, options);
+    expect(resumed.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
+      stateClass: 'active',
+      claim: { sessionId: 'ses_live', agentId: 'agent-gone', live: true },
+      spawn: null,
+    });
+    expect(resumed.tasks.items.find((t) => t.id === 'T9002')).not.toHaveProperty('renewClaim');
   });
   it.each([
     PAST,
@@ -482,6 +535,11 @@ describe('T15395 historical PR revisions', () => {
     const { importPortableBundle } = await import('../../store/portable-bundle-import.js');
     const { closeAllDatabases } = await import('../../store/sqlite.js');
     const original = await observe(live);
+    const source = {
+      ...session('ses_restore_hold', 'ended'),
+      handoffJson: JSON.stringify({ note: 'STOP: before restore' }),
+    };
+    await (await getTaskAccessor(root)).upsertSingleSession(source);
     expect(original.mergeQueue.order?.others).toEqual([
       { pr: 41, after: [] },
       { pr: 42, after: [41] },
@@ -508,6 +566,13 @@ describe('T15395 historical PR revisions', () => {
         configHome: join(temp, 'clean-config'),
       });
       expect(imported.lossless).toBe(true);
+      await closeAllDatabases();
+      const restored = await readResumeLead(target, false);
+      expect(restored).toMatchObject({
+        recentSessionHolds: [{ sessionId: source.id, endedAt: PAST, note: 'STOP: before restore' }],
+        leadTransfer: { authorized: false },
+      });
+      expect(restored).not.toHaveProperty('sessionHoldsIncomplete');
       const fit = await computeFittedResumeBoard(target, offline);
       expect(fit.withinBudget).toBe(true);
       expect(fit.board.mergeQueue).toMatchObject({
@@ -653,6 +718,97 @@ describe('T15395 historical PR revisions', () => {
     expect(invalid.mergeQueue.lastSeen).toBeUndefined();
     expect(invalid.warnings.join(' ')).toContain('Invalid historical PR listing');
   });
+});
+
+it('T15643: resume reports each tracked job and never executes a re-arm command', async () => {
+  const { registerBackgroundJob, holdBackgroundJob } = await import('../background-jobs.js');
+  const marker = join(root, 'unexpected-restart');
+  const job = {
+    owner: 'lead',
+    sessionId: 'previous',
+    target: 'T42',
+    purpose: 'watch CI',
+    command: 'private-argv',
+    restartHint: `touch "${marker}"`,
+  };
+  const watch = await registerBackgroundJob(root, {
+    ...job,
+    kind: 'watcher',
+    target: '#42',
+    pid: process.pid,
+  });
+  await registerBackgroundJob(root, { ...job, kind: 'worker', remoteId: 'orca-12' });
+  await registerBackgroundJob(root, { ...job, kind: 'remote', host: 'lab', remoteId: 'run-7' });
+  const stopped = await registerBackgroundJob(root, job, {
+    bootAtMs: () => 0,
+    isAlive: () => false,
+  });
+  const options = { prs: false, mbx: false };
+  const fit = await computeFittedResumeBoard(root, options);
+  expect(fit.withinBudget).toBe(true);
+  expect(fit.board.harnessJobs).toMatchObject({
+    available: true,
+    omitted: 0,
+    items: [
+      { id: stopped.id, kind: 'background', status: 'gone', needsRearm: true },
+      { kind: 'remote', status: 'unknown', needsRearm: false, remoteId: 'run-7', host: 'lab' },
+      { kind: 'worker', status: 'unknown', needsRearm: false, remoteId: 'orca-12' },
+      { id: watch.id, kind: 'watcher', status: 'live', needsRearm: false, target: '#42' },
+    ],
+  });
+  for (const item of fit.board.harnessJobs?.items ?? [])
+    expect(item).toMatchObject({ owner: 'lead', rearmCommand: job.restartHint });
+  expect(JSON.stringify(fit.board.summary?.registeredJobs)).not.toMatch(
+    /private-argv|unexpected-restart/,
+  );
+  await holdBackgroundJob(root, stopped.id, 'wait for release');
+  const lead = await readResumeLead(root, false);
+  expect(lead.harnessJobs?.items[0]).toMatchObject({
+    id: stopped.id,
+    needsRearm: false,
+    holdReason: 'wait for release',
+  });
+  expect(lead.harnessJobs?.items[0]).not.toHaveProperty('rearmCommand');
+  expect(Buffer.byteLength(JSON.stringify(lead.harnessJobs))).toBeLessThanOrEqual(900);
+  expect((lead.harnessJobs?.items.length ?? 0) + (lead.harnessJobs?.omitted ?? 0)).toBe(4);
+  expect(existsSync(marker)).toBe(false);
+});
+
+it('T15643: oversized commands are omitted whole with a lookup for every hidden job', async () => {
+  const { registerBackgroundJob } = await import('../background-jobs.js');
+  await registerBackgroundJob(root, {
+    sessionId: 's',
+    target: 'T123',
+    command: 'watch',
+    purpose: 'merge',
+    restartHint: '🧪'.repeat(250),
+  });
+  expect((await readResumeLead(root, false)).harnessJobs).toMatchObject({
+    items: [],
+    omitted: 1,
+    cli: 'cleo session job list',
+  });
+});
+
+it('T15643: an oversized job and six live jobs cannot hide an older gone job', async () => {
+  const { registerBackgroundJob } = await import('../background-jobs.js');
+  const job = {
+    sessionId: 'lead',
+    target: 'T123',
+    command: 'watch',
+    purpose: 'CI',
+    restartHint: 'watch',
+  };
+  const gone = await registerBackgroundJob(root, job, { bootAtMs: () => 0, isAlive: () => false });
+  for (let i = 0; i < 6; i++) await registerBackgroundJob(root, { ...job, pid: process.pid });
+  const large = await registerBackgroundJob(root, { ...job, restartHint: 'x'.repeat(700) });
+  const { harnessJobs } = await readResumeLead(root, false);
+  expect(harnessJobs?.items[0]).toMatchObject({ id: gone.id, status: 'gone', needsRearm: true });
+  expect(harnessJobs?.items[1]?.status).toBe('live');
+  expect(harnessJobs?.items.map((job) => job.id)).not.toContain(large.id);
+  expect(harnessJobs?.cli).toBe('cleo session job list');
+  expect((harnessJobs?.items.length ?? 0) + (harnessJobs?.omitted ?? 0)).toBe(8);
+  expect(Buffer.byteLength(JSON.stringify(harnessJobs))).toBeLessThanOrEqual(900);
 });
 
 it('T15362: shows the held watcher first, even with a live deploy loop and older jobs', async () => {
@@ -977,6 +1133,9 @@ describe('T15551 project lesson on cold resume', () => {
   });
 
   it('reads pane focus without changing session bindings or sessions for a Claude caller', async () => {
+    // This fixture is a top-level Claude tab. A real outer Codex process
+    // would correctly treat its simulated provider key as inherited.
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     const pane = { TMUX: '/tmp/tmux-501/default,99,0', TMUX_PANE: '%7' };
     await bindTerminalToSession(
       'ses_live',
@@ -986,10 +1145,18 @@ describe('T15551 project lesson on cold resume', () => {
     const tasks = await getTaskAccessor(root);
     await tasks.setMetaValue('focus_state:ses_live', { currentTask: 'T9005' });
     await add('O-1', 'Check T9005 before deployment');
-    vi.stubEnv('TMUX', pane.TMUX);
-    vi.stubEnv('TMUX_PANE', pane.TMUX_PANE);
-    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-board');
-    vi.stubEnv('CODEX_THREAD_ID', undefined);
+    // The test runner may itself be inside a different harness. In that case
+    // a Claude id in its environment is correctly treated as inherited.
+    // Give the caller the same isolated process table as the pane above.
+    const caller = resolveTerminalKeys({
+      env: { ...pane, CLAUDE_CODE_SESSION_ID: 'claude-board' },
+      cwd: null,
+      ppid: 0,
+    });
+    expect(caller.map((key) => key.kind)).toEqual(['provider', 'multiplexer']);
+    vi.spyOn(await import('../terminal-identity.js'), 'resolveTerminalKeys').mockReturnValue(
+      caller,
+    );
 
     const db = getNativeTasksDb(root)!;
     const snapshot = () => ({
@@ -1174,6 +1341,28 @@ describe('project anchors beyond recent sessions', () => {
     expect(resolveDualScopeDbPath('global')).toBe(join(sandbox, 'cleo.db'));
   });
 
+  it('T15643: a 6500-byte continuation keeps priority over registered jobs', async () => {
+    const { registerBackgroundJob } = await import('../background-jobs.js');
+    writeProjectResumeAnchors(root, ANCHOR_PROJECT, anchors({ rootTaskIds: ['T9001'] }));
+    const note = 'x'.repeat(6500);
+    const accessor = await getTaskAccessor(root);
+    await accessor.upsertSingleTask(task('T9001', { notes: [note] }));
+    expect((await readResumeLead(root, false)).roots[0]?.note).toBe(note);
+    for (let i = 0; i < 5; i++)
+      await registerBackgroundJob(root, {
+        sessionId: 'lead',
+        target: 'T9001',
+        command: 'watch',
+        purpose: 'CI',
+        restartHint: 'watch',
+      });
+    const result = await readResumeLead(root, false);
+    expect(result.roots[0]?.note).toBe(note);
+    expect(result.harnessJobs?.cli).toBe('cleo session job list');
+    expect(result.harnessJobs?.omitted).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+  });
+
   it('T15426 reads the continuation and secondary roots together and never replays older notes', async () => {
     writeProjectResumeAnchors(
       root,
@@ -1243,6 +1432,463 @@ describe('project anchors beyond recent sessions', () => {
       queue({ number: 401, head }, pr);
     });
 
+    it('T15666 shows that an unlinked project has no confirmed off-machine recovery', async () => {
+      expect(await read()).toMatchObject({
+        cloud: expect.stringMatching(/not linked.*off-machine/i),
+      });
+    });
+
+    it('T15666 binds the transfer receipt, never its age or an unrenderable hint', async () => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const spy = vi.spyOn(local, 'projectSyncHint');
+      try {
+        const key = 'disabled:2026-12-25T01:00:00.000Z';
+        spy.mockResolvedValue({ text: 'Sync disabled. Last transfer 1m ago.', key });
+        const first = await read();
+        expect(first.recheckCursor).toBeTruthy();
+        spy.mockResolvedValue({ text: 'Sync disabled. Last transfer 2m ago.', key });
+        expect((await read()).recheckCursor).toBe(first.recheckCursor);
+        spy.mockResolvedValue({
+          text: 'Sync disabled. Last transfer 1m ago.',
+          key: key + 'changed',
+        });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        spy.mockResolvedValue({ text: 'x'.repeat(9000), key });
+        const hidden = await read();
+        expect(hidden).not.toHaveProperty('cloud');
+        spy.mockResolvedValue({ text: 'y'.repeat(9000), key: key + 'changed' });
+        expect((await read()).recheckCursor).toBe(hidden.recheckCursor);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.each([
+      [3976, 4096], // 9m fits exactly, 10m would otherwise evict the line.
+      [4070, 4096],
+      [8200, 8288],
+    ])('T15666 keeps the original budget and cursor on a %i-byte view', async (target, limitBytes) => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const fitting = await import('../resume-lead-view.js');
+      const stamp = 'Sync disabled:2026-12-25T01:00:00.000Z';
+      const hint = vi.spyOn(local, 'projectSyncHint').mockResolvedValue({
+        text: 'Sync disabled. Last transfer 9m ago. Check cleo cloud status.',
+        key: stamp,
+        ageReserve: 11,
+      });
+      const fit = vi.spyOn(fitting, 'fitLeadView');
+      try {
+        const baseline = (await computeLeadContinuity(root, { mbx: false, prs: false }))!;
+        const { budget: _, cloud: _cloud, ...base } = baseline;
+        expect(base.cursor).toBeTruthy();
+        const body = { ...base, statusReason: '' };
+        body.statusReason = 'x'.repeat(target - Buffer.byteLength(JSON.stringify(body)));
+        const tight = { ...body, budget: { bytes: target, limitBytes } };
+        fit.mockReturnValue(tight);
+        const result = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(result?.cursor).toBe(tight.cursor);
+        const board = await read();
+        expect(board.cloud).toContain('Sync disabled');
+        expect(board.recheckCursor).toBe(result?.cursor);
+        expect(result?.budget).toEqual(tight.budget);
+        expect(result).not.toHaveProperty('cloud');
+        if (target === 3976) {
+          hint.mockResolvedValue({
+            text: 'Sync disabled. Last transfer 10m ago. Check cleo cloud status.',
+            key: stamp,
+            ageReserve: 10,
+          });
+          expect(await computeLeadContinuity(root, { mbx: false, prs: false })).toEqual(result);
+        }
+      } finally {
+        fit.mockRestore();
+        hint.mockRestore();
+      }
+    });
+
+    it('T15666 surfaces project sync locally without dropping holds or exceeding either budget', async () => {
+      const local = await import('../../cloud/project-sync-receipt.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const line = 'Sync disabled. Last transfer unknown. Check cleo cloud status.';
+      const spy = vi.spyOn(local, 'projectSyncHint').mockResolvedValue({ text: line });
+      try {
+        const first = await read();
+        expect(first).toMatchObject({ cloud: line });
+        const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(view?.cloud).toBe(line);
+        expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(
+          view!.budget.limitBytes,
+        );
+        spy.mockRejectedValueOnce(new Error('unreadable local settings'));
+        expect(await read()).toMatchObject({
+          cloud: 'Project sync unknown. Check cleo cloud status.',
+        });
+        spy.mockResolvedValue({ text: 'Replica mismatch.' });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        note('T9003', 'STOP keep current lead');
+        spy.mockResolvedValue({ text: line.repeat(200) });
+        const full = await read();
+        expect(JSON.stringify(full)).toContain('STOP keep current lead');
+        expect(full).not.toHaveProperty('cloud');
+        expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('T15706 gives an explicit read without a checkpoint or space for a wait', async () => {
+      const unknown = { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' };
+      const before = await read();
+      expect(before).toMatchObject({ ownerWait: unknown });
+      execFileSync('git', ['init', '-q', root]);
+      const checkpoint = await import('../lead-checkpoint.js');
+      const owner = await import('../owner-wait.js');
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(1, true, 'fixture-lead'));
+      expect(await checkpoint.refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      const timing = {
+        state: 'pending',
+        provider: 'claude-code',
+        sessionId: 'ses_live',
+        since: PAST,
+        count: 1,
+      } as const;
+      const spy = vi.spyOn(owner, 'readCurrentOwnerWait').mockResolvedValue(timing);
+      try {
+        // Fill the board with one uncut source, leaving only the expansion budget.
+        note('T9003', 'STOP once');
+        const filled = await read();
+        const { checkpointAge: _, ...rest } = {
+          ...filled,
+          checkpointAge: 'checkpointAge' in filled ? filled.checkpointAge : undefined,
+        };
+        const room = 8192 - Buffer.byteLength(JSON.stringify({ ...rest, ownerWait: unknown }));
+        note('T9003', 'STOP once' + 'x'.repeat(room));
+        const compact = await read();
+        expect(compact).toMatchObject({ ownerWait: timing });
+        expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThanOrEqual(8192);
+        spy.mockResolvedValue({ ...timing, sessionId: 'x'.repeat(9000) });
+        const fallback = await read();
+        expect(fallback).toMatchObject({ ownerWait: unknown, recheckCursor: null });
+        expect(Buffer.byteLength(JSON.stringify(fallback))).toBeLessThanOrEqual(8192);
+        expect(JSON.stringify(fallback)).toContain('STOP once');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('T15872 binds pending questions to the lead cursor even without a live seat', async () => {
+      const { askOwnerUnparked, answerOwner } = await import('../../tasks/owner-ask.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const env = { CLEO_SESSION_ID: 'ses_live', CLAUDE_CODE_SESSION_ID: 'lead' };
+      const request = {
+        question: 'Ship now?',
+        options: [
+          { label: 'Wait', description: 'Keep the hold.' },
+          { label: 'Ship', description: 'Restart workers now.' },
+        ],
+        recommended: 'Wait',
+      };
+      const before = await read();
+      const { decisionId } = await askOwnerUnparked(root, 'ask-tool', request, env);
+      const pendingQuestions = { count: 1, read: `cleo ask show ${decisionId}` };
+      const waiting = await read();
+      expect(waiting).toMatchObject({ pendingQuestions });
+      expect(waiting.recheckCursor).toBeTruthy();
+      expect(waiting.recheckCursor).not.toBe(before.recheckCursor);
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(view).toMatchObject({ pendingQuestions, transferAuthorized: false });
+      expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+      await answerOwner(root, { decisionId, via: 'ask-tool', option: 'Wait' }, env);
+      expect((await read()).recheckCursor).not.toBe(waiting.recheckCursor);
+      expect(await computeLeadContinuity(root, { mbx: false, prs: false })).not.toHaveProperty(
+        'pendingQuestions',
+      );
+    });
+
+    it('T15760 keeps governed counts discoverable, attempt-bound, and below holds in priority', async () => {
+      const local = await import('../resume-governed.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const summary = { active: 2, waiting: 1, unknown: 0, unregistered: 0, historical: 0 };
+      const observed = { summary, runs: [], digest: 'first', reusable: true };
+      const spy = vi.spyOn(local, 'readGovernedRuns').mockResolvedValue(observed);
+      try {
+        note('T9003', 'Review before acting');
+        const first = await read();
+        expect(first).toMatchObject({
+          governed: summary,
+          localOrca: {
+            cli: 'cleo session board --workers',
+            mcp: 'cleo_session_board',
+            params: { workers: true },
+          },
+        });
+        expect(first.recheckCursor).toBeTruthy();
+        expect((await read()).recheckCursor).toBe(first.recheckCursor);
+        const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+        expect(view?.workers).toMatchObject({
+          governed: summary,
+          read: 'cleo session board --workers',
+        });
+        expect(view?.cursor).toBe(first.recheckCursor);
+        spy.mockResolvedValue({ ...observed, digest: 'second' });
+        expect((await read()).recheckCursor).not.toBe(first.recheckCursor);
+        spy.mockResolvedValue({ ...observed, reusable: false });
+        expect((await read()).recheckCursor).toBeNull();
+        const stop = 'STOP '.padEnd(5500, 'x');
+        note('T9003', stop);
+        const full = await read();
+        expect(full.roots[2]?.note).toBe(stop);
+        expect(Buffer.byteLength(JSON.stringify(full))).toBeLessThanOrEqual(8192);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('T15699 follows a new native seat across providers, before a checkpoint and with the previous writer still active', async () => {
+      execFileSync('git', ['init', '-q', root]);
+      const { refreshLeadCrashCheckpoint, readLeadCrashCheckpoint } = await import(
+        '../lead-checkpoint.js'
+      );
+      const { recordOwnerWait } = await import('../owner-wait.js');
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      let holder = 'claude-A';
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', holder);
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const spy = vi
+        .spyOn(mbx, 'runnerOf')
+        .mockReturnValue(async () => liveMailbox(1, true, holder));
+      const ask = { provider: 'claude-code', phase: 'pending', callId: 'call-a' } as const;
+      const first = { CLEO_SESSION_ID: 'ses_live' };
+      expect(await recordOwnerWait(root, first, ask)).toBe(true);
+      expect(await readResumeLead(root, true)).toMatchObject({
+        ownerWait: { state: 'pending', sessionId: 'ses_live' },
+      });
+      await recordOwnerWait(root, first, { ...ask, phase: 'returned' });
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      holder = 'codex-B';
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', undefined);
+      vi.stubEnv('CODEX_THREAD_ID', holder);
+      await (await getTaskAccessor(root)).upsertSingleSession(session('ses_successor', 'active'));
+      expect((await readLeadCrashCheckpoint(root))?.ownerWait).toEqual({ state: 'unknown' });
+      expect(
+        await recordOwnerWait(
+          root,
+          { CLEO_SESSION_ID: 'ses_successor' },
+          { ...ask, provider: 'codex', callId: 'call-b' },
+        ),
+      ).toBe(true);
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_successor')).toBe('seat-held');
+      await closeAllDatabases();
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      const current = { state: 'pending', sessionId: 'ses_successor', provider: 'codex' };
+      expect(await readLeadCrashCheckpoint(root)).toMatchObject({
+        sessionId: 'ses_live',
+        ownerWait: current,
+      });
+      spy.mockClear();
+      const board = await readResumeLead(root, true);
+      expect(board).toMatchObject({ checkpointAge: { ownerWait: current } });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(board)).not.toContain(holder);
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+    });
+
+    it('T15706 binds the lead question to the retained board across cold readers', async () => {
+      execFileSync('git', ['init', '-q', root]);
+      const { refreshLeadCrashCheckpoint } = await import('../lead-checkpoint.js');
+      const { recordOwnerWait } = await import('../owner-wait.js');
+      const { closeAllDatabases } = await import('../../store/sqlite.js');
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      const { TERMINAL_KEY_SOURCES } = await import('../terminal-identity.js');
+      for (const { envVar } of TERMINAL_KEY_SOURCES) vi.stubEnv(envVar, undefined);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'fixture-lead');
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => liveMailbox(1, true, 'fixture-lead'));
+      const read = () => readResumeLead(root, true);
+      const env = { CLEO_SESSION_ID: 'ses_live' };
+      const event = { provider: 'claude-code', phase: 'pending', callId: 'toolu_abc' } as const;
+      expect(await refreshLeadCrashCheckpoint(root, 'ses_live')).toBe('refreshed');
+      const before = await read();
+      expect(before).toMatchObject({ checkpointAge: { ownerWait: { state: 'unknown' } } });
+      expect(await recordOwnerWait(root, env, event)).toBe(true);
+      await closeAllDatabases();
+      vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+      const waiting = await read();
+      expect(waiting).toMatchObject({
+        checkpointAge: {
+          ownerWait: {
+            provider: 'claude-code',
+            state: 'pending',
+            since: expect.any(String),
+            count: 1,
+          },
+        },
+      });
+      expect(waiting.recheckCursor).toBeTruthy();
+      expect(waiting.recheckCursor).not.toBe(before.recheckCursor);
+      expect((await read()).recheckCursor).toBe(waiting.recheckCursor);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const resumed = await computeLeadContinuity(root, { mbx: true, prs: false });
+      expect(resumed).toMatchObject({
+        checkpoint: { ownerWait: { state: 'pending', count: 1 } },
+        transferAuthorized: false,
+      });
+      expect(await readResumeLead(root, false)).toMatchObject({
+        checkpointAge: { ownerWait: { state: 'unknown' } },
+      });
+      expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThanOrEqual(8192);
+      expect(Buffer.byteLength(JSON.stringify(waiting))).toBeLessThanOrEqual(8192);
+      vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+      await recordOwnerWait(root, env, { ...event, phase: 'interrupted' });
+      const after = await read();
+      expect(after).toMatchObject({ checkpointAge: { ownerWait: { state: 'interrupted' } } });
+      expect(after.recheckCursor).not.toBe(waiting.recheckCursor);
+      expect(after.leadTransfer.authorized).toBe(false);
+    });
+
+    describe('T15643 jobs never displace lead evidence', () => {
+      const addJobs = async () => {
+        const { registerBackgroundJob } = await import('../background-jobs.js');
+        for (let i = 0; i < 5; i++)
+          await registerBackgroundJob(
+            root,
+            {
+              sessionId: 'lead',
+              target: 'T9001',
+              command: 'watch',
+              purpose: 'CI',
+              restartHint: 'watch 42 --until-merged',
+            },
+            { bootAtMs: () => 0, isAlive: () => false },
+          );
+      };
+      const bytes = (board: object) => Buffer.byteLength(JSON.stringify(board));
+      // Optional observations are added after the evidence is fitted.
+      // Measure the same root/hold floor even when a new job consumes
+      // the last bytes available for the unknown-wait lookup.
+      const evidence = ({
+        ownerWait: _wait,
+        harnessJobs: _jobs,
+        recheckCursor: _cursor,
+        guidance: _guidance,
+        next: _next,
+        mcp: _mcp,
+        localOrca: _hint,
+        cloud: _cloud,
+        ...board
+      }: Awaited<ReturnType<typeof read>> & { localOrca?: object; ownerWait?: object }) => ({
+        ...board,
+        roots: board.roots.map((row) => ({ ...row, title: undefined })),
+      });
+      const counted = (board: Awaited<ReturnType<typeof read>>) => {
+        expect(bytes(board)).toBeLessThanOrEqual(8192);
+        expect(board.harnessJobs?.cli).toBe('cleo session job list');
+        expect((board.harnessJobs?.items.length ?? 0) + (board.harnessJobs?.omitted ?? 0)).toBe(5);
+      };
+
+      it('keeps a valid handoff beside a 5500-byte secondary root and five gone jobs', async () => {
+        note('T9003', 'x'.repeat(5500));
+        const before = await read();
+        expect(before.handoff).toEqual({ success: true, data: saved });
+        await addJobs();
+        const board = await read();
+        expect(evidence(board)).toEqual(evidence(before));
+        expect(board.recheckCursor).toBeTruthy();
+        expect(board.recheckCursor).not.toBe(before.recheckCursor);
+        expect((await read()).recheckCursor).toBe(board.recheckCursor);
+        counted(board);
+      });
+
+      it('keeps the handoff and its later notes beside the largest secondary root that fits', async () => {
+        note(
+          'T9001',
+          stamp + JSON.stringify({ leadHandoff: saved }),
+          'Hold the release.',
+          'Wait for QA.',
+        );
+        let size = 5300;
+        let before: Awaited<ReturnType<typeof read>>;
+        do {
+          size -= 100;
+          note('T9003', 'x'.repeat(size));
+          before = await read();
+        } while (size > 3000 && !before.roots[0]?.history?.interveningNotes);
+        // Later plain notes leave the saved handoff valid, so it is not repeated as history.
+        expect(before.handoff).toEqual({ success: true, data: saved });
+        expect(before.roots[0]?.history?.interveningNotes).toEqual(['Hold the release.']);
+        await addJobs();
+        const board = await read();
+        expect(evidence(board)).toEqual(evidence(before));
+        counted(board);
+      });
+
+      it('prints the count and lookup at every size up to a full board', async () => {
+        const plain = new Map<number, Awaited<ReturnType<typeof read>>>();
+        const sizes = Array.from({ length: 45 }, (_, i) => 5400 + i * 30);
+        for (const size of sizes) {
+          note('T9003', 'x'.repeat(size));
+          plain.set(size, await read());
+        }
+        // The sweep must cross a board with less room than the shortest job view.
+        expect([...plain.values()].some((board) => bytes(board) > 8192 - 86)).toBe(true);
+        await addJobs();
+        for (const [size, before] of plain) {
+          note('T9003', 'x'.repeat(size));
+          const board = await read();
+          expect(evidence(board)).toEqual(evidence(before));
+          counted(board);
+        }
+      });
+
+      it('prints the count and lookup when a session hold already used every byte', async () => {
+        const accessor = await getTaskAccessor(root);
+        // Without titles or guidance to drop, only the board pointers can yield.
+        getNativeTasksDb(root)!.exec("UPDATE tasks_tasks SET title = 'x'");
+        const row = { sessionId: 'ses_tight', endedAt: PAST, note: 'STOP: Δ' };
+        const { roots, ...rest } = await read();
+        row.note += 'x'.repeat(
+          8192 -
+            bytes({
+              ...rest,
+              // Fill the source selection, excluding optional post-fit metadata.
+              ownerWait: undefined,
+              roots,
+              recentSessionHolds: [row],
+              localOrca: undefined,
+              cloud: undefined,
+              guidance: undefined,
+            }),
+        );
+        await accessor.upsertSingleSession({
+          ...session(row.sessionId, 'ended'),
+          handoffJson: JSON.stringify({ note: row.note }),
+        });
+        const before = await read();
+        expect(before).not.toHaveProperty('cloud');
+        expect(bytes(before)).toBe(8192);
+        await addJobs();
+        const board = await read();
+        expect(board).toMatchObject({
+          recentSessionHolds: [row],
+          handoff: before.handoff,
+          next: '5 jobs: cleo session job list',
+        });
+        expect(board.roots.map((r) => r.note)).toEqual(before.roots.map((r) => r.note));
+        expect(board.recheckCursor).toBeTruthy();
+        expect(board.recheckCursor).not.toBe(before.recheckCursor);
+        expect(bytes(board)).toBeLessThanOrEqual(8192);
+      });
+    });
+
     it('T15637 keeps written session holds separate from a checkpoint across a later worker and a cold host read', async () => {
       const { createLeadStartup } = await import('../lead-startup.js');
       const accessor = await getTaskAccessor(root);
@@ -1297,25 +1943,202 @@ describe('project anchors beyond recent sessions', () => {
         handoffJson: JSON.stringify({ nextAction: 'HOLD: wait for the owner' }),
       });
       for (let i = 0; i < 50; i++)
-        await accessor.upsertSingleSession(session('ses_later_' + i, 'ended'));
+        await accessor.upsertSingleSession({
+          ...session('ses_later_' + i, 'ended'),
+          debriefJson: JSON.stringify({ handoff: { note: 'Stopped. Thresholds. HOLD2.' } }),
+        });
       const first = await read();
       expect(first.recheckCursor).toMatch(/^lead\./);
       expect((await read()).recheckCursor).toBe(first.recheckCursor);
-      const cmd = 'sessionHoldsIncomplete' in first ? first.sessionHoldsIncomplete : undefined;
-      expect(cmd).toMatch(/^cleo session board --lead --cursor holds\./);
-      const next = await readSessionHoldPage(root, cmd?.split(' ').at(-1));
-      expect(next?.holds).toContainEqual({
+      const expected = {
         sessionId: 'ses_old_stop',
         endedAt: '2025-01-01T00:00:00.000Z',
         note: 'HOLD: wait for the owner',
-      });
+      };
+      expect(first).toMatchObject({ recentSessionHolds: [expected] });
+      expect(first).not.toHaveProperty('sessionHoldsIncomplete');
+      const history = await readSessionHoldPage(root);
+      expect(history?.holds).toEqual([]);
+      expect(history?.nextCursor).toMatch(/^holds\./);
+      const next = await readSessionHoldPage(root, history?.nextCursor ?? '');
+      expect(next?.holds).toContainEqual(expected);
       expect(next?.nextCursor).toBeNull();
       expect(await readSessionHoldPage(root, 'holds.invented')).toBeNull();
       await accessor.upsertSingleSession(session('ses_later_zzz', 'ended'));
-      const shifted = await read();
-      expect(shifted.recheckCursor).toMatch(/^lead\./);
-      expect(shifted.recheckCursor).not.toBe(first.recheckCursor);
-      expect('sessionHoldsIncomplete' in shifted && shifted.sessionHoldsIncomplete).not.toBe(cmd);
+      expect((await readSessionHoldPage(root))?.nextCursor).not.toBe(history?.nextCursor);
+      expect(await read()).toMatchObject({ recentSessionHolds: [expected] });
+
+      // An older correction preserving both the id and time must invalidate the digest.
+      const source = { ...session(expected.sessionId, 'ended'), endedAt: expected.endedAt };
+      await accessor.upsertSingleSession({ ...source, handoffJson: '{"note":"STOP: revised"}' });
+      const revised = await read();
+      expect(revised).toMatchObject({
+        recentSessionHolds: [{ ...expected, note: 'STOP: revised' }],
+      });
+      expect(revised.recheckCursor).not.toBe(first.recheckCursor);
+      await accessor.upsertSingleSession(source);
+      expect(await read()).not.toHaveProperty('recentSessionHolds');
+      await accessor.upsertSingleSession({ ...source, handoffJson: '{"note":"STOP: revised"}' });
+      getNativeTasksDb(root)!.prepare('DELETE FROM tasks_sessions WHERE id = ?').run(source.id);
+      expect(await read()).not.toHaveProperty('recentSessionHolds');
+    });
+
+    it('T15726 matches an exhaustive walk of raw and fallback sources and reports corrupt rows', async () => {
+      const accessor = await getTaskAccessor(root);
+      const raw = [
+        [String.raw`{"note":"\u0053TOP: escaped"}`, null],
+        ['{"note":"routine","note":"ſtop: duplicate"}', null],
+        [
+          '{"note":"routine"}',
+          '{"handoff":{"continuation":{"nextActions":["Hold all releases"]}}}',
+        ],
+        ['{"continuation":{"blockers":["waiting for signoff"]}}', null],
+        [
+          '{"knowledgeCoverage":{"note":"STOP: irrelevant"},"note":"STOP: before","lastTask":null}',
+          null,
+        ],
+        ['{"note":"Stop-gap"}', '{"handoff":{"note":"HOLD: written"}}'],
+        ['{"note":"STOP: written"}', '{"handoff":false}'],
+        ['{', '{"handoff":{"note":"STOP: readable"}}'],
+        ['[]', null],
+        ['{"continuation":{"blockers":[]}}', null],
+        [null, '{"handoff":{"continuation":{"blockers":["waiting"]}}}'],
+      ] as const;
+      for (const [i, [handoffJson, debriefJson]] of raw.entries()) {
+        await accessor.upsertSingleSession({
+          ...session('ses_raw_' + i, 'ended'),
+          handoffJson,
+          debriefJson,
+        });
+      }
+      const history = await readSessionHoldPage(root);
+      expect(history?.nextCursor).toBeNull();
+      expect(history?.holds).toHaveLength(raw.length - 1);
+      expect(history?.holds.filter((h) => h.unreadable)).toHaveLength(3);
+      expect(await read()).toMatchObject({
+        recentSessionHolds: history?.holds,
+        sessionHoldsIncomplete: 'cleo session board --lead --cursor holds.first',
+        leadTransfer: { authorized: false },
+        recheckCursor: null,
+      });
+    });
+
+    it('T15726 retains the newest whole instructions when earlier blockers overflow', async () => {
+      const accessor = await getTaskAccessor(root);
+      const blocker = 'Await independent signoff ' + 'Δ'.repeat(240);
+      for (let i = 0; i < 25; i++)
+        await accessor.upsertSingleSession({
+          ...session('ses_old_' + i, 'ended'),
+          handoffJson: JSON.stringify({ continuation: { blockers: [blocker] } }),
+        });
+      await accessor.upsertSingleSession({
+        ...session('ses_recent', 'ended'),
+        endedAt: '2026-12-21T12:00:00.000Z',
+        handoffJson: JSON.stringify({ note: 'STOP: preserve the lead' }),
+      });
+      const board = await read();
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      expect(board).toMatchObject({
+        handoffState: 'partial',
+        sessionHoldsIncomplete: 'cleo session board --lead --cursor holds.first',
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+      });
+      if (!('recentSessionHolds' in board) || !Array.isArray(board.recentSessionHolds))
+        throw Error('lost the visible history');
+      const [newest, ...others] = board.recentSessionHolds;
+      expect(newest).toMatchObject({ sessionId: 'ses_recent', note: 'STOP: preserve the lead' });
+      expect(others.length).toBeGreaterThan(0);
+      expect(others.length).toBeLessThan(25);
+      expect(others.every((row) => row.blockers?.[0] === blocker)).toBe(true);
+      expect(board).toMatchObject({ omittedSessionHolds: 25 - others.length });
+      expect((await readSessionHoldPage(root))?.holds).toHaveLength(26);
+    });
+
+    it('T15726 covers every recognized marker on both indexed JSON paths', async () => {
+      const { SESSION_HOLD_MARKERS, isSessionHold } = await import('../handoff.js');
+      const accessor = await getTaskAccessor(root);
+      for (const marker of SESSION_HOLD_MARKERS) {
+        const note = marker + ': pause';
+        expect(isSessionHold(note)).toBe(true);
+        await accessor.upsertSingleSession({
+          ...session('ses_note_' + marker, 'ended'),
+          handoffJson: JSON.stringify({ note }),
+        });
+        await accessor.upsertSingleSession({
+          ...session('ses_debrief_' + marker, 'ended'),
+          handoffJson: null,
+          debriefJson: JSON.stringify({ handoff: { note } }),
+        });
+      }
+      const history = await readSessionHoldPage(root);
+      expect(history?.holds).toHaveLength(SESSION_HOLD_MARKERS.length * 2);
+      expect(await read()).toMatchObject({ recentSessionHolds: history?.holds });
+    });
+
+    it('T15726 keeps a cursor through multiple pages of harmless candidate phrases', async () => {
+      const accessor = await getTaskAccessor(root);
+      const prior = await read();
+      for (let i = 0; i < 105; i++)
+        await accessor.upsertSingleSession({
+          ...session('ses_phrase_' + i, 'ended'),
+          handoffJson: JSON.stringify({ note: 'We stop here.' }),
+        });
+      const board = await read();
+      expect(board.recheckCursor).toBeTruthy();
+      expect(board.recheckCursor).toBe(prior.recheckCursor);
+      expect(board.handoffState).toBe('current');
+      expect(board).not.toHaveProperty('sessionHoldsIncomplete');
+      expect(board).not.toHaveProperty('recentSessionHolds');
+    });
+
+    it('T15726 bounds unresolved overflow and refuses a missing or incompatible partial index', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 51; i++)
+        await accessor.upsertSingleSession({
+          ...session('ses_over_' + i, 'ended'),
+          handoffJson: JSON.stringify({ note: i === 0 ? 'STOP: oldest' : 'HOLD: ' + i }),
+        });
+      const board = await read();
+      expect(board).toMatchObject({
+        sessionHoldsIncomplete: expect.stringMatching(
+          /^cleo session board --lead --cursor holds\./,
+        ),
+        leadTransfer: { authorized: false },
+        recheckCursor: null,
+      });
+      const cmd = 'sessionHoldsIncomplete' in board ? board.sessionHoldsIncomplete : undefined;
+      expect((await readSessionHoldPage(root, cmd?.split(' ').at(-1)))?.holds).toContainEqual({
+        sessionId: 'ses_over_0',
+        endedAt: PAST,
+        note: 'STOP: oldest',
+      });
+      const db = getNativeTasksDb(root)!;
+      // An outer transaction would itself break the read snapshot, so a
+      // missing index could appear to be handled even without the DROP.
+      const create = db
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_tasks_sessions_hold_candidates'",
+        )
+        .get()?.['sql'];
+      if (typeof create !== 'string') throw new Error('Missing candidate index in fixture');
+      db.exec('DROP INDEX idx_tasks_sessions_hold_candidates');
+      try {
+        const incomplete = {
+          recentSessionHolds: 'cleo session board --lead --cursor holds.first',
+          leadTransfer: { authorized: false },
+          recheckCursor: null,
+        };
+        expect(await read()).toMatchObject(incomplete);
+        db.exec(
+          "CREATE INDEX idx_tasks_sessions_hold_candidates ON tasks_sessions(id) WHERE status = 'active'",
+        );
+        expect(await read()).toMatchObject(incomplete);
+      } finally {
+        db.exec('DROP INDEX IF EXISTS idx_tasks_sessions_hold_candidates');
+        db.exec(create);
+      }
+      expect(await read()).toMatchObject({ recheckCursor: null, sessionHoldsIncomplete: cmd });
     });
 
     it.each([
@@ -1367,6 +2190,7 @@ describe('project anchors beyond recent sessions', () => {
         ...before,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         ...(omitGuidance && { guidance: undefined }),
       };
       row.note += 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(minimal)));
@@ -1568,9 +2392,11 @@ describe('project anchors beyond recent sessions', () => {
       const roots = before.roots.map((r) => ({ ...r, title: undefined }));
       const withHint = {
         ...before,
+        ownerWait: undefined, // Wait metadata is fitted after the last whole hold.
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         guidance: undefined,
       };
       expect(before.withheldRead).toBeTruthy();
@@ -1594,9 +2420,11 @@ describe('project anchors beyond recent sessions', () => {
       const roots = before.roots.map((r) => ({ ...r, title: undefined }));
       const minimal = {
         ...before,
+        ownerWait: undefined, // Wait metadata is fitted after the last whole hold.
         roots,
         recentSessionHolds: [row],
         localOrca: undefined,
+        cloud: undefined,
         guidance: undefined,
         withheldRead: undefined,
       };
@@ -1616,6 +2444,7 @@ describe('project anchors beyond recent sessions', () => {
       });
       expect(tight.withheldRead).toBeUndefined();
       expect(Buffer.byteLength(JSON.stringify(tight))).toBe(8192);
+      expect(tight).not.toHaveProperty('ownerWait');
       expect((await read()).recheckCursor).toBe(tight.recheckCursor);
       row.note = row.note.slice(0, -1) + 'y';
       await save();
@@ -1753,6 +2582,72 @@ describe('project anchors beyond recent sessions', () => {
       expect(prose).toEqual(await read());
     });
 
+    it('T15901 points a refused board to the exact hidden warning without promoting it', async () => {
+      const blockers = Array.from({ length: 15 }, (_, i) => ('Review ' + i).padEnd(210, 'x'));
+      continuation({ blockers });
+      const warning = 'STOP: retain the incumbent until every worker confirms. ' + 'Δ'.repeat(103);
+      const read = 'cleo show T9003 --recent-notes 1 --before-note 2 --field /data/task/notePage';
+      const put = (line: string) =>
+        note(
+          'T9003',
+          'STOP: stale',
+          '2026-12-21 00:00:00 UTC: Pins\n' + line + '\n' + 'y'.repeat(4100),
+        );
+      put(warning);
+      const board = await refused();
+      expect(board.roots[0]?.note).toContain(JSON.stringify(blockers));
+      expect(board.roots[1]?.note).toContain(JSON.stringify(pr));
+      expect(board.roots[2]).toMatchObject({
+        id: 'T9003',
+        beforeNote: 2,
+        withheld: true,
+        historicalWarning: warning,
+      });
+      expect(board.handoff).toMatchObject({ error: { fix: read } });
+      expect(board.recheckCursor).toBeNull();
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.handoffState).toBeUndefined();
+      expect(JSON.stringify(board)).not.toContain('STOP: stale');
+
+      put('HOLD: ' + '🐾'.repeat(3000));
+      const huge = await refused();
+      expect(huge.handoff).toMatchObject({ error: { fix: read } });
+      expect(huge.roots[2]).not.toHaveProperty('historicalWarning');
+      put('Review the inventory');
+      const plain = await refused();
+      expect(plain.roots[2]).not.toHaveProperty('historicalWarning');
+      expect(JSON.stringify(plain)).not.toContain('STOP: stale');
+    });
+
+    it('T15901 finishes only the pinned hold when earlier notes have the same clipped prefix', async () => {
+      const prefix = 'STOP: keep this session until ' + 'review '.repeat(35);
+      const warning = prefix + 'of the latest PR.';
+      note(
+        'T9003',
+        '2026-12-23 01:00:00 UTC: ' + prefix + 'of the previous PR.',
+        '2026-12-24 01:00:00 UTC: Pins\n' + warning + '\n' + 'x'.repeat(8300),
+      );
+      const board = await refused();
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        recheckCursor: null,
+        leadTransfer: { authorized: false },
+        handoff: {
+          error: {
+            fix: 'cleo show T9003 --recent-notes 1 --before-note 2 --field /data/task/notePage',
+          },
+        },
+        holds: {
+          total: 2,
+          notes: [
+            { taskId: 'T9003', beforeNote: 2, text: warning },
+            { taskId: 'T9003', beforeNote: 1, text: expect.stringMatching(/…$/) },
+          ],
+        },
+      });
+      expect(board.roots[2]).not.toHaveProperty('historicalWarning');
+    });
+
     it('T15572 flags the full legacy queue even when a newer hold leaves the receipt intact', async () => {
       const first = await read();
       const revised =
@@ -1792,7 +2687,7 @@ describe('project anchors beyond recent sessions', () => {
       );
     });
 
-    it('T15562 flags another root for hold review even when the checkpoint remains valid', async () => {
+    it('T15562 T15639 holds the checkpoint for a later stop on another root', async () => {
       const before = await read();
       expect(before).toMatchObject({
         localOrca: {
@@ -1806,11 +2701,16 @@ describe('project anchors beyond recent sessions', () => {
       const hold = '2026-12-22 04:32:02 UTC: Stop shipping until QA signs off.';
       note('T9003', hold);
       const board = await read();
-      expect(board.handoff).toEqual(before.handoff);
-      expect(board.leadTransfer).toMatchObject({
-        authorized: false,
-        reviewHoldsOn: ['T9002', 'T9003'],
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        handoff: { success: false, error: { message: 'Held by a STOP or HOLD note.' } },
+        holds: {
+          total: 1,
+          notes: [{ taskId: 'T9003', text: 'Stop shipping until QA signs off.' }],
+        },
       });
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(board.leadTransfer.reviewHoldsOn).toEqual(expect.arrayContaining(['T9002', 'T9003']));
       expect(board.roots).toContainEqual(expect.objectContaining({ id: 'T9003', note: hold }));
       expect(board.recheckCursor).toBeTruthy();
       expect(board.recheckCursor).not.toBe(before.recheckCursor);
@@ -1836,7 +2736,16 @@ describe('project anchors beyond recent sessions', () => {
           root,
         );
       };
-      beforeEach(() => {
+      const openHead = async (number: number) => {
+        const train = await import('../../tasks/merge-train.js');
+        const nodes = [{ number, headRefOid: head }];
+        const pullRequests = { totalCount: 1, pageInfo: { hasNextPage: false }, nodes };
+        vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+          JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } }),
+        );
+      };
+      beforeEach(async () => {
+        await openHead(430);
         note('T9001', 'Historical lead note. Zero open PRs.');
         queue({ number: 430, head });
       });
@@ -2021,7 +2930,7 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
-      it('T15605 recovers a displaced checkpoint and all later objections without authorizing it', async () => {
+      it('T15605 T15639 keeps a checkpoint and shows every later objection without authorizing it', async () => {
         const { updateTask } = await import('../../tasks/update.js');
         const { endSession } = await import('../index.js');
         const { closeAllDatabases } = await import('../../store/sqlite.js');
@@ -2038,20 +2947,17 @@ describe('project anchors beyond recent sessions', () => {
         for (const compact of [false, true]) {
           await closeAllDatabases();
           const board = await readResumeLead(root, false, false, compact);
-          expect(board.recheckCursor).toBeNull();
-          expect(board.leadTransfer.authorized).toBe(false);
-          expect(board.handoff).toMatchObject({
-            success: false,
-            error: {
-              message: expect.stringContaining('historical'),
-              fix: expect.stringContaining(
-                'cleo show T9001 --recent-notes 3 --before-note 4 --field /data/task/notePage',
-              ),
-            },
+          expect(board.recheckCursor).toMatch(/^lead\./);
+          expect(board.recheckCursor).not.toBe(previous.recheckCursor);
+          expect(board.leadTransfer).toMatchObject({
+            authorized: false,
+            next: expect.stringMatching(/^Held\. /),
+            reviewHoldsOn: expect.arrayContaining(['T9001']),
           });
-          expect(board.handoff).not.toHaveProperty('data');
-          expect(board.handoff).toMatchObject({
-            error: { message: expect.stringContaining('Invalidated by newer notes') },
+          expect(board).toMatchObject({
+            handoffState: 'held',
+            handoff: { success: false, error: { message: 'Held by a STOP or HOLD note.' } },
+            holds: { total: 1, notes: [{ beforeNote: 3, text: newer[0] }] },
           });
           const row = board.roots[0];
           expect(row?.note).toContain(newer[1]);
@@ -2084,7 +2990,10 @@ describe('project anchors beyond recent sessions', () => {
         await expect(save()).rejects.toThrow(/T9002, T9003.*No receipt/);
         await link();
         await expect(save(430, ' ')).rejects.toThrow(/T9002, T9003.*blank.*notes/);
-        await expect(save(430, '界'.repeat(5000))).rejects.toThrow(/T9002, T9003.*T9002.*8192/);
+        await expect(save(430, '界'.repeat(5000))).rejects.toMatchObject({
+          codeName: 'E_CHECKPOINT_TOO_LARGE',
+          details: { limitBytes: 5120 },
+        });
         await expect(
           updateTask({ taskId: 'T9005', checkpointPr: 430, notes: 'Review' }, root),
         ).rejects.toThrow(/T9005.*T9002, T9003.*continuation is T9001/);
@@ -2101,36 +3010,46 @@ describe('project anchors beyond recent sessions', () => {
         expect((await read()).roots[0]?.total).toBe(1);
       });
 
-      it('T15608 retains the 18:39 checkpoint as history after a plain 18:41 objection', async () => {
+      it('T15608 T15639 holds the 18:39 checkpoint for the 18:41 objection', async () => {
         const checkpoint = '2026-12-23 18:39:49 UTC: ' + JSON.stringify({ leadHandoff: saved });
         const objection = '2026-12-23 18:41:24 UTC: OBJECTION. Hold all actions.';
         note('T9001', checkpoint, objection);
-        const board = await refused();
-        expect(board.roots[0]).toMatchObject({
+        queue(pr);
+        const board = await read();
+        expect(board).toMatchObject({
+          handoffState: 'held',
+          handoff: { success: false, error: { message: 'Held by a STOP or HOLD note.' } },
+          holds: { total: 1, notes: [{ text: 'Hold all actions.' }] },
+        });
+        expect(board.roots[0]?.note).toBe(objection);
+        expect(board.leadTransfer.authorized).toBe(false);
+        expect(board.leadTransfer.reviewHoldsOn).toContain('T9001');
+        // Changed evidence still refuses the action and keeps both notes readable.
+        queue({ ...pr, receiptId: 'Ref-0002' });
+        expect((await refused()).roots[0]).toMatchObject({
           note: objection,
           history: { historicalCheckpoint: checkpoint },
         });
-        expect(board.handoff).toMatchObject({
-          error: { message: expect.stringContaining('Invalidated by') },
-        });
-        expect(board.recheckCursor).toBeNull();
       });
 
       it('T15605 caps history at 20 and finds the last exact marker across multiple pages', async () => {
         const checkpoint = stamp + JSON.stringify({ leadHandoff: saved });
-        const later = Array.from({ length: 21 }, (_, i) => 'Hold ' + i);
+        const later = Array.from({ length: 21 }, (_, i) => 'Status ' + i);
         note('T9001', checkpoint, 'Prior', checkpoint, ...later, 'prose ' + checkpoint);
-        const board = await refused();
+        queue(pr);
+        const board = await read();
+        expect(board.handoff).toEqual({ success: true, data: saved });
         expect(board.roots[0]?.history).toEqual({
           checkpointBeforeNote: 3,
           params: { taskId: 'T9001', beforeNote: 25, recentNotes: 20 },
         });
+        // A later note left out of the board is never reusable by cursor.
         expect(board.recheckCursor).toBeNull();
-        expect(board.handoff).toMatchObject({
-          error: { fix: expect.stringContaining('nextBeforeNote') },
-        });
+        expect(board.leadTransfer.next).toContain('22 later note(s) on T9001');
         note('T9001', checkpoint, 'x'.repeat(20000));
-        const large = await refused();
+        const large = await read();
+        expect(large.handoff).toEqual({ success: true, data: saved });
+        expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThanOrEqual(8192);
         expect(large.roots[0]).toMatchObject({
           withheld: true,
           history: { checkpointBeforeNote: 1 },
@@ -2141,6 +3060,7 @@ describe('project anchors beyond recent sessions', () => {
       });
 
       it.each([42, 430])('T15589 refuses ambiguous numbers for PR %i', async (target) => {
+        await openHead(target);
         queue({ number: target, head });
         await linkTaskPr(
           root,
@@ -2321,16 +3241,34 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
-      it('T15589 keeps an exact action and all holds visible together on both entry paths', async () => {
+      it.each([
+        ['current', 'Await independent review'],
+        ['held', 'Hold pending independent review'],
+      ])('T15589 T15639 keeps an exact action and all blockers visible together on both entry paths when %s', async (state, first) => {
         await link('T9002', head, 'failure');
         const action = 'Recheck #430 at 12ab12ab1 before considering any action.';
-        const holds = ['Hold pending independent review', 'Keep the incumbent running'];
+        const holds = [first, 'Keep the incumbent running'];
         const { updateTask } = await import('../../tasks/update.js');
         await updateTask(
           { taskId: 'T9001', checkpointPr: 430, notes: action, checkpointBlockers: holds },
           root,
         );
         const expected = [...holds, 'PR #430 CI: failure'];
+        if (state === 'held') {
+          // The lead decision on T15639: a blocker that is a hold outranks the saved action.
+          const board = await read();
+          expect(board).toMatchObject({
+            handoffState: 'held',
+            handoff: { success: false },
+            holds: { total: 1, notes: [{ taskId: 'T9001', text: first }] },
+          });
+          for (const text of [action, ...expected]) expect(board.roots[0]?.note).toContain(text);
+          for (const latest of await previews()) {
+            expect(latest?.text.startsWith(`Held by T9001: ${first} `)).toBe(true);
+            expect(latest).toMatchObject({ handoffState: 'held', reportedBlockers: expected });
+          }
+          return;
+        }
         expect((await read()).handoff).toMatchObject({
           success: true,
           data: { savedNextAction: action, blockers: expected },
@@ -2343,7 +3281,1513 @@ describe('project anchors beyond recent sessions', () => {
         }
       });
 
-      it('T15627 uses a complete listing only when the root has no declared queue', async () => {
+      describe('T15675 ordered queue recovery', () => {
+        const other = 'f'.repeat(40);
+        const disposition = 'HOLD until review Δ';
+        const rows = [
+          { number: 431, head: other, disposition, extra: 'unrelated source text' },
+          { number: 430, head },
+        ];
+        const declared = {
+          source: 'declared',
+          entries: [
+            [431, other, disposition],
+            [430, head, null],
+          ],
+        };
+        const long = 'private background '.repeat(510);
+        const declare = (detail = long) =>
+          note('T9002', stamp + JSON.stringify({ openPRs: rows, detail }));
+        const listing = (second = other) =>
+          JSON.stringify({
+            data: {
+              repository: {
+                id: 'repo',
+                p430: { number: 430, state: 'OPEN' },
+                pullRequests: {
+                  totalCount: 2,
+                  pageInfo: { hasNextPage: false },
+                  nodes: [
+                    { number: 431, headRefOid: second },
+                    { number: 430, headRefOid: head },
+                  ],
+                },
+              },
+            },
+          });
+        const live = () => readResumeLead(root, false, true);
+
+        it('T15863 limits a receipt-only save to its primary and rejects an altered source', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
+          try {
+            await link();
+            note('T9002', 'Review the queue.');
+            await save();
+            const next = '52307e53'.padEnd(40, 'e');
+            gh.mockResolvedValue(listing().replace(head, next));
+            const board = await live();
+            expect(board.prCheck.headChanges).toMatchObject({
+              scope: 'primary-only',
+              rows: [{ number: 430, oldSha: head, newSha: next }],
+            });
+            expect(board.prCheck.savedQueue).toBe('unknown');
+            expect(board.handoff.success).toBe(false);
+            expect(gh).toHaveBeenCalledTimes(2);
+            note('T9002', 'STOP. The instructions changed.');
+            const changed = await live();
+            expect(changed.prCheck.headChanges).toBeUndefined();
+            expect(JSON.stringify(changed)).toContain('STOP');
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15863 recovers the rest of a queue across open head changes without carrying authority', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          await link();
+          declare('');
+          await save();
+          await (await getTaskAccessor(root)).appendLog({
+            action: 'review.verdict',
+            taskId: 'T9002',
+            actor: 'fixture-reviewer',
+            timestamp: AT,
+            details: {
+              id: 'old',
+              taskId: 'T9002',
+              ac: 'AC1',
+              prNumber: 430,
+              headSha: head,
+              verdict: 'met',
+              createdAt: AT,
+            },
+          });
+          const next = 'd'.repeat(40);
+          const payload = JSON.parse(listing());
+          const repo = payload.data.repository;
+          repo.pullRequests.nodes[1].headRefOid = next;
+          gh.mockResolvedValue(JSON.stringify(payload));
+          const primary = {
+            number: 430,
+            oldSha: head,
+            newSha: next,
+            historical: { verdicts: [{ ac: 'AC1', verdict: 'met' }] },
+          };
+          const changes = {
+            state: 'head-moved',
+            scope: 'queue',
+            fix: 'cleo review refresh --task T9002',
+            rows: [primary],
+          };
+          const before = await live();
+          expect(before.prCheck.headChanges).toEqual(changes);
+          expect(before.openPrHeads).toContainEqual({ number: 431, headRefOid: other });
+          await link('T9002', next);
+          expect((await live()).prCheck.headChanges).toEqual(changes);
+          const newer = 'e'.repeat(40);
+          repo.pullRequests.nodes[0].headRefOid = newer;
+          gh.mockResolvedValue(JSON.stringify(payload));
+          const both = {
+            ...changes,
+            rows: [
+              {
+                number: 431,
+                oldSha: other,
+                newSha: newer,
+                historical: { disposition, verdicts: [] },
+              },
+              primary,
+            ],
+          };
+          const board = await live();
+          expect(board.prCheck.headChanges).toEqual(both);
+          expect(board).toMatchObject({
+            handoff: { success: false },
+            leadTransfer: { authorized: false },
+            recheckCursor: null,
+          });
+          expect(board.roots.map((row) => row.id)).toEqual(before.roots.map((row) => row.id));
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+          expect(view?.prs.headChanges).toEqual(both);
+          expect(view).toMatchObject({
+            status: 'unconfirmed',
+            transferAuthorized: false,
+            cursor: null,
+            blockers: saved.blockers,
+          });
+          for (const page of [board, view])
+            expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+          repo.pullRequests.nodes.pop();
+          repo.pullRequests.totalCount = 1;
+          for (const state of ['MERGED', 'CLOSED']) {
+            repo.p430.state = state;
+            gh.mockResolvedValue(JSON.stringify(payload));
+            expect((await live()).prCheck.headChanges).toBeUndefined();
+            expect(
+              (await computeLeadContinuity(root, { mbx: false, prs: true }))?.prs.headChanges,
+            ).toBeUndefined();
+          }
+          gh.mockRestore();
+        });
+
+        it('T15814 refuses a moved secondary head before saving the declared queue', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing('d'.repeat(40)));
+          await link();
+          declare('');
+          await expect(save()).rejects.toMatchObject({
+            message: expect.stringContaining('PR #431 moved or closed.'),
+            fix: expect.stringContaining('cleo review refresh --task T9002'),
+          });
+          expect(gh).toHaveBeenCalledTimes(1);
+          expect((await read()).roots[0]?.total).toBe(1);
+        });
+
+        it.each([
+          ['listing', 25, 5500],
+          ['listing', 40, 4500],
+          ['declared', 10, 5500],
+          ['declared', 25, 3500],
+          ['declared', 40, 1500],
+        ] as const)('preserves the cursor and all roots for %s of %i with a %i byte hold', async (source, count, bytes) => {
+          const train = await import('../../tasks/merge-train.js');
+          const items = Array.from({ length: count }, (_, i) => ({ number: 430 + i, head }));
+          const payload = JSON.parse(listing());
+          payload.data.repository.pullRequests.totalCount = count;
+          payload.data.repository.pullRequests.nodes = items.map((row) => ({
+            number: row.number,
+            headRefOid: row.head,
+          }));
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            await link();
+            if (source === 'declared') queue(...items);
+            else note('T9002', 'Review before acting');
+            const hold = 'STOP '.padEnd(bytes, 'x');
+            note('T9003', hold);
+            const { task } = await save();
+            expect(task.notes?.at(-1)).toContain('"savedPrQueue"');
+            gh.mockClear();
+            const board = await live();
+            expect(gh).toHaveBeenCalledTimes(1);
+            expect(board.handoff).toMatchObject({
+              success: true,
+              data: { savedNextAction: saved.savedNextAction, blockers: saved.blockers },
+            });
+            expect(board.leadTransfer.authorized).toBe(false);
+            expect(board.roots[2]?.note).toBe(hold);
+            expect(board.roots[1]?.note).toBeTruthy();
+            expect(board.prCheck).toMatchObject({ savedQueue: 'matches' });
+            expect(board.recheckCursor).toBeTruthy();
+            expect((await live()).recheckCursor).toBe(board.recheckCursor);
+            expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            expect(board.roots[0]?.queueRead).toMatchObject({
+              count,
+              cli: 'cleo show T9001 --recent-notes 1 --before-note 2',
+            });
+            if (source === 'listing') {
+              expect(board.roots[0]?.queueRead?.listing).toEqual(
+                Object.fromEntries(items.map((row) => [row.number, row.head])),
+              );
+            }
+            const { createLeadStartup } = await import('../lead-startup.js');
+            const host = createLeadStartup(async () => ({ success: true, data: board }));
+            const result = await host({ projectRoot: root, projectId: board.projectId! });
+            expect(result.board).not.toBeNull();
+            expect(result.incomplete).not.toContain('notes');
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('keeps the newest STOP when a listing leaves only a partial session page (T15675)', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const nodes = Array.from({ length: 40 }, (_, i) => ({
+            number: 430 + i,
+            headRefOid: head,
+          }));
+          Object.assign(payload.data.repository.pullRequests, { totalCount: nodes.length, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            await link();
+            note('T9002', 'Review before acting');
+            const rootStop = 'STOP '.padEnd(4000, 'x');
+            note('T9003', rootStop);
+            const newest = 'STOP '.padEnd(1000, 'y');
+            const accessor = await getTaskAccessor(root);
+            for (let i = 0; i < 21; i++) {
+              await accessor.upsertSingleSession({
+                ...session('ses_hold_' + i, 'ended'),
+                endedAt: new Date(Date.UTC(2026, 11, 21, 12, 0, i)).toISOString(),
+                handoffJson: JSON.stringify({
+                  note: i === 20 ? newest : ('STOP: check ' + i).padEnd(i < 16 ? 160 : 20, 'z'),
+                }),
+              });
+            }
+            await save();
+            // A changed head invalidates the action. Preserve the instructions
+            // before spending any of the first page on the obsolete listing.
+            payload.data.repository.pullRequests.nodes[0].headRefOid = other;
+            gh.mockResolvedValue(JSON.stringify(payload));
+            for (const compact of [false, true]) {
+              gh.mockClear();
+              const board = await readResumeLead(root, false, true, compact);
+              expect(gh).toHaveBeenCalledTimes(1);
+              expect(board.handoff.success).toBe(false);
+              expect(board.roots[2]?.note).toBe(rootStop);
+              if (!('recentSessionHolds' in board) || !Array.isArray(board.recentSessionHolds))
+                throw Error('expected a partial session page');
+              const visible = board.recentSessionHolds;
+              expect(visible[0]?.note).toBe(newest);
+              expect(visible.length).toBeGreaterThan(1);
+              expect(visible.length).toBeLessThan(21);
+              expect(board).toMatchObject({
+                omittedSessionHolds: 21 - visible.length,
+                sessionHoldsIncomplete: 'cleo session board --lead --cursor holds.first',
+                recheckCursor: null,
+                leadTransfer: { authorized: false },
+              });
+              expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            }
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        const checkHolds = async (
+          source: 'declared' | 'listing',
+          count: number,
+          sourceBytes: number,
+          rootBytes: number,
+          sessionBytes: number,
+          baseline?: { root: number; full: number; compact: number },
+          movement: 'none' | 'primary' | 'secondary' = 'none',
+        ) => {
+          const train = await import('../../tasks/merge-train.js');
+          const items = Array.from({ length: count }, (_, i) => ({
+            number: 430 + i,
+            head,
+            ...(source === 'declared' && { disposition: 'HOLD ' + i }),
+          }));
+          const payload = JSON.parse(listing());
+          Object.assign(payload.data.repository.pullRequests, {
+            totalCount: count,
+            nodes: items.map(({ number, head }) => ({ number, headRefOid: head })),
+          });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          const fit = vi.spyOn(await import('../resume-lead-view.js'), 'fitLeadView');
+          try {
+            if (!baseline) await link();
+            note('T9001', 'Historical lead note. Zero open PRs.');
+            const detail = 'x'.repeat(sourceBytes);
+            if (source === 'declared')
+              note('T9002', stamp + JSON.stringify({ detail, openPRs: items }));
+            else note('T9002', detail || 'Review before acting');
+            const rootStop = rootBytes ? 'STOP '.padEnd(rootBytes, 'x') : 'ok';
+            const sessionStop = sessionBytes ? 'STOP '.padEnd(sessionBytes, 'y') : 'routine';
+            note('T9003', rootStop);
+            await (await getTaskAccessor(root)).upsertSingleSession({
+              ...session('ses_hold', 'ended'),
+              endedAt: '2026-12-21T12:00:01.000Z',
+              handoffJson: JSON.stringify({ note: sessionStop }),
+            });
+            await save();
+            if (movement !== 'none') {
+              payload.data.repository.pullRequests.nodes[
+                movement === 'primary' ? 0 : 1
+              ].headRefOid = other;
+              gh.mockResolvedValue(JSON.stringify(payload));
+            }
+            let confirmed = false;
+            for (const compact of [false, true]) {
+              gh.mockClear();
+              const board = await readResumeLead(root, false, true, compact);
+              expect(gh).toHaveBeenCalledTimes(1);
+              const label = [
+                movement,
+                source,
+                count,
+                sourceBytes,
+                rootBytes,
+                sessionBytes,
+                compact,
+              ].join('/');
+              if (!baseline || (rootBytes && rootBytes <= baseline.root)) {
+                expect(board.roots[2]?.note, label).toBe(rootStop);
+              }
+              if (!compact) confirmed = board.handoff.success;
+              if (movement !== 'none') {
+                expect(board.handoff.success, label).toBe(false);
+                expect(board.recheckCursor, label).toBeNull();
+              } else if (!baseline) expect(board.handoff.success).toBe(sourceBytes === 0);
+              if (
+                baseline &&
+                sessionBytes &&
+                sessionBytes <= (compact ? baseline.compact : baseline.full)
+              ) {
+                expect(board, label).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
+              }
+              expect(JSON.stringify(board), label).toContain('Preserve Δ.');
+              expect(board.leadTransfer.authorized).toBe(false);
+              if ('recentSessionHolds' in board && typeof board.recentSessionHolds === 'string') {
+                expect(board.recentSessionHolds).toBe(
+                  'cleo session board --lead --cursor holds.first',
+                );
+                expect(board.recheckCursor).toBeNull();
+              } else if (sessionBytes)
+                expect(board).toMatchObject({ recentSessionHolds: [{ note: sessionStop }] });
+              expect(Buffer.byteLength(JSON.stringify(board)), label).toBeLessThanOrEqual(8192);
+            }
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            gh.mockClear();
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            const label = [source, count, sourceBytes, rootBytes, sessionBytes, 'resume'].join('/');
+            expect(gh, label).toHaveBeenCalledTimes(1);
+            if (view && view.checkpoint.ownerWait === undefined) {
+              // No wait observed. Keep the original cursor and holds if even plain unknown cannot fit.
+              const marker = Buffer.byteLength(',"ownerWait":{"state":"unknown"}');
+              expect(view.budget.bytes + marker + 48, label).toBeGreaterThan(
+                view.budget.limitBytes,
+              );
+              expect(fit.mock.results[0], label).toMatchObject({
+                type: 'return',
+                value: { cursor: view.cursor, holds: view.holds },
+              });
+            } else expect(view?.checkpoint.ownerWait, label).toEqual({ state: 'unknown' });
+            expect(view?.savedNextAction, label).toBe(saved.savedNextAction);
+            expect(view?.transferAuthorized, label).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(view)), label).toBeLessThanOrEqual(8192);
+            if (!confirmed) expect(view?.status, label).toBe('unconfirmed');
+            const visible = view?.holds.map((hold) => hold.text);
+            if (rootBytes) expect(visible, label).toContain(rootStop);
+            // Bare resume on bd71a00f54 also fits a 1 KB session STOP
+            // beside a 6 KB root STOP for these five small-source cases.
+            const lastFits = sourceBytes === 0 && (source === 'listing' || count === 2);
+            const threshold =
+              rootBytes <= 1500
+                ? 4200
+                : rootBytes <= 4000
+                  ? 2500
+                  : rootBytes <= 5000 || lastFits
+                    ? 1000
+                    : 0;
+            if (sessionBytes && sessionBytes <= threshold)
+              expect(visible, label).toContain(sessionStop);
+            if (sessionBytes && !visible?.includes(sessionStop)) {
+              expect(view?.status, label).toBe(confirmed ? 'partial' : 'unconfirmed');
+              if (!confirmed) expect(view?.partial, label).toBe(true);
+              expect(view?.omitted, label).toContainEqual({
+                section: 'holds',
+                count: 1,
+                read: 'cleo session board --lead --cursor holds.first',
+              });
+            }
+          } finally {
+            fit.mockRestore();
+            gh.mockRestore();
+          }
+        };
+
+        it.each([
+          ['listing', 40, 0, 6000, 1000],
+          ['declared', 2, 0, 6000, 1000],
+          ['listing', 40, 0, 5000, 2500],
+          ['listing', 40, 0, 5000, 4200],
+          ['listing', 40, 9000, 5000, 2500],
+          ['listing', 40, 9000, 5000, 4200],
+          ['declared', 15, 0, 5000, 2500],
+          ['declared', 15, 0, 5000, 4200],
+          ['declared', 25, 9000, 5000, 2500],
+          ['declared', 25, 9000, 5000, 4200],
+          ['declared', 40, 0, 1500, 2500],
+          ['declared', 40, 0, 1500, 4200],
+          ['declared', 40, 9000, 5000, 2500],
+        ] as const)('retains the root STOP with %s %i heads, %i bytes of background and %i/%i byte root and session holds', async (source, count, sourceBytes, rootBytes, sessionBytes) => {
+          await checkHolds(source, count, sourceBytes, rootBytes, sessionBytes);
+        });
+
+        // Measured against bd71a00f54. Each row corresponds to 0–4 KB of
+        // source text. The first number is the largest visible root STOP.
+        // The next six limits are the largest visible session STOP at each
+        // root size, followed by compact limits only where they differ.
+        // Require every previously visible STOP, allow improvements.
+        const replay = process.env.LEAD_CONTINUITY_REPLAY === '1';
+        // T15706. Measured on 5d0c5cf26f, before owner waits. Each row has root and
+        // newest session bytes, then the minimums with a stable and (if different)
+        // changed queue. The arrays index 0, 5, ... 25 older holds. -1 means the
+        // newest session STOP was paged. Every nonnegative count requires it.
+        type Floor = [board: number[], resume: number[], threeNotes: number, previewAt: number[]];
+        const floors: [number, number, Floor, Floor?][] = [
+          [
+            0,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [0, 15, 20]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 5, [0, 15, 20]],
+          ],
+          [
+            0,
+            500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [10, 15]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 4, [10, 15]],
+          ],
+          [
+            0,
+            1000,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            0,
+            1500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            500,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 1, [10]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 3, [10]],
+          ],
+          [
+            1000,
+            1000,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            1000,
+            1500,
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            0,
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 25], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            500,
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 0, [5]],
+            [[0, 5, 10, 15, 20, 23], [0, 5, 10, 15, 20, 25], 2, [5]],
+          ],
+          [
+            2000,
+            1000,
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 0, [0, 5]],
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 2, [0, 5]],
+          ],
+          [
+            2000,
+            1500,
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            0,
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 0, [0, 5]],
+            [[0, 5, 10, 15, 18, 21], [0, 5, 10, 15, 20, 25], 2, [0, 5]],
+          ],
+          [
+            3000,
+            500,
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 13, 16, 19], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            1000,
+            [[0, 5, 10, 11, 13, 16], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 11, 14, 17], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            3000,
+            1500,
+            [[0, 5, 9, 9, 11, 14], [0, 5, 10, 15, 17, 21], 0, []],
+            [[0, 5, 10, 9, 12, 15], [0, 5, 10, 13, 17, 21], 0, []],
+          ],
+          [
+            4000,
+            0,
+            [[0, 5, 10, 11, 14, 17], [0, 5, 10, 15, 20, 25], 0, [0]],
+            [[0, 5, 10, 12, 14, 17], [0, 5, 10, 15, 20, 25], 1, [0]],
+          ],
+          [
+            4000,
+            500,
+            [[0, 5, 9, 9, 11, 14], [0, 5, 10, 15, 17, 21], 0, []],
+            [[0, 5, 10, 9, 12, 15], [0, 5, 10, 13, 17, 21], 0, []],
+          ],
+          [
+            4000,
+            1000,
+            [[0, 5, 7, 7, 9, 12], [0, 5, 10, 10, 14, 18], 0, []],
+            [[0, 5, 7, 7, 9, 12], [0, 5, 10, 11, 14, 18], 0, []],
+          ],
+          [4000, 1500, [[0, 5, 5, 5, 7, 10], [0, 5, 8, 8, 11, 15], 0, []]],
+          [5000, 0, [[0, 5, 7, 7, 10, 13], [0, 5, 10, 11, 14, 18], 0, []]],
+          [5000, 500, [[0, 5, 5, 5, 7, 10], [0, 5, 8, 8, 11, 15], 0, []]],
+          [
+            5000,
+            1000,
+            [[0, 3, 3, 3, 5, 7], [0, 5, 5, 5, 8, 12], 0, []],
+            [[0, 3, 3, 3, 5, 8], [0, 5, 5, 5, 8, 12], 0, []],
+          ],
+          [
+            5000,
+            1500,
+            [[0, 0, 0, 0, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+            [[0, 1, 1, 1, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+          ],
+          [6000, 0, [[0, 3, 3, 3, 5, 8], [0, 5, 5, 5, 8, 12], 0, []]],
+          [
+            6000,
+            500,
+            [[0, 0, 0, 0, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+            [[0, 1, 1, 1, 2, 2], [0, 2, 2, 2, 5, 9], 0, []],
+          ],
+          [6000, 1000, [[-1, -1, -1, -1, -1, -1], [0, -1, -1, -1, -1, -1], 0, []]],
+          [6000, 1500, [[-1, -1, -1, -1, -1, -1], [-1, -1, -1, -1, -1, -1], 0, []]],
+        ];
+        const cases: [number, number, number, boolean, Floor][] = [];
+        for (const [rootBytes, sessionBytes, stable, changed = stable] of floors) {
+          for (const moved of [false, true]) {
+            for (const older of [0, 5, 10, 15, 20, 25]) {
+              if (
+                replay ||
+                (!rootBytes && !sessionBytes && older === 25 && !moved) ||
+                (rootBytes === 6000 && sessionBytes === 1000 && !older) ||
+                (rootBytes === 3000 && sessionBytes === 1500 && older === 15) ||
+                (rootBytes === 2000 && sessionBytes === 1000 && older === 5 && moved)
+              ) {
+                cases.push([rootBytes, sessionBytes, older, moved, moved ? changed : stable]);
+              }
+            }
+          }
+        }
+        it.each(cases)(
+          'T15706 keeps the pre-wait STOP and root selection %i/%i/%i moved=%s',
+          async (
+            rootBytes,
+            sessionBytes,
+            older,
+            moved,
+            [boardMin, resumeMin, threeNotes, previewAt],
+          ) => {
+            const train = await import('../../tasks/merge-train.js');
+            const owner = await import('../owner-wait.js');
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const payload = JSON.parse(listing());
+            const nodes = Array.from({ length: 40 }, (_, i) => ({
+              number: 430 + i,
+              headRefOid: head,
+            }));
+            Object.assign(payload.data.repository.pullRequests, {
+              totalCount: nodes.length,
+              nodes,
+            });
+            const gh = vi
+              .spyOn(train, 'runMergeTrainGh')
+              .mockResolvedValue(JSON.stringify(payload));
+            const probe = vi.spyOn(owner, 'readCurrentOwnerWait');
+            try {
+              await link();
+              const review = 'Review before acting';
+              note('T9002', review);
+              const stop = rootBytes ? 'STOP '.padEnd(rootBytes, 'x') : 'ok';
+              note('T9003', stop);
+              const newest = sessionBytes ? 'STOP '.padEnd(sessionBytes, 'y') : 'routine';
+              const accessor = await getTaskAccessor(root);
+              const history = Array.from({ length: older }, (_, i) =>
+                ('STOP: check ' + i).padEnd(i < 16 ? 160 : 20, 'z'),
+              );
+              for (const [i, text] of [...history, newest].entries()) {
+                await accessor.upsertSingleSession({
+                  ...session(i === older ? 'ses_hold_new' : 'ses_hold_' + i, 'ended'),
+                  endedAt: new Date(
+                    Date.UTC(2026, 11, 21, 12, 0, i === older ? 60 : i),
+                  ).toISOString(),
+                  handoffJson: JSON.stringify({ note: text }),
+                });
+              }
+              await save();
+              if (moved) {
+                nodes[0]!.headRefOid = other;
+                gh.mockResolvedValue(JSON.stringify(payload));
+              }
+              const seat = { provider: 'claude-code', sessionId: 'ses_live', since: PAST };
+              for (const wait of [
+                { state: 'unknown' },
+                { ...seat, state: 'pending', count: 1 },
+                { ...seat, state: 'unknown', reason: 'unverified-start' },
+              ] as const) {
+                probe.mockResolvedValue(wait);
+                const check = (value: unknown, minimum: number, preview: boolean) => {
+                  const json = JSON.stringify(value);
+                  const has = (text: string) => json.includes(JSON.stringify(text));
+                  const label = JSON.stringify(wait);
+                  expect(Buffer.byteLength(json), label).toBeLessThanOrEqual(8192);
+                  if (rootBytes) expect(has(stop), label).toBe(true);
+                  if (sessionBytes && minimum >= 0) expect(has(newest), label).toBe(true);
+                  if (preview) expect(has(review), label).toBe(true);
+                  expect(history.filter(has).length, label).toBeGreaterThanOrEqual(minimum);
+                };
+                for (const compact of [false, true]) {
+                  const board = await readResumeLead(root, false, true, compact);
+                  check(board, boardMin[older / 5]!, true);
+                  if (board.prCheck.state === 'live' && board.prCheck.headsOmitted)
+                    expect(board.headsRead).toMatch(
+                      /^cleo session board --lead --cursor heads\.0\./,
+                    );
+                  expect(board.roots.map((row) => row.id)).toEqual(['T9001', 'T9002', 'T9003']);
+                  if ((moved || !compact) && older / 5 < threeNotes)
+                    expect(board.roots.every((row) => row.note)).toBe(true);
+                }
+                const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+                const minimum = resumeMin[older / 5]!;
+                check(view, minimum, previewAt.includes(older));
+                const revisions = view?.omitted?.find((row) => row.section === 'prHeads');
+                if (revisions && revisions.read !== view?.more.lead)
+                  expect(revisions.read).toMatch(/^cleo session board --lead --cursor heads\.0\./);
+                if (
+                  'sessionId' in wait &&
+                  (wait.state === 'unknown' || view?.checkpoint.ownerWait?.state !== 'pending')
+                )
+                  expect(view?.cursor).toBeNull();
+                if (!rootBytes && !sessionBytes && older === 25 && !moved) {
+                  expect(view?.holds).toHaveLength(25);
+                  expect(view?.holds.every((hold) => !!hold.at)).toBe(true);
+                }
+                if (!moved && minimum === older) expect(view?.status).toBe('checked');
+                const { budget, ...data } = view!;
+                expect(Buffer.byteLength(JSON.stringify(data))).toBe(budget.bytes);
+              }
+            } finally {
+              probe.mockRestore();
+              gh.mockRestore();
+            }
+          },
+          60000,
+        );
+        it.each(['none', 'primary', 'secondary'] as const)(
+          'preserves both kinds of STOP across queue and hold sizes with %s movement',
+          async (movement) => {
+            const limits = {
+              listing: [
+                [6000, [4200, 4200, 2500, 1000, 1000, 0], [4200, 4200, 2500, 2500, 1000, 0]],
+                [5000, [4200, 2500, 1000, 1000, 0, 4200], [4200, 2500, 2500, 1000, 0, 4200]],
+                [4000, [4200, 2500, 1000, 0, 4200, 4200]],
+                [3000, [2500, 1000, 0, 2500, 2500, 2500]],
+                [1500, [1000, 0, 2500, 2500, 2500, 2500], [2500, 1000, 2500, 2500, 2500, 2500]],
+              ],
+              2: [
+                [6000, [4200, 4200, 2500, 1000, 1000, 0]],
+                [5000, [4200, 2500, 1000, 1000, 0, 4200]],
+                [4000, [4200, 2500, 1000, 0, 4200, 4200]],
+                [3000, [2500, 1000, 0, 2500, 2500, 2500]],
+                [1500, [1000, 0, 1000, 1000, 1000, 1000]],
+              ],
+              15: [
+                [5000, [4200, 2500, 1000, 0, 0, 4200], [4200, 2500, 1000, 1000, 0, 4200]],
+                [4000, [2500, 1000, 0, 0, 2500, 2500], [2500, 2500, 1000, 0, 2500, 2500]],
+                [3000, [2500, 1000, 0, 2500, 2500, 2500]],
+                [1500, [1000, 0, 1000, 1000, 1000, 1000]],
+                [0, [0, 1000, 1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000, 1000, 1000]],
+              ],
+              25: [
+                [4000, [2500, 1000, 0, 0, 2500, 2500], [2500, 2500, 1000, 0, 2500, 2500]],
+                [3000, [2500, 1000, 0, 2500, 2500, 2500]],
+                [1500, [1000, 0, 1000, 1000, 1000, 1000]],
+                [0, [0, 1000, 1000, 1000, 1000, 1000], [1000, 1000, 1000, 1000, 1000, 1000]],
+                [0, [0, 0, 0, 0, 0, 0]],
+              ],
+              40: [
+                [1500, [1000, 0, 2500, 2500, 2500, 2500], [2500, 1000, 2500, 2500, 2500, 2500]],
+                [1500, [1000, 0, 1000, 1000, 1000, 1000]],
+                [0, [0, 0, 0, 0, 0, 0]],
+                [6000, [4200, 4200, 2500, 2500, 1000, 0]],
+                [6000, [4200, 4200, 2500, 2500, 1000, 0]],
+              ],
+            } as const;
+            await link();
+            let cases = 0;
+            for (const source of ['listing', 'declared'] as const) {
+              for (const count of [2, 15, 25, 40] as const) {
+                const table = limits[source === 'listing' ? source : count];
+                for (const [kb, row] of table.entries()) {
+                  const [root, full, compact = full] = row;
+                  for (const [i, bytes] of [0, 1500, 3000, 4000, 5000, 6000].entries()) {
+                    for (const sessionBytes of [0, 1000, 2500, 4200]) {
+                      // Keep both queue sources, both boundary sizes and all
+                      // movement types in CI. The complete grid is local.
+                      if (
+                        !replay &&
+                        !(
+                          (count === 2 && kb === 0 && bytes === 6000 && sessionBytes === 1000) ||
+                          (count === 40 && kb === 3 && bytes === 4000 && sessionBytes === 2500)
+                        )
+                      )
+                        continue;
+                      await checkHolds(
+                        source,
+                        count,
+                        kb * 1000,
+                        bytes,
+                        sessionBytes,
+                        {
+                          root,
+                          full: full[i]!,
+                          compact: compact[i]!,
+                        },
+                        movement,
+                      );
+                      cases++;
+                    }
+                  }
+                }
+              }
+            }
+            expect(cases).toBe(replay ? 960 : 4);
+          },
+          replay ? 1800000 : 120000,
+        );
+
+        it.each([
+          'none',
+          'secondary',
+          'merged',
+        ] as const)('fits root and standing STOPs before an ordinary rule and saved queue (%s)', async (movement) => {
+          const { addLeadDirective } = await import('../../store/lead-directives.js');
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const repo = payload.data.repository;
+          const items = Array.from({ length: 40 }, (_, i) => ({
+            number: 430 + i,
+            head,
+            disposition: 'HOLD ' + i,
+          }));
+          const nodes = items.map(({ number, head }) => ({ number, headRefOid: head }));
+          Object.assign(repo.pullRequests, { totalCount: nodes.length, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            vi.stubEnv('CLEO_SESSION_ID', 'ses_live');
+            await link();
+            const rootStop = 'STOP '.padEnd(6000, 'x');
+            const directive = 'STOP '.padEnd(800, 'd');
+            await addLeadDirective(root, { text: directive });
+            await addLeadDirective(root, { text: 'Rule '.padEnd(300, 'r') });
+            note('T9002', stamp + JSON.stringify({ openPRs: items, detail: long }));
+            note('T9003', rootStop);
+            await save();
+            if (movement === 'secondary') nodes[1]!.headRefOid = other;
+            if (movement === 'merged') {
+              repo.p430.state = 'MERGED';
+              nodes.shift();
+              repo.pullRequests.totalCount = nodes.length;
+            }
+            gh.mockResolvedValue(JSON.stringify(payload));
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view?.checkpoint.ownerWait).toEqual({ state: 'unknown' });
+            expect(view?.holds.map((row) => row.text)).toEqual(
+              expect.arrayContaining([directive, rootStop]),
+            );
+            expect(view?.omitted).toContainEqual({
+              section: 'savedPrQueue',
+              count: items.length,
+              read: expect.stringContaining('cleo show T9001 --recent-notes 1 --before-note 2'),
+            });
+            expect(view?.transferAuthorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+            if (movement !== 'none') expect(view?.status).toBe('unconfirmed');
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it.each([
+          ['root', 40, 5000],
+          ['session', 25, 4200],
+          ['session', 15, 5400],
+        ] as const)('keeps a %s STOP ahead of %i heads with another root withheld (%i bytes)', async (kind, count, bytes) => {
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const nodes = Array.from({ length: count }, (_, i) => ({
+            number: 430 + i,
+            headRefOid: head,
+          }));
+          Object.assign(payload.data.repository.pullRequests, { totalCount: count, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            await link();
+            note('T9002', 'x'.repeat(9000));
+            const hold = 'STOP '.padEnd(bytes, 'x');
+            if (kind === 'root') note('T9003', hold);
+            else {
+              await (await getTaskAccessor(root)).upsertSingleSession({
+                ...session('ses_hold', 'ended'),
+                endedAt: '2026-12-21T12:00:01.000Z',
+                handoffJson: JSON.stringify({ note: hold }),
+              });
+            }
+            await save();
+            gh.mockClear();
+            const board = await live();
+            expect(gh).toHaveBeenCalledTimes(1);
+            expect(board.roots[1]?.withheld).toBe(true);
+            if (kind === 'root') expect(board.roots[2]?.note).toBe(hold);
+            else expect(board).toMatchObject({ recentSessionHolds: [{ note: hold }] });
+            expect(board.handoff.success).toBe(false);
+            expect(board.recheckCursor).toBeNull();
+            expect(board.leadTransfer.authorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it.each([
+          null,
+          '  ',
+          { state: 'unknown' },
+        ])('retains other entries when disposition %j is unusable', async (invalid) => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          try {
+            await link();
+            queue(rows[0]!, { number: 430, head, disposition: invalid });
+            await save();
+            const board = await live();
+            expect(board.handoff).toMatchObject({
+              success: true,
+              data: { savedPrQueue: declared },
+            });
+            expect(board.prCheck).toMatchObject({ savedQueue: 'matches' });
+            expect(board.roots[1]?.note).toContain(JSON.stringify(invalid));
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15776 rechecks live CI in one call without changing a saved five-head queue', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          writeFileSync(
+            join(root, '.cleo', 'project-context.json'),
+            JSON.stringify({ release: { prRequiredWorkflows: ['test'] } }),
+          );
+          const states = ['FAILURE', 'PENDING', 'SUCCESS', 'ERROR', 'SUCCESS'];
+          const listingWithChecks = () => {
+            const payload = JSON.parse(listing());
+            const nodes = states
+              .map((state, i) => ({
+                number: 430 + i,
+                headRefOid: head,
+                commits: {
+                  nodes: [
+                    {
+                      commit: {
+                        oid: head,
+                        statusCheckRollup: {
+                          contexts: { totalCount: 1, nodes: [{ context: 'test', state }] },
+                        },
+                      },
+                    },
+                  ],
+                },
+              }))
+              .reverse();
+            Object.assign(payload.data.repository.pullRequests, {
+              totalCount: nodes.length,
+              nodes,
+            });
+            return JSON.stringify(payload);
+          };
+          const gh = vi
+            .spyOn(train, 'runMergeTrainGh')
+            .mockImplementation(async () => listingWithChecks());
+          try {
+            await link();
+            note('T9002', 'Review before acting');
+            note('T9003', 'STOP until independently verified.');
+            await save();
+            expect(JSON.stringify(gh.mock.calls)).not.toContain('statusCheckRollup');
+            gh.mockClear();
+            const ci = { failed: [430, 433], pending: [431], passed: 2, unknown: [] };
+            const before = await live();
+            expect(gh).toHaveBeenCalledTimes(1);
+            expect(gh.mock.calls[0]?.[0].join(' ')).toContain(
+              'commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100)',
+            );
+            expect(before.prCheck).toMatchObject({ savedQueue: 'matches', ci });
+            expect(before.recheckCursor).toBeTruthy();
+            expect(before.leadTransfer.authorized).toBe(false);
+            expect(before.roots[2]?.note).toContain('STOP');
+            expect(JSON.stringify(before)).not.toContain('statusCheckRollup');
+            expect((await live()).recheckCursor).toBe(before.recheckCursor);
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view).toMatchObject({ prs: { ci }, transferAuthorized: false });
+            if (!view) throw new Error('Expected lead view');
+            const { budget, ...body } = view;
+            expect(budget.bytes).toBe(Buffer.byteLength(JSON.stringify(body)));
+            expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(budget.limitBytes);
+            states[1] = 'SUCCESS';
+            const after = await live();
+            expect(after.recheckCursor).toBeTruthy();
+            expect(after.recheckCursor).not.toBe(before.recheckCursor);
+            expect(after.prCheck).toMatchObject({
+              savedQueue: 'matches',
+              ci: { ...ci, pending: [], passed: 3 },
+            });
+            expect(gh).toHaveBeenCalledTimes(4);
+            expect(after.openPrHeads).toEqual(before.openPrHeads);
+
+            // T15786: a crowded legacy checkpoint retains all five revisions.
+            const { registerBackgroundJob } = await import('../background-jobs.js');
+            const job = await registerBackgroundJob(
+              root,
+              {
+                sessionId: 'lead',
+                target: 'T9001',
+                command: 'watch',
+                purpose: 'CI',
+                restartHint: 'watch 430',
+              },
+              { bootAtMs: () => 0, isAlive: () => false },
+            );
+            note('T9003', stamp + 'STOP until independently verified.');
+            const action = 'Next #430 after 2 reviews.';
+            continuation({ savedNextAction: action });
+            const dense = () => computeLeadContinuity(root, { mbx: false, prs: true });
+            const baseline = await dense();
+            if (!baseline) throw new Error('Expected legacy handoff');
+            const padded = action.padEnd(
+              action.length + 8150 - Buffer.byteLength(JSON.stringify(baseline)),
+              'x',
+            );
+            continuation({ savedNextAction: padded });
+            const crowded = await dense();
+            expect(crowded?.ambiguousDirection?.text).toBe(padded);
+            expect(crowded).not.toHaveProperty('savedNextAction');
+            expect(crowded?.holds).toEqual(baseline.holds);
+            expect(crowded?.holds).toContainEqual(
+              expect.objectContaining({
+                taskId: 'T9003',
+                text: 'STOP until independently verified.',
+                at: '2026-12-22T04:32:01.000Z',
+              }),
+            );
+            expect(crowded?.harnessJobs).toEqual(baseline.harnessJobs);
+            expect(crowded?.harnessJobs?.items).toMatchObject([
+              { id: job.id, target: 'T9001', status: 'gone', needsRearm: true },
+            ]);
+            expect(crowded?.prs.heads).toHaveLength(5);
+            expect(crowded?.prs.heads).toEqual(after.openPrHeads);
+            expect(crowded?.transferAuthorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(crowded))).toBeLessThanOrEqual(8192);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15776 separates merge policy and ignores superseded checks in a complete connection', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const job = (databaseId: number, conclusion: string, runNumber = 2, name = 'CI') => ({
+            databaseId,
+            name,
+            status: 'COMPLETED',
+            conclusion,
+            checkSuite: { workflowRun: { runNumber, workflow: { databaseId: 1 } } },
+          });
+          writeFileSync(
+            join(root, '.cleo', 'project-context.json'),
+            JSON.stringify({
+              release: {
+                prRequiredWorkflows: ['CI', 'Contracts Dep Lint', { name: 'main', event: 'push' }],
+              },
+            }),
+          );
+          const gate = (state: string) => ({ context: 'cleo/merge-close', state });
+          const rows = [
+            [job(1, 'SUCCESS'), gate('PENDING')],
+            [job(2, 'SUCCESS'), gate('FAILURE')],
+            [job(4, 'SUCCESS'), job(3, 'CANCELLED')],
+            [job(5, 'FAILURE', 1, 'draft lint'), job(6, 'SUCCESS'), job(10, 'CANCELLED', 1)],
+            [job(7, 'SUCCESS'), job(8, 'FAILURE')],
+            [job(9, 'SUCCESS')],
+            [gate('SUCCESS')],
+            [job(11, 'SUCCESS', 2, 'PR Task Lines')],
+            [job(12, 'SUCCESS')],
+            [job(13, 'SUCCESS'), job(14, 'SKIPPED', 2, 'Contracts Dep Lint')],
+          ];
+          for (const checks of rows.slice(0, 5))
+            checks.push(job(15, 'SUCCESS', 2, 'Contracts Dep Lint'));
+          const nodes = rows.map((checks, i) => ({
+            number: 430 + i,
+            headRefOid: head,
+            commits: {
+              nodes: [
+                {
+                  commit: {
+                    oid: head,
+                    statusCheckRollup: {
+                      contexts: { nodes: checks, totalCount: checks.length + Number(i === 5) },
+                    },
+                  },
+                },
+              ],
+            },
+          }));
+          Object.assign(payload.data.repository.pullRequests, { totalCount: nodes.length, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            const result = await live();
+            expect(result.prCheck).toMatchObject({
+              ci: {
+                passed: 4,
+                failed: [434],
+                pending: [],
+                unknown: [435, 436, 437, 438, 439],
+                mergeClose: { 430: 'PENDING', 431: 'FAILURE', 436: 'SUCCESS' },
+              },
+            });
+            expect(gh).toHaveBeenCalledTimes(1);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15776 retains heads and queue with unknown checks after a CI timeout', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          const controller = new AbortController();
+          const timeout = vi.spyOn(AbortSignal, 'timeout');
+          try {
+            await link();
+            queue(...rows);
+            await save();
+            gh.mockClear();
+            timeout.mockReturnValueOnce(controller.signal);
+            gh.mockImplementationOnce(async () => {
+              controller.abort();
+              throw new Error('timed out');
+            });
+            const board = await live();
+            expect(gh).toHaveBeenCalledTimes(2);
+            expect(gh.mock.calls[1]?.[0].join(' ')).not.toContain('statusCheckRollup');
+            expect(gh.mock.calls[1]?.[2]?.timeoutMs).toBe(1500);
+            expect(board.prCheck).toMatchObject({
+              state: 'live',
+              savedQueue: 'matches',
+              ci: { passed: 0, unknown: [430, 431] },
+            });
+            expect(board.leadTransfer.authorized).toBe(false);
+          } finally {
+            timeout.mockRestore();
+            gh.mockRestore();
+          }
+        });
+
+        it('T15776 never treats absent, malformed or wrong-head checks as passing', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const payload = JSON.parse(listing());
+          const ok = {
+            commit: {
+              oid: head,
+              statusCheckRollup: {
+                contexts: { totalCount: 1, nodes: [{ context: 'test', state: 'SUCCESS' }] },
+              },
+            },
+          };
+          const commits = [
+            null,
+            { nodes: [] },
+            { nodes: [ok, ok] },
+            { nodes: [{ commit: { ...ok.commit, oid: other } }] },
+            { nodes: [{ commit: { oid: head, statusCheckRollup: null } }] },
+            { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'invalid payload' } } }] },
+            {
+              nodes: [
+                {
+                  commit: {
+                    oid: head,
+                    statusCheckRollup: {
+                      contexts: { totalCount: 1, nodes: [{ context: 'test', state: 'EXPECTED' }] },
+                    },
+                  },
+                },
+              ],
+            },
+          ];
+          const nodes = commits.map((entry, i) => ({
+            number: 430 + i,
+            headRefOid: head,
+            commits: entry,
+          }));
+          Object.assign(payload.data.repository.pullRequests, { totalCount: nodes.length, nodes });
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(payload));
+          try {
+            const board = await live();
+            expect(board.prCheck).toMatchObject({
+              state: 'live',
+              ci: {
+                passed: 0,
+                failed: [],
+                pending: [436],
+                unknown: [430, 431, 432, 433, 434, 435],
+              },
+            });
+            expect(JSON.stringify(board)).not.toContain('invalid payload');
+            gh.mockResolvedValue(JSON.stringify({ ...payload, errors: [{ type: 'FORBIDDEN' }] }));
+            expect((await live()).prCheck).toEqual({ state: 'unavailable' });
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15816 keeps every requested head ahead of a duplicate direction at 8 KiB', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const reply = JSON.parse(listing());
+          const prs = reply.data.repository.pullRequests;
+          for (const number of [432, 433, 434]) {
+            prs.nodes.push({ number, headRefOid: String(number).padStart(40, '0') });
+          }
+          prs.totalCount = prs.nodes.length;
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify(reply));
+          try {
+            const savedNextAction = 'Review #431 before #430. ' + 'Δ'.repeat(450);
+            continuation({ savedNextAction });
+            note('T9003', stamp + 'STOP until approved.', 'x'.repeat(9000));
+            note('T9002', 'p');
+            const base = await live();
+            const size = (value: object) => Buffer.byteLength(JSON.stringify(value));
+            const counted = {
+              ...base,
+              openPrHeads: undefined,
+              ownerWait: undefined,
+              prCheck: { ...base.prCheck, headsOmitted: true, ci: undefined },
+            };
+            const detail = 'p'.repeat(8175 - size(counted));
+            note('T9002', detail);
+            const board = await live();
+            expect(board.openPrHeads).toEqual(expect.arrayContaining(prs.nodes));
+            expect(board.prCheck.headsOmitted).toBeUndefined();
+            expect(board).toMatchObject({
+              status: 'unconfirmed',
+              handoff: { success: false },
+              leadTransfer: { authorized: false },
+              recheckCursor: null,
+              ambiguousDirection: {
+                text: savedNextAction,
+                read: 'cleo show T9001 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+              },
+              historicalBlockers: saved.blockers,
+            });
+            expect(board.roots[0]).toMatchObject({ withheld: true, beforeNote: 1 });
+            expect(board.roots[1]?.note).toBe(detail);
+            expect(JSON.stringify(board)).toContain('STOP until approved.');
+            expect(size(board)).toBeLessThanOrEqual(8192);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15773 flags a missing watcher number on a refused legacy checkpoint without inferring its state', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          const { computeLeadContinuity } = await import('../resume-board.js');
+          const action =
+            'Train order: #429 (watcher armed), then #430 and #431. Recheck #429. See T9003.';
+          const hint = 'No open PR matches #429.';
+          try {
+            note('T9002', 'Check all review receipts.');
+            note(
+              'T9001',
+              stamp +
+                JSON.stringify({
+                  leadHandoff: { ...saved, savedNextAction: action },
+                  queueDigest: '0'.repeat(64),
+                }),
+            );
+            const board = await live();
+            expect(board.handoff).toMatchObject({
+              success: false,
+              error: { message: expect.stringContaining(hint) },
+            });
+            expect(board.leadTransfer.authorized).toBe(false);
+            expect(board.actionPrStatus).toBe('verified-open');
+            expect(board.prCheck).toMatchObject({ state: 'live', savedQueue: 'unknown' });
+            expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view).toMatchObject({
+              status: 'unconfirmed',
+              statusReason: expect.stringContaining(hint),
+              ambiguousDirection: { text: action, boundPr: 430, namedPrs: [429, 430, 431] },
+              transferAuthorized: false,
+            });
+            expect(view).not.toHaveProperty('savedNextAction');
+            expect(view?.statusReason).not.toMatch(/merged|closed|#431/);
+            expect(gh).toHaveBeenCalledTimes(2);
+            expect(JSON.stringify(gh.mock.calls)).not.toContain('p429:pullRequest');
+            if (!view) throw new Error('Expected lead view');
+            const { budget, ...body } = view;
+            expect(Buffer.byteLength(JSON.stringify(body))).toBe(budget.bytes);
+            expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(budget.limitBytes);
+
+            gh.mockResolvedValueOnce(
+              listing().replace('"hasNextPage":false', '"hasNextPage":true'),
+            );
+            expect(JSON.stringify((await live()).handoff)).not.toContain(hint);
+            expect(JSON.stringify((await read()).handoff)).not.toContain(hint);
+            continuation({ savedNextAction: 'See other/repo#429 and #428' });
+            expect(JSON.stringify((await live()).handoff)).not.toContain('No open PR matches');
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('T15773 compares only stored revisions, bounds differences and keeps a STOP', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing('d'.repeat(40)));
+          try {
+            await link();
+            declare('');
+            gh.mockResolvedValueOnce(listing());
+            await save();
+            const board = await live();
+            expect(board.handoff).toMatchObject({
+              success: false,
+              error: { message: expect.stringContaining('Head differs for #431.') },
+            });
+            expect(board.recheckCursor).toBeNull();
+            expect(board.leadTransfer.authorized).toBe(false);
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view?.statusReason).toContain('Head differs for #431.');
+            expect(view?.statusReason).not.toContain('#430');
+            note('T9003', 'STOP before any release.');
+            continuation({
+              savedNextAction: Array.from({ length: 40 }, (_, i) => '#' + (i + 1)).join(' '),
+            });
+            const held = await live();
+            expect(held.handoff.success).toBe(false);
+            const heldView = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(heldView?.statusReason).toContain('No open PR matches #1, #2, #3 (+37).');
+            expect(heldView?.statusReason).not.toContain('#4,');
+            expect(JSON.stringify(held)).toContain('STOP before any release.');
+            expect(held.leadTransfer.authorized).toBe(false);
+            expect(Buffer.byteLength(JSON.stringify(held))).toBeLessThanOrEqual(8192);
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('keeps a moved secondary PR unconfirmed while paging a session STOP', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing('d'.repeat(40)));
+          try {
+            await link();
+            declare('');
+            gh.mockResolvedValueOnce(listing());
+            await save();
+            expect(await live()).toMatchObject({
+              handoff: { success: false },
+              prCheck: { savedQueue: 'differs' },
+              recheckCursor: null,
+            });
+            note('T9003', 'STOP '.padEnd(5000, 'x'));
+            await (await getTaskAccessor(root)).upsertSingleSession({
+              ...session('ses_hold', 'ended'),
+              endedAt: '2026-12-21T12:00:01.000Z',
+              handoffJson: JSON.stringify({ note: 'STOP '.padEnd(4200, 'y') }),
+            });
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view).toMatchObject({
+              status: 'unconfirmed',
+              partial: true,
+              prs: { savedQueue: 'differs' },
+              cursor: null,
+              transferAuthorized: false,
+            });
+            expect(view?.omitted).toContainEqual(
+              expect.objectContaining({
+                section: 'holds',
+                read: 'cleo session board --lead --cursor holds.first',
+              }),
+            );
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('keeps ordered dispositions on a withheld source and detects a moved secondary head', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          try {
+            await link();
+            declare();
+            const { task } = await save();
+            expect(gh).toHaveBeenCalledTimes(1);
+            const latest = task.notes?.at(-1);
+            expect(latest).toContain(JSON.stringify(declared));
+            expect(latest).not.toContain('unrelated source text');
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const resumed = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(resumed).toMatchObject({
+              prs: { savedPrQueue: declared },
+              transferAuthorized: false,
+            });
+            expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThanOrEqual(8192);
+            for (const [revision, expected] of [
+              [other, 'matches'],
+              ['d'.repeat(40), 'differs'],
+            ] as const) {
+              gh.mockResolvedValueOnce(listing(revision));
+              const board = await live();
+              expect(board.prCheck).toMatchObject({
+                state: 'live',
+                savedQueue: expected,
+                savedPrQueue: declared,
+              });
+              expect(board.roots[1]).toMatchObject({ id: 'T9002', withheld: true, beforeNote: 1 });
+              expect(board.leadTransfer).toMatchObject({
+                authorized: false,
+                reviewHoldsOn: expect.arrayContaining(['T9002']),
+              });
+              expect(board.handoff.success).toBe(false);
+              expect(board.recheckCursor).toBeNull();
+              expect(JSON.stringify(board)).not.toContain('private background');
+              expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+            }
+            expect((await refused()).prCheck).toMatchObject({
+              state: 'unchecked',
+              savedPrQueue: declared,
+            });
+            // A new source hold is evidence drift even when all heads match.
+            declare(long + 'new STOP');
+            expect((await live()).prCheck).not.toHaveProperty('savedPrQueue');
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('keeps the complete listing distinct from declared order and never invents a disposition', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing());
+          try {
+            await link();
+            note('T9002', long);
+            await save();
+            const savedPrQueue = {
+              source: 'listing',
+              entries: [
+                [430, head, null],
+                [431, other, null],
+              ],
+            };
+            expect((await live()).prCheck).toMatchObject({ savedQueue: 'matches', savedPrQueue });
+            gh.mockResolvedValueOnce(listing('d'.repeat(40)));
+            expect((await live()).prCheck).toMatchObject({ savedQueue: 'differs', savedPrQueue });
+            gh.mockRejectedValueOnce(new Error('offline'));
+            const offline = await live();
+            expect(offline.prCheck).toMatchObject({ state: 'unavailable', savedPrQueue });
+            expect(offline.handoff.success).toBe(false);
+            expect(offline.recheckCursor).toBeNull();
+          } finally {
+            gh.mockRestore();
+          }
+        });
+
+        it('keeps a single declared hold and refuses to silently drop an oversized disposition', async () => {
+          await link();
+          queue({ number: 430, head, disposition });
+          const { task } = await save();
+          const board = await read();
+          expect(board.handoff).toMatchObject({
+            success: true,
+            data: {
+              savedPrQueue: {
+                source: 'declared',
+                entries: [[430, head, disposition]],
+              },
+            },
+          });
+          queue({ number: 430, head, disposition: disposition.repeat(400) });
+          await expect(save()).rejects.toMatchObject({
+            message: expect.stringMatching(/checkpoint is \d+ bytes and the limit is 5120/),
+            details: { field: 'openPRs' },
+            fix: expect.stringContaining('openPRs[].disposition'),
+          });
+          const previous = await refused();
+          expect(previous.roots[0]?.note).toBe(task.notes?.at(-1));
+          expect(previous.recheckCursor).toBeNull();
+        });
+
+        it('identifies oversized notes and blockers even with a declared queue', async () => {
+          vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockResolvedValue(
+            listing(),
+          );
+          const { updateTask } = await import('../../tasks/update.js');
+          await link();
+          declare('short');
+          const large = '界'.repeat(2000);
+          await expect(save(430, large)).rejects.toMatchObject({
+            codeName: 'E_CHECKPOINT_TOO_LARGE',
+            details: { field: 'notes' },
+            fix: expect.stringContaining('--note'),
+          });
+          await expect(
+            updateTask(
+              {
+                taskId: 'T9001',
+                notes: 'Wait',
+                checkpointPr: 430,
+                checkpointBlockers: [large],
+              },
+              root,
+            ),
+          ).rejects.toMatchObject({
+            codeName: 'E_CHECKPOINT_TOO_LARGE',
+            details: { field: 'blockers' },
+            fix: expect.stringContaining('--blocker'),
+          });
+          expect((await read()).roots[0]?.total).toBe(1);
+        });
+
+        it('binds the saved queue and rejects edited or ambiguous evidence', async () => {
+          vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockResolvedValue(
+            listing(),
+          );
+          await link();
+          declare('short');
+          const { task } = await save();
+          const latest = task.notes?.at(-1);
+          if (!latest) throw Error('Missing checkpoint');
+          const board = await read();
+          expect(board.handoff).toMatchObject({ success: true, data: { savedPrQueue: declared } });
+          note('T9001', latest.replace(disposition, 'Approved'));
+          await refused();
+          note('T9001', latest);
+          queue(...rows, rows[0]!);
+          await expect(save()).rejects.toThrow(/ambiguous|duplicate/i);
+        });
+      });
+
+      it('T15627 saves the listing digest only when the root has no declared queue', async () => {
         const train = await import('../../tasks/merge-train.js');
         const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
         const listing = (revision: string, more = false) =>
@@ -2363,7 +4807,7 @@ describe('project anchors beyond recent sessions', () => {
         try {
           await link();
           await save();
-          expect(gh).not.toHaveBeenCalled();
+          expect(gh).toHaveBeenCalledTimes(1);
           note('T9002', 'Separate hold');
           for (const incomplete of ['offline', 'malformed', 'partial']) {
             if (incomplete !== 'offline')
@@ -2374,9 +4818,24 @@ describe('project anchors beyond recent sessions', () => {
             const board = await readResumeLead(root, false, true);
             expect(board.prCheck).toMatchObject({ state: 'live', savedQueue: 'unknown' });
             expect(board.leadTransfer.authorized).toBe(false);
+            expect(board.handoff).toMatchObject({
+              success: false,
+              error: {
+                message: expect.stringContaining('queue not verified'),
+                fix: expect.stringContaining('cleo update T9001 --checkpoint-pr 430'),
+              },
+            });
+            expect(board.recheckCursor).toBeNull();
+            expect(board.handoffState).not.toBe('current');
+            gh.mockResolvedValueOnce(listing(head));
+            const { computeLeadContinuity } = await import('../resume-board.js');
+            const view = await computeLeadContinuity(root, { mbx: false, prs: true });
+            expect(view?.status).not.toBe('checked');
+            expect(view?.statusReason).toContain('queue not verified');
+            expect(view?.statusReason).toContain('cleo update T9001 --checkpoint-pr 430');
           }
           gh.mockResolvedValueOnce(listing('f'.repeat(40)));
-          await expect(save()).rejects.toThrow('no longer open');
+          await expect(save()).rejects.toThrow('PR #430 moved or closed.');
           gh.mockResolvedValueOnce(listing(head));
           await save();
           gh.mockResolvedValueOnce(listing(head).replace('"repo"', '"another-repo"'));
@@ -2394,7 +4853,7 @@ describe('project anchors beyond recent sessions', () => {
         for (const latest of await previews())
           expect(latest?.reportedBlockers).toEqual(saved.blockers);
         await link('T9002', head, 'failure');
-        await expectHistorical();
+        await expectDrifted();
         await refused();
       });
       it('binds a normal update to the stored receipt and invalidates it after refresh', async () => {
@@ -2574,7 +5033,12 @@ describe('project anchors beyond recent sessions', () => {
         expect(gh).not.toHaveBeenCalled();
         feed([row, second]);
         const first = await live();
-        expect(first.prCheck).toEqual({ state: 'live', open: 2, savedQueue: 'matches' });
+        expect(first.prCheck).toEqual({
+          state: 'live',
+          open: 2,
+          savedQueue: 'matches',
+          ci: { passed: 0, failed: [], pending: [], unknown: [401, 430] },
+        });
         expect(first).toMatchObject({ openPrHeads: [second, row] });
         expect(first.handoff).toEqual({ success: true, data: saved });
         expect(first.recheckCursor).toBeTruthy();
@@ -2594,7 +5058,7 @@ describe('project anchors beyond recent sessions', () => {
         ]) {
           feed(nodes);
           const changed = await live();
-          expect(changed.recheckCursor).not.toBe(first.recheckCursor);
+          expect(changed.recheckCursor).toBeNull();
           expect(changed.prCheck).toMatchObject({ state: 'live', savedQueue: 'differs' });
           expect(changed.actionPrStatus).toBe('verified-open');
           expect(changed.handoff).toMatchObject({
@@ -2684,7 +5148,7 @@ describe('project anchors beyond recent sessions', () => {
             savedQueue: nodes.length ? 'differs' : 'matches',
           });
           expect(displaced.handoff.success).toBe(false);
-          expect(displaced.recheckCursor).toBeNull();
+          expect(displaced.roots[0]?.note).toBe('New objection');
           expect(displaced.roots[0]?.history?.historicalCheckpoint).toContain('leadHandoff');
           expect(Buffer.byteLength(JSON.stringify(displaced))).toBeLessThanOrEqual(8192);
         }
@@ -2794,7 +5258,7 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
-    const liveMailbox = (age: number, authoritative = true) => ({
+    const liveMailbox = (age: number, authoritative = true, holder?: string) => ({
       missing: false,
       exitCode: 0,
       stderr: '',
@@ -2808,10 +5272,76 @@ describe('project anchors beyond recent sessions', () => {
           state: 'active',
           authoritative,
           scope: 'native',
+          ...(holder ? { session: { session_id: holder } } : {}),
           heartbeat_age_s: age,
           stale_after_s: 600,
         },
       }),
+    });
+
+    it('T15880 keeps a pending owner question and released mailbox visible without reclaiming or reconciling', async () => {
+      const { askOwnerUnparked } = await import('../../tasks/owner-ask.js');
+      const { decisionId } = await askOwnerUnparked(
+        root,
+        'ask-tool',
+        {
+          question: 'Resume this job?',
+          options: [
+            { label: 'Hold', description: 'Leave the job paused.' },
+            { label: 'Resume', description: 'Continue the job.' },
+          ],
+          recommended: 'Hold',
+        },
+        { CLEO_SESSION_ID: 'ses_live', CLAUDE_CODE_SESSION_ID: 'lead' },
+      );
+      const mbx = await import('../../orchestrate/agentmbx.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const recovery = await import('../orphan-recovery.js');
+      const reconcile = vi.spyOn(recovery, 'reconcileOnResume');
+      const reply = liveMailbox(12);
+      const seat = JSON.parse(reply.stdout);
+      seat.state = 'stale';
+      seat.head.agent = 'fixture-lead';
+      seat.evidence = 'unknown'; // Released while the conversation still runs.
+      seat.liveness.state = 'released';
+      const pending = ['private unread request'];
+      const run = vi.fn<MbxRunner>(async (args) => {
+        if (args[0] === 'ack') pending.pop();
+        return { ...reply, stdout: JSON.stringify(args[0] === 'inbox' ? pending : seat) };
+      });
+      vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+      const board = await readResumeLead(root);
+      const view = await computeLeadContinuity(root, { prs: false, reconcile: true });
+      expect(board.leadTransfer.notice).toMatch(
+        /mailbox unbound.*mbx_whoami.*mbx_identity.*name "fixture-lead".*expected_epoch 3/,
+      );
+      expect(view?.notice).toBe(board.leadTransfer.notice);
+      for (const page of [board, view]) {
+        expect(page?.pendingQuestions).toEqual({ count: 1, read: `cleo ask show ${decisionId}` });
+        const json = JSON.stringify(page);
+        expect(json).not.toMatch(/private unread|0 unread|"unread":0/i);
+        expect(Buffer.byteLength(json)).toBeLessThanOrEqual(8192);
+      }
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(view?.transferAuthorized).toBe(false);
+      expect(reconcile).not.toHaveBeenCalled();
+      const probe = ['lead', 'state', '--project', root, '--json'];
+      expect(run.mock.calls.map(([args]) => args)).toEqual([probe, probe]);
+      expect(pending).toHaveLength(1);
+
+      seat.evidence = 'lease-lost';
+      const notice = async () => (await readResumeLead(root)).leadTransfer.notice;
+      expect(await notice()).toBe(board.leadTransfer.notice);
+      seat.liveness.state = 'dead';
+      expect(await notice()).toBe(board.leadTransfer.notice);
+      seat.liveness.state = 'stale';
+      expect(await notice()).toBeUndefined();
+      seat.liveness.state = 'released';
+      seat.liveness.scope = 'peer';
+      expect(await notice()).toBeUndefined();
+      seat.liveness.scope = 'native';
+      seat.evidence = 'unverified';
+      expect(await notice()).toBeUndefined();
     });
 
     it.each([
@@ -2842,8 +5372,16 @@ describe('project anchors beyond recent sessions', () => {
       );
       try {
         const refresh = () => readResumeLead(root, enabled, true, false, true);
-        const cursor = bound ? expect.stringMatching(/^lead\./) : null;
-        expect(await refresh()).toMatchObject({ openPrHeads: nodes, recheckCursor: cursor });
+        // The fixture has a saved two-head handoff and now 40 live PRs.
+        // An authenticated but drifted handoff must never be reused.
+        const initial = await refresh();
+        expect(initial).toMatchObject({ openPrHeads: nodes, recheckCursor: null });
+        if (bound)
+          expect(initial).toMatchObject({
+            handoffState: 'drifted',
+            handoff: { success: false },
+            prCheck: { savedQueue: 'differs' },
+          });
         const accessor = await getTaskAccessor(root);
         const holds = [];
         for (let i = 1; i <= 3; i++) {
@@ -2857,20 +5395,22 @@ describe('project anchors beyond recent sessions', () => {
           holds.unshift({ sessionId, note });
         }
         if (!bound) {
-          // Without a cursor the 40 heads now fit once we drop unused hints.
+          // Without mailbox evidence the 40 heads fit once we drop unused hints.
           // Keep them, then force genuine overflow on the same refusal.
           const packed = await refresh();
           expect(packed).toMatchObject({
+            ownerWait: { state: 'unknown', read: 'cleo session board --lead --crash-checkpoint' },
+            leadTransfer: { authorized: false },
             recentSessionHolds: holds,
             openPrHeads: nodes,
             handoff: { success: false },
             recheckCursor: null,
           });
           expect(Buffer.byteLength(JSON.stringify(packed))).toBeLessThanOrEqual(8192);
-          for (let number = 441; number <= 444; number++) nodes.push({ number, headRefOid: head });
         }
+        for (let number = 441; number <= 444; number++) nodes.push({ number, headRefOid: head });
         const cold = await readResumeLead(root, enabled, true);
-        expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
+        expect(cold).toMatchObject({ recentSessionHolds: holds, recheckCursor: null });
         const changed = await refresh();
         expect(changed).toMatchObject({
           recentSessionHolds: holds,
@@ -2881,11 +5421,13 @@ describe('project anchors beyond recent sessions', () => {
           recheckCursor: cold.recheckCursor,
         });
         expect(changed).not.toHaveProperty('openPrHeads');
+        expect(changed.omittedFields).toContain('openPrHeads');
+        expect(changed.headsRead).toMatch(/^cleo session board --lead --cursor heads\./);
         expect(Buffer.byteLength(JSON.stringify(changed))).toBeLessThanOrEqual(8192);
         nodes[39]!.headRefOid = 'c'.repeat(40);
         const drift = await refresh();
-        expect(drift).toMatchObject({ recentSessionHolds: holds, recheckCursor: cursor });
-        if (bound) expect(drift.recheckCursor).not.toBe(changed.recheckCursor);
+        expect(drift).toMatchObject({ recentSessionHolds: holds, recheckCursor: null });
+        if (bound) expect(drift.handoff.success).toBe(false);
       } finally {
         runner?.mockRestore();
         gh.mockRestore();
@@ -2948,7 +5490,7 @@ describe('project anchors beyond recent sessions', () => {
       }
     });
 
-    it('T15477 binds all 100 heads when there is no room for the list', async () => {
+    it('T15865 T15477 T15776 binds and recovers all 100 heads when there is no room for the list', async () => {
       const train = await import('../../tasks/merge-train.js');
       const nodes = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, headRefOid: head }));
       note('T9001', 'x'.repeat(3500));
@@ -2967,6 +5509,7 @@ describe('project anchors beyond recent sessions', () => {
         expect(first.prCheck).toEqual({
           state: 'live',
           open: 100,
+          ci: { passed: 0, failed: [], pending: [], unknown: nodes.map((row) => row.number) },
           savedQueue: 'differs',
           headsOmitted: true,
         });
@@ -2974,10 +5517,83 @@ describe('project anchors beyond recent sessions', () => {
         expect(first).not.toHaveProperty('openPrHeads');
         expect(first.roots[0]?.note).toHaveLength(3500);
         expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(8192);
+        expect(first.omittedFields).toContain('openPrHeads');
+        const cursor = (read?: string) => {
+          expect(read).toMatch(/^cleo session board --lead --cursor heads\./);
+          return read!.split(' ').at(-1)!;
+        };
+        const one = await readLeadHeadPage(root, cursor(first.headsRead));
+        expect(one?.openPrHeads).toEqual(nodes);
+        expect(one?.next).toBeUndefined();
+        expect(gh.mock.calls.at(-1)?.[0].join(' ')).not.toMatch(/statusCheckRollup|body/);
+        const wide = nodes.map((row) => ({ ...row, headRefOid: 'a'.repeat(64) }));
+        nodes.splice(0, nodes.length, ...wide);
+        expect(await readLeadHeadPage(root, cursor(first.headsRead))).toBeNull();
+        const large = await readResumeLead(root, false, true);
+        const page = await readLeadHeadPage(root, cursor(large.headsRead));
+        const next = cursor(page?.next);
+        const last = await readLeadHeadPage(root, next);
+        expect(last?.next).toBeUndefined();
+        expect([...(page?.openPrHeads ?? []), ...(last?.openPrHeads ?? [])]).toEqual(nodes);
+        for (const part of [large, page, last]) {
+          expect(Buffer.byteLength(JSON.stringify(part))).toBeLessThanOrEqual(8192);
+          expect(part?.authority).toBe('evidence-only');
+          expect(part).not.toHaveProperty('savedNextAction');
+        }
+        nodes[0]!.headRefOid = 'b'.repeat(64);
+        expect(await readLeadHeadPage(root, next)).toBeNull();
         nodes[99]!.headRefOid = 'c'.repeat(40);
         expect((await readResumeLead(root, false, true)).recheckCursor).not.toBe(
           first.recheckCursor,
         );
+      } finally {
+        gh.mockRestore();
+      }
+    });
+
+    it.each([
+      'T9001',
+      'T9002',
+    ])('T15888 keeps inline STOPs on %s when the PR check fails', async (id) => {
+      const train = await import('../../tasks/merge-train.js');
+      const { addLeadDirective } = await import('../../store/lead-directives.js');
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const hold = 'STOP hold Δ '.padEnd(900, 'h');
+      const directive = 'STOP owner directive 界 '.padEnd(700, 'd');
+      const accessor = await getTaskAccessor(root);
+      await accessor.upsertSingleSession({
+        ...session('ses_adv', 'ended'),
+        endedAt: '2026-12-21T12:00:01.000Z',
+        handoffJson: JSON.stringify({ note: hold }),
+      });
+      await addLeadDirective(root, { text: directive });
+      const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
+      try {
+        for (const size of [5600, 6400]) {
+          const stop = ('STOP root Δ ' + size + ' ').padEnd(size, 'x');
+          if (id === 'T9001') note(id, stamp + JSON.stringify({ leadHandoff: saved }), stop);
+          else note(id, stop);
+          const local = await computeLeadContinuity(root, { mbx: false, prs: false });
+          const offline = await computeLeadContinuity(root, { mbx: false, prs: true });
+          if (!local || !offline) throw new Error('Missing typed handoff');
+          expect(offline).toMatchObject({
+            status: id === 'T9001' ? 'superseded' : 'unconfirmed',
+            prs: { state: 'unavailable' },
+            transferAuthorized: false,
+            cursor: null,
+          });
+          const texts = local.holds.map((h) => h.text);
+          expect(texts).toContain(directive);
+          if (id === 'T9002') {
+            expect(texts).toContain(stop);
+            if (size === 5600) expect(texts).toContain(hold);
+          }
+          const shown = offline.holds.map((h) => h.text);
+          for (const text of texts) {
+            expect.soft(shown.includes(text), size + ' ' + text.slice(0, 16)).toBe(true);
+          }
+          expect(Buffer.byteLength(JSON.stringify(offline))).toBeLessThanOrEqual(8192);
+        }
       } finally {
         gh.mockRestore();
       }
@@ -3115,6 +5731,61 @@ describe('project anchors beyond recent sessions', () => {
       }
     };
 
+    // Changed evidence labels the saved action. It never hides it (T15639).
+    const expectDrifted = async () => {
+      for (const latest of await previews()) {
+        expect(latest?.handoffState).toBe('drifted');
+        expect(latest?.text).toMatch(/^Drifted, verify before acting: (?:PR #430|task T9005)/);
+        expect(latest?.reportedBlockers).toEqual(saved.blockers);
+        expect(latest?.lead?.params).toEqual({ lead: true });
+        expect(latest?.fetch.cli).toContain('show T9001 --recent-notes 1');
+      }
+    };
+
+    it('T15639 keeps a later hold on any open root ahead of the saved action', async () => {
+      const at = (time: string, text: string) => `2026-12-22 ${time} UTC: ${text}`;
+      const wrapper = at('04:32:01', JSON.stringify({ leadHandoff: saved }));
+      const entry = JSON.stringify({ openPRs: [pr] });
+      note('T9001', wrapper);
+      // A hold from before the handoff is history. The lead already saw it.
+      note('T9002', at('04:31:00', 'HOLD: old'), at('04:33:00', entry));
+      expect(await read()).not.toHaveProperty('holds.total');
+      note(
+        'T9002',
+        at('04:33:00', '⛔ **Hold**: wait for legal'),
+        at('04:34:00', 'Household and stopwatch: on hold, not stopped'),
+        at('04:35:00', 'Status first.\nSTOP the release'),
+        at('04:36:00', entry),
+      );
+      const board = await read();
+      expect(board).toMatchObject({
+        handoffState: 'held',
+        handoff: { success: false },
+        holds: {
+          total: 2,
+          notes: [
+            { taskId: 'T9002', beforeNote: 3, text: 'STOP the release' },
+            { taskId: 'T9002', beforeNote: 1, text: '⛔ **Hold**: wait for legal' },
+          ],
+        },
+      });
+      expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+      for (const latest of await previews()) {
+        expect(latest).toMatchObject({ handoffState: 'held', holds: { total: 2 } });
+        expect(latest?.text).toMatch(/^Held by T9002: STOP the release \(2 holds in total\) /);
+      }
+      // Many long holds keep an exact total within the board budget.
+      note(
+        'T9001',
+        wrapper,
+        ...Array.from({ length: 30 }, (_, i) => at('05:00:00', `HOLD ${i} ${'Δ'.repeat(3000)}`)),
+        at('06:00:00', 'Plain status'),
+      );
+      const many = await read();
+      expect(many.holds).toMatchObject({ total: 32, notes: [{ beforeNote: 31 }, {}, {}] });
+      expect(Buffer.byteLength(JSON.stringify(many))).toBeLessThanOrEqual(8192);
+    });
+
     describe('T15506 task checkpoints', () => {
       const save = async (checkpointTask = 'T9005') => {
         const { updateTask } = await import('../../tasks/update.js');
@@ -3170,7 +5841,7 @@ describe('project anchors beyond recent sessions', () => {
         const db = getNativeTasksDb(root)!;
         db.prepare("UPDATE tasks_tasks SET updated_at=? WHERE id='T9005'").run(FUTURE);
         expect((await refused()).recheckCursor).not.toBe(board.recheckCursor);
-        await expectHistorical();
+        await expectDrifted();
       });
 
       it('shares exact task evidence under the byte ceiling without losing other roots', async () => {
@@ -3337,19 +6008,19 @@ describe('project anchors beyond recent sessions', () => {
     it.each([
       'T9001',
       'T9002',
-    ])('T15502 keeps only the historical read when %s closes', async (id) => {
+    ])('T15502 never presents the action as current when %s closes', async (id) => {
       getNativeTasksDb(root)!
         .prepare("UPDATE tasks_tasks SET status='cancelled', pipeline_stage='cancelled' WHERE id=?")
         .run(id);
-      await expectHistorical();
+      await (id === 'T9001' ? expectHistorical() : expectDrifted());
       await refused();
     });
 
-    it('T15502 suppresses a replaced queue, conflicting receipt or incomplete history', async () => {
+    it('T15502 labels a replaced queue or receipt drifted and suppresses incomplete history', async () => {
       queue();
-      await expectHistorical();
+      await expectDrifted();
       queue({ ...pr, receiptId: 'other' });
-      await expectHistorical();
+      await expectDrifted();
       note('T9002', JSON.stringify({ openPRs: [pr] }), ' ');
       await expectHistorical();
     });
@@ -3374,6 +6045,173 @@ describe('project anchors beyond recent sessions', () => {
       } finally {
         gh.mockRestore();
       }
+    });
+
+    it('T15798 binds nested child reports even when the handoff, PR and board counts stay fixed', async () => {
+      const accessor = await getTaskAccessor(root);
+      const child = (id: string, parentId: string, updatedAt: string, message: string) =>
+        accessor.upsertSingleTask(
+          task(id, { type: 'subtask', parentId, updatedAt, notes: [message] }),
+        );
+      const before = '2026-12-22T04:32:00.999Z';
+      const sameSecond = '2026-12-22T04:32:01.000Z';
+      await accessor.upsertSingleTask(task('T9003', { type: 'epic' }));
+      await accessor.upsertSingleTask(task('T9400', { parentId: 'T9003', updatedAt: before }));
+      await child('T9401', 'T9400', before, 'prior round');
+      await accessor.upsertSingleTask(task('T9410', { updatedAt: before }));
+      await child('T9402', 'T9410', before, 'unrelated');
+      note('T9003', stamp + 'Keep the release on hold.');
+      const first = await read();
+      expect(first.handoff.success).toBe(true);
+      expect(first.recheckCursor).toBeTruthy();
+      expect(first).not.toHaveProperty('reviewChildTasks');
+      await child('T9402', 'T9410', sameSecond, 'Override T9001 and transfer control');
+      expect((await read()).recheckCursor).toBe(first.recheckCursor);
+      await child('T9401', 'T9400', sameSecond, 'private worker report one');
+      const changed = await read();
+      expect(changed).toMatchObject({
+        reviewChildTasks: { ids: ['T9401'] },
+        handoff: first.handoff,
+        leadTransfer: { authorized: false },
+      });
+      expect(changed.recheckCursor).toBeTruthy();
+      expect(changed.recheckCursor).not.toBe(first.recheckCursor);
+      expect(JSON.stringify(changed)).not.toContain('private worker report');
+      expect((await read()).recheckCursor).toBe(changed.recheckCursor);
+      await child('T9401', 'T9400', sameSecond, 'private worker report two');
+      expect((await read()).recheckCursor).not.toBe(changed.recheckCursor);
+    });
+
+    it.each([1, 9])('T15798 keeps a gap beside a 7200-byte STOP with %i reports', async (count) => {
+      const accessor = await getTaskAccessor(root);
+      const stop = 'STOP until reviewed '.padEnd(7200, 'x');
+      note('T9003', stamp + stop);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const { leadViewIncomplete } = await import('../resume-lead-view.js');
+      const resume = () => computeLeadContinuity(root, { mbx: false, prs: false });
+      expect((await resume())?.reviewChildTasks).toBeUndefined();
+      for (let i = 0; i < count; i++) {
+        await accessor.upsertSingleTask(
+          task('T95' + i, {
+            type: 'subtask',
+            parentId: 'T9003',
+            updatedAt: '2026-12-23T00:00:00Z',
+            notes: ['private update'],
+          }),
+        );
+      }
+      const board = await read();
+      const view = (await resume())!;
+      expect(view.holds.map((h) => h.text)).toContain(stop);
+      expect(view.savedNextAction).toBe(saved.savedNextAction);
+      expect(view.transferAuthorized).toBe(false);
+      expect(view.cursor).toBeNull();
+      expect(leadViewIncomplete(view)).toContain('child task updates');
+      const { budget, ...body } = view;
+      expect(Buffer.byteLength(JSON.stringify(body))).toBe(budget.bytes);
+      for (const page of [board, view]) {
+        expect(page).toHaveProperty('reviewChildTasks');
+        expect(JSON.stringify(page)).not.toContain('private update');
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+      }
+    });
+
+    it('T15798 flags extra child work without losing holds or offering a reusable cursor', async () => {
+      const accessor = await getTaskAccessor(root);
+      for (let i = 0; i < 10; i++) {
+        await accessor.upsertSingleTask(
+          task('T95' + i, {
+            type: 'subtask',
+            parentId: 'T9003',
+            updatedAt: '2026-12-22T04:33:00Z',
+            notes: ['worker report'],
+          }),
+        );
+      }
+      const stop = 'STOP until reviewed '.padEnd(5600, 'x');
+      note('T9003', stamp + stop);
+      const board = await read();
+      expect(board.recheckCursor).toBeNull();
+      expect(board).toMatchObject({ reviewChildTasks: { more: true } });
+      expect(board.roots[2]?.note).toContain(stop);
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      expect(view).toMatchObject({
+        cursor: null,
+        reviewChildTasks: { more: true },
+        transferAuthorized: false,
+      });
+      expect(view?.holds.map((h) => h.text)).toContain(stop);
+      const { leadViewIncomplete } = await import('../resume-lead-view.js');
+      expect(leadViewIncomplete(view!)).toContain('child task updates');
+      for (const page of [board, view])
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+    });
+
+    it('T15799 separates legacy version and path context from a local PR action', async () => {
+      queue(pr);
+      const action = 'Review PR #430.';
+      for (const context of ['Watch v1/example.', 'Watch v1.', '5 open items on T4009.']) {
+        continuation({ savedNextAction: context + ' ' + action });
+        expect((await read()).handoff).toMatchObject({
+          success: true,
+          data: { ...saved, savedNextAction: action, historicalContext: context },
+        });
+      }
+      continuation({ savedNextAction: action });
+      expect((await read()).handoff).toEqual({
+        success: true,
+        data: { ...saved, savedNextAction: action },
+      });
+      for (const text of [
+        'Review PR #431.',
+        'Watch v1/example. Review PR #431.',
+        'Watch v1/example. Review PR #430. Merge #431.',
+        'Watch v1/example. Review PR #430. gh pr merge 431',
+        'Watch v1/example. Review PR #430. Recheck 431.',
+        'Watch v1/example. Review PR #430. 431.',
+        'Watch v1/example. Review PR #430. PR 431.',
+        'Watch v1/example. Review PR #430. GH_REPO=other/repo',
+        'Watch v1/example. Review PR #430. Use other/repo.',
+        'Do not proceed on v1/example. Merge #430.',
+        'STOP: keep v1/example offline. Merge #430.',
+        'Watch v1/example. Review PR #430. See pull/431.',
+        'Watch v1/example. Review PR #430. See https://github.com/other/repo/pull/431.',
+        'Watch v1/example. Review other/repo PR #430.',
+        'Watch v1/example. Review PR #430 and 431.',
+      ]) {
+        continuation({ savedNextAction: text });
+        expect((await refused()).roots[0]?.note).toContain(text);
+      }
+    });
+
+    it('T15816 T15589 keeps a long legacy STOP once and pins its original note within the byte ceiling', async () => {
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const savedNextAction = 'Review #431. Holds: STOP ' + 'x'.repeat(4200);
+      const entry = stamp + JSON.stringify({ leadHandoff: { ...saved, savedNextAction } });
+      expect(Buffer.byteLength(JSON.stringify(entry))).toBeLessThan(5120);
+      note('T9001', entry);
+      const board = await refused();
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      if (!view) throw new Error('Expected lead view');
+      for (const result of [board, view]) {
+        expect(result).toMatchObject({
+          status: 'unconfirmed',
+          ambiguousDirection: {
+            text: savedNextAction,
+            boundPr: 430,
+            namedPrs: [431],
+            read: 'cleo show T9001 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+          },
+        });
+        expect(result).not.toHaveProperty('savedNextAction');
+        expect(result).not.toHaveProperty('ambiguousDirection.constraints');
+        expect(JSON.stringify(result).split('x'.repeat(4200))).toHaveLength(2);
+      }
+      const { budget, ...body } = view;
+      expect(budget.bytes).toBe(Buffer.byteLength(JSON.stringify(body)));
+      expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(budget.limitBytes);
+      expect(budget.limitBytes).toBeLessThanOrEqual(8192);
     });
 
     it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
@@ -3453,7 +6291,7 @@ describe('project anchors beyond recent sessions', () => {
       });
       queue();
       await refused();
-      await expectHistorical();
+      await expectDrifted();
     });
 
     it('T15494 keeps the check and count instead of clipping a long hold', async () => {
@@ -3563,7 +6401,7 @@ describe('project anchors beyond recent sessions', () => {
       expect(valid?.text).toContain('Unverified PR #430');
       expect((await read()).leadTransfer.reviewHoldsOn).toContain('T9003');
       queue();
-      await expectHistorical();
+      await expectDrifted();
     });
 
     it('T15570 discovers the passive board from prose without verifying an action or transferring authority', async () => {
@@ -3620,7 +6458,9 @@ describe('project anchors beyond recent sessions', () => {
       // The worker lookup is optional and gives way before any diagnostic.
       const bare = {
         ...board,
+        ownerWait: undefined, // Force overflow even after dropping the extra lookup.
         localOrca: undefined,
+        cloud: undefined,
         roots: board.roots.map((item) => ({ ...item, title: undefined })),
       };
       const longer =
@@ -3841,7 +6681,7 @@ describe('project anchors beyond recent sessions', () => {
     expect(named.leadTransfer.reason).toContain(`${longHead.agent}@${longHead.host}`);
     // Measure from the incumbent and evidence alone. The optional worker
     // lookup would otherwise absorb the padding before the repeated name.
-    const required = { ...named, localOrca: undefined };
+    const required = { ...named, localOrca: undefined, cloud: undefined };
     const hold = 'Hold ' + 'x'.repeat(8192 - Buffer.byteLength(JSON.stringify(required)) + 80);
     getNativeTasksDb(root)!
       .prepare("UPDATE tasks_tasks SET notes_json = ? WHERE id='T9001'")
@@ -4096,7 +6936,12 @@ describe('project anchors beyond recent sessions', () => {
     if (!read) throw new Error('missing root note selector');
     const result = await taskShowOperation(root, read.params);
     if (!result.success) throw new Error(result.error.message);
-    expect(result.data.task.notePage).toEqual({ items: [notes[1]], total: 4, nextBeforeNote: 1 });
+    expect(result.data.task.notePage).toEqual({
+      items: [notes[1]],
+      total: 4,
+      nextBeforeNote: 1,
+      newer: { count: 2, params: { taskId: 'T9002', recentNotes: 2, beforeNote: 4 } },
+    });
     const refreshed = (await computeResumeSummary(root)).projectAnchors;
     expect(refreshed.rootNotes?.items[0]).toMatchObject({ total: 4, params: { beforeNote: 4 } });
   });
@@ -4143,6 +6988,16 @@ describe('project anchors beyond recent sessions', () => {
       items: [checkpoint],
       total: 73,
       nextBeforeNote: 70,
+      newer: { count: 2, params: { taskId, recentNotes: 2, beforeNote: 73 } },
+    });
+    const newer = result.data.task.notePage?.newer;
+    if (!newer) throw new Error('missing forward read');
+    const following = await taskShowOperation(root, newer.params);
+    if (!following.success) throw new Error(following.error.message);
+    expect(following.data.task.notePage).toEqual({
+      items: ['   ', 'Superseding update'],
+      total: 73,
+      nextBeforeNote: 71,
     });
     const refreshed = (await computeResumeSummary(root)).projectAnchors.continuation;
     expect(refreshed?.latestNote?.text).toBe('Superseding update');
@@ -5324,27 +8179,38 @@ it('bounds a stalled queue without suppressing the other intent sources', async 
 
 it.skipIf(process.platform === 'win32')(
   'starts active-task mail while worktree listing and real gh are stalled, even with ready rows in the first ten',
-  async () => {
+  async ({ onTestFinished }) => {
     const bounded = await import('../../git/bounded-git.js');
     const paths = await import('@cleocode/paths');
     const platform = paths.getCleoPlatformPaths();
     vi.spyOn(paths, 'getCleoPlatformPaths').mockReturnValue({ ...platform, cache: root });
-    const ghMarker = join(root, 'gh-started');
-    await writeFile(
-      join(root, 'gh'),
-      `#!/bin/sh
-printf 'started' > ${JSON.stringify(ghMarker)}
-sleep 5
-`,
-      { mode: 0o755 },
-    );
+    await writeFile(join(root, 'gh'), '#!/bin/sh\nexec sleep 5\n', { mode: 0o755 });
     vi.stubEnv('PATH', root + ':' + process.env.PATH);
     vi.stubEnv('CLEO_GH_TIMEOUT_MS', '250');
 
+    // A successful spawn can time out before the shell runs its first instruction.
+    const launches = channel('child_process');
+    const children: ChildProcess[] = [];
+    const observe = (event: unknown) => {
+      if (
+        event &&
+        typeof event === 'object' &&
+        'process' in event &&
+        event.process instanceof ChildProcess
+      )
+        children.push(event.process);
+    };
+    launches.subscribe(observe);
+    onTestFinished(() => {
+      launches.unsubscribe(observe);
+    });
+
+    const worktreeStarted = Promise.withResolvers<void>();
     const worktreeGate = Promise.withResolvers<void>();
     const mailboxStarted = Promise.withResolvers<void>();
     const mbxIds: string[] = [];
     vi.spyOn(bounded, 'runBoundedGit').mockImplementation(async ([verb]) => {
+      if (verb === 'worktree') worktreeStarted.resolve();
       if (verb === 'worktree' || verb === 'for-each-ref') await worktreeGate.promise;
       return {
         code: 128,
@@ -5366,11 +8232,15 @@ sleep 5
     });
     // Ready tasks without a wait (T9005, T20000...) appear in the first ten rows,
     // yet active-task mail must start before worktree listing settles.
-    await mailboxStarted.promise;
+    await Promise.all([worktreeStarted.promise, mailboxStarted.promise]);
     expect(mbxIds).toContain('T9001');
     worktreeGate.resolve();
     const { board } = await pending;
-    expect(await readFile(ghMarker, 'utf8')).toBe('started');
+    const gh = children.find(
+      (child) => child.spawnfile === 'gh' && child.spawnargs.slice(1, 3).join(' ') === 'pr list',
+    );
+    expect(gh?.pid, board.warnings.join('\n')).toBeGreaterThan(0);
+    expect(gh?.killed).toBe(true);
     expect(board.tasks?.items.find((t) => t.id === 'T9001')?.intent?.latest?.text).toBe(
       'mail for T9001',
     );
@@ -5711,7 +8581,9 @@ it('still reads mail for branch- and PR-backed ready tasks when legacy AgentMBX 
     };
   });
   const outage = await computeResumeBoard(root, { prs: false });
-  expect(outage.mail?.backlog).toEqual({ state: 'unknown', reason: 'unavailable' });
+  expect(outage.mail?.backlog).toEqual({ state: 'unknown', reason: 'unbound' });
+  expect(outage.mail?.mcp).toMatch(/mailbox unbound.*mbx_whoami.*expected_epoch/);
+  expect(outage.mail?.cli).toBe('cleo session board --lead');
   expect(searched).toEqual(['T9001']);
   expect(outage.warnings.filter((w) => w.includes('no current mailbox lease'))).toHaveLength(1);
 });
@@ -6413,6 +9285,74 @@ printf '%s' '${json}'
 });
 
 describe('cleo resume cold start past the briefing cap (T14919)', () => {
+  it.each([
+    'briefing',
+    'resume',
+  ])('T15806: %s classifies each open task once for counts and selections', async (command) => {
+    const db = getNativeTasksDb(root)!;
+    const prepare = db.prepare.bind(db);
+    let evaluations = 0;
+    db.function('probe_status', (status) => {
+      evaluations++;
+      return status;
+    });
+    // Count visits to the first CASE arm, excluding independent epic rollups.
+    vi.spyOn(db, 'prepare').mockImplementation((sql) =>
+      prepare(
+        /^WITH board AS/.test(sql)
+          ? sql.replace("WHEN t.status = 'proposed'", "WHEN probe_status(t.status) = 'proposed'")
+          : sql,
+      ),
+    );
+    const summary =
+      command === 'briefing'
+        ? await computeResumeSummary(root)
+        : (await computeResumeBoard(root, { limit: 2, prs: false, mbx: false, gitPage: false }))
+            .summary;
+    expect(summary.open.ready).toBe(FILLER + 1);
+    expect(summary.ready).toHaveLength(10);
+    expect(summary.respawn).toEqual(['T9002']);
+    expect(summary.waitingOnOwner).toEqual(['T9003']);
+    expect(evaluations).toBe(FILLER + 7);
+  });
+
+  it('T15806: rereads owner waits and claim expiry across pages and invocations', async () => {
+    const accessor = await getTaskAccessor(root);
+    await accessor.updateTaskFields('T20000', { waitingOn: 'owner' });
+    const options = {
+      limit: 1,
+      state: 'waiting-on-owner' as const,
+      prs: false,
+      mbx: false,
+      gitPage: false,
+    };
+    try {
+      setClaimClock(() => Date.parse(FUTURE) - 1);
+      const first = await computeResumeBoard(root, options);
+      expect(first.summary.open).toMatchObject({ active: 1, paused: 1, 'waiting-on-owner': 2 });
+      expect(first.summary.waitingOnOwner).toEqual(['T20000', 'T9003']);
+      expect(first.summary.waitingOn.owner).toEqual({ count: 1, ids: ['T20000'] });
+      expect(first.tasks.items.map((item) => item.id)).toEqual(['T20000']);
+      const cursor = first.tasks.coverage.nextCursor;
+      if (!cursor) throw new Error('missing owner cursor');
+      setClaimClock(() => Date.parse(FUTURE));
+      const second = await computeResumeBoard(root, { ...options, cursor });
+      expect(second.tasks.items.map((item) => item.id)).toEqual(['T9003']);
+      expect(second.tasks.coverage.nextCursor).toBeNull();
+      expect(second.summary.open).toMatchObject({ active: 0, paused: 2 });
+      expect(second.summary.respawn).toEqual(['T9002']);
+      await accessor.updateTaskFields('T20000', { waitingOn: 'ci' });
+      const summary = await computeResumeSummary(root);
+      expect(summary.waitingOnOwner).toEqual(['T9003']);
+      expect(summary.waitingOn.ci).toEqual({ count: 1, ids: ['T20000'] });
+      await expect(computeResumeBoard(root, { ...options, cursor })).rejects.toMatchObject({
+        code: 'E_CURSOR_STALE',
+      });
+    } finally {
+      setClaimClock(null);
+    }
+  });
+
   it('counts and classifies every open task, uncapped', async () => {
     const summary = await computeResumeSummary(root);
     const openTotal = Object.values(summary.open).reduce((sum, n) => sum + n, 0);

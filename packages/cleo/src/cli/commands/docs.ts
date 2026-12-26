@@ -27,8 +27,8 @@ import {
   DocKindConfigError,
   type DocKindMetadata,
   DocKindRegistry,
-  ExitCode,
-} from '@cleocode/contracts';
+} from '@cleocode/contracts/docs-taxonomy.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { DocsFetchResult } from '@cleocode/contracts/operations/docs';
 import {
   detectStrayCleoDb,
@@ -36,12 +36,11 @@ import {
   resolveWorktreeFilePath,
   resolveWorktreeRouting,
 } from '@cleocode/core/core-paths';
-import { createDocsReadModel, describeDocRefMiss } from '@cleocode/core/docs/docs-read-model';
 import { CleoError } from '@cleocode/core/errors';
 import { pushWarning } from '@cleocode/core/output';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { readJson } from '@cleocode/core/store/json';
-import { describeOperation } from '@cleocode/lafs';
+import { describeOperation } from '@cleocode/lafs/discovery';
 import { defineCommand, showUsage } from 'citty';
 import {
   dispatchFromCli,
@@ -55,25 +54,6 @@ import { negatedFlag } from '../lib/negated-flag.js';
 import { getOperationParams, paramsToCittyArgs } from '../lib/registry-args.js';
 import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
 import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
-import { auditCommand } from './docs/audit.js';
-// T15039 — citation lint (`citations <file> | --doc <slug> | --content <text>`).
-import { citationsCommand } from './docs/citations.js';
-// T13598 — decision_adr_links writer verbs (`link-decision` / `unlink-decision`).
-import { linkDecisionCommand, unlinkDecisionCommand } from './docs/decision-link.js';
-// T10164 — DocProvenanceResponse-typed graph verb (`--root <slug>|<taskId>`).
-import { graphCommand as provenanceGraphCommand } from './docs/graph.js';
-// T13360 — legacy docs migration into the re-keyed store (`migrate`, spec §5).
-import { migrateCommand } from './docs/migrate.js';
-// T14113 — messy docs folder → clean, linked CleoDocs (`modernize`).
-import { modernizeCommand } from './docs/modernize.js';
-// T13363 — per-project adoption metrics (`stats`, read-only).
-import { rotCommand } from './docs/rot.js';
-// T11875 — display-alias assignment verb (`set-alias <slug> <number>`).
-import { setAliasCommand } from './docs/set-alias.js';
-import { statsCommand } from './docs/stats.js';
-// T13446 — docs.triage decision-site batch triage (`triage [--limit N] [--status S] [--record]`).
-import { triageCommand } from './docs/triage.js';
-import { docsViewerSubcommands } from './docs-viewer.js';
 
 const docsOutputFlagHelp =
   '  --json                 Emit the canonical LAFS JSON envelope (also accepted as a global flag)\n' +
@@ -738,6 +718,9 @@ const fetchCommand = defineCommand({
     // ADR-086 contract, treated like the other raw-payload text modes
     // (`docs export`, `docs llm-output`, `docs view --render markdown`).
     if (args.content === true || args.decoded === true) {
+      const { createDocsReadModel, describeDocRefMiss } = await import(
+        '@cleocode/core/docs/docs-read-model'
+      );
       const model = createDocsReadModel();
       const result = await model.fetchDecoded(ref);
       if (!result.ok) {
@@ -1346,19 +1329,7 @@ const queryCommand = defineCommand({
   },
 });
 
-// ── cleo docs graph (moved to ./docs/graph.ts in T10164) ─────────────────────
-//
-// The legacy `--for <id>` llmtxt-backed graph was replaced by the T10166
-// DocProvenanceResponse contract per ADR-078 §4. The new `--root <slug>|<taskId>`
-// implementation lives in ./docs/graph.ts and is wired below via
-// `provenanceGraphCommand` so the `subCommands.graph` slot stays unchanged for
-// existing callers.
-
-// ── cleo docs rank ────────────────────────────────────────────────────────────
-
-/**
- * cleo docs rank --for <id> — rank attachments by relevance via semanticConsensus.
- */
+// ── cleo docs update ───────────────────────────────────────────────────────────
 const docsUpdateOperation = resolveOperation('mutate', 'docs', 'update')?.def;
 if (docsUpdateOperation === undefined) {
   throw new Error('docs.update operation is missing from the registry');
@@ -2451,28 +2422,28 @@ export const docsCommand = defineCommand({
     'llm-output': llmOutputCommand,
     merge: mergeCommand,
     // T10164 — DocProvenanceResponse-typed graph (`--root <slug>|<taskId>`).
-    graph: provenanceGraphCommand,
+    graph: async () => (await import('./docs/graph.js')).graphCommand,
     // T11875 — display-alias assignment (`set-alias <slug> <number>`), decoupled from slug.
-    'set-alias': setAliasCommand,
+    'set-alias': async () => (await import('./docs/set-alias.js')).setAliasCommand,
     // T13598 — decision_adr_links writers (ADR ↔ D#### trace).
-    'link-decision': linkDecisionCommand,
-    'unlink-decision': unlinkDecisionCommand,
+    'link-decision': async () => (await import('./docs/decision-link.js')).linkDecisionCommand,
+    'unlink-decision': async () => (await import('./docs/decision-link.js')).unlinkDecisionCommand,
     versions: versionsCommand,
     'publish-pr': publishPrCommand,
     // T11182 — unified docs audit trail
-    audit: auditCommand,
+    audit: async () => (await import('./docs/audit.js')).auditCommand,
     // T13446 — docs.triage batch triage (proposals only; --record persists D#### verdicts)
-    triage: triageCommand,
+    triage: async () => (await import('./docs/triage.js')).triageCommand,
     // T13363 — docs.stats adoption metrics (read-only)
-    stats: statsCommand,
+    stats: async () => (await import('./docs/stats.js')).statsCommand,
     // T14111 — docs.rot stale/duplicate/orphaned report (read-only, git only)
-    rot: rotCommand,
+    rot: async () => (await import('./docs/rot.js')).rotCommand,
     // T15039 — citation lint: cited tasks, runbooks, docs and paths that are not there
-    citations: citationsCommand,
+    citations: async () => (await import('./docs/citations.js')).citationsCommand,
     // T13360 — docs.migrate legacy docs import (harness-bracketed, idempotent)
-    migrate: migrateCommand,
+    migrate: async () => (await import('./docs/migrate.js')).migrateCommand,
     // T14113 — docs.modernize (dry run / apply / rollback)
-    modernize: modernizeCommand,
+    modernize: async () => (await import('./docs/modernize.js')).modernizeCommand,
     // Drift status — agent-facing, kept per cleodocs-rearch-design §6 (T13361 retired gap-check only)
     status: statusCommand,
     // T9645 reingest — retained: the docs-reingest workflow invokes `docs sync --from/--for/--name`
@@ -2481,7 +2452,12 @@ export const docsCommand = defineCommand({
     // T9788 — canonical doc-kind taxonomy discovery surface.
     schema: schemaCommand,
     'list-types': listTypesCommand,
-    ...docsViewerSubcommands,
+    serve: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.serve,
+    open: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.open,
+    stop: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.stop,
+    'viewer-status': async () =>
+      (await import('./docs-viewer.js')).docsViewerSubcommands['viewer-status'],
+    viewer: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.viewer,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

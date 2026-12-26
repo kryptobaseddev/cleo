@@ -900,8 +900,32 @@ export type {
   GoalStartRecord,
   GoalStartRefusalRecord,
   GoalStartRole,
+  GoalStartWiring,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
+// === Durable external goal waits (T15869) ===
+export type {
+  GoalCheckWait,
+  GoalCiWait,
+  GoalDecisionWait,
+  GoalExternalWait,
+  GoalExternalWaitKind,
+  GoalIssueWait,
+  GoalMbxWait,
+  GoalPrWait,
+  GoalReleaseWait,
+  GoalReviewWait,
+  GoalTaskWait,
+  GoalTimerWait,
+  GoalUnknownWait,
+  GoalWaitBase,
+  GoalWaitCadence,
+  GoalWaitContractVersion,
+  GoalWaitHolder,
+  GoalWaitOutcome,
+  GoalWaitResumeRefusal,
+  GoalWaitResumeRequest,
+} from './goal-wait.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
 export type {
   AmbiguousProvenance,
@@ -1023,6 +1047,7 @@ export type {
   KnowledgeRepairState,
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
+  KnowledgeWithheldRepair,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
@@ -2613,6 +2638,7 @@ export type {
 } from './results.js';
 export type {
   ImplicitSessionStart,
+  LeadDirective,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
@@ -2622,6 +2648,8 @@ export type {
   ResumeBudgetFit,
   ResumeClaim,
   ResumeCoverage,
+  ResumeCrashedSessions,
+  ResumeDirectives,
   ResumeEpicRollup,
   ResumeEvidence,
   ResumeFailedClose,
@@ -2651,6 +2679,7 @@ export type {
   ResumeSummary,
   ResumeTask,
   ResumeTaskDecision,
+  ResumeUnknownHolders,
   ResumeWait,
   ResumeWaitingOnGroups,
   SessionContinuation,
@@ -3321,7 +3350,17 @@ export {
   type CollectionKey,
   DEFAULT_IDENTITY_FIELD,
 } from './collection-keys.js';
-
+// === Crash-worker recovery inventory (T15780) ===
+export type {
+  CrashWorkerGitState,
+  CrashWorkerRow,
+  CrashWorkersReport,
+  CrashWorkersSummary,
+  CrashWorkersUncleanStop,
+  ProviderFailureKind,
+  UncleanStopSource,
+  WorkerFlightOutcome,
+} from './crash-workers.js';
 // === Typed-decision contracts (T12489 · epic T12486) ===
 export type {
   ChoiceDecisionAnswer,
@@ -3394,7 +3433,6 @@ export type {
   DecisionSiteTextClass,
 } from './decide-sites.js';
 export { DECISION_RUNGS, DECISION_SITE_MODES } from './decide-sites.js';
-
 export type {
   NexusAccountErrorCode,
   NexusAccountMe,
@@ -3434,6 +3472,7 @@ export type {
   CloudPaging,
   CloudProjectShowResult,
   CloudProjectsResult,
+  CloudRecoveryStatus,
   CloudRetiredReplica,
   CloudStatusGlobalStore,
   CloudStatusHolder,

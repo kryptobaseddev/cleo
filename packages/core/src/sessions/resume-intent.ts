@@ -30,6 +30,7 @@ import { getCleoPlatformPaths } from '@cleocode/paths';
 import { DEADLINE_EXCEEDED, runBoundedGit, withDeadline } from '../git/bounded-git.js';
 import type { MbxRunResult, MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { atomicWrite } from '../store/atomic.js';
+import { isSessionHold } from './handoff.js';
 
 /** One short-lived, private PR snapshot per project. Mailbox access must be checked live. */
 export function resumePrCache(projectRoot: string, scope: readonly (string | undefined)[]) {
@@ -153,12 +154,22 @@ export function noteIntent(notesJson: string | null): ResumeIntentEntry | null {
 }
 
 /**
+ * One line of a hold, from the line or sentence the shared detector flags.
+ *
+ * @param text - A note or blocker `isSessionHold` accepts.
+ */
+export function holdQuote(text: string): string {
+  const parts = text.split(/(?<=[.!?])\s+|\n+/);
+  return line(parts.slice(Math.max(parts.findIndex(isSessionHold), 0)).join(' '));
+}
+
+/**
  * Keep the original position for tasks.show, even with blank trailing entries.
  * @param notesJson - Stored task note history, oldest first.
- * @param locateCheckpoint - Include the last displaced checkpoint boundary for a lead read.
+ * @param handoffNote - 1-based position of the saved handoff, included when later notes follow it.
  * @returns The preview and its exclusive page boundary, or null without a usable note.
  */
-export function latestTaskNote(notesJson: string | null, locateCheckpoint = false) {
+export function latestTaskNote(notesJson: string | null, handoffNote = 0) {
   let notes: unknown = [];
   try {
     notes = JSON.parse(notesJson ?? '[]');
@@ -176,27 +187,8 @@ export function latestTaskNote(notesJson: string | null, locateCheckpoint = fals
     text: line(stamped ? (stamped[2] ?? '') : last),
     ref: null,
   };
-  // Only locate a written wrapper. Never extract actions or infer authority from
-  // older text. Use the same snapshot and positions as the current note.
-  const checkpoint = locateCheckpoint
-    ? notes.findLastIndex((raw) => {
-        if (typeof raw !== 'string' || !raw.includes('"leadHandoff"')) return false;
-        const json = raw.replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /, '');
-        try {
-          const value: unknown = JSON.parse(json);
-          return (
-            !!value &&
-            typeof value === 'object' &&
-            'leadHandoff' in value &&
-            !!value.leadHandoff &&
-            typeof value.leadHandoff === 'object' &&
-            !Array.isArray(value.leadHandoff)
-          );
-        } catch {
-          return false;
-        }
-      })
-    : -1;
+  // Use the same snapshot and positions as the current note.
+  const checkpoint = handoffNote - 1;
   return {
     entry,
     beforeNote: index + 1,
@@ -204,6 +196,7 @@ export function latestTaskNote(notesJson: string | null, locateCheckpoint = fals
     last,
     ...(checkpoint >= 0 &&
       checkpoint < index && {
+        checkpoint: String(notes[checkpoint]),
         checkpointBeforeNote: checkpoint + 1,
         // Bound extra allocation independently of the size of the entire note history.
         prior: index - checkpoint < 20 ? (notes.slice(checkpoint, index) as unknown[]) : undefined,
