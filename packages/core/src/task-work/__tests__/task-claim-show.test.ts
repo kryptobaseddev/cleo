@@ -77,6 +77,7 @@ describe('tasks.claim.show (T14863)', () => {
     expect(r.data).toMatchObject({
       taskId: 'T001',
       claimed: false,
+      callerState: 'unclaimed',
       live: false,
       expired: false,
       secondsRemaining: 0,
@@ -98,13 +99,31 @@ describe('tasks.claim.show (T14863)', () => {
       live: true,
       expired: false,
       heldByCaller: true,
+      callerState: 'held',
     });
     expect(mine.data?.claim?.sessionId).toBe(SES_A);
     expect(mine.data?.secondsRemaining).toBeGreaterThan(0);
     const theirs = await as(SES_B, () => taskClaimShow(env.tempDir, { taskId: 'T001' }));
-    expect(theirs.data).toMatchObject({ live: true, heldByCaller: false });
+    expect(theirs.data).toMatchObject({ live: true, heldByCaller: false, callerState: 'other' });
     const unbound = await as(null, () => taskClaimShow(env.tempDir, { taskId: 'T001' }));
-    expect(unbound.data).toMatchObject({ live: true, heldByCaller: null });
+    expect(unbound.data).toMatchObject({ live: true, heldByCaller: null, callerState: 'unknown' });
+  });
+
+  it('T15902 separates the worker from a shared session without changing the lease', async () => {
+    const own = await as(SES_A, () => taskClaim(env.tempDir, { taskId: 'T001' }));
+    process.env['CLEO_AGENT_ID'] = 'another-worker';
+    const read = await as(SES_A, () => taskClaimShow(env.tempDir, { taskId: 'T001' }));
+    expect(read.data).toMatchObject({
+      heldByCaller: true,
+      callerState: 'other',
+      claim: own.data?.claim,
+    });
+  });
+
+  it('T15902 leaves individual ownership unknown for a session-only lease', async () => {
+    await env.accessor.claimTask('T001', { sessionId: SES_A, agentId: null, mode: 'acquire' });
+    const read = await as(SES_A, () => taskClaimShow(env.tempDir, { taskId: 'T001' }));
+    expect(read.data).toMatchObject({ live: true, heldByCaller: true, callerState: 'unknown' });
   });
 
   it('marks a lapsed lease expired with zero seconds left (AC1)', async () => {
@@ -116,6 +135,7 @@ describe('tasks.claim.show (T14863)', () => {
       claimed: true,
       live: false,
       expired: true,
+      callerState: 'expired',
       secondsRemaining: 0,
     });
   });
