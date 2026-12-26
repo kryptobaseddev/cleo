@@ -1016,6 +1016,10 @@ describe('crash-safe sessions (T14996)', () => {
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
 
     vi.stubEnv('CLEO_SESSION_ID', fresh?.sessionId ?? '');
+    // Its work may outlive the harness, so adoption waits for the grace window (T15912).
+    await expect(adoptSessionClaims(env.tempDir, CRASHED)).rejects.toThrow('was active');
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+    await env.accessor.upsertSingleSession(session(CRASHED, Date.now() - 6 * MINUTE));
     const adopted = await adoptSessionClaims(env.tempDir, CRASHED);
     expect(adopted.adopted).toEqual(['T001', 'T002']);
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('ended');
@@ -1115,7 +1119,7 @@ describe('crash-safe sessions (T14996)', () => {
     // Sections excluded from the equality, each asserted on its own below:
     // - generatedAt and the end/close stamps: wall clock of two separate runs;
     // - recovery: only the crash path has something to recover (the close it did);
-    // - orphans: only a crash leaves claims to adopt (a clean end gave them up);
+    // - orphans and summary.crashedSessions: only a crash leaves claims to adopt (a clean end gave them up);
     // - continuity[].continuation, its PR label and projectHandoff: a clean end with no note
     //   records none; a crash derives one (AC2), so the crash board holds MORE.
     // - anchor source identity: each fixture's actual identity is checked above.
@@ -1139,6 +1143,7 @@ describe('crash-safe sessions (T14996)', () => {
           ),
           summary: {
             ...board.summary,
+            crashedSessions: undefined,
             projectAnchors: {
               ...board.summary.projectAnchors,
               projectRoot: '<fixture-root>',
@@ -1152,6 +1157,11 @@ describe('crash-safe sessions (T14996)', () => {
 
     expect(clean.recovery?.closed).toEqual([]);
     expect(clean.orphans).toEqual([]);
+    expect(clean.summary.crashedSessions).toBeUndefined();
+    expect(crashed.summary.crashedSessions).toMatchObject({
+      count: 1,
+      sessions: [{ sessionId: HOLDER, tasks: ['T001', 'T002'] }],
+    });
     expect(crashed.recovery?.closed.map((o) => [o.sessionId, o.reason, o.claims])).toEqual([
       [HOLDER, 'harness-gone', ['T001', 'T002']],
     ]);

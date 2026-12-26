@@ -735,6 +735,10 @@ export async function computeBriefing(
   try {
     const { computeResumeSummary } = await import('./resume-board.js');
     resume = await computeResumeSummary(projectRoot, params.prs);
+    if (resume.crashedSessions || resume.unknownHolders) {
+      const { previewHeldWork } = await import('./orphan-recovery.js');
+      Object.assign(resume, previewHeldWork(resume, 5));
+    }
   } catch (error) {
     knowledgeWarnings.push(
       `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,

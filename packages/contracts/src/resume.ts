@@ -587,6 +587,62 @@ export interface ResumeOrphanSession {
 }
 
 /**
+ * Sessions proven gone that still have unfinished tasks to adopt (T15912),
+ * whether or not CLEO closed them yet. A live session, or one nothing proves
+ * gone, is never listed. Reading this adopts, ends and claims nothing.
+ */
+export interface ResumeCrashedSessions {
+  /** All of them, however many `sessions` shows. Null when the check failed. */
+  count: number | null;
+  /** Newest first, cut to what the surface has room for. */
+  sessions: {
+    sessionId: string;
+    /** Unfinished tasks it left. */
+    tasks: string[];
+    /** Tasks beyond the ones shown. */
+    moreTasks?: number;
+    /** The command that claims them for the caller. It checks the session is gone first. */
+    adopt?: string;
+    /** Instead of `adopt` inside the grace window: how recently it was active, and until when to wait. */
+    wait?: string;
+    /** Instead of `adopt` when the caller already resolves to this session: continues it. */
+    resume?: string;
+  }[];
+  /** Set while another live session leads: that lead decides who runs these commands. */
+  leadDecides?: string;
+  /** The read-only command that prints every session and task. */
+  read: string;
+}
+
+/**
+ * Sessions holding unfinished tasks that nothing proves live or gone (T15912),
+ * such as a spawned worker that recorded no process. Not a claim that they crashed.
+ */
+export interface ResumeUnknownHolders {
+  /** All of them, however many `holders` shows. */
+  count: number;
+  /** Those with a lapsed lease first, then the most recently active. Cut to the room there is. */
+  holders: {
+    sessionId: string;
+    /** When the session was last active (ISO-8601), null when its row is missing. */
+    lastActivity: string | null;
+    tasks: {
+      id: string;
+      /** The audited take-over, present only once the store would allow it. */
+      takeOver?: string;
+      /** Otherwise when the lease lapses (ISO-8601). */
+      leaseUntil?: string;
+    }[];
+    /** Tasks beyond the ones shown. */
+    moreTasks?: number;
+  }[];
+  /** Set while another live session leads: that lead decides who runs these commands. */
+  leadDecides?: string;
+  /** The read-only command that prints every holder and task. */
+  read: string;
+}
+
+/**
  * A session CLEO left open although it looks orphaned (T14996): nothing
  * proves it gone (a binding such as a Claude Code or Codex session id records
  * no process), so it is never closed automatically, as `session end --stale`
@@ -947,9 +1003,14 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   cloud?: string;
   /**
    * First when another session holds the seat or the lead mailbox is unbound.
-   * The view is read-only. Reclaim guidance does not authorize transfer.
+   * The view is read-only: every command in it is a read, except those under
+   * `crashedSessions` and `unknownHolders`. Reclaim guidance does not authorize transfer.
    */
   notice?: string;
+  /** Crashed sessions whose unfinished tasks wait to be adopted, whoever leads (T15912). */
+  crashedSessions?: ResumeCrashedSessions;
+  /** Holders of unfinished tasks whose liveness is unknown (T15912). */
+  unknownHolders?: ResumeUnknownHolders;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
   /** Open decisions across sessions. A failed read has a null count. */
@@ -1071,8 +1132,11 @@ export interface ResumeLeadView extends DuplicateSessionReport {
    * A `notice` withholds every re-arm command. Nothing here runs a command.
    */
   harnessJobs?: { items: ResumeLeadJob[]; cli: string };
-  /** Worker dispatches this project recorded as current; null when unreadable. `read` checks them live. */
-  workers: {
+  /**
+   * Worker dispatches this project recorded as current; null when unreadable. `read` checks them live.
+   * Absent only when none are recorded and a full view needs the room.
+   */
+  workers?: {
     recorded: number | null;
     read: string;
     /** Local runners may also be registered jobs. Do not add the two counts. */
@@ -1405,6 +1469,10 @@ export interface ResumeSummary {
   leadCheckpoint?: ResumeLeadCheckpointAge;
   /** Registered process state and intentional restart holds, when present. */
   registeredJobs?: SessionRegisteredJobs;
+  /** Crashed sessions whose unfinished tasks wait to be adopted, when any (T15912). */
+  crashedSessions?: ResumeCrashedSessions;
+  /** Holders of unfinished tasks whose liveness is unknown (T15912). */
+  unknownHolders?: ResumeUnknownHolders;
   /** Portable roots/index/continuation and source diagnostics, independent of recent sessions. */
   projectAnchors: ResumeProjectAnchors;
   /** Every task by lease-derived status (archived included), uncapped. */
