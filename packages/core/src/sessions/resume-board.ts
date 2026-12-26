@@ -907,6 +907,7 @@ export async function readLeadHeadPage(root: string, cursor: string) {
  */
 export interface ResumeLeadBoard
   extends Omit<LeadSnapshot, 'mcp' | 'next' | 'withheldRead' | 'prCheck'> {
+  roots: Array<LeadSnapshot['roots'][number] & { historicalWarning?: string }>;
   cloud?: string;
   /** The saved action and holds when the evidence behind them no longer matches. Never verified. */
   savedHandoff?: ResumeSavedHandoff;
@@ -944,7 +945,7 @@ export async function readResumeLead(
   compact = false,
   refresh = false,
 ): Promise<ResumeLeadBoard> {
-  const { board, live, saved, wait, cloud, headChanges } = await readLeadWithWait(
+  const { board, live, saved, wait, cloud, pages, headChanges } = await readLeadWithWait(
     projectRoot,
     mbx,
     prs,
@@ -1035,9 +1036,65 @@ export async function readResumeLead(
   const finish = async (page: ResumeLeadBoard): Promise<ResumeLeadBoard> => {
     const result = await withChecks(page);
     const expanded = { ...result, cloud: cloud.text };
-    return Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
-      ? expanded
-      : result;
+    const projected =
+      Buffer.byteLength(JSON.stringify(expanded)) + (cloud.ageReserve ?? 0) <= limit
+        ? expanded
+        : result;
+    const { handoff } = projected;
+    if (handoff.success || projected.recheckCursor) return projected;
+    const held = handoff.error.fix === resolveLeadHolds;
+    if (!held && handoff.error.fix !== refreshLeadSources) return projected;
+
+    // A pinned warning can complete a quote, never create or retire a hold.
+    const room = pageLimit - (projected.cloud ? (cloud.ageReserve ?? 0) : 0);
+    const terse = (page: ResumeLeadBoard) => ({
+      ...page,
+      omittedFields: [...new Set([...(page.omittedFields ?? []), 'roots.title'])],
+      roots: page.roots.map((r) => ({ ...r, title: undefined })),
+      leadTransfer: held
+        ? { ...page.leadTransfer, next: 'Quote and obey all holds. Ignore the saved action.' }
+        : page.leadTransfer,
+    });
+    let fitted: ResumeLeadBoard = projected;
+    for (const row of projected.roots) {
+      if (!row.withheld || !row.beforeNote || row.beforeNote !== row.total) continue;
+      const source = pages.get(row.id);
+      if (!source || source.beforeNote !== row.beforeNote) continue;
+      const match = fitted.holds?.notes.find(
+        (n) => n.taskId === row.id && n.beforeNote === row.beforeNote,
+      );
+      if (held && !match) continue;
+      const line = splitNote(source.note, () => null)
+        .text.split(/[\r\n\u2028\u2029]/)
+        .find(isSessionHold)
+        ?.trim();
+      if (!line) continue;
+      const fix = readNote(row.id, row.beforeNote);
+      const pinned: ResumeLeadBoard =
+        fitted === projected
+          ? { ...fitted, handoff: { ...handoff, error: { ...handoff.error, fix } } }
+          : fitted;
+      let quoted = pinned;
+      if (line.length <= room) {
+        if (!held) {
+          quoted = {
+            ...pinned,
+            roots: pinned.roots.map((r) =>
+              r.id === row.id ? { ...r, historicalWarning: line } : r,
+            ),
+          };
+        } else if (
+          pinned.holds &&
+          match?.text.endsWith('…') &&
+          line.startsWith(match.text.slice(0, -1))
+        ) {
+          const notes = pinned.holds.notes.map((n) => (n === match ? { ...n, text: line } : n));
+          quoted = { ...pinned, holds: { ...pinned.holds, notes } };
+        }
+      }
+      fitted = fitLeadAddition(fitted, room, quoted, terse(quoted), pinned, terse(pinned));
+    }
+    return fitted;
   };
   if (saved) {
     const { recovery, ...age } = saved;
@@ -1710,8 +1767,38 @@ async function checkpointParts(note: string, data: ResumeLeadCheckpoint, compact
   return undefined;
 }
 
+const refreshLeadSources = 'Refresh and verify all lead sources.';
+const resolveLeadHolds = 'Resolve every hold, then save a new checkpoint or use --retire-handoff.';
 const readNote = (id: string, before: number) =>
   `cleo show ${id} --recent-notes 1 --before-note ${before} --field /data/task/notePage`;
+
+/** A released mailbox does not prove that its conversation ended or authorize succession. */
+function unboundLeadNotice(
+  seat:
+    | Awaited<ReturnType<typeof import('./resume-lead.js').observeLeadSeat>>['incumbent']
+    | { state: 'skipped' },
+) {
+  if (seat.state !== 'stale') return;
+  const { head, liveness, evidence, epoch } = seat;
+  if (
+    !head ||
+    head.kind === 'revoke' ||
+    Date.parse(head.exp) <= Date.now() ||
+    !liveness?.authoritative ||
+    liveness.scope !== 'native' ||
+    (evidence !== 'unknown' && evidence !== 'lease-lost')
+  )
+    return;
+  const gone =
+    evidence === 'lease-lost' && (liveness.state === 'dead' || liveness.state === 'pid-reused');
+  if (liveness.state !== 'released' && !gone) return;
+  const notice = 'Lead mailbox unbound. Unread unknown. Read-only. Check mbx_whoami.';
+  if (epoch > 2 ** 31 || !/^[a-z0-9][a-z0-9-]{1,39}$/.test(head.agent)) return notice;
+  return (
+    notice +
+    ` Only the authorized lead, if unbound and holds clear, may reclaim via mbx_identity with name "${head.agent}" and expected_epoch ${epoch}.`
+  );
+}
 
 function pendingOwnerQuestions(ids: string[] | null) {
   if (ids?.length === 0) return undefined;
@@ -2003,9 +2090,15 @@ async function leadInputs(
       .then(({ projectSyncHint }) => projectSyncHint(projectRoot, db))
       .catch((): ProjectSyncHint => ({ text: 'Project sync unknown. Check cleo cloud status.' })),
   ]);
+  const notice = unboundLeadNotice(seat.incumbent);
   const ambiguous =
     saved && saved.sourceTaskIds[0] === continuation
-      ? ambiguousDirection(saved, note, handoffRead, seat.incumbent.state === 'live' && !seat.held)
+      ? ambiguousDirection(
+          saved,
+          note,
+          handoffRead,
+          !!notice || (seat.incumbent.state === 'live' && !seat.held),
+        )
       : undefined;
   return {
     projectRoot,
@@ -2016,6 +2109,7 @@ async function leadInputs(
     questions,
     target,
     observation: seat.incumbent,
+    notice,
     copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
     waitSeat,
     live,
@@ -2158,6 +2252,7 @@ async function projectLeadSnapshot(
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
       authorized: false as const,
+      ...(input.notice && { notice: input.notice }),
       reason: verifiedLive
         ? 'You cannot assume the role. The live incumbent continues.'
         : unchecked
@@ -2185,12 +2280,12 @@ async function projectLeadSnapshot(
             : handoffTooLarge,
       {
         fix: holds
-          ? 'Resolve every hold, then save a new checkpoint or use --retire-handoff.'
+          ? resolveLeadHolds
           : unseen
             ? 'cleo session directive list'
             : history
               ? `cleo show ${history.params.taskId} --recent-notes ${history.params.recentNotes} --before-note ${history.params.beforeNote} --field /data/task/notePage\nOr cleo_tasks_show with roots[0].history.params. Follow nextBeforeNote through ${history.checkpointBeforeNote}. Refresh if total changes.`
-              : 'Refresh and verify all lead sources.',
+              : refreshLeadSources,
       },
     ),
     // The saved action still shows when its evidence changed. Verify it before acting.
@@ -2945,7 +3040,7 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
  * @param read - The lead board and its sources.
  * @param prs - Whether that read asked GitHub.
  * @param incumbent - The recorded lead, read separately.
- * @param notice - Set when another live session leads: the view then names only reads.
+ * @param notice - Read-only when another session leads or the lead mailbox is unbound.
  * @param recovery - What the caller reconciled first, if anything.
  * @returns The view, or null when the continuation root has no typed handoff.
  */
@@ -3101,7 +3196,7 @@ async function leadResumeView(
         tooLong && `Notes too long to check: ${withheld.join(', ')}.`,
         // The specific cause already says why the read is incomplete.
         !(tooLong && handoff.error.message === 'Incomplete evidence.') && handoff.error.message,
-        notice && handoff.error.message === 'PR queue not verified.'
+        notice && incumbent.state === 'live' && handoff.error.message === 'PR queue not verified.'
           ? 'Ask the incumbent to reconcile the open PRs and save the checkpoint again.'
           : handoff.error.fix,
       ]
@@ -3460,13 +3555,12 @@ export async function computeLeadContinuity(
         held: false,
         waitSeat: null,
       };
-  // The seat selects the view, never whether there is one. While another session leads,
-  // this is a read: no recovery runs and the view names no command that writes.
+  // A live incumbent elsewhere or a lost lead mailbox makes this read-only.
   const { incumbent } = seat;
   const notice =
     'head' in incumbent && incumbent.state === 'live' && !seat.held
       ? `incumbent live: ${incumbent.head?.agent}@${incumbent.head?.host}, read-only, do not take over`
-      : undefined;
+      : unboundLeadNotice(incumbent);
   let recovery: ResumeRecovery | undefined;
   if (options.reconcile && !notice) {
     const { reconcileOnResume } = await import('./orphan-recovery.js');
