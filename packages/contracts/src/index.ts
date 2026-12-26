@@ -904,15 +904,25 @@ export type {
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
 // === Durable external goal waits (T15869) ===
 export type {
+  GoalCheckWait,
   GoalCiWait,
+  GoalDecisionWait,
   GoalExternalWait,
   GoalExternalWaitKind,
   GoalIssueWait,
+  GoalMbxWait,
   GoalPrWait,
+  GoalReleaseWait,
+  GoalReviewWait,
   GoalTaskWait,
   GoalTimerWait,
   GoalWaitBase,
+  GoalWaitCadence,
   GoalWaitContractVersion,
+  GoalWaitHolder,
+  GoalWaitOutcome,
+  GoalWaitResumeRefusal,
+  GoalWaitResumeRequest,
 } from './goal-wait.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
 export type {
