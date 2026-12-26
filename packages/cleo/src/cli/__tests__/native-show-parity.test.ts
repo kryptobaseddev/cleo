@@ -345,7 +345,7 @@ describe.runIf(posix && nativeBin !== null && nodeCli !== null)(
           '--description',
           'Parent epic for T15412 parity fixture',
           '--acceptance',
-          'Epic criterion one',
+          'Epic criterion one|Epic criterion two|Epic criterion three|Epic criterion four|Epic criterion five',
           '--field',
           '/data/created/0',
         ],
