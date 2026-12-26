@@ -325,9 +325,34 @@ describe('T15342: verify ownership before offering a restart', () => {
       'ses_gone',
     );
   });
-  it('uses the same safe advice on read-only and reconciling reads when the session is active but the lease expired', async () => {
+  it('reports a lapsed lease and exact renewal on read-only and reconciling reads while the session is active', async () => {
     const db = getNativeTasksDb(root)!;
     db.prepare("UPDATE tasks_tasks SET claimed_by_session='ses_live' WHERE id='T9002'").run();
+    const headSha = 'c'.repeat(40);
+    await linkTaskPr(
+      root,
+      { taskId: 'T9002', prNumber: 902 },
+      { readPr: async () => ({ headSha, state: 'OPEN', ciState: 'success' }) },
+      { CLEO_AGENT_ID: 'fixture' },
+    );
+    const accessor = await getTaskAccessor(root);
+    await accessor.appendLog({
+      action: 'review.verdict',
+      taskId: 'T9002',
+      actor: 'fixture-reviewer',
+      timestamp: AT,
+      details: {
+        id: 'fixture-lapsed-claim-verdict',
+        taskId: 'T9002',
+        ac: 'AC1',
+        prNumber: 902,
+        headSha,
+        verdict: 'met',
+        reason: 'Fixture approval',
+        reviewer: { sessionId: 'ses_fixture_review', agentId: 'fixture-reviewer' },
+        createdAt: AT,
+      },
+    });
     for (const reconcile of [false, true]) {
       const board = await computeResumeBoard(root, {
         ...options,
@@ -336,13 +361,18 @@ describe('T15342: verify ownership before offering a restart', () => {
       });
       expect(board.summary.claimChecks?.commands).toContain('cleo claim show T9002');
       expect(board.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
-        pauseReason: 'holder-unverified',
+        stateClass: 'paused',
+        pauseReason: 'lease-expired',
         spawn: null,
+        checkClaim: 'cleo claim show T9002',
+        renewClaim: 'cleo claim T9002 --renew',
+        linkedPrs: [{ prNumber: 902, state: 'OPEN', verdicts: [{ verdict: 'met', stale: false }] }],
       });
       expect(board.spawnCommands).not.toContain('cleo orchestrate spawn T9002');
       expect(board.respawn[0]).toMatchObject({
-        reason: 'holder-unverified',
+        reason: 'lease-expired',
         checkClaim: 'cleo claim show T9002',
+        renewClaim: 'cleo claim T9002 --renew',
         spawn: null,
       });
     }
@@ -351,6 +381,26 @@ describe('T15342: verify ownership before offering a restart', () => {
     const briefing = await computeBriefing(root, {});
     expect(briefing.unownedClaims?.reassign).toContain('--dry-run');
     expect(briefing.unownedClaims?.items.find((item) => item.taskId === 'T9002')?.spawn).toBeNull();
+
+    const before = await accessor.loadSingleTask('T9002');
+    const renewed = await accessor.claimTask('T9002', {
+      sessionId: 'ses_live',
+      agentId: 'agent-gone',
+      mode: 'renew',
+    });
+    expect(renewed).toMatchObject({
+      sessionId: 'ses_live',
+      agentId: 'agent-gone',
+      claimedAt: before?.claim?.claimedAt,
+    });
+    expect(Date.parse(renewed?.leaseExpiresAt ?? '')).toBeGreaterThan(Date.now());
+    const resumed = await computeResumeBoard(root, options);
+    expect(resumed.tasks.items.find((t) => t.id === 'T9002')).toMatchObject({
+      stateClass: 'active',
+      claim: { sessionId: 'ses_live', agentId: 'agent-gone', live: true },
+      spawn: null,
+    });
+    expect(resumed.tasks.items.find((t) => t.id === 'T9002')).not.toHaveProperty('renewClaim');
   });
   it.each([
     PAST,
