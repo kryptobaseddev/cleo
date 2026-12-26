@@ -154,7 +154,7 @@ export const tasksGoalWait = sqliteTable(
       table.status,
       table.nextCheckAt,
     ),
-    uniqueIndex('idx_tasks_goal_wait_uid').on(table.uid),
+    uniqueIndex('uq_tasks_goal_wait_uid').on(table.uid),
     uniqueIndex('idx_tasks_goal_wait_holder_live')
       .on(table.goalSlug, table.runId)
       .where(sql`status IN ('waiting', 'outcome')`),
@@ -184,7 +184,7 @@ export const tasksGoalWaitOutcome = sqliteTable(
   },
   (table) => [
     uniqueIndex('idx_tasks_goal_wait_outcome_once').on(table.waitId, table.generation),
-    uniqueIndex('idx_tasks_goal_wait_outcome_uid').on(table.uid),
+    uniqueIndex('uq_tasks_goal_wait_outcome_uid').on(table.uid),
   ],
 );
 
