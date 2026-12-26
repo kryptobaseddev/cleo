@@ -1144,6 +1144,36 @@ describe('fitLeadView', () => {
     ...over,
   });
 
+  it('T15878 previews the actual stop instruction and keeps a short standing rule', () => {
+    const stop = 'STOP: do not merge #900 until the owner answers.';
+    const rule = { directiveId: 'D1', text: 'Review each change with its owner.' };
+    const blockers = Array.from(
+      { length: 14 },
+      (_, i) => `Condition ${i}. ${'Check. '.repeat(30)}`,
+    );
+    const view = fitLeadView(
+      source({
+        blockers,
+        holds: [
+          { ...rule, rule: true },
+          ...Array.from({ length: 4 }, (_, i) => ({
+            taskId: 'T4010',
+            noteNumber: i + 1,
+            at: '2026-11-30T00:00:00.000Z',
+            text: `Workers must not stop at the first red.\n${stop}\n`.padEnd(1540, 'x'),
+          })),
+        ],
+      }),
+    );
+    expect(view.blockers).toEqual(blockers);
+    expect(view.holds).toEqual([{ text: rule.text }]);
+    expect(
+      view.omitted?.filter((row) => row.section === 'holds').map((row) => row.warning),
+    ).toEqual(Array(4).fill(stop));
+    expect(view.status).toBe('partial');
+    expect(bytes(view)).toBeLessThanOrEqual(8192);
+  });
+
   it('cuts directives, tasks and heads before the action or a blocker, and says what it cut', () => {
     const view = fitLeadView(source());
     expect(bytes(view)).toBeLessThanOrEqual(4096);

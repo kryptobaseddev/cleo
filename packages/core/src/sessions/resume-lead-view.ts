@@ -11,6 +11,7 @@ import type {
   ResumeLeadOmission,
   ResumeLeadView,
 } from '@cleocode/contracts/resume.js';
+import { isSessionHold } from './handoff.js';
 
 /** Ceiling for the lead view, in UTF-8 bytes of JSON. */
 export const RESUME_LEAD_BYTES = 4096;
@@ -229,6 +230,7 @@ interface Kept {
   compactReads?: boolean;
   /** Shorten only paged reads, preserving the selected holds and cursor. */
   compactOmissions?: boolean;
+  pageHistory?: boolean;
 }
 
 function build(
@@ -236,11 +238,24 @@ function build(
   kept: Kept,
   includeQueue = false,
 ): Omit<ResumeLeadView, 'budget'> {
-  const { step, holds, blockers } = kept;
+  const { step, blockers } = kept;
+  let holds = kept.holds;
   const [noteBytes, taskBytes, rows] = step;
   const { heads = [], ...prs } = source.prs;
   const { recovery } = source;
   const omitted = [...source.omitted, ...heldBack(source.holds.filter((h) => !holds.includes(h)))];
+  if (kept.pageHistory && source.checkpoint.savedAt) {
+    const saved = Date.parse(source.checkpoint.savedAt);
+    holds = holds.filter(({ taskId, noteNumber, at, text }) => {
+      if (!taskId || !noteNumber || !at || !(Date.parse(at) < saved)) return true;
+      const line = text.split(/[\r\n\u2028\u2029]/).find(isSessionHold);
+      omitted.push({
+        ...noteOmission('holds', taskId, [noteNumber]),
+        warning: firstLine(line ?? text, 120),
+      });
+      return false;
+    });
+  }
   const omit = (section: ResumeLeadOmission['section'], count: number, read: string) => {
     if (count > 0) omitted.push({ section, count, read });
   };
@@ -354,7 +369,8 @@ function build(
 /**
  * Shape and fit the view. The action, then every hold, then every blocker stay
  * whole while they fit {@link RESUME_LEAD_MAX_BYTES}; many directives first lose their
- * provenance, never their text. On crowded pages, try all blockers together. Root previews
+ * provenance, never their text. Before paging a saved blocker, try one warning and an
+ * exact read per older task hold. Newer and undated holds keep their priority. Root previews
  * and optional field selectors give way to PR heads before any selected hold loses its source.
  * Task notes and list rows give way first. Registered jobs come last, in the room
  * the rest left under {@link RESUME_LEAD_MAX_BYTES}. They never cut a hold, blocker, directive or
@@ -518,11 +534,18 @@ export function fitLeadView(source: LeadViewSource): ResumeLeadView {
     options.find((page) => fits(page, limit));
   if (complete) kept = complete;
   else {
-    for (const blocker of source.blockers) {
-      if (size(blocker) > limit) continue;
-      const blockers = [...kept.blockers, blocker];
-      const page = options.find((option) => fits({ ...option, blockers }, limit));
-      if (page) kept = { ...page, blockers };
+    // A preview is never a cleared hold. Its pinned read keeps the action partial.
+    const paged = { ...priority, compactOmissions: true, pageHistory: true };
+    const history = { ...paged, holds: source.holds.filter((hold) => !hold.rule) };
+    if (fits(history, limit)) kept = history;
+    else if (fits(paged, limit)) kept = paged;
+    else {
+      for (const blocker of source.blockers) {
+        if (size(blocker) > limit) continue;
+        const blockers = [...kept.blockers, blocker];
+        const page = options.find((option) => fits({ ...option, blockers }, limit));
+        if (page) kept = { ...page, blockers };
+      }
     }
   }
   addHolds(true);
