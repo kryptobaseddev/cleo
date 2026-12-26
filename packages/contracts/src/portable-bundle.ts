@@ -458,6 +458,8 @@ export interface PortableImportSectionResult {
 
 /** Result of importing a portable bundle. */
 export interface PortableImportResult {
+  /** At least one registry write failed. Check sections[].registry independently of data integrity. */
+  registrationFailed?: true;
   /** Bundle imported. */
   bundlePath: string;
   /** Scope recorded in the bundle. */
