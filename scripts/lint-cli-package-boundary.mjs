@@ -146,28 +146,223 @@ const ALLOW_FILE = '// cli-boundary-file-ok:';
 // ============================================================================
 
 /**
- * Count lines in a function body starting at `startLine` (0-indexed).
- * Uses brace depth tracking. Returns the 0-indexed end line.
+ * Advance past a quoted string literal starting at `index` within `lines[lineIdx]`.
+ * Supports single, double, and multi-line template literals (including escaped characters).
+ *
+ * @param {string[]} lines
+ * @param {number} lineIdx
+ * @param {number} index
+ * @returns {{ lineIdx: number; index: number }} position of the closing quote
+ */
+function skipString(lines, lineIdx, index) {
+  const quote = lines[lineIdx][index];
+  let i = lineIdx;
+  let j = index + 1;
+  while (i < lines.length) {
+    const line = lines[i];
+    while (j < line.length) {
+      const ch = line[j];
+      if (ch === '\\') {
+        j += 2;
+        continue;
+      }
+      if (ch === quote) return { lineIdx: i, index: j };
+      j++;
+    }
+    if (quote !== '`') return { lineIdx: i, index: line.length };
+    i++;
+    j = 0;
+  }
+  return { lineIdx: lines.length - 1, index: lines[lines.length - 1]?.length ?? 0 };
+}
+
+/**
+ * Count lines in a function declaration starting at `startLine` (0-indexed).
+ *
+ * Skips comments, string literals, generic type parameters (`<...>`), parameter
+ * lists (`(...)` including inline object types like `{ _?: unknown; task?: string }`),
+ * and return type annotations (including inline object return types like
+ * `: { ok: boolean } {`) before tracking the function body's `{ ... }` to its
+ * matching closing brace.
  *
  * @param {string[]} lines
  * @param {number} startLine
- * @returns {number} 0-indexed end line index, or startLine if parsing fails.
+ * @returns {number} 0-indexed end line index, or startLine if no body is found.
  */
 function findFunctionEnd(lines, startLine) {
-  let depth = 0;
-  let foundOpen = false;
+  // Phase: 'beforeParams' -> 'inParams' -> 'afterParams' -> 'inBody'
+  let phase = 'beforeParams';
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let typeBraceDepth = 0;
+  let bodyDepth = 0;
+  let inBlockComment = false;
+  /** Last significant non-whitespace token in 'afterParams' phase. */
+  let prevToken = '';
+  let curIdent = '';
+
+  const flushIdent = () => {
+    if (curIdent !== '') {
+      prevToken = curIdent;
+      curIdent = '';
+    }
+  };
+
+  // Tokens after which `{` in a return type opens a type literal, not the function body.
+  const TYPE_BRACE_PREDECESSORS = new Set([
+    ':',
+    '|',
+    '&',
+    '=>',
+    '?',
+    'is',
+    'asserts',
+    'readonly',
+    'extends',
+    'infer',
+    '<',
+    '(',
+    '[',
+    ',',
+  ]);
 
   for (let i = startLine; i < lines.length; i++) {
-    const line = lines[i];
-    for (const ch of line) {
+    let line = lines[i];
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      const next = line[j + 1] ?? '';
+
+      if (inBlockComment) {
+        if (ch === '*' && next === '/') {
+          inBlockComment = false;
+          j++;
+        }
+        continue;
+      }
+
+      if (ch === '/' && next === '/') {
+        flushIdent();
+        break;
+      }
+      if (ch === '/' && next === '*') {
+        flushIdent();
+        inBlockComment = true;
+        j++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        flushIdent();
+        const end = skipString(lines, i, j);
+        i = end.lineIdx;
+        line = lines[i] ?? '';
+        j = end.index;
+        prevToken = 'literal';
+        continue;
+      }
+
+      if (phase === 'beforeParams') {
+        if (ch === '<') {
+          angleDepth++;
+        } else if (ch === '>') {
+          if (angleDepth > 0) angleDepth--;
+        } else if (ch === '(' && angleDepth === 0) {
+          parenDepth = 1;
+          phase = 'inParams';
+        } else if (ch === '{' && angleDepth === 0) {
+          bodyDepth = 1;
+          phase = 'inBody';
+        }
+        continue;
+      }
+
+      if (phase === 'inParams') {
+        if (ch === '(') {
+          parenDepth++;
+        } else if (ch === ')') {
+          parenDepth--;
+          if (parenDepth === 0) {
+            phase = 'afterParams';
+            prevToken = ')';
+            curIdent = '';
+          }
+        }
+        continue;
+      }
+
+      if (phase === 'afterParams') {
+        if (/[A-Za-z0-9_$]/.test(ch)) {
+          curIdent += ch;
+          continue;
+        }
+        flushIdent();
+        if (/\s/.test(ch)) continue;
+
+        if (ch === '=' && next === '>') {
+          prevToken = '=>';
+          j++;
+          continue;
+        }
+        if (
+          ch === ';' &&
+          typeBraceDepth === 0 &&
+          parenDepth === 0 &&
+          angleDepth === 0 &&
+          bracketDepth === 0
+        ) {
+          // Overload signature with no body.
+          return startLine;
+        }
+        if (ch === '(') {
+          parenDepth++;
+          prevToken = '(';
+        } else if (ch === ')') {
+          if (parenDepth > 0) parenDepth--;
+          prevToken = ')';
+        } else if (ch === '[') {
+          bracketDepth++;
+          prevToken = '[';
+        } else if (ch === ']') {
+          if (bracketDepth > 0) bracketDepth--;
+          prevToken = ']';
+        } else if (ch === '<') {
+          angleDepth++;
+          prevToken = '<';
+        } else if (ch === '>') {
+          if (angleDepth > 0) angleDepth--;
+          prevToken = '>';
+        } else if (ch === '{') {
+          if (
+            typeBraceDepth > 0 ||
+            parenDepth > 0 ||
+            angleDepth > 0 ||
+            bracketDepth > 0 ||
+            TYPE_BRACE_PREDECESSORS.has(prevToken)
+          ) {
+            typeBraceDepth++;
+            prevToken = '{';
+          } else {
+            bodyDepth = 1;
+            phase = 'inBody';
+          }
+        } else if (ch === '}') {
+          if (typeBraceDepth > 0) typeBraceDepth--;
+          prevToken = '}';
+        } else {
+          prevToken = ch;
+        }
+        continue;
+      }
+
+      // phase === 'inBody'
       if (ch === '{') {
-        depth++;
-        foundOpen = true;
+        bodyDepth++;
       } else if (ch === '}') {
-        depth--;
-        if (foundOpen && depth === 0) return i;
+        bodyDepth--;
+        if (bodyDepth === 0) return i;
       }
     }
+    flushIdent();
   }
   return startLine;
 }

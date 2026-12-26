@@ -249,6 +249,67 @@ describe('lint-cli-package-boundary — violations (default mode)', () => {
     const result = runLint();
     expect(result.status).toBe(0);
   });
+
+  it('T15473: measures a function with an inline object parameter type to its real closing brace', () => {
+    const body = Array.from({ length: 35 }, (_, i) => `  const v${i} = args.task ?? '${i}';`).join(
+      '\n',
+    );
+    writeCommandFile(
+      'inline-param-type.ts',
+      `function inspectScope(\n` +
+        `  command: string,\n` +
+        `  rawArgs: string[],\n` +
+        `  args: { _?: unknown; task?: string },\n` +
+        `) {\n` +
+        `${body}\n` +
+        `  return v0;\n` +
+        `}\n`,
+    );
+    const result = runLint(['--json']);
+    expect(result.status).toBe(1);
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.total).toBe(1);
+    expect(parsed.violations[0]).toMatchObject({
+      funcName: 'inspectScope',
+      rule: 'RULE-1',
+      loc: 42,
+    });
+  });
+
+  it('T15473: measures a function with an inline object return type to its real closing brace', () => {
+    const body = Array.from({ length: 32 }, (_, i) => `  const v${i} = ${i};`).join('\n');
+    writeCommandFile(
+      'inline-return-type.ts',
+      `function buildResult(\n` +
+        `  args: { id: string },\n` +
+        `): { ok: boolean; id: string } {\n` +
+        `${body}\n` +
+        `  return { ok: v0 === 0, id: args.id };\n` +
+        `}\n`,
+    );
+    const result = runLint(['--json']);
+    expect(result.status).toBe(1);
+    const parsed = JSON.parse(result.stdout);
+    expect(parsed.total).toBe(1);
+    expect(parsed.violations[0]).toMatchObject({
+      funcName: 'buildResult',
+      rule: 'RULE-1',
+      loc: 37,
+    });
+  });
+
+  it('T15473: does not flag a short function (<= 30 LOC) with an inline object parameter type', () => {
+    writeCommandFile(
+      'inline-param-short.ts',
+      `function shortScope(\n` +
+        `  args: { _?: unknown; task?: string },\n` +
+        `): string | undefined {\n` +
+        `  return args.task;\n` +
+        `}\n`,
+    );
+    const result = runLint();
+    expect(result.status).toBe(0);
+  });
 });
 
 // ============================================================================

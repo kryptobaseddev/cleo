@@ -16,6 +16,78 @@ import { parseAcceptanceCriteria } from '@cleocode/core/tasks/acceptance-input';
 const BARE_FLAG = /^--[A-Za-z][A-Za-z0-9-]*(=|$)/;
 
 /**
+ * Count occurrences of `--<name>` or `--<name>=...` in `rawArgs` before `--`,
+ * skipping the value token following any space-separated flag in `valueFlags`
+ * so a flag value such as `--reason "--task=x"` is never miscounted (T15473).
+ *
+ * @param rawArgs - Command raw argv (without the command name).
+ * @param name - Flag name without leading dashes.
+ * @param valueFlags - Other flags (with leading dashes) that consume the next token as a value.
+ * @returns Number of real occurrences of `--<name>`.
+ */
+export function countFlagOccurrences(
+  rawArgs: readonly string[],
+  name: string,
+  valueFlags: readonly string[] = [],
+): number {
+  const exact = `--${name}`;
+  const prefix = `${exact}=`;
+  const skipNext = new Set(valueFlags);
+  let count = 0;
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i] ?? '';
+    if (arg === '--') break;
+    if (arg === exact || arg.startsWith(prefix)) {
+      count += 1;
+      if (arg === exact) i += 1;
+      continue;
+    }
+    if (skipNext.has(arg)) i += 1;
+  }
+  return count;
+}
+
+/**
+ * Parse and validate an optional single `--task T1,T2` selector against raw argv,
+ * rejecting stray positionals, swallowed global value flags, repeated `--task` flags,
+ * empty or dash-prefixed IDs, and duplicates without miscounting values of other
+ * value-taking flags such as `--reason "--task=x"` (T15473).
+ *
+ * @param rawArgs - Command raw argv.
+ * @param args - Parsed citty args containing `_` and optional `task`.
+ * @param opts - Expected positional count, value-taking flags, and global value flags.
+ * @returns `{ ok: true, ids }` (`undefined` when omitted) or `{ ok: false }`.
+ */
+export function parseSingleTaskScope(
+  rawArgs: readonly string[],
+  args: { _?: unknown; task?: string },
+  opts: {
+    declaredPositionals: number;
+    valueFlags: readonly string[];
+    globalValueFlags: readonly string[];
+  },
+): { ok: true; ids: string[] | undefined } | { ok: false } {
+  const count = countFlagOccurrences(rawArgs, 'task', opts.valueFlags);
+  const ids =
+    typeof args.task === 'string' ? args.task.split(',').map((id) => id.trim()) : undefined;
+  const globalSwallowed = rawArgs.some((arg) =>
+    opts.globalValueFlags.some((f) => arg === `${f}=--task` || arg.startsWith(`${f}=--task=`)),
+  );
+  const badIds =
+    ids && (ids.some((id) => !id || id.startsWith('-')) || new Set(ids).size !== ids.length);
+  if (
+    strayArguments(args, opts.declaredPositionals).length ||
+    globalSwallowed ||
+    count !== (ids ? 1 : 0) ||
+    (args.task !== undefined && !ids) ||
+    badIds
+  ) {
+    return { ok: false };
+  }
+  return { ok: true, ids };
+}
+
+/**
  * Every value given to a string flag, in order: the `--name value` and
  * `--name=value` forms, stopping at `--`.
  *

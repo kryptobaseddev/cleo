@@ -125,6 +125,55 @@ describe.each(['refresh', 'links', 'approve'])('review %s scope (T15471)', (verb
       ['/proj', ['T2']],
     ]);
   });
+
+  if (verb === 'approve') {
+    it('T15473: does not count a --reason value like "--task=x" or "--task" as a --task flag', async () => {
+      const { reviewCommand } = await import('../review.js');
+      await runCommand(reviewCommand, {
+        rawArgs: normalizeGlobalValueFlags(['approve', '3425', '--reason', '--task=x']),
+      });
+      await runCommand(reviewCommand, {
+        rawArgs: normalizeGlobalValueFlags(['approve', '3425', '--reason', '--task']),
+      });
+      await runCommand(reviewCommand, {
+        rawArgs: normalizeGlobalValueFlags([
+          'approve',
+          '3425',
+          '--reason',
+          '--task=x',
+          '--task',
+          'T1',
+        ]),
+      });
+      expect(cliError).not.toHaveBeenCalled();
+      expect(approvePr.mock.calls).toEqual([
+        ['/proj', { prNumber: 3425, reason: '--task=x' }],
+        ['/proj', { prNumber: 3425, reason: '--task' }],
+        ['/proj', { prNumber: 3425, reason: '--task=x', taskIds: ['T1'] }],
+      ]);
+
+      // A repeated real --task flag alongside a --task=x reason value is still refused.
+      approvePr.mockClear();
+      await runCommand(reviewCommand, {
+        rawArgs: normalizeGlobalValueFlags([
+          'approve',
+          '3425',
+          '--reason',
+          '--task=x',
+          '--task',
+          'T1',
+          '--task',
+          'T2',
+        ]),
+      });
+      expect(process.exitCode).toBe(6);
+      expect(cliError).toHaveBeenCalledWith(expect.stringContaining('--task'), 6, {
+        name: 'E_VALIDATION',
+        fix: expect.stringContaining('cleo review approve'),
+      });
+      expect(approvePr).not.toHaveBeenCalled();
+    });
+  }
 });
 
 type RunFn = (ctx: { args: Record<string, unknown> }) => Promise<void>;

@@ -58,7 +58,7 @@ import {
   startMergeSweep,
 } from '../merge-sweep-spawn.js';
 import { cliError, cliOutput } from '../renderers/index.js';
-import { strayArguments } from '../repeated-flags.js';
+import { parseSingleTaskScope } from '../repeated-flags.js';
 
 /** A positive PR number, or null. */
 function prOf(raw: unknown): number | null {
@@ -422,45 +422,27 @@ function reviewScope(
   args: { _?: unknown; task?: string },
 ) {
   const approving = command === 'review approve';
-  const fix = approving ? 'cleo review approve --help' : 'cleo ' + command + ' --task T123,T456';
-  const hint =
-    'Use --task T123,T456 to select tasks or omit it for ' +
-    (approving ? 'the PR criteria.' : 'all linked PRs.');
+  const fix = approving ? 'cleo review approve --help' : `cleo ${command} --task T123,T456`;
+  const hint = `Use --task T123,T456 to select tasks or omit it for ${approving ? 'the PR criteria.' : 'all linked PRs.'}`;
   try {
     // The PR is positional. Never accept a second PR via a named flag.
-    assertKnownFlags(
-      rawArgs,
-      approving ? { task: approveArgs.task, reason: approveArgs.reason } : scopeArgs,
-      command,
-    );
+    const schema = approving ? { task: approveArgs.task, reason: approveArgs.reason } : scopeArgs;
+    assertKnownFlags(rawArgs, schema, command);
   } catch (error) {
     if (!(error instanceof UnknownFlagError)) throw error;
-    invalid(error.message + ' ' + hint, fix);
+    invalid(`${error.message} ${hint}`, fix);
     return null;
   }
-  const flags = rawArgs.filter((arg) => arg === '--task' || arg.startsWith('--task='));
-  const ids =
-    typeof args.task === 'string' ? args.task.split(',').map((id) => id.trim()) : undefined;
-  if (
-    strayArguments(args, approving ? 1 : 0).length ||
-    rawArgs.some((arg) =>
-      CLI_GLOBAL_VALUE_FLAGS.some(
-        (flag) => arg === flag + '=--task' || arg.startsWith(flag + '=--task='),
-      ),
-    ) ||
-    flags.length !== (ids ? 1 : 0) ||
-    (args.task !== undefined && !ids) ||
-    (ids && (ids.some((id) => !id || id.startsWith('-')) || new Set(ids).size !== ids.length))
-  ) {
-    invalid(
-      command +
-        ' requires a single --task selector with distinct, nonempty IDs when filtering. ' +
-        hint,
-      fix,
-    );
-    return null;
-  }
-  return ids;
+  const valueFlags = approving ? ['--reason', ...CLI_GLOBAL_VALUE_FLAGS] : CLI_GLOBAL_VALUE_FLAGS;
+  const parsed = parseSingleTaskScope(rawArgs, args, {
+    declaredPositionals: approving ? 1 : 0,
+    valueFlags,
+    globalValueFlags: CLI_GLOBAL_VALUE_FLAGS,
+  });
+  if (parsed.ok) return parsed.ids;
+  const msg = `${command} requires a single --task selector with distinct, nonempty IDs when filtering. ${hint}`;
+  invalid(msg, fix);
+  return null;
 }
 
 const refreshCommand = defineCommand({
