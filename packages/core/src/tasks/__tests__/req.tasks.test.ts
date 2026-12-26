@@ -1663,6 +1663,58 @@ describe('typed requirement persistence', () => {
       ]);
     });
 
+    it('T14574 names the external interpreter script and how to make its pass reusable', async () => {
+      await cachedGateFixture('process.exit(0);');
+      const script = join(dirname(counter), 'outside.mjs');
+      await writeFile(script, 'process.exit(0);');
+      await reqAdd(
+        root,
+        'T121',
+        {
+          kind: 'test',
+          command: process.execPath,
+          args: [script],
+          req: 'OUTSIDE-121',
+          description: 'Script outside the gate tree',
+          expect: 'exit0',
+        },
+        accessor,
+      );
+
+      const preview = await previewTaskGates(root, {
+        taskId: 'T121',
+        req: 'VERIFY-121,OUTSIDE-121',
+      });
+      expect(preview.passed).toBe(true);
+      expect(preview.cache?.entries).toEqual([
+        { index: 2, req: 'VERIFY-121', cached: true },
+        {
+          index: 4,
+          req: 'OUTSIDE-121',
+          cached: false,
+          reason: expect.stringContaining(`Typed input escapes the captured project: ${script}`),
+          fix: expect.stringMatching(/inside the gate tree.*cleo req replace.*repo-relative/),
+        },
+      ]);
+    });
+
+    it('T14574 identifies a directory in the task file list even when the command passes', async () => {
+      await cachedGateFixture('process.exit(0);');
+      const task = await accessor.loadSingleTask('T121');
+      if (!task) throw new Error('missing task fixture');
+      await mkdir(join(root, 'inputs'));
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, files: ['inputs'] });
+      });
+      const preview = await previewTaskGates(root, { taskId: 'T121', req: 'VERIFY-121' });
+      expect(preview.passed).toBe(true);
+      expect(preview.cache?.entries[0]).toMatchObject({
+        cached: false,
+        reason: expect.stringContaining(`not an unambiguous regular file: ${join(root, 'inputs')}`),
+        fix: expect.stringMatching(/cleo update.*--files.*individual files/),
+      });
+    });
+
     it('T13512: a failing gate is reported as not cached, with the reason', async () => {
       await cachedGateFixture('process.exit(1);');
       const preview = await previewTaskGates(root, { taskId: 'T121' });
