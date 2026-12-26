@@ -199,6 +199,16 @@ export async function delegatedGoalProvider(
 }
 
 /**
+ * The shell command that records which harness `target` runs in. It acts only where `target`
+ * is the one harness session id exported, so no other conversation can bind itself instead.
+ */
+export function recordHarnessCommand(target: string): string {
+  const ids = TERMINAL_KEY_SOURCES.filter((s) => s.kind === 'provider').map((s) => `$${s.envVar}`);
+  const quoted = `'${target.replaceAll("'", `'\\''`)}'`;
+  return `[ "${ids.join('')}" = ${quoted} ] && env -u CLEO_SESSION_ID cleo session resume "$CLEO_SESSION_ID"`;
+}
+
+/**
  * Decide whether the calling session may start a goal, and under whose delegation.
  *
  * @param projectRoot - Project whose session store and lead records are read.

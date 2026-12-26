@@ -412,7 +412,7 @@ describe('goal harness and independent verifier routing (T15744)', () => {
           ),
           // The caller exported CLEO_HOOK_PROVIDER above, and it changed nothing.
           fix: expect.stringMatching(
-            /CLEO_HOOK_PROVIDER does not set .*env -u CLEO_SESSION_ID cleo session resume/,
+            /CLEO_HOOK_PROVIDER does not set .*own session .*env -u CLEO_SESSION_ID cleo session resume/,
           ),
         },
       });
@@ -876,17 +876,22 @@ describe('goal start connects the harness (T15908)', () => {
   });
 
   it.each([
-    ['CLAUDE_CODE_SESSION_ID', '.claude/settings.local.json'],
-    ['CODEX_THREAD_ID', '.codex/hooks.json'],
-  ])('%s: writes through a symlinked config and keeps the link', async (source, file) => {
+    ['CLAUDE_CODE_SESSION_ID', '.claude/settings.local.json', true],
+    ['CLAUDE_CODE_SESSION_ID', '.claude/settings.local.json', false],
+    ['CODEX_THREAD_ID', '.codex/hooks.json', true],
+    ['CODEX_THREAD_ID', '.codex/hooks.json', false],
+  ])('%s: keeps the mode of %s, and the link (%s)', async (source, file, linked) => {
     as(source);
-    const real = join(root, 'dotfiles', 'hooks.json');
+    const real = linked ? join(root, 'dotfiles', 'hooks.json') : join(root, file);
     mkdirSync(dirname(real));
-    writeFileSync(real, '{"mine":true}');
-    mkdirSync(dirname(join(root, file)));
-    symlinkSync(real, join(root, file));
+    writeFileSync(real, '{"mine":true}', { mode: 0o600 });
+    if (linked) {
+      mkdirSync(dirname(join(root, file)));
+      symlinkSync(real, join(root, file));
+    }
     expect((await startAs(LEAD)).success).toBe(true);
-    expect(lstatSync(join(root, file)).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(root, file)).isSymbolicLink()).toBe(linked);
+    if (process.platform !== 'win32') expect(lstatSync(real).mode & 0o777).toBe(0o600);
     expect(JSON.parse(readFileSync(real, 'utf8'))).toMatchObject({ mine: true });
     expect(readFileSync(real, 'utf8')).toContain('cleo hook stop');
   });

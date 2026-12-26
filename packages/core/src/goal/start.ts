@@ -234,7 +234,7 @@ export async function startGoal(
 
   let journal: number | undefined;
   try {
-    const { resolveGoalStartAuthority, delegatedGoalProvider } = await import(
+    const { resolveGoalStartAuthority, delegatedGoalProvider, recordHarnessCommand } = await import(
       './start-authority.js'
     );
     const decision = await resolveGoalStartAuthority(projectRoot);
@@ -320,7 +320,7 @@ export async function startGoal(
       const steps: string[] = [];
       if (delegated && provider === undefined)
         steps.push(
-          `${GOAL_TICK_PROVIDER_ENV} does not set the target's harness; CLEO reads it from its records. To record it, run env -u CLEO_SESSION_ID cleo session resume <its CLEO session id> inside the target session, then start again.`,
+          `${GOAL_TICK_PROVIDER_ENV} does not set the target's harness; CLEO reads it from its records. To record it, run this in the target's own session (anywhere else it does nothing): \`${recordHarnessCommand(session)}\`. Then start again here.`,
         );
       if (missingVerifier) {
         steps.push(

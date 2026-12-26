@@ -307,6 +307,11 @@ async function throughLink(configPath: string): Promise<string> {
   return entry?.isSymbolicLink() ? realpath(configPath) : configPath;
 }
 
+/** The permission bits a rewrite must keep, or `undefined` for a new file. */
+async function existingMode(filePath: string): Promise<number | undefined> {
+  return existsSync(filePath) ? (await stat(filePath)).mode & 0o777 : undefined;
+}
+
 /**
  * Read-modify-write a JSON object file under the cross-process lock, writing
  * atomically, and never replacing an unparseable file.
@@ -373,7 +378,11 @@ export async function updateJsonConfigFile(
     }
 
     if (!mutate(config)) return false;
-    await writeFileAtomic({ path: filePath, content: `${JSON.stringify(config, null, 2)}\n` });
+    await writeFileAtomic({
+      path: filePath,
+      content: `${JSON.stringify(config, null, 2)}\n`,
+      mode: await existingMode(filePath),
+    });
     return true;
   });
 }
@@ -435,7 +444,11 @@ export async function editJsonConfigFile(
       ? (await readFileText({ path: filePath, maxBytes: 262144 })).content
       : '{}';
     if (current !== raw) throw new Error('HOOK_CONFIG_CONCURRENT_EDIT');
-    await writeFileAtomic({ path: filePath, content: body.endsWith('\n') ? body : body + '\n' });
+    await writeFileAtomic({
+      path: filePath,
+      content: body.endsWith('\n') ? body : body + '\n',
+      mode: await existingMode(filePath),
+    });
     return true;
   });
 }

@@ -4,14 +4,16 @@
  *
  * @task T15908
  */
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { startGoal } from '@cleocode/core/goal/start.js';
+import { delegatedGoalProvider } from '@cleocode/core/goal/start-authority.js';
 import { TERMINAL_KEY_SOURCES } from '@cleocode/core/sessions/terminal-identity.js';
 import { createTestDb, type TestDbEnv } from '@cleocode/core/store/__tests__/test-db-helper';
-import { setSessionSpawnedBy } from '@cleocode/core/store/session-store.js';
+import { listSessionBindingKeys, setSessionSpawnedBy } from '@cleocode/core/store/session-store.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   processStopDispatchDeps,
@@ -139,4 +141,62 @@ describe('cleo goal start, then Stop (T15908)', () => {
     },
     45_000,
   );
+});
+
+describe('the command that records a --session target (T15908)', () => {
+  it('does nothing in another conversation and records the harness in the target', async () => {
+    const draft = join(goal, 'goal.yaml');
+    writeFileSync(
+      draft,
+      readFileSync(draft, 'utf8').replace(
+        /check: \{.*\}\}/,
+        'check: {kind: verifier, ask: "ok?"}}',
+      ),
+    );
+    vi.stubEnv('CODEX_THREAD_ID', 'caller');
+    const refused = await startGoal('ship-a', root, 'target');
+    if (refused.success) throw new Error('Expected a refusal');
+    const command = /`(\[ .*)`/.exec(refused.error.fix ?? '')?.[1] ?? '';
+    expect(command).toContain('cleo session resume');
+
+    const dist = fileURLToPath(new URL('../../../dist/cli/index.js', import.meta.url));
+    writeFileSync(
+      join(root, 'bin', 'cleo'),
+      `#!/bin/sh\necho ran >> "${join(root, 'ran')}"\nexec "${process.execPath}" "${dist}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    // CLEO trusts a harness id only below that harness, so the shell runs under its name.
+    for (const harness of ['codex', 'claude']) symlinkSync('/bin/bash', join(root, 'bin', harness));
+    const run = (harness: 'codex' | 'claude', own: Record<string, string>) =>
+      spawnSync(join(root, 'bin', harness), ['-c', `${command}; exit $?`], {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CODEX_THREAD_ID: undefined,
+          CLEO_ROOT: root,
+          CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+          CLEO_AGENTMBX_DISABLE: '1',
+          ...own,
+        },
+      });
+    const bindings = async () =>
+      JSON.stringify([...(await listSessionBindingKeys(['ses_orch', 'ses_child'], root))]);
+    const before = await bindings();
+    // Other conversations, one nested in the target, and a shell without an id.
+    for (const [harness, other] of [
+      ['claude', { CLAUDE_CODE_SESSION_ID: 'other' }],
+      ['codex', { CODEX_THREAD_ID: 'other' }],
+      ['claude', { CODEX_THREAD_ID: 'target', CLAUDE_CODE_SESSION_ID: 'nested' }],
+      ['codex', {}],
+    ] as const)
+      expect(run(harness, { ...other, CLEO_SESSION_ID: 'ses_child' }).status).not.toBe(0);
+    expect(existsSync(join(root, 'ran'))).toBe(false);
+    expect(await bindings()).toBe(before);
+    expect(await delegatedGoalProvider(root, 'target')).toBeUndefined();
+
+    const recorded = run('codex', { CODEX_THREAD_ID: 'target', CLEO_SESSION_ID: 'ses_child' });
+    expect(recorded.stdout).toContain('"success":true');
+    expect(await delegatedGoalProvider(root, 'target')).toBe('codex');
+  }, 60_000);
 });
