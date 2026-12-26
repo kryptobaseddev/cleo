@@ -25,7 +25,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, open, readFile, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type {
   HookConfigEdit,
@@ -301,6 +301,12 @@ export class JsonConfigParseError extends Error {
   }
 }
 
+/** The file a symlinked config points at, so a rename replaces it and not the link. A dangling link throws. */
+async function throughLink(configPath: string): Promise<string> {
+  const entry = await lstat(configPath).catch(() => null);
+  return entry?.isSymbolicLink() ? realpath(configPath) : configPath;
+}
+
 /**
  * Read-modify-write a JSON object file under the cross-process lock, writing
  * atomically, and never replacing an unparseable file.
@@ -318,8 +324,10 @@ export class JsonConfigParseError extends Error {
  *   while non-empty on disk, is not valid JSON, or is not a JSON object throws
  *   ({@link assertNotTornRead} / {@link JsonConfigParseError}) and the file is
  *   left byte-identical.
+ * - A symlinked file (dotfiles repositories) stays a link: the lock and the
+ *   write go to the file it points at. A dangling link throws (T15908).
  *
- * @param filePath - JSON file to update
+ * @param configPath - JSON file to update
  * @param mutate - Edits the parsed object in place; returns `true` when it
  *   changed something that must be written
  * @returns Whether the file was written
@@ -338,9 +346,10 @@ export class JsonConfigParseError extends Error {
  * @public
  */
 export async function updateJsonConfigFile(
-  filePath: string,
+  configPath: string,
   mutate: (config: Record<string, unknown>) => boolean,
 ): Promise<boolean> {
+  const filePath = await throughLink(configPath);
   return withFileLock(filePath, async () => {
     let config: Record<string, unknown> = {};
     if (existsSync(filePath)) {
@@ -397,11 +406,12 @@ function applyHookConfigEdit(body: string, change: HookConfigEdit): string {
   );
 }
 
-/** Apply surgical JSONC edits inside the existing cross-process atomic writer. */
+/** Apply surgical JSONC edits inside the existing cross-process atomic writer. A symlink stays a link. */
 export async function editJsonConfigFile(
-  filePath: string,
+  configPath: string,
   edit: (config: HookConfigObject) => HookConfigEdit[],
 ): Promise<boolean> {
+  const filePath = await throughLink(configPath);
   return withFileLock(filePath, async () => {
     const raw = existsSync(filePath)
       ? (await readFileText({ path: filePath, maxBytes: 262144 })).content

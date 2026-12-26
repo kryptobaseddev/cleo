@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   rmSync,
@@ -108,6 +109,19 @@ function startAs(session: string, goal = slug, harnessSession?: string) {
 const bindProvider = (source: string, id: string) =>
   bindTerminalToSession(WORKER, root, [{ key: `env:${source}=${id}`, kind: 'provider', source }]);
 
+/** An epic lead's record, as `cleo orchestrate lead` writes it. */
+const leadRecord = (cleoSessionId: string, providerSessionId: string) => ({
+  epicId: 'T900',
+  processes: [],
+  mode: 'detached' as const,
+  cleoSessionId,
+  providerSessionId,
+  providerCli: 'claude',
+  mailbox: null,
+  tempDir: null,
+  startedAt: new Date().toISOString(),
+});
+
 /** The `--session` value of each start the runtime was asked for. */
 const harnessSessions = () =>
   [...readFileSync(trace, 'utf8').matchAll(/^start --json \S+ --session (\S+)/gm)].map((m) => m[1]);
@@ -204,20 +218,22 @@ describe('goal harness and independent verifier routing (T15744)', () => {
     expect(
       spawn.mock.calls.find(([, args]) => args?.[0] === 'start')?.[2]?.env?.['CLEO_HOOK_PROVIDER'],
     ).toBe(origin === 'antigravity' ? origin : undefined);
-    expect(refused).toMatchObject({
-      success: false,
-      error: {
-        code: 'E_CAPABILITY',
-        fix: expect.stringContaining(`cleo goal start ${slug} --session`),
-      },
-    });
     if (refused.success) throw new Error('Unexpected admission');
-    expect(refused.error.fix).toContain(origin);
-    expect(refused.error.fix).toContain('open-goal');
-    expect(refused.error.fix).toContain('cleo session list --status active');
-    expect(refused.error.fix).toContain('printenv CODEX_THREAD_ID');
-    expect(refused.error.fix).toContain('printenv CLAUDE_CODE_SESSION_ID');
-    if (origin !== 'opencode') expect(refused.error.fix).toContain('pending');
+    expect(refused.error.code).toBe('E_CAPABILITY');
+    if (origin === 'opencode') {
+      // Its plugin starts the goal, so the fix gives that one route and nothing else.
+      expect(refused.error.fix).toBe(
+        `Restart OpenCode to load it, then run /goal start ${slug} in OpenCode.`,
+      );
+    } else {
+      expect(refused.error.fix).toContain(`cleo goal start ${slug} --session`);
+      expect(refused.error.fix).toContain(origin);
+      expect(refused.error.fix).toContain('open-goal');
+      expect(refused.error.fix).toContain('cleo session list --status active');
+      expect(refused.error.fix).toContain('printenv CODEX_THREAD_ID');
+      expect(refused.error.fix).toContain('printenv CLAUDE_CODE_SESSION_ID');
+      expect(refused.error.fix).toContain('pending');
+    }
     expect(existsSync(runFile())).toBe(false);
     expect(records()).toMatchObject([
       { type: 'refused', harnessSessionId: HARNESS, code: 'E_CAPABILITY' },
@@ -330,6 +346,57 @@ describe('goal harness and independent verifier routing (T15744)', () => {
     expect(result.error.fix).not.toMatch(/verifier|owner approval/i);
   });
 
+  it('starts a verifier goal in a target that runs under CLEO_AGENT_ID', async () => {
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', HARNESS);
+    const key = 'env:CODEX_THREAD_ID=agent-thread|agent:helper';
+    await bindTerminalToSession(WORKER, root, [{ key, kind: 'agent', source: 'CODEX_THREAD_ID' }]);
+    expect(await startAs(LEAD, slug, 'agent-thread')).toMatchObject({
+      success: true,
+      data: { harness: 'codex', wiring: { harness: 'codex', status: 'installed' } },
+    });
+    expect(JSON.parse(readFileSync(runFile(), 'utf8'))).toMatchObject({
+      sessionID: 'agent-thread',
+      harness: { name: 'codex' },
+    });
+  });
+
+  it('starts a verifier goal in a target only its epic lead record names', async () => {
+    vi.stubEnv('CODEX_THREAD_ID', HARNESS);
+    writeLeadRecord(root, leadRecord(LEAD, 'lead-thread'));
+    expect(await startAs(ORCHESTRATOR, slug, 'lead-thread')).toMatchObject({
+      success: true,
+      data: { harness: 'claude', wiring: { harness: 'claude', status: 'installed' } },
+    });
+    expect(JSON.parse(readFileSync(runFile(), 'utf8'))).toMatchObject({
+      sessionID: 'lead-thread',
+      harness: { name: 'claude' },
+    });
+  });
+
+  it('warns, then starts in a target spawned with only CLEO_SESSION_ID', async () => {
+    vi.stubEnv('CODEX_THREAD_ID', HARNESS);
+    writeFileSync(
+      path,
+      readFileSync(path, 'utf8').replace(
+        /check: \{kind: verifier, .*/,
+        'check: {kind: command, run: "true"}',
+      ),
+    );
+    // Its spawn recorded the session, but no row names its harness session.
+    expect(await startAs(LEAD, slug, 'spawned-thread')).toMatchObject({
+      success: true,
+      data: {
+        wiring: {
+          harness: null,
+          status: 'not-wired',
+          nextStep: expect.stringContaining('cleo goal install --harness claude'),
+        },
+      },
+    });
+    expect(JSON.parse(readFileSync(runFile(), 'utf8')).sessionID).toBe('spawned-thread');
+    expect(readFileSync(trace, 'utf8')).toMatch(/Next step: .*spawned-thread/);
+  });
+
   it('never borrows the caller verifier for an unbound or ambiguous target', async () => {
     vi.stubEnv('CODEX_THREAD_ID', HARNESS);
     vi.stubEnv('CLEO_HOOK_PROVIDER', 'codex');
@@ -406,17 +473,7 @@ describe('who may start a goal (D001)', () => {
   });
 
   it('a lead recorded by cleo orchestrate lead starts under that record', async () => {
-    writeLeadRecord(root, {
-      epicId: 'T900',
-      processes: [],
-      mode: 'detached',
-      cleoSessionId: ROOT,
-      providerSessionId: 'p1',
-      providerCli: 'claude',
-      mailbox: null,
-      tempDir: null,
-      startedAt: new Date().toISOString(),
-    });
+    writeLeadRecord(root, leadRecord(ROOT, 'p1'));
     expect(await startAs(ROOT)).toMatchObject({
       success: true,
       data: {
@@ -427,7 +484,6 @@ describe('who may start a goal (D001)', () => {
       },
     });
     // The record's harness session wins over the environment's; --session wins over both.
-    await bindProvider('CODEX_THREAD_ID', 'explicit-1');
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-1');
     await startAs(ROOT);
     await startAs(ROOT, slug, 'explicit-1');
@@ -466,7 +522,6 @@ describe('who may start a goal (D001)', () => {
         reason: expect.stringContaining('no session id'),
       },
     ]);
-    await bindProvider('CODEX_THREAD_ID', 'explicit-1');
     expect((await startAs(LEAD, slug, 'explicit-1')).success).toBe(true);
     expect(harnessSessions()).toEqual(['explicit-1']);
   });
@@ -497,82 +552,138 @@ describe('who may start a goal (D001)', () => {
     });
   });
 
-  it('the holder of the project office starts; a claimed name, a child or a copy does not', async () => {
+  /** Answer `agentmbx lead state` with `state`; `null` is an AgentMBX that fails. */
+  function agentmbx(state: object | null) {
     writeFileSync(
       join(root, '.cleo', 'project.json'),
       formatProjectManifest({ schemaVersion: 1, id: 'goal-project', name: 'Goal fixture' }),
     );
-    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    const reply = state ? `echo '${JSON.stringify({ key: 'goal-project', ...state })}'` : 'exit 1';
+    writeFileSync(join(root, 'agentmbx'), `#!/bin/sh\n${reply}\n`, { mode: 0o755 });
+    vi.stubEnv('CLEO_AGENTMBX_BIN', join(root, 'agentmbx'));
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+  }
+  const noLead = { epoch: 0, state: 'none', evidence: null, head: null, liveness: null };
+  const liveLead = {
+    epoch: 1,
+    state: 'live',
+    evidence: null,
+    head: {
+      agent: 'the-lead',
+      host: 'box',
+      kind: 'owner',
+      authority: 'owner',
+      exp: '2099-01-01T00:00:00.000Z',
+    },
+    liveness: {
+      scope: 'native',
+      state: 'active',
+      authoritative: true,
+      heartbeat_age_s: 1,
+      stale_after_s: 600,
+      session: { cli: 'codex', session_id: HARNESS },
+    },
+  };
+
+  /** Seat `the-lead` in the project office for a day from `now`, and give ROOT that name. */
+  async function seatOffice(now = new Date()) {
     const scope = { kind: 'project', projectId: 'goal-project', ref: '' } as const;
     const store = await openOfficeStore();
     const named = designateOffice(store, {
       scope,
       designee: 'the-lead',
       designatedBy: 'owner',
-      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      expiresAt: new Date(now.getTime() + 86_400_000).toISOString(),
+      now,
     });
-    claimOffice(store, { scope, agent: 'the-lead', epoch: named.offer?.epoch ?? -1 });
+    claimOffice(store, { scope, agent: 'the-lead', epoch: named.offer?.epoch ?? -1, now });
+    await seed(ROOT, undefined, undefined, { agentHandle: 'the-lead' });
+  }
+
+  it('the holder of the project office starts, also after a restart', async () => {
+    agentmbx(noLead);
+    await seatOffice();
+    expect(await startAs(ROOT)).toMatchObject({
+      success: true,
+      data: { actor: { sessionId: ROOT, role: 'lead' }, delegation: { kind: 'project-lead' } },
+    });
+    await seed(ROOT, undefined, undefined, { agentHandle: 'the-lead', status: 'ended' });
+    const again = { agentHandle: 'the-lead', parentSessionId: ROOT };
+    await seed('ses_again', undefined, undefined, again);
+    expect((await startAs('ses_again')).success).toBe(true);
+  });
+
+  it.each([
+    ['its designation expired', noLead, new Date(Date.now() - 2 * 86_400_000)],
+    ['AgentMBX does not answer', null, undefined],
+    [
+      'AgentMBX names another live lead',
+      { ...liveLead, head: { ...liveLead.head, agent: 'other' } },
+      undefined,
+    ],
+    [
+      'another lead is only stale',
+      { ...liveLead, state: 'stale', head: { ...liveLead.head, agent: 'other' } },
+      undefined,
+    ],
+  ])('the office does not count when %s', async (_why, state, seatedAt) => {
+    agentmbx(state);
+    await seatOffice(seatedAt);
+    await expectRefused(ROOT, 'cleo session board --lead', 'unknown');
+  });
+
+  it('the office does not count when the caller switched AgentMBX off', async () => {
+    agentmbx(noLead);
+    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '1');
+    vi.stubEnv('CLEO_AGENTMBX_BIN', undefined);
+    await seatOffice();
+    await expectRefused(ROOT, 'cleo session board --lead', 'unknown');
+  });
+
+  it("the office does not pass to a claimed name, a live lead's child, a copy or a worker's successor", async () => {
+    agentmbx(noLead);
+    await seatOffice();
+    const child = { agentHandle: 'the-lead', parentSessionId: ROOT };
+    await seed('ses_child', undefined, undefined, child);
+    await expectRefused('ses_child', 'cleo');
+    await env.accessor.removeSingleSession('ses_child');
+    await seed('ses_copy', undefined, undefined, { agentHandle: 'the-lead' });
+    await expectRefused('ses_copy', 'cleo session board --lead', 'unknown');
+    await env.accessor.removeSingleSession('ses_copy');
+    await seed(ROOT, undefined, undefined, { status: 'ended' });
 
     vi.stubEnv('CLEO_AGENT_ID', 'the-lead');
     await seed('ses_env', undefined, undefined, { agentIdentifier: 'the-lead' });
     await expectRefused('ses_env', 'cleo session board --lead', 'unknown');
     await env.accessor.removeSingleSession('ses_env');
     vi.stubEnv('CLEO_AGENT_ID', undefined);
-    await seed('ses_child', undefined, undefined, {
-      agentHandle: 'the-lead',
-      parentSessionId: ROOT,
-    });
-    await expectRefused('ses_child', 'cleo');
-    await env.accessor.removeSingleSession('ses_child');
 
-    await seed(ROOT, undefined, undefined, { agentHandle: 'the-lead' });
-    expect(await startAs(ROOT)).toMatchObject({
-      success: true,
-      data: { actor: { sessionId: ROOT, role: 'lead' }, delegation: { kind: 'project-lead' } },
+    // A task worker ended; its successor takes the lead's name, directly or one step removed.
+    await seed('ses_worker', ORCHESTRATOR, 'T901');
+    await seed('ses_worker', undefined, undefined, {
+      agentHandle: 'agent-t901',
+      spawnedBySessionId: ORCHESTRATOR,
+      status: 'ended',
     });
-    // The same lead, restarted: its old session ended.
-    await seed(ROOT, undefined, undefined, { agentHandle: 'the-lead', status: 'ended' });
-    await seed('ses_again', undefined, undefined, {
+    await seed('ses_next', undefined, undefined, {
       agentHandle: 'the-lead',
-      parentSessionId: ROOT,
+      parentSessionId: 'ses_worker',
     });
-    expect((await startAs('ses_again')).success).toBe(true);
-    await seed('ses_copy', undefined, undefined, { agentHandle: 'the-lead' });
-    rmSync(trace);
-    await expectRefused('ses_copy', 'cleo session board --lead', 'unknown');
+    await expectRefused('ses_next', 'cleo ask');
+    await seed('ses_next', undefined, undefined, {
+      agentHandle: 'the-lead',
+      parentSessionId: 'ses_worker',
+      status: 'ended',
+    });
+    await seed('ses_last', undefined, undefined, {
+      agentHandle: 'the-lead',
+      parentSessionId: 'ses_next',
+    });
+    await expectRefused('ses_last', 'cleo ask');
   });
 
   it('the verified project lead starts without a declared role, and its child does not', async () => {
-    const state = {
-      key: 'goal-project',
-      epoch: 1,
-      state: 'live',
-      evidence: null,
-      head: {
-        agent: 'the-lead',
-        host: 'box',
-        kind: 'owner',
-        authority: 'owner',
-        exp: '2099-01-01T00:00:00.000Z',
-      },
-      liveness: {
-        scope: 'native',
-        state: 'active',
-        authoritative: true,
-        heartbeat_age_s: 1,
-        stale_after_s: 600,
-        session: { cli: 'codex', session_id: HARNESS },
-      },
-    };
-    writeFileSync(
-      join(root, '.cleo', 'project.json'),
-      formatProjectManifest({ schemaVersion: 1, id: 'goal-project', name: 'Goal fixture' }),
-    );
-    writeFileSync(join(root, 'agentmbx'), `#!/bin/sh\necho '${JSON.stringify(state)}'\n`, {
-      mode: 0o755,
-    });
-    vi.stubEnv('CLEO_AGENTMBX_BIN', join(root, 'agentmbx'));
-    vi.stubEnv('CLEO_AGENTMBX_DISABLE', '0');
+    agentmbx(liveLead);
     await seed('ses_child', undefined, undefined, { parentSessionId: ROOT });
     await expectRefused('ses_child', 'cleo');
     expect(await startAs(ROOT)).toMatchObject({
@@ -581,19 +692,14 @@ describe('who may start a goal (D001)', () => {
     });
   });
 
-  it('a Claude lead starts a goal in a Codex worker session; each failing half is named', async () => {
+  it('a Claude lead starts a goal in a Codex worker session; a refusal names the failing half', async () => {
     vi.stubEnv('CODEX_THREAD_ID', undefined);
     vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'claude-1');
-    // The caller is fine; the target is not bound.
-    expect(await startAs(LEAD, slug, 'thread-9')).toMatchObject({
+    // Neither half is on record: the caller is refused, and the target's gap is named too.
+    expect(await startAs(ROOT, slug, 'thread-9')).toMatchObject({
       success: false,
-      error: {
-        code: 'E_CAPABILITY',
-        message: expect.stringContaining('--session target is what failed: thread-9'),
-        fix: `In the target session run cleo session start, then here cleo goal start ${slug} --session thread-9`,
-      },
+      error: { fix: expect.stringContaining('do not say which harness the target thread-9') },
     });
-    // The target is fine; the caller is not.
     await bindProvider('CODEX_THREAD_ID', 'thread-9');
     expect(await startAs(ROOT, slug, 'thread-9')).toMatchObject({
       success: false,
@@ -612,7 +718,13 @@ describe('who may start a goal (D001)', () => {
       data: {
         harness: 'codex',
         originHarness: 'claude-code',
-        wiring: { harness: 'codex', status: 'installed' },
+        // The hook file is this caller's CODEX_HOME, which the target may not share.
+        wiring: {
+          harness: 'codex',
+          status: 'installed',
+          target: join(root, '.codex', 'hooks.json'),
+          nextStep: expect.stringMatching(/\.codex\/hooks\.json.*another CODEX_HOME/),
+        },
       },
     });
     expect(harnessSessions()).toEqual(['thread-9']);
@@ -752,6 +864,22 @@ describe('goal start connects the harness (T15908)', () => {
       data: { wiring: { status: 'unchanged' } },
     });
     expect(readFileSync(target, 'utf8')).toBe(wired);
+  });
+
+  it.each([
+    ['CLAUDE_CODE_SESSION_ID', '.claude/settings.local.json'],
+    ['CODEX_THREAD_ID', '.codex/hooks.json'],
+  ])('%s: writes through a symlinked config and keeps the link', async (source, file) => {
+    as(source);
+    const real = join(root, 'dotfiles', 'hooks.json');
+    mkdirSync(dirname(real));
+    writeFileSync(real, '{"mine":true}');
+    mkdirSync(dirname(join(root, file)));
+    symlinkSync(real, join(root, file));
+    expect((await startAs(LEAD)).success).toBe(true);
+    expect(lstatSync(join(root, file)).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(real, 'utf8'))).toMatchObject({ mine: true });
+    expect(readFileSync(real, 'utf8')).toContain('cleo hook stop');
   });
 
   it('starts nothing when the hook cannot be written, and leaves the file alone', async () => {

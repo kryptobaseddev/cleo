@@ -12,7 +12,6 @@
  * can still name another session.
  */
 import type { GoalStartProvenance, Session } from '@cleocode/contracts';
-import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { listLeadRecords } from '../orchestrate/lead-records.js';
 import { isOwnerSessionMark } from '../security/owner-override-auth.js';
 import { isSpawnedWorkerSession, spawnHandleTaskId } from '../sessions/retire-worker-session.js';
@@ -23,7 +22,7 @@ import {
   getSessionOwnerAuth,
   isChildSession,
   isImplicitSession,
-  readProviderBinding,
+  listProviderSessions,
   resolveBoundSession,
 } from '../store/session-store.js';
 
@@ -109,21 +108,47 @@ async function recordedAuthority(
     : null;
 }
 
+/** Whether a spawned session is anywhere above this one: a worker's successor stays a worker (T15825). */
+async function hasSpawnedAncestor(root: string, session: Session): Promise<boolean> {
+  const seen = new Set([session.id]);
+  let id = session.parentSessionId;
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const parent = await getSession(id, root);
+    if (parent && isSpawnedWorkerSession(parent)) return true;
+    id = parent?.parentSessionId;
+  }
+  return false;
+}
+
 /**
  * Whether the session holds the project office (T15825), for a project whose lead
- * AgentMBX does not name. A live AgentMBX lead always wins. The office names an agent,
- * so only the handle recorded with `--agent` counts, never the `CLEO_AGENT_ID`
- * fallback, and no other live session may share that name or this harness. A lead that
- * restarted under its name keeps the seat; a spawned session or a live session's child does not.
+ * AgentMBX does not name. The office names an agent, so only the handle recorded with
+ * `--agent` counts, never the `CLEO_AGENT_ID` fallback, and no other live session may
+ * share that name or this harness.
  */
 async function holdsProjectOffice(root: string, session: Session): Promise<boolean> {
   const agent = session.agentHandle;
   if (!agent) return false;
-  const { readSessionSeat } = await import('../sessions/session-end-release.js');
-  if ((await readSessionSeat(root, agent)) === null) return false;
-  const { observeLeadSeat } = await import('../sessions/resume-lead.js');
-  const projectId = readDeclaredProjectIdentity(root)?.projectId ?? null;
-  if ((await observeLeadSeat(root, projectId)).incumbent.state === 'live') return false;
+  const { currentOfficeProjectId, openOfficeStore, parseOfficeScope, showOffice } = await import(
+    '../agents/office.js'
+  );
+  const projectId = await currentOfficeProjectId(root);
+  if (!projectId) return false;
+  const scope = parseOfficeScope('project', projectId);
+  const { office } = showOffice(await openOfficeStore(), scope, { eventLimit: 1 });
+  // A lapsed office keeps its holder's name, but the designation behind it has expired.
+  if (office.state !== 'held' || office.holder !== agent) return false;
+  // A current designation is the owner's own record, so it suffices once AgentMBX answers that
+  // it has no lead, or that its lead's term ended. A live or stale lead contests the seat, and
+  // no answer (unreachable, or disabled by the caller's own environment) is not a vacancy.
+  const { observeLead } = await import('../sessions/resume-lead.js');
+  const lead = await observeLead(root, projectId);
+  const vacant =
+    lead.state === 'unknown'
+      ? lead.reason === 'no-local-record'
+      : lead.state === 'expired' || lead.state === 'revoked';
+  if (!vacant) return false;
   const { harnessDoubt } = await import('../sessions/lead-checkpoint.js');
   if (await harnessDoubt(root, session, agent)) return false;
   const { duplicateSessions } = await import('../sessions/role-guard.js');
@@ -146,22 +171,31 @@ function harnessSessionOf(root: string, sessionId: string | null) {
   };
 }
 
-/** Resolve an explicit delegation only from an unambiguous active project binding. */
+/**
+ * The provider of the harness session a `--session` start names, from what CLEO already
+ * records: lead records and provider bindings, agent-qualified ones included.
+ *
+ * @returns `undefined` unless every active CLEO session recorded there runs one provider.
+ */
 export async function delegatedGoalProvider(
   root: string,
   target: string,
 ): Promise<string | undefined> {
   // An agent-qualified key is not a harness session id.
   if (target.includes('|')) return;
-  let provider: string | undefined;
+  const providers = new Set<string>();
+  const leads = listLeadRecords(root).filter((r) => r.providerSessionId === target);
   for (const source of TERMINAL_KEY_SOURCES) {
     if (source.kind !== 'provider') continue;
-    const owner = await readProviderBinding(`env:${source.envVar}=${target}`, root);
-    if (!owner || (await getSession(owner, root))?.status !== 'active') continue;
-    if (provider) return;
-    provider = source.origin;
+    const sessions = [
+      ...leads.filter((r) => r.providerCli === source.mailboxCli).map((r) => r.cleoSessionId),
+      ...(await listProviderSessions(`env:${source.envVar}=${target}`, root)),
+    ];
+    for (const id of sessions)
+      if ((await getSession(id, root))?.status === 'active') providers.add(source.origin);
   }
-  return provider;
+  const [provider] = providers;
+  return providers.size === 1 ? provider : undefined;
 }
 
 /**
@@ -224,8 +258,9 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
       },
     };
   if (
-    (await isLeadSession(projectRoot, session)) ||
-    (await holdsProjectOffice(projectRoot, session))
+    !(await hasSpawnedAncestor(projectRoot, session)) &&
+    ((await isLeadSession(projectRoot, session)) ||
+      (await holdsProjectOffice(projectRoot, session)))
   )
     return {
       allowed: true,

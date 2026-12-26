@@ -38,9 +38,10 @@ function remainingStep(
   changed: boolean,
   target: string,
   launch: string | undefined,
+  delegated: boolean,
 ): string | undefined {
   if (harness === 'codex')
-    return `Codex skips a new or changed hook until a person trusts it, and CLEO cannot see or grant that trust. Open /hooks in Codex and trust the "cleo hook stop" entry of ${target}; the goal cannot continue before that.`;
+    return `Codex skips a new or changed hook until a person trusts it, and CLEO cannot see or grant that trust. Open /hooks in Codex and trust the "cleo hook stop" entry of ${target}; the goal cannot continue before that.${delegated ? ` CLEO wrote that file under this session's own CODEX_HOME. If the target session uses another CODEX_HOME it never reads it: run cleo goal install --harness codex in the target session.` : ''}`;
   if (harness === 'kimi')
     return `Kimi reads hooks only from its launch home. The goal continues only in a session launched with: ${launch}`;
   if (harness === 'antigravity')
@@ -68,24 +69,15 @@ export async function wireGoalHarness(
 ): Promise<EngineResult<GoalStartWiring>> {
   const harness = goalHarnessOf(provider);
   if (harness === undefined) {
-    const driven = !!process.env[CONTINUATION_DRIVER_ENV]?.trim();
-    if (provider === undefined && target !== undefined && !driven)
-      // @sync-invariant none:local-only no run is created for a target CLEO cannot identify
-      return engineError(
-        'E_CAPABILITY',
-        `You may start this goal; its --session target is what failed: ${target} is not bound to exactly one active CLEO session in this project, so CLEO cannot tell which harness must continue the goal.`,
-        {
-          exitCode: ExitCode.GENERAL_ERROR,
-          fix: `In the target session run cleo session start, then here cleo goal start ${slug} --session ${target}`,
-        },
-      );
-    // An external driver, or a lead whose harness CLEO does not know, may still tick the goal.
-    if (provider === undefined || driven)
+    // An external driver, or a harness CLEO cannot identify, may still tick the goal.
+    if (provider === undefined || process.env[CONTINUATION_DRIVER_ENV]?.trim())
       return engineSuccess({
         harness: null,
         status: 'not-wired',
         target: null,
-        nextStep: `CLEO connected no Stop hook, because it ${provider ? `has none for ${provider}` : 'cannot tell which harness the session runs in'}. The goal continues only if an external driver runs cleo-goal tick at each turn end.`,
+        nextStep: provider
+          ? `CLEO has no Stop hook for ${provider}. The goal continues only if the declared external driver runs cleo-goal tick at each turn end.`
+          : `CLEO connected no Stop hook, because its records do not say which harness ${target ?? 'this session'} runs in. The goal cannot continue there without one: run cleo goal install --harness claude (or codex, antigravity) in that session.`,
       });
     // @sync-invariant none:local-only no run is created for a harness that cannot continue it
     return engineError(
@@ -134,6 +126,12 @@ export async function wireGoalHarness(
       ? delivery.status
       : 'unchanged';
   const file = delivery?.target ?? '';
-  const nextStep = remainingStep(harness, status !== 'unchanged', file, launch);
+  const nextStep = remainingStep(
+    harness,
+    status !== 'unchanged',
+    file,
+    launch,
+    target !== undefined,
+  );
   return engineSuccess({ harness, status, target: file, ...(nextStep ? { nextStep } : {}) });
 }

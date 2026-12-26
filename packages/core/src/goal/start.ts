@@ -261,7 +261,7 @@ export async function startGoal(
           message: `Your own session's authority failed, not the --session target: ${message}`,
           fix: harness
             ? `${fix}. The target ${harnessSession} is ready (${harness}).`
-            : `${fix}. The target ${harnessSession} also needs a CLEO session: run cleo session start in it.`,
+            : `${fix}. CLEO's records do not say which harness the target ${harnessSession} runs in, so a start would not connect its Stop hook.`,
         },
       };
     }
@@ -347,7 +347,8 @@ export async function startGoal(
     if (!wired.success) {
       const { code, message, fix } = wired.error;
       refuse(code, message);
-      if (code !== 'E_CAPABILITY' || provider === undefined) return wired;
+      // OpenCode's fix is complete; the generic routes would contradict it.
+      if (code !== 'E_CAPABILITY' || provider === 'opencode') return wired;
       return { ...wired, error: { ...wired.error, fix: `${fix} ${capabilityFix()}` } };
     }
     const wiring = wired.data;
