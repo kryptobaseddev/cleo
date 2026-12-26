@@ -1,13 +1,14 @@
 /**
  * A plain `cleo update --note` never touches the saved lead handoff (T15639).
- * Real commands, dispatcher, store and readers; only the output sink is captured.
+ * Real commands, dispatcher, store and readers with a stubbed GitHub runner.
  *
  * @task T15639
  */
 import { hash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { ResumeLeadView, ResumeProjectAnchors } from '@cleocode/contracts/resume.js';
+import * as mergeTrain from '@cleocode/core/tasks/merge-train.js';
 import { formatProjectManifest } from '@cleocode/paths';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { callTool } from '@cleocode/runtime/gateway/mcp';
@@ -21,7 +22,6 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../../../../core/src/store/__tests__/test-db-helper.js';
-import * as train from '../../../../../core/src/tasks/merge-train.js';
 import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
 import { taskShowOperation } from '../../../../../core/src/tasks/show.js';
 import { updateTask } from '../../../../../core/src/tasks/update.js';
@@ -67,6 +67,12 @@ const handoff = {
   data: { prNumber: 317, savedNextAction: action, blockers },
 };
 
+function livePr(number: number, headRefOid: string) {
+  const nodes = [{ number, headRefOid }];
+  const pullRequests = { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes };
+  return JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } });
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   env = await createTestDb();
@@ -75,11 +81,8 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_ROOT', env.tempDir);
   vi.stubEnv('CLEO_IDENTITY_SEED', 'ab'.repeat(32));
   vi.stubEnv('CLEO_SESSION_GRADE', 'true');
-  // No live GitHub: the checkpoint is saved from its local receipt.
-  const bin = join(env.tempDir, 'bin');
-  mkdirSync(bin);
-  writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  vi.stubEnv('PATH', bin + delimiter + process.env.PATH);
+  const head = 'a3'.repeat(20);
+  const gh = vi.spyOn(mergeTrain, 'runMergeTrainGh').mockResolvedValue(livePr(317, head));
   resetCliDispatcher();
   vi.spyOn(process, 'exit').mockImplementation((code) => {
     throw new Error(`process.exit(${code})`);
@@ -105,7 +108,7 @@ beforeEach(async () => {
     { id: 'T001', title: 'Continuation' },
     { id: 'T002', title: 'Queue root' },
   ]);
-  await link('a3'.repeat(20));
+  await link(head);
   expect(
     await update(
       '--checkpoint-pr',
@@ -115,6 +118,7 @@ beforeEach(async () => {
       ...blockers.flatMap((hold) => ['--blocker', hold]),
     ),
   ).toMatchObject({ handoff: 'saved' });
+  expect(gh).toHaveBeenCalledTimes(1);
   expect(await lead()).toMatchObject({ handoff });
 });
 afterEach(async () => {
@@ -271,11 +275,13 @@ async function viaMcp(mode: 'lead' | 'resume', mbx = false, prs = true) {
 }
 
 it('T15816 separates the action, ordered queue and constraints before validating and binding the note', async () => {
+  const headSha = 'ab'.repeat(20);
+  vi.mocked(mergeTrain.runMergeTrainGh).mockResolvedValue(livePr(3372, headSha));
   await linkTaskPr(
     env.tempDir,
     { taskId: 'T002', prNumber: 3372 },
     {
-      readPr: async () => ({ headSha: 'ab'.repeat(20), state: 'OPEN', ciState: 'success' }),
+      readPr: async () => ({ headSha, state: 'OPEN', ciState: 'success' }),
     },
   );
   const save = (note: string) =>
@@ -402,7 +408,7 @@ it.each([
     ['p' + boundPr]: { number: boundPr, state: 'OPEN' },
     pullRequests: { totalCount: heads.length, pageInfo: { hasNextPage: false }, nodes: heads },
   };
-  vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(JSON.stringify({ data: { repository } }));
+  vi.mocked(mergeTrain.runMergeTrainGh).mockResolvedValue(JSON.stringify({ data: { repository } }));
   const checked = await readLeadHandoff(
     'T001',
     new Map([
@@ -490,6 +496,23 @@ it.each([
     checkpoint: { pr: { number: boundPr } },
   });
   await expect(update(...confirm)).rejects.toThrow('process.exit(6)');
+});
+
+it('refuses a handoff saved offline until its PR head is checked (T15814)', async () => {
+  vi.mocked(mergeTrain.runMergeTrainGh).mockRejectedValue(new Error('offline'));
+  expect(await update('--checkpoint-pr', '317', '--note', action)).toMatchObject({
+    handoff: 'replaced',
+  });
+  expect(await lead()).toMatchObject({
+    handoff: {
+      success: false,
+      error: {
+        message: 'PR heads were unverified at save time.',
+        fix: expect.stringContaining('cleo session board --lead --prs'),
+      },
+    },
+  });
+  expect(await view()).toMatchObject({ status: 'unconfirmed', savedNextAction: action });
 });
 
 it('keeps the handoff on every surface after plain notes', async () => {
