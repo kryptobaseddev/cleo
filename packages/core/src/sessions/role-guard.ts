@@ -135,12 +135,16 @@ async function conflicts(root: string, target?: string) {
 
 /**
  * Serialize the check, activation and binding in the accessor's BEGIN IMMEDIATE.
+ * @remarks For an active session, omit the activation callback to bind only.
  * @param root - Project directory.
  * @param accessor - Accessor for that project.
  * @param sessionId - Session being resumed.
  * @param activate - Write activation and focus changes after winning the seat.
  * @returns The terminal key kinds that now identify this caller.
- * @example Adopt an active session with `await resumeAsHolder(root, accessor, id)`.
+ * @example
+ * ```typescript
+ * const boundTo = await resumeAsHolder(root, accessor, session.id);
+ * ```
  */
 export function resumeAsHolder(
   root: string,
@@ -159,10 +163,14 @@ export function resumeAsHolder(
 
 /**
  * List local active copies, excluding sessions proven gone.
+ * @remarks The default report reserves space for other evidence on the lead board.
  * @param root - Project directory.
  * @param all - Include every copy for the detailed worker inventory.
  * @returns A bounded report by default, with empty diagnostics omitted.
- * @example Read the full inventory with `await duplicateSessions(root, true)`.
+ * @example
+ * ```typescript
+ * const inventory = await duplicateSessions(root, true);
+ * ```
  */
 export async function duplicateSessions(
   root: string,
@@ -191,10 +199,14 @@ export async function duplicateSessions(
 
 /**
  * Refuse a duplicate before the caller acts on an explicit or inferred binding.
+ * @remarks A missing project or unbound caller has no local role to check.
  * @param root - Project directory, defaulting to the caller's project.
  * @param sessionId - Resolved session ID, or omit to resolve without rebinding.
  * @throws CleoError naming the holder when another conversation owns the seat.
- * @example Check the current sender with `await assertSessionHolder()` before transport.
+ * @example
+ * ```typescript
+ * await assertSessionHolder(root, session.id);
+ * ```
  */
 export async function assertSessionHolder(
   root = getProjectRoot(),

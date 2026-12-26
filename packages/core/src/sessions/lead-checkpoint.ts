@@ -186,9 +186,13 @@ function parseCheckpoint(value: unknown): LeadCrashCheckpoint | null {
 
 /**
  * Read the recorded incumbent without probing remote services or transferring authority.
+ * @remarks Check session liveness separately before giving this seat priority.
  * @param projectRoot - Project directory.
  * @returns The validated active checkpoint, or null when there is none.
- * @example Read the incumbent ID with `(await readActiveLeadSeat(root))?.sessionId`.
+ * @example
+ * ```typescript
+ * const incumbent = (await readActiveLeadSeat(root))?.sessionId;
+ * ```
  */
 export async function readActiveLeadSeat(projectRoot: string) {
   const accessor = await getTaskAccessor(projectRoot);
