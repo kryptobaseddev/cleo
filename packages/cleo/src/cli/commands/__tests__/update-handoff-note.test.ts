@@ -4,20 +4,29 @@
  *
  * @task T15639
  */
+import { hash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ResumeProjectAnchors } from '@cleocode/contracts';
+import type { ResumeLeadView, ResumeProjectAnchors } from '@cleocode/contracts/resume.js';
 import * as mergeTrain from '@cleocode/core/tasks/merge-train.js';
 import { formatProjectManifest } from '@cleocode/paths';
+import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
+import { callTool } from '@cleocode/runtime/gateway/mcp';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { readProjectResumeAnchors } from '../../../../../core/src/project-info.js';
+import { readResumeLead } from '../../../../../core/src/sessions/resume-board.js';
+import { readLeadHandoff } from '../../../../../core/src/sessions/resume-lead.js';
 import {
   createTestDb,
   seedTasks,
   type TestDbEnv,
 } from '../../../../../core/src/store/__tests__/test-db-helper.js';
 import { linkTaskPr } from '../../../../../core/src/tasks/pr-link.js';
+import { taskShowOperation } from '../../../../../core/src/tasks/show.js';
+import { updateTask } from '../../../../../core/src/tasks/update.js';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import { SessionHandler } from '../../../dispatch/domains/session.js';
 import { cliOutput } from '../../renderers/index.js';
 import { briefingCommand } from '../briefing.js';
 import { resumeCommand } from '../resume.js';
@@ -58,6 +67,12 @@ const handoff = {
   data: { prNumber: 317, savedNextAction: action, blockers },
 };
 
+function livePr(number: number, headRefOid: string) {
+  const nodes = [{ number, headRefOid }];
+  const pullRequests = { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes };
+  return JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } });
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   env = await createTestDb();
@@ -67,11 +82,7 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_IDENTITY_SEED', 'ab'.repeat(32));
   vi.stubEnv('CLEO_SESSION_GRADE', 'true');
   const head = 'a3'.repeat(20);
-  const nodes = [{ number: 317, headRefOid: head }];
-  const pullRequests = { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes };
-  const gh = vi
-    .spyOn(mergeTrain, 'runMergeTrainGh')
-    .mockResolvedValue(JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } }));
+  const gh = vi.spyOn(mergeTrain, 'runMergeTrainGh').mockResolvedValue(livePr(317, head));
   resetCliDispatcher();
   vi.spyOn(process, 'exit').mockImplementation((code) => {
     throw new Error(`process.exit(${code})`);
@@ -126,6 +137,366 @@ const latest = {
       .continuation?.latestNote,
 };
 type BoardReply = { summary: { projectAnchors: ResumeProjectAnchors } };
+
+const immediate =
+  'NEXT ACTION: merge #3372 when every shard is green and the lane records the T4594 AC1 verdict.';
+const queueText =
+  '#3366 at cd5598b4 (delta SAFE, T4534 AC1 pending), #3373 (fix eb7ce374 held unpushed), #3374 (CI rerun owed).';
+const constraints = 'Keep the release paused until the owner confirms. No deploy.';
+const withQueue = `${immediate} Queue after it: ${queueText} Holds: ${constraints}`;
+
+async function seedLegacyDirection(savedNextAction: string) {
+  const note = JSON.stringify({
+    leadHandoff: {
+      ...handoff.data,
+      sourceTaskIds: ['T001', 'T002'],
+      receiptId: 'Ref-0001',
+      revisionSha: 'a3'.repeat(20),
+      savedNextAction,
+    },
+  });
+  await seedTasks(env.accessor, [
+    { id: 'T001', title: 'Continuation', notes: [note, 'Later progress'] },
+  ]);
+  return note;
+}
+
+it.each([
+  'reader',
+  'CLI',
+  'MCP',
+])('T15816 hides confirmation from a live lead observer on the %s board', async (surface) => {
+  const text = 'Review #431.';
+  await seedLegacyDirection(text);
+  const mbx = await import('../../../../../core/src/orchestrate/agentmbx.js');
+  vi.stubEnv('CLEO_AGENT_ROLE', 'worker');
+  vi.spyOn(mbx, 'runnerOf').mockReturnValue(async () => ({
+    missing: false,
+    exitCode: 0,
+    stderr: '',
+    stdout: JSON.stringify({
+      key: 'handoff-note-project',
+      state: 'live',
+      epoch: 1,
+      evidence: null,
+      head: {
+        agent: 'lead',
+        host: 'box',
+        exp: '2099-01-01T00:00:00Z',
+        kind: 'owner',
+        authority: 'owner',
+      },
+      liveness: {
+        state: 'active',
+        authoritative: true,
+        scope: 'native',
+        heartbeat_age_s: 1,
+        stale_after_s: 600,
+        session: { session_id: 'incumbent-session' },
+      },
+    }),
+  }));
+  const board =
+    surface === 'reader'
+      ? await readResumeLead(env.tempDir)
+      : surface === 'CLI'
+        ? await cli(sessionCommand, 'board', '--lead', '--mbx')
+        : await viaMcp('lead', true, false);
+  expect(board).toMatchObject({
+    incumbent: { state: 'live' },
+    leadTransfer: { authorized: false },
+    status: 'unconfirmed',
+    ambiguousDirection: { text, boundPr: 317, namedPrs: [431] },
+  });
+  expect(board).not.toHaveProperty('ambiguousDirection.confirmCommand');
+  expect(JSON.stringify(board)).not.toContain('--confirm-direction');
+  if (surface === 'reader') {
+    const { TERMINAL_KEY_SOURCES } = await import(
+      '../../../../../core/src/sessions/terminal-identity.js'
+    );
+    for (const { kind, envVar } of TERMINAL_KEY_SOURCES)
+      if (kind === 'provider') vi.stubEnv(envVar, undefined);
+    vi.stubEnv('CODEX_THREAD_ID', 'incumbent-session');
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    vi.stubEnv('CLEO_AGENT_ID', 'lead');
+    expect((await readResumeLead(env.tempDir)).ambiguousDirection?.confirmCommand).toContain(
+      '--confirm-direction',
+    );
+  }
+});
+
+it('T15816 pages a 9 KB legacy direction on both boards and both resume surfaces', async () => {
+  const text = 'Review #431. ' + 'Δ'.repeat(4500);
+  const note = await seedLegacyDirection(text);
+  const read = 'cleo show T001 --recent-notes 1 --before-note 1 --field /data/task/notePage';
+  const current = (await view()) as ResumeLeadView;
+  for (const result of [
+    current,
+    await lead(),
+    await viaMcp('lead', false, false),
+    await viaMcp('resume', false, false),
+  ]) {
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+    expect(result).toMatchObject({
+      status: 'unconfirmed',
+      ambiguousDirection: {
+        text: expect.stringMatching(/^Review #431\. Δ+…$/u),
+        clipped: true,
+        read,
+        boundPr: 317,
+        namedPrs: [431],
+      },
+    });
+    expect(result).not.toHaveProperty('savedNextAction');
+    expect(result).not.toHaveProperty('handoff.data');
+    expect(JSON.stringify(result)).not.toContain(text);
+  }
+  expect(current.budget.bytes).toBeLessThanOrEqual(current.budget.limitBytes);
+  expect(
+    await taskShowOperation(env.tempDir, { taskId: 'T001', recentNotes: 1, beforeNote: 1 }),
+  ).toMatchObject({
+    data: { task: { notePage: { items: [note] } } },
+  });
+  await expect(
+    updateTask(
+      { taskId: 'T001', checkpointPr: 317, confirmDirection: hash('sha256', note, 'hex') },
+      env.tempDir,
+    ),
+  ).rejects.toMatchObject({
+    codeName: 'E_CHECKPOINT_TOO_LARGE',
+    fix: expect.stringContaining(read),
+  });
+});
+
+async function viaMcp(mode: 'lead' | 'resume', mbx = false, prs = true) {
+  const gateway = createGatewayHandler({ handlers: new Map([['session', new SessionHandler()]]) });
+  const reply = await callTool(gateway, 'cleo_session_board', { [mode]: true, mbx, prs });
+  return JSON.parse(reply.content[0]!.text).data;
+}
+
+it('T15816 separates the action, ordered queue and constraints before validating and binding the note', async () => {
+  const headSha = 'ab'.repeat(20);
+  vi.mocked(mergeTrain.runMergeTrainGh).mockResolvedValue(livePr(3372, headSha));
+  await linkTaskPr(
+    env.tempDir,
+    { taskId: 'T002', prNumber: 3372 },
+    {
+      readPr: async () => ({ headSha, state: 'OPEN', ciState: 'success' }),
+    },
+  );
+  const save = (note: string) =>
+    update('--checkpoint-pr', '3372', '--note', note, '--blocker', 'Review pending');
+  expect(await save(withQueue)).toMatchObject({ handoff: 'replaced' });
+  const fields = {
+    savedNextAction: immediate,
+    nextQueue: [
+      {
+        prNumber: 3366,
+        head: 'cd5598b4',
+        text: '#3366 at cd5598b4 (delta SAFE, T4534 AC1 pending), ',
+      },
+      { prNumber: 3373, head: 'eb7ce374', text: '#3373 (fix eb7ce374 held unpushed), ' },
+      { prNumber: 3374, text: '#3374 (CI rerun owed).' },
+    ],
+    blockers: ['Review pending', constraints],
+  };
+  expect(await lead()).toMatchObject({ handoff: { success: true, data: fields } });
+  expect(await view()).toMatchObject({ status: 'checked', ...fields });
+  await expect(save(withQueue.replace('#3372', '#3373'))).rejects.toThrow('process.exit(6)');
+  expect(await view()).toMatchObject(fields);
+  const task = await env.accessor.loadSingleTask('T001');
+  if (!task?.notes) throw new Error('Missing fixture checkpoint');
+  await env.accessor.upsertSingleTask({
+    ...task,
+    notes: task.notes.map((s) => s.replace('delta SAFE', 'changed')),
+  });
+  expect(await lead()).toMatchObject({
+    handoff: { success: false, error: { message: 'Checkpoint source changed.' } },
+  });
+});
+
+// Redacted Axiom token shapes. The old receipt covered the unsplit direction, including whitespace.
+it.each([
+  {
+    index: 128,
+    boundPr: 3366,
+    namedPrs: [],
+    text:
+      'Run 12345678901. NEXT ACTION: when that run is green (watch foo/bar-ambiguity and v1/items partner-variants) deploy b7ebed51'.padEnd(
+        1900,
+        ' ',
+      ) + 'Δ\n',
+  },
+  {
+    index: 130,
+    boundPr: 3366,
+    namedPrs: [3373, 3372, 3366, 3374, 3375],
+    text: 'NEXT ACTION: merge #3373 at e6e427b4 first when every shard is green. Then #3372 (head 6b0dece3, held), #3366, #3374, #3375'.padEnd(
+      736,
+      ' ',
+    ),
+  },
+  {
+    index: 134,
+    boundPr: 3372,
+    namedPrs: [3372, 3366, 3373, 3374],
+    text: withQueue.padEnd(788, ' '),
+  },
+  { index: 135, boundPr: 3372, namedPrs: [3372], text: immediate },
+])('T15816 restores /$index through the CLI, MCP and the receipt reader', async ({
+  index,
+  boundPr,
+  namedPrs,
+  text,
+}) => {
+  const heads = [3366, 3372, 3373, 3374, 3375].map((number, i) => ({
+    number,
+    headRefOid: String(i + 1).repeat(40),
+  }));
+  const head = heads.find((row) => row.number === boundPr)!.headRefOid;
+  const queue = JSON.stringify({
+    openPRs: heads.map(({ number, headRefOid }) => ({ number, head: headRefOid })),
+  });
+  const receipt = await linkTaskPr(
+    env.tempDir,
+    { taskId: 'T002', prNumber: boundPr },
+    {
+      readPr: async () => ({ headSha: head, state: 'OPEN', ciState: 'success' }),
+    },
+  );
+  const manifest = readProjectResumeAnchors(env.tempDir, 'handoff-note-project').sha256!;
+  const sourceTaskIds = ['T001', 'T002'];
+  const leadHandoff = {
+    sourceTaskIds,
+    prNumber: boundPr,
+    revisionSha: head,
+    receiptId: receipt.id,
+    blockers,
+    savedNextAction: text,
+  };
+  const queueDigest = hash(
+    'sha256',
+    JSON.stringify([
+      manifest,
+      sourceTaskIds,
+      queue,
+      receipt.id,
+      head,
+      receipt.ciState,
+      text,
+      blockers,
+    ]),
+    'hex',
+  );
+  const note = '2026-12-19 15:56:00 UTC: ' + JSON.stringify({ leadHandoff, queueDigest });
+  const stop = 'STOP: no release';
+  const hold = 'HOLD: no takeover';
+  await seedTasks(env.accessor, [
+    {
+      id: 'T002',
+      title: 'Queue root',
+      notes: ['2026-12-18 10:00:00 UTC: ' + stop, '2026-12-18 11:00:00 UTC: ' + hold, queue],
+    },
+    {
+      id: 'T001',
+      title: 'Continuation',
+      notes: [...Array.from({ length: index - 1 }, () => 'Progress'), note],
+    },
+  ]);
+  const repository = {
+    id: 'fixture',
+    ['p' + boundPr]: { number: boundPr, state: 'OPEN' },
+    pullRequests: { totalCount: heads.length, pageInfo: { hasNextPage: false }, nodes: heads },
+  };
+  vi.mocked(mergeTrain.runMergeTrainGh).mockResolvedValue(JSON.stringify({ data: { repository } }));
+  const checked = await readLeadHandoff(
+    'T001',
+    new Map([
+      ['T001', note],
+      ['T002', queue],
+    ]),
+    env.tempDir,
+    manifest,
+  );
+  const current = (await cli(resumeCommand, '--no-mbx')) as ResumeLeadView;
+  const resumed = await viaMcp('resume');
+  for (const result of [current, resumed]) {
+    expect(result).toMatchObject({
+      holds: [{ text: hold }, { text: stop }],
+      blockers,
+      prs: { heads },
+      transferAuthorized: false,
+    });
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(result.budget.limitBytes);
+  }
+  if (index === 135) {
+    expect(checked).toMatchObject({ success: true, data: leadHandoff });
+    for (const result of [current, resumed])
+      expect(result).toMatchObject({ status: 'checked', savedNextAction: text });
+    return;
+  }
+  const ambiguousDirection = {
+    text,
+    boundPr,
+    boundHead: head,
+    namedPrs,
+    confirmCommand: expect.stringMatching(
+      /^cleo update T001 --checkpoint-pr \d+ --confirm-direction [a-f0-9]{64}$/,
+    ),
+  };
+  expect(checked).toMatchObject({
+    success: false,
+    status: 'unconfirmed',
+    historicalBlockers: blockers,
+    ambiguousDirection,
+  });
+  const boards = [
+    await cli(sessionCommand, 'board', '--lead', '--prs', '--no-mbx'),
+    await viaMcp('lead'),
+  ];
+  for (const result of boards) {
+    expect(result).toMatchObject({
+      historicalBlockers: blockers,
+      openPrHeads: heads,
+      holds: { notes: [{ text: hold }, { text: stop }] },
+      recheckCursor: null,
+    });
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8192);
+  }
+  for (const result of [current, resumed, ...boards]) {
+    expect(result).toMatchObject({ status: 'unconfirmed', ambiguousDirection });
+    expect(result).not.toHaveProperty('savedNextAction');
+    expect(result).not.toHaveProperty('handoff.data');
+  }
+  if (index === 130) {
+    expect(current.ambiguousDirection?.queue).toMatchObject([
+      { prNumber: 3373, head: 'e6e427b4' },
+      { prNumber: 3372, head: '6b0dece3' },
+      { prNumber: 3366 },
+      { prNumber: 3374 },
+      { prNumber: 3375 },
+    ]);
+  }
+  if (index === 134)
+    expect(current.ambiguousDirection).toMatchObject({
+      actionText: immediate,
+      queue: [
+        { prNumber: 3366, head: 'cd5598b4' },
+        { prNumber: 3373, head: 'eb7ce374' },
+        { prNumber: 3374 },
+      ],
+      constraints: [constraints],
+    });
+  const confirm = current.ambiguousDirection?.confirmCommand?.split(' ').slice(3);
+  if (!confirm) throw new Error('Missing confirmation command');
+  expect(await update(...confirm)).toMatchObject({ handoff: 'replaced' });
+  expect(await view()).toMatchObject({
+    savedNextAction: `Review PR #${boundPr} against the saved direction and all holds.`,
+    blockers: expect.arrayContaining([...blockers, hold, stop, text]),
+    checkpoint: { pr: { number: boundPr } },
+  });
+  await expect(update(...confirm)).rejects.toThrow('process.exit(6)');
+});
 
 it('refuses a handoff saved offline until its PR head is checked (T15814)', async () => {
   vi.mocked(mergeTrain.runMergeTrainGh).mockRejectedValue(new Error('offline'));

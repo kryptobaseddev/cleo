@@ -5,6 +5,7 @@
  * @task T15739
  */
 
+import type { LeadQueueItem } from '@cleocode/contracts/resume.js';
 import { TASK_STATUSES, type TaskStatus } from '@cleocode/contracts/status-registry.js';
 
 const NOTE_STAMP_RE = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC: /;
@@ -21,6 +22,7 @@ const PR_HANDOFF_KEYS = new Set([
   'receiptId',
   'blockers',
   'savedNextAction',
+  'nextQueue',
   'savedPrQueue',
 ]);
 const SAVED_PR_QUEUE_KEYS = new Set(['source', 'entries']);
@@ -55,6 +57,8 @@ export interface ParsedPrLeadHandoff {
   blockers: string[];
   /** Next action saved by the lead. */
   savedNextAction: string;
+  /** Subsequent PRs, including the original conditions on each. */
+  nextQueue?: LeadQueueItem[];
   /** Optional saved PR queue snapshot when recorded alongside the handoff. */
   savedPrQueue?: ParsedSavedPrQueue;
 }
@@ -178,6 +182,27 @@ function parseSavedPrQueue(value: unknown): ParsedSavedPrQueue | null {
   return { source, entries: parsed };
 }
 
+const NEXT_QUEUE_KEYS = new Set(['prNumber', 'head', 'text']);
+
+/** Validate the same ordered prose queue on the task note and the crash copy. */
+export function isLeadQueue(value: unknown): value is LeadQueueItem[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (row) =>
+        isPlainObject(row) &&
+        hasOnlyAllowedKeys(row, NEXT_QUEUE_KEYS) &&
+        typeof row.prNumber === 'number' &&
+        Number.isSafeInteger(row.prNumber) &&
+        row.prNumber > 0 &&
+        (row.head === undefined ||
+          (typeof row.head === 'string' && /^[a-f0-9]{7,64}$/i.test(row.head))) &&
+        isNonblankString(row.text),
+    )
+  );
+}
+
 function parseHandoffPayload(value: unknown): ParsedPrLeadHandoff | ParsedTaskLeadHandoff | null {
   if (!isPlainObject(value)) return null;
   const sourceTaskIds = parseSourceIds(value.sourceTaskIds);
@@ -191,7 +216,8 @@ function parseHandoffPayload(value: unknown): ParsedPrLeadHandoff | ParsedTaskLe
     'revisionSha' in value &&
     'receiptId' in value
   ) {
-    const { prNumber, revisionSha, receiptId, savedPrQueue: rawQueue } = value;
+    const { prNumber, revisionSha, receiptId, nextQueue, savedPrQueue: rawQueue } = value;
+    if (nextQueue !== undefined && !isLeadQueue(nextQueue)) return null;
     if (
       typeof prNumber === 'number' &&
       Number.isSafeInteger(prNumber) &&
@@ -214,6 +240,7 @@ function parseHandoffPayload(value: unknown): ParsedPrLeadHandoff | ParsedTaskLe
         receiptId,
         blockers,
         savedNextAction,
+        ...(nextQueue && { nextQueue }),
         ...(savedPrQueue !== undefined ? { savedPrQueue } : {}),
       };
     }

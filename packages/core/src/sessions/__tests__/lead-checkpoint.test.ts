@@ -634,6 +634,28 @@ echo '${JSON.stringify({ data: { repository } })}'
     });
   });
 
+  it('T15816 preserves the separate queue and holds across a crash checkpoint refresh', async () => {
+    const action = 'Review PR #430.';
+    const later = '#431 at e6e427b4 after approval.';
+    const hold = 'STOP: no deployment.';
+    await updateTask(
+      { taskId: 'T1', notes: `${action} Then ${later} Holds: ${hold}`, checkpointPr: 430 },
+      env.tempDir,
+      env.accessor,
+    );
+    await refreshLeadCrashCheckpoint(env.tempDir, LEAD, { force: true });
+    expect((await readLeadCrashCheckpoint(env.tempDir))?.intent).toMatchObject({
+      savedNextAction: action,
+      nextQueue: [{ prNumber: 431, head: 'e6e427b4', text: later }],
+      blockers: [hold],
+    });
+    expect(await readResumeLead(env.tempDir, false)).toMatchObject({
+      handoffState: 'held',
+      handoff: { success: false },
+      holds: { notes: [{ text: hold }] },
+    });
+  });
+
   it('commits intent atomically and a fresh reader recovers every seeded item with its age', async () => {
     const db = getNativeTasksDb(env.tempDir);
     if (!db) throw new Error('fixture store is not open');

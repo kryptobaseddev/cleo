@@ -12,6 +12,8 @@ import {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   ActionPrStatus,
+  AmbiguousDirection,
+  LeadQueueItem,
   ResumeLeadCheckpoint,
   ResumeLeadChecks,
   ResumeLeadHandoff,
@@ -23,10 +25,12 @@ import { isSettledChild, TASK_STATUSES } from '@cleocode/contracts/status-regist
 import { readPortableProjectId } from '@cleocode/paths';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import type { MergeTrainGhOptions, TrainPr } from '../tasks/merge-train.js';
 import {
   isHandoffNote,
+  isLeadQueue,
   newestLeadHandoff,
   noteValue,
   parseLeadCheckpointNote,
@@ -58,6 +62,7 @@ const continuationNote = z.object({
         revisionSha: revision,
         receiptId: receipt,
         ...actionFields,
+        nextQueue: z.custom<LeadQueueItem[]>(isLeadQueue).optional(),
         savedPrQueue: z
           .object({
             source: z.enum(['declared', 'listing']),
@@ -266,6 +271,7 @@ async function linkedSource(
         revisionSha,
         link.ciState,
         // Preserve existing checkpoint digests byte-for-byte when absent.
+        ...(action.nextQueue ? ['nextQueue', JSON.stringify(action.nextQueue)] : []),
         ...(action.savedPrQueue ? [JSON.stringify(action.savedPrQueue)] : []),
         ...(headsUnverified ? ['headsUnverified'] : []),
       ]),
@@ -323,7 +329,76 @@ export function targetFix(pr?: number, short = false) {
   const target = `Name only PR #${pr}.`;
   return short
     ? target
-    : `${target} Write other numbers in words, for example "every thirty seconds" or "three comments". Keep numeric details in a separate note before the checkpoint.`;
+    : `${target} Put later PRs after "Queue after it: #..." and conditions in --blocker. Write other numbers in words, for example "every thirty seconds" or "three comments".`;
+}
+
+// These references are for display only. Never use them for a lookup, receipt or target choice.
+function queueItems(text: string): LeadQueueItem[] {
+  const refs = [
+    ...text.matchAll(
+      /(?:#|\bPR[\s:-]*#?|\bpull(?: request[\s:]|s?\/)\s*#?|\bgh\s+pr\s+\w+\s+)([1-9]\d{0,9})\b/gi,
+    ),
+  ];
+  return refs.map((ref, index) => {
+    const entry = text.slice(ref.index, refs[index + 1]?.index);
+    const head = /(?:\b(?:at|head|fix)\s+|@)([a-f\d]{7,64})\b/i.exec(entry)?.[1];
+    return { prNumber: Number(ref[1]), ...(head && { head }), text: entry };
+  });
+}
+
+// Only split literal section boundaries. An unmarked second target stays in the strict validator.
+function splitDirection(text: string) {
+  const holds = /(?:^|(?<=[.!?])\s+|(?<=[\r\n])[ \t]*)Holds:\s*(?=\S)/iu.exec(text);
+  const constraints = holds ? [text.slice(holds.index + holds[0].length).trim()] : [];
+  const before = holds ? text.slice(0, holds.index).trimEnd() : text;
+  const marker =
+    /(?:(?<=[.!?])\s+|(?<=[\r\n])[ \t]*)(?:Queue after it:\s*|Then\s+)(?=(?:PR\s*)?#[1-9]\d{0,9}\b)/iu.exec(
+      before,
+    );
+  const nextQueue = marker ? queueItems(before.slice(marker.index + marker[0].length)) : [];
+  const action = marker ? before.slice(0, marker.index).trimEnd() : before;
+  return { action, nextQueue, constraints };
+}
+
+/** Preserve an unverifiable PR direction, including every byte of the original instruction. */
+export function ambiguousDirection(
+  saved: ResumeLeadCheckpoint,
+  note: string,
+  read?: string,
+  readOnly = false,
+): AmbiguousDirection | undefined {
+  if ('kind' in saved || !checkpointAction(saved).conflict) return;
+  const text = saved.savedNextAction;
+  const { action, nextQueue, constraints } = splitDirection(text);
+  const refs = queueItems(text);
+  const namedPrs = [...new Set(refs.map(({ prNumber }) => prNumber))];
+  const immediate = action.slice(Math.max(0, action.search(/\bNEXT ACTION:/i)));
+  const first = queueItems(immediate);
+  const queue = first.some((row) => row.prNumber !== saved.prNumber)
+    ? [...first, ...nextQueue]
+    : nextQueue;
+  // The original stays whole. Repeating its sections can exceed the 8 KiB view on its own.
+  const preview = {
+    namedPrs,
+    ...(action !== text && { actionText: immediate }),
+    queue: queue.map(({ text: _, ...ref }) => ref),
+    constraints,
+  };
+  const task = shellQuote(saved.sourceTaskIds[0]);
+  return {
+    text,
+    boundPr: saved.prNumber,
+    boundHead: saved.revisionSha,
+    ...(Buffer.byteLength(JSON.stringify(preview)) <= 1024
+      ? preview
+      : {
+          namedPrs: namedPrs.slice(0, 32),
+          read: read ?? `cleo show ${task} --field /data/task/notes`,
+        }),
+    ...(!readOnly && {
+      confirmCommand: `cleo update ${task} --checkpoint-pr ${saved.prNumber} --confirm-direction ${hash('sha256', note, 'hex')}`,
+    }),
+  };
 }
 
 // Prose and command flags cannot reliably distinguish a second PR from an
@@ -368,6 +443,7 @@ export async function linkedCheckpointNote(
   >,
   rootNotes: Readonly<Record<string, number>>,
   refuse?: (reason: string, fix?: string) => never,
+  confirmationRead?: string,
 ) {
   const parsed = z
     .object({
@@ -384,9 +460,19 @@ export async function linkedCheckpointNote(
   const {
     checkpointPr,
     checkpointTask,
-    notes: savedNextAction,
+    notes: direction,
     checkpointBlockers: blockers,
   } = parsed.data;
+  // Never let a section label inside a command hide a different target or repository.
+  const {
+    action: savedNextAction,
+    nextQueue,
+    constraints,
+  } = checkpointPr && !/\bgh\b|--repo\b|\x60/i.test(direction)
+    ? splitDirection(direction)
+    : { action: direction, nextQueue: [], constraints: [] };
+  if (!savedNextAction.trim()) return refuse?.('Supply one action before the queue or holds.');
+  blockers.push(...constraints);
   const conflict = checkpointConflict(savedNextAction, checkpointPr);
   if (conflict) {
     // @sync-invariant none:input-shape Reject contradictory prose before appending a note.
@@ -429,7 +515,12 @@ export async function linkedCheckpointNote(
   }
   const headsUnverified = live ? undefined : true;
   if (source.ciState !== 'success') blockers.push(`PR #${checkpointPr} CI: ${source.ciState}`);
-  const leadHandoff: ResumeLeadHandoff = { ...source.identity, blockers, savedNextAction };
+  const leadHandoff: ResumeLeadHandoff = {
+    ...source.identity,
+    blockers,
+    savedNextAction,
+    ...(nextQueue.length > 0 && { nextQueue }),
+  };
   // The order of the tuples is significant. Only a declared row can supply
   // a disposition. Do not copy arbitrary PR text or infer priority from prose.
   const encode = (queue: ResumeLeadHandoff['savedPrQueue'], listing?: LiveHeads) => {
@@ -453,7 +544,7 @@ export async function linkedCheckpointNote(
       });
       // Declared dispositions are part of the instruction. Never downgrade
       // them silently to a heads-only checksum.
-      return boundedCheckpoint(packed, [root]);
+      return boundedCheckpoint(packed, [root], confirmationRead);
     }
   } else if (live) {
     if (live.nodes.length > 1) {
@@ -471,7 +562,7 @@ export async function linkedCheckpointNote(
   }
   // If the optional comparison would displace instructions or holds, keep
   // the complete local checkpoint and let the comparison remain unknown.
-  return boundedCheckpoint(encode(undefined), [root]);
+  return boundedCheckpoint(encode(undefined), [root], confirmationRead);
 }
 
 // The lead board shares one copy of the action between the note and the handoff,
@@ -485,15 +576,15 @@ function checkpointBytes(note: string) {
 }
 
 /** Refuse an oversized checkpoint by its size, never as a failed binding (T15702). */
-function boundedCheckpoint(note: string, roots: readonly string[]) {
+function boundedCheckpoint(note: string, roots: readonly string[], confirmationRead?: string) {
   const bytes = checkpointBytes(note);
   if (bytes <= MAX_CHECKPOINT_NOTE_BYTES) return note;
   // This is our own encoded wrapper. Measure the escaped contributions,
   // including multibyte characters, only on the rejection path.
-  const { savedNextAction, blockers, savedPrQueue } = JSON.parse(note)
+  const { savedNextAction, blockers, savedPrQueue, nextQueue } = JSON.parse(note)
     .leadHandoff as ResumeLeadHandoff;
   const weight = (value: unknown) => Buffer.byteLength(JSON.stringify(JSON.stringify(value)));
-  const notes = weight(savedNextAction);
+  const notes = weight(savedNextAction) + (nextQueue ? weight(nextQueue) : 0);
   const holds = weight(blockers);
   const queue = savedPrQueue ? weight(savedPrQueue) : 0;
   const field = queue > Math.max(notes, holds) ? 'openPRs' : holds > notes ? 'blockers' : 'notes';
@@ -504,8 +595,9 @@ function boundedCheckpoint(note: string, roots: readonly string[]) {
     {
       codeName: 'E_CHECKPOINT_TOO_LARGE',
       // Holds stay in the typed note, where every board read shows them.
-      fix:
-        field === 'openPRs'
+      fix: confirmationRead
+        ? `Read the original direction with ${confirmationRead}. Save a shorter checkpoint with --note and preserve every hold in --blocker.`
+        : field === 'openPRs'
           ? `Check openPRs[].disposition and the declared queue size on ${roots[0]}. Keep every hold. Shortening --note alone cannot reduce the saved queue.`
           : field === 'blockers'
             ? 'Keep every hold in --blocker. Shorten repeated explanations, preserving the condition for lifting each hold.'
@@ -534,6 +626,9 @@ type CheckedHandoff = EngineResult<ResumeLeadCheckpoint> & {
   headsUnverified?: true;
   unboundQueue?: string;
   drifted?: ResumeLeadCheckpoint;
+  ambiguousDirection?: AmbiguousDirection;
+  status?: 'unconfirmed';
+  historicalBlockers?: readonly string[];
 };
 
 // Pre-T15589 writers put context and instructions in one field. Split only at
@@ -623,16 +718,26 @@ export async function readLeadHandoff(
     manifest,
     confirmedMerged,
   );
-  if (!checked.success) return checked;
-  const saved = checked.data;
+  const saved = checked.success ? checked.data : checked.drifted;
+  if (!saved) return checked;
   const { action, context, conflict } = checkpointAction(saved);
-  if (conflict)
-    // @sync-invariant none:local-only Keep the historical note available for inspection.
-    return engineError('E_VALIDATION', conflict, {
+  if (conflict) {
+    const ambiguous = ambiguousDirection(saved, notes.get(continuation) ?? '');
+    if (!checked.success && !ambiguous) return checked;
+    // @sync-invariant none:local-only Preserve the stored instruction for inspection.
+    const refused = engineError<ResumeLeadCheckpoint>('E_VALIDATION', conflict, {
       details: 'context-only',
       fix: targetFix('kind' in saved ? undefined : saved.prNumber),
     });
-  if (action && context)
+    if (!ambiguous) return refused;
+    return {
+      ...(checked.success ? refused : { ...checked, drifted: undefined }),
+      status: 'unconfirmed',
+      historicalBlockers: saved.blockers,
+      ambiguousDirection: ambiguous,
+    };
+  }
+  if (checked.success && action && context)
     return { ...checked, data: { ...saved, savedNextAction: action, historicalContext: context } };
   return checked;
 }
@@ -712,6 +817,7 @@ async function readCheckpointSource(
     : [];
   if (
     saved.savedPrQueue ||
+    saved.nextQueue ||
     lead !== continuation ||
     queue === lead ||
     matches.length !== 1 ||

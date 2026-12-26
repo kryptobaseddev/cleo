@@ -3467,7 +3467,8 @@ describe('project anchors beyond recent sessions', () => {
             );
             continuation({ savedNextAction: padded });
             const crowded = await dense();
-            expect(crowded?.savedNextAction).toBe(padded);
+            expect(crowded?.ambiguousDirection?.text).toBe(padded);
+            expect(crowded).not.toHaveProperty('savedNextAction');
             expect(crowded?.holds).toEqual(baseline.holds);
             expect(crowded?.holds).toContainEqual(
               expect.objectContaining({
@@ -3675,9 +3676,10 @@ describe('project anchors beyond recent sessions', () => {
             expect(view).toMatchObject({
               status: 'unconfirmed',
               statusReason: expect.stringContaining(hint),
-              savedNextAction: action,
+              ambiguousDirection: { text: action, boundPr: 430, namedPrs: [429, 430, 431] },
               transferAuthorized: false,
             });
+            expect(view).not.toHaveProperty('savedNextAction');
             expect(view?.statusReason).not.toMatch(/merged|closed|#431/);
             expect(gh).toHaveBeenCalledTimes(2);
             expect(JSON.stringify(gh.mock.calls)).not.toContain('p429:pullRequest');
@@ -5179,6 +5181,35 @@ describe('project anchors beyond recent sessions', () => {
         continuation({ savedNextAction: text });
         expect((await refused()).roots[0]?.note).toContain(text);
       }
+    });
+
+    it('T15816 T15589 keeps a long legacy STOP once and pins its original note within the byte ceiling', async () => {
+      const { computeLeadContinuity } = await import('../resume-board.js');
+      const savedNextAction = 'Review #431. Holds: STOP ' + 'x'.repeat(4200);
+      const entry = stamp + JSON.stringify({ leadHandoff: { ...saved, savedNextAction } });
+      expect(Buffer.byteLength(JSON.stringify(entry))).toBeLessThan(5120);
+      note('T9001', entry);
+      const board = await refused();
+      const view = await computeLeadContinuity(root, { mbx: false, prs: false });
+      if (!view) throw new Error('Expected lead view');
+      for (const result of [board, view]) {
+        expect(result).toMatchObject({
+          status: 'unconfirmed',
+          ambiguousDirection: {
+            text: savedNextAction,
+            boundPr: 430,
+            namedPrs: [431],
+            read: 'cleo show T9001 --recent-notes 1 --before-note 1 --field /data/task/notePage',
+          },
+        });
+        expect(result).not.toHaveProperty('savedNextAction');
+        expect(result).not.toHaveProperty('ambiguousDirection.constraints');
+        expect(JSON.stringify(result).split('x'.repeat(4200))).toHaveLength(2);
+      }
+      const { budget, ...body } = view;
+      expect(budget.bytes).toBe(Buffer.byteLength(JSON.stringify(body)));
+      expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(budget.limitBytes);
+      expect(budget.limitBytes).toBeLessThanOrEqual(8192);
     });
 
     it('T15589 keeps exact historical context when unrelated numbers disqualify the action', async () => {
