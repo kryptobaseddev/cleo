@@ -2319,7 +2319,16 @@ describe('project anchors beyond recent sessions', () => {
           root,
         );
       };
-      beforeEach(() => {
+      const openHead = async (number: number) => {
+        const train = await import('../../tasks/merge-train.js');
+        const nodes = [{ number, headRefOid: head }];
+        const pullRequests = { totalCount: 1, pageInfo: { hasNextPage: false }, nodes };
+        vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(
+          JSON.stringify({ data: { repository: { id: 'repo', pullRequests } } }),
+        );
+      };
+      beforeEach(async () => {
+        await openHead(430);
         note('T9001', 'Historical lead note. Zero open PRs.');
         queue({ number: 430, head });
       });
@@ -2634,6 +2643,7 @@ describe('project anchors beyond recent sessions', () => {
       });
 
       it.each([42, 430])('T15589 refuses ambiguous numbers for PR %i', async (target) => {
+        await openHead(target);
         queue({ number: target, head });
         await linkTaskPr(
           root,
@@ -2889,6 +2899,19 @@ describe('project anchors beyond recent sessions', () => {
             },
           });
         const live = () => readResumeLead(root, false, true);
+
+        it('T15814 refuses a moved secondary head before saving the declared queue', async () => {
+          const train = await import('../../tasks/merge-train.js');
+          const gh = vi.spyOn(train, 'runMergeTrainGh').mockResolvedValue(listing('d'.repeat(40)));
+          await link();
+          declare('');
+          await expect(save()).rejects.toMatchObject({
+            message: expect.stringContaining('PR #431 moved or closed.'),
+            fix: expect.stringContaining('cleo review refresh --task T9002'),
+          });
+          expect(gh).toHaveBeenCalledTimes(1);
+          expect((await read()).roots[0]?.total).toBe(1);
+        });
 
         it.each([
           ['listing', 25, 5500],
@@ -3681,6 +3704,7 @@ describe('project anchors beyond recent sessions', () => {
           try {
             await link();
             declare('');
+            gh.mockResolvedValueOnce(listing());
             await save();
             const board = await live();
             expect(board.handoff).toMatchObject({
@@ -3716,6 +3740,7 @@ describe('project anchors beyond recent sessions', () => {
           try {
             await link();
             declare('');
+            gh.mockResolvedValueOnce(listing());
             await save();
             expect(await live()).toMatchObject({
               handoff: { success: false },
@@ -3755,7 +3780,7 @@ describe('project anchors beyond recent sessions', () => {
             await link();
             declare();
             const { task } = await save();
-            expect(gh).not.toHaveBeenCalled();
+            expect(gh).toHaveBeenCalledTimes(1);
             const latest = task.notes?.at(-1);
             expect(latest).toContain(JSON.stringify(declared));
             expect(latest).not.toContain('unrelated source text');
@@ -3852,6 +3877,9 @@ describe('project anchors beyond recent sessions', () => {
         });
 
         it('identifies oversized notes and blockers even with a declared queue', async () => {
+          vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockResolvedValue(
+            listing(),
+          );
           const { updateTask } = await import('../../tasks/update.js');
           await link();
           declare('short');
@@ -3880,6 +3908,9 @@ describe('project anchors beyond recent sessions', () => {
         });
 
         it('binds the saved queue and rejects edited or ambiguous evidence', async () => {
+          vi.spyOn(await import('../../tasks/merge-train.js'), 'runMergeTrainGh').mockResolvedValue(
+            listing(),
+          );
           await link();
           declare('short');
           const { task } = await save();
@@ -3895,7 +3926,7 @@ describe('project anchors beyond recent sessions', () => {
         });
       });
 
-      it('T15627 uses a complete listing only when the root has no declared queue', async () => {
+      it('T15627 saves the listing digest only when the root has no declared queue', async () => {
         const train = await import('../../tasks/merge-train.js');
         const gh = vi.spyOn(train, 'runMergeTrainGh').mockRejectedValue(new Error('offline'));
         const listing = (revision: string, more = false) =>
@@ -3915,7 +3946,7 @@ describe('project anchors beyond recent sessions', () => {
         try {
           await link();
           await save();
-          expect(gh).not.toHaveBeenCalled();
+          expect(gh).toHaveBeenCalledTimes(1);
           note('T9002', 'Separate hold');
           for (const incomplete of ['offline', 'malformed', 'partial']) {
             if (incomplete !== 'offline')
@@ -3943,7 +3974,7 @@ describe('project anchors beyond recent sessions', () => {
             expect(view?.statusReason).toContain('cleo update T9001 --checkpoint-pr 430');
           }
           gh.mockResolvedValueOnce(listing('f'.repeat(40)));
-          await expect(save()).rejects.toThrow('no longer open');
+          await expect(save()).rejects.toThrow('PR #430 moved or closed.');
           gh.mockResolvedValueOnce(listing(head));
           await save();
           gh.mockResolvedValueOnce(listing(head).replace('"repo"', '"another-repo"'));

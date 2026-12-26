@@ -65,13 +65,12 @@
  * @task T12634
  */
 
-import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
 import type { CiChecksConfig, CiJobRequirements } from '@cleocode/contracts/project-context.js';
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 import { similarityScore } from '../docs/slug-similarity.js';
 import { resolveDefaultBranch } from '../git/base-ref.js';
 import { isGitWorkTree } from '../git/work-tree.js';
@@ -3212,7 +3211,7 @@ export function missingPrHunk(
 ): string | null {
   const read = (args: readonly string[]): string | null => {
     try {
-      return execFileSync(
+      return execQuerySync(
         'git',
         args,
         boundedExecOptions({
@@ -3319,7 +3318,7 @@ function defaultOnDefaultBranch(sha: string, cwd: string): { ref: string | null;
 export function ghDefaultBranch(cwd: string): string | null {
   if (!isGhCliAvailable()) return null;
   try {
-    const name = execFileSync(
+    const name = execQuerySync(
       'gh',
       ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'],
       boundedExecOptions({
@@ -3393,7 +3392,7 @@ export function defaultFirstParentOf(sha: string, cwd: string): string | null {
 
 function gitRead(cwd: string, args: readonly string[]): string | null {
   try {
-    return execFileSync(
+    return execQuerySync(
       'git',
       args,
       boundedExecOptions({
@@ -3411,7 +3410,7 @@ function gitRead(cwd: string, args: readonly string[]): string | null {
 function ghApi(path: string, cwd: string): unknown {
   try {
     return JSON.parse(
-      execFileSync(
+      execQuerySync(
         'gh',
         ['api', path],
         boundedExecOptions({
@@ -3510,7 +3509,7 @@ export async function defaultFetchJobLog(jobId: number, cwd: string): Promise<st
       '--allow-escape-sequences',
       `repos/{owner}/{repo}/actions/jobs/${jobId}/logs`,
     ];
-    return execFileSync(
+    return execQuerySync(
       'gh',
       args,
       boundedExecOptions({

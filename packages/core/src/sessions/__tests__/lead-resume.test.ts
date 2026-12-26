@@ -15,6 +15,7 @@ import { getTaskAccessor } from '../../store/data-accessor.js';
 import {
   addLeadDirective,
   captureSessionHolds,
+  listLeadDirectives,
   retireLeadDirective,
 } from '../../store/lead-directives.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
@@ -22,6 +23,7 @@ import * as train from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import { taskShowOperation } from '../../tasks/show.js';
 import { updateTask } from '../../tasks/update.js';
+import { parseLeadCheckpointNote } from '../handoff-note.js';
 import { readLeadStartup } from '../lead-startup.js';
 import {
   computeFittedResumeBoard,
@@ -238,6 +240,90 @@ afterEach(async () => {
 });
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
+  it.each([
+    'single',
+    'multiple',
+    'receipt only',
+  ])('T15814 Axiom T4009/132–133 refuses a moved head and marks an offline save (%s)', async (source) => {
+    const link = await linkTaskPr(
+      root,
+      { taskId: 'T4010', prNumber: 430 },
+      { readPr: async () => ({ headSha: HEAD, state: 'OPEN', ciState: 'success' }) },
+    );
+    const rows = [{ number: 430, head: HEAD, receiptId: link.id }];
+    const other = { number: 431, head: 'c'.repeat(40), disposition: 'Await review' };
+    const openPRs = source === 'multiple' ? [other, ...rows] : rows;
+    note('T4010', source === 'receipt only' ? DIRECTIVE : JSON.stringify({ openPRs }));
+    note('T4009', ...Array.from({ length: 131 }, (_, i) => `Progress ${i}`));
+    const save = () =>
+      updateTask(
+        {
+          taskId: 'T4009',
+          notes: 'Review PR #430',
+          checkpointPr: 430,
+          checkpointBlockers: BLOCKERS,
+        },
+        root,
+      );
+    const nodes = openPRs.map(({ number, head }) => ({ number, headRefOid: head }));
+    const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+      JSON.stringify({
+        data: {
+          repository: {
+            id: 'repo',
+            p430: { number: 430, state: 'OPEN' },
+            pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+          },
+        },
+      }),
+    );
+    gh.mockClear();
+    const first = await save();
+    expect(first.task.notes).toHaveLength(132);
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect(first.task.notes?.at(-1)).not.toContain('headsUnverified');
+    expect(await read()).toMatchObject({ status: 'checked' });
+
+    // gh pr update-branch moves the head without changing the local receipt or root.
+    const target = nodes.find((row) => row.number === 430)!;
+    target.headRefOid = 'b'.repeat(40);
+    gh.mockClear();
+    await expect(save()).rejects.toMatchObject({
+      message: expect.stringContaining('#430'),
+      fix: expect.stringContaining('cleo review refresh --task T4010'),
+    });
+    expect(gh).toHaveBeenCalledTimes(1);
+    const accessor = await getTaskAccessor(root);
+    expect((await accessor.loadSingleTask('T4009'))?.notes).toEqual(first.task.notes);
+
+    gh.mockClear()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('offline'));
+    const next = await save();
+    expect(gh).toHaveBeenCalledTimes(1);
+    expect(next.task.notes).toHaveLength(133);
+    const stored = next.task.notes?.at(-1) ?? '';
+    expect(parseLeadCheckpointNote(stored)).toMatchObject({
+      headsUnverified: true,
+      leadHandoff: { revisionSha: HEAD, receiptId: link.id, blockers: BLOCKERS },
+    });
+    for (const prs of [true, false]) {
+      expect(await read(prs)).toMatchObject({
+        status: 'unconfirmed',
+        checkpoint: { freshness: 'unknown', pr: { number: 430, head: HEAD, state: 'unknown' } },
+        blockers: BLOCKERS,
+      });
+    }
+    expect(await read()).toMatchObject({
+      status: 'unconfirmed',
+      checkpoint: { freshness: 'stale', prChanges: { headMoved: [430] } },
+    });
+    target.headRefOid = HEAD;
+    expect((await read())?.status).toBe(source === 'receipt only' ? 'unconfirmed' : 'checked');
+    note('T4009', stored.replace(',"headsUnverified":true', ''));
+    expect((await read(false))?.statusReason).toContain('Checkpoint source changed.');
+  });
+
   it.each([
     334, 400,
   ])('T15799 recovers the pre-T15589 handoff at /128 naming PR #%i', async (pr) => {
@@ -524,6 +610,8 @@ describe('cleo resume leads with the typed handoff (T15646)', () => {
 
   it('shows 45 STOPs whole on the lead board with --prs and a matching handoff (T15642)', async () => {
     await addStops(0, 45);
+    const directives = await listLeadDirectives(root);
+    expect(new Set(directives.map((d) => d.createdAt)).size).toBe(45);
     const board = await readResumeLead(root, false, true);
     expect(bytes(board)).toBeLessThanOrEqual(8192);
     expect(board.directives?.current.map((d) => d.text)).toEqual(

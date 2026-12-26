@@ -14,13 +14,14 @@ import type { GoalStartProvenance, Session } from '@cleocode/contracts';
 import { listLeadRecords } from '../orchestrate/lead-records.js';
 import { isOwnerSessionMark } from '../security/owner-override-auth.js';
 import { isSpawnedWorkerSession, spawnHandleTaskId } from '../sessions/retire-worker-session.js';
-import { resolveTerminalKeys } from '../sessions/terminal-identity.js';
+import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   getSession,
   getSessionOwnerAuth,
   isChildSession,
   isImplicitSession,
+  readProviderBinding,
   resolveBoundSession,
 } from '../store/session-store.js';
 
@@ -34,6 +35,8 @@ export type GoalStartDecision =
       readonly authority: GoalStartAuthority;
       /** The caller's harness session, which the runtime ties the goal to; `null` when unknown. */
       readonly harnessSessionId: string | null;
+      /** Dispatcher provider for this same session, when known. */
+      readonly provider: string | undefined;
     }
   | {
       readonly allowed: false;
@@ -104,16 +107,37 @@ async function recordedAuthority(
     : null;
 }
 
-/**
- * The harness session id behind a CLEO session: its lead record's, else the one
- * the harness exports. `null` for a harness that exports none (OpenCode, Kimi, a
- * plain terminal): a CLEO id names no harness session, so it never stands in.
- */
-function harnessSessionOf(root: string, sessionId: string | null): string | null {
+/** Take the session id and its provider from the same lead record or terminal key. */
+function harnessSessionOf(root: string, sessionId: string | null) {
   const record = listLeadRecords(root).find((r) => r.cleoSessionId === sessionId);
-  if (record) return record.providerSessionId;
-  const provider = resolveTerminalKeys().find((k) => k.kind === 'provider');
-  return provider ? provider.key.slice(`env:${provider.source}=`.length) : null;
+  if (record)
+    return {
+      harnessSessionId: record.providerSessionId,
+      provider: TERMINAL_KEY_SOURCES.find((s) => s.mailboxCli === record.providerCli)?.origin,
+    };
+  const key = resolveTerminalKeys().find((k) => k.kind === 'provider');
+  return {
+    harnessSessionId: key ? key.key.slice(`env:${key.source}=`.length) : null,
+    provider: TERMINAL_KEY_SOURCES.find((s) => s.envVar === key?.source)?.origin,
+  };
+}
+
+/** Resolve an explicit delegation only from an unambiguous active project binding. */
+export async function delegatedGoalProvider(
+  root: string,
+  target: string,
+): Promise<string | undefined> {
+  // An agent-qualified key is not a harness session id.
+  if (target.includes('|')) return;
+  let provider: string | undefined;
+  for (const source of TERMINAL_KEY_SOURCES) {
+    if (source.kind !== 'provider') continue;
+    const owner = await readProviderBinding(`env:${source.envVar}=${target}`, root);
+    if (!owner || (await getSession(owner, root))?.status !== 'active') continue;
+    if (provider) return;
+    provider = source.origin;
+  }
+  return provider;
 }
 
 /**
@@ -125,7 +149,7 @@ function harnessSessionOf(root: string, sessionId: string | null): string | null
 export async function resolveGoalStartAuthority(projectRoot: string): Promise<GoalStartDecision> {
   const bound = await resolveBoundSession(projectRoot, undefined, { readOnly: true });
   // An adopted session's lead record names someone else's harness session.
-  const harnessSessionId = harnessSessionOf(
+  const { harnessSessionId, provider } = harnessSessionOf(
     projectRoot,
     bound && !bound.adopted ? bound.session.id : null,
   );
@@ -155,7 +179,7 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
   if (isImplicitSession(session)) return { allowed: false, reason: 'implicit', ...refused };
 
   const authority = await recordedAuthority(projectRoot, session);
-  if (authority) return { allowed: true, authority, harnessSessionId };
+  if (authority) return { allowed: true, authority, harnessSessionId, provider };
   const { harnessDoubt, isLeadSession } = await import('../sessions/lead-checkpoint.js');
   const child = isChildSession(session);
   // A declared role is inherited by every child process, so it counts only in a harness no
@@ -168,6 +192,7 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
     return {
       allowed: true,
       harnessSessionId,
+      provider,
       authority: {
         actor: { sessionId: session.id, role },
         onBehalfOf: OWNER,
@@ -178,6 +203,7 @@ export async function resolveGoalStartAuthority(projectRoot: string): Promise<Go
     return {
       allowed: true,
       harnessSessionId,
+      provider,
       authority: {
         actor: { sessionId: session.id, role: 'lead' },
         onBehalfOf: OWNER,

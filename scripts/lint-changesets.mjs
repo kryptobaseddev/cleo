@@ -32,27 +32,8 @@ const REPO_ROOT = resolve(dirname(__filename), '..');
 // — production CI runs always use the repo-root `.changeset/`.
 const CHANGESET_DIR = process.env.CLEO_LINT_CHANGESET_DIR ?? join(REPO_ROOT, '.changeset');
 
-// ─── Resolve the parser from built core, or fall back to a TS-loader hint ─────
-// The parser lives in `@cleocode/core` — when running in CI the package has
-// been built and `dist/changesets/index.js` exists. For local dev we fall
-// back to telling the user to build first rather than spinning up a TS
-// loader (avoids tsx/ts-node coupling).
-//
-// gh#1367: import the DEEP changesets module, not the `dist/index.js` barrel.
-// This script's runtime is ~96% module loading and ~4% actual parsing, and the
-// barrel drags the full 1266-module core graph in to reach one function.
-// Measured 2026-09-14 over 315 entries:
-//
-//   parse 315 entries                  65.9 ms   (0.21 ms/entry)
-//   `dist/index.js` (barrel) import   1750.4 ms
-//   `dist/changesets/index.js` import  605.4 ms
-//
-// The same substitution on the ntfs-3g mount the repo used to live on takes the
-// whole script from 346.7 s to ~36 s, because every avoided module is a FUSE
-// round-trip. This is the same cost that arch gate 19 ratchets in the CLI.
-
-const corePkgRoot = join(REPO_ROOT, 'packages/core');
-const changesetsDist = join(corePkgRoot, 'dist/changesets/index.js');
+// Load just the built parser. The changesets barrel also loads the writer and store.
+const changesetsDist = join(REPO_ROOT, 'packages/core/dist/changesets/parser.js');
 
 if (!existsSync(changesetsDist)) {
   process.stderr.write(
@@ -108,18 +89,17 @@ for (const name of files) {
 
 if (failures.length === 0) {
   process.stdout.write(`lint-changesets: ${okCount} entry/entries validated successfully.\n`);
-  process.exit(0);
+} else {
+  // Surface EVERY failing entry so authors can fix the batch in one round.
+  process.stderr.write(
+    `lint-changesets: FAIL — ${failures.length} of ${files.length} entries rejected.\n\n`,
+  );
+  for (const { file, message } of failures) {
+    process.stderr.write(`✗ ${file}\n${message}\n\n`);
+  }
+  process.stderr.write(
+    `lint-changesets: ${okCount} valid · ${failures.length} invalid\n` +
+      'Fix each entry above and re-run. Canonical kinds: feat|fix|perf|refactor|docs|test|chore|breaking.\n',
+  );
+  process.exitCode = 1;
 }
-
-// Surface EVERY failing entry so authors can fix the batch in one round.
-process.stderr.write(
-  `lint-changesets: FAIL — ${failures.length} of ${files.length} entries rejected.\n\n`,
-);
-for (const { file, message } of failures) {
-  process.stderr.write(`✗ ${file}\n${message}\n\n`);
-}
-process.stderr.write(
-  `lint-changesets: ${okCount} valid · ${failures.length} invalid\n` +
-    'Fix each entry above and re-run. Canonical kinds: feat|fix|perf|refactor|docs|test|chore|breaking.\n',
-);
-process.exit(1);
