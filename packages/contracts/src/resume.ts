@@ -952,6 +952,8 @@ export interface ResumeLeadView extends DuplicateSessionReport {
   notice?: string;
   /** The saved instruction, absent when the text conflicts with the checkpoint target. */
   savedNextAction?: string;
+  /** Open decisions across sessions. A failed read has a null count. */
+  pendingQuestions?: { count: number | null; read: string };
   /** Context only. The pinned read returns the original, unsplit checkpoint. */
   historicalContext?: { text: string; read: string };
   /** Unverified legacy text, preserved without shortening or executing it. */
@@ -1586,6 +1588,8 @@ export interface ResumeBoard extends DuplicateSessionReport {
   mergeQueue: ResumeMergeQueue;
   /** Open owner questions. */
   ownerInput: ResumeOwnerItem[];
+  /** Preserve the recovery command if the budget cuts ownerInput. */
+  pendingQuestions?: ResumeLeadView['pendingQuestions'];
   /** Preview of jobs needing inspection. Expired leases are counted in sections.backgroundJobs. */
   backgroundJobs: ResumeBackgroundJob[];
   /**

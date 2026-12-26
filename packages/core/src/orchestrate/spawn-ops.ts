@@ -85,7 +85,6 @@ import {
 import {
   RESOURCE_DEFERRED_CODE,
   RESOURCE_EXTERNAL_PRESSURE_CODE,
-  type ResourceGrant,
 } from '@cleocode/contracts/resource-governor.js';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import {
@@ -948,6 +947,27 @@ function codedError(
   };
 }
 
+function spawnExecutionError(error: unknown): EngineResult {
+  // T14490 — a thrown CleoError keeps its own code name, exit code and fix.
+  // The custody read opens the store before adapter preflight, so a store
+  // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
+  // it must not collapse to E_SPAWN_FAILED with its fix dropped.
+  if (error instanceof CleoError) return cleoErrorToEngineResult(error);
+  // T14363 — keep a coded refusal's own code (e.g. E_LEAD_TOOLS_UNSTRIPPED).
+  const coded = codedError(error);
+  // @sync-invariant none:local-only the spawn threw before an agent ran; the finally hands the claim back
+  return {
+    success: false,
+    error: {
+      code: coded?.code ?? 'E_SPAWN_FAILED',
+      message: error instanceof Error ? error.message : 'Unknown spawn error',
+      exitCode: coded?.exitCode ?? 60,
+      ...(coded?.fix ? { fix: coded.fix } : {}),
+      ...(coded?.details !== undefined ? { details: coded.details } : {}),
+    },
+  };
+}
+
 /**
  * How {@link orchestrateSpawnExecute} spawns a lead (T14363).
  *
@@ -1013,7 +1033,50 @@ export async function orchestrateSpawnExecute(
   const cwd = getProjectRoot(projectRoot);
   // T14363: a lead does no work of its own, so there is nothing to integrate.
   const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
-  let grant: ResourceGrant | undefined;
+  let verifiedLead: string | undefined;
+  try {
+    const custodyBudget = new AbortController();
+    const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
+    const external = await raceAgainstAbort(
+      findOrcaWorker(taskId, cwd),
+      custodyBudget.signal,
+      'validate-readiness',
+    ).finally(() => clearTimeout(custodyTimer));
+    if (external) return orcaCustodyRefusal(external);
+    verifiedLead = opts.leadMailbox ? await resolveLeadMailbox(cwd, opts.leadMailbox) : undefined;
+  } catch (error) {
+    return spawnExecutionError(error);
+  }
+
+  // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
+  // process is provisioned, so a denial under memory pressure leaves NO partial
+  // artifacts behind — the orchestrator gets a structured, retryable deferral
+  // (treat like a lifecycle gate: wait `retryAfterMs`, re-spawn). Pass-through
+  // in `off` mode and on idle hosts, so single spawns are never spuriously
+  // blocked; under pressure it serialises the provisioning bursts that drive
+  // the OOM. The grant is held for the provisioning + dispatch window and
+  // released in the `finally` (point-in-time admission; lifetime process-group
+  // ownership is the supervisor-mode backend's job, T11998).
+  // Fail open (#1777 R8-1): a governor that can't write its state (sandboxed or
+  // read-only CLEO home) spawns ungated instead of deferring forever.
+  // T14227, T14283: the project's resources.agentSession.maxSessions.
+  const budgetConfig = await agentSessionBudgetConfig(cwd);
+  const { admission: admit, ungoverned } = await admitFailOpen('agent-session', () =>
+    governor.tryAcquire('agent-session', budgetConfig),
+  );
+  if (ungoverned !== null) {
+    getLogger('engine:orchestrate').warn(
+      { taskId, ...ungoverned },
+      'agent-session admission skipped: governor state is not writable; spawning ungated',
+    );
+  }
+  if (admit.deferred) {
+    return engineError(RESOURCE_DEFERRED_CODE, admit.reason, {
+      exitCode: 75,
+      details: { class: admit.class, retryAfterMs: admit.retryAfterMs, taskId },
+    });
+  }
+
   // T12506 — the per-task worktree lock this call took. Released in `finally`
   // unless the adapter left the agent running (then the agent owns it).
   let execLock: { projectHash: string; token: string } | undefined;
@@ -1028,47 +1091,6 @@ export async function orchestrateSpawnExecute(
   let execLane: LaneSpawnState | null = null;
   let keepExecReservation = false;
   try {
-    const custodyBudget = new AbortController();
-    const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
-    const external = await raceAgainstAbort(
-      findOrcaWorker(taskId, cwd),
-      custodyBudget.signal,
-      'validate-readiness',
-    ).finally(() => clearTimeout(custodyTimer));
-    if (external) return orcaCustodyRefusal(external);
-    const verifiedLead = opts.leadMailbox
-      ? await resolveLeadMailbox(cwd, opts.leadMailbox)
-      : undefined;
-    // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
-    // process is provisioned, so a denial under memory pressure leaves NO partial
-    // artifacts behind — the orchestrator gets a structured, retryable deferral
-    // (treat like a lifecycle gate: wait `retryAfterMs`, re-spawn). Pass-through
-    // in `off` mode and on idle hosts, so single spawns are never spuriously
-    // blocked; under pressure it serialises the provisioning bursts that drive
-    // the OOM. The grant is held for the provisioning + dispatch window and
-    // released in the `finally` (point-in-time admission; lifetime process-group
-    // ownership is the supervisor-mode backend's job, T11998).
-    // Fail open (#1777 R8-1): a governor that can't write its state (sandboxed or
-    // read-only CLEO home) spawns ungated instead of deferring forever.
-    // T14227, T14283: the project's resources.agentSession.maxSessions.
-    const budgetConfig = await agentSessionBudgetConfig(cwd);
-    const { admission: admit, ungoverned } = await admitFailOpen('agent-session', () =>
-      governor.tryAcquire('agent-session', budgetConfig),
-    );
-    if (ungoverned !== null) {
-      getLogger('engine:orchestrate').warn(
-        { taskId, ...ungoverned },
-        'agent-session admission skipped: governor state is not writable; spawning ungated',
-      );
-    }
-    if (admit.deferred) {
-      return engineError(RESOURCE_DEFERRED_CODE, admit.reason, {
-        exitCode: 75,
-        details: { class: admit.class, retryAfterMs: admit.retryAfterMs, taskId },
-      });
-    }
-    grant = admit;
-
     const leadInOrca = opts.lead !== undefined && opts.orca?.hasContextHints() === true;
     if (leadInOrca && (!opts.orca?.startLead || (adapterId && adapterId !== 'claude-code'))) {
       // @sync-invariant none:input-shape only the guarded Claude Code terminal route can host an Orca lead
@@ -1989,24 +2011,7 @@ export async function orchestrateSpawnExecute(
   } catch (error) {
     // T14359 — the spawn threw, so the pre-spawn record's worker never ran.
     if (pendingWorker) await abandonWorkerRecord(pendingWorker, cwd).catch(() => undefined);
-    // T14490 — a thrown CleoError keeps its own code name, exit code and fix.
-    // The custody read opens the store before adapter preflight, so a store
-    // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
-    // it must not collapse to E_SPAWN_FAILED with its fix dropped.
-    if (error instanceof CleoError) return cleoErrorToEngineResult(error);
-    // T14363 — keep a coded refusal's own code (e.g. E_LEAD_TOOLS_UNSTRIPPED).
-    const coded = codedError(error);
-    // @sync-invariant none:local-only the spawn threw before an agent ran; the finally hands the claim back
-    return {
-      success: false,
-      error: {
-        code: coded?.code ?? 'E_SPAWN_FAILED',
-        message: error instanceof Error ? error.message : 'Unknown spawn error',
-        exitCode: coded?.exitCode ?? 60,
-        ...(coded?.fix ? { fix: coded.fix } : {}),
-        ...(coded?.details !== undefined ? { details: coded.details } : {}),
-      },
-    };
+    return spawnExecutionError(error);
   } finally {
     if (execLock && !keepExecLock) {
       releaseWorktreeTaskLock(execLock.projectHash, taskId, execLock.token);
@@ -2017,7 +2022,7 @@ export async function orchestrateSpawnExecute(
       await abandonSpawnSession(cwd, taskId, execClaim);
     }
     // Release the agent-session slot once provisioning + dispatch returns.
-    await grant?.release().catch(() => {
+    await admit.release().catch(() => {
       /* Idempotent release — slot already reaped (e.g. stale recovery). */
     });
     // T14805 — the lane slot: its lease holds it now, or the spawn ended; a running
