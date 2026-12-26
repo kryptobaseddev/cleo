@@ -30,14 +30,12 @@ vi.mock('../terminal-identity.js', async (importOriginal) => {
   return {
     ...actual,
     resolveTerminalKeys: (options?: ResolveTerminalKeysOptions): TerminalKey[] =>
-      sim.ppid > 1
-        ? actual.resolveTerminalKeys({
-            ...options,
-            ppid: options?.ppid ?? sim.ppid,
-            lookupProcess: options?.lookupProcess ?? ((pid) => sim.table[pid] ?? null),
-            lookupArgs: options?.lookupArgs ?? ((pid) => sim.table[pid]?.args ?? null),
-          })
-        : actual.resolveTerminalKeys(options),
+      actual.resolveTerminalKeys({
+        ...options,
+        ppid: options?.ppid ?? sim.ppid,
+        lookupProcess: options?.lookupProcess ?? ((pid) => sim.table[pid] ?? null),
+        lookupArgs: options?.lookupArgs ?? ((pid) => sim.table[pid]?.args ?? null),
+      }),
   };
 });
 
