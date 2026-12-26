@@ -2535,6 +2535,10 @@ export async function sweepMergedClosures(
 ): Promise<MergeSweepResult> {
   // T15505: sweep the store owner, never a worktree path that may be removed mid-sweep.
   const owner = mergeSweepStoreRoot(storeRoot);
+  if (owner && !opts.dryRun) {
+    const { assertSessionHolder } = await import('../sessions/role-guard.js');
+    await assertSessionHolder(owner);
+  }
   const result =
     owner === null
       ? {

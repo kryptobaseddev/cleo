@@ -456,6 +456,14 @@ in PR number order. Detailed resume uses the same preview. It can read migration
 files from the exact local commit for a same-repository PR. Branch tips and
 unavailable files still come from GitHub.
 
+After a restart, check `duplicateSessions` on `cleo resume` or
+`cleo session board --lead`. Only the named holder should claim work, send
+mail, record a verdict or run `cleo merge train --execute`. A duplicate with
+its own ID can run `cleo session end` or `cleo session suspend <id>`. For a
+shared ID, use `holderBinding` and `duplicateBinding` to stop only the extra
+conversation. A holder without a live process binding yields after 24 hours
+without a heartbeat. Retry `cleo session resume <id>` to take the vacant role.
+
 `cleo merge train --execute` handles one PR at a time and checks the lock
 before each PR. It merges only the exact head that was reviewed (pinned with
 `--match-head-commit`), when the required checks are green on that sha in each

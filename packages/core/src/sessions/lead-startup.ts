@@ -85,6 +85,12 @@ const runs = z
   })
   .refine((row) => row.unregistered <= row.active + row.waiting + row.unknown);
 const board = observation.extend({
+  cloud: z
+    .string()
+    .max(128)
+    .regex(/^[ -~]+$/)
+    .optional()
+    .catch(undefined),
   governed: runs.nullish().catch(null),
   reviewChildTasks: z
     .object({
@@ -166,6 +172,11 @@ const board = observation.extend({
   harnessJobs: harnessJobs
     .optional()
     .catch({ available: false, items: [], omitted: 0, cli: JOB_LOOKUP }),
+  headsRead: z
+    .string()
+    .regex(/^cleo session board --lead --cursor heads\.0\.[A-Za-z0-9_-]{43}$/)
+    .optional()
+    .catch(undefined),
   openPrHeads: z
     .array(
       z.object({

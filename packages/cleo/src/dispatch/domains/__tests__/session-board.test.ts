@@ -20,6 +20,7 @@ vi.mock('../../../cli/renderers/index.js', () => ({ cliOutput: output, cliError 
 
 const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
+const headPage = vi.hoisted(() => vi.fn());
 const crashRead = vi.hoisted(() => vi.fn());
 const itemsRead = vi.hoisted(() => vi.fn());
 const leadResume = vi.hoisted(() => vi.fn());
@@ -38,6 +39,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   ...(await original<typeof import('@cleocode/core/sessions/resume-board.js')>()),
   computeFittedResumeBoard: read,
   readResumeLead: leadRead,
+  readLeadHeadPage: headPage,
   readLeadCheckpointRecovery: crashRead,
   computeLeadContinuity: leadResume,
   readResumeEpicPage: epicRead,
@@ -226,6 +228,34 @@ describe('session.board is a read-only project query (T15277)', () => {
         error: { code: 'E_CURSOR_STALE' },
       });
       expect(activeWorkers).toHaveBeenCalledTimes(2);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
+  it('T15865 routes a PR cursor through CLI and MCP without resuming or consulting the seat', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    const cursor = 'heads.0.' + 'a'.repeat(43);
+    const page = {
+      authority: 'evidence-only',
+      openPrHeads: [{ number: 1, headRefOid: 'a'.repeat(40) }],
+    };
+    try {
+      await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--cursor', cursor] });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ lead: true, cursor });
+      headPage.mockResolvedValueOnce(page).mockResolvedValueOnce(null);
+      const result = await handler.query('board', params);
+      expect(result.success).toBe(true);
+      expect(result.data).toEqual(page);
+      expect(headPage).toHaveBeenCalledExactlyOnceWith('/local-project', cursor);
+      expect(await handler.query('board', params)).toMatchObject({
+        success: false,
+        error: { code: 'E_CURSOR_STALE', fix: expect.stringContaining('board --lead --prs') },
+      });
+      expect((await handler.query('board', { ...params, prs: false })).success).toBe(false);
+      expect(headPage).toHaveBeenCalledTimes(2);
+      expect(leadRead).not.toHaveBeenCalled();
     } finally {
       dispatch.mockRestore();
     }

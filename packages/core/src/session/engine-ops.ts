@@ -109,7 +109,6 @@ import {
   unbindSessionTerminals,
 } from '../store/session-store.js';
 import { getDbPath } from '../store/sqlite.js';
-import { runWithWriteActorOp } from '../store/sync/write-actor.js';
 import {
   getTaskHistory,
   type StartTaskOptions,
@@ -284,6 +283,8 @@ export async function sessionAdopt(
       );
     }
 
+    const { assertSessionHolder } = await import('../sessions/role-guard.js');
+    await assertSessionHolder(projectRoot, sessionId);
     const exportCommand = `export CLEO_SESSION_ID=${sessionId}`;
     return engineSuccess({ sessionId, exportCommand, envVar: 'CLEO_SESSION_ID' as const });
   } catch (err: unknown) {
@@ -1459,6 +1460,7 @@ export async function sessionResume(
       return engineError('E_NOT_FOUND', `Session '${sessionId}' not found`);
     }
 
+    const { resumeAsHolder } = await import('../sessions/role-guard.js');
     if (session.status === 'active') {
       // T12500: resuming an already-active session is how a new terminal
       // adopts it — bind so its later mutations resolve this session instead
@@ -1467,7 +1469,7 @@ export async function sessionResume(
       // nothing did, so a resume that cannot reach later calls says so.
       return engineSuccess({
         ...session,
-        ...resumeBinding(sessionId, await bindCallingTerminalKinds(sessionId, projectRoot)),
+        ...resumeBinding(sessionId, await resumeAsHolder(projectRoot, accessor, sessionId)),
       });
     }
 
@@ -1478,39 +1480,36 @@ export async function sessionResume(
       );
     }
 
-    session.status = 'active';
-    session.endedAt = undefined;
-    session.resumeCount = (session.resumeCount || 0) + 1;
+    const boundTo = await resumeAsHolder(projectRoot, accessor, sessionId, async () => {
+      session.status = 'active';
+      session.endedAt = undefined;
+      session.resumeCount = (session.resumeCount || 0) + 1;
 
-    // Bump file_meta generation
-    const resumeMeta = (await accessor.getMetaValue<Record<string, unknown>>('file_meta')) ?? {};
-    resumeMeta.generation = ((resumeMeta.generation as number) || 0) + 1;
-    await accessor.setMetaValue('file_meta', resumeMeta);
+      // Bump file_meta generation
+      const resumeMeta = (await accessor.getMetaValue<Record<string, unknown>>('file_meta')) ?? {};
+      resumeMeta.generation = ((resumeMeta.generation as number) || 0) + 1;
+      await accessor.setMetaValue('file_meta', resumeMeta);
 
-    // T11345 — restore focus into the resumed session's PER-SESSION key. Read
-    // env-aware (falls back to the legacy global key for pre-T11345 sessions);
-    // initialise a fresh blob when none exists so resume always lands the
-    // currentTask under the correct session key.
-    if (session.taskWork?.taskId) {
-      const resumeFocus = (await readFocusState(accessor, sessionId)) ?? {
-        currentTask: null,
-        currentPhase: null,
-        blockedUntil: null,
-        sessionNote: null,
-        sessionNotes: [],
-        nextAction: null,
-        primarySession: sessionId,
-      };
-      resumeFocus.currentTask = session.taskWork.taskId;
-      await writeFocusState(accessor, sessionId, resumeFocus);
-    }
+      // T11345 — restore focus into the resumed session's PER-SESSION key. Read
+      // env-aware (falls back to the legacy global key for pre-T11345 sessions);
+      // initialise a fresh blob when none exists so resume always lands the
+      // currentTask under the correct session key.
+      if (session.taskWork?.taskId) {
+        const resumeFocus = (await readFocusState(accessor, sessionId)) ?? {
+          currentTask: null,
+          currentPhase: null,
+          blockedUntil: null,
+          sessionNote: null,
+          sessionNotes: [],
+          nextAction: null,
+          primarySession: sessionId,
+        };
+        resumeFocus.currentTask = session.taskWork.taskId;
+        await writeFocusState(accessor, sessionId, resumeFocus);
+      }
 
-    // The resume leaves a terminal status (T12940): its transaction names
-    // the command so receivers accept it (`cleo session resume` runs here).
-    await runWithWriteActorOp('session.resume', () => accessor.upsertSingleSession(session));
-
-    // T12499: the terminal that resumes a session becomes bound to it.
-    const boundTo = await bindCallingTerminalKinds(sessionId, projectRoot);
+      await accessor.upsertSingleSession(session);
+    });
 
     // Wave 3B: Enrich resumed session with brain memory context (best-effort)
     let memoryContext:

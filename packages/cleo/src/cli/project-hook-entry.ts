@@ -43,7 +43,9 @@ export async function runProjectHookCli(
     io.writeStdout('CLEO_PROJECT_HOOK_V1\n');
     return 0;
   }
-  let leadStartup = false;
+  let leadStartup: ReturnType<
+    typeof import('@cleocode/adapters/project-hook-native').nativeLeadStartup
+  >;
   const mailboxCheck =
     "Cleo skipped mbx_whoami. Run it to verify this session's mailbox before trusting a startup hint.";
   const refusal = `Cleo evidence unavailable. No transfer. ${mailboxCheck} Check cleo session board --lead --prs before acting.`;
@@ -62,17 +64,12 @@ export async function runProjectHookCli(
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', terminate);
   try {
-    const { nativeProjectHookOptions, normalizeNativeProjectHook, renderNativeProjectHook } =
-      await import('@cleocode/adapters/project-hook-native');
+    const { nativeLeadStartup, normalizeNativeProjectHook, renderNativeProjectHook } = await import(
+      '@cleocode/adapters/project-hook-native'
+    );
     // If stdin is malformed, only native invocation flags may select an
     // advisory refusal. Never run a checker or consult any project on failure.
-    if (io.env.CLEO_AGENT_ROLE === 'lead') {
-      const host = nativeProjectHookOptions(argv);
-      leadStartup =
-        host.source === 'agent' &&
-        host.event === 'SessionStart' &&
-        (host.provider === 'codex' || host.provider === 'claude-code');
-    }
+    if (io.env.CLEO_AGENT_ROLE === 'lead') leadStartup = nativeLeadStartup(argv, io.cwd);
     const request = normalizeNativeProjectHook(
       argv,
       await Promise.race([
@@ -89,14 +86,9 @@ export async function runProjectHookCli(
       ]),
       io.cwd,
     );
-    leadStartup =
-      io.env.CLEO_AGENT_ROLE === 'lead' &&
-      request.input.source === 'agent' &&
-      request.input.event === 'SessionStart' &&
-      request.nativeEvent === 'SessionStart' &&
-      (request.provider === 'codex' || request.provider === 'claude-code');
+    if (request.nativeEvent !== 'SessionStart') leadStartup = undefined;
     const { resolveProjectHookContext } = await import('@cleocode/core/hooks/project-state');
-    const context = resolveProjectHookContext(request.cwd);
+    const context = resolveProjectHookContext(leadStartup?.cwd ?? request.cwd);
     const invocation: HookInvocation = {
       ...request.input,
       projectRoot: context.projectRoot,
@@ -105,10 +97,10 @@ export async function runProjectHookCli(
     let additionalContext = refusal;
     if (leadStartup) {
       // Only the host may select the working directory. The payload is untrusted.
-      if (request.cwd === io.cwd) {
+      if (request.cwd === leadStartup.cwd) {
         try {
           const { readLeadStartup } = await import('@cleocode/core/sessions/lead-startup');
-          const evidence = await readLeadStartup(io.cwd);
+          const evidence = await readLeadStartup(leadStartup.cwd);
           // The compact lead view, or the lead board when no typed handoff exists (T15646).
           const board = evidence?.board;
           const resume = evidence?.resume;
@@ -169,29 +161,15 @@ export async function runProjectHookCli(
       request,
       await executeProjectHooks(invocation, undefined, undefined, controller.signal),
     );
-    let stdout = result.stdout;
-    if (leadStartup) {
-      stdout =
-        JSON.stringify({
-          ...JSON.parse(stdout || '{}'),
-          hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext },
-        }) + '\n';
-    }
+    const stdout = leadStartup
+      ? leadStartup.render(additionalContext, result.stdout)
+      : result.stdout;
     if (stdout) io.writeStdout(stdout);
     if (result.stderr) io.writeStderr(result.stderr);
     return terminationCode || result.exitCode;
   } catch {
     if (terminationCode) return terminationCode;
-    if (leadStartup) {
-      io.writeStdout(
-        JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: 'SessionStart',
-            additionalContext: refusal,
-          },
-        }) + '\n',
-      );
-    }
+    if (leadStartup) io.writeStdout(leadStartup.render(refusal));
     io.writeStderr(
       '[cleo hook] project runner infrastructure failure; operation allowed. Run cleo doctor hooks.\n',
     );

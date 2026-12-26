@@ -27,7 +27,14 @@ import type { ResumeBoard, Session } from '@cleocode/contracts';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { eq, getTableName, sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sessionComputeDebrief, sessionEnd, sessionStart } from '../../session/engine-ops.js';
+import { createGoal } from '../../goal/store.js';
+import { createAgentMbxClient } from '../../orchestrate/agentmbx.js';
+import {
+  sessionComputeDebrief,
+  sessionEnd,
+  sessionResume,
+  sessionStart,
+} from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { sessionTerminalBindings } from '../../store/session-binding-schema.js';
 import * as sessionStore from '../../store/session-store.js';
@@ -40,13 +47,17 @@ import {
 } from '../../store/session-store.js';
 import { getDb, getNativeTasksDb } from '../../store/sqlite.js';
 import { auditLog, sessions, tasks } from '../../store/tasks-schema.js';
+import { taskClaim } from '../../tasks/engine-wrap-ops.js';
+import { runMergeTrain } from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
+import { resolveReviewer } from '../../tasks/review-verdict.js';
 import {
   isNonDurableJob,
   listGoneBackgroundJobs,
   registerBackgroundJob,
 } from '../background-jobs.js';
 import { endSession, startSession } from '../index.js';
+import { LEAD_CHECKPOINT_KEY, type LeadCrashCheckpoint } from '../lead-checkpoint.js';
 import {
   adoptOrphanClaims,
   adoptSessionClaims,
@@ -58,7 +69,7 @@ import {
   reconcileOnResume,
   startImplicitSession,
 } from '../orphan-recovery.js';
-import { computeResumeBoard } from '../resume-board.js';
+import { computeResumeBoard, readResumeLead } from '../resume-board.js';
 import { readProcessEntry, type TerminalKey } from '../terminal-identity.js';
 
 vi.mock('../../injection.js', () => ({
@@ -157,6 +168,153 @@ describe('crash-safe sessions (T14996)', () => {
   afterEach(async () => {
     vi.unstubAllEnvs();
     await env.cleanup();
+  });
+
+  it('T15875: concurrent resumes of one role admit one claimant, even with explicit session ids', async () => {
+    const ids = [CRASHED, 'ses_20261216100001_crash2'];
+    for (const id of ids) {
+      await env.accessor.upsertSingleSession({
+        ...session(id, now),
+        status: 'ended',
+        endedAt: new Date(now).toISOString(),
+        agentHandle: 'helpdesk-lead',
+      });
+    }
+    const results = await Promise.all(ids.map((id) => sessionResume(env.tempDir, id)));
+    const winners = results.filter((result) => result.success);
+    expect(winners).toHaveLength(1);
+    const holder = winners[0]!.data!.id;
+    const other = ids.find((id) => id !== holder)!;
+    expect(results.find((result) => !result.success)?.error).toMatchObject({
+      message: expect.stringContaining(holder),
+      fix: expect.stringContaining('cleo session board --lead'),
+    });
+    vi.stubEnv('CLEO_SESSION_ID', holder);
+    expect((await taskClaim(env.tempDir, { taskId: 'T001' })).success).toBe(true);
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(holder);
+    expect((await env.accessor.loadSingleTask('T002'))?.claim).toBeUndefined();
+  });
+
+  it('T15875: a fresh heartbeat protects an unbound holder until expiry, then resume renews the winner', async () => {
+    const other = 'ses_20261216100001_crash2';
+    const expired = now - sessionStore.SESSION_LIVE_TTL_MS - MINUTE;
+    const incumbent = { ...session(CRASHED, expired), agentHandle: 'secretary' };
+    await env.accessor.upsertSingleSession({
+      ...incumbent,
+      lastActivity: new Date(now).toISOString(),
+    });
+    await env.accessor.upsertSingleSession({
+      ...session(other, expired),
+      agentHandle: 'secretary',
+    });
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    const refused = await sessionResume(env.tempDir, other);
+    expect(refused.error?.message).toContain(CRASHED);
+    expect(refused.error?.fix).toContain(`cleo session resume ${other}`);
+
+    await env.accessor.upsertSingleSession(incumbent);
+    expect((await sessionResume(env.tempDir, other)).success).toBe(true);
+    const winner = await getSession(other, env.tempDir);
+    expect(Date.parse(winner?.lastActivity ?? '')).toBeGreaterThanOrEqual(now);
+    expect((await taskClaim(env.tempDir, { taskId: 'T001' })).success).toBe(true);
+    vi.stubEnv('CLEO_SESSION_ID', CRASHED);
+    expect((await sessionResume(env.tempDir, CRASHED)).error?.message).toContain(other);
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+  });
+
+  it('T15875: a pre-existing copy stays visible but cannot claim, send, review or execute a merge', async () => {
+    const other = 'ses_20261216100001_crash2';
+    await env.accessor.upsertSingleSession({
+      ...session(CRASHED, now - MINUTE),
+      agentHandle: 'secretary',
+    });
+    await env.accessor.upsertSingleSession({
+      ...session(other, now),
+      agentHandle: 'secretary-copy',
+      agentIdentifier: 'secretary',
+    });
+    vi.stubEnv('CLEO_ROOT', env.tempDir);
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    const duplicate = { role: 'agent:secretary', holder: CRASHED, duplicate: other };
+    const board = await computeResumeBoard(env.tempDir, {
+      prs: false,
+      mbx: false,
+      reconcile: true,
+    });
+    expect(board.duplicateSessions).toEqual([duplicate]);
+    expect(board.recovery).toBeUndefined();
+    expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toEqual([duplicate]);
+    expect((await sessionResume(env.tempDir, other)).error?.message).toContain(CRASHED);
+    expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(CRASHED);
+    await expect(resolveReviewer(env.tempDir, process.env)).rejects.toThrow(CRASHED);
+    const runner = vi.fn();
+    const mbx = createAgentMbxClient(runner);
+    expect(
+      await mbx.send({ as: 'secretary', to: 'lead', subject: 'reply', body: 'test' }),
+    ).toMatchObject({ ok: false, warning: expect.stringContaining(CRASHED) });
+    expect(runner).not.toHaveBeenCalled();
+    await expect(runMergeTrain(env.tempDir, { execute: true })).rejects.toThrow(CRASHED);
+    await env.accessor.upsertSingleSession({ ...session(CRASHED, now), status: 'ended' });
+    expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(true);
+  });
+
+  it('T15875: the recorded lead keeps the seat even when an older copy is active', async () => {
+    const lead = 'ses_20261216100001_lead01';
+    const agent = 'helpdesk-lead';
+    await env.accessor.upsertSingleSession({ ...session(CRASHED, now - MINUTE), agent });
+    await env.accessor.upsertSingleSession({ ...session(lead, now), agentHandle: agent });
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, {
+      version: 1,
+      phase: 'active',
+      at: new Date(now).toISOString(),
+      externalAt: null,
+      sessionId: lead,
+      agent,
+      officeEpoch: null,
+      taskId: null,
+      intent: null,
+      tasks: [],
+      prs: [],
+      workers: [],
+      jobs: [],
+      openPrHeads: [],
+      mail: [],
+      omitted: { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 },
+      warnings: [],
+    } satisfies LeadCrashCheckpoint);
+    expect((await sessionResume(env.tempDir, CRASHED)).error?.message).toContain(lead);
+    expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toEqual([
+      { role: 'agent:helpdesk-lead', holder: lead, duplicate: CRASHED },
+    ]);
+  });
+
+  it('T15875: a shared active goal conflicts across handles, but a dead harness cannot hold it', async () => {
+    const other = 'ses_20261216100001_crash2';
+    for (const id of [CRASHED, other]) {
+      await env.accessor.upsertSingleSession({ ...session(id, now), agentHandle: id });
+      await createGoal(
+        {
+          goalKind: { kind: 'task-completion', targetTaskId: 'T001' },
+          intent: id,
+          turnBudget: 10,
+          owner: { sessionId: id, agentId: id },
+        },
+        env.tempDir,
+      );
+    }
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toEqual([
+      { role: 'goal:T001', holder: CRASHED, duplicate: other },
+    ]);
+    expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toContain(CRASHED);
+    await bindTerminalToSession(
+      CRASHED,
+      env.tempDir,
+      harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900001, '/w/T1'),
+    );
+    expect((await taskClaim(env.tempDir, { taskId: 'T003' })).success).toBe(true);
+    expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toBeUndefined();
   });
 
   it('AC1: a killed harness yields the same resume board as a clean session end', async () => {
@@ -1157,6 +1315,82 @@ describe('crash-safe sessions (T14996)', () => {
         .from(auditLog)
         .where(eq(auditLog.action, 'session_crash_resumed'))
         .all();
+
+    it('T15875: heartbeat expiry never displaces a live harness', async () => {
+      const agentHandle = 'secretary';
+      await env.accessor.upsertSingleSession({
+        ...session(RESUMED, now - sessionStore.SESSION_LIVE_TTL_MS - MINUTE),
+        agentHandle,
+      });
+      await bindTerminalToSession(RESUMED, env.tempDir, [
+        provider,
+        harness('claude', process.pid, liveStart()),
+      ]);
+      await env.accessor.upsertSingleSession({ ...session(CRASHED, now), agentHandle });
+      expect((await sessionResume(env.tempDir, CRASHED)).error?.message).toContain(RESUMED);
+    });
+
+    it('T15875: two provider conversations cannot adopt a role when no process identity is available', async () => {
+      await env.accessor.upsertSingleSession({ ...session(RESUMED, now), agentHandle: 'helpdesk' });
+      const identity = vi.spyOn(await import('../terminal-identity.js'), 'resolveTerminalKeys');
+      try {
+        identity.mockReturnValue([provider]);
+        expect((await sessionResume(env.tempDir, RESUMED)).success).toBe(true);
+        identity.mockReturnValue([{ ...provider, key: provider.key + '-copy' }]);
+        const refused = await sessionResume(env.tempDir, RESUMED);
+        expect(refused.error?.message).toContain(RESUMED);
+        expect(refused.error?.message).not.toContain(provider.key);
+        vi.stubEnv('CLEO_SESSION_ID', RESUMED);
+        expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(
+          RESUMED,
+        );
+        identity.mockReturnValue([provider]);
+        expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(true);
+      } finally {
+        identity.mockRestore();
+      }
+    });
+
+    it('T15875: two live harnesses on one provider session cannot both claim', async () => {
+      await env.accessor.upsertSingleSession({ ...session(RESUMED, now), agentHandle: 'helpdesk' });
+      const first = harness('claude', process.pid, liveStart());
+      const second = harness(
+        'claude',
+        process.ppid,
+        readProcessEntry(process.ppid)?.startedAt ?? 'unknown',
+      );
+      for (const key of [first, second, first]) {
+        await bindTerminalToSession(RESUMED, env.tempDir, [provider, key]);
+      }
+      const identity = vi.spyOn(await import('../terminal-identity.js'), 'resolveTerminalKeys');
+      try {
+        identity.mockReturnValue([provider, second]);
+        vi.stubEnv('CLEO_SESSION_ID', RESUMED);
+        expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toEqual([
+          {
+            role: 'agent:helpdesk',
+            holder: RESUMED,
+            duplicate: RESUMED,
+            holderBinding: `pid ${process.pid}`,
+            duplicateBinding: `pid ${process.ppid}`,
+          },
+        ]);
+        expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(
+          `pid ${process.pid}`,
+        );
+        identity.mockReturnValue([
+          { ...provider, key: provider.key + '-copy' },
+          { ...first, key: first.key + '-copy' },
+        ]);
+        expect((await sessionResume(env.tempDir, RESUMED)).error?.message).toContain(
+          `pid ${process.pid}`,
+        );
+        identity.mockReturnValue([provider, first]);
+        expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(true);
+      } finally {
+        identity.mockRestore();
+      }
+    });
 
     it('resumes the same conversation only through recovery: a receipt and a once-only notice', async () => {
       await crashedConversation();

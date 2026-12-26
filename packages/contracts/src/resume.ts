@@ -400,6 +400,8 @@ export interface ResumeTask {
   spawn: string | null;
   /** Read the current lease before taking any action on this paused task. */
   checkClaim?: string;
+  /** Renew the original holder's lapsed lease without changing authorship. */
+  renewClaim?: string;
 }
 
 /** Open-work rollup for one epic, with completion over ALL its descendants. */
@@ -492,6 +494,8 @@ export interface ResumeRespawn {
   spawn: string | null;
   /** Read-only retry if ownership needs confirmation. */
   checkClaim?: string;
+  /** Renew the original holder's lapsed lease without changing authorship. */
+  renewClaim?: string;
 }
 
 /**
@@ -913,6 +917,21 @@ export interface ResumeLeadChecks {
   unknown: number[];
 }
 
+/** A competing local conversation. Bindings distinguish copies of one session without revealing provider tokens. */
+export interface DuplicateSession {
+  role: string;
+  holder: string;
+  duplicate: string;
+  holderBinding?: string;
+  duplicateBinding?: string;
+}
+
+/** Bounded diagnostics for competing role or goal bindings. Only the holder can act. */
+export interface DuplicateSessionReport {
+  duplicateSessions?: DuplicateSession[];
+  moreDuplicates?: { count: number; read: string };
+}
+
 /**
  * What `cleo resume` leads with when the project's continuation root holds a
  * typed handoff (T15646), from any session, bound or not: the saved action,
@@ -921,9 +940,11 @@ export interface ResumeLeadChecks {
  * Nothing is left out without an `omitted` entry. Evidence only: it never grants
  * the lead role.
  */
-export interface ResumeLeadView {
+export interface ResumeLeadView extends DuplicateSessionReport {
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
+  /** Last local project transfer when space permits. A restore is always unverified here. */
+  cloud?: string;
   /**
    * First when another live session holds the lead seat: names it and marks this view
    * read-only. Every command in the view is then a read.
@@ -1007,6 +1028,21 @@ export interface ResumeLeadView {
           mergeCloseOmitted?: boolean;
         }
       | { omitted: true };
+    /** Saved dispositions and reviews apply to oldSha alone. No permission to act on newSha. */
+    headChanges?: {
+      state: 'head-moved';
+      scope: 'queue' | 'primary-only';
+      fix: string;
+      rows: {
+        number: number;
+        oldSha: string;
+        newSha: string;
+        historical: {
+          disposition?: string;
+          verdicts: Pick<LinkedPr['verdicts'][number], 'ac' | 'verdict'>[];
+        };
+      }[];
+    };
     /** The live queue against the saved one. */
     savedQueue?: 'unknown' | 'differs' | 'matches';
     /** Ordered historical evidence from the saved action, never permission to act. */
@@ -1483,7 +1519,7 @@ export interface ResumeHarnessJobs {
 }
 
 /** `cleo resume`: the whole project board. */
-export interface ResumeBoard {
+export interface ResumeBoard extends DuplicateSessionReport {
   /** When it was computed. */
   generatedAt: string;
   /** First page only. Latest current project lesson, for review alongside the cited evidence. */

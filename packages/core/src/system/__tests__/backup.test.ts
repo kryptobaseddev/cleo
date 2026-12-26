@@ -44,6 +44,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { shellQuote } from '../../lib/shell-quote.js';
 
 /** The suite-level CLEO_DIR (vitest.setup pins one per worker); restored after each test. */
 const suiteCleoDir = process.env['CLEO_DIR'];
@@ -850,7 +851,7 @@ describe('system/backup — session-end snapshots are listed (T14150)', () => {
   let testDir: string;
   beforeEach(async () => {
     vi.resetModules();
-    testDir = await mkdtemp(join(tmpdir(), 'cleo-system-backup-session-end-'));
+    testDir = await mkdtemp(join(tmpdir(), "cleo-session's $backup-"));
     // T14153: backups follow the store's resolver; pin it to this fixture.
     process.env['CLEO_DIR'] = join(testDir, '.cleo');
     mkdirSync(join(testDir, '.cleo', 'backups', 'sqlite'), { recursive: true });
@@ -866,6 +867,7 @@ describe('system/backup — session-end snapshots are listed (T14150)', () => {
       'tasks-20261029-010203.db',
       'conduit-20261029-010203.db',
       'tasks-20261029-020304.db',
+      'conduit-20261029-030405.db',
     ]) {
       writeFileSync(join(dir, f), 'snapshot');
     }
@@ -874,6 +876,7 @@ describe('system/backup — session-end snapshots are listed (T14150)', () => {
     expect(listed.map((b) => b.backupId).sort()).toEqual([
       'session-end-20261029-010203',
       'session-end-20261029-020304',
+      'session-end-20261029-030405',
     ]);
     const run = listed.find((b) => b.backupId === 'session-end-20261029-010203');
     expect(run).toMatchObject({
@@ -881,8 +884,10 @@ describe('system/backup — session-end snapshots are listed (T14150)', () => {
       scope: 'project',
       files: ['conduit-20261029-010203.db', 'tasks-20261029-010203.db'],
       contains: ['tasks', 'brain', 'conduit'],
-      restore: 'cleo restore backup --snapshot tasks-20261029-010203.db',
+      restore: `cleo restore backup --snapshot ${shellQuote(join(dir, 'tasks-20261029-010203.db'))}`,
     });
+    const withoutStore = listed.find((b) => b.backupId === 'session-end-20261029-030405');
+    expect(withoutStore).not.toHaveProperty('restore');
   });
 
   it('lists a failed and a skipped run from the session-end worker log; a clean run adds nothing', async () => {
