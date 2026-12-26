@@ -9,6 +9,8 @@
  * @task T12500
  */
 
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '@cleocode/core/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createSessionResolver } from '../session-resolver.js';
@@ -95,6 +97,24 @@ describe('createSessionResolver — unbound mutations (T12500)', () => {
     )(unbound, next);
     expect(unbound.sessionId).toBeUndefined();
     expect(warn).toHaveBeenCalledOnce();
+  });
+
+  it('T15777: refuses an ambiguous restart without dispatching an unbound mutation', async () => {
+    const next = vi.fn(async () => ok);
+    const details = { field: 'sessionId', candidates: ['ses_one', 'ses_two'] };
+    const fix = 'cleo session resume <id>';
+    const resolver = createSessionResolver(
+      async () => null,
+      vi.fn(),
+      async () => {
+        throw new CleoError(ExitCode.SESSION_AMBIGUOUS, 'Several sessions match', { details, fix });
+      },
+    );
+    expect(await resolver(makeRequest('mutate', 'tasks'), next)).toMatchObject({
+      success: false,
+      error: { code: 'E_SESSION_AMBIGUOUS', details, fix },
+    });
+    expect(next).not.toHaveBeenCalled();
   });
 
   it('never fails the command when the hook throws', async () => {

@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import type { Task, TasksUpdateQueryParams } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { startTestSigningBroker } from '../../identity/__tests__/test-signing-broker.js';
 import {
   bindTestSession,
   createTestDb,
@@ -50,6 +51,7 @@ describe('updateTask', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     delete process.env['CLEO_DIR'];
+    delete process.env['CLEO_SESSION_ID'];
     resetDbState();
     await env.cleanup();
   });
@@ -122,14 +124,19 @@ describe('updateTask', () => {
         expected: { acceptance: ['literal a|b', 'verified output', 'fresh read'] },
       },
     ];
-    for (const { input, expected } of updates) {
-      if (wrapper === 'engine') {
-        const result = await taskUpdate(env.tempDir, 'T001', input);
-        expect(result.success).toBe(true);
-      } else {
-        await tasksUpdateOp(env.tempDir, { taskId: 'T001', ...input });
+    const signingBroker = await startTestSigningBroker();
+    try {
+      for (const { input, expected } of updates) {
+        if (wrapper === 'engine') {
+          const result = await taskUpdate(env.tempDir, 'T001', input);
+          expect(result.success).toBe(true);
+        } else {
+          await tasksUpdateOp(env.tempDir, { taskId: 'T001', ...input });
+        }
+        expect(await accessor.loadSingleTask('T001')).toMatchObject(expected);
       }
-      expect(await accessor.loadSingleTask('T001')).toMatchObject(expected);
+    } finally {
+      await signingBroker.cleanup();
     }
   });
 
@@ -1248,6 +1255,64 @@ describe('updateTask', () => {
         accessor,
       );
       expect(result.task.files ?? []).toHaveLength(0);
+    });
+  });
+
+  describe('claim epoch fencing', () => {
+    it('rejects a stale update and applies the current generation', async () => {
+      await bindTestSession(env, 'ses_a');
+      await bindTestSession(env, 'ses_b');
+      await seedTasks(accessor, [
+        {
+          id: 'T001',
+          title: 'Epoch update fixture',
+          status: 'pending',
+          priority: 'medium',
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+      await accessor.claimTask('T001', { sessionId: 'ses_a', agentId: null, mode: 'acquire' });
+      await accessor.claimTask('T001', {
+        sessionId: 'ses_b',
+        agentId: null,
+        mode: 'force',
+        expectedEpoch: 1,
+      });
+      const stale = await taskUpdate(env.tempDir, 'T001', {
+        notes: 'stale progress',
+        expectedEpoch: 1,
+      });
+      expect(stale.success).toBe(false);
+      if (stale.success) throw new Error('stale update unexpectedly succeeded');
+      expect(stale.error.code).toBe('E_TASK_CLAIMED');
+      process.env['CLEO_SESSION_ID'] = 'ses_a';
+      const otherHolder = await taskUpdate(env.tempDir, 'T001', {
+        notes: 'another holder must not update',
+        expectedEpoch: 2,
+      });
+      expect(otherHolder.success).toBe(false);
+      if (otherHolder.success) throw new Error('another holder unexpectedly succeeded');
+      expect(otherHolder.error.code).toBe('E_TASK_CLAIMED');
+      for (const status of ['blocked', 'pending'] as const) {
+        const refused = await taskUpdate(env.tempDir, 'T001', {
+          status,
+          expectedEpoch: 2,
+        });
+        expect(refused.success).toBe(false);
+        if (refused.success) throw new Error(`another holder ${status} unexpectedly succeeded`);
+        expect(refused.error.code).toBe('E_TASK_CLAIMED');
+      }
+      process.env['CLEO_SESSION_ID'] = 'ses_b';
+      const current = await taskUpdate(env.tempDir, 'T001', {
+        notes: 'current progress',
+        expectedEpoch: 2,
+      });
+      expect(current.success).toBe(true);
+      expect(
+        (await accessor.loadSingleTask('T001'))?.notes?.some((note) =>
+          note.includes('current progress'),
+        ),
+      ).toBe(true);
     });
   });
 });

@@ -85,17 +85,19 @@ export function parseFootprintOutput(text: string): Map<number, number> {
  * Resident plus swapped memory from a Linux `/proc/<pid>/status`, bytes.
  *
  * @param text - The status file.
- * @returns `VmRSS + VmSwap` in bytes, or `null` when VmRSS is missing.
+ * @param requireSwap - Reject RSS alone unless measuring a lower bound for a ceiling.
+ * @returns `VmRSS + VmSwap` in bytes, or `null` when a required field is missing.
  * @task T15059
  */
-export function parseProcStatusBytes(text: string): number | null {
+export function parseProcStatusBytes(text: string, requireSwap = true): number | null {
   const kib = (name: string): number | null => {
     const m = new RegExp(`^${name}:\\s*(\\d+)\\s*kB`, 'm').exec(text);
     return m ? Number(m[1]) : null;
   };
   const rss = kib('VmRSS');
-  if (rss === null) return null;
-  return (rss + (kib('VmSwap') ?? 0)) * 1024;
+  const swap = kib('VmSwap');
+  if (rss === null || (requireSwap && swap === null)) return null;
+  return (rss + (swap ?? 0)) * 1024;
 }
 
 /**
@@ -103,6 +105,8 @@ export function parseProcStatusBytes(text: string): number | null {
  *
  * @param rootPid - The tree's root.
  * @param platform - The OS. @defaultValue process.platform
+ * @param purpose - Admission requires swap-aware readings for every process.
+ *   A partial sum can still prove that a ceiling was exceeded.
  * @returns The summed footprint, or `null` when it could not be read (the
  *   root is gone, or a tool failed or timed out): unknown, never 0.
  * @task T15059
@@ -110,6 +114,7 @@ export function parseProcStatusBytes(text: string): number | null {
 export function processTreeFootprint(
   rootPid: number,
   platform: NodeJS.Platform = process.platform,
+  purpose: 'admission' | 'ceiling' = 'ceiling',
 ): number | null {
   const table = run('ps', ['-A', '-o', 'pid=,ppid=']);
   if (table === null) return null;
@@ -125,6 +130,7 @@ export function processTreeFootprint(
     if (out === null) return null;
     const sizes = parseFootprintOutput(out);
     if (!sizes.has(rootPid)) return null;
+    if (purpose === 'admission' && pids.some((pid) => !sizes.has(pid))) return null;
     return [...sizes.values()].reduce((a, b) => a + b, 0);
   }
   if (platform === 'linux') {
@@ -132,19 +138,22 @@ export function processTreeFootprint(
     for (const pid of pids) {
       let bytes: number | null = null;
       try {
-        bytes = parseProcStatusBytes(readFileSync(`/proc/${pid}/status`, 'utf-8'));
+        bytes = parseProcStatusBytes(
+          readFileSync(`/proc/${pid}/status`, 'utf-8'),
+          purpose === 'admission',
+        );
       } catch {
         bytes = null;
       }
-      // The root unreadable is unknown; a descendant that exited mid-scan costs nothing.
       if (bytes === null) {
-        if (pid === rootPid) return null;
+        if (pid === rootPid || purpose === 'admission') return null;
         continue;
       }
       total += bytes;
     }
     return total;
   }
+  if (purpose === 'admission') return null;
   const rss = run('ps', ['-o', 'rss=', ...pids.flatMap((pid) => ['-p', String(pid)])]);
   if (rss === null) return null;
   return rss

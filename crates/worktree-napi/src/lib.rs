@@ -1354,6 +1354,130 @@ pub fn run_step(opts: RunStepOpts) -> napi::Result<RunStepResult> {
     }
 }
 
+// ── read_process_bsd_info (T15383) ──────────────────────────────────
+
+/// macOS `proc_pidinfo(PROC_PIDTBSDINFO)` process metadata returned via N-API (T15383).
+///
+/// Carries exact microsecond kernel process start time (`pbi_start_tvsec` +
+/// `pbi_start_tvusec`) alongside verified `pid`, `ppid`, and effective `uid`,
+/// eliminating any runtime `python3` or 1-second `ps lstart` dependency.
+#[napi(object)]
+pub struct ProcessBsdInfoNapi {
+    /// Verified process ID (`pbi_pid`).
+    pub pid: u32,
+    /// Parent process ID (`pbi_ppid`).
+    pub ppid: u32,
+    /// Effective user ID (`pbi_uid`).
+    pub uid: u32,
+    /// Whole seconds of process start time (`pbi_start_tvsec`), formatted as decimal string.
+    pub start_tvsec: String,
+    /// Microseconds `[0, 999_999]` of process start time (`pbi_start_tvusec`).
+    pub start_tvusec: u32,
+}
+
+/// Read kernel `PROC_PIDTBSDINFO` metadata for `pid` on macOS (T15383).
+///
+/// Returns `None` on non-macOS platforms, invalid PIDs, or when `proc_pidinfo`
+/// cannot inspect `pid` (fail closed).
+#[napi]
+pub fn read_process_bsd_info(pid: u32) -> Option<ProcessBsdInfoNapi> {
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return None;
+        }
+        // `PROC_PIDTBSDINFO` = 3, `sizeof(struct proc_bsdinfo)` = 136 bytes on macOS
+        // (both aarch64 and x86_64):
+        //   0..48   : 12 × u32 (flags, status, xstatus, pid@12, ppid@16, uid@20, ...)
+        //   48..64  : pbi_comm[16]
+        //   64..96  : pbi_name[32]
+        //   96..116 : 5 × u32 (nfiles, pgid, pjobc, e_tdev, e_tpgid)
+        //   116..120: i32 (pbi_nice)
+        //   120..128: u64 (pbi_start_tvsec)
+        //   128..136: u64 (pbi_start_tvusec)
+        const PROC_PIDTBSDINFO: i32 = 3;
+        const PROC_BSDINFO_SIZE: usize = 136;
+
+        unsafe extern "C" {
+            fn proc_pidinfo(
+                pid: i32,
+                flavor: i32,
+                arg: u64,
+                buffer: *mut core::ffi::c_void,
+                buffersize: i32,
+            ) -> i32;
+        }
+
+        let mut buf = [0u8; PROC_BSDINFO_SIZE];
+        // SAFETY: `buf` is a writable 136-byte stack buffer matching `struct proc_bsdinfo`,
+        // and `buffersize` equals `buf.len()` (136). `proc_pidinfo` is provided by libSystem.
+        let n = unsafe {
+            proc_pidinfo(
+                pid as i32,
+                PROC_PIDTBSDINFO,
+                0,
+                buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                PROC_BSDINFO_SIZE as i32,
+            )
+        };
+        if n < PROC_BSDINFO_SIZE as i32 {
+            return None;
+        }
+        let read_u32 = |offset: usize| -> u32 {
+            u32::from_ne_bytes([
+                buf[offset],
+                buf[offset + 1],
+                buf[offset + 2],
+                buf[offset + 3],
+            ])
+        };
+        let read_u64 = |offset: usize| -> u64 {
+            u64::from_ne_bytes([
+                buf[offset],
+                buf[offset + 1],
+                buf[offset + 2],
+                buf[offset + 3],
+                buf[offset + 4],
+                buf[offset + 5],
+                buf[offset + 6],
+                buf[offset + 7],
+            ])
+        };
+
+        // Darwin sys/proc.h: SIDL=1, SRUN=2, SSLEEP=3, SSTOP=4, SZOMB=5.
+        // Reject zombie processes (dead but unreaped) so they are never treated as live.
+        const SZOMB: u32 = 5;
+        let pbi_status = read_u32(4);
+        if pbi_status == SZOMB {
+            return None;
+        }
+        let pbi_pid = read_u32(12);
+        if pbi_pid != pid {
+            return None;
+        }
+        let pbi_ppid = read_u32(16);
+        let pbi_uid = read_u32(20);
+        let tvsec = read_u64(120);
+        let tvusec = read_u64(128);
+        if tvusec >= 1_000_000 {
+            return None;
+        }
+
+        Some(ProcessBsdInfoNapi {
+            pid: pbi_pid,
+            ppid: pbi_ppid,
+            uid: pbi_uid,
+            start_tvsec: tvsec.to_string(),
+            start_tvusec: tvusec as u32,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1716,5 +1840,40 @@ mod tests {
             sync: None,
         });
         assert!(result.is_err(), "expected missing-options error");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_process_bsd_info_reads_current_pid_microseconds() {
+        let me = std::process::id();
+        let info = read_process_bsd_info(me).expect("expected PROC_PIDTBSDINFO for current pid");
+        assert_eq!(info.pid, me);
+        assert!(info.start_tvsec.parse::<u64>().unwrap() > 1_700_000_000);
+        assert!(info.start_tvusec < 1_000_000);
+        assert!(read_process_bsd_info(0).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_process_bsd_info_rejects_zombie_process() {
+        // Spawn a process that exits immediately without waiting, turning it into a zombie
+        // until `child.wait()` reaps it. Wait briefly for exit, then assert `None` (dead).
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let zombie_pid = child.id();
+        let mut saw_none = false;
+        for _ in 0..50 {
+            if read_process_bsd_info(zombie_pid).is_none() {
+                saw_none = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = child.wait();
+        assert!(
+            saw_none,
+            "expected read_process_bsd_info to return None for exited/zombie child pid {zombie_pid}"
+        );
     }
 }

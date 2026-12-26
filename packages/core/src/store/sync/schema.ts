@@ -209,6 +209,20 @@ function pending(folders: readonly SyncSchemaFolder[], applied: Map<string, stri
 }
 
 /**
+ * Whether {@link ensureSyncSchema} would apply a folder to this store.
+ * Read-only.
+ *
+ * @param db - The store.
+ * @param root - Schema folder override (tests).
+ * @returns True when at least one folder is still to apply.
+ * @throws {SyncSchemaHashDriftError} When an applied folder's SQL changed.
+ * @task T15633
+ */
+export function syncSchemaPending(db: DatabaseSync, root?: string): boolean {
+  return pending(syncSchemaFolders(root), appliedSyncSchemaHashes(db)).length > 0;
+}
+
+/**
  * Apply every sync schema folder this store has not applied yet, in one
  * transaction (a savepoint when the caller already holds one).
  *

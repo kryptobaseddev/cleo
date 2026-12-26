@@ -14,6 +14,7 @@
  * @module scripts/lib/sandbox-env
  */
 
+import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -69,6 +70,9 @@ export function sandboxEnvironment(root, extraRoots = {}) {
     NO_COLOR: '1',
     CLEO_HEADLESS: '1',
     CLEO_DISABLE_LOCAL_INFERENCE: '1',
+    // No detached snapshot worker may outlive a command and write in a sandbox
+    // that is being removed (T15548).
+    CLEO_SESSION_END_SNAPSHOT: 'inline',
     NODE_OPTIONS: '--max-old-space-size=2048',
   };
   for (const [key, path] of Object.entries({ ...SANDBOX_ROOTS, ...extraRoots })) {
@@ -76,4 +80,33 @@ export function sandboxEnvironment(root, extraRoots = {}) {
     mkdirSync(env[key], { recursive: true });
   }
   return env;
+}
+
+/**
+ * Wait until no process names `root` in its arguments or environment, so a
+ * detached child that outlived its command is not still writing there. macOS
+ * hides the environment of system binaries, never of the node processes a
+ * sandboxed cleo starts.
+ *
+ * @param {string} root - Sandbox directory.
+ * @param {{naming?: string, timeoutMs?: number}} [opts] - `naming`: count only
+ *   processes whose line also contains this text.
+ * @returns {boolean} False when one is still running at the timeout. True when
+ *   none is, or when `ps` is unavailable.
+ */
+export function waitForSandboxProcesses(root, { naming = '', timeoutMs = 120_000 } = {}) {
+  const args =
+    process.platform === 'darwin'
+      ? ['-axEww', '-o', 'pid=,command=']
+      : ['axeww', '-o', 'pid=,args='];
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const ps = spawnSync('ps', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (ps.error || ps.status !== 0) return true;
+    if (!ps.stdout.split('\n').some((line) => line.includes(root) && line.includes(naming))) {
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
 }

@@ -47,7 +47,8 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getProjectRoot } from '../paths.js';
-import { type DeriveTaskEvidenceOptions, deriveTaskEvidence, shellQuote } from './done-plan.js';
+import { createTaskCommandContext } from './command-context.js';
+import { type DeriveTaskEvidenceOptions, deriveTaskEvidence } from './done-plan.js';
 import type { ToolRunResult } from './tool-cache.js';
 import { type CanonicalTool, resolveToolCommand } from './tool-resolver.js';
 
@@ -257,6 +258,7 @@ async function runPlannedTools(
   runTool: DoneToolRunner,
 ): Promise<{ results: DoneToolResult[]; blocker?: DonePlanBlocker }> {
   const root = plan.changeSet.executionRoot;
+  const context = createTaskCommandContext(storeRoot, root);
   const runnable = plan.toolRuns.filter((r) => r.cache !== 'not-applicable');
   const results: DoneToolResult[] = [];
   const waves = [
@@ -288,7 +290,10 @@ async function runPlannedTools(
             : (out.killed ??
               `tool:${run.tool} failed (exit ${out.exitCode}) in ${root}: ${out.tail}`),
           next: {
-            command: `cd ${shellQuote(root)} && ${run.command ?? `cleo done ${plan.taskId}`}`,
+            command:
+              run.command === null
+                ? context.cleo(`cleo done ${plan.taskId}`)
+                : context.tool(run.command),
             why: `${run.gate} needs a passing ${run.tool} run on the recorded tree.`,
           },
           cause: out.timedOut
@@ -368,6 +373,7 @@ export async function recordTaskDone(
   if (first) return blocked(plan, first);
 
   const steps = opts.steps ?? {};
+  const context = createTaskCommandContext(storeRoot, plan.changeSet.executionRoot);
   const tools = await runPlannedTools(plan, storeRoot, steps.runTool ?? defaultRunTool);
   if (tools.blocker) return blocked(plan, tools.blocker);
 
@@ -381,7 +387,7 @@ export async function recordTaskDone(
       code: 'typed-gate-failed',
       message: `Typed gate(s) failed: ${typed.failing.join('; ')}`,
       next: {
-        command: `cleo verify ${taskId} --run`,
+        command: context.cleo(`cleo verify ${taskId} --run`),
         why: 'Fix the failing typed gate and re-run.',
       },
     });
@@ -430,11 +436,11 @@ export async function recordTaskDone(
         message: written.error.message,
         next: notCached
           ? {
-              command: `cleo verify ${taskId} --run && cleo done ${taskId}`,
+              command: context.cleo(`cleo verify ${taskId} --run`, `cleo done ${taskId}`),
               why: 'cleo done executes no typed gate: run them with cleo verify --run (it caches each pass), or pass --run-typed.',
             }
           : {
-              command: `cleo done ${taskId} --plan`,
+              command: context.cleo(`cleo done ${taskId} --plan`),
               why: 'The validators refused the derived evidence; the plan shows what changed.',
             },
         cause: written.error.code,

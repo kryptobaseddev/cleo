@@ -23,8 +23,15 @@ vi.mock('../decisions.js', () => ({
   getDecisionLog: vi.fn().mockResolvedValue([]),
 }));
 
+import { renderBriefing } from '../../render/session/briefing.js';
 import { getAccessor, getTaskAccessor } from '../../store/data-accessor.js';
-import { computeHandoff, getLastHandoff } from '../handoff.js';
+import { readBriefingRecoverySection } from '../briefing-recovery.js';
+import {
+  computeHandoff,
+  getLastHandoff,
+  getProjectHandoff,
+  selectHandoffWorkstreams,
+} from '../handoff.js';
 import { queryTasksFromFixture } from './helpers/task-query-fixture.js';
 
 // ---------------------------------------------------------------------------
@@ -157,6 +164,66 @@ function setupMockAccessor(sessions: Session[], tasks: unknown[] = makeMockTasks
 describe('computeHandoff scope resolution', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('keeps the action hint and its length aligned with the bounded first step', async () => {
+    setupMockAccessor([makeSession({ scope: { type: 'global' } })]);
+    const first = 'x'.repeat(600);
+    const handoff = await computeHandoff('/fake/project', {
+      sessionId: 'session-test-1',
+      nextAction: first,
+      continuation: { nextActions: [first, 'Second', 'y'.repeat(501)] },
+    });
+    expect(handoff.continuation?.nextActions).toEqual([
+      first.slice(0, 500),
+      'Second',
+      'y'.repeat(500),
+    ]);
+    expect(handoff.nextAction).toBe(handoff.continuation?.nextActions[0]);
+    expect(handoff.nextActionChars).toBe(500);
+    expect(handoff.nextActionTruncation).toMatchObject({
+      truncated: true,
+      step: 1,
+      count: 2,
+      steps: [
+        { step: 1, originalChars: 600 },
+        { step: 3, originalChars: 501 },
+      ],
+      originalChars: 600,
+      limit: 500,
+      warning: expect.stringContaining('600'),
+    });
+  });
+
+  it.each([
+    'primary',
+    'debrief',
+  ])('T15585 retains equal prefixes and the correct receipt from a %s handoff', async (source) => {
+    const prefix = 'x'.repeat(500);
+    const later = prefix + ' only after approval';
+    setupMockAccessor([makeSession()]);
+    const saved = await computeHandoff('/fake/project', {
+      sessionId: 'session-test-1',
+      continuation: { nextActions: [' ', prefix, later, later, 'Report'] },
+    });
+    expect(saved.nextActionTruncation?.steps).toEqual([{ step: 2, originalChars: later.length }]);
+    expect(saved.continuation?.nextActions).toEqual([prefix, prefix, 'Report']);
+    setupMockAccessor([
+      makeSession({
+        status: 'ended',
+        endedAt: '2026-12-23T12:00:00Z',
+        ...(source === 'primary'
+          ? { handoffJson: JSON.stringify(saved) }
+          : {
+              handoffJson: JSON.stringify({ note: 'Keep the primary note' }),
+              debriefJson: JSON.stringify({ handoff: saved }),
+            }),
+      }),
+    ]);
+    const [row] = (await getProjectHandoff('/fake/project')).workstreams;
+    if (source === 'debrief') expect(row?.note).toBe('Keep the primary note');
+    expect(row?.continuation?.nextActions).toEqual([prefix, prefix, 'Report']);
+    expect(row?.nextActionTruncation).toEqual(saved.nextActionTruncation);
   });
 
   it('scopes tasks to epicId and its descendants', async () => {
@@ -331,6 +398,232 @@ describe('computeHandoff scope resolution', () => {
 // getLastHandoff tests
 // ---------------------------------------------------------------------------
 
+describe('shared task handoff (T14961)', () => {
+  function writer(id: string, minute: number, agentHandle: string | null, note: string) {
+    return makeSession({
+      id,
+      agentHandle,
+      agentIdentifier: agentHandle ? 'same-provider' : null,
+      status: 'ended',
+      scope: { type: 'global' },
+      endedAt: new Date(Date.UTC(2026, 1, 1, 0, minute)).toISOString(),
+      handoffJson: JSON.stringify({
+        lastTask: 'T100',
+        note,
+        nextSuggested: ['T102'],
+        ...(id === 'hold' && {
+          continuation: { blockers: ['Await consent'], nextActions: ['Check the queue'] },
+        }),
+      }),
+    });
+  }
+
+  it.each([
+    true,
+    false,
+  ])('retains independent writers with worker last = %s', async (workerLast) => {
+    setupMockAccessor([
+      { ...writer('old', 1, 'blue', 'retired revision'), id: 'hold' },
+      writer('hold', workerLast ? 2 : 3, 'blue', 'current revision'),
+      writer('other', workerLast ? 3 : 2, 'red', 'formatting done'),
+    ]);
+    const handoff = await getProjectHandoff('/fake/project');
+    const ids = workerLast ? ['other', 'hold'] : ['hold', 'other'];
+    expect(handoff.workstreams.map((w) => w.sessionId)).toEqual(ids);
+    expect(handoff.workstreams.map((w) => w.key)).toEqual(['task:T100', `session:${ids[1]}`]);
+    expect(handoff.workstreams.find((w) => w.sessionId === 'hold')).toMatchObject({
+      lastTask: 'T100',
+      agent: 'same-provider',
+      note: 'current revision',
+      nextAction: 'Check the queue',
+      actionPrStatus: 'unknown',
+      continuation: { blockers: ['Await consent'] },
+    });
+    expect(handoff.nextSuggested).toEqual(['T102']);
+    expect(handoff.truncated).toBe(false);
+    const rendered = renderBriefing({ projectHandoff: handoff }, false);
+    expect(rendered).toContain('current revision');
+    expect(rendered).toContain('Await consent');
+    expect(rendered).toContain('Check the queue');
+    expect(rendered).not.toContain('retired revision');
+    expect(rendered).not.toContain('truncated');
+  });
+
+  it('does not discard a hold when attribution is absent or mistake it for a claim', async () => {
+    setupMockAccessor([writer('hold', 1, null, ''), writer('other', 2, null, '')]);
+    const handoff = await getProjectHandoff('/fake/project');
+    expect(handoff.workstreams.map((w) => w.sessionId)).toEqual(['other', 'hold']);
+    expect(handoff.workstreams[1]?.agent).toBeNull();
+  });
+
+  it('keeps the older hold after skipping a note under an anonymous head', async () => {
+    setupMockAccessor([
+      writer('hold', 1, 'blue', 'pending review'),
+      writer('third', 2, 'red', 'plain snapshot'),
+      writer('prior', 3, 'blue', 'plain snapshot'),
+      writer('anonymous', 4, null, 'newest'),
+    ]);
+    const { workstreams } = await getProjectHandoff('/fake/project');
+    expect(workstreams.map((w) => w.sessionId)).toEqual(['anonymous', 'hold']);
+    expect(workstreams[1]?.continuation?.blockers).toEqual(['Await consent']);
+  });
+
+  it('treats matching handles and scope chronology as provenance only', async () => {
+    setupMockAccessor([
+      writer('hold', 1, 'blue', 'pending review'),
+      { ...writer('worker', 2, 'blue', 'formatting done'), previousSessionId: 'hold' },
+    ]);
+    const { workstreams } = await getProjectHandoff('/fake/project');
+    expect(workstreams.map((w) => w.sessionId)).toEqual(['worker', 'hold']);
+    expect(workstreams.map((w) => w.agent)).toEqual(['same-provider', 'same-provider']);
+    expect(workstreams[1]?.continuation?.blockers).toEqual(['Await consent']);
+  });
+
+  it('ignores a stale revision of the same session when handles are unavailable', async () => {
+    setupMockAccessor([
+      { ...writer('hold', 1, null, 'old'), agentIdentifier: 'blue' },
+      { ...writer('other', 2, null, 'worker'), agentIdentifier: 'red' },
+      { ...writer('latest', 3, null, 'hold cleared'), id: 'hold', agentIdentifier: 'blue' },
+    ]);
+    const handoff = await getProjectHandoff('/fake/project');
+    expect(handoff.workstreams.map((w) => w.agent)).toEqual(['blue', 'red']);
+    expect(renderBriefing({ projectHandoff: handoff }, false)).not.toContain('Await consent');
+  });
+
+  it('summarizes the empty Axiom window and still warns about missing history', () => {
+    const workstreams = Array.from({ length: 20 }, (_, i) => ({ key: `session:empty-${i}` }));
+    const rendered = renderBriefing({ projectHandoff: { workstreams, truncated: true } }, false);
+    expect(rendered).toContain('Snapshots without recorded work  20');
+    expect(rendered).not.toContain('session:empty-');
+    expect(rendered).toContain('truncated');
+  });
+
+  it('points to omitted handoffs in a budgeted briefing', () => {
+    const data = {
+      _withheldFetch: {
+        projectHandoff: 'cleo briefing inject --section projectHandoff --scope=global --full',
+      },
+    };
+    expect(renderBriefing(data, false)).toContain(data._withheldFetch.projectHandoff);
+    expect(renderBriefing(data, true)).toBe('');
+  });
+
+  it('keeps the newest entry for a scoped epic', async () => {
+    setupMockAccessor(
+      [writer('first', 1, 'blue', 'prior'), writer('other', 2, 'red', 'current')].map((row) => ({
+        ...row,
+        scope: { type: 'epic' as const, epicId: 'T100' },
+      })),
+    );
+    const handoff = await getProjectHandoff('/fake/project');
+    expect(handoff.workstreams.map((w) => w.key)).toEqual(['epic:T100']);
+    expect(handoff.workstreams[0]?.note).toBe('current');
+  });
+
+  it('bounds independent writers and labels partial history without changing quiet output', async () => {
+    setupMockAccessor([
+      writer('hold', 0, 'blue', 'older map'),
+      ...Array.from({ length: 20 }, (_, i) => writer(`s${i}`, i + 1, `w${i}`, 'done')),
+    ]);
+    const projectHandoff = await getProjectHandoff('/fake/project');
+    expect(projectHandoff.sessionsRead).toBe(21);
+    expect(projectHandoff.workstreams).toHaveLength(20);
+    expect(projectHandoff.truncated).toBe(true);
+    expect(selectHandoffWorkstreams(projectHandoff.workstreams, 1, 'resume')[0]?.sessionId).toBe(
+      'hold',
+    );
+    const data = { projectHandoff, nextTasks: [{ id: 'T102' }] };
+    const rendered = renderBriefing(data, false);
+    expect(rendered).toContain('Project Handoff');
+    expect(rendered).toContain('truncated');
+    expect(rendered).toContain('Await consent');
+    expect(renderBriefing(data, true)).toBe('T102');
+  });
+});
+
+it('keeps a blocker-only continuation ahead of newer empty snapshots (T15403)', async () => {
+  const rows = Array.from({ length: 21 }, (_, i) =>
+    makeSession({
+      id: 'session-' + i,
+      status: 'ended',
+      scope: { type: 'global' },
+      endedAt: new Date(Date.UTC(2026, 1, 1, 12, i)).toISOString(),
+      handoffJson: JSON.stringify({
+        openBlockers: ['T102'],
+        ...(i === 0 && {
+          continuation: {
+            blockers: [' Wait for the review ', 'Wait for the review'],
+            refs: ['D123'],
+          },
+        }),
+      }),
+    }),
+  );
+  setupMockAccessor(rows);
+  const result = await getProjectHandoff('/fake/project');
+  expect(result.openBlockers).toEqual(['T102']);
+  expect(result.workstreams).toHaveLength(20);
+  expect(result.workstreams[0]).not.toHaveProperty('continuation');
+  const preview = selectHandoffWorkstreams(result.workstreams, 1, 'resume');
+  expect(preview).toMatchObject([
+    {
+      sessionId: 'session-0',
+      openBlockers: ['T102'],
+      continuation: { blockers: ['Wait for the review'], refs: ['D123'] },
+    },
+  ]);
+});
+
+it('keeps an older blocker and a later worker on the actual bounded recovery route', async () => {
+  const ended = (id: string, minute: number, data: object) =>
+    makeSession({
+      id,
+      status: 'ended',
+      scope: { type: 'global' },
+      endedAt: new Date(Date.UTC(2026, 1, 1, 12, minute)).toISOString(),
+      handoffJson: JSON.stringify(data),
+    });
+  const earlier = ended('older', 0, { note: 'Primary note' });
+  earlier.debriefJson = JSON.stringify({
+    handoff: { note: 'stale', continuation: { blockers: ['Wait for CI'], refs: ['D123'] } },
+  });
+  const worker = ended('worker', 1, { note: 'Other work', nextAction: 'Review changes' });
+  const noise = Array.from({ length: 20 }, (_, i) =>
+    ended('snapshot-' + i, i + 2, { openBlockers: Array(92).fill('T102') }),
+  );
+  setupMockAccessor([
+    earlier,
+    worker,
+    ...noise,
+    ended('big', 23, { note: '界'.repeat(9000), continuation: { refs: ['D456'] } }),
+  ]);
+  const read = await readBriefingRecoverySection('/fake/project', 'projectHandoff');
+  expect(read.truncated).toBe(true);
+  expect(Buffer.byteLength(read.content ?? '')).toBeLessThanOrEqual(8000);
+  const preview = JSON.parse(read.content ?? '');
+  expect(preview._capped.fullView).toBe(read.full);
+  expect(preview.workstreams).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        sessionId: 'older',
+        note: 'Primary note',
+        continuation: expect.objectContaining({ blockers: ['Wait for CI'], refs: ['D123'] }),
+      }),
+      expect.objectContaining({
+        sessionId: 'worker',
+        note: 'Other work',
+        nextAction: 'Review changes',
+      }),
+      expect.objectContaining({
+        sessionId: 'big',
+        continuation: expect.objectContaining({ refs: ['D456'] }),
+      }),
+    ]),
+  );
+  const full = await readBriefingRecoverySection('/fake/project', 'projectHandoff', { full: true });
+  expect(JSON.parse(full.content ?? '').workstreams[0].note).toHaveLength(9000);
+});
+
 describe('getLastHandoff', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -353,6 +646,22 @@ describe('getLastHandoff', () => {
 
     const result = await getLastHandoff('/fake/project');
     expect(result).toBeNull();
+  });
+
+  it('T15478 never replays PR status in a stored handoff or legacy debrief', async () => {
+    const handoff = { nextAction: 'Merge #3277', actionPrStatus: 'verified-open' };
+    for (const data of [
+      { handoffJson: JSON.stringify(handoff) },
+      { debriefJson: JSON.stringify({ handoff }) },
+    ]) {
+      setupMockAccessor([
+        makeSession({ status: 'ended', endedAt: '2026-12-22T08:03:00Z', ...data }),
+      ]);
+      expect((await getLastHandoff('/fake/project'))?.handoff).toMatchObject({
+        nextAction: 'Merge #3277',
+        actionPrStatus: 'unknown',
+      });
+    }
   });
 
   it('returns handoff from most recent ended session', async () => {

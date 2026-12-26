@@ -34,6 +34,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_GATEWAY_PORT } from '@cleocode/contracts/gateway/defaults.js';
 import { getGCDaemonStatus, spawnGCDaemon, stopGCDaemon } from '@cleocode/core/gc/daemon.js';
 import {
   bootstrapDaemon as bootstrapSentientDaemon,
@@ -61,7 +62,7 @@ import { resolveStudioStaticDir } from '../web-subsystem.js';
  * (sealed-handle resolution stays server-side). Exposing it on a public
  * interface is an explicit `--host` decision.
  */
-const DEFAULT_GATEWAY_HTTP_PORT = 7777;
+const DEFAULT_GATEWAY_HTTP_PORT = DEFAULT_GATEWAY_PORT;
 
 /**
  * Block until the process receives a termination signal, then close the gateway

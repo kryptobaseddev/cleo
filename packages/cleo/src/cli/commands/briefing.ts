@@ -68,7 +68,8 @@ function failInject(message: string, fix: string): void {
  * `cleo briefing inject --section <name>` — print one protocol section.
  *
  * `CLEO-INJECTION.md` is the always-loaded core; reference sections live in
- * the package's `CLEO-REFERENCE.md` and are fetched with this command. Output
+ * the package's `CLEO-REFERENCE.md`, and a project's own in `AGENTS-REFERENCE.md`
+ * at its root (T15669); both are fetched with this command. Output
  * is one LAFS envelope (ADR-086) whose `data.content` is the section markdown
  * (or its `--format adapter:<name>` rendering); `--field /data/content`
  * prints it raw.
@@ -85,7 +86,8 @@ const briefingInjectCommand = defineCommand({
   args: {
     section: {
       type: 'string',
-      description: 'Section name (see the On-demand reference table in CLEO-INJECTION.md)',
+      description:
+        "Section name: the On-demand reference table in CLEO-INJECTION.md, or the project's AGENTS-REFERENCE.md",
       required: true,
     },
     format: {
@@ -122,7 +124,8 @@ const briefingInjectCommand = defineCommand({
       return;
     }
     const { readInjectionSection } = await import('@cleocode/core/injection');
-    const lookup = readInjectionSection(sectionName);
+    const { resolveInvokingCheckout } = await import('@cleocode/core/paths.js');
+    const lookup = readInjectionSection(sectionName, undefined, resolveInvokingCheckout());
     if (lookup.content === null) {
       const available = [...lookup.available, ...recovery.BRIEFING_RECOVERY_SECTIONS].join(', ');
       failInject(
@@ -202,6 +205,10 @@ export const briefingCommand = defineCommand({
       description: 'Maximum active epics to show',
       default: '5',
     },
+    prs: {
+      type: 'boolean',
+      description: 'Check PR states for saved actions in one bounded GitHub read',
+    },
     /**
      * T1905 / BBTT-W1-3: strict contract mode.
      *
@@ -258,6 +265,7 @@ export const briefingCommand = defineCommand({
       'briefing.show',
       {
         scope: args.scope as string | undefined,
+        ...(args.prs === true && { prs: true }),
         maxNextTasks: parseInt(args['max-next'], 10),
         maxBugs: parseInt(args['max-bugs'], 10),
         maxBlocked: parseInt(args['max-blocked'], 10),

@@ -1,15 +1,14 @@
 /**
  * T14116, T14281 — `cleo doctor tool-locks` reports what a `cleo run` holder
  * is charged now (`chargedBytes`: the measured charge it was admitted with)
- * next to its plan (`plannedBytes`), and sums the current charges as
- * `usedBytes`.
+ * next to its plan (`plannedBytes`), and includes burst reserves in `usedBytes`.
  *
  * The ledger and the run registry are mocked, so no ledger file is read.
  *
  * @task T14116
  */
 
-import type { LedgerEntry } from '@cleocode/core/resources/admission-ledger.js';
+import { type LedgerEntry, readLedger } from '@cleocode/core/resources/admission-ledger.js';
 import { listRunJobs, type RunJob } from '@cleocode/core/resources/run-admission.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -93,6 +92,18 @@ afterEach(() => {
 });
 
 describe('doctor tool-locks charge fields (T14116)', () => {
+  it('counts the burst reserve in usedBytes after a live reduction', async () => {
+    vi.mocked(readLedger).mockReturnValueOnce([
+      { ...ENTRY, footprintBytes: 12 * GIB, chargedBytes: 2 * GIB },
+    ]);
+    const run = doctorToolLocksCommand.run;
+    if (typeof run !== 'function') throw new Error('missing doctor runner');
+    await run({ args: { _: [] }, rawArgs: [], cmd: doctorToolLocksCommand });
+    expect(JSON.parse(written.join(''))).toMatchObject({
+      data: { usedBytes: 7 * GIB, entries: [{ chargedBytes: 2 * GIB }] },
+    });
+  });
+
   it('shows governor and pre-ledger waiters with a reason and no reservation (T14555)', async () => {
     vi.mocked(listRunJobs).mockReturnValueOnce([
       JOB,

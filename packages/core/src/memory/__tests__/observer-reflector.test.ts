@@ -32,8 +32,8 @@ const {
 } = vi.hoisted(() => ({
   mockGetBrainDb: vi.fn().mockResolvedValue({}),
   mockGetBrainNativeDb: vi.fn(),
-  mockStoreLearning: vi.fn().mockResolvedValue({ id: 'L-test-001' }),
-  mockStorePattern: vi.fn().mockResolvedValue({ id: 'P-test-001' }),
+  mockStoreLearning: vi.fn().mockResolvedValue({ id: 'L-test-001', stored: true }),
+  mockStorePattern: vi.fn().mockResolvedValue({ id: 'P-test-001', stored: true }),
   mockLoadConfig: vi.fn(),
   mockResolveKey: vi.fn().mockReturnValue(null),
   mockResolveCredentials: vi.fn().mockReturnValue({
@@ -399,6 +399,30 @@ describe('runReflector', () => {
       '/tmp/project',
       expect.objectContaining({ source: 'reflector-synthesized', confidence: 0.85 }),
     );
+  });
+
+  it('T15308 counts inserts only when the reflector also cites existing entries', async () => {
+    setApiKey(FAKE_API_KEY);
+    mockGetBrainNativeDb.mockReturnValue(buildMockNativeDb({ observations: makeObs(5) }));
+    mockStorePattern.mockResolvedValueOnce({ id: 'P-existing', stored: false });
+    mockStoreLearning.mockResolvedValueOnce({ id: 'L-existing', stored: false });
+    mockExecuteOk(
+      JSON.stringify({
+        patterns: [
+          { pattern: 'Check the release branch', context: 'review' },
+          { pattern: 'Check the current work queue', context: 'resume' },
+        ],
+        learnings: [
+          { insight: 'Release branches need review', confidence: 0.85 },
+          { insight: 'A resume includes the current queue', confidence: 0.9 },
+        ],
+        superseded: [],
+      }),
+    );
+    const result = await runReflector('/tmp/project');
+    expect(result).toMatchObject({ ran: true, patternsStored: 1, learningsStored: 1 });
+    expect(mockStorePattern).toHaveBeenCalledTimes(2);
+    expect(mockStoreLearning).toHaveBeenCalledTimes(2);
   });
 
   it('clamps confidence to [0.1, 1.0] range', async () => {

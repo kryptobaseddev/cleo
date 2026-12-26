@@ -11,7 +11,7 @@
  *     `$CODEX_HOME/hooks.json`, migrated out of project and worktree
  *     `.codex/hooks.json` files (user entries and tracked files untouched)
  *   - providers not in use are skipped, Kimi is `unsupported` (global config
- *     only), the home directory is skipped, mode `off` removes everywhere
+ *     only), the home directory is skipped, mode `off` keeps Claude identity hooks
  *   - inspection: installed, outdated (other build, legacy location, present
  *     while off), missing, blocked, unreadable, disabled, not-detected, and a
  *     hand-added Kimi entry
@@ -23,6 +23,7 @@
 
 import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -36,6 +37,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   detectHeavyHookProvider,
+  heavyHookDeliveryApi,
   inspectProjectHeavyCommandHooks,
   probeHeavyHookCli,
   syncProjectHeavyCommandHooks,
@@ -80,6 +82,23 @@ function useAll(): void {
   mkdirSync(join(project, '.opencode'));
   mkdirSync(join(home, '.kimi'));
 }
+
+it('checks private Kimi home permissions only on POSIX when reinstalling Stop', () => {
+  const install = () => heavyHookDeliveryApi.syncProjectKimiStop?.(project).status;
+  expect(install()).toBe('installed');
+  chmodSync(join(project, '.cleo-kimi'), 0o755);
+  const platform = process.platform;
+  try {
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    expect(install()).toBe('failed');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    expect(install()).toBe('unchanged');
+    writeFileSync(join(project, '.cleo-kimi', 'config.toml'), 'custom = true\n');
+    expect(install()).toBe('failed');
+  } finally {
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  }
+});
 
 describe('syncProjectHeavyCommandHooks', () => {
   it('installs for every provider in use, each on its own, then is idempotent', async () => {
@@ -139,7 +158,8 @@ describe('syncProjectHeavyCommandHooks', () => {
     expect(JSON.stringify(hooks(claude).SubagentStart)).toContain('cleo hook subagent-start');
     expect(hooks(join(home, '.codex', 'hooks.json')).SubagentStart).toBeUndefined();
     await syncProjectHeavyCommandHooks(project, 'off', { env, userGlobal: true });
-    expect(JSON.stringify(hooks(claude).SubagentStart ?? [])).not.toContain('subagent-start');
+    expect(JSON.stringify(hooks(claude).SubagentStart)).toContain('cleo hook subagent-start');
+    expect(hooks(claude).PreToolUse).toContainEqual(heavyCommandHookEntry('claude-code'));
   });
 
   it('a ~/.codex FILE blocks only Codex, with the reason and remedy; the others install', async () => {
@@ -206,12 +226,12 @@ describe('syncProjectHeavyCommandHooks', () => {
     expect(existsSync(join(home, '.claude', 'settings.local.json'))).toBe(false);
   });
 
-  it("mode off removes the hook from every provider's project config, in use or not", async () => {
+  it('mode off retains the Claude Code identity hooks and removes the opencode plugin', async () => {
     useAll();
     await syncProjectHeavyCommandHooks(project, 'rewrite', { env, userGlobal: true });
     const off = await syncProjectHeavyCommandHooks(project, 'off', { env, userGlobal: true });
     expect(status(off)).toEqual({
-      'claude-code': 'removed',
+      'claude-code': 'unchanged',
       // Codex's hooks are user-global and read the mode at run time (T14999).
       codex: 'unchanged',
       opencode: 'removed',
@@ -295,7 +315,7 @@ describe('inspectProjectHeavyCommandHooks', () => {
     expect(off?.remedy).toBe('run: cleo doctor heavy-command-hook --fix');
   });
 
-  it('reports outdated for another build, a legacy location, or a hook left while off', async () => {
+  it('reports outdated builds and legacy locations, and keeps current identity hooks at off', async () => {
     mkdirSync(join(project, '.claude'));
     const local = join(project, '.claude', 'settings.local.json');
     const stale = heavyCommandHookEntry('claude-code');
@@ -311,7 +331,7 @@ describe('inspectProjectHeavyCommandHooks', () => {
     expect(state()['claude-code']).toBe('outdated');
     rmSync(join(project, '.claude', 'settings.json'));
     await syncProjectHeavyCommandHooks(project, 'rewrite', { env, userGlobal: true });
-    expect(state('off')['claude-code']).toBe('outdated');
+    expect(state('off')['claude-code']).toBe('disabled');
     await syncProjectHeavyCommandHooks(project, 'off', { env, userGlobal: true });
     expect(state('off')['claude-code']).toBe('disabled');
   });
@@ -407,7 +427,7 @@ describe('every hook file stays out of git (T13124, gh#1805)', () => {
       .filter((l) => l.startsWith('??'))
       .map((l) => l.slice(3));
 
-  it('excludes the Claude Code and opencode hook files it writes, and undoes it on off', async () => {
+  it('keeps every installed hook private, including identity hooks at off', async () => {
     git('init', '-q');
     useAll();
     await syncProjectHeavyCommandHooks(project, 'rewrite', { env, userGlobal: true });
@@ -423,7 +443,9 @@ describe('every hook file stays out of git (T13124, gh#1805)', () => {
     expect(exclude).not.toContain('/.codex/hooks.json');
     await syncProjectHeavyCommandHooks(project, 'off', { env, userGlobal: true });
     const after = readFileSync(join(project, '.git', 'info', 'exclude'), 'utf-8');
-    expect(after).not.toMatch(/cleo-heavy-command\.js|\.codex\/hooks\.json|settings\.local\.json/);
+    expect(after).not.toMatch(/cleo-heavy-command\.js|\.codex\/hooks\.json/);
+    expect(after.split('\n')).toContain('/.claude/settings.local.json');
+    expect(untracked()).toEqual([]);
   });
 
   it('flags a hand-written hook file git can see, and the fix excludes it without rewriting it', async () => {
@@ -496,10 +518,7 @@ describe('every hook file stays out of git (T13124, gh#1805)', () => {
       expect(detectHeavyHookProvider(provider, project, env).detected, provider).toBe(true);
     }
     const off = await syncProjectHeavyCommandHooks(project, 'off', { env, userGlobal: true });
-    expect(off.filter((o) => o.status === 'removed').map((o) => o.provider)).toEqual([
-      'claude-code',
-      'opencode',
-    ]);
+    expect(status(off)).toMatchObject({ 'claude-code': 'unchanged', opencode: 'removed' });
   });
 });
 

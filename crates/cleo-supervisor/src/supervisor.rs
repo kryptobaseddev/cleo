@@ -1482,21 +1482,47 @@ mod tests {
         }
     }
 
-    /// Wait (bounded) for the child's env-dump file to materialise, then return
-    /// its three lines: (session, agent, parent).
+    /// Shell redirection creates the file before printf writes the three fields.
+    /// Empty values are valid, so wait for all three terminating newlines.
     #[cfg(unix)]
     async fn read_dumped_env(out_path: &std::path::Path) -> (String, String, String) {
         for _ in 0..200 {
-            if let Ok(contents) = std::fs::read_to_string(out_path) {
-                let mut lines = contents.lines();
-                let session = lines.next().unwrap_or_default().to_string();
-                let agent = lines.next().unwrap_or_default().to_string();
-                let parent = lines.next().unwrap_or_default().to_string();
-                return (session, agent, parent);
+            if let Ok(contents) = std::fs::read_to_string(out_path)
+                && let Some(record) = contents.strip_suffix('\n')
+            {
+                let mut fields = record.split('\n');
+                if let (Some(session), Some(agent), Some(parent), None) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                {
+                    return (session.to_owned(), agent.to_owned(), parent.to_owned());
+                }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("child never wrote its env dump file at {}", out_path.display());
+        panic!(
+            "incomplete or missing child env dump at {}",
+            out_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registry_waits_for_complete_env_dump() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("env.txt");
+        for prefix in ["", "\n\n", "\n\nses_expl"] {
+            std::fs::write(&out, prefix).expect("write prefix");
+            // Poll the reader once before allowing the writer to finish.
+            let ((session, agent, parent), ()) = tokio::join!(
+                biased;
+                read_dumped_env(&out),
+                async { std::fs::write(&out, "\n\nses_explicit_bbbb\n").expect("finish dump") }
+            );
+            assert_eq!(
+                (session.as_str(), agent.as_str(), parent.as_str()),
+                ("", "", "ses_explicit_bbbb")
+            );
+        }
     }
 
     /// AC(a): the supervisor passes the stamped `CLEO_SESSION_ID` /

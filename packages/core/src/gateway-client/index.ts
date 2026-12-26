@@ -42,3 +42,9 @@ export type {
 // Re-export the generated per-operation types so consumers can name request and
 // response shapes (e.g. `QueryTasksShowData`, `MutateTasksAddResponses`).
 export type * from './generated/types.gen.js';
+/** @deprecated Use the corresponding QueryTasksTree types. */
+export type {
+  QueryTasksTreeData as QueryTasksTree2Data,
+  QueryTasksTreeResponse as QueryTasksTree2Response,
+  QueryTasksTreeResponses as QueryTasksTree2Responses,
+} from './generated/types.gen.js';

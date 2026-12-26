@@ -27,7 +27,9 @@ vi.mock('../../store/data-accessor.js', () => ({
   }),
 }));
 
-const { ciStateOf, linkedPrsFor, linkTaskPr, refreshPrLinks } = await import('../pr-link.js');
+const { ciStateOf, linkedPrsFor, linkPrToTasks, linkTaskPr, refreshPrLinks } = await import(
+  '../pr-link.js'
+);
 const { REVIEW_VERDICT_ACTION } = await import('../review-verdict.js');
 type PrSnapshot = import('../pr-link.js').PrSnapshot;
 
@@ -88,6 +90,43 @@ describe('linked PR on a task (T14922)', () => {
     ]);
     expect(linked?.staleVerdictCount).toBe(0);
     expect(await linkedPrsFor('/p', ['T2'])).toEqual([]);
+  });
+
+  it('shares one PR snapshot across distinct tasks and re-reads on the next call', async () => {
+    const gh = ghAt({ headSha: HEAD_B, state: 'OPEN', ciState: 'success' });
+    gh.deps.readPr.mockResolvedValueOnce({ headSha: HEAD_A, state: 'OPEN', ciState: 'pending' });
+    const input = { taskIds: ['T1', 'T2', 'T1'], prNumber: 7 };
+    const env = { CLEO_AGENT_ID: 'agent' };
+    const first = await linkPrToTasks('/p', input, gh.deps, env);
+    expect(gh.deps.readPr).toHaveBeenCalledTimes(1);
+    expect(first.map((row) => row.taskId)).toEqual(['T1', 'T2']);
+    expect(log).toHaveLength(2);
+    for (const row of first) {
+      expect(row).toMatchObject({
+        headSha: HEAD_A,
+        ciState: 'pending',
+        by: 'agent',
+        source: 'link',
+      });
+    }
+    verdict('v1', HEAD_A);
+    await linkPrToTasks('/p', input, gh.deps, env);
+    expect(gh.deps.readPr).toHaveBeenCalledTimes(2);
+    const links = await linkedPrsFor('/p', input.taskIds);
+    expect(links.map((row) => row.headSha)).toEqual([HEAD_B, HEAD_B]);
+    expect(links[0]?.staleVerdictCount).toBe(1);
+  });
+
+  it('validates the full selection before reading GitHub or writing any links', async () => {
+    const gh = ghAt({ headSha: HEAD_A, state: 'OPEN', ciState: 'none' });
+    const link = (taskIds: string[]) => linkPrToTasks('/p', { taskIds, prNumber: 7 }, gh.deps, {});
+    await expect(link([])).resolves.toEqual([]);
+    await expect(link(['T1', 'T9'])).rejects.toThrow(/T9 not found/);
+    expect(gh.deps.readPr).not.toHaveBeenCalled();
+    expect(log).toEqual([]);
+    gh.deps.readPr.mockRejectedValueOnce(new Error('GitHub unavailable'));
+    await expect(link(['T1', 'T2'])).rejects.toThrow('GitHub unavailable');
+    expect(log).toEqual([]);
   });
 
   it('refuses a task that does not exist', async () => {

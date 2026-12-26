@@ -995,13 +995,21 @@ describe('tool:test-affected evidence', () => {
       expect(r.ok && r.atom.kind === 'tool' && r.atom.scopeReason).toMatch(/pnpm-lock\.yaml/);
     });
 
-    it('no origin falls back to the full suite', async () => {
+    it('unresolvable origin falls back to the full suite while a no-remote repo scopes locally (T15353)', async () => {
       initRepo('node -e "process.exit(3)" {packages}');
-      git(root, ['remote', 'remove', 'origin']);
+      // Remote configured without origin default tracking refs: fails closed to full suite (AC3).
+      git(root, ['symbolic-ref', '-d', 'refs/remotes/origin/HEAD']);
+      git(root, ['update-ref', '-d', 'refs/remotes/origin/main']);
       changeC();
       const r = await validateAtom({ kind: 'tool', tool: 'test' }, root);
       expect(r.ok && r.atom, JSON.stringify(r)).toMatchObject({ scope: 'full' });
       expect(r.ok && r.atom.kind === 'tool' && r.atom.scopeReason).toMatch(/cannot diff/);
+
+      // Local-only repo (zero remotes): resolves local main and runs affected scope instead of whole suite.
+      git(root, ['remote', 'remove', 'origin']);
+      const local = await validateAtom({ kind: 'tool', tool: 'test' }, root);
+      expect(local.ok).toBe(false);
+      if (!local.ok) expect(local.reason).toMatch(/affected:.*@x\/c/);
     });
 
     it('testing.preferAffected=false opts out', async () => {

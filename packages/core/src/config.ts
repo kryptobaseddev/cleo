@@ -19,7 +19,11 @@ import { CleoError } from './errors.js';
 // module's eager DEFAULTS read cannot enter role-resolver's circular import
 // chain and hit a temporal-dead-zone ReferenceError. See llm/fallback-model.ts.
 import { IMPLICIT_FALLBACK_MODEL } from './llm/fallback-model.js';
-import { GLOBAL_CONFIG_FILE_MODE } from './llm/global-config-migration.js';
+import {
+  ensureGlobalConfigMigrated,
+  GLOBAL_CONFIG_FILE_MODE,
+  readGlobalConfigSync,
+} from './llm/global-config-migration.js';
 import { getConfigPath, getGlobalConfigPath } from './paths.js';
 import { atomicWriteJson } from './store/atomic.js';
 import { readJson, saveJson } from './store/json.js';
@@ -282,8 +286,8 @@ export async function loadConfig(cwd?: string): Promise<CleoConfig> {
   let merged: Record<string, unknown> = JSON.parse(JSON.stringify(DEFAULTS));
   merged.hierarchy = { cascadeDelete: DEFAULTS.hierarchy.cascadeDelete };
 
-  // Layer 1: Global config
-  const globalConfig = await readJson<Record<string, unknown>>(getGlobalConfigPath());
+  // Layer 1: Global config (read-only: resolves canonical path, falls back to legacy)
+  const globalConfig = readGlobalConfigSync();
   if (globalConfig) {
     migrateLegacyConfigKeys(globalConfig);
     merged = deepMerge(merged, globalConfig);
@@ -356,8 +360,8 @@ export async function getConfigValue<T>(path: string, cwd?: string): Promise<Res
     }
   }
 
-  // Check global config
-  const globalConfig = await readJson<Record<string, unknown>>(getGlobalConfigPath());
+  // Check global config (read-only: resolves canonical path, falls back to legacy)
+  const globalConfig = readGlobalConfigSync();
   if (globalConfig) {
     migrateLegacyConfigKeys(globalConfig);
     const val = getNestedValue(globalConfig, path);
@@ -558,6 +562,7 @@ export async function setConfigValue(
       await refuseReviewWorkersCountedWrite(cwd ?? getProjectRoot(), parseConfigValue(value)),
     );
   }
+  if (opts?.global) ensureGlobalConfigMigrated();
   const configPath = opts?.global ? getGlobalConfigPath() : getConfigPath(cwd);
 
   // The global config can hold provider keys: owner-only (T14221).
@@ -664,6 +669,7 @@ export async function applyStrictnessPreset(
   opts?: { global?: boolean },
 ): Promise<ApplyPresetResult> {
   const definition = STRICTNESS_PRESETS[preset];
+  if (opts?.global) ensureGlobalConfigMigrated();
   const configPath = opts?.global ? getGlobalConfigPath() : getConfigPath(cwd);
 
   // The global config can hold provider keys: owner-only (T14221).

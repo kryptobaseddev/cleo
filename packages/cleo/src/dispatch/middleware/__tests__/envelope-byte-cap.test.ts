@@ -7,8 +7,10 @@
  */
 
 import { ENVELOPE_DATA_BYTE_CAP } from '@cleocode/core/dispatch/mvi-projection';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createTestDb } from '@cleocode/core/store/__tests__/test-db-helper';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resetProjectionOptOut, setProjectionOptOut } from '../../../cli/projection-context.js';
+import { SessionHandler } from '../../domains/session.js';
 import { ENVELOPE_BYTE_CAP_VIEWS } from '../../lib/budget-ceilings.js';
 import type { DispatchRequest, DispatchResponse, Gateway } from '../../types.js';
 import { createBudgetEnforcement } from '../budget-enforcement.js';
@@ -49,6 +51,100 @@ async function run(
   };
   return createBudgetEnforcement()(req, async () => response);
 }
+
+it('T15483 bounds an actual project writer read and leaves the chronological chain intact', async () => {
+  const env = await createTestDb();
+  try {
+    vi.stubEnv('CLEO_ROOT', env.tempDir);
+    vi.stubEnv('CLEO_DIR', env.cleoDir);
+    vi.stubEnv('CLEO_HOME', env.tempDir + '/home');
+    vi.stubEnv('CLEO_AGENT_ID', undefined);
+    vi.stubEnv('CLEO_SESSION_ID', undefined);
+    const sessionId = 'ses_20261222090000_abc123';
+    const previousSessionId = 'ses_20261222090100_abc124';
+    const continuation = { nextActions: ['Review changes', 'Verify rollout'], blockers: ['Hold'] };
+    const handoff = { note: '界'.repeat(10000), continuation };
+    const seed = {
+      name: 'shared',
+      status: 'ended' as const,
+      scope: { type: 'global' },
+      taskWork: { taskId: null, setAt: null },
+      startedAt: '2026-12-22T08:00:00.000Z',
+    };
+    await env.accessor.upsertSingleSession({
+      ...seed,
+      id: sessionId,
+      endedAt: '2026-12-22T09:00:00.000Z',
+      debriefJson: JSON.stringify({ sessionId, handoff }),
+    });
+    await env.accessor.upsertSingleSession({
+      ...seed,
+      id: previousSessionId,
+      endedAt: '2026-12-22T09:01:00.000Z',
+    });
+    const handler = new SessionHandler();
+    const middleware = createBudgetEnforcement();
+    const start = { scope: 'global', agentHandle: 'reader', briefing: true };
+    const started = await middleware(
+      {
+        source: 'cli',
+        gateway: 'mutate',
+        domain: 'session',
+        operation: 'start',
+        params: start,
+        requestId: 'start',
+      },
+      () => handler.mutate('start', start),
+    );
+    const params = { sessionId, include: 'debrief' };
+    expect(started.data).toMatchObject({
+      previousSessionId,
+      projectHandoffRead: { mcp: { name: 'cleo_session_show', arguments: params } },
+    });
+    const show = () =>
+      middleware(
+        {
+          source: 'mcp',
+          gateway: 'query',
+          domain: 'session',
+          operation: 'show',
+          params,
+          requestId: 'show',
+        },
+        () => handler.query('show', params),
+      );
+    const selected = await show();
+    expect(bytes(selected.data)).toBeLessThanOrEqual(ENVELOPE_DATA_BYTE_CAP);
+    expect(selected.data).toMatchObject({
+      sessionId,
+      handoff: { continuation },
+      _truncated: true,
+      _capped: { fullView: `cleo session show ${sessionId} --include debrief --full` },
+    });
+    setProjectionOptOut(true);
+    expect((await show()).data).toMatchObject({ sessionId, handoff });
+  } finally {
+    resetProjectionOptOut();
+    vi.unstubAllEnvs();
+    await env.cleanup();
+  }
+});
+
+it('T15483 retains an under-budget link through session.start dispatch', async () => {
+  const data = {
+    previousSessionId: 'ses_empty',
+    scope: { type: 'global' },
+    briefing: {
+      projectHandoff: { workstreams: [{ sessionId: 'ses_writer', nextAction: 'Verify rollout' }] },
+    },
+  };
+  const reply = await run('mutate', 'session', 'start', data);
+  expect(reply.data).toMatchObject({
+    ...data,
+    projectHandoffRead: { cli: 'cleo session show ses_writer --include debrief' },
+  });
+  expect(reply.data).not.toHaveProperty('_capped');
+});
 
 /** A memory find result far over the cap. */
 function bigMemoryFind(): unknown {

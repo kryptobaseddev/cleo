@@ -17,6 +17,7 @@ import { getBrainAccessor } from '../store/memory-accessor.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { upsertGraphNode } from './graph-auto-populate.js';
 import { computePatternQuality } from './quality-scoring.js';
+import { typedStoreError } from './typed-store-error.js';
 
 /** Pattern types from ADR-009. */
 export type PatternType = 'workflow' | 'blocker' | 'success' | 'failure' | 'optimization';
@@ -107,41 +108,18 @@ export async function storePattern(projectRoot: string, params: StorePatternPara
       sourceConfidence: sourceConf,
     });
     if (gateResult.action !== 'stored') {
-      // Gate merged, rejected, or queued — return best available representation
-      const existing = gateResult.id
-        ? await (await getBrainAccessor(scope.worktreeRoot))
-            .getPattern(gateResult.id)
-            .catch(() => null)
-        : null;
-      if (existing) {
-        return { ...existing, examples: JSON.parse(existing.examplesJson || '[]') };
-      }
-      const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      const existing =
+        gateResult.action === 'merged' && gateResult.id
+          ? await (await getBrainAccessor(scope.worktreeRoot)).getPattern(gateResult.id)
+          : null;
+      // @sync-invariant none:local-only report the existing gate outcome to this caller, without changing the accepted rows
+      if (!existing) throw typedStoreError('pattern', gateResult);
       return {
-        id: gateResult.id ?? '',
-        type: params.type,
-        pattern: params.pattern.trim(),
-        context: params.context.trim(),
-        frequency: 1,
-        successRate: params.successRate ?? null,
-        impact: params.impact ?? null,
-        antiPattern: params.antiPattern ?? null,
-        mitigation: params.mitigation ?? null,
-        examplesJson: '[]',
-        examples: [],
-        extractedAt: now,
-        qualityScore: 0,
-        memoryTier: 'medium' as const,
-        memoryType: 'procedural' as const,
-        sourceConfidence: sourceConf,
-        verified: false,
-        contentHash: '',
-        tierPromotedAt: null,
-        tierPromotionReason: null,
-        invalidAt: null,
-        pruneCandidateAt: null,
-        citationCount: 0,
-        pruneCandidate: false,
+        ...existing,
+        examples: JSON.parse(existing.examplesJson || '[]'),
+        stored: false as const,
+        gateAction: 'merged' as const,
+        gateReason: gateResult.reason,
       };
     }
     // Gate approved — fall through to native storage below (no recursion needed).
@@ -175,6 +153,14 @@ export async function storePattern(projectRoot: string, params: StorePatternPara
     );
 
     const updated = await accessor.getPattern(duplicate.id);
+    if (!updated) {
+      // @sync-invariant none:local-only read-back failed after the merge, so this call cannot return the updated row
+      throw typedStoreError('pattern', {
+        action: 'merged',
+        id: duplicate.id,
+        reason: 'normalized-duplicate',
+      });
+    }
 
     // Refresh graph node for the updated (incremented) pattern (best-effort, T537).
     trackBackgroundOp(
@@ -199,7 +185,10 @@ export async function storePattern(projectRoot: string, params: StorePatternPara
     );
 
     return {
-      ...updated!,
+      ...updated,
+      stored: false as const,
+      gateAction: 'merged' as const,
+      gateReason: 'normalized-duplicate',
       examples: mergedExamples,
     };
   }
@@ -289,6 +278,7 @@ export async function storePattern(projectRoot: string, params: StorePatternPara
 
   return {
     ...saved,
+    stored: true as const,
     examples: JSON.parse(saved.examplesJson || '[]'),
   };
 }

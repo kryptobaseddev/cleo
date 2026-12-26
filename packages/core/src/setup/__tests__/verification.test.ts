@@ -110,10 +110,10 @@ function makeTempRoot(): { root: string; projectRoot: string; cleoDir: string } 
   process.env['XDG_DATA_HOME'] = join(root, 'data');
   process.env['XDG_CONFIG_HOME'] = join(root, 'config');
   process.env['CLEO_HOME'] = join(root, 'cleo-home');
+  process.env['CLEO_CONFIG_HOME'] = join(root, 'config', 'cleo');
   process.env['HOME'] = root;
   // Pin CLEO_DIR to projectRoot/.cleo so getCleoDirAbsolute() resolves there.
   process.env['CLEO_DIR'] = cleoDir;
-  delete process.env['CLEO_CONFIG_HOME'];
 
   _resetCleoPlatformPathsCache();
   _resetCredentialPoolSingletonForTests();

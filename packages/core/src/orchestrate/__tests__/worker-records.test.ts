@@ -193,6 +193,56 @@ describe('durable worker records (T14359)', () => {
     expect(seen).toEqual(['mbx', 'playwright']);
   });
 
+  it.each([
+    'execution',
+    'report',
+  ])('isolates corrupt %s even on a stopped worker while keeping cleanup strict', async (field) => {
+    const { listWorkerRecords, recordWorker } = await import('../worker-records.js');
+    const { tasksAgentInstances } = await import('../../store/schema/cleo-project/runtime.js');
+    const { getDb } = await import('../../store/sqlite.js');
+    const { eq } = await import('drizzle-orm');
+    const put = (instanceId: string) =>
+      recordWorker(
+        {
+          taskId: 'T001',
+          instanceId,
+          agentId: instanceId,
+          provider: 'fake-provider',
+          pid: null,
+          pgid: null,
+          worktree: env.tempDir,
+          leadMailbox: null,
+          sessionId: SES_A,
+        },
+        env.tempDir,
+      );
+    const bad = await put('corrupt');
+    const db = await getDb(env.tempDir);
+    await db
+      .update(tasksAgentInstances)
+      .set({ status: 'stopped', stoppedAt: new Date().toISOString() })
+      .where(eq(tasksAgentInstances.id, bad.recordId))
+      .run();
+    const peer = await put('peer');
+    await db
+      .update(tasksAgentInstances)
+      .set({ metadataJson: JSON.stringify({ kind: 'worker', instanceId: 'corrupt', [field]: {} }) })
+      .where(eq(tasksAgentInstances.id, bad.recordId))
+      .run();
+    const writer = vi
+      .spyOn(await import('../../store/sqlite.js'), 'getDb')
+      .mockRejectedValue(new Error('guarded store'));
+    const gap = vi.fn();
+    expect((await listWorkerRecords(env.tempDir, gap)).map((record) => record.recordId)).toEqual([
+      peer.recordId,
+    ]);
+    expect(writer).not.toHaveBeenCalled();
+    writer.mockRestore();
+    expect(gap).toHaveBeenCalledExactlyOnceWith(bad.recordId);
+    await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(/corrupt Orca/);
+    await expect(listWorkerRecords(env.tempDir)).rejects.toThrow(/corrupt Orca/);
+  });
+
   it('refuses incomplete open worker ownership in cleanup reads while preserving legacy listing', async () => {
     const { listWorkerRecords, recordWorker } = await import('../worker-records.js');
     await recordWorker(
@@ -209,7 +259,11 @@ describe('durable worker records (T14359)', () => {
       },
       env.tempDir,
     );
-    expect(await listWorkerRecords(env.tempDir)).toHaveLength(1);
+    const legacy = await listWorkerRecords(env.tempDir);
+    expect(legacy).toHaveLength(1);
+    const gap = vi.fn();
+    expect(await listWorkerRecords(env.tempDir, gap)).toEqual([]);
+    expect(gap).toHaveBeenCalledExactlyOnceWith(legacy[0]?.recordId);
     await expect(listWorkerRecords(env.tempDir, true)).rejects.toThrow(
       'Worker ownership unavailable',
     );
@@ -251,6 +305,8 @@ describe('durable worker records (T14359)', () => {
       autoComplete: false,
     });
     expect(exits).toEqual([expect.objectContaining({ emitted: true })]);
+    const { listWorkerRecords } = await import('../worker-records.js');
+    expect((await listWorkerRecords(env.tempDir))[0]?.exitStatus).toBe('partial');
     const stops = stopCalls(spy);
     expect(stops).toHaveLength(1);
     // The task is still active, so the exit does not report `complete`.

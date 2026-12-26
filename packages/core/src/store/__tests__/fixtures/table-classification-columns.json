@@ -276,6 +276,8 @@
       "prune_candidate",
       "quality_score",
       "rationale",
+      "recorder_agent_id",
+      "recorder_session_id",
       "source_confidence",
       "superseded_by",
       "supersedes",
@@ -1796,6 +1798,18 @@
       "row_json",
       "uid"
     ],
+    "tasks_lead_records": [
+      "agent",
+      "body_json",
+      "created_at",
+      "id",
+      "kind",
+      "office_epoch",
+      "session_id",
+      "supersedes",
+      "task_id",
+      "uid"
+    ],
     "tasks_lifecycle_evidence": [
       "birth_fp",
       "description",
@@ -2009,6 +2023,18 @@
       "key",
       "value"
     ],
+    "tasks_rpc_grant_usage": [
+      "created_at",
+      "delegation_rule_id",
+      "delegator_owner_id",
+      "expires_at",
+      "fingerprint",
+      "jti",
+      "operation_key",
+      "response_json",
+      "uid",
+      "updated_at"
+    ],
     "tasks_schema_meta": [
       "key",
       "value"
@@ -2087,6 +2113,13 @@
       "recorded_at",
       "uid"
     ],
+    "tasks_task_claim_reservations": [
+      "created_at",
+      "reserved_for",
+      "task_id",
+      "uid",
+      "until"
+    ],
     "tasks_task_commits": [
       "commit_sha",
       "created_at",
@@ -2105,12 +2138,34 @@
       "task_id",
       "uid"
     ],
+    "tasks_task_operation_results": [
+      "created_at",
+      "expires_at",
+      "fingerprint",
+      "grant_jti",
+      "key",
+      "ledger_applied_at",
+      "owner_heartbeat_at",
+      "owner_id",
+      "response_json",
+      "uid",
+      "updated_at"
+    ],
     "tasks_task_relations": [
       "reason",
       "related_to",
       "relation_type",
       "task_id",
       "uid"
+    ],
+    "tasks_task_v1_outbox": [
+      "created_at",
+      "request_id",
+      "result_json",
+      "sender",
+      "sent_message_id",
+      "seq",
+      "task_id"
     ],
     "tasks_task_work_history": [
       "cleared_at",
@@ -2129,6 +2184,7 @@
       "cancellation_kind",
       "cancellation_reason",
       "cancelled_at",
+      "claim_epoch",
       "claimed_at",
       "claimed_by_agent",
       "claimed_by_session",
@@ -2565,6 +2621,8 @@
       "provenance_class",
       "quality_score",
       "rationale",
+      "recorder_agent_id",
+      "recorder_session_id",
       "source_confidence",
       "superseded_by",
       "supersedes",
@@ -2678,6 +2736,7 @@
       "source_type",
       "stability_score",
       "subtitle",
+      "superseded_by",
       "tier_promoted_at",
       "tier_promotion_reason",
       "times_derived",

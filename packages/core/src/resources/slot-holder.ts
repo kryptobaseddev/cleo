@@ -27,6 +27,7 @@ import type { ResourceClass } from '@cleocode/contracts';
 import lockfile from 'proper-lockfile';
 import { getLogger } from '../logger.js';
 import { readProcessEntry } from '../sessions/terminal-identity.js';
+import { probePidLiveness } from '../store/pid-alive.js';
 import { followToolGroups, isProbeableId, probeProcessGroup } from './tool-groups.js';
 
 let _log: ReturnType<typeof getLogger> | null = null;
@@ -192,16 +193,7 @@ export function ownProcessStartedAt(): string | null {
  */
 export const systemPidProbe: PidProbe = {
   liveness(pid) {
-    if (!isProbeableId(pid)) return 'unknown';
-    try {
-      process.kill(pid, 0); // signal 0 = existence check, sends nothing
-      return 'alive';
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ESRCH') return 'gone';
-      // EPERM: it exists but belongs to another user. Anything else: we cannot tell.
-      return code === 'EPERM' ? 'alive' : 'unknown';
-    }
+    return isProbeableId(pid) ? probePidLiveness(pid) : 'unknown';
   },
   startedAt: processStartedAt,
   groupLiveness: probeProcessGroup,

@@ -9,13 +9,23 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  admissionCapacityBytes,
+  admissionDir,
+  GIB,
+  type LedgerEntry,
+  LIGHT_TREE_CEILING_BYTES,
+  planRunFootprint,
+} from '@cleocode/core/resources/admission-ledger.js';
+import { writeRunJob } from '@cleocode/core/resources/run-admission.js';
 import type {
   RunGovernedOptions,
   RunGovernedResult,
 } from '@cleocode/core/resources/run-governed.js';
+import { runCommand as runCitty } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Never spawn a real command from this file, even if the refusal regresses.
@@ -157,6 +167,185 @@ describe('cleo run --passthrough (#1777 R7)', () => {
 
   const argv = ['npx', 'vitest', 'run', 'a.test.ts'];
   const opts = (): RunGovernedOptions => runGoverned.mock.calls[0]?.[0] as RunGovernedOptions;
+
+  it.each([
+    ['status'],
+    ['--json', 'status'],
+    ['status', '--json'],
+  ])('run %s reports reservations, samples and priority order without exposing command data', async (...rawArgs) => {
+    const home = mkdtempSync(join(tmpdir(), 'cleo-run-status-'));
+    vi.stubEnv('CLEO_HOME', home);
+    try {
+      const now = Date.now();
+      const job: LedgerEntry = {
+        id: 'routine',
+        nonce: 'private-token',
+        pid: 50001,
+        host: 'h',
+        startedAt: null,
+        label: 'run:test-run',
+        command: 'private-command',
+        cwd: '/private-dir',
+        footprintBytes: 24 * GIB,
+        state: 'waiting',
+        enqueuedAtMs: now - 100,
+        admittedAtMs: null,
+        heartbeatAtMs: now,
+        toolGroups: [],
+      };
+      const entries: LedgerEntry[] = [
+        job,
+        {
+          ...job,
+          id: 'holder',
+          pid: process.pid,
+          state: 'admitted',
+          admittedAtMs: now,
+          chargedBytes: GIB,
+          measuredPeakBytes: 0.8 * GIB,
+        },
+        { ...job, id: 'urgent', pid: 50002, priority: 'urgent', enqueuedAtMs: now },
+      ];
+      mkdirSync(admissionDir(), { recursive: true });
+      writeFileSync(join(admissionDir(), 'ledger.json'), JSON.stringify({ entries }));
+      writeRunJob({
+        id: 'running',
+        pid: process.pid,
+        runnerStart: null,
+        childPid: null,
+        childStart: null,
+        class: 'test-run',
+        command: job.command,
+        cwd: home,
+        startedAtMs: now,
+        sessionId: null,
+        pausedAtMs: null,
+        pausable: false,
+        heartbeatAtMs: now,
+        measuredRssBytes: 0.6 * GIB,
+      });
+      await runCitty(runCommand, { rawArgs });
+      expect(runGoverned).not.toHaveBeenCalled();
+      expect(JSON.parse(out.join(''))).toMatchObject({
+        success: true,
+        data: {
+          jobs: [
+            {
+              id: 'routine',
+              queuePosition: 2,
+              reservedBytes: 0,
+              requestedBytes: 24 * GIB,
+              measuredRssBytes: null,
+            },
+            {
+              id: 'holder',
+              queuePosition: null,
+              reservedBytes: GIB,
+              burstReserveBytes: Math.ceil(
+                (Math.min(24 * GIB, admissionCapacityBytes()) - GIB) / 2,
+              ),
+              measuredPeakBytes: 0.8 * GIB,
+              measuredRssBytes: 0.6 * GIB,
+            },
+            { id: 'urgent', queuePosition: 1, reservedBytes: 0 },
+          ],
+        },
+      });
+      expect(out.join('')).not.toContain('private-');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a bare command other than status with the missing -- validation error', async () => {
+    await expect(runCitty(runCommand, { rawArgs: ['vitest'] })).rejects.toThrow('exit 6');
+    expect(JSON.parse(out.join(''))).toMatchObject({
+      success: false,
+      error: { codeName: 'E_VALIDATION', message: 'cleo run needs a command after --' },
+    });
+    expect(runGoverned).not.toHaveBeenCalled();
+  });
+
+  it('keeps status after -- as the child command', async () => {
+    runGoverned.mockResolvedValue(exited());
+    await runCitty(runCommand, { rawArgs: ['--', 'status'] });
+    expect(opts().argv).toEqual(['status']);
+  });
+
+  it('bounds a registered remote waiter locally and leaves the remote payload unchanged', async () => {
+    const runner = 'scripts/hel1/run';
+    vi.stubEnv('CLEO_REMOTE_RUNNER', join(process.cwd(), runner));
+    const argv = [
+      runner,
+      '--host',
+      'hel1',
+      '--id',
+      'build-42',
+      '--sha',
+      '0123456789abcdef',
+      '--mem',
+      '16',
+      '--overlay',
+      'next.config.ts',
+      '--cmd',
+      'cleo run --class full-build -- pnpm run build',
+      '--wait',
+    ];
+    runGoverned.mockResolvedValue(exited());
+    await invoke({}, argv);
+    expect(opts()).toMatchObject({
+      argv,
+      cls: 'light',
+      footprintBytes: GIB,
+      treeCeilingBytes: LIGHT_TREE_CEILING_BYTES,
+    });
+    const measured = planRunFootprint(
+      'light',
+      argv,
+      process.env,
+      64,
+      undefined,
+      undefined,
+      process.cwd(),
+      undefined,
+      {
+        commandPeak: () => 1024,
+      },
+    );
+    expect(measured.footprintBytes).toBe(256 * 1024 ** 2);
+  });
+
+  it('keeps an unregistered runner on the ordinary admission path', async () => {
+    vi.stubEnv('CLEO_REMOTE_RUNNER', undefined);
+    runGoverned.mockResolvedValue(exited());
+    await invoke({}, ['scripts/hel1/run', '--host', 'hel1', '--wait']);
+    expect(opts().cls).toBe('scoped-build');
+  });
+
+  it.each([
+    [['scripts/hel1/run', '--host', 'hel1']],
+    [['scripts/hel1/run', '--host', 'localhost', '--wait']],
+    [['scripts/hel1/run', '--', '--host', 'hel1', '--wait']],
+    [['scripts/hel1/run', '--cmd', '--wait', '--host', 'hel1']],
+    [['scripts/hel1/run', '--overlay', '--wait', '--host', 'hel1']],
+    [['scripts/hel1/run', '--host', 'local', '--host', 'hel1', '--wait']],
+    [['other/scripts/hel1/run', '--host', 'hel1', '--wait']],
+  ])('does not infer a remote waiter for %j', async (argv) => {
+    vi.stubEnv('CLEO_REMOTE_RUNNER', join(process.cwd(), 'scripts/hel1/run'));
+    runGoverned.mockResolvedValue(exited());
+    await invoke({}, argv);
+    expect(opts().cls).toBe('scoped-build');
+  });
+
+  it.each([
+    [['scripts/hel1/run', '--host', 'hel1', '--wait']],
+    [['pnpm', 'run', 'build', '--host', 'hel1', '--wait']],
+  ])('never downgrades an explicit full-build for %j', async (argv) => {
+    vi.stubEnv('CLEO_REMOTE_RUNNER', join(process.cwd(), 'scripts/hel1/run'));
+    runGoverned.mockResolvedValue(exited());
+    await invoke({ class: 'full-build' }, argv);
+    expect(opts().cls).toBe('full-build');
+  });
 
   it('success: the child gets the stdio, and cleo run writes nothing at all', async () => {
     runGoverned.mockResolvedValue(exited());

@@ -24,6 +24,7 @@
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { toIsoUtc } from '../memory/brain-dates.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
@@ -128,11 +129,41 @@ export interface AnswerOwnerResult {
   };
 }
 
+/** Result of {@link showOwnerQuestion} (`cleo ask show`, T15597). */
+export interface ShowOwnerQuestionResult {
+  /** The question's D-record id. */
+  readonly id: string;
+  /** The task it parked, or null when it parked none. */
+  readonly task: string | null;
+  /** The question text. */
+  readonly question: string;
+  /** The options, as asked. */
+  readonly options: readonly OwnerQuestionOption[];
+  /** The chosen option and the owner's note; null while the question is open. */
+  readonly answer: { readonly option: string; readonly note: string | null } | null;
+  /**
+   * Who the answer is attributed to; null while open, and null when the stored
+   * answer does not say exactly how it arrived.
+   */
+  readonly answeredBy: 'owner' | 'agent' | null;
+  /** Relay channel; null when an owner-marked session answered directly. */
+  readonly via: OwnerAnswerVia | null;
+  /** The `--source` of the relay (a signed mbx message id), or null. */
+  readonly source: string | null;
+  /** ISO 8601 time of the answer, or null while open. */
+  readonly answeredAt: string | null;
+  /** CLEO session that recorded the answer; null while open or recorded before T15597. */
+  readonly sessionId: string | null;
+}
+
 /** Process env shape read for the caller's session and harness. */
 type Env = Readonly<Record<string, string | undefined>>;
 
 /** Rationale sentence marking a question asked with {@link askOwnerUnparked}: it parks no task. */
 const UNPARKED_MARK = 'Parks no task.';
+
+/** Prefix of the relay line that ends an answer's rationale. */
+const ANSWERED_VIA = 'Answered via ';
 
 /** Prefix of the asking-session line in a question's rationale. */
 const ASKED_BY = 'Asked by session ';
@@ -232,6 +263,7 @@ async function storeOwnerQuestion(
     contextPhase: OWNER_QUESTION_PHASE,
     confirmationState: 'proposed',
     decidedBy: 'agent',
+    env,
   });
   return stored;
 }
@@ -410,8 +442,9 @@ export async function answerOwner(
   }
 
   const via = input.via ?? 'owner-session';
+  // Read back by parseAnswerProvenance: change both together.
   const relay = [
-    `Answered via ${via}`,
+    `${ANSWERED_VIA}${via}`,
     input.source ? ` (source ${input.source})` : '',
     `, recorded by session ${session ?? 'none'}${agent ? ` (agent ${agent})` : ''}.`,
   ].join('');
@@ -429,6 +462,7 @@ export async function answerOwner(
     supersedes: asked.id,
     confirmationState: 'accepted',
     decidedBy: 'owner',
+    env,
   });
   // storeDecision records the supersedes link but leaves the question as it was;
   // close it here so it stops listing as open and cannot be answered twice.
@@ -579,6 +613,103 @@ function parseOptions(row: BrainDecisionRow): OwnerQuestionOption[] {
     });
 }
 
+/** The question as asked, without the subject and time its D-record adds. */
+function questionText(row: BrainDecisionRow): string {
+  return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
+}
+
+/**
+ * Read the note and relay line {@link answerOwner} put after the option text.
+ *
+ * Fails closed: the note, `--source` and agent id are free text, so a rationale
+ * that names a relay more than once, or not in the exact stored form, yields
+ * null instead of a guess at which one is real.
+ *
+ * @param rationale - The answer's rationale.
+ * @param chosen - The option it chose.
+ * @returns How the answer arrived, or null when the text does not say exactly.
+ */
+function parseAnswerProvenance(
+  rationale: string,
+  chosen: OwnerQuestionOption,
+): { note: string | null; via: OwnerAnswerVia | null; source: string | null } | null {
+  const head = `${chosen.label}: ${chosen.description}. `;
+  if (!rationale.startsWith(head)) return null;
+  const rest = rationale.slice(head.length);
+  const at = rest.indexOf(ANSWERED_VIA);
+  if (at < 0 || at !== rest.lastIndexOf(ANSWERED_VIA)) return null;
+  const relay = rest
+    .slice(at + ANSWERED_VIA.length)
+    .match(
+      /^(owner-session|ask-tool|mbx-owner)(?: \(source ([^()]+)\))?, recorded by session [^\s()]+(?: \(agent [^()]*\))?\.$/,
+    );
+  if (relay === null) return null;
+  const via = relay[1] === 'ask-tool' || relay[1] === 'mbx-owner' ? relay[1] : null;
+  const source = relay[2] ?? null;
+  if (via === 'mbx-owner' && source === null) return null;
+  return { note: rest.slice(0, at).trim() || null, via, source };
+}
+
+/**
+ * Read an owner question and its answer (`cleo ask show`, T15597).
+ *
+ * The answer is the accepted D-record the question points to. An answer that
+ * was itself replaced no longer counts and reads as unanswered. `answeredBy`
+ * is what the row records; a relayed answer is attested only as far as its
+ * `via` and `source` are checked by the reader.
+ *
+ * @param projectRoot - Project root.
+ * @param decisionId - The question's D-record id.
+ * @returns The question, its options and the answer with its provenance.
+ * @throws CleoError(NOT_FOUND) when the id is not an owner question.
+ */
+export async function showOwnerQuestion(
+  projectRoot: string,
+  decisionId: string,
+): Promise<ShowOwnerQuestionResult> {
+  const brain = await getBrainAccessor(projectRoot);
+  const asked = await brain.getDecision(decisionId);
+  if (asked === null || asked.contextPhase !== OWNER_QUESTION_PHASE) {
+    // @sync-invariant none:input-shape a read refuses an id that is not an owner question
+    throw new CleoError(ExitCode.NOT_FOUND, `${decisionId} is not an owner question`, {
+      fix: `Read any other decision with \`cleo memory decision-get ${decisionId}\`; \`cleo briefing\` lists the open questions.`,
+    });
+  }
+  const options = parseOptions(asked);
+  const row = asked.supersededBy ? await brain.getDecision(asked.supersededBy) : null;
+  const current =
+    row !== null &&
+    row.contextPhase === OWNER_ANSWER_PHASE &&
+    row.supersedes === asked.id &&
+    row.confirmationState === 'accepted' &&
+    !row.supersededBy &&
+    !row.invalidAt;
+  const label = current
+    ? row.decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '')
+    : null;
+  const chosen = options.find((o) => o.label === label);
+  const open = { answer: null, answeredBy: null, via: null, source: null };
+  const provenance =
+    row !== null && chosen !== undefined ? parseAnswerProvenance(row.rationale, chosen) : null;
+  const decidedBy = row?.decidedBy === 'council' ? null : (row?.decidedBy ?? null);
+  return {
+    id: asked.id,
+    task: asked.contextTaskId ?? null,
+    question: questionText(asked),
+    options,
+    ...(chosen === undefined
+      ? open
+      : {
+          answer: { option: chosen.label, note: provenance?.note ?? null },
+          answeredBy: provenance === null ? null : decidedBy,
+          via: provenance?.via ?? null,
+          source: provenance?.source ?? null,
+        }),
+    answeredAt: row !== null && chosen !== undefined ? toIsoUtc(row.createdAt) : null,
+    sessionId: row !== null && chosen !== undefined ? row.recorderSessionId : null,
+  };
+}
+
 /**
  * Owner questions still open, newest first.
  *
@@ -593,7 +724,7 @@ export async function listOpenOwnerQuestions(projectRoot: string): Promise<OpenO
     .map((r) => ({
       decisionId: r.id,
       taskId: r.contextTaskId ?? null,
-      question: r.decision.replace(/^Owner question on \S+ \([^)]*\): /, ''),
+      question: questionText(r),
       options: parseOptions(r).map((o) => o.label),
       askedAt: r.createdAt,
     }));

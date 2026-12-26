@@ -14,6 +14,7 @@
 
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { assertLiveProjectRoot } from '../paths.js';
 import type { DuplicateCandidate } from './duplicate-detector.js';
 
 /**
@@ -60,7 +61,7 @@ export async function appendDuplicateBypassAudit(
   projectRoot: string,
 ): Promise<void> {
   try {
-    const auditDir = join(projectRoot, '.cleo', 'audit');
+    const auditDir = join(assertLiveProjectRoot(projectRoot), '.cleo', 'audit');
     await mkdir(auditDir, { recursive: true });
 
     const auditFile = join(auditDir, 'duplicate-bypass.jsonl');

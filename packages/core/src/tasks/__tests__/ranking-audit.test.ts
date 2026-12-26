@@ -11,6 +11,10 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  startTestSigningBroker,
+  type TestSigningBrokerEnv,
+} from '../../identity/__tests__/test-signing-broker.js';
 import { drainWarnings } from '../../output.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
@@ -24,6 +28,7 @@ import { updateTask } from '../update.js';
 
 let env: TestDbEnv;
 let accessor: DataAccessor;
+let signingBroker: TestSigningBrokerEnv;
 
 beforeEach(async () => {
   env = await createTestDb();
@@ -31,6 +36,10 @@ beforeEach(async () => {
   vi.stubEnv('CLEO_DIR', env.cleoDir);
   vi.stubEnv('CLEO_AGENT_ID', 'agent-ranker');
   vi.stubEnv('CLEO_SESSION_ID', 'ses_ranker');
+  signingBroker = await startTestSigningBroker({
+    sessionId: 'ses_ranker',
+    agentId: 'agent-ranker',
+  });
   await writeFile(
     join(env.cleoDir, 'config.json'),
     JSON.stringify({
@@ -48,6 +57,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  await signingBroker.cleanup();
   vi.unstubAllEnvs();
   await env.cleanup();
 });

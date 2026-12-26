@@ -137,32 +137,47 @@ function isLink(v: unknown): v is TaskPrLink {
   );
 }
 
-/**
- * The newest stored snapshot of each PR linked to the tasks, by `taskId` then PR number.
- *
- * @param projectRoot - Project root.
- * @param taskIds - The tasks; omitted, every task with a linked PR.
- * @returns The newest link per task and PR.
- */
-export async function latestPrLinks(
+/** The immutable PR receipts, before selecting only the newest per task. */
+export async function prLinkHistory(
   projectRoot: string,
   taskIds?: readonly string[],
-): Promise<TaskPrLink[]> {
+  limit = Number.MAX_SAFE_INTEGER,
+): Promise<Iterable<TaskPrLink>> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const rows = await (await getTaskAccessor(projectRoot)).queryAuditLog({
     ...(taskIds !== undefined ? { taskIds } : {}),
     actions: [PR_LINK_ACTION],
-    limit: Number.MAX_SAFE_INTEGER,
+    limit,
   });
-  const newest = new Map<string, TaskPrLink>();
-  for (const row of rows) {
-    let v: unknown;
-    try {
-      v = JSON.parse(row.detailsJson ?? 'null');
-    } catch {
-      continue;
+  function* receipts() {
+    for (const row of rows) {
+      let v: unknown;
+      try {
+        v = JSON.parse(row.detailsJson ?? 'null');
+      } catch {
+        continue;
+      }
+      if (isLink(v) && v.taskId === row.taskId) yield v;
     }
-    if (!isLink(v) || v.taskId !== row.taskId) continue;
+  }
+  return receipts();
+}
+
+/**
+ * The newest stored snapshot of each PR linked to the tasks, by `taskId` then PR number.
+ *
+ * @param projectRoot - Project root.
+ * @param taskIds - Tasks to inspect. Omit to include every task with a linked PR.
+ * @param limit - Bound raw receipts for diagnostic hints only. Authority checks must use the full set.
+ * @returns The newest link per task and PR in the inspected receipts.
+ */
+export async function latestPrLinks(
+  projectRoot: string,
+  taskIds?: readonly string[],
+  limit = Number.MAX_SAFE_INTEGER,
+): Promise<TaskPrLink[]> {
+  const newest = new Map<string, TaskPrLink>();
+  for (const v of await prLinkHistory(projectRoot, taskIds, limit)) {
     const key = `${v.taskId}#${v.prNumber}`;
     const seen = newest.get(key);
     if (seen === undefined || v.recordedAt >= seen.recordedAt) newest.set(key, v);
@@ -212,18 +227,54 @@ export async function linkTaskPr(
   deps: PrLinkDeps = defaultPrLinkDeps,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<TaskPrLink> {
-  const { getTaskAccessor } = await import('../store/data-accessor.js');
-  if ((await (await getTaskAccessor(projectRoot)).loadSingleTask(input.taskId)) === null)
-    // @sync-invariant none:input-shape an unknown task is refused before anything is written
-    throw new CleoError(ExitCode.NOT_FOUND, `Task ${input.taskId} not found`, {
-      fix: 'cleo find "<title words>" --include-archive',
-    });
-  const snap = await deps.readPr(projectRoot, input.prNumber);
-  return appendLink(
+  const [link] = await linkPrToTasks(
     projectRoot,
-    { taskId: input.taskId, prNumber: input.prNumber, ...snap, source: 'link' },
+    { taskIds: [input.taskId], prNumber: input.prNumber },
+    deps,
     env,
   );
+  return link;
+}
+
+/**
+ * Record a single PR snapshot for every distinct task in the selection.
+ * Validate all tasks before the first write. Audit appends remain per task.
+ *
+ * @param projectRoot - Project root.
+ * @param input - Task IDs and the PR they share.
+ * @param deps - GitHub access.
+ * @param env - Environment identifying the actor.
+ * @returns Stored links in first-seen task order.
+ */
+export async function linkPrToTasks(
+  projectRoot: string,
+  input: { taskIds: readonly string[]; prNumber: number },
+  deps: PrLinkDeps = defaultPrLinkDeps,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<TaskPrLink[]> {
+  const ids = new Set(input.taskIds);
+  if (!ids.size) return [];
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  for (const taskId of ids) {
+    if ((await accessor.loadSingleTask(taskId)) === null)
+      // @sync-invariant none:input-shape an unknown task is refused before anything is written
+      throw new CleoError(ExitCode.NOT_FOUND, `Task ${taskId} not found`, {
+        fix: 'cleo find "<title words>" --include-archive',
+      });
+  }
+  const snap = await deps.readPr(projectRoot, input.prNumber);
+  const links: TaskPrLink[] = [];
+  for (const taskId of ids) {
+    links.push(
+      await appendLink(
+        projectRoot,
+        { taskId, prNumber: input.prNumber, ...snap, source: 'link' },
+        env,
+      ),
+    );
+  }
+  return links;
 }
 
 /** The outcome of refreshing one linked PR. */

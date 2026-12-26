@@ -63,7 +63,11 @@ export interface FetchedBrainEntry {
 export interface FetchBrainEntriesResult {
   /** Resolved entries, in the order they were found (not necessarily input order). */
   results: FetchedBrainEntry[];
-  /** Entry identifiers that could not be resolved against any BRAIN table. */
+  /** Attempted memory stores that could not be read, even if a local ID matched. */
+  unavailableScopes?: MemoryScope[];
+  /** IDs without a result that could still exist in an unavailable store. Retry after recovery. */
+  unresolved?: string[];
+  /** IDs absent from all applicable stores. Excludes unresolved IDs. */
   notFound: string[];
   /** Approximate token cost of the returned payload (~chars/4). */
   tokensEstimated: number;

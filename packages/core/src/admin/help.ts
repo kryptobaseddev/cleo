@@ -62,6 +62,7 @@ const TIER_0_QUICKSTART = [
 
 /** Operations known to be expensive. */
 const HEAVY_OPS = new Set([
+  'session.board',
   'tasks.list',
   'tasks.tree',
   'admin.log',

@@ -23,9 +23,10 @@ export interface CommandToolIndexEntry {
 export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'adapter',
-    description: 'Provider adapter management: list, show, detect, health, activate, dispose',
+    description: 'Provider adapter management and host capability reports',
     dispatches: [
       'tools.adapter.activate',
+      'tools.adapter.capabilities',
       'tools.adapter.detect',
       'tools.adapter.dispose',
       'tools.adapter.health',
@@ -233,7 +234,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
     dispatches: ['tasks.claim', 'tasks.claim.show'],
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
@@ -285,7 +286,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'config',
     description:
-      'CleoConfig SSoT registry surface (show, get, set, validate, drift-check) + legacy presets/list',
+      'CleoConfig SSoT registry surface (show, get, set, migrate, validate, drift-check) + legacy presets/list',
     dispatches: ['admin.config.presets', 'admin.config.set-preset'],
     load: async () => (await import('../commands/config.js')).configCommand as CommandDef,
   },
@@ -378,7 +379,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'tree',
     description: 'Task hierarchy tree visualization',
-    dispatches: [],
+    dispatches: ['tasks.tree'],
     load: async () => (await import('../commands/deps.js')).treeCommand as CommandDef,
   },
   {
@@ -694,6 +695,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       (await import('../commands/doctor-split-brain.js')).doctorSplitBrainCommand as CommandDef,
   },
   {
+    name: 'spotlight',
+    description:
+      'Audit macOS Spotlight indexing on high-churn CLEO, agent, and dev-cache paths with mds CPU/RSS and exact read-only remedies.',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-spotlight.js')).doctorSpotlightCommand as CommandDef,
+  },
+  {
     name: 'superseded-store',
     description:
       'Report pre-dual-scope store files (.cleo/tasks.db, .cleo/brain.db) still on disk under ',
@@ -751,6 +760,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       (await import('../commands/doctor-type-matrix.js')).doctorTypeMatrixCommand as CommandDef,
   },
   {
+    name: 'workers',
+    description:
+      'List every dispatched worker in flight at the last unclean stop with task, last reported SHA, last heartbeat, provider failure kind, and outcome (read-only).',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-workers.js')).doctorWorkersCommand as CommandDef,
+  },
+  {
     name: 'worktree-stores',
     description:
       'List store files (.cleo/*.db, *.bak) stranded inside the project worktrees and report ',
@@ -758,6 +775,14 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () =>
       (await import('../commands/doctor-worktree-stores.js'))
         .doctorWorktreeStoresCommand as CommandDef,
+  },
+  {
+    name: 'worktrees',
+    description:
+      'List dirty and untracked files, local-only commits, merges, rebases and missing upstreams by worktree and task. Uses local remote-tracking refs without fetching.',
+    dispatches: [],
+    load: async () =>
+      (await import('../commands/doctor-worktrees.js')).doctorWorktreesCommand as CommandDef,
   },
   {
     name: 'doctor',
@@ -859,7 +884,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'goal',
     description:
-      'Goal protocol verbs for the goal runtime (CLEO Goal): draft a goal/v1 contract from task ACs, close a run from its outcome, install the runtime for a harness, show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal or show status.',
     dispatches: [],
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
@@ -1092,6 +1117,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.code.links',
       'memory.code.memories-for-code',
       'memory.decision.find',
+      'memory.decision.get',
       'memory.decision.store',
       'memory.digest',
       'memory.doctor',
@@ -1117,6 +1143,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.reason.why',
       'memory.search.hybrid',
       'memory.timeline',
+      'memory.usage.report',
       'memory.verify',
       'memory.watch',
     ],
@@ -1125,7 +1152,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'merge-close',
     description:
-      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR; exits non-zero with the reason when nothing was refreshed",
+      "Re-judge one PR's cleo/merge-close status now, in the foreground: posts it on an open PR's head even when unchanged, applies a merged PR, and automatically reclaims a dead or recycled local .cleo/merge-sweep.lock (foreign/legacy locks expire after the heartbeat window); exits non-zero with the reason when nothing was refreshed",
     dispatches: [],
     load: async () => (await import('../commands/merge-close.js')).mergeCloseCommand as CommandDef,
   },
@@ -1465,7 +1492,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'resume',
     description:
-      'Whole project board: every open task by state with evidence, branch/PR head and blockers; ',
+      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
     dispatches: [],
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },
@@ -1492,7 +1519,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'run',
     description:
-      'Run a heavy command (tests, builds, installs) under the machine-wide resource budget: cleo run [--class test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Servers and watchers: cleo run --class server -- <command...> (supervised)',
+      'Run a command under the machine-wide resource budget with cleo run [--class light|test|build|full-build] [--wait] [--urgent] [--no-pause] [--detach] [--passthrough] -- <command...>. Use cleo run --class server -- <command...> for supervised servers and cleo run status for memory and queue positions.',
     dispatches: [],
     load: async () => (await import('../commands/run.js')).runCommand as CommandDef,
   },
@@ -1559,12 +1586,19 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     description: 'Manage work sessions',
     dispatches: [
       'session.adopt',
+      'session.board',
       'session.context.drift',
       'session.decision.log',
+      'session.directive.add',
+      'session.directive.list',
+      'session.directive.replace',
+      'session.directive.retire',
       'session.end',
       'session.find',
       'session.gc',
       'session.handoff.show',
+      'session.job.hold',
+      'session.job.release',
       'session.lint',
       'session.list',
       'session.record.assumption',
@@ -1771,5 +1805,42 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'worktree.sweepMerged',
     ],
     load: async () => (await import('../commands/worktree.js')).worktreeCommand as CommandDef,
+  },
+  {
+    name: 'rm',
+    description: 'Delete a task (soft delete to archive)',
+    dispatches: ['tasks.delete'],
+    load: async () => (await import('../commands/delete.js')).deleteCommand as CommandDef,
+  },
+  {
+    name: 'ls',
+    description: 'List tasks with optional filters',
+    dispatches: ['tasks.list'],
+    load: async () => (await import('../commands/list.js')).listCommand as CommandDef,
+  },
+  {
+    name: 'tags',
+    description: 'List all labels (no args), or show tasks for a label (cleo labels <name>)',
+    dispatches: ['tasks.label.list', 'tasks.list'],
+    load: async () => (await import('../commands/labels.js')).labelsCommand as CommandDef,
+  },
+  {
+    name: 'pipeline',
+    description: 'Project-level phase lifecycle management',
+    dispatches: [
+      'pipeline.phase.advance',
+      'pipeline.phase.delete',
+      'pipeline.phase.list',
+      'pipeline.phase.rename',
+      'pipeline.phase.set',
+      'pipeline.phase.show',
+    ],
+    load: async () => (await import('../commands/phase.js')).phaseCommand as CommandDef,
+  },
+  {
+    name: 'version',
+    description: 'Display CLEO version',
+    dispatches: [],
+    load: async () => ({ meta: { name: 'version' } }),
   },
 ] as const;

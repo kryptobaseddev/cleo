@@ -27,6 +27,8 @@ import { rankFtsAcrossTables } from './recall-ranking.js';
 
 /** Search result grouped by backing memory table. */
 export interface BrainMemorySearchResult {
+  /** Project tables that returned matches only on the disjunctive retry. */
+  partialTypes?: Array<'observation' | 'learning' | 'pattern' | 'decision'>;
   decisions: BrainDecisionRow[];
   patterns: BrainPatternRow[];
   learnings: BrainLearningRow[];
@@ -35,6 +37,8 @@ export interface BrainMemorySearchResult {
 
 /** Search options. */
 export interface BrainSearchOptions {
+  /** Remove question framing only from an explicitly requested partial candidate pool. */
+  questionFallback?: boolean;
   /** Max results per table. Default 10. */
   limit?: number;
   /** Which tables to search. Default: all four. */
@@ -436,7 +440,16 @@ export async function searchBrain(
   }
 
   if (ftsAvailable) {
-    return searchWithFts5(nativeDb, query, tables, limit, peerId, includeGlobal, includeHistory);
+    return searchWithFts5(
+      nativeDb,
+      query,
+      tables,
+      limit,
+      peerId,
+      includeGlobal,
+      includeHistory,
+      options?.questionFallback,
+    );
   }
 
   return searchWithLike(nativeDb, query, tables, limit, peerId, includeGlobal, includeHistory);
@@ -483,6 +496,7 @@ function searchWithFts5(
   peerId?: string,
   includeGlobal = true,
   includeHistory = false,
+  questionFallback = false,
 ): BrainMemorySearchResult {
   const result: BrainMemorySearchResult = {
     decisions: [],
@@ -494,7 +508,8 @@ function searchWithFts5(
   // T12073: conjunctive-first. `fts5Queries.and` requires every term (high
   // precision); the OR form is used only when AND matches nothing, preserving
   // the recall the disjunctive builder was introduced for (T553).
-  const fts5Queries = buildFts5Queries(query);
+  const fts5Queries = buildFts5Queries(query, { regularPlurals: true, questionFallback });
+  const partialTypes: NonNullable<BrainMemorySearchResult['partialTypes']> = [];
 
   if (tables.includes('decisions')) {
     const { clause, params } = buildPeerClause('d', peerId, includeGlobal);
@@ -514,6 +529,7 @@ function searchWithFts5(
         (matchExpr) =>
           typedAll<BrainDecisionRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
+        () => partialTypes.push('decision'),
       );
       result.decisions = rows;
     } catch {
@@ -548,6 +564,7 @@ function searchWithFts5(
         (matchExpr) =>
           typedAll<BrainPatternRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
+        () => partialTypes.push('pattern'),
       );
       result.patterns = rows;
     } catch {
@@ -580,6 +597,7 @@ function searchWithFts5(
         (matchExpr) =>
           typedAll<BrainLearningRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
+        () => partialTypes.push('learning'),
       );
       result.learnings = rows;
     } catch {
@@ -606,13 +624,25 @@ function searchWithFts5(
           ${memoryEligibilityClause('observations', 'o', includeHistory)}
           ${autoRowExclusionClause('observations', 'o')}
           ${clause}
-        ORDER BY CASE WHEN o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%' THEN 1 ELSE 0 END, bm25(brain_observations_fts)
+        ORDER BY CASE WHEN o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%' THEN 1 ELSE 0 END,
+          (instr(lower(o.title), ?) > 0) DESC, bm25(brain_observations_fts)
         LIMIT ?
       `);
+      // Apply the title preference before LIMIT. The final cross-source rank
+      // cannot restore a long lesson displaced by short narrative matches.
+      const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
       const rows = matchConjunctiveFirst<BrainObservationRow>(
         (matchExpr) =>
-          typedAll<BrainObservationRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          typedAll<BrainObservationRow>(
+            stmt,
+            matchExpr,
+            QUALITY_SCORE_THRESHOLD,
+            ...params,
+            phrase,
+            limit,
+          ),
         fts5Queries,
+        () => partialTypes.push('observation'),
       );
       result.observations = rows;
     } catch {
@@ -627,6 +657,7 @@ function searchWithFts5(
     }
   }
 
+  if (partialTypes.length) result.partialTypes = partialTypes;
   return result;
 }
 
@@ -801,13 +832,14 @@ function likeSearchObservations(
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY created_at DESC
+    ORDER BY (instr(lower(title), ?) > 0) DESC, created_at DESC
     LIMIT ?
   `),
     likePattern,
     likePattern,
     QUALITY_SCORE_THRESHOLD,
     ...params,
+    query.trim().toLowerCase().replace(/\s+/g, ' '),
     limit,
   );
 }
@@ -844,10 +876,26 @@ export function escapeFts5Query(query: string): string {
 export interface Fts5QueryPair {
   /** All terms required — high precision, may return nothing. */
   readonly and: string;
+  /** Optional project retry. Every term still has to match the same row. */
+  readonly allForms?: string;
   /** Any term matches — high recall, used only as a fallback. */
   readonly or: string;
   /** Number of usable terms extracted from the query. */
   readonly termCount: number;
+}
+
+/** Recognize questions without treating ordinary multiword keyword searches as questions. */
+export function isMemoryQuestion(query: string): boolean {
+  return (
+    query.trimEnd().endsWith('?') || /^\s*(?:how|when|where|why|what|which|who)\s/i.test(query)
+  );
+}
+
+/** Exclude common question framing from partial suggestions only. */
+export function isQuestionFiller(word: string): boolean {
+  return /^(?:a|an|and|are|can|could|did|do|does|for|from|had|has|have|how|i|in|into|is|it|its|my|of|on|or|our|should|the|their|this|that|to|use|using|was|we|were|what|when|where|which|who|why|will|with|without|would|you|your)$/.test(
+    word,
+  );
 }
 
 /**
@@ -881,6 +929,7 @@ export interface Fts5QueryPair {
  * without letting it dominate the common case.
  *
  * @param query - the raw user query.
+ * @param options - Allow regular plurals and omit question framing from the disjunctive retry.
  * @returns AND/OR MATCH expressions and the usable term count.
  *
  * @example
@@ -893,10 +942,16 @@ export interface Fts5QueryPair {
  * @task T553
  * @task T12073
  */
-export function buildFts5Queries(query: string): Fts5QueryPair {
+export function buildFts5Queries(
+  query: string,
+  options?: { regularPlurals?: boolean; questionFallback?: boolean },
+): Fts5QueryPair {
   const rawTokens = query.trim().split(/\s+/).filter(Boolean);
   const seen = new Set<string>();
   const terms: string[] = [];
+  const forms: string[] = [];
+  const fallback: string[] = [];
+  const question = options?.questionFallback && isMemoryQuestion(query);
 
   for (const t of rawTokens) {
     // Strip leading/trailing non-word characters (e.g. "EPIC:" → "EPIC", "—" → "")
@@ -910,11 +965,27 @@ export function buildFts5Queries(query: string): Fts5QueryPair {
     // Quote to neutralise FTS5 syntax characters, then append the prefix
     // operator OUTSIDE the quotes — `"foo"*` is the documented way to combine
     // a quoted string with a prefix match.
-    terms.push(`"${stripped.replace(/"/g, '""')}"*`);
+    const term = `"${stripped.replace(/"/g, '""')}"*`;
+    terms.push(term);
+    if (!question || !isQuestionFiller(lower)) fallback.push(term);
+    // Prefixes find "counts" from "count" but not the reverse. Only retry
+    // simple words, never shorten IDs, and never turn "counts" into "counter".
+    const plural =
+      options?.regularPlurals &&
+      /^[A-Za-z][a-z]{3,}s$/.test(stripped) &&
+      !/(ss|us|is|ies)$/.test(lower);
+    forms.push(plural ? `(${term} OR "${lower.slice(0, -1)}")` : term);
   }
 
   if (terms.length === 0) return { and: '""', or: '""', termCount: 0 };
-  return { and: terms.join(' AND '), or: terms.join(' OR '), termCount: terms.length };
+  const and = terms.join(' AND ');
+  const allForms = forms.join(' AND ');
+  return {
+    and,
+    or: fallback.join(' OR ') || '""',
+    termCount: terms.length,
+    ...(terms.length > 1 && allForms !== and ? { allForms } : {}),
+  };
 }
 
 /**
@@ -924,6 +995,7 @@ export function buildFts5Queries(query: string): Fts5QueryPair {
  *
  * @param run - executes one MATCH expression and returns its rows.
  * @param queries - the pair from {@link buildFts5Queries}.
+ * @param onPartial - Called only if a disjunctive retry returned rows.
  * @returns conjunctive rows when non-empty, else disjunctive rows.
  *
  * @task T12073
@@ -931,10 +1003,17 @@ export function buildFts5Queries(query: string): Fts5QueryPair {
 export function matchConjunctiveFirst<T>(
   run: (matchExpr: string) => T[],
   queries: Fts5QueryPair,
+  onPartial?: () => void,
 ): T[] {
   const conjunctive = run(queries.and);
   if (conjunctive.length > 0 || queries.termCount < 2) return conjunctive;
-  return run(queries.or);
+  if (queries.allForms) {
+    const matches = run(queries.allForms);
+    if (matches.length) return matches;
+  }
+  const partial = run(queries.or);
+  if (partial.length) onPartial?.();
+  return partial;
 }
 
 /**
@@ -1078,6 +1157,8 @@ export function reciprocalRankFusion(
 
 /** Result from hybridSearch combining multiple search signals. */
 export interface HybridResult {
+  /** The only supporting source is a disjunctive FTS retry. */
+  partial?: true;
   id: string;
   /** RRF-fused score: sum of 1/(rank+60) across all source lists. */
   score: number;
@@ -1095,6 +1176,8 @@ export interface HybridResult {
 
 /** Options for hybridSearch. */
 export interface HybridSearchOptions {
+  /** Forward the compact reader's partial candidate policy to the FTS retry. */
+  questionFallback?: boolean;
   limit?: number;
   /**
    * RRF smoothing constant k. Default: 60 (research-proven).
@@ -1232,6 +1315,7 @@ export async function hybridSearch(
   const [ftsResults, vector, codeResults] = await Promise.all([
     searchBrain(projectRoot, query, {
       limit: maxResults * 3,
+      questionFallback: options?.questionFallback,
       tables: options?.tables,
       peerId,
       includeGlobal,
@@ -1322,6 +1406,13 @@ export async function hybridSearch(
 
   // --- 5. Fuse with RRF; keep only rows recall may show ---
   const fused = reciprocalRankFusion(rrfSources, rrfK);
+  // Keep the graph seeds and every independently supported hit. A lexical
+  // fallback must never crowd those out before the caller can filter it.
+  const partial = (hit: RrfResult) =>
+    hit.sources.length === 1 &&
+    hit.sources[0] === 'fts' &&
+    ftsResults.partialTypes?.some((t) => t === hit.type) === true;
+  if (ftsResults.partialTypes) fused.sort((a, b) => Number(partial(a)) - Number(partial(b)));
 
   const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -1345,6 +1436,7 @@ export async function hybridSearch(
     }
     results.push({
       id: hit.id,
+      ...(partial(hit) ? { partial: true as const } : {}),
       score: hit.rrfScore,
       type: hit.type,
       title: hit.title,

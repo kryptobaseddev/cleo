@@ -350,6 +350,13 @@ describe('the newest-first page is served by the started_at indexes (T14888 d)',
     expect(detail).not.toMatch(/SCAN tasks_sessions(?! USING)/);
   });
 
+  it('the newest-ended page reads idx_tasks_sessions_status_ended_at in order, unsorted (T15476)', async () => {
+    const stmt = await idPageStatement({ status: 'ended', newestEnded: { limit: 10 } });
+    const detail = planOf(stmt);
+    expect(detail).toContain('idx_tasks_sessions_status_ended_at');
+    expect(detail).not.toContain('TEMP B-TREE');
+  });
+
   it('a status-filtered page searches idx_tasks_sessions_status_started_at', async () => {
     const stmt = await idPageStatement({ newestStarted: { limit: 10 }, status: 'ended' });
     expect(stmt.sql).toContain('"tasks_sessions"."status" = ?');

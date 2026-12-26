@@ -1,7 +1,7 @@
 {
   "note": "Raw SQL writes on SYNCING cleo.db tables outside the sanctioned accessor (T12332, T12343). Non-sync writers are exempt per (file, table) in the script, not here. Counts may only DECREASE, and a decrease must be recorded here. Regenerate with: node scripts/lint-no-raw-table-writes.mjs --update-baseline",
-  "totalFindings": 127,
-  "files": 51,
+  "totalFindings": 123,
+  "files": 50,
   "counts": {
     "packages/core/src/agents/seed-install.ts": {
       "agent_registry_agents": 1
@@ -23,7 +23,7 @@
       "docs_attachments": 2
     },
     "packages/core/src/doctor/knowledge.ts": {
-      "brain_decisions": 4
+      "brain_decisions": 2
     },
     "packages/core/src/doctor/malformed-task-ids.ts": {
       "tasks_tasks": 1
@@ -74,9 +74,6 @@
     "packages/core/src/memory/decision-cross-link.ts": {
       "brain_page_edges": 1,
       "brain_page_nodes": 1
-    },
-    "packages/core/src/memory/engine-compat.ts": {
-      "brain_decisions": 1
     },
     "packages/core/src/memory/graph-memory-bridge.ts": {
       "brain_page_edges": 4,
@@ -175,7 +172,7 @@
       "tasks_playbook_runs": 3
     },
     "packages/studio/src/routes/api/memory/decision-store/+server.ts": {
-      "brain_decisions": 2
+      "brain_decisions": 1
     },
     "packages/studio/src/routes/api/memory/learning-store/+server.ts": {
       "brain_learnings": 2

@@ -10,10 +10,14 @@
  * @saga T11243
  */
 
+import type { JsonSchema } from '@cleocode/contracts';
+
 /** JSON Schema property descriptor surfaced for a single tool input field. */
 export interface McpInputProperty {
   /** JSON Schema primitive type (`'string'`, `'number'`, …). */
   type: string;
+  /** Array element schema, when the input is a list. */
+  items?: JsonSchema;
   /** Human-readable description shown in MCP clients. */
   description: string;
   /** Allowed values (JSON Schema `enum`) for finite-domain string params. */

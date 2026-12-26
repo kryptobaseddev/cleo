@@ -34,7 +34,13 @@ import {
 import { ensureInjection } from './injection.js';
 import { detectLegacyAgentOutputs, migrateAgentOutputs } from './migration/agent-outputs.js';
 import type { MbxRunner } from './orchestrate/agentmbx.js';
-import { getCleoHome, getConfigPath, getProjectRoot, resolveCleoDir } from './paths.js';
+import {
+  getCleoHome,
+  getConfigPath,
+  getGlobalConfigPath,
+  getProjectRoot,
+  resolveCleoDir,
+} from './paths.js';
 import { readProjectInfoAtDirectory } from './project-scope.js';
 import {
   createUpgradeFileJournal,
@@ -740,6 +746,51 @@ export async function runUpgrade(
     }
   }
 
+  // ── Step 3a: Global config migration to canonical OS config dir (T15338) ─
+  try {
+    const { hasPendingGlobalConfigMigration, legacyGlobalConfigPaths, migrateGlobalConfig } =
+      await import('./llm/global-config-migration.js');
+    if (isDryRun) {
+      if (hasPendingGlobalConfigMigration()) {
+        const sources = legacyGlobalConfigPaths().filter((p) => existsSync(p));
+        actions.push({
+          action: 'global_config_migration',
+          status: 'preview',
+          details: `Would migrate legacy global config (${sources.join(', ')}) to ${getGlobalConfigPath()}`,
+        });
+      }
+    } else {
+      const mig = migrateGlobalConfig();
+      if (mig.migrated) {
+        const conflictNote =
+          mig.conflicts.length > 0
+            ? `; kept target values for ${mig.conflicts.length} conflicting key(s): ${mig.conflicts.join(', ')}`
+            : '';
+        actions.push({
+          action: 'global_config_migration',
+          status: 'applied',
+          details: `${mig.merged ? 'Merged' : 'Migrated'} global config from ${mig.migratedSources.join(', ')} to ${mig.targetPath}${conflictNote}`,
+        });
+      } else if (mig.skippedReason === 'error') {
+        actions.push({
+          action: 'global_config_migration',
+          status: 'error',
+          details: `Global config migration failed: ${mig.error ?? 'unknown error'}`,
+          fix: 'Inspect your global config JSON files and run `cleo config migrate`.',
+        });
+        errors.push(`global_config_migration: ${mig.error ?? 'unknown error'}`);
+      }
+    }
+  } catch (err) {
+    actions.push({
+      action: 'global_config_migration',
+      status: 'skipped',
+      details: 'Global config migration did not run',
+      reason: err instanceof Error ? err.message : String(err),
+      fix: 'cleo config migrate',
+    });
+  }
+
   // ── Step 3b: system-tier orchestrator registration (T15166) ──────
   // Never fails the upgrade (spec cleo-orchestrator §5): an invalid record or
   // a thrown error is a skipped step with its reason and fix.
@@ -973,8 +1024,13 @@ export async function runUpgrade(
           details: structResult.details ?? 'Created missing directories',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'ensure_structure',
+        status: 'error',
+        details: `Directory structure setup failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Ensure canonical `.worktreeinclude` at project root (T9983).
@@ -989,8 +1045,13 @@ export async function runUpgrade(
           details: worktreeResult.details ?? 'Created or updated .worktreeinclude',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'worktreeinclude',
+        status: 'error',
+        details: `Worktree include update failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Create .cleo/config.json when missing. T13409: never force-regenerate it;
@@ -1004,8 +1065,13 @@ export async function runUpgrade(
           details: configResult.details ?? 'Regenerated config.json',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'config_file',
+        status: 'error',
+        details: `Config ensure failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // One-time rename of legacy config keys (T14375): orchestrator.contextThresholds
@@ -1019,8 +1085,13 @@ export async function runUpgrade(
           details: `Moved ${migratedKeys.join(', ')} under orchestrate`,
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'config_legacy_keys',
+        status: 'error',
+        details: `Legacy config key migration failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Install/update git hooks
@@ -1033,8 +1104,13 @@ export async function runUpgrade(
           details: hooksResult.details ?? 'Installed git hooks',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'git_hooks',
+        status: 'error',
+        details: `Git hooks setup failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Regenerate project-info.json with current schema (preserves projectId + createdAt).
@@ -1047,8 +1123,13 @@ export async function runUpgrade(
           details: infoResult.details ?? 'Regenerated project-info.json',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'project_info',
+        status: 'error',
+        details: `Project info update failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // T14448: with orchestrate.leadWorker.v1 on, record the project's lead
@@ -1091,8 +1172,13 @@ export async function runUpgrade(
         status: schemasResult.installed + schemasResult.updated > 0 ? 'applied' : 'skipped',
         details: `Installed ${schemasResult.installed} schemas (${schemasResult.updated} updated)`,
       });
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'global_schemas',
+        status: 'error',
+        details: `Global schemas install failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Clean deprecated project schemas
@@ -1105,8 +1191,13 @@ export async function runUpgrade(
           details: 'Backed up and removed deprecated .cleo/schemas/',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'clean_project_schemas',
+        status: 'error',
+        details: `Deprecated project schemas cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Initialize .cleo/.git checkpoint repo
@@ -1119,8 +1210,13 @@ export async function runUpgrade(
           details: gitRepoResult.details ?? 'Created .cleo/.git checkpoint repository',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'cleo_git_repo',
+        status: 'error',
+        details: `Checkpoint git repo setup failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Initialize SQLite database for fresh projects
@@ -1133,8 +1229,13 @@ export async function runUpgrade(
           details: dbResult.details ?? 'SQLite database initialized',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'ensure_sqlite_db',
+        status: 'error',
+        details: `SQLite database ensure failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo doctor migrations',
+      });
     }
 
     // Initialize brain.db for BRAIN memory system
@@ -1148,8 +1249,13 @@ export async function runUpgrade(
           details: brainResult.details ?? 'brain.db initialized',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'ensure_brain_db',
+        status: 'error',
+        details: `BRAIN database ensure failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo doctor migrations',
+      });
     }
 
     // Initialize/upgrade signaldock.db for global agent identity (T224 / T310)
@@ -1166,8 +1272,13 @@ export async function runUpgrade(
             ? 'signaldock.db created with full schema'
             : 'signaldock.db schema verified',
       });
-    } catch {
-      /* best-effort — signaldock.db will be created on first agent operation */
+    } catch (err) {
+      actions.push({
+        action: 'ensure_signaldock_db',
+        status: 'error',
+        details: `Global agent registry ensure failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo doctor migrations',
+      });
     }
 
     // Initialize conduit.db for project-tier agent messaging (T310)
@@ -1181,8 +1292,13 @@ export async function runUpgrade(
           details: 'conduit.db created with full schema',
         });
       }
-    } catch {
-      /* best-effort — conduit.db will be created on first agent operation */
+    } catch (err) {
+      actions.push({
+        action: 'ensure_conduit_db',
+        status: 'error',
+        details: `Conduit database ensure failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo doctor migrations',
+      });
     }
 
     // Regenerate memory-bridge.md
@@ -1196,8 +1312,13 @@ export async function runUpgrade(
           details: 'memory-bridge.md regenerated',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'memory_bridge',
+        status: 'error',
+        details: `Memory bridge refresh failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Remove .cleo/ from root .gitignore if present
@@ -1210,8 +1331,13 @@ export async function runUpgrade(
           details: '.cleo/ removed from root .gitignore',
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'root_gitignore_cleanup',
+        status: 'error',
+        details: `Root .gitignore cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // T14378: canonical lead + worker agent files for every detected provider.
@@ -1237,8 +1363,9 @@ export async function runUpgrade(
     } catch (err) {
       actions.push({
         action: 'agent_definition',
-        status: 'skipped',
-        details: `Agent definitions: ${err instanceof Error ? err.message : String(err)}`,
+        status: 'error',
+        details: `Agent definitions failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
       });
     }
 
@@ -1263,8 +1390,13 @@ export async function runUpgrade(
           details: w,
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'cant_starter_bundle',
+        status: 'error',
+        details: `CANT starter bundle deploy failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Reconcile agent registry against on-disk .cant files (T1243).
@@ -1358,8 +1490,13 @@ export async function runUpgrade(
             : 'skipped',
         details: `${identityResult.path} (${identityResult.details ?? identityResult.action})`,
       });
-    } catch {
-      /* best-effort — identity is already-kept-or-skipped on failure */
+    } catch (err) {
+      actions.push({
+        action: 'global_identity',
+        status: 'error',
+        details: `Global identity ensure failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // Install core skills. T13409: provider skill dirs only gain or refresh
@@ -1382,8 +1519,13 @@ export async function runUpgrade(
           details: skillsWarnings.join('; '),
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'core_skills',
+        status: 'error',
+        details: `Core skills install failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo doctor global-delivery --repair',
+      });
     }
 
     // Register with NEXUS
@@ -1401,8 +1543,13 @@ export async function runUpgrade(
           details: nexusCreated.join(', '),
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'nexus_registration',
+        status: 'error',
+        details: `NEXUS registration failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo doctor projects',
+      });
     }
 
     // Run codebase mapping if requested (delegates to core mapCodebase)
@@ -1473,8 +1620,13 @@ export async function runUpgrade(
           });
         }
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'github_templates',
+        status: 'error',
+        details: `GitHub templates install failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // T1610: Replace deprecated markdown handoff files with redirect stubs.
@@ -1489,8 +1641,13 @@ export async function runUpgrade(
           details: entry,
         });
       }
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      actions.push({
+        action: 'handoff_redirect_stub',
+        status: 'error',
+        details: `Handoff redirect stub install failed: ${err instanceof Error ? err.message : String(err)}`,
+        fix: 'cleo upgrade',
+      });
     }
 
     // T13128: the adapter discovery/install step was removed (it never found an
@@ -1511,8 +1668,8 @@ export async function runUpgrade(
     } catch (err) {
       actions.push({
         action: 'heavy_command_hook',
-        status: 'skipped',
-        details: 'heavy-command hook delivery did not run',
+        status: 'error',
+        details: 'heavy-command hook delivery failed',
         reason: `heavy-command hook delivery failed: ${err instanceof Error ? err.message : String(err)}`,
         fix: 'cleo doctor heavy-command-hook',
       });

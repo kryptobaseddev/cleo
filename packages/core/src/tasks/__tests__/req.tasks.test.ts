@@ -26,7 +26,11 @@ import {
   readAllowCachedGates,
   sealGateCacheEntry,
 } from '../gate-result-cache.js';
-import { captureGateInputsHash, validateTaskGateCompletion } from '../gate-runner.js';
+import {
+  captureGateInputsHash,
+  typedGateProofKey,
+  validateTaskGateCompletion,
+} from '../gate-runner.js';
 import { parseGateJson, reqAdd, reqList, reqMigrate, reqReplace } from '../req.js';
 
 function gate(req = 'PARTNER-121'): AcceptanceGate {
@@ -133,6 +137,46 @@ describe('typed requirement persistence', () => {
     });
   });
 
+  it('T14484: completion accepts a typed test gate the merge sweep proved by merged CI, and only that one', async () => {
+    await writeFile(
+      join(root, '.cleo/project-info.json'),
+      JSON.stringify({ projectId: 'requirement-verifier', projectHash: 'fixture-path' }),
+    );
+    await reqAdd(root, 'T121', gate(), accessor);
+    const task = (await accessor.loadSingleTask('T121'))!;
+    const rows = await accessor.getAcRows('T121');
+    const execution = createOperationExecutionContext(
+      {
+        projectId: 'requirement-verifier',
+        projectRoot: root,
+        actor: 'merge-close',
+        operation: 'tasks.complete',
+        idempotencyKey: 'complete-ci-proven',
+      },
+      { budgetMs: 10_000 },
+    );
+    const complete = () =>
+      validateTaskGateCompletion(task, rows, { projectRoot: root, execution }, accessor);
+    try {
+      // No stored result: refused, inside and outside the sweep.
+      await expect(complete()).rejects.toThrow(/no unique verified result/);
+      const sweep = (proven: Map<number, string>) => ({
+        ...captureProjectScope(root, undefined),
+        typedGateCommit: 'a'.repeat(40),
+        typedGateCiProven: proven,
+      });
+      await expect(
+        // A proof of the same requirement for another task (a child completing in this scope) is not this task's.
+        worktreeScope.run(sweep(new Map([['T122#PARTNER-121', 'child proof']])), complete),
+      ).rejects.toThrow(/no unique verified result/);
+      await expect(
+        worktreeScope.run(sweep(new Map([['T121#PARTNER-121', 'a.test.ts: 3 passing']])), complete),
+      ).resolves.toBeUndefined();
+    } finally {
+      execution.close();
+    }
+  });
+
   it.each([
     { ...gate(), kind: 'unrecognized' },
     { ...gate(), timeoutMs: -1 },
@@ -207,6 +251,145 @@ describe('typed requirement persistence', () => {
       );
       expect(audit).toHaveLength(1);
       expect(JSON.parse(audit[0]!.before_json).gate).toEqual(old);
+    });
+
+    it('names the stored AC4 after an ordinal gap and keeps its history and stale evidence (T15785)', async () => {
+      const { req: _req, ...old } = gate();
+      await reqAdd(root, 'T121', old, accessor);
+      const target = (await accessor.getAcRows('T121'))[2]!;
+      expect(target.uid).toBeTruthy();
+      await accessor.transaction(async (tx) => {
+        // Removing an earlier criterion can leave AC4 third in the acceptance array.
+        await tx.updateAcRows([{ ...target, ordinal: 4 }]);
+        await tx.insertAcBindings([
+          { id: 'proof', acId: target.id, evidenceAtomId: 'tool:test', bindingType: 'direct' },
+        ]);
+      });
+      await reqAdd(root, 'T121', gate('OTHER-1'), accessor);
+      const before = await accessor.getAcRows('T121');
+      const next = relative('NEW-1');
+      await expect(reqReplace(root, 'T121', 'AC3', next, { accessor })).rejects.toThrow(/AC3/);
+      const out = await reqReplace(root, 'T121', 'AC4', next, { accessor });
+      expect(out).toMatchObject({ index: 2, req: 'NEW-1', changed: true, superseded: old });
+      expect(out.task.acceptance).toEqual([...original, next, gate('OTHER-1')]);
+      const after = await accessor.getAcRows('T121');
+      expect(after.filter((r) => r.ordinal !== 4)).toEqual(before.filter((r) => r.ordinal !== 4));
+      const named = after[2]!;
+      expect(named).toMatchObject({
+        ordinal: 4,
+        uid: target.uid,
+        birthFp: target.birthFp,
+        sourceKey: 'evidence:NEW-1',
+      });
+      expect(await accessor.getAcBindings([named.id])).toMatchObject([
+        { id: 'proof', acId: named.id, stale: true },
+      ]);
+      expect(
+        JSON.parse(
+          persisted(
+            root,
+            'SELECT ac_uid,previous_text,reason FROM tasks_task_acceptance_criteria_history',
+          ),
+        ),
+      ).toEqual([{ ac_uid: target.uid, previous_text: target.text, reason: 'replace' }]);
+      expect((await reqReplace(root, 'T121', 'NEW-1', next, { accessor })).changed).toBe(false);
+      expect((await reqReplace(root, 'T121', 'NEW-1', gate('NEW-1'), { accessor })).index).toBe(2);
+    });
+
+    it('refuses missing or occupied IDs, text, renames and reserved ordinals without a write', async () => {
+      const { req: _req, ...unnamed } = gate();
+      await reqAdd(root, 'T121', unnamed, accessor);
+      await reqAdd(root, 'T121', gate('OTHER-1'), accessor);
+      const before = await accessor.getAcRows('T121');
+      for (const candidate of [unnamed, gate(''), gate('  '), gate('OTHER-1')]) {
+        await expect(reqReplace(root, 'T121', 'AC3', candidate, { accessor })).rejects.toThrow(
+          /REQ-ID/,
+        );
+      }
+      for (const name of ['AC4', 'ac4', 'Ac03', 'AC0']) {
+        await expect(reqAdd(root, 'T121', gate(name), accessor)).rejects.toThrow(/reserved/);
+        await expect(reqReplace(root, 'T121', 'AC3', gate(name), { accessor })).rejects.toThrow(
+          /reserved/,
+        );
+      }
+      for (const selector of ['AC1', 'AC4']) {
+        await expect(
+          reqReplace(root, 'T121', selector, gate('NEW-1'), { accessor }),
+        ).rejects.toThrow(/unnamed/);
+      }
+      expect(await accessor.getAcRows('T121')).toEqual(before);
+      expect((await accessor.loadSingleTask('T121'))?.acceptance).toEqual([
+        ...original,
+        unnamed,
+        gate('OTHER-1'),
+      ]);
+    });
+
+    it('requires an explicit matching REQ-ID for a legacy name that shadows another AC', async () => {
+      const { req: _req, ...unnamed } = gate();
+      const task = (await accessor.loadSingleTask('T121'))!;
+      const acceptance = [...original, gate('AC4'), unnamed];
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, id: 'T122', acceptance });
+        await tx.insertAcRows(buildFreshAcRows('T122', acceptance));
+      });
+      const before = await accessor.getAcRows('T122');
+      for (const selector of ['AC4', 'ac4']) {
+        for (const candidate of [unnamed, gate('NEW-1')]) {
+          await expect(reqReplace(root, 'T122', selector, candidate, { accessor })).rejects.toThrow(
+            /Ambiguous/,
+          );
+        }
+      }
+      expect(await accessor.getAcRows('T122')).toEqual(before);
+      const out = await reqReplace(root, 'T122', 'AC4', relative('AC4'), { accessor });
+      expect(out.index).toBe(2);
+      expect(out.task.acceptance[3]).toEqual(unnamed);
+    });
+
+    it.each([
+      ['HOOK-1035', 'test/hook-connection.test.ts', 12],
+      ['SEAT-1036', 'test/identity-seat-epoch.test.ts', 8],
+    ] as const)('repairs and runs the AgentMBX %s shell assignment at AC4', async (req, file, minCount) => {
+      await verificationFixture('noop.mjs', 'process.exit(0);');
+      await mkdir(join(root, 'test'));
+      await writeFile(
+        join(root, file),
+        `
+        import { test } from 'node:test';
+        import assert from 'node:assert/strict';
+        for (let i = 0; i < ${minCount}; i++) {
+          test('environment ' + i, () => assert.equal(process.env.AGENTMBX_DEV, '1'));
+        }
+      `,
+      );
+      const old = {
+        kind: 'test',
+        command: `AGENTMBX_DEV=1 node --test ${file}`,
+        expect: 'pass',
+        description: 'Verify recovery',
+      } as const;
+      await reqAdd(root, 'T121', old, accessor);
+      const repaired = {
+        ...old,
+        req,
+        command: 'node',
+        args: [
+          '--test',
+          '--test-reporter=tap',
+          '--test-concurrency=1',
+          '--test-timeout=240000',
+          '--test-force-exit',
+          file,
+        ],
+        env: { AGENTMBX_DEV: '1' },
+        minCount,
+      };
+      const out = await reqReplace(root, 'T121', 'ac4', repaired, { accessor });
+      expect(out.superseded).toEqual(old);
+      expect((await accessor.loadSingleTask('T121'))?.acceptance?.[3]).toEqual(repaired);
+      const preview = await previewTaskGates(root, { taskId: 'T121', req });
+      expect(preview.results).toMatchObject([{ req, result: 'pass' }]);
     });
 
     it('is a no-op for an identical gate', async () => {
@@ -914,6 +1097,9 @@ describe('typed requirement persistence', () => {
     );
     const before = persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks');
     const beforeBindings = persisted(root, 'SELECT * FROM tasks_evidence_ac_bindings');
+    const runner = await import('../gate-runner.js');
+    const run = runner.runTaskGates;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     const context = createOperationExecutionContext(
       {
         projectId: 'requirement-verifier',
@@ -924,7 +1110,12 @@ describe('typed requirement persistence', () => {
       },
       { deadlineAt: Date.now() + 100 },
     );
-    const startedAt = Date.now();
+    // Expire at gate entry, independent of how long task validation takes on this host.
+    const gates = vi.spyOn(runner, 'runTaskGates').mockImplementationOnce((...args) => {
+      clock.mockReturnValue(context.deadlineAt);
+      return run(...args);
+    });
+    const startedAt = performance.now();
     try {
       const result = await worktreeScope.run(
         captureProjectScope(root, { ...captureProjectScope(root, undefined), execution: context }),
@@ -939,17 +1130,13 @@ describe('typed requirement persistence', () => {
           }),
       );
       expect(result.success).toBe(false);
-      // T12621: the deadline names the phase that ran out and the remedy.
-      // T14082: which phase it is depends on the runner's speed (a slow macOS
-      // runner ran out before the gate started), so the test asserts what
-      // retention means instead: the admitted 100 ms lifetime ended the write
-      // long before the 10 s gate could finish, never its 30 min timeout.
+      expect(gates.mock.calls[0]?.[2].execution).toBe(context);
       if (result.success) throw new Error('expected a deadline refusal');
       expect(result.error.code).toBe('E_OPERATION_DEADLINE');
-      expect(result.error.message).toMatch(
-        /reached its operation deadline during (task and evidence validation|typed gate execution)\./,
+      expect(result.error.message).toContain(
+        'reached its operation deadline during typed gate execution.',
       );
-      expect(Date.now() - startedAt).toBeLessThan(9_000);
+      expect(performance.now() - startedAt).toBeLessThan(9_000);
       expect(result.error.message).toContain('timeoutMs');
       expect(result.error.message).toContain('cleo verify T121 --run');
       expect(persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks')).toBe(before);
@@ -959,6 +1146,8 @@ describe('typed requirement persistence', () => {
       ).toBe('[]');
       expect(() => context.assertActive()).toThrow();
     } finally {
+      gates.mockRestore();
+      clock.mockRestore();
       context.close();
     }
   });
@@ -1242,6 +1431,95 @@ describe('typed requirement persistence', () => {
         });
       };
 
+      // The real sweep runs in the root checkout, which is usually ahead of the merge
+      // commit or dirty; the CI proof and the advisory skip must hold there too.
+      it.each([
+        ['at the merge commit', 'at'],
+        ['ahead of the merge commit', 'ahead'],
+        ['with a dirty tracked file', 'dirty'],
+      ] as const)('T14484: in the merge sweep %s, the real write records CI-proven and advisory gates uncached, and completion accepts them', async (_label, drift) => {
+        await cachedGateFixture('process.exit(0);');
+        const git = (...args: string[]) =>
+          spawnSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], {
+            cwd: root,
+            encoding: 'utf8',
+          });
+        await writeFile(join(root, 'tracked.txt'), 'merged\n');
+        expect(git('add', 'tracked.txt').status).toBe(0);
+        expect(git('commit', '-q', '-m', 'merge').status).toBe(0);
+        await reqAdd(
+          root,
+          'T121',
+          {
+            kind: 'test',
+            command: process.execPath,
+            args: ['counted.mjs'],
+            expect: 'exit0',
+            req: 'ADVISORY-121',
+            description: 'Advisory harness',
+            advisory: true,
+          },
+          accessor,
+        );
+        const acceptance = (await accessor.loadSingleTask('T121'))?.acceptance ?? [];
+        const proofs = (taskId: string) =>
+          new Map(
+            acceptance.flatMap((item, index) =>
+              typeof item !== 'string' && !item.advisory
+                ? [[typedGateProofKey(taskId, item, index), 'proved by merged CI'] as const]
+                : [],
+            ),
+          );
+        // The sweep judges the merge commit; the checkout then moves on, or is edited.
+        const merge = git('rev-parse', 'HEAD').stdout.trim();
+        if (drift === 'ahead') {
+          await writeFile(join(root, 'tracked.txt'), 'later\n');
+          expect(git('commit', '-q', '-am', 'later').status).toBe(0);
+        }
+        if (drift === 'dirty') await writeFile(join(root, 'tracked.txt'), 'edited\n');
+        const sweep = (proven: Map<string, string>) => ({
+          ...captureProjectScope(root, undefined),
+          typedGateCommit: merge,
+          typedGateCiProven: proven,
+        });
+        const none = await worktreeScope.run(sweep(new Map()), plain);
+        expect(none.success).toBe(false);
+        // Outside the sweep, and with another task's proofs of the same requirements, the write refuses.
+        const outside = await plain();
+        expect(outside.success).toBe(false);
+        const other = await worktreeScope.run(sweep(proofs('T122')), plain);
+        expect(other.success).toBe(false);
+        const ok = await worktreeScope.run(sweep(proofs('T121')), plain);
+        expect(ok.success, ok.success ? undefined : ok.error.message).toBe(true);
+        expect(runs()).toBe(0);
+        const recorded = (await accessor.loadSingleTask('T121'))!;
+        expect(recorded.verification?.passed).toBe(true);
+        const execution = createOperationExecutionContext(
+          {
+            projectId: 'requirement-verifier',
+            projectRoot: root,
+            actor: 'merge-close',
+            operation: 'tasks.complete',
+            idempotencyKey: 'complete-ci-proven-write',
+          },
+          { budgetMs: 10_000 },
+        );
+        try {
+          await expect(
+            worktreeScope.run(sweep(proofs('T121')), async () =>
+              validateTaskGateCompletion(
+                recorded,
+                await accessor.getAcRows('T121'),
+                { projectRoot: root, execution },
+                accessor,
+              ),
+            ),
+          ).resolves.toBeUndefined();
+        } finally {
+          execution.close();
+        }
+      });
+
       it('a cold cache refuses, executes nothing, and names the --run command', async () => {
         await cachedGateFixture('process.exit(0);');
         const refused = await plain();
@@ -1383,6 +1661,75 @@ describe('typed requirement persistence', () => {
         ['VERIFY-121', true],
         ['COUNTED-121', true],
       ]);
+    });
+
+    it('T14574 T15858 refuses the external interpreter script without dropping a valid sibling', async () => {
+      await cachedGateFixture('process.exit(0);');
+      const script = join(dirname(counter), 'outside.mjs');
+      await writeFile(
+        script,
+        `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(counter)}, 'x');`,
+      );
+      await reqAdd(
+        root,
+        'T121',
+        {
+          kind: 'test',
+          command: process.execPath,
+          args: [script],
+          req: 'OUTSIDE-121',
+          description: 'Script outside the gate tree',
+          expect: 'exit0',
+        },
+        accessor,
+      );
+
+      const preview = await previewTaskGates(root, {
+        taskId: 'T121',
+        req: 'VERIFY-121,OUTSIDE-121',
+      });
+      expect(preview.passed).toBe(false);
+      expect(runs()).toBe(0);
+      expect(preview.results[1]).toMatchObject({
+        index: 4,
+        result: 'error',
+        durationMs: 0,
+        errorMessage: expect.stringContaining('cleo req replace'),
+      });
+      expect(preview.cache?.entries).toEqual([
+        { index: 2, req: 'VERIFY-121', cached: true },
+        {
+          index: 4,
+          req: 'OUTSIDE-121',
+          cached: false,
+          reason: expect.stringContaining(`Typed input escapes the captured project: ${script}`),
+          fix: expect.stringMatching(/inside the gate tree.*cleo req replace.*repo-relative/),
+        },
+      ]);
+    });
+
+    it('T14574 T15858 refuses a task directory before a counted check can run', async () => {
+      await cachedGateFixture('process.exit(0);');
+      const task = await accessor.loadSingleTask('T121');
+      if (!task) throw new Error('missing task fixture');
+      await mkdir(join(root, 'inputs'));
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, files: ['inputs'] });
+      });
+      const preview = await previewTaskGates(root, { taskId: 'T121', req: 'COUNTED-121' });
+      expect(preview.passed).toBe(false);
+      expect(runs()).toBe(0);
+      expect(preview.results[0]).toMatchObject({
+        index: 3,
+        result: 'error',
+        durationMs: 0,
+        errorMessage: expect.stringContaining('cleo update --files'),
+      });
+      expect(preview.cache?.entries[0]).toMatchObject({
+        cached: false,
+        reason: expect.stringContaining(`not an unambiguous regular file: ${join(root, 'inputs')}`),
+        fix: expect.stringMatching(/cleo update.*--files.*individual files/),
+      });
     });
 
     it('T13512: a failing gate is reported as not cached, with the reason', async () => {

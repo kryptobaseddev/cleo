@@ -25,10 +25,22 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { capEnvelopeData } from '@cleocode/core/dispatch/mvi-projection';
+import {
+  capEnvelopeData,
+  compactEmptyRootEvidence,
+  ENVELOPE_DATA_BYTE_CAP,
+  historicalHandoffPreview,
+  MAX_TRIMMED_PATHS,
+  writtenInstructions,
+} from '@cleocode/core/dispatch/mvi-projection';
 import { getFieldContext } from '../../cli/field-context.js';
 import { getProjectionOptOut } from '../../cli/projection-context.js';
-import { BUDGET_EXCEEDED_CODE, type EnforceBudgetOptions, enforceBudget } from '../lib/budget.js';
+import {
+  BUDGET_EXCEEDED_CODE,
+  type EnforceBudgetOptions,
+  enforceBudget,
+  isWithinBudget,
+} from '../lib/budget.js';
 import {
   BUDGET_POLICIES,
   type BudgetPolicy,
@@ -92,12 +104,20 @@ function applyByteCap(
   req: DispatchRequest,
   response: DispatchResponse,
   fullViewOverride: string | undefined,
+  capBytes = ENVELOPE_DATA_BYTE_CAP,
 ): void {
   if (!isByteCapped(req)) return;
-  const fullView =
-    fullViewOverride ?? ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '';
-  const { data, capped } = capEnvelopeData(response.data, { fullView });
-  if (capped) response.data = data;
+  const sessionId = req.params?.['sessionId'];
+  const fullView = isDebriefShow(req)
+    ? `cleo session show ${typeof sessionId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/.test(sessionId) ? sessionId : '<id>'} --include debrief --full`
+    : (fullViewOverride ?? ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] ?? '');
+  response.data = capEnvelopeData(response.data, { fullView, capBytes }).data;
+}
+
+function isDebriefShow(req: DispatchRequest): boolean {
+  return (
+    req.domain === 'session' && req.operation === 'show' && req.params?.['include'] === 'debrief'
+  );
 }
 
 /**
@@ -109,7 +129,8 @@ function applyByteCap(
  */
 function isByteCapped(req: DispatchRequest): boolean {
   return (
-    ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined &&
+    (isDebriefShow(req) ||
+      ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined) &&
     !getProjectionOptOut() &&
     !getFieldContext().field
   );
@@ -127,7 +148,10 @@ function isByteCapped(req: DispatchRequest): boolean {
 function wantsFullView(req: DispatchRequest): boolean {
   return (
     ENVELOPE_BYTE_CAP_VIEWS[`${req.domain}.${req.operation}`] !== undefined &&
-    getProjectionOptOut() &&
+    (getProjectionOptOut() ||
+      (req.domain === 'session' &&
+        req.operation === 'briefing.show' &&
+        getFieldContext().field?.startsWith('/') === true)) &&
     req.params?.['_budget'] === undefined
   );
 }
@@ -141,21 +165,219 @@ function wantsFullView(req: DispatchRequest): boolean {
  * briefing was truncated (CLI startup budgets, gate 39).
  *
  * @param req - The dispatch request (its `scope` is repeated in each command).
- * @param response - The budget-enforced `session.briefing.show` response.
+ * @param response - The projected briefing or session start receipt.
+ * @param original - The source before projection, for optional historical context.
+ * @param policy - The briefing token ceiling, when applicable.
+ * @returns Bytes for the recovery fields if adding their commands requires a refit.
  */
 async function noteWithheldRecovery(
   req: DispatchRequest,
   response: DispatchResponse,
-): Promise<void> {
-  if (req.domain !== 'session' || req.operation !== 'briefing.show') return;
-  const data = response.data;
+  original?: unknown,
+  policy?: BudgetPolicy,
+): Promise<number | undefined> {
+  if (req.domain !== 'session' || !['briefing.show', 'start'].includes(req.operation)) return;
+  const root = response.data;
+  const data =
+    req.operation === 'start'
+      ? root && typeof root === 'object' && 'briefing' in root && root.briefing
+      : root;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return;
   const record = data as Record<string, unknown>;
   if (!record['_withheld'] && !record['_capped']) return;
-  const { withheldRecoveryCommands } = await import('@cleocode/core/sessions/briefing-recovery');
+  const { briefingRecoveryCommand, withheldRecoveryCommands } = await import(
+    '@cleocode/core/sessions/briefing-recovery'
+  );
   const scope = req.params?.['scope'];
-  const commands = withheldRecoveryCommands(record, typeof scope === 'string' ? scope : undefined);
+  const source =
+    req.operation === 'start' && original && typeof original === 'object' && 'briefing' in original
+      ? original.briefing
+      : original;
+  const commands = withheldRecoveryCommands(
+    record,
+    typeof scope === 'string' ? scope : undefined,
+    source,
+  );
   if (commands) record['_withheldFetch'] = commands;
+  if (!commands || !original || original === root) return;
+  // Refit only for required fetch commands. The next cut may add a
+  // command, so report its actual cost each time. The preview comes last.
+  if (Buffer.byteLength(JSON.stringify(root)) > ENVELOPE_DATA_BYTE_CAP) {
+    return Buffer.byteLength(JSON.stringify({ _withheldFetch: commands })) - 1;
+  }
+  const fits = () =>
+    Buffer.byteLength(JSON.stringify(root)) <= ENVELOPE_DATA_BYTE_CAP &&
+    (!policy || isWithinBudget({ meta: response.meta, data: root }, policy.budget));
+  const full = commands['projectHandoff'] ? historicalHandoffPreview(original, record) : undefined;
+  const restoreChanges = (): undefined => {
+    const latest = writtenInstructions(original, record);
+    if (latest) {
+      const previous = record['lastSession'];
+      record['lastSession'] = latest;
+      if (!fits()) record['lastSession'] = previous;
+    }
+  };
+  if (!full) return restoreChanges();
+  const offer = (candidate: object) => {
+    record['historicalHandoff'] = candidate;
+    if (fits()) return true;
+    // A start can have an intact board and no withheld lesson. Charge the
+    // exact resume read and its disclosure before trading empty evidence for
+    // the writer's instructions. A failed offer leaves the receipt intact.
+    if (req.operation === 'start' && !commands['resume'] && 'nextActions' in candidate) {
+      const cap = record['_capped'];
+      const resume = record['resume'];
+      const compact = compactEmptyRootEvidence(resume);
+      if (
+        compact &&
+        cap &&
+        typeof cap === 'object' &&
+        'trimmed' in cap &&
+        Array.isArray(cap.trimmed) &&
+        cap.trimmed.length < MAX_TRIMMED_PATHS &&
+        'trimmedCount' in cap &&
+        typeof cap.trimmedCount === 'number'
+      ) {
+        record['resume'] = compact;
+        record['_capped'] = {
+          ...cap,
+          trimmed: [...cap.trimmed, '/resume'],
+          trimmedCount: cap.trimmedCount + 1,
+        };
+        commands['resume'] = briefingRecoveryCommand('resume', {
+          scope: typeof scope === 'string' ? scope : undefined,
+        });
+        if (fits()) return true;
+        Reflect.deleteProperty(commands, 'resume');
+        record['_capped'] = cap;
+        record['resume'] = resume;
+      }
+    }
+    // Session start also carries a separate predecessor receipt. Prefer a complete
+    // handoff and an exact lesson read over duplicating the lesson prose. Keep
+    // owner guidance inline and revert if the trade still leaves too little room.
+    const lessons = record['lessons'];
+    if (
+      req.operation === 'start' &&
+      commands['lessons'] &&
+      Array.isArray(lessons) &&
+      lessons.length === 1
+    ) {
+      const { id, scope, _next } = lessons[0] ?? {};
+      if (typeof id === 'string' && id && _next?.fetch === `cleo memory fetch ${id}`) {
+        record['lessons'] = [{ id, scope, _next }];
+        if (fits()) return true;
+        if (commands['resume']) {
+          const resume = record['resume'];
+          const compact = compactEmptyRootEvidence(resume);
+          if (compact) {
+            record['resume'] = compact;
+            if (fits()) return true;
+            record['resume'] = resume;
+          }
+        }
+        record['lessons'] = lessons;
+      }
+    }
+    Reflect.deleteProperty(record, 'historicalHandoff');
+    return false;
+  };
+  // Historical heads are optional. Keep the complete plan ahead of them.
+  const { prHeads, ...preview } = full;
+  if (prHeads?.length && offer(full)) return restoreChanges();
+  if (offer(preview)) return restoreChanges();
+  const short = historicalHandoffPreview(original, record, true);
+  if (short?.nextActions?.some((step: string, i: number) => step !== preview.nextActions?.[i])) {
+    if (offer(short)) return restoreChanges();
+    if ('nextAction' in short && offer({ ...short, nextAction: undefined }))
+      return restoreChanges();
+  }
+  // Never lose the earlier hold just because its associated plan is large.
+  if ('nextAction' in preview) {
+    const { nextAction: hint, ...plan } = preview;
+    if ((!hint || preview.nextActions?.includes(hint)) && offer(plan)) return restoreChanges();
+    if (!preview.nextActions?.length) {
+      offer({
+        sessionId: preview.sessionId,
+        note: preview.note,
+        actionPrStatus: preview.actionPrStatus,
+        blockers: preview.blockers,
+      });
+      return restoreChanges();
+    }
+    const { authority, endedAt, sessionId, note, actionPrStatus, blockers, nextActions } = preview;
+    const hold = { sessionId, note, actionPrStatus, blockers };
+    // Never promote a later hint to step one. A partial plan must disclose its size.
+    const offerHold = (candidate: object) =>
+      offer({ authority, endedAt, ...candidate }) || offer(candidate);
+    const step = (nextAction: string) =>
+      offerHold({ ...hold, nextAction, nextActionCount: nextActions.length }) ||
+      (nextActions.length === 1 && offerHold({ ...hold, nextAction }));
+    if (
+      !step(nextActions[0]) &&
+      !(
+        short?.nextActions?.[0] &&
+        short.nextActions[0] !== nextActions[0] &&
+        step(short.nextActions[0])
+      )
+    ) {
+      offerHold(hold);
+    }
+  }
+  return restoreChanges();
+}
+
+/**
+ * A task projection cannot recover a whole summary already dropped by token
+ * truncation. Fit a project briefing first, including the bytes of its actual
+ * fetch commands, then verify the result against the original token ceiling.
+ */
+async function fitProjectBriefing(
+  req: DispatchRequest,
+  response: DispatchResponse,
+  policy: BudgetPolicy,
+  fullView: string,
+) {
+  const original = response.data;
+  if (!original || typeof original !== 'object') return;
+  const resume = 'resume' in original && original.resume;
+  const last = 'lastSession' in original && original.lastSession;
+  const hasBoard = resume && typeof resume === 'object' && 'projectAnchors' in resume;
+  const hasHandoff = last && typeof last === 'object' && 'handoff' in last && last.handoff;
+  if (!hasBoard && !hasHandoff) return;
+  let reserve: number | undefined;
+  for (
+    let capBytes = ENVELOPE_DATA_BYTE_CAP;
+    capBytes >= 1024;
+    capBytes =
+      reserve && ENVELOPE_DATA_BYTE_CAP - reserve < capBytes
+        ? ENVELOPE_DATA_BYTE_CAP - reserve
+        : Math.floor(capBytes * 0.8)
+  ) {
+    const cut = capEnvelopeData(original, { fullView, capBytes });
+    // A bare cap disclosure cannot serve as a project briefing.
+    if (!cut.data || typeof cut.data !== 'object') continue;
+    if (hasBoard && !('resume' in cut.data)) continue;
+    if (hasHandoff && !('lastSession' in cut.data)) continue;
+    const candidate = { ...response, meta: { ...response.meta }, data: cut.data };
+    reserve = await noteWithheldRecovery(req, candidate, original, policy);
+    if (Buffer.byteLength(JSON.stringify(candidate.data), 'utf8') > ENVELOPE_DATA_BYTE_CAP)
+      continue;
+    const check = enforceBudget(
+      { meta: candidate.meta, data: candidate.data, success: true },
+      { budget: policy.budget, mode: 'error' },
+    );
+    if (check.exceeded) continue;
+    candidate.meta['_budgetEnforcement'] = {
+      budget: policy.budget,
+      estimatedTokens: check.enforcement.estimatedTokens,
+      withinBudget: true,
+      mode: policy.mode,
+      truncated: cut.capped,
+    };
+    return candidate;
+  }
+  return undefined;
 }
 
 /**
@@ -217,8 +439,43 @@ export function createBudgetEnforcement(): Middleware {
     // Only enforce on successful responses with a payload.
     if (!response.success || response.data === undefined) return response;
     if (!policy) {
+      const original = response.data;
       applyByteCap(req, response, fullViewOverride);
+      if (req.domain === 'session' && req.operation === 'start' && response.data !== original) {
+        // Refit the original receipt only if the nested recovery commands put it over budget.
+        let reserve = await noteWithheldRecovery(req, response, original);
+        let cap = ENVELOPE_DATA_BYTE_CAP;
+        while (
+          Buffer.byteLength(JSON.stringify(response.data)) > ENVELOPE_DATA_BYTE_CAP &&
+          cap > 1024
+        ) {
+          cap =
+            reserve && ENVELOPE_DATA_BYTE_CAP - reserve < cap
+              ? Math.max(1024, ENVELOPE_DATA_BYTE_CAP - reserve)
+              : Math.max(1024, Math.floor(cap * 0.9));
+          response.data = original;
+          applyByteCap(req, response, fullViewOverride, cap);
+          reserve = await noteWithheldRecovery(req, response, original);
+        }
+      }
       return response;
+    }
+
+    if (
+      req.domain === 'session' &&
+      req.operation === 'briefing.show' &&
+      req.gateway === 'query' &&
+      isByteCapped(req) &&
+      policy.mode === 'truncate' &&
+      policy.budget === BUDGET_POLICIES['session.briefing.show']?.budget
+    ) {
+      const briefing = await fitProjectBriefing(
+        req,
+        response,
+        policy,
+        fullViewOverride ?? 'cleo briefing --full',
+      );
+      if (briefing) return briefing;
     }
 
     const options: EnforceBudgetOptions = {

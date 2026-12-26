@@ -10,12 +10,22 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ReviewVerdict, Task } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CleoError } from '../../errors.js';
 import {
   BOUND_TEST_SESSION_ID,
   bindTestSession,
@@ -42,6 +52,8 @@ import {
   ghReviewDeps,
   identityKey,
   judgeReviewVerdicts,
+  PR_DIFF_TOO_LARGE,
+  PR_MERGE_BASE_UNKNOWN,
   type ReviewDeps,
   recordReviewVerdict,
   reviewAuthors,
@@ -84,7 +96,7 @@ function stubGh(
   let i = 0;
   return {
     prHead: async () => heads[Math.min(i++, heads.length - 1)] ?? null,
-    prDiff: async () => diff,
+    prDiff: async () => ({ diff, mergeBaseSha: 'e'.repeat(40) }),
     prCommitMessages: async () => commits,
     prCommitsFrom: async () => commitsFrom,
   };
@@ -170,10 +182,17 @@ describe('the review packet (T14122)', () => {
 
   it("gh is asked for the diff verbatim, and a gh failure reports gh's own error (T14328)", async () => {
     const calls: string[][] = [];
-    const ok = ghReviewDeps((args) => {
-      calls.push(args);
-      return args[1] === 'view' ? `${HEAD}\n` : DIFF;
-    });
+    const ok = ghReviewDeps(
+      (args) => {
+        calls.push(args);
+        if (args[1] === 'diff') return DIFF;
+        if (args[0] === 'api') return `${NEXT}\n`;
+        return args.includes('headRefOid') ? `${HEAD}\n` : `${HEAD} ${NEXT} main\n`;
+      },
+      () => {
+        throw new Error('git must not run');
+      },
+    );
     await buildReviewPacket(env.tempDir, 7, 'T001', ok);
     expect(calls.find((a) => a[1] === 'diff')).toEqual([
       'pr',
@@ -220,6 +239,275 @@ describe('the review packet (T14122)', () => {
     expect(withheldPaths).toEqual(['.changeset/list-limit.md']);
     expect(diff.startsWith('diff --git a/src/list.ts')).toBe(true);
     expect(diff).not.toContain('.changeset');
+  });
+});
+
+/** `docs.test.ts` before PR #3273 of this repository, which moved it and edited one line. */
+const PR_3273_BEFORE = `/**
+ * Tests for docs CLI command (native citty).
+ * @task T4551 (sync/gap-check), T797 (add/list/fetch/remove)
+ * @epic T4545 (legacy), T760 (attachments)
+ */
+
+import { describe, expect, it } from 'vitest';
+import { docsCommand } from '../commands/docs.js';
+
+describe('docsCommand (native citty)', () => {
+  it('exports a command with the correct name', () => {
+    expect(docsCommand).toBeDefined();
+    const meta = typeof docsCommand.meta === 'function' ? docsCommand.meta() : docsCommand.meta;
+    expect((meta as { name: string }).name).toBe('docs');
+  });
+
+  it('has a description containing "docs"', () => {
+    const meta = typeof docsCommand.meta === 'function' ? docsCommand.meta() : docsCommand.meta;
+    expect((meta as { description: string }).description).toContain('Canonical');
+  });
+
+  it('has sync and check subcommands', () => {
+    // T13361: gap-check retired (replaced by docs check); sync retained until
+    // the T9645 reingest workflow migrates off it.
+    const subs = docsCommand.subCommands as Record<string, unknown> | undefined;
+    expect(subs).toBeDefined();
+    expect(subs?.['sync']).toBeDefined();
+    expect(subs?.['check']).toBeDefined();
+    expect(subs?.['gap-check']).toBeUndefined();
+  });
+
+  it('has add, list, fetch, remove subcommands', () => {
+    const subs = docsCommand.subCommands as Record<string, unknown> | undefined;
+    expect(subs?.['add']).toBeDefined();
+    expect(subs?.['list']).toBeDefined();
+    expect(subs?.['fetch']).toBeDefined();
+    expect(subs?.['remove']).toBeDefined();
+  });
+});
+`;
+
+/** What `gh pr diff 3273` printed, verbatim. */
+const PR_3273_GH_DIFF = `diff --git a/packages/cleo/src/cli/__tests__/docs.test.ts b/packages/cleo/src/cli/commands/__tests__/docs.test.ts
+similarity index 96%
+rename from packages/cleo/src/cli/__tests__/docs.test.ts
+rename to packages/cleo/src/cli/commands/__tests__/docs.test.ts
+index 2674c22d2f..fdd56b4b36 100644
+--- a/packages/cleo/src/cli/__tests__/docs.test.ts
++++ b/packages/cleo/src/cli/commands/__tests__/docs.test.ts
+@@ -5,7 +5,7 @@
+  */
+ 
+ import { describe, expect, it } from 'vitest';
+-import { docsCommand } from '../commands/docs.js';
++import { docsCommand } from '../docs.js';
+ 
+ describe('docsCommand (native citty)', () => {
+   it('exports a command with the correct name', () => {
+`;
+
+describe('a PR diff GitHub refuses as too large (T15609)', () => {
+  const OLD = 'packages/cleo/src/cli/__tests__/docs.test.ts';
+  const NEW = 'packages/cleo/src/cli/commands/__tests__/docs.test.ts';
+  const TOO_LARGE =
+    'could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000) (https://api.github.com/repos/o/r/pulls/7)\nPullRequest.diff too_large\n';
+  let root: string;
+  let clone: string;
+  let base: string;
+  let head: string;
+
+  const git = (cwd: string, ...args: string[]): string =>
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        ...args,
+      ],
+      { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+
+  const put = (cwd: string, file: string, text: string): void => {
+    mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    writeFileSync(path.join(cwd, file), text);
+  };
+
+  /**
+   * gh for PR 7 at `headSha`; `diff` null answers the diff with GitHub's 406. GitHub's compare
+   * answer is the merge base in the origin repository.
+   */
+  const ghAt = (headSha: string, diff: string | null = null): ReviewDeps =>
+    ghReviewDeps((args) => {
+      if (args[0] === 'api') {
+        const range = /^repos\/\{owner\}\/\{repo\}\/compare\/(\w+)\.\.\.(\w+)$/.exec(args[1] ?? '');
+        return git(path.join(root, 'origin.git'), 'merge-base', range?.[1] ?? '', range?.[2] ?? '');
+      }
+      if (args[1] === 'diff') {
+        if (diff !== null) return diff;
+        throw Object.assign(new Error('Command failed: gh pr diff 7'), { stderr: TOO_LARGE });
+      }
+      return args.includes('headRefOid') ? headSha : `${headSha} ${base} main`;
+    });
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), 'review-too-large-'));
+    const origin = path.join(root, 'origin.git');
+    const author = path.join(root, 'author');
+    clone = path.join(root, 'clone');
+    git(root, 'init', '-q', '--bare', '-b', 'main', origin);
+    git(root, 'clone', '-q', origin, author);
+    git(author, 'checkout', '-q', '-B', 'main');
+    put(author, OLD, PR_3273_BEFORE);
+    git(author, 'add', '-A');
+    git(author, 'commit', '-q', '-m', 'base');
+    git(author, 'push', '-q', 'origin', 'main');
+    git(root, 'clone', '-q', origin, clone);
+    git(author, 'checkout', '-q', '-b', 'pr');
+    git(author, 'rm', '-q', OLD);
+    put(author, NEW, PR_3273_BEFORE.replace('../commands/docs.js', '../docs.js'));
+    git(author, 'add', '-A');
+    git(author, 'commit', '-q', '-m', 'move');
+    head = git(author, 'rev-parse', 'HEAD');
+    git(author, 'push', '-q', 'origin', 'HEAD:refs/pull/7/head');
+    // Main moves on after the branch point: a three-dot diff leaves this file out.
+    git(author, 'checkout', '-q', 'main');
+    put(author, 'later.ts', 'export const later = 1;\n');
+    git(author, 'add', '-A');
+    git(author, 'commit', '-q', '-m', 'main moves');
+    git(author, 'push', '-q', 'origin', 'main');
+    base = git(author, 'rev-parse', 'HEAD');
+  });
+
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it('fetches the PR and gives the packet gh gives, whatever the clone configures', async () => {
+    for (const [key, value] of [
+      ['diff.renames', 'false'],
+      ['diff.context', '9'],
+      ['diff.noprefix', 'true'],
+      ['diff.orderFile', 'no-such-file'],
+    ] as const)
+      git(clone, 'config', key, value);
+    expect(() => git(clone, 'cat-file', '-e', head)).toThrow();
+
+    const local = await ghAt(head).prDiff(clone, 7);
+    expect(local?.diff).toContain('index 2674c22');
+    expect(canonicalDiff(local?.diff ?? '')).toBe(canonicalDiff(PR_3273_GH_DIFF));
+
+    const packet = (gh: ReviewDeps) =>
+      buildReviewPacket(env.tempDir, 7, 'T001', {
+        ...gh,
+        prDiff: (_cwd, n) => gh.prDiff(clone, n),
+      });
+    const fromGit = await packet(ghAt(head));
+    const fromGh = await packet(ghAt(head, PR_3273_GH_DIFF));
+    expect(fromGit.packetSha256).toBe(fromGh.packetSha256);
+    // Main moving on keeps the merge base; a base with another merge base is another packet.
+    const branchPoint = git(clone, 'rev-parse', `${head}^`);
+    expect(local?.mergeBaseSha).toBe(branchPoint);
+    expect((await ghAt(head, PR_3273_GH_DIFF).prDiff(clone, 7))?.mergeBaseSha).toBe(branchPoint);
+    base = head;
+    expect((await packet(ghAt(head, PR_3273_GH_DIFF))).packetSha256).not.toBe(fromGh.packetSha256);
+  });
+
+  it.each([
+    ['.git/info/attributes', () => put(clone, '.git/info/attributes', '*.ts -diff\n')],
+    ['an uncommitted .gitattributes', () => put(clone, '.gitattributes', '*.ts binary\n')],
+    [
+      'core.attributesFile',
+      () => {
+        put(root, 'attributes', '*.ts -diff\n');
+        git(clone, 'config', 'core.attributesFile', path.join(root, 'attributes'));
+      },
+    ],
+  ])('shows the text of a file %s would hide', async (_name, hide) => {
+    hide();
+    git(clone, 'fetch', '-q', 'origin', 'refs/pull/7/head');
+    // The clone's own diff hides the change.
+    expect(git(clone, 'diff', 'FETCH_HEAD^', 'FETCH_HEAD')).toMatch(/^Binary files .* differ$/m);
+    const local = await ghAt(head).prDiff(clone, 7);
+    expect(canonicalDiff(local?.diff ?? '')).toBe(canonicalDiff(PR_3273_GH_DIFF));
+  });
+
+  it('shows text over core.bigFileThreshold, names a real binary as gh does, and refuses a text file git will not show', async () => {
+    const author = path.join(root, 'author');
+    git(author, 'checkout', '-q', 'pr');
+    put(author, 'a.bin', 'a\0b\n');
+    put(author, 'empty.ts', '');
+    put(author, 'added.ts', 'export const added = 1;\n');
+    git(author, 'add', '-A');
+    git(author, 'commit', '-q', '-m', 'binary');
+    git(author, 'push', '-q', 'origin', 'HEAD:refs/pull/7/head');
+    const next = git(author, 'rev-parse', 'HEAD');
+    git(clone, 'config', 'core.bigFileThreshold', '1');
+    git(clone, 'fetch', '-q', 'origin', 'refs/pull/7/head');
+    expect(git(clone, 'diff', 'FETCH_HEAD^', 'FETCH_HEAD', '--', 'added.ts')).toMatch(
+      /^Binary files .* differ$/m,
+    );
+    const local = canonicalDiff((await ghAt(next).prDiff(clone, 7))?.diff ?? '');
+    expect(local).toContain(
+      'diff --git a/a.bin b/a.bin\nnew file mode 100644\nindex\nBinary files /dev/null and b/a.bin differ\n',
+    );
+    expect(local).toContain('@@ -0,0 +1 @@\n+export const added = 1;\n');
+    expect(local).toContain('diff --git a/empty.ts b/empty.ts\nnew file mode 100644\nindex\n');
+
+    const hiding = ghReviewDeps(
+      (args) => {
+        if (args[1] === 'view') return `${HEAD} ${NEXT} main`;
+        throw Object.assign(new Error('Command failed: gh pr diff 7'), { stderr: TOO_LARGE });
+      },
+      (args) => {
+        if (args[0] === 'ls-remote') return `${HEAD}\trefs/pull/7/head\n`;
+        if (args[0] === 'merge-base') return NEXT;
+        if (args[0] === 'cat-file') return 'export const a = 1;\n';
+        return `diff --git a/a.ts b/a.ts\nindex ${HEAD}..${NEXT} 100644\nBinary files a/a.ts and b/a.ts differ\n`;
+      },
+    );
+    await expect(hiding.prDiff(clone, 7)).rejects.toMatchObject({
+      codeName: PR_DIFF_TOO_LARGE,
+      message: expect.stringContaining('git hides the changed text of diff --git a/a.ts b/a.ts'),
+    });
+  });
+
+  it('refuses when origin serves another head than gh reports', async () => {
+    await expect(ghAt(NEXT).prDiff(clone, 7)).rejects.toMatchObject({
+      code: ExitCode.CONTEXT_STALE,
+      codeName: PR_DIFF_TOO_LARGE,
+      message: expect.stringContaining(`refs/pull/7/head is ${head}, not the head gh reports`),
+      fix: expect.stringMatching(/^The PR head moved; rerun/),
+    });
+  });
+
+  it('names too_large as its own reason, without the auth hint, when git cannot help either', async () => {
+    git(clone, 'remote', 'remove', 'origin');
+    const err = await ghAt(head)
+      .prDiff(clone, 7)
+      .catch((e: CleoError) => e);
+    expect(err).toMatchObject({ code: ExitCode.DEPENDENCY_ERROR, codeName: PR_DIFF_TOO_LARGE });
+    expect((err as CleoError).fix).toMatch(/local git/);
+    expect((err as CleoError).fix).not.toMatch(/gh auth status/);
+  });
+
+  it('needs no local commits for a diff gh serves: the merge base comes from GitHub', async () => {
+    const outside = path.join(root, 'no-repository');
+    mkdirSync(outside);
+    const served = await ghAt(head, PR_3273_GH_DIFF).prDiff(outside, 7);
+    expect(served).toEqual({
+      diff: PR_3273_GH_DIFF,
+      mergeBaseSha: git(path.join(root, 'origin.git'), 'rev-parse', `${head}^`),
+    });
+  });
+
+  it('refuses a packet for which GitHub names no merge base', async () => {
+    const deps = ghReviewDeps((args) => {
+      if (args[1] === 'diff') return DIFF;
+      return args[0] === 'api' ? 'null\n' : `${HEAD} ${NEXT} main`;
+    });
+    await expect(deps.prDiff(clone, 7)).rejects.toMatchObject({
+      code: ExitCode.DEPENDENCY_ERROR,
+      codeName: PR_MERGE_BASE_UNKNOWN,
+    });
   });
 });
 
@@ -298,6 +586,26 @@ describe('recording a verdict (T14122)', () => {
     expect(v.acTextSha256).toBe(acTextSha256('a negative limit is rejected with E_VALIDATION'));
     expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([v]);
     expect(await reviewVerdictsFor(env.tempDir, 'T001', 8)).toEqual([]);
+  });
+
+  it('fences new and repeated verdicts to the remote claim generation', async () => {
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_remote',
+      agentId: 'agent-remote',
+      mode: 'acquire',
+    });
+    await bindTestSession(env);
+    const first = await record({ expectedEpoch: 1 });
+    expect(first.verdict).toBe('unmet');
+    await env.accessor.claimTask('T001', {
+      sessionId: 'ses_other',
+      agentId: 'agent-other',
+      mode: 'force',
+      expectedEpoch: 1,
+    });
+    await expect(record({ expectedEpoch: 1 })).rejects.toMatchObject({ code: 35 });
+    expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([first]);
+    expect(await record({ expectedEpoch: 2 })).toEqual(first);
   });
 
   it('T14865: recording the same verdict twice returns the first verdict and adds no row', async () => {
@@ -489,11 +797,17 @@ describe('recording a verdict (T14122)', () => {
       );
       expect(String(refused)).toMatch(/has no proven author/);
       expect(refused).toMatchObject({ fix: expect.stringContaining(claimHint(id)) });
-      // The presumed filer is still refused as an author, by session and by agent id.
-      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/is an author of/);
-      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(
-        /agent cleo-dev\) is an author of/,
-      );
+      // A filer is not a proven author, by either session or agent.
+      for (const [session, agent] of [
+        ['ses_filer', 'other'],
+        ['ses_elsewhere', 'cleo-dev'],
+      ] as const) {
+        await expect(verdictAs(id, session, agent)).rejects.toMatchObject({
+          codeName: 'E_AUTHOR_UNPROVEN',
+          message: expect.stringContaining('has no proven author'),
+          fix: expect.stringContaining(claimHint(id)),
+        });
+      }
       expect(await reviewVerdictsFor(env.tempDir, id, 7)).toEqual([]);
       // Once the delivering session claims, the author is proven and another agent records.
       await env.accessor.claimTask(id, {
@@ -501,7 +815,8 @@ describe('recording a verdict (T14122)', () => {
         agentId: 'agent-worker',
         mode: 'acquire',
       });
-      const v = await verdictAs(id, 'ses_reviewer', 'agent-reviewer');
+      const v = await verdictAs(id, 'ses_filer', 'cleo-dev');
+      expect(v.reviewer).toEqual({ sessionId: 'ses_filer', agentId: 'cleo-dev' });
       expect(v.authors).toEqual({ sessionIds: ['ses_worker'], agentIds: ['agent-worker'] });
     });
 
@@ -516,10 +831,12 @@ describe('recording a verdict (T14122)', () => {
       const id = await file('ses_filer', 'cleo-dev');
       await env.accessor.updateTaskFields(id, { assignee: 'placeholder' });
       // B3: the filer stays presumed next to the assignee, so the filer is refused.
-      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/is an author of/);
-      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(/is an author of/);
+      await expect(verdictAs(id, 'ses_filer', 'other')).rejects.toThrow(/has no proven author/);
+      await expect(verdictAs(id, 'ses_elsewhere', 'cleo-dev')).rejects.toThrow(
+        /has no proven author/,
+      );
       await expect(verdictAs(id, 'ses_elsewhere2', 'placeholder')).rejects.toThrow(
-        /is an author of/,
+        /has no proven author/,
       );
       // B2: and a third agent is refused too, because the author is not proven.
       const refused = await verdictAs(id, 'ses_reviewer', 'agent-reviewer').catch(
@@ -562,7 +879,7 @@ describe('recording a verdict (T14122)', () => {
           },
           { deps },
         ),
-      ).rejects.toThrow(/agent agent-assignee\) is an author of/);
+      ).rejects.toThrow(/has no proven author/);
     });
 
     it('T14850 B5: spelling and @host do not hide a self-review', async () => {
@@ -595,7 +912,9 @@ describe('recording a verdict (T14122)', () => {
         (e: unknown) => e,
       );
       expect(String(refused)).toMatch(/has no proven author/);
-      await expect(verdictAs('T001', 'ses_legacy_filer', 'x')).rejects.toThrow(/is an author of/);
+      await expect(verdictAs('T001', 'ses_legacy_filer', 'x')).rejects.toMatchObject({
+        codeName: 'E_AUTHOR_UNPROVEN',
+      });
       expect(await reviewVerdictsFor(env.tempDir, 'T001', 7)).toEqual([]);
     });
     it('T14850: a legacy task with no claim, trailer, assignee or filer is refused, and the fix names the exact commands', async () => {
@@ -814,6 +1133,11 @@ describe('recording a verdict (T14122)', () => {
       sessionId: lead,
       agentId: 'cleocode-lead',
       mode: 'take-over',
+    });
+    await env.accessor.claimTask('T001', {
+      sessionId: lead,
+      agentId: 'cleocode-lead',
+      mode: 'renew',
     });
     await claimSpawnedTask(
       env.tempDir,

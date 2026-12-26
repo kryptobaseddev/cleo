@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   autostartWarmDaemon,
@@ -49,27 +49,31 @@ import {
 import { startWarmServer, type WarmServerHandle } from '../server.js';
 import { planWarmDaemonLimits, superviseWarmDaemon } from '../supervisor.js';
 
-/** The fake daemon: run directory is its cwd (the spawners set it). */
-const FAKE_DAEMON = `
+/** Build a fake daemon listening on the resolved warm socket path (T15741). */
+function buildFakeDaemon(paths: Pick<WarmRunPaths, 'socket' | 'state' | 'lock'>): string {
+  return `
 import { createServer } from 'node:net';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-const dir = process.cwd();
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 const nonce = process.env.${WARM_START_NONCE_ENV};
-const socket = join(dir, 'warm.sock');
+const socket = ${JSON.stringify(paths.socket)};
+const stateFile = ${JSON.stringify(paths.state)};
+const lockFile = ${JSON.stringify(paths.lock)};
+mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
 rmSync(socket, { force: true });
 const server = createServer((s) => s.end());
 server.listen(socket, () => {
-  writeFileSync(join(dir, 'warm.json'), JSON.stringify({ pid: process.pid, version: 'fake',
+  writeFileSync(stateFile, JSON.stringify({ pid: process.pid, version: 'fake',
     startedAt: new Date().toISOString(), served: 0, rssMb: 1, lastRequestAt: null }));
   try {
-    if (JSON.parse(readFileSync(join(dir, 'warm.lock'), 'utf8')).nonce === nonce)
-      rmSync(join(dir, 'warm.lock'));
+    if (JSON.parse(readFileSync(lockFile, 'utf8')).nonce === nonce)
+      rmSync(lockFile);
   } catch {}
 });
 process.on('SIGTERM', () => server.close(() => process.exit(0)));
 setTimeout(() => process.exit(0), 20000);
 `;
+}
 
 /** Poll until the check holds (or about 5 s pass). */
 async function until(check: () => boolean | Promise<boolean>): Promise<boolean> {
@@ -90,7 +94,7 @@ describe('warm daemon lifecycle (T15091)', () => {
     home = realpathSync(mkdtempSync(join(tmpdir(), 'cwl-')));
     paths = warmRunPaths(home);
     entry = join(home, 'fake-daemon.mjs');
-    writeFileSync(entry, FAKE_DAEMON);
+    writeFileSync(entry, buildFakeDaemon(paths));
     handle = null;
   });
 
@@ -99,6 +103,9 @@ describe('warm daemon lifecycle (T15091)', () => {
     const pid = readWarmState(paths.state)?.pid;
     if (pid && pidAlive(pid)) process.kill(pid, 'SIGKILL');
     rmSync(home, { recursive: true, force: true });
+    if (process.platform !== 'win32') {
+      rmSync(dirname(paths.socket), { recursive: true, force: true });
+    }
   });
 
   /** An in-process warm server on the user's socket. */
@@ -174,7 +181,7 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(await tryWarmCli(['current'], { cleoHome: home, env, daemonEntry: entry })).toBeNull();
     expect(JSON.parse(readFileSync(paths.lock, 'utf8')).pid).toBe(pid);
     utimesSync(paths.lock, 0, 0);
-    writeFileSync(entry, FAKE_DAEMON);
+    writeFileSync(entry, buildFakeDaemon(paths));
     expect(await autostartWarmDaemon(home, { env, entry })).toBe(true);
     expect(await until(() => socketIsLive(paths.socket))).toBe(true);
   });
@@ -231,6 +238,9 @@ describe('warm daemon lifecycle (T15091)', () => {
     expect(await until(() => socketIsLive(paths.socket))).toBe(true);
     // The daemon released the start lock once it listened.
     expect(await until(() => !existsSync(paths.lock))).toBe(true);
+    // A contender that missed before the winner listened can reach the guard after unlock.
+    expect(await autostartWarmDaemon(home, { env, entry })).toBe(false);
+    expect(existsSync(paths.lock)).toBe(false);
 
     const status = await warmDaemonStatus(paths);
     expect(status).toMatchObject({ running: true, starting: false, version: 'fake', served: 0 });
@@ -253,6 +263,8 @@ describe('warm daemon lifecycle (T15091)', () => {
   it('falls back and starts a fresh daemon when the last one crashed', async () => {
     const first = await spawnWarmDaemon({ paths, entry, waitMs: 5000 });
     if (!first.started) throw new Error('fake daemon did not start');
+    // A crash before unlock exercises boot backoff, not restart after a successful start.
+    expect(await until(() => !existsSync(paths.lock))).toBe(true);
     writeFileSync(paths.token, 'old-token');
     // A crash leaves its token and a socket file that nothing listens on.
     process.kill(first.pid, 'SIGKILL');
@@ -289,6 +301,8 @@ describe('warm daemon lifecycle (T15091)', () => {
       deps: { sampleMs: 50, sample: () => (over ? 64 * 1024 ** 3 : 1) },
     });
     expect(await until(() => socketIsLive(paths.socket))).toBe(true);
+    // The listen callback publishes the PID after the socket becomes connectable.
+    expect(await until(() => readWarmState(paths.state) !== null)).toBe(true);
     const first = readWarmState(paths.state)?.pid ?? 0;
     expect(first).toBeGreaterThan(0);
 

@@ -11,7 +11,11 @@
  */
 
 import type { TaskStatus } from '@cleocode/contracts';
-import { autoRowExclusionClause, memoryEligibilityClause } from '../eligibility.js';
+import {
+  autoRowExclusionClause,
+  EXCLUDE_SESSION_GRADES,
+  memoryEligibilityClause,
+} from '../eligibility.js';
 
 /** Default token budget for `buildRetrievalBundle` (characters / 4 ≈ tokens). */
 const DEFAULT_TOKEN_BUDGET = 4000;
@@ -154,13 +158,14 @@ export async function fetchPeerMemory(
   // Both query-on and query-off currently use the same recent-10 fallback.
   // The `query` branch is kept for future FTS-scoped narrowing (T1090 followup).
   // T1260 PSYCHE E3: SELECT provenance_class AS provenance_class for M6 refusal gate.
+  const learningTail = `AND ${EXCLUDE_SESSION_GRADES}${memoryEligibilityClause('learnings')} ORDER BY created_at DESC LIMIT 10`;
   const learningSqlWithPeer = `SELECT id, insight, created_at, provenance_class, quality_score, citation_count FROM brain_learnings
              WHERE (peer_id = ? OR peer_id = 'global')
-             ${memoryEligibilityClause('learnings')} ORDER BY created_at DESC LIMIT 10`;
+             ${learningTail}`;
   const learningSqlGlobal = `SELECT id, insight, created_at, provenance_class, quality_score, citation_count FROM brain_learnings
              WHERE peer_id = 'global'
-             ${memoryEligibilityClause('learnings')} ORDER BY created_at DESC LIMIT 10`;
-  const learningSqlLegacy = `SELECT id, insight, created_at FROM main.brain_learnings WHERE 1=1${memoryEligibilityClause('learnings')} ORDER BY created_at DESC LIMIT 10`;
+             ${learningTail}`;
+  const learningSqlLegacy = `SELECT id, insight, created_at FROM main.brain_learnings WHERE 1=1 ${learningTail}`;
 
   let learningRows: RawLearning[] = [];
   // `query` intentionally unused until FTS narrowing lands (T1090 followup).

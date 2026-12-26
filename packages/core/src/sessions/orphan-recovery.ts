@@ -35,16 +35,20 @@ import type {
   Session,
   SessionContinuation,
 } from '@cleocode/contracts';
+import type { SQL } from 'drizzle-orm';
 import {
   claimTerminalForSession,
   createSession,
   ensureAgentSession,
   getSession,
+  IMPLICIT_SESSION_NOTE,
   insertHandoffEntry,
+  isImplicitSession,
   isSessionProvenGone,
   listLiveAgentsUnderProvider,
   listSessionBindingKeys,
   resolveBoundSession,
+  resolveHarnessParent,
   resolveTerminalBinding,
   sessionLastSeenMs,
   sessionsHeldByBindings,
@@ -56,26 +60,11 @@ import {
   bindingProcess,
   isBindingProcessLive,
   resolveTerminalKeys,
+  TERMINAL_KEY_SOURCES,
   type TerminalKey,
 } from './terminal-identity.js';
 
-/**
- * Note that marks a session CLEO started implicitly (T14996), so an explicit
- * `cleo session start` in the same terminal supersedes it instead of being
- * refused.
- */
-export const IMPLICIT_SESSION_NOTE = '[implicit-start]';
-
-/**
- * True when CLEO started `session` implicitly for an unbound mutation.
- *
- * @param session - The session row.
- * @returns Whether it carries {@link IMPLICIT_SESSION_NOTE}.
- * @task T14996
- */
-export function isImplicitSession(session: Pick<Session, 'notes'>): boolean {
-  return session.notes?.includes(IMPLICIT_SESSION_NOTE) ?? false;
-}
+export { IMPLICIT_SESSION_NOTE, isImplicitSession };
 
 /** Environment variable that turns implicit session start off when set to `0`. */
 export const IMPLICIT_SESSION_ENV = 'CLEO_IMPLICIT_SESSION';
@@ -168,6 +157,93 @@ export function sameHarness(a: HarnessSignature, b: HarnessSignature): boolean {
   );
 }
 
+type RestartIdentity =
+  | { source: 'agent'; name: string; harness: string }
+  | { source: 'seat'; name: string; seatId?: string }
+  | { source: 'mailbox'; name: string };
+
+interface ProviderMiss {
+  root: string;
+  key: string;
+  until: number;
+}
+
+// A warm CLI can outlive a change of holder. Keep only the last miss, briefly.
+let providerMiss: ProviderMiss | undefined;
+
+/** Identify a restarted caller independently of its old process and conversation id. */
+export async function restartIdentity(
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<RestartIdentity | null> {
+  const { agent, harness } = harnessSignature(keys);
+  const provider = keys.find((key) => key.kind === 'provider');
+  if (agent) {
+    return harness && (provider || keys.some((key) => key.kind === 'harness'))
+      ? { name: agent, source: 'agent', harness }
+      : null;
+  }
+  const role = process.env['CLEO_AGENT_ROLE'];
+  // Inherited provider ids and configured report destinations do not prove ownership.
+  if (
+    !provider ||
+    process.env['CLEO_AGENT_ID'] ||
+    role === 'worker' ||
+    role === 'subagent' ||
+    process.env['CLEO_AGENTMBX_DISABLE'] === '1' ||
+    provider.key !== `env:${provider.source}=${process.env[provider.source]}`
+  )
+    return null;
+  if (
+    providerMiss?.root === root &&
+    providerMiss.key === provider.key &&
+    Date.now() < providerMiss.until
+  )
+    return null;
+  const identity = await probeProviderIdentity(root, provider);
+  if (!identity) providerMiss = { root, key: provider.key, until: Date.now() + 5_000 };
+  return identity;
+}
+
+async function probeProviderIdentity(
+  root: string,
+  provider: TerminalKey,
+): Promise<RestartIdentity | null> {
+  const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
+  const projectId = readDeclaredProjectIdentity(root)?.projectId;
+  if (projectId) {
+    const { observeLeadSeat } = await import('./resume-lead.js');
+    const { held, incumbent } = await observeLeadSeat(root, projectId);
+    if (held && 'head' in incumbent && incumbent.head) {
+      const { readLeadCrashCheckpoint } = await import('./lead-checkpoint.js');
+      const checkpoint = await readLeadCrashCheckpoint(root);
+      // A lead started without --agent can still have a verified seat checkpoint.
+      const unnamed = checkpoint?.phase === 'active' && !checkpoint.agent;
+      return {
+        name: incumbent.head.agent,
+        source: 'seat',
+        seatId: unnamed ? checkpoint.sessionId : undefined,
+      };
+    }
+  }
+  const cli = TERMINAL_KEY_SOURCES.find((s) => s.envVar === provider.source)?.mailboxCli;
+  const session = process.env[provider.source];
+  if (!cli || !session) return null;
+  const { createAgentMbxClient } = await import('../orchestrate/agentmbx.js');
+  const client = createAgentMbxClient();
+  try {
+    const status = await client.status({ cli, session });
+    if (!status.ok || status.value.state !== 'bound' || !status.value.name) return null;
+    const name = status.value.name;
+    const holder = await client.holder(name, root);
+    return holder.ok && holder.value?.cli === cli && holder.value.session === session
+      ? { name, source: 'mailbox' }
+      : null;
+  } finally {
+    await client.close?.();
+  }
+}
+
 /** What a closed orphan's handoff records beside its continuation. */
 interface OrphanMarker {
   reason: OrphanCloseReason;
@@ -201,6 +277,12 @@ export interface OrphanProbeOptions {
   onlySessionId?: string;
   /** An explicit request: a session proven gone is closed without the grace window. */
   explicit?: boolean;
+  /** Absolute epoch ms deadline bounding git probes and orphan closes (T15265). */
+  deadline?: number;
+  /** Pre-started async worktree list shared with resume to avoid a second registry read. */
+  checkouts?: Promise<readonly { path: string; branch: string | null }[] | null>;
+  /** Called when reconciliation stops early because {@link deadline} elapsed. */
+  onDeadlineExceeded?: () => void;
 }
 
 /** Note prefix recording that an orphan was offered and adopted once (`[orphan-adopted-by:<id>]`). */
@@ -214,6 +296,8 @@ interface CloseOutcome {
   kept: ResumeKeptSession[];
   /** Closes that failed: the session stays active and keeps its claims. */
   failed: ResumeFailedClose[];
+  /** True when the pass stopped early because its deadline elapsed. */
+  timedOut?: boolean;
 }
 
 /** An active session found orphaned. */
@@ -269,8 +353,7 @@ async function findOrphanedSessions(
     const idleMs = now - sessionLastSeenMs(session);
     if (verdict === 'liveness-unknown') {
       if (opts.explicit || idleMs >= offlineMs) {
-        const claims = (await heldTasks(projectRoot, session.id)).map((t) => t.id);
-        kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims });
+        kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims: [] });
       }
       continue;
     }
@@ -284,8 +367,15 @@ async function findOrphanedSessions(
       }
     } else if (opts.explicit || (idleMs >= offlineMs && !liveClaims.has(session.id))) {
       // No binding records a process: silence is not proof of death. Report only.
-      const claims = (await heldTasks(projectRoot, session.id)).map((t) => t.id);
-      kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims });
+      kept.push({ sessionId: session.id, reason: 'liveness-unknown', claims: [] });
+    }
+  }
+  // Reporting unknown holders is a single read even on a board with many
+  // dormant workers. Candidate closure still checks its own leases afresh.
+  if (kept.length) {
+    const byHolder = new Map(kept.map((row) => [row.sessionId, row.claims] as const));
+    for (const row of await heldBySessions(projectRoot, [...byHolder.keys()])) {
+      if (row.holder) byHolder.get(row.holder)?.push(row.id);
     }
   }
   return { candidates, kept };
@@ -303,17 +393,27 @@ export interface HeldTask {
 
 /** Open tasks claimed by `sessionId`, in id order. */
 async function heldTasks(projectRoot: string, sessionId: string): Promise<HeldTask[]> {
-  const { and, eq, notInArray } = await import('drizzle-orm');
+  return heldBySessions(projectRoot, [sessionId]);
+}
+
+/** Open tasks of the named holders, ordered by id within each holder. */
+async function heldBySessions(projectRoot: string, sessionIds: string[]) {
+  const { and, inArray, notInArray } = await import('drizzle-orm');
   const { TERMINAL_TASK_STATUSES } = await import('@cleocode/contracts/status-registry.js');
   const { getDb } = await import('../store/sqlite.js');
   const schema = await import('../store/tasks-schema.js');
   const db = await getDb(projectRoot);
   return db
-    .select({ id: schema.tasks.id, title: schema.tasks.title, status: schema.tasks.status })
+    .select({
+      holder: schema.tasks.claimedBySession,
+      id: schema.tasks.id,
+      title: schema.tasks.title,
+      status: schema.tasks.status,
+    })
     .from(schema.tasks)
     .where(
       and(
-        eq(schema.tasks.claimedBySession, sessionId),
+        inArray(schema.tasks.claimedBySession, sessionIds),
         notInArray(schema.tasks.status, [...TERMINAL_TASK_STATUSES]),
       ),
     )
@@ -363,6 +463,22 @@ async function soft<T>(read: () => Promise<T>, fallback: T): Promise<T> {
   }
 }
 
+/** Read registered non-bare worktrees asynchronously within `deadline` (T15265). */
+async function readWorktreesAsync(
+  projectRoot: string,
+  deadline: number,
+): Promise<Array<{ path: string; branch: string | null }> | null> {
+  const [{ runBoundedGit }, { parseWorktreePorcelain, WORKTREE_LIST_ARGS }] = await Promise.all([
+    import('../git/bounded-git.js'),
+    import('@cleocode/worktree/worktree-locate.js'),
+  ]);
+  const res = await runBoundedGit(WORKTREE_LIST_ARGS, { cwd: projectRoot, deadline });
+  if (res.code !== 0 || res.overflowed || res.timedOut) return null;
+  return parseWorktreePorcelain(res.stdout)
+    .filter((entry) => entry.bare !== true)
+    .map((entry) => ({ path: entry.path, branch: entry.branch }));
+}
+
 /**
  * Derive a session's continuation from what it left behind (T14996): the
  * tasks it touched and how (audit log), the tasks it held (claims), their
@@ -372,6 +488,7 @@ async function soft<T>(read: () => Promise<T>, fallback: T): Promise<T> {
  * @param projectRoot - Project root.
  * @param session - The session.
  * @param held - Open tasks it held.
+ * @param opts - Optional deadline and shared async worktree list.
  * @returns The continuation, or `null` when it left nothing behind.
  * @task T14996
  */
@@ -379,6 +496,10 @@ export async function deriveSessionContinuation(
   projectRoot: string,
   session: Pick<Session, 'id' | 'startedAt'>,
   held: readonly HeldTask[],
+  opts: {
+    deadline?: number;
+    checkouts?: Promise<readonly { path: string; branch: string | null }[] | null>;
+  } = {},
 ): Promise<SessionContinuation | null> {
   const { desc, eq } = await import('drizzle-orm');
   const { getDb } = await import('../store/sqlite.js');
@@ -411,24 +532,35 @@ export async function deriveSessionContinuation(
   const branches: string[] = [];
   const worktrees: string[] = [];
   const refs: string[] = [];
-  await soft(async () => {
-    const { enumerateWorktrees, taskIdFromBranch } = await import('../worktree/list.js');
-    const { runGit } = await import('../tools/shell.js');
-    for (const entry of enumerateWorktrees(projectRoot)) {
-      const taskId = taskIdFromBranch(entry.branch);
-      if (!taskId || !taskIds.includes(taskId)) continue;
-      branches.push(entry.branch);
-      worktrees.push(entry.path);
-      const log = await runGit({
-        args: ['log', '--format=%h', `--since=${session.startedAt}`, '-n', '5', entry.branch],
-        cwd: projectRoot,
-        timeoutMs: 5000,
-      });
-      if (log.code === 0) {
-        for (const sha of log.stdout.split('\n').filter(Boolean)) refs.push(`commit:${sha}`);
+  if (taskIds.length > 0 && (opts.deadline === undefined || Date.now() < opts.deadline)) {
+    await soft(async () => {
+      const [{ taskIdFromBranch }, { runBoundedGit }] = await Promise.all([
+        import('../worktree/sentinel-index.js'),
+        import('../git/bounded-git.js'),
+      ]);
+      const gitDeadline = () =>
+        opts.deadline !== undefined
+          ? Math.min(opts.deadline, Date.now() + 2000)
+          : Date.now() + 2000;
+      const listed = await (opts.checkouts ?? readWorktreesAsync(projectRoot, gitDeadline()));
+      if (!listed) return;
+      for (const entry of listed) {
+        if (opts.deadline !== undefined && Date.now() >= opts.deadline) break;
+        const branch = entry.branch ?? 'HEAD';
+        const taskId = taskIdFromBranch(branch);
+        if (!taskId || !taskIds.includes(taskId)) continue;
+        branches.push(branch);
+        worktrees.push(entry.path);
+        const log = await runBoundedGit(
+          ['log', '--format=%h', `--since=${session.startedAt}`, '-n', '5', branch],
+          { cwd: projectRoot, deadline: gitDeadline() },
+        );
+        if (log.code === 0 && !log.overflowed && !log.timedOut) {
+          for (const sha of log.stdout.split('\n').filter(Boolean)) refs.push(`commit:${sha}`);
+        }
       }
-    }
-  }, undefined);
+    }, undefined);
+  }
   const prHeads = await soft(async () => {
     if (taskIds.length === 0) return [];
     const { linkedPrsFor } = await import('../tasks/pr-link.js');
@@ -498,15 +630,34 @@ async function closeOrphans(
   const { candidates, kept } = await findOrphanedSessions(projectRoot, opts, caller);
   const outcome: CloseOutcome = { closed: [], kept, failed: [] };
   if (candidates.length === 0) return outcome;
-  const { releaseSessionWorktreeLocks } = await import('../spawn/worktree-lock-holder.js');
-  const { findUnsavedTaskWork } = await import('../worktree/unsaved-gate.js');
+  const { releaseSessionWorktreeLocksAsync } = await import('../spawn/worktree-lock-holder.js');
+  const { findUnsavedTaskWorkAsync } = await import('../worktree/unsaved-gate.js');
+  const isExpired = () => opts.deadline !== undefined && Date.now() >= opts.deadline;
+  const gitDeadline = () =>
+    opts.deadline !== undefined ? Math.min(opts.deadline, Date.now() + 2000) : Date.now() + 2000;
+  let sharedWorktrees:
+    | Promise<readonly { path: string; branch: string | null }[] | null>
+    | undefined;
+  const getWorktrees = () =>
+    (sharedWorktrees ??= opts.checkouts ?? readWorktreesAsync(projectRoot, gitDeadline()));
   const closedAt = new Date(opts.now ?? Date.now()).toISOString();
   for (const { session, reason, keys } of candidates) {
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     const held = await heldTasks(projectRoot, session.id);
     const claims = held.map((t) => t.id);
     const leases = await leaseSnapshot(projectRoot, session.id);
     let marker: OrphanMarker = { reason, closedAt, claims, signature: harnessSignature(keys) };
-    let continuation = await deriveSessionContinuation(projectRoot, session, held);
+    let continuation = await deriveSessionContinuation(projectRoot, session, held, {
+      ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}),
+      checkouts: getWorktrees(),
+    });
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     let handoffJson: string | null = null;
     let handoffError: string | null = null;
     try {
@@ -522,12 +673,24 @@ async function closeOrphans(
             }
           : {}),
       });
-      handoffJson = JSON.stringify({ ...handoff, orphan: marker });
+      handoffJson = JSON.stringify({
+        ...handoff,
+        ...(continuation?.nextActions.length && { generatedContinuation: true }),
+        orphan: marker,
+      });
     } catch (err) {
       handoffError = err instanceof Error ? err.message : String(err);
     }
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     // Judged before the slow reads above: re-check right before the first write.
     if (!(await stillOrphaned(projectRoot, session, leases, opts))) continue;
+    if (isExpired()) {
+      outcome.timedOut = true;
+      break;
+    }
     if (handoffJson !== null) {
       try {
         await insertHandoffEntry(session.id, handoffJson, projectRoot);
@@ -571,8 +734,20 @@ async function closeOrphans(
       continue;
     }
     await soft(() => unbindSessionTerminals(session.id, projectRoot), 0);
-    releaseSessionWorktreeLocks(projectRoot, session.id, {
-      keepUnsaved: (taskId) => findUnsavedTaskWork(projectRoot, taskId),
+    await releaseSessionWorktreeLocksAsync(projectRoot, session.id, {
+      keepUnsaved: async (taskId) => {
+        const trees = await getWorktrees();
+        const locatedPath = trees
+          ? (trees.find((entry) => {
+              const segs = entry.path.split(/[/\\]/).filter((s) => s !== '');
+              return segs[segs.length - 1] === taskId;
+            })?.path ?? null)
+          : undefined;
+        return findUnsavedTaskWorkAsync(projectRoot, taskId, {
+          deadline: gitDeadline(),
+          locatedPath,
+        });
+      },
     });
     outcome.closed.push({
       signature: marker.signature,
@@ -626,52 +801,120 @@ function alreadyAdopted(notesJson: string | null | undefined): boolean {
   return (notesJson ?? '').includes(ORPHAN_ADOPTED_NOTE);
 }
 
+/**
+ * The writer appends the orphan marker last. A complete suffix can rule
+ * out stale claims, never authorize adoption. An ambiguous suffix needs
+ * the full handoff, including markers too long to fit in the index.
+ */
+function orphanTailClaims(tail: Uint8Array): string[] | undefined {
+  const text = Buffer.from(tail).toString('utf8');
+  const start = text.lastIndexOf(',"orphan":{');
+  const json = tail.length < 512 ? text : start >= 0 ? `{${text.slice(start + 1)}` : undefined;
+  const claims = parseOrphanHandoff(json)?.marker.claims;
+  return claims?.every((id) => typeof id === 'string') ? claims : undefined;
+}
+
 /** Recently closed orphans never adopted whose claimed tasks are still adoptable, newest first. */
 async function orphanRecords(projectRoot: string): Promise<OrphanRecord[]> {
-  const { and, desc, eq, like } = await import('drizzle-orm');
+  const { and, desc, eq, inArray, isNull, lte, sql } = await import('drizzle-orm');
   const { getDb } = await import('../store/sqlite.js');
-  const schema = await import('../store/tasks-schema.js');
+  const { sessions } = await import('../store/tasks-schema.js');
   const db = await getDb(projectRoot);
-  const rows = await db
-    .select({
-      id: schema.sessions.id,
-      name: schema.sessions.name,
-      agent: schema.sessions.agentIdentifier,
-      startedAt: schema.sessions.startedAt,
-      handoffJson: schema.sessions.handoffJson,
-      notesJson: schema.sessions.notesJson,
-    })
-    .from(schema.sessions)
-    .where(
-      and(eq(schema.sessions.status, 'ended'), like(schema.sessions.handoffJson, '%"orphan":{%')),
-    )
-    .orderBy(desc(schema.sessions.endedAt))
-    .limit(ORPHAN_LIST_LIMIT * 5)
-    .all();
+  // T15568: match the expression and literal predicate of idx_tasks_sessions_orphan_window.
+  // Page over the indexed suffixes. Only adoptable records consume the
+  // output limit. A tie on endedAt (including null) resumes by decreasing id.
+  const order = [desc(sessions.endedAt), desc(sessions.id)];
+  const batch = ORPHAN_LIST_LIMIT * 5;
+  const readPage = (range?: SQL) =>
+    db
+      .select({
+        id: sessions.id,
+        endedAt: sessions.endedAt,
+        tail: sql<Uint8Array>`substr(cast(${sessions.handoffJson} as blob), -512)`,
+      })
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.status, 'ended'),
+          sql`${sessions.handoffJson} glob '*"[oO][rR][pP][hH][aA][nN]":{*'`,
+          range,
+        ),
+      )
+      .orderBy(...order)
+      .limit(batch + 1)
+      .all();
+  // Resolve task state once per page. Read adoption notes only for rows
+  // that may have live claims, keeping large handoffs out of both reads.
+  const candidateIds = async (page: ReturnType<typeof readPage>) => {
+    const candidates = page.map(({ id, tail }) => ({ id, claims: orphanTailClaims(tail) }));
+    const tasks = new Set(candidates.flatMap(({ claims }) => claims ?? []));
+    const open = new Set(await adoptableTasks(projectRoot, [...tasks]));
+    const possible = candidates
+      .filter(({ claims }) => !claims || claims.some((id) => open.has(id)))
+      .map(({ id }) => id);
+    if (!possible.length) return [];
+    const notes = await db
+      .select({ id: sessions.id, notesJson: sessions.notesJson })
+      .from(sessions)
+      .where(inArray(sessions.id, possible))
+      .all();
+    return notes.filter((row) => !alreadyAdopted(row.notesJson)).map((row) => row.id);
+  };
   const out: OrphanRecord[] = [];
-  for (const row of rows) {
-    // Offered once: an orphan already adopted is never offered again, even
-    // when the adopter later released its tasks.
-    if (alreadyAdopted(row.notesJson)) continue;
-    const parsed = parseOrphanHandoff(row.handoffJson);
-    if (!parsed) continue;
-    const claims = await adoptableTasks(projectRoot, parsed.marker.claims);
-    if (claims.length === 0) continue;
-    out.push({
-      signature: parsed.marker.signature,
-      view: {
-        sessionId: row.id,
-        name: row.name,
-        agent: row.agent ?? null,
-        reason: parsed.marker.reason,
-        startedAt: row.startedAt,
-        closedAt: parsed.marker.closedAt,
-        claims,
-        continuation: parsed.continuation,
-        adopt: adoptCommand(row.id),
-      },
-    });
-    if (out.length >= ORPHAN_LIST_LIMIT) break;
+  let page = readPage();
+  let datedOnly = false;
+  while (page.length > 0 || datedOnly) {
+    const ids = await candidateIds(page.slice(0, batch));
+    if (ids.length) {
+      const rows = await db
+        .select({
+          id: sessions.id,
+          name: sessions.name,
+          agent: sessions.agentIdentifier,
+          startedAt: sessions.startedAt,
+          handoffJson: sessions.handoffJson,
+          notesJson: sessions.notesJson,
+        })
+        .from(sessions)
+        .where(and(eq(sessions.status, 'ended'), inArray(sessions.id, ids)))
+        .orderBy(...order)
+        .all();
+      for (const row of rows) {
+        // Offered once: an orphan already adopted is never offered again, even
+        // when the adopter later released its tasks.
+        if (alreadyAdopted(row.notesJson)) continue;
+        const parsed = parseOrphanHandoff(row.handoffJson);
+        if (!parsed) continue;
+        const claims = await adoptableTasks(projectRoot, parsed.marker.claims);
+        if (claims.length === 0) continue;
+        out.push({
+          signature: parsed.marker.signature,
+          view: {
+            sessionId: row.id,
+            name: row.name,
+            agent: row.agent ?? null,
+            reason: parsed.marker.reason,
+            startedAt: row.startedAt,
+            closedAt: parsed.marker.closedAt,
+            claims,
+            continuation: parsed.continuation,
+            adopt: adoptCommand(row.id),
+          },
+        });
+        if (out.length >= ORPHAN_LIST_LIMIT) return out;
+      }
+    }
+    // The extra row is the inclusive start of the next page. A row-value
+    // comparison excludes null dates. Seek them separately after the dated
+    // range so SQLite can seek by date and id instead of rescanning the prefix.
+    const next = page[batch];
+    if (!next && !datedOnly) break;
+    datedOnly = next?.endedAt != null;
+    page = readPage(
+      next?.endedAt != null
+        ? sql`(${sessions.endedAt}, ${sessions.id}) <= (${next.endedAt}, ${next.id})`
+        : and(isNull(sessions.endedAt), next && lte(sessions.id, next.id)),
+    );
   }
   return out;
 }
@@ -772,7 +1015,7 @@ export async function adoptOrphanClaims(
   if (!parsed) {
     result.skipped.push({
       taskId: orphanSessionId,
-      reason: 'not a session CLEO closed as orphaned (see cleo resume: orphans)',
+      reason: 'not a session CLEO closed as orphaned (see cleo resume --board: orphans)',
     });
     return result;
   }
@@ -958,7 +1201,7 @@ async function startImplicitSessionLocked(
 ): Promise<ImplicitSessionStart | null> {
   if (process.env[IMPLICIT_SESSION_ENV] === '0') return null;
   const keys = opts.keys ?? resolveTerminalKeys();
-  if (!keys.some((k) => k.kind !== 'ppid')) return null;
+  if (!keys.some((k) => k.kind !== 'ppid' && k.kind !== 'ambiguous')) return null;
   const agentKey = keys.find((k) => k.kind === 'agent');
   const provider = keys.find((k) => k.kind === 'provider');
   // An unqualified caller of a harness that live agents share cannot be told
@@ -999,6 +1242,7 @@ async function startImplicitSessionLocked(
         taskWork: { taskId: null, setAt: null },
         startedAt,
         notes: [IMPLICIT_SESSION_NOTE],
+        parentSessionId: (await resolveHarnessParent(id, projectRoot, keys)).parentSessionId,
       },
       projectRoot,
     );
@@ -1136,6 +1380,11 @@ export async function reconcileOnResume(
   projectRoot: string,
   opts: OrphanProbeOptions = {},
 ): Promise<ResumeRecovery> {
+  const isExpired = () => opts.deadline !== undefined && Date.now() >= opts.deadline;
+  if (isExpired()) {
+    opts.onDeadlineExceeded?.();
+    return { closed: [], kept: [], failed: [], continued: null, released: [] };
+  }
   const bound = opts.callerSessionId
     ? null
     : await soft(() => resolveBoundSession(projectRoot), null);
@@ -1143,8 +1392,20 @@ export async function reconcileOnResume(
   const caller = harnessSignature(opts.keys ?? resolveTerminalKeys());
   const outcome = await closeOrphans(projectRoot, { ...opts, callerSessionId }, caller);
   let continued: ResumeRecovery['continued'] = null;
+  const expire = (keptList: ResumeRecovery['kept'] = outcome.kept): ResumeRecovery => {
+    opts.onDeadlineExceeded?.();
+    return {
+      closed: outcome.closed.map((r) => r.view),
+      kept: keptList,
+      failed: outcome.failed,
+      continued,
+      released: [],
+    };
+  };
+  if (outcome.timedOut || isExpired()) return expire();
   if (callerSessionId && caller.harness !== null) {
     const match = await continuableOrphan(projectRoot, caller, outcome.closed);
+    if (isExpired()) return expire();
     if (match) {
       const agentId = bound?.session.agentIdentifier ?? process.env['CLEO_AGENT_ID'] ?? null;
       const { adopted } = await adoptOrphanClaims(projectRoot, match.view.sessionId, {
@@ -1154,6 +1415,7 @@ export async function reconcileOnResume(
       continued = { sessionId: match.view.sessionId, adopted };
     }
   }
+  if (isExpired()) return expire();
   const { listUnownedClaims, releaseUnownedClaims } = await import(
     '../task-work/unowned-claims.js'
   );
@@ -1167,17 +1429,23 @@ export async function reconcileOnResume(
   const unowned = (await listUnownedClaims(projectRoot, window)).items.filter(
     (c) => c.sessionId !== callerSessionId && !failedHolders.has(c.sessionId),
   );
+  if (isExpired()) return expire();
   const holders = [...new Set(unowned.map((c) => c.sessionId))];
   const { sessionsHeldByAgents } = await import('./index.js');
-  const byAgent = await sessionsHeldByAgents(projectRoot, opts.now ?? Date.now(), opts.isAlive);
+  const byAgent = holders.length
+    ? await sessionsHeldByAgents(projectRoot, opts.now ?? Date.now(), opts.isAlive)
+    : new Set<string>();
+  if (isExpired()) return expire();
   const gone = new Set<string>();
   const kept = [...outcome.kept];
   for (const holder of holders) {
+    if (isExpired()) return expire(kept);
     if (byAgent.has(holder)) continue;
     if (await isSessionProvenGone(holder, projectRoot, opts.isHarnessLive)) {
       gone.add(holder);
       continue;
     }
+    if (isExpired()) return expire(kept);
     const verdict = (
       await sessionsHeldByBindings([holder], projectRoot, opts.isHarnessLive, {
         judgeWorktreeByProcess: true,
@@ -1188,11 +1456,23 @@ export async function reconcileOnResume(
       kept.push({ sessionId: holder, reason: 'liveness-unknown', claims });
     }
   }
-  const taskIds = unowned.filter((c) => gone.has(c.sessionId)).map((c) => c.taskId);
+  if (isExpired()) return expire(kept);
+  const confirmed = new Map(
+    unowned.filter((c) => gone.has(c.sessionId)).map((c) => [c.taskId, c] as const),
+  );
+  const taskIds = [...confirmed.keys()];
   const released =
     taskIds.length > 0
-      ? (await releaseUnownedClaims(projectRoot, { ...window, taskIds })).released
+      ? (
+          await releaseUnownedClaims(projectRoot, {
+            ...window,
+            taskIds,
+            confirmed,
+            deadline: opts.deadline,
+          })
+        ).released
       : [];
+  if (isExpired()) opts.onDeadlineExceeded?.();
   return {
     closed: outcome.closed.map((r) => r.view),
     kept,

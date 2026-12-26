@@ -9,7 +9,8 @@
  * @task T14101
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -20,28 +21,32 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { hostname, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
   AcceptanceGate,
   AcceptanceGateResult,
   EvidenceAtom,
   GhPrViewPayload,
+  MergeSweepReclaimedLock,
   MergeSweepResult,
   ReviewVerdict,
   Session,
   TaskVerification,
+  WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readProjectInfoAtDirectorySync } from '../../project-scope.js';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readProjectInfoAtDirectorySync, worktreeScope } from '../../project-scope.js';
 import { CURRENT_HEAD_STAND_IN_OPEN, defaultFlakeFixProof } from '../../release/ci-evidence.js';
 import { getActiveSessionInfo } from '../../sessions/session-enforcement.js';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { createOperationExecutionContext } from '../../store/background-ops.js';
+import { withLockSync } from '../../store/lock.js';
 import { resetDbState } from '../../store/sqlite.js';
 import { addTask } from '../add.js';
+import { createTaskCommandContext } from '../command-context.js';
 import { deriveTaskEvidence } from '../done-plan.js';
 import { previewTaskGates } from '../gate-preview.js';
 import { type GateCacheEntry, gateInputsHash } from '../gate-result-cache.js';
@@ -53,6 +58,7 @@ import {
   runTaskGates,
 } from '../gate-runner.js';
 import {
+  acquireHeartbeatLock,
   acquireMergeSweepLock,
   claimMergeSweep,
   defaultMergeCloseDeps,
@@ -83,6 +89,7 @@ import {
 } from '../merge-close.js';
 import { reqAdd } from '../req.js';
 import { REVIEW_VERDICT_ACTION } from '../review-verdict.js';
+import { proveTypedGatesByCi, readTestResultsArtifacts } from '../typed-gate-ci.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -249,7 +256,9 @@ describe('merge-tree typed-gate cache (T14596)', () => {
       ).rejects.toMatchObject({
         message:
           'Typed requirement MIGRATE-1 input inventory predates test-file capture; re-run verification to migrate the stored pass',
-        fix: `cd '${root}' && cleo verify ${id} --gate testsPassed --evidence 'tool:test' --run-typed`,
+        fix: createTaskCommandContext(root, root).cleo(
+          `cleo verify ${id} --gate testsPassed --evidence 'tool:test' --run-typed`,
+        ),
       });
     } finally {
       execution.close();
@@ -595,7 +604,7 @@ describe('merge-tree typed-gate cache (T14596)', () => {
     ) {
       expect(sweep.closed).toEqual([]);
       // The command's shell behaviour is proven in merged-gate-checkout-deps.test.ts.
-      const command = mergedGateVerifyCommand(id, root, merge, 'MERGE-1');
+      const command = mergedGateVerifyCommand(id, root, root, merge, 'MERGE-1');
       expect(waitingOn(sweep).split(' Run `').at(-1)).toBe(`${command}\`.`);
       if (source === 'legacy-schema')
         expect(waitingOn(sweep)).toContain('re-run verification to migrate');
@@ -1616,6 +1625,33 @@ describe('one sweep also runs the upkeep hooks (T14101)', () => {
     expect(calls).toEqual([]);
   });
 
+  it('shares one link scan across a dry sweep and never across sweeps or writes (T15532)', async () => {
+    const a = await seedTask(['first criterion']);
+    const b = await seedTask(['second criterion']);
+    const { deps } = fakeDeps([pr(27, 'Closes: ' + a + ' AC1'), pr(28, 'Closes: ' + b + ' AC1')]);
+    const seen: Array<WorktreeDependentsScan | undefined> = [];
+    const hooks = retiring(deps, []);
+    const sweep: MergeCloseDeps = {
+      ...hooks,
+      cleanupMerged: async (store, ids, dryRun, scan) => {
+        seen.push(scan);
+        if (!hooks.cleanupMerged) throw new Error('missing cleanup hook');
+        return hooks.cleanupMerged(store, ids, dryRun);
+      },
+    };
+    for (const dryRun of [true, true, false]) {
+      const result = await sweepMergedClosures(root, { force: true, dryRun }, sweep);
+      expect(result.hooks?.lifecycle?.map((r) => r.taskId)).toEqual([a, b]);
+    }
+    expect(seen).toHaveLength(6);
+    expect(seen[0]).toBeDefined();
+    expect(seen[0]).toBe(seen[1]);
+    expect(seen[2]).toBeDefined();
+    expect(seen[2]).toBe(seen[3]);
+    expect(seen[2]).not.toBe(seen[0]);
+    expect(seen.slice(4)).toEqual([undefined, undefined]);
+  });
+
   it('stores no receipt while a step fails or the worktree is kept, and retries it (T15063 review)', async () => {
     const calls: string[] = [];
     const id = await seedTask(['only criterion']);
@@ -2238,6 +2274,9 @@ describe('a merge whose own CI run was cancelled waits, and is rerun once (T1410
       `cleo verify ${id} --gate testsPassed --evidence tool:test-affected`,
     );
     expect(result.refused[0]?.reason).toContain(`cleo complete ${id}`);
+    expect(result.refused[0]?.reason).toContain(
+      `cd ${root} && CLEO_PROJECT_ROOT=${root} CLEO_EVIDENCE_GIT_ROOT=${root}`,
+    );
     expect(result.refused[0]?.reason).not.toMatch(/--plan/);
     expect([result.waiting, result.reran]).toEqual([0, 0]);
     expect(calls.reruns).toEqual([]);
@@ -2833,6 +2872,170 @@ describe('review fixes (#2555 review at a36298391)', () => {
 describe('re-review fixes (#2555 at d95a2597c)', () => {
   const lockPath = (): string => join(root, '.cleo', 'merge-sweep.lock');
 
+  const scopedIt = it.runIf(process.platform === 'linux' || process.platform === 'darwin');
+
+  function sweepToken(pid: number): string {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      return readFileSync(lockPath(), 'utf8').replace(/^\d+:/, pid + ':');
+    } finally {
+      release?.();
+    }
+  }
+
+  it('T15300: legacy tokens have no host or PID namespace and retain heartbeat grace', () => {
+    const legacy = '912348:1234:0.123';
+    writeFileSync(lockPath(), legacy);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(legacy);
+  });
+
+  it.runIf(process.platform === 'darwin')(
+    'T15300: Macs with the same hostname but different boots cannot reclaim each other’s lock',
+    () => {
+      const token = sweepToken(912348);
+      const boot = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        maxBuffer: 1024,
+      }).trim();
+      const scope = (uuid: string) =>
+        createHash('sha256')
+          .update(JSON.stringify(['darwin', hostname(), uuid]))
+          .digest('hex');
+      expect(token.endsWith(':v1:' + scope(boot))).toBe(true);
+      const otherBoot = '00000000-0000-4000-8000-000000000000';
+      const foreign = token.replace(scope(boot), scope(otherBoot));
+      writeFileSync(lockPath(), foreign);
+      const probe = vi.fn(() => 'gone' as const);
+      expect(
+        acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe),
+      ).toBeNull();
+      expect(probe).not.toHaveBeenCalled();
+      expect(readFileSync(lockPath(), 'utf8')).toBe(foreign);
+    },
+  );
+
+  scopedIt('T15300: a different host or PID namespace cannot be probed locally', () => {
+    const local = sweepToken(912348);
+    expect(local).toMatch(/:v1:[a-f0-9]{64}$/);
+    const foreign = local.slice(0, -1) + (local.endsWith('a') ? 'b' : 'a');
+    writeFileSync(lockPath(), foreign);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(foreign);
+  });
+
+  it('T15300: a second stealer cannot move the lock during another takeover', () => {
+    const held = sweepToken(912348);
+    writeFileSync(lockPath(), held);
+    withLockSync(lockPath() + '.takeover', () => {
+      expect(stealStaleLock(lockPath(), held)).toBe(false);
+      expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+    });
+    expect(stealStaleLock(lockPath(), held)).toBe(true);
+  });
+
+  scopedIt(
+    'T15300: recovers a fresh lock held by an exited process before the next refresh',
+    () => {
+      const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(child.status).toBe(0);
+      writeFileSync(lockPath(), sweepToken(child.pid));
+      const release = acquireMergeSweepLock(root);
+      try {
+        expect(release).not.toBeNull();
+        expect(acquireMergeSweepLock(root)).toBeNull();
+      } finally {
+        release?.();
+      }
+    },
+  );
+
+  scopedIt('T15300: protects a live sweep even when its heartbeat is late', () => {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      const held = readFileSync(lockPath(), 'utf8');
+      const contender = acquireMergeSweepLock(
+        root,
+        () => Date.now() + 2 * MERGE_SWEEP_LOCK_STALE_MS,
+      );
+      try {
+        expect(contender).toBeNull();
+        expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+      } finally {
+        contender?.();
+      }
+    } finally {
+      release?.();
+    }
+  });
+
+  it('T15300: a partially written fresh token cannot establish an exited holder', () => {
+    writeFileSync(lockPath(), '1234567:');
+    expect(acquireMergeSweepLock(root)).toBeNull();
+  });
+
+  scopedIt('T15300: an out-of-range PID cannot be treated as an exited process', () => {
+    const held = sweepToken(0x80000000);
+    writeFileSync(lockPath(), held);
+    const probe = vi.fn(() => 'gone' as const);
+    expect(acquireHeartbeatLock(lockPath(), MERGE_SWEEP_LOCK_STALE_MS, Date.now, probe)).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
+
+  it('T15300: a heartbeat renewed before takeover preserves the lock', () => {
+    const held = 'legacy';
+    writeFileSync(lockPath(), held);
+    const old = (Date.now() - MERGE_SWEEP_LOCK_STALE_MS - 60_000) / 1000;
+    utimesSync(lockPath(), old, old);
+    const now = vi
+      .fn(() => {
+        const renewed = new Date();
+        utimesSync(lockPath(), renewed, renewed);
+        return renewed.getTime();
+      })
+      .mockImplementationOnce(Date.now);
+    expect(acquireMergeSweepLock(root, now)).toBeNull();
+    expect(now).toHaveBeenCalledTimes(2);
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
+
+  scopedIt.each(['EPERM', 'EIO'])(
+    'T15300: a system probe reporting %s does not release a sweep',
+    (code) => {
+      const held = sweepToken(912348);
+      writeFileSync(lockPath(), held);
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
+        throw Object.assign(new Error(code), { code });
+      });
+      try {
+        expect(
+          acquireMergeSweepLock(root, () => Date.now() + 2 * MERGE_SWEEP_LOCK_STALE_MS),
+        ).toBeNull();
+        expect(kill).toHaveBeenCalledWith(912348, 0);
+        expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+      } finally {
+        kill.mockRestore();
+      }
+    },
+  );
+
+  scopedIt('T15300: an inconclusive liveness check cannot displace the current sweep', () => {
+    const held = sweepToken(process.pid);
+    writeFileSync(lockPath(), held);
+    const probe = vi.fn(() => 'unknown' as const);
+    expect(acquireHeartbeatLock(lockPath(), 0, Date.now, probe)).toBeNull();
+    expect(probe).toHaveBeenCalledWith(process.pid);
+    expect(readFileSync(lockPath(), 'utf8')).toBe(held);
+  });
+
   it('a stale lock is stolen; a fresh one is not', () => {
     writeFileSync(lockPath(), 'old-token');
     const old = (Date.now() - MERGE_SWEEP_LOCK_STALE_MS - 60_000) / 1000;
@@ -3383,11 +3586,479 @@ describe('default retirement deps (T15063 review)', () => {
       expect(cleanup).toHaveBeenCalledWith(
         expect.objectContaining({ projectRoot: root, taskIds: ['T1'], dryRun: true, rescue: true }),
       );
+      await cleanupMerged(root, ['T1'], false);
+      expect(cleanup).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          projectRoot: root,
+          taskIds: ['T1'],
+          dryRun: false,
+          rescue: true,
+        }),
+        { mergeApply: true },
+      );
       stop.mockRejectedValueOnce(new Error('ps failed'));
       await expect(endTaskWorkers(root, ['T1'], false)).rejects.toThrow('ps failed');
     } finally {
       stop.mockRestore();
       cleanup.mockRestore();
     }
+  });
+});
+
+describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting (T14616, T14840)', () => {
+  const lockPath = (): string => join(root, '.cleo', 'merge-sweep.lock');
+  const scopedIt = it.runIf(process.platform === 'linux' || process.platform === 'darwin');
+  let childBundleDir: string | null = null;
+  let childBundlePath: string | null = null;
+
+  /**
+   * Build a standalone child ESM script that imports `acquireMergeSweepLock`
+   * from `merge-close.ts` (same `esbuild` pattern as `logger.test.ts`). Cached
+   * once for this describe block so child-process tests stay fast.
+   */
+  async function getLockChildBundle(): Promise<string> {
+    if (childBundlePath && existsSync(childBundlePath)) return childBundlePath;
+    childBundleDir = mkdtempSync(join(tmpdir(), 'cleo-lock-child-'));
+    const here = dirname(fileURLToPath(import.meta.url));
+    const outfile = join(childBundleDir, 'lock-child.mjs');
+    const { build } = await import('esbuild');
+    await build({
+      stdin: {
+        contents: [
+          `import { acquireMergeSweepLock } from ${JSON.stringify(resolve(here, '../merge-close.ts'))};`,
+          'const mode = process.argv[2];',
+          'const storeRoot = process.argv[3];',
+          'const extra = process.argv[4];',
+          'if (mode === "race") {',
+          '  const startAt = Number(extra);',
+          '  while (Date.now() < startAt) { /* align concurrent racers */ }',
+          '  let reclaimed = null;',
+          '  const release = acquireMergeSweepLock(storeRoot, Date.now, (info) => { reclaimed = info; });',
+          '  if (release) {',
+          '    process.stdout.write(JSON.stringify({ won: true, pid: process.pid, reclaimed }) + "\\n");',
+          '    setTimeout(() => { release(); process.exit(0); }, 250);',
+          '  } else {',
+          '    process.stdout.write(JSON.stringify({ won: false, pid: process.pid }) + "\\n");',
+          '    process.exit(0);',
+          '  }',
+          '} else if (mode === "exit-124") {',
+          '  const release = acquireMergeSweepLock(storeRoot);',
+          '  if (!release) process.exit(2);',
+          '  process.exit(124);',
+          '} else if (mode === "uncaught") {',
+          '  const release = acquireMergeSweepLock(storeRoot);',
+          '  if (!release) process.exit(2);',
+          '  setTimeout(() => { throw new Error("t14616-uncaught-boom"); }, 10);',
+          '} else if (mode === "signal") {',
+          '  const release = acquireMergeSweepLock(storeRoot);',
+          '  if (!release) process.exit(2);',
+          '  process.stdout.write("LOCKED\\n");',
+          '  setTimeout(() => { release(); process.exit(3); }, 10_000);',
+          '}',
+        ].join('\n'),
+        resolveDir: here,
+        loader: 'ts',
+      },
+      alias: {
+        '@cleocode/paths': resolve(here, '../../../../paths/src/index.ts'),
+        '@cleocode/contracts/exit-codes.js': resolve(
+          here,
+          '../../../../contracts/src/exit-codes.ts',
+        ),
+      },
+      plugins: [
+        {
+          name: 'unused-merge-close-deps',
+          setup(pluginBuild) {
+            // Only the lock helpers run in the child; stub every dynamic import
+            // and the unused static sweep imports so the bundle stays tiny.
+            pluginBuild.onResolve({ filter: /.*/ }, (args) => {
+              if (
+                args.kind === 'dynamic-import' ||
+                /^\.\/command-context\.js$|^\.\.\/(git\/work-tree|project-scope)\.js$/.test(
+                  args.path,
+                )
+              ) {
+                return { path: args.path, namespace: 'stub' };
+              }
+              return undefined;
+            });
+            pluginBuild.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+              contents:
+                'export const createTaskCommandContext = () => { throw new Error("unused"); };' +
+                'export const discoveryEnv = () => ({});' +
+                'export const captureProjectScope = () => ({});' +
+                'export const worktreeScope = () => ({});' +
+                'export const _resolveMainRepoFromGitlink = () => null;' +
+                'export const isGitLinkedCheckout = () => false;' +
+                'export const retiredWorktreeRoot = () => null;' +
+                'export const withoutWorktreeScope = (env) => env;',
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      outfile,
+      banner: {
+        js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);",
+      },
+      logLevel: 'silent',
+    });
+    childBundlePath = outfile;
+    return outfile;
+  }
+
+  afterAll(() => {
+    if (childBundleDir) {
+      rmSync(childBundleDir, { recursive: true, force: true });
+      childBundleDir = null;
+      childBundlePath = null;
+    }
+  });
+
+  function captureLiveToken(): string {
+    const release = acquireMergeSweepLock(root);
+    expect(release).not.toBeNull();
+    try {
+      return readFileSync(lockPath(), 'utf-8');
+    } finally {
+      release?.();
+    }
+  }
+
+  scopedIt(
+    'records owner pid, host and process start time, reclaims a dead holder immediately and reports reclaimedLock in the sweep result',
+    async () => {
+      const ownToken = captureLiveToken();
+      expect(ownToken).toContain(`${process.pid}:`);
+      expect(ownToken).toContain(`:host=${encodeURIComponent(hostname())}`);
+      expect(ownToken).toMatch(/:start=[^:\s]+:v1:[a-f0-9]{64}$/);
+
+      const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(dead.status).toBe(0);
+      const deadToken = ownToken.replace(/^\d+:/, `${dead.pid}:`);
+      writeFileSync(lockPath(), deadToken);
+
+      const { deps } = fakeDeps([]);
+      const result = await sweepMergedClosures(root, { force: true }, deps);
+      expect(result.swept).toBe(true);
+      expect(result.reclaimedLock).toEqual({
+        pid: dead.pid,
+        host: hostname(),
+        reason: 'pid-dead',
+        ageMs: expect.any(Number),
+      });
+      expect(existsSync(lockPath())).toBe(false);
+    },
+  );
+
+  scopedIt(
+    'reclaims a lock whose PID was reused with a mismatched process start time and reports pid-reused',
+    async () => {
+      const ownToken = captureLiveToken();
+      const mismatchedStart = encodeURIComponent('Thu Jan 01 00:00:00 1970');
+      const reusedToken = ownToken.replace(/:start=[^:\s]+:/, `:start=${mismatchedStart}:`);
+      expect(reusedToken).not.toBe(ownToken);
+      writeFileSync(lockPath(), reusedToken);
+
+      const { deps } = fakeDeps([]);
+      const result = await sweepMergedClosures(root, { force: true }, deps);
+      expect(result.swept).toBe(true);
+      expect(result.reclaimedLock).toEqual({
+        pid: process.pid,
+        host: hostname(),
+        reason: 'pid-reused',
+        ageMs: expect.any(Number),
+      });
+    },
+  );
+
+  scopedIt(
+    'respects a live holder with matching start time and reports holder pid and lock age in skippedReason (T14840)',
+    async () => {
+      const t0 = Date.now() - 42_000;
+      const release = acquireMergeSweepLock(root, () => t0);
+      expect(release).not.toBeNull();
+      try {
+        const { deps } = fakeDeps([]);
+        const blocked = await sweepMergedClosures(
+          root,
+          { force: true },
+          { ...deps, now: () => t0 + 42_000 },
+        );
+        expect(blocked.swept).toBe(false);
+        expect(blocked.reclaimedLock).toBeUndefined();
+        expect(blocked.skippedReason).toMatch(/another merge sweep is running/);
+        expect(blocked.skippedReason).toContain(`pid ${process.pid}`);
+        expect(blocked.skippedReason).toContain(`lock age 42s`);
+
+        // Still protected even when the start-time probe cannot answer (inconclusive).
+        expect(
+          acquireMergeSweepLock(root, () => t0 + 2 * MERGE_SWEEP_LOCK_STALE_MS, undefined, {
+            readStartTime: () => null,
+          }),
+        ).toBeNull();
+      } finally {
+        release?.();
+      }
+    },
+  );
+
+  scopedIt(
+    'keeps the heartbeat backstop for foreign-host locks and reports stale-heartbeat once expired',
+    async () => {
+      const ownToken = captureLiveToken();
+      const foreignScope = ownToken.slice(-64);
+      const flippedScope = foreignScope.slice(0, -1) + (foreignScope.endsWith('a') ? 'b' : 'a');
+      const t0 = Date.now() - MERGE_SWEEP_LOCK_STALE_MS - 10_000;
+      const foreignToken = `424242:${t0}:0.5:host=remote-box.local:v1:${flippedScope}`;
+      writeFileSync(lockPath(), foreignToken);
+
+      // Fresh mtime: foreign host lock is NOT reclaimed even if pid is dead locally.
+      const { deps } = fakeDeps([]);
+      const blocked = await sweepMergedClosures(root, { force: true }, deps);
+      expect(blocked.swept).toBe(false);
+      expect(blocked.skippedReason).toContain('pid 424242 on remote-box.local');
+      expect(blocked.skippedReason).toMatch(/lock age \d+s/);
+
+      // Expired mtime: reclaimed via heartbeat backstop and reported.
+      const oldSec = t0 / 1000;
+      utimesSync(lockPath(), oldSec, oldSec);
+      const reclaimed = await sweepMergedClosures(root, { force: true }, deps);
+      expect(reclaimed.swept).toBe(true);
+      expect(reclaimed.reclaimedLock).toEqual({
+        pid: 424242,
+        host: 'remote-box.local',
+        reason: 'stale-heartbeat',
+        ageMs: expect.any(Number),
+      });
+    },
+  );
+
+  scopedIt(
+    'two concurrent racing reclaimers on a dead lock produce exactly one winner',
+    async () => {
+      const bundle = await getLockChildBundle();
+      const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(dead.status).toBe(0);
+      const deadToken = captureLiveToken().replace(/^\d+:/, `${dead.pid}:`);
+      writeFileSync(lockPath(), deadToken);
+
+      const startAt = String(Date.now() + 250);
+      const runRacer = () =>
+        new Promise<{
+          code: number | null;
+          stdout: string;
+          stderr: string;
+        }>((resolveRun) => {
+          const child = spawn(process.execPath, [bundle, 'race', root, startAt], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (c: Buffer) => {
+            stdout += c.toString();
+          });
+          child.stderr.on('data', (c: Buffer) => {
+            stderr += c.toString();
+          });
+          child.on('exit', (code) => resolveRun({ code, stdout, stderr }));
+        });
+
+      const results = await Promise.all([runRacer(), runRacer()]);
+      for (const r of results) {
+        expect(r.code, r.stderr).toBe(0);
+      }
+      const parsed = results.map(
+        (r) =>
+          JSON.parse(r.stdout.trim()) as {
+            won: boolean;
+            pid: number;
+            reclaimed?: MergeSweepReclaimedLock | null;
+          },
+      );
+      const winners = parsed.filter((p) => p.won);
+      const losers = parsed.filter((p) => !p.won);
+      expect(winners).toHaveLength(1);
+      expect(losers).toHaveLength(1);
+      expect(winners[0]?.reclaimed?.reason).toBe('pid-dead');
+      expect(winners[0]?.reclaimed?.pid).toBe(dead.pid);
+      expect(existsSync(lockPath())).toBe(false);
+    },
+    30_000,
+  );
+
+  it('releases the lock when sweepMergedClosures throws and leaves no leftover process listeners', async () => {
+    const before = {
+      exit: process.listenerCount('exit'),
+      uncaught: process.listenerCount('uncaughtExceptionMonitor'),
+      sigint: process.listenerCount('SIGINT'),
+      sigterm: process.listenerCount('SIGTERM'),
+      sighup: process.listenerCount('SIGHUP'),
+    };
+    const { deps } = fakeDeps([]);
+    await expect(
+      sweepMergedClosures(
+        root,
+        { force: true },
+        {
+          ...deps,
+          listMergedPrs: async () => {
+            expect(existsSync(lockPath())).toBe(true);
+            throw new Error('sweep exploded');
+          },
+        },
+      ),
+    ).rejects.toThrow('sweep exploded');
+    expect(existsSync(lockPath())).toBe(false);
+    expect(process.listenerCount('exit')).toBe(before.exit);
+    expect(process.listenerCount('uncaughtExceptionMonitor')).toBe(before.uncaught);
+    expect(process.listenerCount('SIGINT')).toBe(before.sigint);
+    expect(process.listenerCount('SIGTERM')).toBe(before.sigterm);
+    expect(process.listenerCount('SIGHUP')).toBe(before.sighup);
+  });
+
+  it('releases the lock on direct process.exit (e.g. sweep child timeout 124) and on uncaught exception', async () => {
+    const bundle = await getLockChildBundle();
+    const exitRes = spawnSync(process.execPath, [bundle, 'exit-124', root], { encoding: 'utf-8' });
+    expect(exitRes.status, exitRes.stderr).toBe(124);
+    expect(existsSync(lockPath())).toBe(false);
+
+    const uncaughtRes = spawnSync(process.execPath, [bundle, 'uncaught', root], {
+      encoding: 'utf-8',
+    });
+    expect(uncaughtRes.status).not.toBe(0);
+    expect(uncaughtRes.stderr).toContain('t14616-uncaught-boom');
+    expect(existsSync(lockPath())).toBe(false);
+  }, 30_000);
+
+  it.each([
+    'SIGINT',
+    'SIGTERM',
+    'SIGHUP',
+  ] as const)('releases the lock before terminating on %s (T14840)', async (signal) => {
+    const bundle = await getLockChildBundle();
+    const child = spawn(process.execPath, [bundle, 'signal', root], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (c: Buffer) => {
+      stderr += c.toString();
+    });
+    const exited = new Promise<{ code: number | null; sig: NodeJS.Signals | null }>((res) => {
+      child.on('exit', (code, sig) => res({ code, sig }));
+    });
+    await new Promise<void>((res, rej) => {
+      child.stdout.on('data', (c: Buffer) => {
+        if (c.toString().includes('LOCKED')) res();
+      });
+      child.on('error', rej);
+    });
+    expect(existsSync(lockPath())).toBe(true);
+    child.kill(signal);
+    const outcome = await exited;
+    expect(outcome.sig, stderr).toBe(signal);
+    expect(existsSync(lockPath())).toBe(false);
+  }, 30_000);
+});
+
+describe('the sweep proves a typed test gate from a merged CI results artifact (T14484)', () => {
+  async function fixture(download: 'ok' | 'fails') {
+    writeFileSync(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({
+        evidence: { ciSatisfies: true, ciChecks: { jobs: { tests: ['Unit Tests*'] } } },
+      }),
+    );
+    const id = await seedTask(['merged code ships']);
+    await reqAdd(
+      root,
+      id,
+      {
+        kind: 'test',
+        command: 'pnpm',
+        args: ['exec', 'vitest', 'run', 'packages/x/src/a.test.ts'],
+        expect: 'exit0',
+        req: 'CI-1',
+        description: 'the merged test file',
+      },
+      env.accessor,
+    );
+    const merged = pr(60, `Closes: ${id} AC1,AC2`);
+    const sha = merged.mergeCommitSha!;
+    // The artifact exactly as a unit shard uploads it: `gh run download` puts each in its own directory.
+    const artifacts = join(root, 'artifacts');
+    const shard = join(artifacts, 'test-timings-ubuntu-latest-24.16.0-1');
+    mkdirSync(shard, { recursive: true });
+    writeFileSync(
+      join(shard, 'test-timings.json'),
+      JSON.stringify({
+        files: { 'packages/x/src/a.test.ts': 120 },
+        results: { 'packages/x/src/a.test.ts': { status: 'passed', passed: 3, failed: 0 } },
+      }),
+    );
+    const { deps, calls } = fakeDeps([merged]);
+    const seen: Array<ReadonlyMap<string, string> | undefined> = [];
+    const swept = await sweepMergedClosures(
+      root,
+      { force: true },
+      {
+        ...deps,
+        typedGateCiProof: (storeRoot, repoRoot, task, mergeSha) =>
+          proveTypedGatesByCi(task, storeRoot, repoRoot, mergeSha, {
+            fetchChecks: async () => ({
+              ok: true,
+              checks: [
+                {
+                  id: 1,
+                  name: 'Unit Tests (ubuntu-latest, shard 1)',
+                  source: 'check-run',
+                  status: 'completed',
+                  conclusion: 'success',
+                  headSha: sha,
+                  runId: 9,
+                },
+              ],
+            }),
+            fetchTestResults: async () =>
+              download === 'ok'
+                ? { ok: true, artifacts: readTestResultsArtifacts(artifacts) }
+                : { ok: false, reason: 'HTTP 410: artifact expired' },
+          }),
+        record: async (...args) => {
+          const proven = worktreeScope.getStore()?.typedGateCiProven;
+          seen.push(proven);
+          return proven?.size
+            ? deps.record(...args)
+            : { ok: false, reason: 'typed gate CI-1 not run' };
+        },
+      },
+    );
+    return { id, swept, calls, seen };
+  }
+
+  it('closes the task with the proof from the artifact in the sweep scope', async () => {
+    const { id, swept, calls, seen } = await fixture('ok');
+    expect(seen.map((p) => (p ? [...p] : null))).toEqual([
+      [
+        [
+          `${id}#CI-1`,
+          'packages/x/src/a.test.ts: 3 passing in "Unit Tests (ubuntu-latest, shard 1)" on merge6000000',
+        ],
+      ],
+    ]);
+    expect(calls.complete).toEqual([id]);
+    expect(swept.prs[0]?.outcomes[0]?.action).toBe('closed');
+  });
+
+  it('waits, naming the failed download, when the artifact cannot be read', async () => {
+    const { swept, calls } = await fixture('fails');
+    expect(calls.complete).toEqual([]);
+    expect(waitingOn(swept)).toBe(
+      "typed gate CI-1 not run (typed gates not proven by CI: downloading run 9's test results failed (HTTP 410: artifact expired))",
+    );
   });
 });

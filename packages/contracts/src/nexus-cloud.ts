@@ -505,6 +505,26 @@ export interface CloudProjectShowResult extends NexusCloudProjectDetail {
   warnings: CloudWarning[];
 }
 
+/** Machine-readable evidence missing for two-way replication in one store. */
+export type CloudReplicationReason =
+  | 'store-unavailable'
+  | 'journal-missing'
+  | `${'capture' | 'seal' | 'push' | 'pull'}-disabled`
+  | 'genesis-missing'
+  | 'genesis-pending'
+  | 'genesis-unverified'
+  | 'reconcile-pending'
+  | `${'capture' | 'seal' | 'push' | 'pull'}-suppressed`
+  | 'stream-mismatch'
+  | 'replica-mismatch'
+  | 'attachment-unknown'
+  | 'attachment-ambiguous'
+  | 'not-attached'
+  | 'not-linked'
+  | 'read-only'
+  | 'device-unverified'
+  | 'home-mismatch';
+
 /** `CloudStatusSummary` (§4.4): the facts an agent checks. */
 export interface CloudStatusSummary {
   /** A device credential is stored for the origin. */
@@ -523,10 +543,43 @@ export interface CloudStatusSummary {
   lastPresenceAt: string | null;
   /** The replica's last journal sync. */
   lastSyncAt: string | null;
+  /**
+   * Persisted local configuration and separate account evidence. A flag
+   * does not prove a transfer. Null means unobserved or no recorded sync.
+   * Older clients may omit this block.
+   */
+  readonly sync?: {
+    /** Only for the local project being queried. */
+    readonly projectFlags: CloudSyncFlags | null;
+    readonly globalFlags: CloudSyncFlags | null;
+    /** This device on the account home stream, independent of the project replica. */
+    readonly globalAttached: boolean | null;
+    readonly globalLastSyncAt: string | null;
+  };
+  /** Local and remote prerequisites only. This cannot establish freshness or recoverability. */
+  readonly replicationReady: Readonly<Record<CloudStatusSyncStream['scope'], boolean>>;
+  /** Every observed obstacle, or an empty list when the prerequisites are met. */
+  readonly replicationReasons: Readonly<
+    Record<CloudStatusSyncStream['scope'], readonly CloudReplicationReason[]>
+  >;
   /** The project stream's head. */
   headSeq: number | null;
   /** Open conflicts on the project stream. */
   openConflicts: number | null;
+}
+
+/** Project store ownership on disk. These are local device ids, independent of Nexus enrolment. */
+export interface ProjectReplicaBinding {
+  /** Stable device id on the active replica row. */
+  readonly boundDeviceId: string;
+  /** Binding home, or null when legacy registry evidence is missing or ambiguous. */
+  readonly boundHome: string | null;
+  /** Stable device id in the calling home, if readable without creating one. */
+  readonly currentDeviceId: string | null;
+  /** CLEO home of this invocation. */
+  readonly currentHome: string;
+  /** Whether this home can attach the existing replica. */
+  readonly matches: boolean;
 }
 
 /** `CloudStatusResult.local` (§4.4): what this machine knows. Locations only, never a secret. */
@@ -543,6 +596,8 @@ export interface CloudStatusLocal {
   projectId: string | null;
   /** The active replica id of the current project's store (read-only; never bound here). */
   replicaId: string | null;
+  /** Local binding of that replica, absent when no active project replica was read. */
+  replicaBinding?: ProjectReplicaBinding;
   /**
    * Earlier replicas of the current project's store that this device retired
    * (from its local registry), newest first: the server still lists them.
@@ -712,6 +767,12 @@ export interface CloudStatusSyncStream {
   readonly stream: string | null;
   /** The store file. */
   readonly dbPath: string;
+  /** The replica currently bound to this store, when observed. */
+  readonly localReplicaId?: string | null;
+  /** A rebound replica must reconcile before it can push. */
+  readonly reconcilePending?: boolean;
+  /** Per-process kill switches, independent of the persisted flags. */
+  readonly suppressed?: readonly ('capture' | 'seal' | 'push' | 'pull')[];
   /** The sync journal tables are installed in this store. */
   readonly journalInstalled: boolean;
   /** The store's sync flags. */
@@ -778,7 +839,7 @@ export interface CloudStatusGlobalStore {
   /** Devices with a global store attached to the account. */
   devices: number;
   /** The home stream's head, when the server reports it (T13717); absent or `null` otherwise. */
-  stream?: { streamId: string; headSeq: number } | null;
+  stream?: { streamId: string; headSeq: number; headCheckpointId?: string | null } | null;
   /** Each attached device's last sync, from the same list (T13717). */
   deviceSync?: ReadonlyArray<{ deviceId: string; lastSyncAt: string | null }>;
 }

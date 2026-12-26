@@ -35,6 +35,7 @@
     { href: '/tasks/kanban', label: 'Board', description: 'Agent-lifecycle dispatcher board (read-only)', exact: false },
     { href: consoleHref, label: 'Console', description: 'Saga operator console — workgraph + live dispatcher board', exact: false },
     { href: '/settings/vault', label: 'Vault', description: 'Service vault — connected services + agent grants (read-only)', exact: false },
+    { href: '/keys', label: 'Keys', description: 'Credential pool — manage LLM provider API keys', exact: false },
     { href: '/projects', label: 'Admin', description: 'Project registry — scan, index, and manage projects', exact: false },
   ]);
 </script>

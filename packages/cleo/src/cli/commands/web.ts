@@ -33,14 +33,13 @@
 import { spawn } from 'node:child_process';
 import { rm } from 'node:fs/promises';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import {
+  DEFAULT_GATEWAY_HOST,
+  DEFAULT_GATEWAY_PORT,
+} from '@cleocode/contracts/gateway/defaults.js';
 import { CleoError, formatError } from '@cleocode/core';
 import { defineCommand } from 'citty';
-import {
-  GATEWAY_DEFAULT_HOST,
-  GATEWAY_DEFAULT_PORT,
-  shouldAutoStartGateway,
-  spawnGatewayIfDown,
-} from '../lib/gateway-auto-start.js';
+import { shouldAutoStartGateway, spawnGatewayIfDown } from '../lib/gateway-auto-start.js';
 import { cliOutput } from '../renderers/index.js';
 import {
   createWebSubsystem,
@@ -317,11 +316,11 @@ export const webCommand = defineCommand({
   args: {
     port: {
       type: 'string',
-      description: `Gateway port (default ${GATEWAY_DEFAULT_PORT})`,
+      description: `Gateway port (default ${DEFAULT_GATEWAY_PORT})`,
     },
     host: {
       type: 'string',
-      description: `Gateway host (default ${GATEWAY_DEFAULT_HOST})`,
+      description: `Gateway host (default ${DEFAULT_GATEWAY_HOST})`,
     },
   },
   subCommands: {
@@ -344,8 +343,8 @@ export const webCommand = defineCommand({
     const port =
       portArg !== undefined && portArg.length > 0
         ? Number.parseInt(portArg, 10)
-        : GATEWAY_DEFAULT_PORT;
-    const host = hostArg ?? GATEWAY_DEFAULT_HOST;
+        : DEFAULT_GATEWAY_PORT;
+    const host = hostArg ?? DEFAULT_GATEWAY_HOST;
 
     // Read daemon.autoStart from config (tolerantly — default true).
     let autoStart = true;

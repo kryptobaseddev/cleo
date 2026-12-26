@@ -139,18 +139,11 @@ export async function serializeSession(
   const maxObs = options.maxObservations ?? 10;
   const maxDescLen = options.maxDescriptionLength ?? 500;
 
-  // Find the session
-  const sessions = await acc.loadSessions();
-  let session: Session | undefined;
-
-  if (options.sessionId) {
-    session = sessions.find((s) => s.id === options.sessionId);
-  } else {
-    // T12500: the CALLER's bound session — never the newest active row,
-    // which from an unbound terminal is another agent's session.
-    const bound = await requireBoundSession('serialize the session', projectRoot);
-    session = bound ? sessions.find((s) => s.id === bound.id) : undefined;
-  }
+  // T12500: resolve the caller before reading history. An unbound caller
+  // cannot select a session by recency.
+  const id =
+    options.sessionId || (await requireBoundSession('serialize the session', projectRoot))?.id;
+  const session = id ? (await acc.loadSessions({ id })).find((s) => s.id === id) : undefined;
 
   if (!session) {
     throw new CleoError(
@@ -275,8 +268,13 @@ export async function restoreSession(
 
   // Check for active session conflict
   if (activate) {
-    const sessions = await acc.loadSessions();
     const scope = snapshot.session.scope;
+    const sessions = await acc.loadSessions({
+      status: 'active',
+      scopeType: scope.type,
+      newestStarted: {},
+      lean: true,
+    });
     const activeConflict = sessions.find(
       (s) =>
         s.status === 'active' &&

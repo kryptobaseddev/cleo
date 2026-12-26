@@ -404,11 +404,13 @@ function isJob(v: unknown): v is RunJob {
 }
 
 /** Parsed records; `null` for an unreadable file. */
-function readRecords(dir: string): Array<{ path: string; job: RunJob | null }> {
+function readRecords(dir: string, strict = false): Array<{ path: string; job: RunJob | null }> {
   let names: string[];
   try {
     names = readdirSync(dir).filter((n) => n.endsWith('.json') && !n.startsWith('.'));
-  } catch {
+  } catch (error) {
+    if (strict && !(error instanceof Error && 'code' in error && error.code === 'ENOENT'))
+      throw error;
     return [];
   }
   return names.map((name) => {
@@ -420,6 +422,19 @@ function readRecords(dir: string): Array<{ path: string; job: RunJob | null }> {
       return { path, job: null };
     }
   });
+}
+
+/**
+ * Include pre-admission waiters and stale records in passive recovery.
+ * Keep unreadable input distinct from a confirmed empty directory.
+ * @internal
+ */
+export function readRecoveryRuns(dir: string = runJobsDir()) {
+  const rows = readRecords(dir, true);
+  return {
+    jobs: rows.flatMap(({ job }) => (job ? [job] : [])),
+    incomplete: rows.some(({ job }) => !job),
+  };
 }
 
 /**
@@ -711,6 +726,7 @@ export function processTreeUsage(rootPid: number, withCommands = false): Process
 
 /** Default maximum wall time of an admitted run, per class (T13563). */
 export const RUN_MAX_WALL_MS: Readonly<Partial<Record<ResourceClass, number>>> = {
+  light: 10 * 60_000,
   'test-run': 60 * 60_000,
   'scoped-build': 30 * 60_000,
   'full-build': 60 * 60_000,

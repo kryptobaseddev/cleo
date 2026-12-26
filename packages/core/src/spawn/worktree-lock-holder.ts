@@ -18,6 +18,8 @@
  * @task T13425
  */
 
+import { readdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type {
   WorktreeLockAcquisition,
   WorktreeLockHolder,
@@ -25,7 +27,7 @@ import type {
   WorktreeLockSessionProbe,
   WorktreeLockSessionState,
 } from '@cleocode/contracts';
-import { computeProjectHash } from '@cleocode/paths';
+import { computeProjectHash, resolveWorktreeTaskLockPath } from '@cleocode/paths';
 import { readWorktreeTaskLock, releaseWorktreeTaskLocksForSession } from '@cleocode/worktree';
 import { getStableDeviceId } from '../llm/stable-device-id.js';
 import { type ProcessAncestor, resolveOwnerProcess } from '../sessions/terminal-identity.js';
@@ -216,6 +218,66 @@ export function releaseSessionWorktreeLocks(
       });
     }
     return released.map((r) => r.taskId);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Asynchronous counterpart to {@link releaseSessionWorktreeLocks} (T15265):
+ * inspects only the task locks actually held by `sessionId` and evaluates
+ * `keepUnsaved` asynchronously before releasing locks, never blocking the event
+ * loop on synchronous git checks. Fails closed if a lock check throws or a new
+ * lock appears between pre-check and release.
+ *
+ * @param projectRoot - Project root.
+ * @param sessionId - The ending session.
+ * @param options - Async `keepUnsaved` predicate for held task locks.
+ * @returns The task ids whose locks were released.
+ */
+export async function releaseSessionWorktreeLocksAsync(
+  projectRoot: string,
+  sessionId: string,
+  options: { keepUnsaved?: (taskId: string) => Promise<UnsavedTaskWork | null> } = {},
+): Promise<string[]> {
+  try {
+    const projectHash = computeProjectHash(projectRoot);
+    const dir = dirname(resolveWorktreeTaskLockPath(projectHash, '_'));
+    let names: string[];
+    try {
+      names = readdirSync(dir).filter((n) => n.endsWith('.lock'));
+    } catch {
+      return [];
+    }
+    const heldTaskIds: string[] = [];
+    for (const name of names) {
+      const taskId = name.slice(0, -'.lock'.length);
+      const seen = readWorktreeTaskLock(projectHash, taskId);
+      if (seen !== null && seen.sessionId === sessionId) heldTaskIds.push(taskId);
+    }
+    if (heldTaskIds.length === 0) return [];
+    const finder = options.keepUnsaved;
+    if (!finder) return releaseSessionWorktreeLocks(projectRoot, sessionId);
+    const results = new Map<string, UnsavedTaskWork | null>();
+    await Promise.all(
+      heldTaskIds.map(async (taskId) => {
+        try {
+          results.set(taskId, await finder(taskId));
+        } catch {
+          results.set(taskId, {
+            taskId,
+            path: '',
+            reasons: ['saved state could not be checked'],
+          });
+        }
+      }),
+    );
+    return releaseSessionWorktreeLocks(projectRoot, sessionId, {
+      keepUnsaved: (taskId) =>
+        results.has(taskId)
+          ? (results.get(taskId) ?? null)
+          : { taskId, path: '', reasons: ['saved state was not pre-checked'] },
+    });
   } catch {
     return [];
   }

@@ -88,6 +88,18 @@ describe('findTasks with a bare id', () => {
     await env.cleanup();
   });
 
+  it('reads only the candidate ids on an exact hit', async () => {
+    const result = await findTasks({ query: '0852' }, env.tempDir, {
+      ...accessor,
+      queryTasks(filters) {
+        expect(filters.ids).toEqual(['T0852', 'T852']);
+        return accessor.queryTasks(filters);
+      },
+      loadTaskText: (ids) => accessor.loadTaskText(ids),
+    });
+    expect(result.results.map((task) => task.id)).toEqual(['T852']);
+  });
+
   it.each([
     'T852',
     't852',

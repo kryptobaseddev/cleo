@@ -26,7 +26,7 @@
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getGCDaemonStatus, spawnGCDaemon, stopGCDaemon } from '../gc/daemon.js';
-import { getCleoHome } from '../paths.js';
+import { getGlobalConfigPath } from '../paths.js';
 import {
   type BootstrapDaemonOptions,
   getSentientDaemonStatus,
@@ -378,12 +378,17 @@ async function _resolveInstallerModule(): Promise<{
  * Merges into the existing config (creates the file if absent).
  *
  * @param value - The superviseStudio flag value to persist.
+ * @internal
  */
-async function _writeSuperviseStudioConfig(value: boolean): Promise<void> {
-  const { readFile, writeFile, mkdir } = await import('node:fs/promises');
+export async function _writeSuperviseStudioConfig(value: boolean): Promise<void> {
+  const { chmod, mkdir, readFile, writeFile } = await import('node:fs/promises');
   const { dirname } = await import('node:path');
+  const { ensureGlobalConfigMigrated, GLOBAL_CONFIG_FILE_MODE } = await import(
+    '../llm/global-config-migration.js'
+  );
 
-  const configPath = join(getCleoHome(), 'config.json');
+  ensureGlobalConfigMigrated();
+  const configPath = getGlobalConfigPath();
   let config: Record<string, unknown> = {};
   try {
     const raw = await readFile(configPath, 'utf-8');
@@ -398,8 +403,6 @@ async function _writeSuperviseStudioConfig(value: boolean): Promise<void> {
   await mkdir(dirname(configPath), { recursive: true });
   // The global config can hold provider keys: owner-only, and an existing
   // file is tightened too (writeFile's mode applies only on create) (T14221).
-  const { chmod } = await import('node:fs/promises');
-  const { GLOBAL_CONFIG_FILE_MODE } = await import('../llm/global-config-migration.js');
   await writeFile(configPath, JSON.stringify(config, null, 2) + '\n', {
     encoding: 'utf-8',
     mode: GLOBAL_CONFIG_FILE_MODE,

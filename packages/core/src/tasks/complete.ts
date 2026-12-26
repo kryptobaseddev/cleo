@@ -12,6 +12,7 @@ import type {
   ClosureWaiver,
   DisposeWorktreeResult,
   KnowledgeCoverage,
+  LocalAncestryMode,
   Task,
   TaskRecord,
   TaskRef,
@@ -169,6 +170,8 @@ export interface CompleteTaskOptions {
    * @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree merging (`cleo complete --no-integrate`). Terminal-task
    * cleanup still releases locks and removes proven-safe worktrees, keeping branches.
@@ -187,6 +190,12 @@ export interface TaskCompletionReceiptSummary {
   receiptId: string;
   /** Ed25519 signature (present for RemoteBackend; stub until llmtxt T461). */
   signature?: string;
+  /** Ancestry mode recorded when completed in a local-only git repository (T15353). */
+  ancestryMode?: 'local-ancestry';
+  /** Local default branch used for local-ancestry verification (T15353). */
+  defaultBranch?: string;
+  /** Local merge commit SHA when the task landed on the local default branch (T15353). */
+  mergeCommitSha?: string;
 }
 
 /** Result of completing a task. */
@@ -211,6 +220,11 @@ export interface CompleteTaskResult {
    * when running in VITEST with no audit layer.
    */
   receipt?: TaskCompletionReceiptSummary;
+  /**
+   * Local-ancestry completion mode recorded when a remote-less git repository
+   * completed without a remote merge-status lookup (T15353).
+   */
+  localAncestry?: LocalAncestryMode;
   /**
    * What completion did with the task's worktree branch (T14053). Absent only
    * when the integration helper could not load.
@@ -514,6 +528,7 @@ export async function withTaskWriteTransaction<T>(
  * const completed = await completeTask({ taskId: 'T123' }, projectRoot);
  * ```
  * @task T4461
+ * @sync-side-effect task.claim.stale-epoch an expected claim generation is checked under the completion write lock
  */
 export async function completeTask(
   options: CompleteTaskOptions,
@@ -547,6 +562,22 @@ export async function completeTask(
   // fresh shell. The `cleo verify` E_ALREADY_DONE guard (ADR-051 §11.1
   // evidence immutability) is a different path and is NOT loosened.
   if (task.status === 'done') {
+    if (options.expectedEpoch !== undefined) {
+      // @sync-side-effect task.claim.stale-epoch the no-op write proves the expected generation under the write lock
+      await acc.updateTaskFields(
+        options.taskId,
+        {},
+        {
+          claim: {
+            sessionId: await resolveBoundSessionId(completionRoot),
+            mode: 'release',
+            now: new Date().toISOString(),
+            expectedEpoch: options.expectedEpoch,
+          },
+          keepVersion: true,
+        },
+      );
+    }
     return {
       task,
       alreadyCompleted: true,
@@ -646,6 +677,8 @@ export async function completeTask(
 
   // T14163: a manifest-only change's post-merge stand-in, recorded on completion.
   let testsPassedStandIn: { mergeCommit: string; importers: string[] } | undefined;
+  // T15353: local-ancestry mode when completing in a remote-less git repo.
+  let localAncestry: LocalAncestryMode | undefined;
   if (enforcement.verificationEnabled && task.type !== 'epic') {
     if (!task.verification) {
       throw new CleoError(
@@ -707,7 +740,10 @@ export async function completeTask(
       requiredGates,
       derived ? { merge: { derived } } : {},
     );
-    if (mergedCi.kind === 'skipped') testsPassedStandIn = mergedCi.testsPassedStandIn;
+    if (mergedCi.kind === 'skipped') {
+      testsPassedStandIn = mergedCi.testsPassedStandIn;
+      localAncestry = mergedCi.localAncestry;
+    }
     // T14831: a pr-unverified waiver stands in for a PR whose required checks were never
     // found (it merged before CI existed). 'cleo done --pr' judges that PR and refused,
     // while 'cleo complete' succeeded. The decision uses the structured flag from the
@@ -1079,6 +1115,7 @@ export async function completeTask(
       label: `complete:${options.taskId}`,
     },
     async () =>
+      // @sync-side-effect task.claim.stale-epoch the expected generation is revalidated inside this transaction
       withTaskWriteTransaction(acc, async (tx) => {
         // A SQLITE_BUSY retry re-runs this callback in a new transaction: its
         // revalidations and parent rollup must run again, never reuse a
@@ -1112,6 +1149,22 @@ export async function completeTask(
         }
         assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, initialTask);
         assertTaskVersion(options.taskId, current, taskVersion(initialTask), initialTask);
+        if (options.expectedEpoch !== undefined) {
+          // @sync-side-effect task.claim.stale-epoch the no-op write proves the expected generation under the write lock
+          await tx.updateTaskFields(
+            options.taskId,
+            {},
+            {
+              claim: {
+                sessionId: await resolveBoundSessionId(completionRoot),
+                mode: 'release',
+                now: new Date().toISOString(),
+                expectedEpoch: options.expectedEpoch,
+              },
+              keepVersion: true,
+            },
+          );
+        }
         const currentCriteria = await tx.getAcRows(options.taskId);
         if (
           (initialTask.acceptance ?? []).some((item) => typeof item !== 'string') ||
@@ -1160,16 +1213,26 @@ export async function completeTask(
         task.status = 'done';
         task.completedAt = now;
         task.updatedAt = nextTaskVersion(current, now);
-        // T14163: record why a scoped post-merge run stood in for a
-        // manifest-only workspace change, so the reason outlives this command.
+        // T14163 / T15353: record why a scoped run stood in (manifest-scoped
+        // importers or local-ancestry mode in a no-remote repo), so the reason
+        // outlives this command on the persisted task record.
         const testsEvidence = task.verification?.evidence?.testsPassed;
-        if (testsPassedStandIn && testsEvidence)
+        if (testsPassedStandIn && testsEvidence) {
           testsEvidence.standIn = {
             kind: 'manifest-scoped',
             mergeCommit: testsPassedStandIn.mergeCommit,
             importers: testsPassedStandIn.importers,
             recordedAt: now,
           };
+        } else if (localAncestry && testsEvidence && !testsEvidence.standIn) {
+          testsEvidence.standIn = {
+            kind: 'local-ancestry',
+            defaultBranch: localAncestry.defaultBranch,
+            reason: localAncestry.reason,
+            ...(localAncestry.mergeCommitSha ? { mergeCommit: localAncestry.mergeCommitSha } : {}),
+            recordedAt: now,
+          };
+        }
 
         if (options.notes) {
           const timestampedNote = `${new Date()
@@ -1442,7 +1505,20 @@ export async function completeTask(
             action: 'task_completed',
             taskId: options.taskId,
             actor: 'system',
-            details: { title: task.title, previousStatus: before.status },
+            details: {
+              title: task.title,
+              previousStatus: before.status,
+              ...(localAncestry
+                ? {
+                    ancestryMode: localAncestry.mode,
+                    defaultBranch: localAncestry.defaultBranch,
+                    localAncestryReason: localAncestry.reason,
+                    ...(localAncestry.mergeCommitSha
+                      ? { mergeCommitSha: localAncestry.mergeCommitSha }
+                      : {}),
+                  }
+                : {}),
+            },
             before: null,
             after: { title: task.title, previousStatus: before.status },
           });
@@ -1650,6 +1726,15 @@ export async function completeTask(
       ? {
           receiptId: receipt.sessionId,
           ...(receipt.signature ? { signature: receipt.signature } : {}),
+          ...(localAncestry
+            ? {
+                ancestryMode: localAncestry.mode,
+                defaultBranch: localAncestry.defaultBranch,
+                ...(localAncestry.mergeCommitSha
+                  ? { mergeCommitSha: localAncestry.mergeCommitSha }
+                  : {}),
+              }
+            : {}),
         }
       : undefined;
 
@@ -1660,6 +1745,7 @@ export async function completeTask(
     ...(autoCompleted.length > 0 && { autoCompleted }),
     ...(unblockedTasks.length > 0 && { unblockedTasks }),
     ...(receiptSummary ? { receipt: receiptSummary } : {}),
+    ...(localAncestry ? { localAncestry } : {}),
     ...(integration ? { integration } : {}),
     ...(worktreeRelease.length > 0 ? { worktreeRelease } : {}),
   };
@@ -1674,6 +1760,11 @@ interface CompleteEngineSuccess {
   task: TaskRecord;
   autoCompleted?: string[];
   unblockedTasks?: Array<{ id: string; title: string }>;
+  /**
+   * Local-ancestry completion mode recorded when a remote-less git repository
+   * completed without a remote merge-status lookup (T15353).
+   */
+  localAncestry?: LocalAncestryMode;
   /**
    * `true` when the task was already `done` and the complete call was an
    * idempotent no-op (T12102 / gh#1196). Accompanies {@link note}; exit
@@ -1811,6 +1902,8 @@ export interface TaskCompleteEngineOptions {
    * @task T12503
    */
   expectedUpdatedAt?: string;
+  /** Reject completion when the retained claim generation differs (task/v1 fencing). */
+  expectedEpoch?: number;
   /**
    * Skip worktree integration (`--no-integrate`).
    * @see CompleteTaskOptions.noIntegrate
@@ -1879,6 +1972,7 @@ export async function taskComplete(
         cancelledChildWaiverReason: opts.cancelledChildWaiverReason,
         waiveDependsReason: opts.waiveDependsReason,
         expectedUpdatedAt: opts.expectedUpdatedAt,
+        expectedEpoch: opts.expectedEpoch,
         ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
         ...(opts.noIntegrate ? { noIntegrate: true } : {}),
       },
@@ -1903,6 +1997,17 @@ export async function taskComplete(
         ...(await clearFinishedFocus(projectRoot, [taskId])),
       });
     }
+
+    // Both strict CLI completion and the merge sweep enter here. A retry
+    // above must not give a later memory report credit for earlier work.
+    void trackBackgroundOp(async () => {
+      try {
+        const { trackTaskMemoryOutcome } = await import('../memory/quality-feedback.js');
+        await trackTaskMemoryOutcome(projectRoot, taskId, 'success');
+      } catch {
+        // The task already committed. Feedback is best effort.
+      }
+    });
 
     // T1222 / CLEO-VALID-27: stamp modified_by on every successful completion,
     // and session_id when the task has none yet (T14718).
@@ -1943,6 +2048,7 @@ export async function taskComplete(
       task: completedTask,
       ...(result.autoCompleted && { autoCompleted: result.autoCompleted }),
       ...(result.unblockedTasks && { unblockedTasks: result.unblockedTasks }),
+      ...(result.localAncestry && { localAncestry: result.localAncestry }),
       ...(result.integration && { integration: result.integration }),
       ...(result.worktreeRelease && { worktreeRelease: result.worktreeRelease }),
       ...(await clearFinishedFocus(projectRoot, [taskId, ...(result.autoCompleted ?? [])])),

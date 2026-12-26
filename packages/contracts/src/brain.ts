@@ -9,14 +9,34 @@
 
 import type { TaskId } from './task-id.js';
 
-/** An agent's explicit report of whether it applied a project-local memory to a task. */
+/** An agent's explicit report of whether it applied a memory to a project task. */
 export interface MemoryUsageReport {
-  /** Existing memory identifier in the named project's BRAIN store. */
+  /** Select the owning store explicitly for global or colliding IDs. Defaults to project. */
+  readonly scope?: 'project' | 'global';
+  /** Existing memory identifier in the selected BRAIN store. */
   readonly memoryId: string;
   /** Existing task identifier in that same project. */
   readonly taskId: string;
   /** False is an explicit unused report; an absent report remains unreported. */
   readonly used: boolean;
+}
+
+/** Separate owner-memory denominators for one source project. */
+export interface MemoryUsageMetrics {
+  scope: 'global';
+  projectId: string;
+  /** Log events, not unique records. Excludes dropped telemetry. */
+  recordedRetrievals: number;
+  distinctRetrieved: number;
+  /** Retrieved memories with no explicit report for any task here. */
+  unreportedRetrieved: number;
+  /** Latest application per memory and task, including explicit unused. */
+  reports: number;
+  used: number;
+  unused: number;
+  /** Positive reports with a success or failure outcome. */
+  knownOutcomes: number;
+  successful: number;
 }
 
 /** A committed usage row, bound to the project, memory and task that were validated. */
@@ -25,9 +45,11 @@ export interface MemoryUsageReceipt {
   readonly usageId: number;
   /** Portable identity read from the project's identity file. */
   readonly projectId: string;
-  /** Absolute project root owning the persisted row. */
+  /** Absolute root of the project owning the task. */
   readonly projectRoot: string;
-  /** Existing project-local memory identifier. */
+  /** Present for global reports. Legacy project receipts omit this field. */
+  readonly scope?: 'global';
+  /** Existing memory identifier in the selected store. */
   readonly memoryId: string;
   /** Validated project-local task identifier. */
   readonly taskId: TaskId;

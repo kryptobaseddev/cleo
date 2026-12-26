@@ -12,7 +12,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DISABLED_TEST_EXIT, neutralizeTesting, smokeStores } from '../release-mac-smoke.mjs';
+import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
+import {
+  DISABLED_TEST_EXIT,
+  neutralizeTesting,
+  runSteps,
+  SMOKE_STEPS,
+  smokeStores,
+} from '../release-mac-smoke.mjs';
 
 /**
  * A stub CLI answering the smoke's steps with LAFS-shaped envelopes. It reads
@@ -156,6 +163,98 @@ describe('release-mac-smoke (T14250)', () => {
     });
     expect(receipt.projects.map((p) => p.passed)).toEqual([true, false]);
     expect(passed).toBe(false);
+  });
+
+  it('writes the receipt before cleanup and keeps the results when cleanup fails (T15548)', () => {
+    const healthy = project('healthy', 'CREATE TABLE t (id INTEGER);');
+    const out = join(root, 'out');
+    const read = () => JSON.parse(readFileSync(join(out, 'results.json'), 'utf8'));
+    let atCleanup;
+    const { passed } = smokeStores({
+      cli,
+      projects: [healthy],
+      globalDb,
+      out,
+      remove: (sandbox) => {
+        atCleanup = read();
+        rmSync(sandbox, { recursive: true, force: true });
+        return 'ENOTEMPTY';
+      },
+    });
+    expect(atCleanup.passed).toBe(true);
+    expect(passed).toBe(true);
+    expect(read().projects[0]).toMatchObject({ passed: true, cleanupError: 'ENOTEMPTY' });
+  });
+
+  it('removes the sandbox only after a detached child exits (T15548)', () => {
+    const late = join(root, 'late.cjs');
+    const seen = join(root, 'seen');
+    // Writes into the sandbox a second later, as the snapshot worker did.
+    writeFileSync(
+      late,
+      `setTimeout(() => {
+        const fs = require('node:fs');
+        fs.writeFileSync(${JSON.stringify(seen)}, process.argv[2] + '\\n' + fs.existsSync(process.argv[2]));
+      }, 1000);`,
+    );
+    writeFileSync(
+      cli,
+      `if (process.argv[2] === 'session' && process.argv[3] === 'end') {
+        require('node:child_process')
+          .spawn(process.execPath, [${JSON.stringify(late)}, process.cwd()], { detached: true, stdio: 'ignore' })
+          .unref();
+      }
+      ${STUB_CLI}`,
+    );
+    const healthy = project('healthy', 'CREATE TABLE t (id INTEGER);');
+    const { receipt } = smokeStores({
+      cli,
+      projects: [healthy],
+      globalDb,
+      out: join(root, 'out'),
+    });
+    expect(receipt.projects[0].cleanupError).toBeNull();
+    const [cwd, existed] = readFileSync(seen, 'utf8').split('\n');
+    expect(existed).toBe('true');
+    expect(existsSync(cwd)).toBe(false);
+  });
+
+  it('names a timeout even when the CLI turns SIGTERM into exit 1 (T15548)', () => {
+    const slow = join(root, 'slow.cjs');
+    writeFileSync(
+      slow,
+      "process.on('SIGTERM', () => process.exit(1)); setInterval(() => {}, 1000);",
+    );
+    const { results } = runSteps({
+      cli: slow,
+      env: { PATH: process.env.PATH },
+      cwd: root,
+      out: join(root, 'out'),
+      steps: [{ argv: ['session', 'status'], timeoutMs: 1000 }],
+    });
+    expect(results[0]).toMatchObject({ ok: false, error: 'timed out after 1s, exit 1' });
+  });
+
+  it('fails a step that succeeds over its budget, and budgets the first store open (T15691)', () => {
+    const slow = join(root, 'slow-ok.cjs');
+    writeFileSync(slow, 'setTimeout(() => console.log(JSON.stringify({ success: true })), 300);');
+    const run = (budgetMs) =>
+      runSteps({
+        cli: slow,
+        env: { PATH: process.env.PATH },
+        cwd: root,
+        out: join(root, 'out'),
+        steps: [{ argv: ['session', 'status'], budgetMs }],
+      }).results[0];
+    expect(run(100)).toMatchObject({ ok: false, exit: 0 });
+    expect(run(100).error).toMatch(/over its 0\.1s budget/);
+    expect(run(60_000)).toMatchObject({ ok: true, error: null, load: expect.any(Number) });
+    const firstOpen = SMOKE_STEPS.find((s) => s.argv.join(' ') === 'session status');
+    expect(firstOpen?.budgetMs).toBe(60_000);
+  });
+
+  it('the sandbox environment takes the session-end snapshot inline (T15548)', () => {
+    expect(sandboxEnvironment(join(root, 'sandbox')).CLEO_SESSION_END_SNAPSHOT).toBe('inline');
   });
 
   it('neutralizeTesting replaces both test commands with one that exits non-zero', () => {

@@ -62,6 +62,7 @@ import {
   formatTruncationWarning,
   renderOutputMode,
   renderSummary,
+  taskPopulationFacts,
 } from './output-mode.js';
 
 export type { RenderWavesMode, RenderWavesOptions } from '@cleocode/core/render/index';
@@ -125,6 +126,8 @@ function humanRenderers(): Record<string, HumanRenderer> {
     current: r.renderCurrent,
 
     // System
+    adapter: (data, quiet) =>
+      typeof data.text === 'string' ? data.text : r.renderGeneric(data, quiet),
     doctor: r.renderDoctor,
     stats: r.renderStats,
     next: r.renderNext,
@@ -511,12 +514,22 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
         process.stdout.write(`${serializePointerValue(absent)}\n`);
         return;
       }
-      const fix = contract
-        ? `Valid pointers for ${opts.operation}: ${contract.fieldPointers.join(', ')}` +
-          (contract.shapeNote ? ` — ${contract.shapeNote}` : '')
+      // Briefing sections depend on project state. Its generic contract lists no fields.
+      const pointers =
+        opts.operation === 'session.briefing.show' && data && typeof data === 'object'
+          ? Object.keys(data)
+              .filter(
+                (key) =>
+                  /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(key) && Reflect.get(data, key) !== undefined,
+              )
+              .map((key) => '/data/' + key)
+          : contract?.fieldPointers;
+      const fix = pointers?.length
+        ? `Valid pointers for ${opts.operation}: ${pointers.join(', ')}` +
+          (contract?.shapeNote ? ` — ${contract.shapeNote}` : '')
         : `Run: cleo ${opts.command} --describe`;
-      const alternatives = contract
-        ? contract.fieldPointers.slice(0, 5).map((pointer) => ({
+      const alternatives = pointers?.length
+        ? pointers.slice(0, 5).map((pointer) => ({
             action: `extract ${pointer}`,
             command: `cleo ${opts.command} --field ${pointer}`,
           }))
@@ -692,7 +705,17 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
         stub as Parameters<typeof applyFieldFilter>[0],
         fieldCtx.fields,
       );
-      filteredData = filtered.result;
+      // The generic wrapper filter treats pagination as another task row.
+      // Restore its six facts only if the selection kept the wrapper (T15287).
+      const facts =
+        opts.operation === 'tasks.find' || opts.operation === 'tasks.list'
+          ? taskPopulationFacts(data)
+          : undefined;
+      const result = filtered.result;
+      filteredData =
+        facts && result && typeof result === 'object' && 'population' in result
+          ? { ...result, population: facts }
+          : result;
     } catch {
       // applyFieldFilter limitation: mixed-type arrays (strings inside arrays) are not
       // supported. Fall through to emit the full unfiltered result.
@@ -855,6 +878,8 @@ export interface CliErrorDetails {
 
 /** Options for {@link cliError}. */
 export interface CliErrorOptions {
+  /** Take the complete JSON line for a caller that must await pipe writes before exiting. */
+  readonly writeJson?: (line: string) => void;
   /**
    * Write the JSON error envelope to stderr instead of stdout. Only for a
    * command whose stdout belongs to a child process: `cleo run --passthrough`,
@@ -990,6 +1015,10 @@ export function cliError(
     meta: errorMeta,
   };
 
+  if (options?.writeJson) {
+    options.writeJson(JSON.stringify(envelope) + '\n');
+    return;
+  }
   if (options?.stderr === true) {
     process.stderr.write(`${JSON.stringify(envelope)}\n`);
     return;

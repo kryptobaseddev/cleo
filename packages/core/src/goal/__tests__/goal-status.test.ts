@@ -78,35 +78,89 @@ describe('goalStatus (T13821)', () => {
     goal('later', 'schema: goal/v1\nid: later\ntitle: Later\ncleo: {tasks: [T9]}\n');
   });
 
-  it('drafted goals list the tasks from cleo.tasks and proves', () => {
-    expect(draftedGoals(root)).toEqual([
+  it('drafted goals list the tasks from cleo.tasks and proves', async () => {
+    expect(await draftedGoals(root)).toEqual([
       { slug: 'later', title: 'Later', tasks: ['T9'] },
       { slug: 'ship-a', title: 'Ship A', tasks: ['T1', 'T2', 'T3'] },
     ]);
   });
 
-  it('reads the live run only through cleo-goal status --json; --task scopes it', () => {
+  it('reads the live run only through cleo-goal status --json; --task scopes it', async () => {
     fakeBin(LIVE);
-    const r = goalStatus({ projectRoot: root, env: { PATH: bin } });
+    const r = await goalStatus({ projectRoot: root, env: { PATH: bin } });
     if (!r.success) throw new Error(r.error.message);
     expect(r.data.runtime).toBe('installed');
     expect(r.data.live).toEqual(LIVE);
     expect(JSON.stringify(r.data)).not.toContain('from-run-json');
-    const scoped = goalStatus({ projectRoot: root, taskId: 'T9', env: { PATH: bin } });
+    const scoped = await goalStatus({ projectRoot: root, taskId: 'T9', env: { PATH: bin } });
     if (!scoped.success) throw new Error(scoped.error.message);
     expect(scoped.data.goals.map((g) => g.slug)).toEqual(['later']);
     expect(scoped.data.live).toBeNull();
   });
 
-  it('refuses a status schema version it does not recognise', () => {
+  it('surfaces the Kimi continuation limit only for a relevant running goal without continuation', async () => {
+    const harness = { name: 'kimi', version: null, capabilities: ['record'], continuationLimit: 1 };
+    const status = (taskId?: string) =>
+      goalStatus({ projectRoot: root, env: { PATH: bin }, taskId });
+    fakeBin({ ...LIVE, harness });
+    expect(await status()).toMatchObject({
+      data: {
+        live: { harness },
+        continuationWarning: expect.stringMatching(/Kimi.*ship-a.*only once.*prompt/),
+      },
+    });
+    expect(await status('T9')).not.toHaveProperty('data.continuationWarning');
+    fakeBin({ ...LIVE, harness, status: 'complete' });
+    expect(await status()).not.toHaveProperty('data.continuationWarning');
+    fakeBin({ ...LIVE, harness: { ...harness, capabilities: ['continuation'] } });
+    expect(await status()).not.toHaveProperty('data.continuationWarning');
+  });
+
+  it.each([
+    'paused',
+    'waiting',
+    'blocked',
+  ])('shows the recorded Kimi refusal while %s', async (status) => {
+    const refusal = {
+      harness: 'kimi',
+      goal: LIVE.goal,
+      limit: 3,
+      remedy: 'Resume in another harness.',
+    };
+    fakeBin({ ...LIVE, status, refusal });
+    const env = { PATH: bin };
+    expect(await goalStatus({ projectRoot: root, env })).toMatchObject({
+      data: {
+        continuationWarning: expect.stringMatching(/Kimi.*ship-a.*3.*Resume in another harness/),
+      },
+    });
+    expect(await goalStatus({ projectRoot: root, env, taskId: 'T9' })).not.toHaveProperty(
+      'data.continuationWarning',
+    );
+  });
+
+  it('uses the declared Kimi capability when status only includes the harness profile', async () => {
+    const harness = {
+      name: 'kimi',
+      version: null,
+      capabilities: ['transcript'],
+      continuationLimit: 2,
+    };
+    fakeBin({ ...LIVE, status: 'paused', harness });
+    expect(await goalStatus({ projectRoot: root, env: { PATH: bin } })).toMatchObject({
+      data: { continuationWarning: expect.stringMatching(/Kimi.*ship-a.*2.*prompt/) },
+    });
+  });
+
+  it('refuses a status schema version it does not recognise', async () => {
     fakeBin({ ...LIVE, schemaVersion: 2 });
-    const r = goalStatus({ projectRoot: root, env: { PATH: bin } });
+    const r = await goalStatus({ projectRoot: root, env: { PATH: bin } });
     expect(r.success).toBe(false);
     if (!r.success) expect(r.error.code).toBe('E_GOAL_RUNTIME_SCHEMA');
   });
 
-  it('a missing bin reports not-installed with the install commands', () => {
-    const r = goalStatus({ projectRoot: root, env: { PATH: bin } });
+  it('a missing bin reports not-installed with the install commands', async () => {
+    const r = await goalStatus({ projectRoot: root, env: { PATH: bin } });
     if (!r.success) throw new Error(r.error.message);
     expect(r.data).toMatchObject({
       runtime: 'not-installed',

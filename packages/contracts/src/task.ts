@@ -23,7 +23,9 @@
 
 import type { AcceptanceGate, AcceptanceGateResult } from './acceptance-gate.js';
 import type { AcRow } from './data-accessor.js';
+import type { CiScopeManifestRef } from './release/ci-scope-manifest.js';
 import type { HeavyToolResourcePlan } from './resource-governor.js';
+import type { SigningMode } from './signing-identity.js';
 import type { CancellationKind, TaskStatus } from './status-registry.js';
 
 export type { TaskStatus };
@@ -691,6 +693,11 @@ export type EvidenceAtom =
        * HEAD (T14024): a `note:` listing one is refused by name.
        */
       restoredPaths?: string[];
+      /**
+       * Verified signed-by-run CI scope manifest consumed by `pr:` and `ci:`
+       * (D11295, T15241), persisting its workflow run id and manifest SHA-256.
+       */
+      scopeManifest?: CiScopeManifestRef;
     }
   | {
       /**
@@ -848,6 +855,11 @@ export type EvidenceAtom =
        * touches nothing those jobs test.
        */
       filterSkippedJobs?: { testsPassed?: string[]; qaPassed?: string[] };
+      /**
+       * Verified signed-by-run CI scope manifest consumed alongside `pr:`
+       * (D11295, T15241), persisting its workflow run id and manifest SHA-256.
+       */
+      scopeManifest?: CiScopeManifestRef;
       /** Where the required-check list came from (env, project context, branch protection). */
       requiredSource: string;
     }
@@ -1016,20 +1028,33 @@ export interface GateEvidence {
 }
 
 /**
- * A recorded post-merge stand-in (T14163): a manifest-only workspace change
- * (root `package.json` dependency fields and the pnpm lockfile) scoped by the
- * lockfile importers its merge changed.
+ * A recorded stand-in or local-ancestry completion proof written onto
+ * `verification.evidence.testsPassed.standIn` by `cleo complete` so the
+ * reason outlives the command's output (T14163, T15353).
  */
-export interface GateStandIn {
-  /** The stand-in rule that applied. */
-  kind: 'manifest-scoped';
-  /** The merge commit whose lockfile diff was read. */
-  mergeCommit: string;
-  /** Lockfile importers the merge changed; `.` is the root, every package. */
-  importers: string[];
-  /** ISO 8601 time `cleo complete` recorded it. */
-  recordedAt: string;
-}
+export type GateStandIn =
+  | {
+      /** Manifest-only workspace change scoped by its merge's lockfile importers (T14163). */
+      kind: 'manifest-scoped';
+      /** The merge commit whose lockfile diff was read. */
+      mergeCommit: string;
+      /** Lockfile importers the merge changed; `.` is the root, every package. */
+      importers: string[];
+      /** ISO 8601 time `cleo complete` recorded it. */
+      recordedAt: string;
+    }
+  | {
+      /** Local-only repository completed with local default-branch ancestry (T15353). */
+      kind: 'local-ancestry';
+      /** Local default branch used to prove ancestry (e.g. `'main'`). */
+      defaultBranch: string;
+      /** Why {@link defaultBranch} was chosen. */
+      reason: string;
+      /** Local merge or landing commit on {@link defaultBranch}, when landed. */
+      mergeCommit?: string;
+      /** ISO 8601 time `cleo complete` recorded it. */
+      recordedAt: string;
+    };
 
 /** Task verification state. */
 export interface TaskVerification {
@@ -1063,6 +1088,15 @@ export interface TaskVerification {
    * `cleo show` and `cleo verify` list them.
    */
   closedByWaiver?: ClosureWaiver[];
+  /**
+   * Per-gate cryptographic attestation class recorded on each gate write
+   * (T15383). Visible in `cleo show <id> --full` under `verification.attestation`.
+   * An `'unattested'` write carries no signature and no session attribution and
+   * is never counted as a signed agent act.
+   */
+  attestation?: Partial<
+    Record<VerificationGate, 'broker-attested' | 'owner-approved' | 'unattested'>
+  >;
 }
 
 /** Task provenance tracking. */
@@ -1295,6 +1329,9 @@ export interface Task {
    */
   claim?: TaskClaim;
 
+  /** Last claim generation, retained after release for monotonic re-claims. */
+  claimEpoch?: number;
+
   /**
    * Abort reason when a worker was stopped due to runaway detection (T1658).
    *
@@ -1468,6 +1505,16 @@ export interface SignedSeverityAttestation extends SeverityAttestation {
     sig: string;
     /** Hex-encoded signing public key, matching signerPub. */
     pub: string;
+    /** Bound session identifier attributed by the signing broker (T15383). */
+    sessionId?: string;
+    /** Bound agent identifier attributed by the signing broker (T15383). */
+    agentId?: string;
+    /** Bound agent role attributed by the signing broker (T15383). */
+    role?: string;
+    /** Signing mode used by the broker (`raw` for legacy canonical-JSON verification). */
+    mode?: SigningMode;
+    /** ISO-8601 timestamp when the broker produced the signature. */
+    signedAt?: string;
   };
 }
 
@@ -1614,4 +1661,6 @@ export interface TaskClaim {
   claimedAt: string;
   /** ISO-8601 UTC instant the lease lapses unless renewed. */
   leaseExpiresAt: string;
+  /** Monotonic claim generation; zero for claims written before task/v1 epochs. */
+  epoch?: number;
 }

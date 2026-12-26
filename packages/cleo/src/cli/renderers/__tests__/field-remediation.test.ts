@@ -68,6 +68,17 @@ function captureFieldError(
 }
 
 describe('cliOutput --field remediation (T11762 ST-4 · DHQ-057)', () => {
+  it('reports only present briefing sections on an unknown field (T15343)', () => {
+    const { envelope } = captureFieldError(
+      { resume: { open: {} }, lastSession: null, absent: undefined },
+      '/data/missing',
+      { command: 'briefing', operation: 'session.briefing.show' },
+    );
+    const error = envelope['error'] as { fix: string };
+    expect(error.fix).toContain('/data/resume, /data/lastSession');
+    expect(error.fix).not.toContain('absent');
+  });
+
   beforeEach(() => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });

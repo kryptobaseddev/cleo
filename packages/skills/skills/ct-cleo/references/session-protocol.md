@@ -33,21 +33,60 @@ ct complete T005               # Complete task
 ct start T006                  # Start next task
 ```
 
-### BACKGROUND JOBS (loops, watchers, workers)
+### Background jobs
 
-A deploy loop, cron watcher or Orca worker you start outside CLEO dies at a
-reboot and leaves no record. Register each one with the session, so
-`cleo session resume` lists it once its process is gone (`goneBackgroundJobs`,
-each with its restart hint):
+Register external work against a task or PR to show it in `cleo resume`.
+Use the real local PID when available. Keep secrets out of commands.
 
 ```bash
-cleo session job add --command "./deploy-loop.sh" --purpose "staging deploys" --restart "nohup ./deploy-loop.sh &" --pid 4242
-cleo session job list --gone       # what to restart now
+cleo session job add --kind watcher --owner lead --target '#42' --command './watch 42' --purpose 'Watch PR checks' --restart './watch 42' --pid 4242
+cleo session job add --kind remote --host lab --remote-id run-7 --owner lead --target T321 --command './submit' --purpose 'Run checks' --restart './submit'
+cleo session job list --gone       # includes jobs on hold
 cleo session job remove job_1a2b3c4d   # stopped for good, or restarted and re-registered
 ```
 
-Without `--pid` a job is reported gone only after a reboot. The registry is
-`.cleo/background-jobs.json`, machine-local and never committed.
+Use `--kind worker` with an Orca dispatch ID in `--remote-id`, or
+`--kind background` for a loop. The owner defaults to the registering
+session. The machine-local registry lives in `.cleo/background-jobs.json`.
+
+Check `harnessJobs.items` for the target, owner, status and re-arm command.
+A local exit, reused PID or reboot marks the job gone. A missing start
+identity, remote job or different host gives unknown status. Check those
+jobs with their owner. Resume never executes the command. It withholds
+commands for held jobs. The typed handoff view lists gone, unknown,
+then live jobs in the room its notes and tasks leave. `rearmBytes` marks a cut
+command. For it, or for omitted jobs, run `cleo session job list`.
+
+### Standing directives
+
+A lasting instruction belongs in a directive, not only in a task note. `cleo resume`,
+`cleo session board --lead` and the lead hooks show current directives whole, every STOP
+and HOLD first, whatever is noted later.
+
+```bash
+cleo session directive add "Ship stable releases, not only canaries"   # --task T123 picks the root
+cleo session directive list                                           # with ids and states
+cleo session directive replace <id> "<new text>" --reason "<why>"     # the old one stays listed as superseded
+cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
+```
+
+An `add` is never refused for size. A read short of room drops each row's source, then its id
+(`list` has both), then the other directives, before any STOP or HOLD. It counts what is left out
+(`directives.omitted`, or `omitted[]` in `cleo resume`): run its `read` before acting. While a
+STOP or HOLD is out of sight, `handoffState` (or `status` in `cleo resume`) is not `current` or
+`checked` but `partial`, and there is no cursor. A `STOP` or `HOLD`
+line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
+
+To find holds that predate the directive ledger, the lead board walks a partial index of
+ended sessions, newest first. Each batch starts after the previous end time and session ID.
+It checks handoffs and debriefs, skips harmless matches and already recorded instructions,
+and stops after 51 unresolved matches or the end of the index. It can show up to 50.
+Follow `sessionHoldsIncomplete` before acting. `unscannedSessions` counts older sessions
+with handoff data beyond the page boundary. Some may contain no hold.
+
+Memory use for the walk stays bounded to a batch plus the results. Source reads can grow
+linearly with the number of candidates. The T15726 review measured 43 ms for 5,000 false
+positives on its local fixture. A missing or incompatible index prevents cursor reuse.
 
 ### STOP (nothing required)
 
@@ -56,8 +95,9 @@ ct complete <id>               # Complete current, when it is done
 ```
 
 Stopping needs no session end and no handoff (D11268, T14997): a crash or a
-forgotten `session end` loses nothing. `cleo resume` shows each in-flight
-task's latest intent drawn from what you already write. Keep it current with
+forgotten `session end` loses nothing. `cleo resume --board` shows each
+in-flight task's latest intent drawn from what you already write (with a typed
+lead handoff, bare `cleo resume` shows only the tasks the roots name). Keep it current with
 normal work:
 
 ```bash
@@ -70,7 +110,7 @@ Commits, PR bodies, review verdicts, `cleo ask` questions and mbx threads that
 cite the task count too. `cleo session end` stays available and optional; its
 `--note` and structured continuation flags (T14959: `--changed`,
 `--next-action`, `--blocker`, `--branch`, `--worktree`, `--pr-head`,
-`--ref`) are shown by `cleo resume` (`continuity[].continuation`) and
+`--ref`) are shown by `cleo resume --board` (`continuity[].continuation`) and
 `cleo briefing` when given.
 
 Sessions are terminal-bound: from a terminal that did not start/resume the

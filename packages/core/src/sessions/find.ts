@@ -3,7 +3,7 @@
  *
  * Unlike listSessions() which returns full Session objects, findSessions()
  * returns only the fields agents need for discovery: id, name, status,
- * startedAt, and scope.
+ * startedAt, endedAt (once ended), and scope.
  *
  * @task T5119
  * @task T1450 — normalized (projectRoot, params) signature
@@ -20,6 +20,8 @@ export interface MinimalSessionRecord {
   name: string;
   status: string;
   startedAt: string;
+  /** When the session ended; absent while it has not (T15479). */
+  endedAt?: string;
   scope: SessionScope;
   /** Progressive disclosure directives for follow-up operations. */
   _next?: NextDirectives;
@@ -45,7 +47,23 @@ export async function findSessions(
   params?: SessionFindParams,
 ): Promise<MinimalSessionRecord[]> {
   const accessor = await getTaskAccessor(projectRoot);
-  let sessions: Session[] = await accessor.loadSessions();
+  // T14686: discovery never needs the serialized handoff or debrief. A name/id
+  // match or a specific root can be older than the first page of its scope.
+  const [scopeType, scopeId] = params?.scope?.split(':') ?? [];
+  const limit = params?.limit;
+  const pushLimit =
+    !params?.query && !scopeId && limit !== undefined && limit > 0 && Number.isSafeInteger(limit);
+  // T15479: ended sessions are ranked by when they ended, so the SQL window
+  // must be the newest-ended one, or a long session that ended last falls off.
+  const byEnd = params?.status === 'ended';
+  let sessions = await accessor.loadSessions({
+    ...(params?.status ? { status: params.status as Session['status'] } : {}),
+    ...(scopeType ? { scopeType } : {}),
+    ...(byEnd && pushLimit
+      ? { newestEnded: { limit } }
+      : { newestStarted: pushLimit ? { limit } : {} }),
+    lean: true,
+  });
 
   // Filter by status
   if (params?.status) {
@@ -54,10 +72,6 @@ export async function findSessions(
 
   // Filter by scope string (e.g. "epic:T001" or "global")
   if (params?.scope) {
-    const scopeParts = params.scope.split(':');
-    const scopeType = scopeParts[0];
-    const scopeId = scopeParts[1];
-
     sessions = sessions.filter((s) => {
       if (s.scope.type !== scopeType) return false;
       if (scopeId && s.scope.rootTaskId !== scopeId && s.scope.epicId !== scopeId) return false;
@@ -73,8 +87,14 @@ export async function findSessions(
     );
   }
 
-  // Sort by start time, most recent first
-  sessions.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+  // Most recent first: by end time for ended sessions (a row without one
+  // last), else by start time.
+  const time = (iso: string | undefined): number => (iso ? new Date(iso).getTime() : -Infinity);
+  sessions.sort((a, b) =>
+    byEnd
+      ? time(b.endedAt) - time(a.endedAt) || time(b.startedAt) - time(a.startedAt)
+      : time(b.startedAt) - time(a.startedAt),
+  );
 
   // Apply limit
   if (params?.limit && params.limit > 0) {
@@ -92,7 +112,11 @@ function toMinimal(s: Session): MinimalSessionRecord {
     name: s.name,
     status: s.status,
     startedAt: s.startedAt,
+    ...(s.endedAt ? { endedAt: s.endedAt } : {}),
     scope: s.scope,
-    _next: sessionListItemNext(s.id),
+    _next: {
+      status: `cleo session status --session ${s.id}`,
+      ...sessionListItemNext(s.id),
+    },
   };
 }

@@ -135,6 +135,28 @@ describe('generateOpenApi', () => {
     expect(Object.keys(doc.paths)).toHaveLength(OPERATIONS.length);
   });
 
+  it('rejects a duplicate registration instead of inventing an unserved numeric URL', () => {
+    const tree = OPERATIONS.find((op) => op.domain === 'tasks' && op.operation === 'tree');
+    if (!tree) throw new Error('Missing canonical tree operation');
+    OPERATIONS.push(tree);
+    try {
+      expect(() => generateOpenApi()).toThrow('Duplicate registry operation: query.tasks.tree');
+    } finally {
+      OPERATIONS.pop();
+    }
+  });
+
+  it('publishes an executable tasks.tree response schema on the canonical route', () => {
+    const op = doc.paths['/v1/tasks/tree'].post;
+    expect(op.operationId).toBe('query.tasks.tree');
+    const schema = op.responses['200'].content['application/json'].schema;
+    const validate = makeAjv().compile(schema);
+    const data = { rootId: 'T100', nodes: [], edges: [], pageInfo: { hasMore: false } };
+    expect(validate({ success: true, data, meta: {} })).toBe(true);
+    expect(validate({ success: true, data: { ...data, nodes: {} }, meta: {} })).toBe(false);
+    expect(validate({ success: true, data: { ...data, nodes: [{}] }, meta: {} })).toBe(false);
+  });
+
   it('every path is POST-only with a 200 JSON response and an x-cleo-gateway tag (AC2)', () => {
     for (const route of Object.keys(doc.paths)) {
       const item = doc.paths[route];

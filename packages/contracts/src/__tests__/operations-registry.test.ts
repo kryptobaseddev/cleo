@@ -16,6 +16,11 @@ import { describe, expect, it } from 'vitest';
 import { defineDomain, defineOp, OPERATIONS } from '../dispatch/operations-registry.js';
 
 describe('operations-registry', () => {
+  it('registers every gateway/domain/operation exactly once, including tasks.tree', () => {
+    const keys = OPERATIONS.map((op) => `${op.gateway}.${op.domain}.${op.operation}`);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys.filter((key) => key === 'query.tasks.tree')).toHaveLength(1);
+  });
   it('OPERATIONS snapshot — zero behavior change across relocation', () => {
     expect(JSON.stringify(OPERATIONS)).toMatchSnapshot();
   });

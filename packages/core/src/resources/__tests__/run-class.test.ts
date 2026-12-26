@@ -18,9 +18,11 @@ import {
   isWholeSuiteTestRun,
   looksHeavy,
   namedTestFileCount,
+  nativeLightToolOf,
   nodeScriptOf,
   packageManagerOfScript,
   parseGitInvocation,
+  RUN_CLASS_ALIASES,
   resolveRunClass,
   runFootprint,
   testPauseExemption,
@@ -998,5 +1000,22 @@ describe('git is charged light; its hook decides (T13452)', () => {
       'post-checkout',
       'post-rewrite',
     ]);
+  });
+
+  it('--class light aliases (light, lint, check) and native light tool detection (T15243)', () => {
+    expect(RUN_CLASS_ALIASES.light).toBe('light');
+    expect(RUN_CLASS_ALIASES.lint).toBe('light');
+    expect(RUN_CLASS_ALIASES.check).toBe('light');
+    expect(resolveRunClass('light', ['stylua', '--check', 'src'], '/repo')).toBe('light');
+    expect(resolveRunClass('lint', ['selene', 'src'], '/repo')).toBe('light');
+    expect(resolveRunClass('check', ['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'], '/repo')).toBe(
+      'light',
+    );
+    expect(nativeLightToolOf(['stylua', '--check', 'src'])).toBe('stylua');
+    expect(nativeLightToolOf(['selene', 'src'])).toBe('selene');
+    expect(nativeLightToolOf(['pnpm', 'biome', 'check', '.'])).toBe('biome');
+    expect(nativeLightToolOf(['ruff', 'check', '.'])).toBe('ruff');
+    expect(nativeLightToolOf(['pnpm', 'exec', 'vitest', 'run', 'a.test.ts'])).toBeNull();
+    expect(nativeLightToolOf(['pnpm', 'exec', 'eslint', 'a.ts'])).toBeNull();
   });
 });

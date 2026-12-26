@@ -30,6 +30,7 @@ import type { CanonicalDomain, Gateway, Tier } from '../dispatch/identity.js';
 import type { ProblemDetails } from '../engine-result.js';
 
 export { CANONICAL_DOMAINS } from '../dispatch/identity.js';
+export { DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT, DEFAULT_GATEWAY_URL } from './defaults.js';
 export type { CanonicalDomain, Gateway, Tier };
 
 /**
@@ -92,6 +93,8 @@ export const dispatchRequestSchema = z.object({
   source: gatewaySourceSchema,
   /** Unique request identifier for tracing. */
   requestId: z.string(),
+  /** Caller-supplied retry identity, when the transport provides one. */
+  idempotencyKey: z.string().optional(),
   /** Bound session ID, if any. */
   sessionId: z.string().optional(),
   /** Root session that originated the workflow/saga, if any. */

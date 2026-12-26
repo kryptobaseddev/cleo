@@ -64,6 +64,7 @@ import type { AcBindingRow as _AcBindingRow, AcRow, DataAccessor } from '@cleoco
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isSettledChild } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
+import { assertLiveProjectRoot } from '../paths.js';
 
 /**
  * Re-export so consumers of this module can pull the binding row shape
@@ -366,7 +367,7 @@ export async function appendAcWaiverAudit(
   entry: AcWaiverAuditEntry,
   projectRoot: string,
 ): Promise<void> {
-  const auditDir = join(projectRoot, '.cleo', 'audit');
+  const auditDir = join(assertLiveProjectRoot(projectRoot), '.cleo', 'audit');
   await mkdir(auditDir, { recursive: true });
   const filePath = join(auditDir, 'ac-waiver.jsonl');
   const line = `${JSON.stringify(entry)}\n`;
@@ -412,7 +413,7 @@ export async function appendAcCoverageForceBypass(
   entry: AcCoverageForceBypassEntry,
   projectRoot: string,
 ): Promise<void> {
-  const auditDir = join(projectRoot, '.cleo', 'audit');
+  const auditDir = join(assertLiveProjectRoot(projectRoot), '.cleo', 'audit');
   await mkdir(auditDir, { recursive: true });
   const filePath = join(auditDir, 'force-bypass.jsonl');
   const line = `${JSON.stringify(entry)}\n`;

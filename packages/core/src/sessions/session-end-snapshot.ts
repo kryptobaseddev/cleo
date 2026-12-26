@@ -59,6 +59,7 @@ import { dirname, join } from 'node:path';
 import { boundedExecOptions } from '@cleocode/paths';
 import { getLogger } from '../logger.js';
 import { resolveStoreCleoDir } from '../paths.js';
+import { resolveStoreOwnerRoot, withoutWorktreeScope } from '../project-scope.js';
 import {
   describeSnapshotMiss,
   SESSION_END_LOCK_WAIT_RETRIES,
@@ -462,14 +463,26 @@ function logCoalesced(projectRoot: string, markerPath: string): void {
  * module comment for why that is safe). Falls back to an inline snapshot
  * (bounded lock wait) when the worker cannot be spawned. Never throws.
  *
- * @param projectRoot - Project root of the ended session.
+ * T15505: a session ended in a worktree snapshots its main checkout, and the
+ * worker runs there without the worktree scope, because it may outlive the
+ * worktree. A session whose worktree is already disposed snapshots nothing.
+ *
+ * @param sessionRoot - Project root of the ended session.
  * @returns How the snapshot was requested.
  * @task T12508
+ * @task T15505
  */
 export async function requestSessionEndSnapshot(
-  projectRoot: string,
+  sessionRoot: string,
 ): Promise<SessionEndSnapshotRequest> {
   const log = getLogger('session-end-snapshot');
+  let projectRoot: string;
+  try {
+    projectRoot = resolveStoreOwnerRoot(sessionRoot);
+  } catch (err) {
+    log.warn({ err, projectRoot: sessionRoot }, 'Session-end snapshot skipped: project root gone');
+    return { mode: 'inline', seenGeneration: null, result: null };
+  }
   let seenGeneration: number | null = null;
   try {
     const { readProjectSnapshotGeneration } = await import('../store/sqlite-backup.js');
@@ -500,7 +513,7 @@ export async function requestSessionEndSnapshot(
           detached: true,
           stdio: ['ignore', fd, fd],
           cwd: projectRoot,
-          env: process.env,
+          env: withoutWorktreeScope(process.env),
         });
         // A spawn failure is emitted asynchronously; without a listener it
         // would be an uncaught error in the process ending the session.

@@ -36,7 +36,7 @@ import type { DispatchResponse, Gateway, GatewayStreamEvent } from '@cleocode/co
 import { getLogger } from '@cleocode/core';
 import { useBrainWriterThread } from '@cleocode/core/memory/brain-writer-thread';
 import type { GatewayHandler } from '../index.js';
-import { inferGateway, resolveStreamRoute } from '../registry.js';
+import { inferGateway, resolve, resolveStreamRoute } from '../registry.js';
 import { routeUnary } from './server.js';
 import { createSseStream, encodeStreamEvent, SSE_HEADERS } from './sse.js';
 import { resolveStreamSource, type StreamSourceContext } from './stream-sources.js';
@@ -219,6 +219,18 @@ export function parseHttpRoute(method: string | undefined, url: string | undefin
       };
     }
     return { ok: true, kind: 'unary', gateway, domain, operation };
+  }
+
+  // OpenAPI qualifies only pairs registered under both gateways.
+  if (segments.length === 4 && segments[0] === V1_PREFIX) {
+    const [, domain, operation, gateway] = segments;
+    if (
+      (gateway === 'query' || gateway === 'mutate') &&
+      resolve('query', domain, operation) &&
+      resolve('mutate', domain, operation)
+    ) {
+      return { ok: true, kind: 'unary', gateway, domain, operation };
+    }
   }
 
   // POST /<gateway>/<domain>/<operation> — legacy explicit-gateway form.

@@ -710,6 +710,7 @@ export {
   memoryBrainStats,
   memoryContradictions,
   memoryDecisionFind,
+  memoryDecisionGet,
   memoryDecisionStore,
   memoryFetch,
   memoryFind,
@@ -1233,10 +1234,13 @@ export {
   WORKTREE_PATH_SEGMENT,
   writeSessionOverrideCount,
 } from './security/override-cap.js';
-// Owner override cap setting (T13787)
+// Owner override cap setting and authority root (T13787, T15381)
 export type {
+  DefaultBranchHistoryNode,
+  DefaultBranchOwnerAnchor,
   OverrideCapResolution,
   OverrideCapSetResult,
+  OwnerAuthorityKeyCheck,
   OwnerCaller,
   OwnerEnrollmentStatus,
   OwnerEnrollResult,
@@ -1244,11 +1248,14 @@ export type {
 export {
   confirmOwnerEnrollment,
   enrollOwner,
+  judgeOwnerState,
   OWNER_ENROLL_COMMAND,
   ownerEnrollmentStatus,
+  readDefaultBranchOwnerSettings,
   refuseOverrideCapWrite,
   resolveOverrideCap,
   setOwnerOverrideCap,
+  verifyOwnerAuthorityKey,
 } from './security/override-cap-setting.js';
 // T14928: owner-signed approval a lead redeems per task and gate
 export {
@@ -1256,6 +1263,8 @@ export {
   listOwnerApprovals,
   redeemOwnerApproval,
 } from './security/owner-approval.js';
+// Out-of-band T15381 owner caller context (T15383)
+export { getAmbientOwnerCaller, withOwnerCaller } from './security/owner-caller-context.js';
 // Owner-override auth (T1118 L4)
 export type { OverrideValidationResult } from './security/owner-override-auth.js';
 export {
@@ -2416,6 +2425,7 @@ export {
 // Tools engine ops — ENG-MIG-8 / T1575
 export {
   toolsAdapterActivate,
+  toolsAdapterCapabilities,
   toolsAdapterDetect,
   toolsAdapterDispose,
   toolsAdapterHealth,

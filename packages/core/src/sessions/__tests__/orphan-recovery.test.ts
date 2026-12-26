@@ -21,6 +21,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
@@ -37,7 +38,7 @@ import {
   insertHandoffEntry,
   resolveTerminalBinding,
 } from '../../store/session-store.js';
-import { getDb } from '../../store/sqlite.js';
+import { getDb, getNativeTasksDb } from '../../store/sqlite.js';
 import { auditLog, sessions, tasks } from '../../store/tasks-schema.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
 import {
@@ -229,6 +230,7 @@ describe('crash-safe sessions (T14996)', () => {
     expect(row?.status).toBe('ended');
     // The derived continuation is persisted with the close, never optional.
     expect(JSON.parse(row?.handoffJson ?? '{}').continuation).toEqual(orphan?.continuation);
+    expect(JSON.parse(row?.handoffJson ?? '{}').generatedContinuation).toBe(true);
     // Its claims are released exactly as a clean end releases them, and its bindings are gone.
     expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
     expect(
@@ -368,6 +370,218 @@ describe('crash-safe sessions (T14996)', () => {
     expect((await listOrphanSessions(env.tempDir)).map((o) => o.claims)).toEqual([
       ['T001', 'T002'],
     ]);
+  });
+
+  it('T15568: a full window of empty claims uses the index without loading large handoffs', async () => {
+    const db = await getDb(env.tempDir);
+    const endedAt = new Date(now).toISOString();
+    const handoffJson = JSON.stringify({ coverage: '🟢'.repeat(4096), orphan: { claims: [] } });
+    await db.insert(sessions).values(
+      Array.from({ length: 100 }, (_, i) => ({
+        id: `empty-${i}`,
+        name: 'empty',
+        status: 'ended' as const,
+        endedAt,
+        handoffJson,
+      })),
+    );
+    const native = getNativeTasksDb(env.tempDir)!;
+    const prepare = vi.spyOn(native, 'prepare');
+    let reads: string[];
+    try {
+      expect(await listOrphanSessions(env.tempDir)).toEqual([]);
+      reads = prepare.mock.calls
+        .map(([statement]) => String(statement))
+        .filter((statement) => statement.includes('from "tasks_sessions"'));
+    } finally {
+      prepare.mockRestore();
+    }
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toMatch(/substr\(cast\(.+as blob\), -512\)/i);
+    const plan = native.prepare(`EXPLAIN QUERY PLAN ${reads[0]}`).all('ended', 100);
+    expect(JSON.stringify(plan)).toContain('idx_tasks_sessions_orphan_window');
+    expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
+  });
+
+  function expectOneHandoffRead(reads: string[]): void {
+    const bodies = reads.filter(
+      (query) =>
+        query.includes('from "tasks_sessions"') &&
+        query.includes('"handoff_json"') &&
+        !query.includes('substr('),
+    );
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatch(/"id" in \(\?\)/i);
+  }
+
+  it('T15569: finds and adopts real claims behind multiple windows of newer empty handoffs', async () => {
+    await crash(env, now);
+    await closeOrphanedSessions(env.tempDir, {
+      now: now + 10 * MINUTE,
+      isHarnessLive: DEAD,
+      keys: [],
+    });
+    const db = await getDb(env.tempDir);
+    const endedAt = new Date(now + 11 * MINUTE).toISOString();
+    const empty = JSON.stringify({ coverage: '🟢'.repeat(4096), orphan: { claims: [] } });
+    await db.insert(sessions).values(
+      Array.from({ length: 205 }, (_, i) => ({
+        id: `newer-${i}`,
+        name: 'empty',
+        status: 'ended' as const,
+        endedAt,
+        handoffJson: empty,
+      })),
+    );
+    const prepare = vi.spyOn(getNativeTasksDb(env.tempDir)!, 'prepare');
+    try {
+      expect(await listOrphanSessions(env.tempDir)).toMatchObject([
+        { sessionId: CRASHED, claims: ['T001', 'T002'] },
+      ]);
+      const reads = prepare.mock.calls.map(([statement]) => String(statement));
+      expectOneHandoffRead(reads);
+      const pages = reads.filter((query) => query.includes('substr('));
+      const later = pages.find((query) => query.includes('<='));
+      expect(later).toBeDefined();
+      const plan = getNativeTasksDb(env.tempDir)!
+        .prepare(`EXPLAIN QUERY PLAN ${later}`)
+        .all('ended', endedAt, 'newer-2', 101);
+      expect(JSON.stringify(plan)).toContain('idx_tasks_sessions_orphan_window');
+      expect(JSON.stringify(plan)).toContain('ended_at');
+      expect(JSON.stringify(plan)).not.toContain('TEMP B-TREE');
+    } finally {
+      prepare.mockRestore();
+    }
+    const adopter = 'ses_20261216100500_adopt1';
+    await env.accessor.upsertSingleSession(session(adopter, now));
+    const result = await adoptOrphanClaims(env.tempDir, CRASHED, {
+      sessionId: adopter,
+      agentId: null,
+    });
+    expect(result.adopted).toEqual(['T001', 'T002']);
+    expect(await listOrphanSessions(env.tempDir)).toEqual([]);
+  });
+
+  it('T15569: avoids body reads for completed, retaken and already adopted claims', async () => {
+    const db = await getDb(env.tempDir);
+    await db
+      .update(tasks)
+      .set({
+        status: 'done',
+        pipelineStage: 'contribution',
+        completedAt: new Date(now).toISOString(),
+      })
+      .where(eq(tasks.id, 'T002'));
+    const owner = 'ses_20261216100500_owner1';
+    await env.accessor.upsertSingleSession(session(owner, now));
+    await env.accessor.claimTask('T003', { sessionId: owner, agentId: null, mode: 'acquire' });
+    const coverage = 'x'.repeat(8192);
+    await db.insert(sessions).values(
+      Array.from({ length: 211 }, (_, i) => ({
+        id: `old-${i}`,
+        name: 'history',
+        status: 'ended' as const,
+        endedAt: new Date(now - i * 1000).toISOString(),
+        notesJson: i < 210 && i % 3 === 0 ? '["[orphan-adopted-by:other]"]' : '[]',
+        handoffJson: JSON.stringify({
+          coverage,
+          orphan: { claims: i === 210 ? ['T001', 'T002', 'T003'] : [`T00${1 + (i % 3)}`] },
+        }),
+      })),
+    );
+    const prepare = vi.spyOn(getNativeTasksDb(env.tempDir)!, 'prepare');
+    try {
+      expect(await listOrphanSessions(env.tempDir)).toMatchObject([
+        { sessionId: 'old-210', claims: ['T001'] },
+      ]);
+      expectOneHandoffRead(prepare.mock.calls.map(([statement]) => String(statement)));
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  it('T15569: skips empty and already adopted rows while preserving newest-first order', async () => {
+    const db = await getDb(env.tempDir);
+    await db.insert(sessions).values(
+      Array.from({ length: 207 }, (_, i) => ({
+        id: `row-${i}`,
+        name: 'row',
+        status: 'ended' as const,
+        endedAt: i <= 100 ? new Date(now - i * 1000).toISOString() : null,
+        notesJson: i === 0 ? '["[orphan-adopted-by:other]"]' : '[]',
+        handoffJson: JSON.stringify({
+          note: 'history',
+          [i === 1 ? 'ORPHAN' : 'orphan']: {
+            claims: [0, 99, 100, 101, 106, 107, 206].includes(i) ? ['T001'] : [],
+          },
+        }),
+      })),
+    );
+    expect((await listOrphanSessions(env.tempDir)).map((o) => o.sessionId)).toEqual([
+      'row-99',
+      'row-100',
+      'row-206',
+      'row-107',
+      'row-106',
+      'row-101',
+    ]);
+  });
+
+  it('T15568: ambiguous tails fall back to the full record, with or without the index', async () => {
+    const db = await getDb(env.tempDir);
+    const continuation = { nextActions: ['verify current PR head'] };
+    const marker = {
+      claims: ['T001'],
+      reason: 'harness-gone',
+      closedAt: new Date(now).toISOString(),
+    };
+    const bodies = [
+      JSON.stringify({
+        continuation,
+        orphan: marker,
+        nested: { note: 'n', orphan: { claims: [] } },
+      }),
+      JSON.stringify({
+        continuation,
+        orphan: { ...marker, signature: { worktree: 'x'.repeat(2048) } },
+      }),
+      JSON.stringify({ orphan: marker, continuation }),
+      '{"invalid":, "orphan":{"claims":["T001"]}}',
+    ];
+    await db.insert(sessions).values(
+      bodies.map((handoffJson, i) => ({
+        id: `case-${i}`,
+        name: 'case',
+        status: 'ended' as const,
+        endedAt: new Date(now - i * 1000).toISOString(),
+        handoffJson,
+      })),
+    );
+    const found = await listOrphanSessions(env.tempDir);
+    expect(found.map((o) => [o.sessionId, o.claims, o.continuation])).toEqual(
+      [0, 1, 2].map((i) => [`case-${i}`, ['T001'], continuation]),
+    );
+    await db.run(sql`DROP INDEX IF EXISTS idx_tasks_sessions_orphan_window`);
+    expect(await listOrphanSessions(env.tempDir)).toEqual(found);
+    const migration = readFileSync(
+      new URL(
+        '../../../migrations/drizzle-cleo-project/20261223030000_t15568-orphan-handoff-window/migration.sql',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    const native = getNativeTasksDb(env.tempDir)!;
+    // Setting the legacy pragma even to OFF makes LIKE unsafe in a schema expression.
+    native.exec('PRAGMA case_sensitive_like = OFF');
+    native.exec(migration);
+    native.exec(migration);
+    expect(await listOrphanSessions(env.tempDir)).toEqual(found);
+    const stored = await db
+      .select({ body: sessions.handoffJson })
+      .from(sessions)
+      .orderBy(sessions.id)
+      .all();
+    expect(stored.map((row) => row.body)).toEqual(bodies);
   });
 
   it('AC6: resume releases claims of offline agents whose harness is gone, never a live one', async () => {
@@ -744,7 +958,7 @@ describe('crash-safe sessions (T14996)', () => {
     // - generatedAt and the end/close stamps: wall clock of two separate runs;
     // - recovery: only the crash path has something to recover (the close it did);
     // - orphans: only a crash leaves claims to adopt (a clean end gave them up);
-    // - continuity[].continuation and projectHandoff: a clean end with no note
+    // - continuity[].continuation, its PR label and projectHandoff: a clean end with no note
     //   records none; a crash derives one (AC2), so the crash board holds MORE.
     // - anchor source identity: each fixture's actual identity is checked above.
     const comparable = (board: ResumeBoard): unknown =>
@@ -755,7 +969,16 @@ describe('crash-safe sessions (T14996)', () => {
           recovery: undefined,
           orphans: undefined,
           projectHandoff: undefined,
-          continuity: board.continuity.map((c) => ({ ...c, continuation: undefined })),
+          continuity: board.continuity.map((c) =>
+            c.id === HOLDER
+              ? {
+                  ...c,
+                  continuation: undefined,
+                  generatedContinuation: undefined,
+                  actionPrStatus: undefined,
+                }
+              : c,
+          ),
           summary: {
             ...board.summary,
             projectAnchors: {
@@ -777,9 +1000,13 @@ describe('crash-safe sessions (T14996)', () => {
     expect(crashed.orphans.map((o) => [o.sessionId, o.claims])).toEqual([
       [HOLDER, ['T001', 'T002']],
     ]);
+    expect(clean.continuity.find((c) => c.id === HOLDER)?.generatedContinuation).toBeUndefined();
+    expect(crashed.continuity.find((c) => c.id === HOLDER)?.generatedContinuation).toBe(true);
     const derived = crashed.continuity.find((c) => c.id === HOLDER)?.continuation;
     expect(clean.continuity.find((c) => c.id === HOLDER)?.continuation ?? null).toBeNull();
     expect(derived?.nextActions[0]).toContain('continue T001');
+    expect(clean.continuity.find((c) => c.id === HOLDER)?.actionPrStatus).toBeUndefined();
+    expect(crashed.continuity.find((c) => c.id === HOLDER)?.actionPrStatus).toBe('unknown');
     // Nothing the clean board carries is missing after the crash.
     for (const ws of clean.projectHandoff.workstreams) {
       expect(crashed.projectHandoff.workstreams.map((w) => w.key)).toContain(ws.key);
@@ -1063,5 +1290,82 @@ describe('crash-safe sessions (T14996)', () => {
     expect(
       await env.accessor.unclaimTask('T001', { sessionId: null, force: true, expect: read }),
     ).toBe(true);
+  });
+
+  it('T15265: reconcileOnResume checks deadline expiry before claim adoption and unowned release mutations', async () => {
+    const caller = 'ses_20261216110000_caller';
+    await env.accessor.upsertSingleSession(session(caller, now));
+
+    // Part A: deadline expires after continuableOrphan, immediately before adoptOrphanClaims.
+    await crash(env, now - 10 * MINUTE);
+    await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys: [] });
+    const deadline = now + 500;
+    let nowCalls = 0;
+    let expiredNotified = false;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => {
+      nowCalls += 1;
+      // Call 1: entry check, Call 2: post-closeOrphans check, Call 3+: expired before adoptOrphanClaims.
+      return nowCalls <= 2 ? now : deadline + 100;
+    });
+    try {
+      const recovery = await reconcileOnResume(env.tempDir, {
+        now,
+        deadline,
+        keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'new', 12345, '/w/T1'),
+        callerSessionId: caller,
+        onDeadlineExceeded: () => {
+          expiredNotified = true;
+        },
+      });
+      expect(expiredNotified).toBe(true);
+      expect(recovery.continued).toBeNull();
+      expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+      expect((await listOrphanSessions(env.tempDir)).map((o) => o.sessionId)).toContain(CRASHED);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Part B: deadline expires after listUnownedClaims, before releaseUnownedClaims.
+    const endedHolder = 'ses_20261216060000_ended';
+    await env.accessor.upsertSingleSession({
+      ...session(endedHolder, now - 3 * 60 * MINUTE),
+      status: 'ended',
+      endedAt: new Date(now - 2 * 60 * MINUTE).toISOString(),
+    });
+    const db = await getDb(env.tempDir);
+    db.run(
+      sql.raw(
+        `UPDATE tasks_tasks SET status = 'active', claimed_by_session = '${endedHolder}', claimed_by_agent = 'agent-ended', claimed_at = '${new Date(now - 3 * 60 * MINUTE).toISOString()}', lease_expires_at = '${new Date(now - 2 * 60 * MINUTE).toISOString()}' WHERE id = 'T002'`,
+      ),
+    );
+    const unownedMod = await import('../../task-work/unowned-claims.js');
+    const realList = unownedMod.listUnownedClaims;
+    let fakeNow = now;
+    expiredNotified = false;
+    const nowSpyB = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const listSpy = vi
+      .spyOn(unownedMod, 'listUnownedClaims')
+      .mockImplementation(async (...args) => {
+        const result = await realList(...args);
+        fakeNow = deadline + 100;
+        return result;
+      });
+    try {
+      const recovery = await reconcileOnResume(env.tempDir, {
+        now,
+        deadline,
+        keys: [],
+        callerSessionId: caller,
+        onDeadlineExceeded: () => {
+          expiredNotified = true;
+        },
+      });
+      expect(expiredNotified).toBe(true);
+      expect(recovery.released).toEqual([]);
+      expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(endedHolder);
+    } finally {
+      listSpy.mockRestore();
+      nowSpyB.mockRestore();
+    }
   });
 });

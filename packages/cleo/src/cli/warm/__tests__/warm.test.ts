@@ -8,13 +8,25 @@
  * @task T15090
  */
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { CALLER_START_KEY } from '@cleocode/core/sessions/terminal-identity.js';
+import { getWarmSocketKey, getWarmSocketPath, WARM_SOCKET_MAX_BYTES } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  _resetWarmSocketWarnings,
   WARM_COMMANDS as CLIENT_COMMANDS,
   WARM_PROTOCOL_VERSION as CLIENT_PROTOCOL,
   tryWarmCli,
@@ -22,7 +34,7 @@ import {
   warmPaths,
 } from '../../../../bin/warm-client.js';
 import { settleThenExit } from '../../lib/settle-then-exit.js';
-import { WARM_RUN_DIR, WARM_SOCKET_NAME, WARM_TOKEN_NAME } from '../lifecycle.js';
+import { WARM_RUN_DIR } from '../lifecycle.js';
 import {
   WARM_COMMANDS,
   WARM_DAEMON_FLAG,
@@ -101,7 +113,11 @@ describe('warm CLI daemon (T15090)', () => {
     await handle?.close();
     handle = null;
     Reflect.deleteProperty(globalThis, WARM_DAEMON_FLAG);
+    const sock = warmPaths(home).socket;
     rmSync(home, { recursive: true, force: true });
+    if (process.platform !== 'win32') {
+      rmSync(dirname(sock), { recursive: true, force: true });
+    }
   });
 
   /** Start a daemon whose "CLI" records what it saw and writes fixed bytes. */
@@ -180,10 +196,14 @@ describe('warm CLI daemon (T15090)', () => {
       refuse: WARM_FRAME_REFUSE,
     });
     expect([...CLIENT_COMMANDS]).toEqual([...WARM_COMMANDS]);
+    const expectedSocket = getWarmSocketPath(home);
+    const expectedKey = getWarmSocketKey(expectedSocket);
     expect(warmPaths(home)).toEqual({
-      socket: join(home, WARM_RUN_DIR, WARM_SOCKET_NAME),
-      token: join(home, WARM_RUN_DIR, WARM_TOKEN_NAME),
+      socket: expectedSocket,
+      token: join(home, WARM_RUN_DIR, `warm-${expectedKey}.token`),
+      lock: join(home, WARM_RUN_DIR, `warm-${expectedKey}.lock`),
     });
+    expect(Buffer.byteLength(warmPaths(home).socket, 'utf8')).toBeLessThan(WARM_SOCKET_MAX_BYTES);
   });
 
   it("relays the command's bytes and exit code and gives it the caller's identity", async () => {
@@ -274,6 +294,40 @@ describe('warm CLI daemon (T15090)', () => {
     expect(seen).toHaveLength(0);
   });
 
+  it('passes only exact lead reads to the daemon and keeps the caller context', async () => {
+    const lead = ['session', 'board', '--lead'];
+    const cursor = ['--cursor', `lead.${'aB9-_'.repeat(8)}abc`];
+    for (const offline of [[], ['--no-mbx']]) {
+      for (const recheck of [[], cursor]) {
+        const argv = [...lead, ...offline, ...recheck];
+        expect(await client(argv).code).toBe(0);
+        expect(seen.at(-1)).toMatchObject({ argv, cwd: project, marker: 'caller' });
+      }
+    }
+    expect(seen).toHaveLength(4);
+  });
+
+  it('keeps other session operations, ambiguous flags and invalid cursors direct', async () => {
+    const lead = ['session', 'board', '--lead'];
+    for (const argv of [
+      ['session', 'start'],
+      ['session', 'end'],
+      ['session', 'resume', '--lead'],
+      ['session', 'board'],
+      ...['--workers', '--jobs', '--prs', '--help', '--cursor', '--lead'].map((arg) => [
+        ...lead,
+        arg,
+      ]),
+      [...lead, '--no-mbx', '--no-mbx'],
+      [...lead, '--cursor', 'lead.short'],
+      [...lead, '--cursor', `lead.${'!'.repeat(43)}`],
+      [...lead, '--cursor', `lead.${'x'.repeat(43)}`, '--no-mbx'],
+    ]) {
+      expect(await client(argv).code, argv.join(' ')).toBeNull();
+    }
+    expect(seen).toHaveLength(0);
+  });
+
   it('falls back without contacting the daemon for verbs it does not serve', async () => {
     expect(await client(['update', 'T1']).code).toBeNull();
     expect(await client(['show', 'T1', '--help']).code).toBeNull();
@@ -301,6 +355,9 @@ describe('warm CLI daemon (T15090)', () => {
     handle = null;
     const paths = warmPaths(home);
     mkdirSync(join(home, WARM_RUN_DIR), { recursive: true });
+    if (process.platform !== 'win32') {
+      mkdirSync(dirname(paths.socket), { recursive: true, mode: 0o700 });
+    }
     writeFileSync(paths.token, 'token');
     // Reads (so it sees the client hang up) but never answers.
     const silent = createServer((socket) => socket.resume());
@@ -311,4 +368,313 @@ describe('warm CLI daemon (T15090)', () => {
       await new Promise<void>((r) => silent.close(() => r()));
     }
   });
+
+  it('engages the warm path even when CLEO_HOME exceeds 103 bytes (T15741)', async () => {
+    const longHome = join(
+      home,
+      'Library',
+      'Application Support',
+      'cleo-very-long-nested-sandbox-directory-exceeding-sun-path-limit',
+      'home',
+    );
+    expect(Buffer.byteLength(join(longHome, 'run', 'warm.sock'), 'utf8')).toBeGreaterThan(103);
+    const longPaths = warmPaths(longHome);
+    expect(Buffer.byteLength(longPaths.socket, 'utf8')).toBeLessThan(WARM_SOCKET_MAX_BYTES);
+    const longHandle = await startWarmServer({
+      socketPath: longPaths.socket,
+      tokenPath: longPaths.token,
+      version: VERSION,
+      entryPath: join(longHome, 'index.js'),
+      run: async () => {
+        process.stdout.write('{"warm":true}\n');
+      },
+    });
+    try {
+      const stdout = sink();
+      const stderr = sink();
+      const code = await tryWarmCli(['show', 'T1'], {
+        cleoHome: longHome,
+        version: VERSION,
+        cwd: project,
+        env: { PATH: process.env['PATH'] ?? '', CLEO_WARM_AUTOSTART: '0' },
+        stdout,
+        stderr,
+        firstFrameMs: 2000,
+      });
+      expect(code).toBe(0);
+      expect(stdout.text()).toBe('{"warm":true}\n');
+      expect(stderr.text()).toBe('');
+    } finally {
+      await longHandle.close();
+      rmSync(dirname(longPaths.socket), { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'reports why once on stderr when the warm socket cannot be used (T15741)',
+    async () => {
+      _resetWarmSocketWarnings();
+      const overlongSocket = join('/tmp', 'x'.repeat(110), 'warm.sock');
+      const stderr1 = sink();
+      const code1 = await tryWarmCli(['show', 'T1'], {
+        cleoHome: home,
+        socketPath: overlongSocket,
+        version: VERSION,
+        cwd: project,
+        env: { PATH: process.env['PATH'] ?? '', CLEO_WARM_AUTOSTART: '0' },
+        stdout: sink(),
+        stderr: stderr1,
+      });
+      expect(code1).toBeNull();
+      expect(stderr1.text()).toContain('[cleo] warm socket unavailable');
+      expect(stderr1.text()).toContain('103-byte');
+
+      // Second call for the same unusable socket does not repeat the warning.
+      const stderr2 = sink();
+      const code2 = await tryWarmCli(['show', 'T1'], {
+        cleoHome: home,
+        socketPath: overlongSocket,
+        version: VERSION,
+        cwd: project,
+        env: { PATH: process.env['PATH'] ?? '', CLEO_WARM_AUTOSTART: '0' },
+        stdout: sink(),
+        stderr: stderr2,
+      });
+      expect(code2).toBeNull();
+      expect(stderr2.text()).toBe('');
+      _resetWarmSocketWarnings();
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'isolates token/lock/state across distinct XDG_RUNTIME_DIR values and legacy warm.token (T15741)',
+    async () => {
+      const isoHome = realpathSync(mkdtempSync(join(tmpdir(), 'cw-iso-')));
+      const shortXdg = mkdtempSync('/tmp/cx-');
+      chmodSync(shortXdg, 0o700);
+      const envA = {
+        PATH: process.env['PATH'] ?? '',
+        XDG_RUNTIME_DIR: shortXdg,
+        CLEO_WARM: '1',
+        CLEO_WARM_AUTOSTART: '0',
+      };
+      const envB = {
+        PATH: process.env['PATH'] ?? '',
+        XDG_RUNTIME_DIR: '',
+        CLEO_WARM: '1',
+        CLEO_WARM_AUTOSTART: '0',
+      };
+      const pathsA = warmPaths(isoHome, envA);
+      const pathsB = warmPaths(isoHome, envB);
+      expect(pathsA.socket).not.toBe(pathsB.socket);
+      expect(pathsA.token).not.toBe(pathsB.token);
+      expect(pathsA.lock).not.toBe(pathsB.lock);
+
+      const handleA = await startWarmServer({
+        socketPath: pathsA.socket,
+        tokenPath: pathsA.token,
+        version: VERSION,
+        entryPath: join(isoHome, 'index.js'),
+        run: async () => {
+          process.stdout.write('from-a\n');
+        },
+      });
+      const handleB = await startWarmServer({
+        socketPath: pathsB.socket,
+        tokenPath: pathsB.token,
+        version: VERSION,
+        entryPath: join(isoHome, 'index.js'),
+        run: async () => {
+          process.stdout.write('from-b\n');
+        },
+      });
+      try {
+        // Legacy daemon deleting run/warm.token or daemon B closing must not affect daemon A.
+        writeFileSync(join(isoHome, 'run', 'warm.token'), 'legacy', { mode: 0o600 });
+        rmSync(join(isoHome, 'run', 'warm.token'), { force: true });
+        await handleB.close();
+        expect(existsSync(pathsA.token)).toBe(true);
+
+        const stdout = sink();
+        const stderr = sink();
+        const code = await tryWarmCli(['show', 'T1'], {
+          cleoHome: isoHome,
+          version: VERSION,
+          cwd: project,
+          env: envA,
+          stdout,
+          stderr,
+        });
+        expect(code).toBe(0);
+        expect(stdout.text()).toBe('from-a\n');
+        expect(stderr.text()).toBe('');
+      } finally {
+        await handleA.close();
+        await handleB.close();
+        rmSync(isoHome, { recursive: true, force: true });
+        rmSync(shortXdg, { recursive: true, force: true });
+        rmSync(dirname(pathsB.socket), { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses symlink and loose-permission runtime dirs on the server without chmodding targets (T15741)',
+    async () => {
+      const target = mkdtempSync('/tmp/ct-');
+      chmodSync(target, 0o755);
+      const linkParent = mkdtempSync('/tmp/cl-');
+      const symlinkDir = join(linkParent, 'link');
+      symlinkSync(target, symlinkDir);
+      const looseDir = mkdtempSync('/tmp/cm-');
+      chmodSync(looseDir, 0o777);
+      const missingBase = join(linkParent, 'no-such-xdg', 'cleo-w-000000000000');
+      try {
+        await expect(
+          startWarmServer({
+            socketPath: join(symlinkDir, 'warm.sock'),
+            tokenPath: join(home, 'run', 'sym.token'),
+            version: VERSION,
+            entryPath: join(home, 'index.js'),
+            run: async () => {},
+          }),
+        ).rejects.toThrow(/not a regular directory/);
+        // Target directory permissions must remain untouched (never chmodded through symlink).
+        expect(statSync(target).mode & 0o777).toBe(0o755);
+
+        await expect(
+          startWarmServer({
+            socketPath: join(looseDir, 'warm.sock'),
+            tokenPath: join(home, 'run', 'loose.token'),
+            version: VERSION,
+            entryPath: join(home, 'index.js'),
+            run: async () => {},
+          }),
+        ).rejects.toThrow(/unsafe permissions/);
+
+        // Missing XDG base must fail with ENOENT (non-recursive mkdir).
+        await expect(
+          startWarmServer({
+            socketPath: join(missingBase, 'warm.sock'),
+            tokenPath: join(home, 'run', 'missing.token'),
+            version: VERSION,
+            entryPath: join(home, 'index.js'),
+            run: async () => {},
+          }),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        rmSync(target, { recursive: true, force: true });
+        rmSync(linkParent, { recursive: true, force: true });
+        rmSync(looseDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'refuses loose-mode dir without sending token, and reports EACCES and missing XDG_RUNTIME_DIR (T15741)',
+    async () => {
+      _resetWarmSocketWarnings();
+      // 1. Live socket in our own 0777 dir must be refused without connecting or sending token.
+      const looseDir = mkdtempSync('/tmp/cu-');
+      chmodSync(looseDir, 0o777);
+      const looseSocket = join(looseDir, 'warm.sock');
+      let receivedBytes = '';
+      let connections = 0;
+      const decoy = createServer((sock) => {
+        connections++;
+        sock.on('data', (chunk) => {
+          receivedBytes += chunk.toString('utf8');
+        });
+      });
+      await new Promise<void>((r) => decoy.listen(looseSocket, r));
+      // 2. Unreadable parent dir (lstat EACCES) must be reported, never swallowed.
+      const deniedParent = mkdtempSync('/tmp/cd-');
+      const deniedSocket = join(deniedParent, 'sub', 'warm.sock');
+      chmodSync(deniedParent, 0o000);
+      try {
+        mkdirSync(join(home, 'run'), { recursive: true, mode: 0o700 });
+        const looseStderr = sink();
+        const looseCode = await tryWarmCli(['show', 'T1'], {
+          cleoHome: home,
+          socketPath: looseSocket,
+          version: VERSION,
+          cwd: project,
+          env: { PATH: process.env['PATH'] ?? '', CLEO_WARM: '1', CLEO_WARM_AUTOSTART: '0' },
+          stdout: sink(),
+          stderr: looseStderr,
+        });
+        expect(looseCode).toBeNull();
+        expect(looseStderr.text()).toContain('[cleo] warm socket unavailable');
+        expect(looseStderr.text()).toContain('0700');
+        expect(connections).toBe(0);
+        expect(receivedBytes).toBe('');
+
+        const eaccesStderr = sink();
+        const eaccesCode = await tryWarmCli(['show', 'T1'], {
+          cleoHome: home,
+          socketPath: deniedSocket,
+          version: VERSION,
+          cwd: project,
+          env: { PATH: process.env['PATH'] ?? '', CLEO_WARM: '1', CLEO_WARM_AUTOSTART: '0' },
+          stdout: sink(),
+          stderr: eaccesStderr,
+        });
+        expect(eaccesCode).toBeNull();
+        expect(eaccesStderr.text()).toContain('[cleo] warm socket unavailable');
+        expect(eaccesStderr.text()).toContain('EACCES');
+
+        const missingXdgStderr = sink();
+        const missingXdgCode = await tryWarmCli(['show', 'T1'], {
+          cleoHome: home,
+          version: VERSION,
+          cwd: project,
+          env: {
+            PATH: process.env['PATH'] ?? '',
+            XDG_RUNTIME_DIR: '/nope/1000',
+            CLEO_WARM: '1',
+            CLEO_WARM_AUTOSTART: '0',
+          },
+          stdout: sink(),
+          stderr: missingXdgStderr,
+        });
+        expect(missingXdgCode).toBeNull();
+        expect(missingXdgStderr.text()).toContain('[cleo] warm socket unavailable');
+        expect(missingXdgStderr.text()).toContain('/nope/1000');
+
+        // 4. Missing socket runtime dir under valid /tmp base with token present:
+        // treated as not-running without connecting or warning (never opens connect race).
+        const missingDirHome = realpathSync(mkdtempSync(join(tmpdir(), 'cw-miss-')));
+        try {
+          const missPaths = warmPaths(missingDirHome, { XDG_RUNTIME_DIR: '' });
+          mkdirSync(join(missingDirHome, 'run'), { recursive: true, mode: 0o700 });
+          writeFileSync(missPaths.token, 'stale-token', { mode: 0o600 });
+          rmSync(dirname(missPaths.socket), { recursive: true, force: true });
+          const missStderr = sink();
+          const missCode = await tryWarmCli(['show', 'T1'], {
+            cleoHome: missingDirHome,
+            version: VERSION,
+            cwd: project,
+            env: {
+              PATH: process.env['PATH'] ?? '',
+              XDG_RUNTIME_DIR: '',
+              CLEO_WARM: '1',
+              CLEO_WARM_AUTOSTART: '0',
+            },
+            stdout: sink(),
+            stderr: missStderr,
+          });
+          expect(missCode).toBeNull();
+          expect(missStderr.text()).toBe('');
+        } finally {
+          rmSync(missingDirHome, { recursive: true, force: true });
+        }
+      } finally {
+        chmodSync(deniedParent, 0o700);
+        await new Promise<void>((r) => decoy.close(() => r()));
+        rmSync(looseDir, { recursive: true, force: true });
+        rmSync(deniedParent, { recursive: true, force: true });
+        _resetWarmSocketWarnings();
+      }
+    },
+  );
 });

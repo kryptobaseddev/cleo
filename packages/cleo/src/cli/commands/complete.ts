@@ -230,6 +230,10 @@ export const completeCommand = defineCommand({
     // T12660 — completing the focused task clears the pointer.
     if (typeof data?.focusCleared === 'boolean') output['focusCleared'] = data.focusCleared;
     if (data?.nextSuggested !== undefined) output['nextSuggested'] = data.nextSuggested;
+    // T15353 — local-ancestry mode recorded when completed in a no-remote repo.
+    if (data?.localAncestry && typeof data.localAncestry === 'object') {
+      output['localAncestry'] = data.localAncestry;
+    }
     // T14053 — the one worktree integration result (merge/skip/refuse).
     if (data?.integration && typeof data.integration === 'object') {
       output['integration'] = data.integration;

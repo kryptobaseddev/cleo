@@ -11,7 +11,7 @@
 | No manifest entry | `{{RESEARCH_SHOW_CMD}}` fails | Manual entry or re-spawn |
 | Task not completed | Status != done | Orchestrator completes manually |
 | Partial status | `status: partial` | Spawn continuation agent |
-| Blocked status | `status: blocked` | Flag for human review |
+| Blocked status | `status: blocked` | Decide: resolve the blocker, re-plan or split, and record why. Park with `cleo ask` only if the cause is on the closed list (SKILL.md, Asking the Owner) |
 
 ---
 

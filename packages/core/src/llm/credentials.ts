@@ -34,11 +34,7 @@ import type { SealedCredential } from '@cleocode/contracts';
 import { getCleoHome } from '@cleocode/paths';
 import { getCredentialPool } from './credential-pool.js';
 import { pickCredentialForProviderSync } from './credentials-store.js';
-import {
-  configDirGlobalConfigPath,
-  ensureGlobalConfigMigrated,
-  legacyGlobalConfigPath,
-} from './global-config-migration.js';
+import { configDirGlobalConfigPath, legacyGlobalConfigPaths } from './global-config-migration.js';
 import { ensureLegacyFlatAnthropicKeyImported } from './legacy-flat-key-import.js';
 import type { ModelTransport } from './types-config.js';
 
@@ -201,20 +197,17 @@ function projectConfigPath(projectRoot: string): string {
 
 /**
  * Tier 4a reader — finds the global provider key, preferring the config-dir
- * location and falling back to the legacy data-dir location during the
- * transition window (T9405).
- *
- * Migration runs at most once per process via {@link ensureGlobalConfigMigrated}
- * so the data-dir fallback is only reachable when the migration itself failed
- * (e.g. permission errors) or when a brand-new file lands in the data dir
- * after the marker was already stamped. Both situations resolve to the legacy
- * copy so users never get a "key disappeared" surprise.
+ * location and falling back read-only to legacy locations (`<cleoHome>/config.json`
+ * and `~/.cleo/config.json`) without mutating disk (T9405, T15338).
  */
 function readGlobalProviderKey(provider: ModelTransport): string | null {
-  ensureGlobalConfigMigrated();
   const configDirKey = readProviderKeyFromConfig(globalConfigPath(), provider);
   if (configDirKey) return configDirKey;
-  return readProviderKeyFromConfig(legacyGlobalConfigPath(), provider);
+  for (const legacyPath of legacyGlobalConfigPaths()) {
+    const legacyKey = readProviderKeyFromConfig(legacyPath, provider);
+    if (legacyKey) return legacyKey;
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 {
   "name": "@cleocode/contracts",
-  "version": "2026.12.13",
+  "version": "2026.12.19",
   "description": "Domain types, interfaces, and contracts for the CLEO ecosystem",
   "type": "module",
   "main": "./dist/index.js",
@@ -10,9 +10,25 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./host-plugin": {
+      "types": "./dist/host-plugin/index.d.ts",
+      "import": "./dist/host-plugin/index.js"
+    },
+    "./host-plugin.js": {
+      "types": "./dist/host-plugin/index.d.ts",
+      "import": "./dist/host-plugin/index.js"
+    },
     "./gateway": {
       "types": "./dist/gateway/index.d.ts",
       "import": "./dist/gateway/index.js"
+    },
+    "./gateway/defaults": {
+      "types": "./dist/gateway/defaults.d.ts",
+      "import": "./dist/gateway/defaults.js"
+    },
+    "./gateway/defaults.js": {
+      "types": "./dist/gateway/defaults.d.ts",
+      "import": "./dist/gateway/defaults.js"
     },
     "./gateway/rpc": {
       "types": "./dist/gateway/rpc/index.d.ts",
@@ -169,6 +185,14 @@
     "./memory.js": {
       "types": "./dist/memory/index.d.ts",
       "import": "./dist/memory/index.js"
+    },
+    "./task-v1": {
+      "types": "./dist/task-v1.d.ts",
+      "import": "./dist/task-v1.js"
+    },
+    "./task-v1.js": {
+      "types": "./dist/task-v1.d.ts",
+      "import": "./dist/task-v1.js"
     },
     "./tasks": {
       "types": "./dist/tasks/index.d.ts",

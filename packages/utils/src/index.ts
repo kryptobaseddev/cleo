@@ -17,6 +17,7 @@ export {
   type JsonLike,
   type RedactionResult,
   redact,
+  redactCommand,
   redactJsonText,
   redactSecretFields,
   redactWithFlag,

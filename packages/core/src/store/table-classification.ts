@@ -1159,7 +1159,11 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'draft',
     source: 'table-classification-draft.md',
   },
-  tasks_audit_log: { class: 'portable-project', status: 'resolved', source: 'cleo-dev §F.8' },
+  tasks_audit_log: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'cleo-dev §F.8',
+  },
   tasks_background_jobs: {
     class: 'local-only',
     status: 'draft',
@@ -1390,6 +1394,36 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'draft',
     source: 'table-classification-draft.md',
   },
+  tasks_task_operation_results: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T14981 durable task/v1 idempotency and single-use grant consumption',
+    note: 'one verified sender/project/task/sequence result and one consumed grant jti per operation; replay prevents duplicate ledger mutations across restarts and devices',
+  },
+  tasks_task_claim_reservations: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T14981 bounded task/v1 handoff reservation',
+    note: 'one live target reservation per task; only the named persona may acquire before the bounded expiry',
+  },
+  tasks_lead_records: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T15642 standing directives (design lead-continuity-crash-proof-design §3.2)',
+    note: 'append-only lead intent; rows merge as a union, so a directive written on one device is never lost to another',
+  },
+  tasks_rpc_grant_usage: {
+    class: 'portable-project',
+    status: 'resolved',
+    source: 'T14981 durable cleo-rpc single-use authorization',
+    note: 'one consumed grant or confirm ticket per jti, with its operation response for replay after restart',
+  },
+  tasks_task_v1_outbox: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T14981 durable outbound task/v1 projection',
+    note: 'host-local sender sequences, sealed facts and delivery receipts; AgentMBX owns cross-host mailbox replication',
+  },
   tasks_task_relations: {
     class: 'portable-project',
     status: 'draft',
@@ -1414,7 +1448,13 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
           '§F.14 / PR #1570: evidence resolvedPath is an absolute path on the verifying device (ADR-094)',
       },
       ...(
-        ['claimed_by_session', 'claimed_by_agent', 'claimed_at', 'lease_expires_at'] as const
+        [
+          'claimed_by_session',
+          'claimed_by_agent',
+          'claimed_at',
+          'lease_expires_at',
+          'claim_epoch',
+        ] as const
       ).map((column) => ({
         column,
         class: 'local-only' as const,

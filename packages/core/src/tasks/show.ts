@@ -12,11 +12,12 @@ import type {
   TaskRunbook,
   TaskShowAttachmentEntry,
   TaskShowRelationsEntry,
+  TasksShowParams,
   TasksShowResult,
   TaskView,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { type EngineResult, engineSuccess } from '../engine-result.js';
+import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getLifecycleStatus } from '../lifecycle/status.js';
@@ -324,6 +325,8 @@ function caughtToEngineError<T>(
   return cleoErrorToEngineResult<T>(err, fallbackCode, fallbackMsg);
 }
 
+const MAX_RECENT_NOTES = 20;
+
 /**
  * Operation-shaped `tasks.show` wrapper used by dispatch.
  *
@@ -335,7 +338,60 @@ function caughtToEngineError<T>(
  */
 export async function taskShowOperation(
   projectRoot: string,
-  params: { taskId: string; history?: boolean; relations?: boolean },
+  params: TasksShowParams,
+): Promise<EngineResult<TasksShowResult | { task: TaskRecord; history?: LifecycleStageEntry[] }>> {
+  const { recentNotes, beforeNote } = params;
+  if (recentNotes === undefined && beforeNote === undefined) {
+    return readTaskForShow(projectRoot, params);
+  }
+  if (
+    recentNotes === undefined ||
+    !Number.isSafeInteger(recentNotes) ||
+    recentNotes < 1 ||
+    recentNotes > MAX_RECENT_NOTES ||
+    (beforeNote !== undefined && (!Number.isSafeInteger(beforeNote) || beforeNote < 1))
+  ) {
+    // @sync-invariant none:input-shape page size and position are query arguments
+    return engineError('E_VALIDATION', 'Invalid task note page', {
+      exitCode: ExitCode.VALIDATION_ERROR,
+      fix: 'Use recentNotes from 1 to 20 and optionally pass nextBeforeNote as beforeNote.',
+    });
+  }
+
+  const result = await readTaskForShow(projectRoot, params);
+  if (!result.success) return result;
+  const { task } = result.data;
+  const notes = task.notes ?? [];
+  const end = beforeNote ?? notes.length;
+  if (end > notes.length) {
+    // @sync-invariant none:local-only read cursor beyond this snapshot, no state change
+    return engineError('E_VALIDATION', 'beforeNote exceeds the current note count', {
+      exitCode: ExitCode.VALIDATION_ERROR,
+      fix: 'Restart with recentNotes and omit beforeNote.',
+    });
+  }
+
+  // Count from the start so a concurrent append cannot shift an older page.
+  // Keep task.notes intact for --full and --field, including conflicting evidence.
+  const start = Math.max(0, end - recentNotes);
+  const count = notes.length - end;
+  // Pin the next contiguous range too. An append between reads must not move
+  // its start past the first correction or cause the old page to repeat.
+  const size = Math.min(count, MAX_RECENT_NOTES);
+  task.notePage = {
+    items: notes.slice(start, end),
+    total: notes.length,
+    nextBeforeNote: start || null,
+    ...(count > 0 && {
+      newer: { count, params: { taskId: task.id, recentNotes: size, beforeNote: end + size } },
+    }),
+  };
+  return result;
+}
+
+async function readTaskForShow(
+  projectRoot: string,
+  params: TasksShowParams,
 ): Promise<EngineResult<TasksShowResult | { task: TaskRecord; history?: LifecycleStageEntry[] }>> {
   if (params.history) {
     return taskShowWithHistory(projectRoot, params.taskId, true);

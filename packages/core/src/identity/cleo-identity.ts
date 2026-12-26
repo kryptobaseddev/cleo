@@ -28,10 +28,15 @@
  * @see {@link module:llmtxt/identity}
  */
 
-import { chmod, constants, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { chmod, constants, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import type { SigningAgentRole, SigningMode } from '@cleocode/contracts/signing-identity.js';
 import { AgentIdentity, identityFromSeed, verifySignature } from 'llmtxt/identity';
 import { resolveCleoDir } from '../paths.js';
+
+/** Required POSIX directory mode for key directories (`0o700`). */
+const KEY_DIR_MODE = 0o700;
 
 /**
  * Re-export the {@link AgentIdentity} class so callers can import everything
@@ -70,6 +75,35 @@ export interface AuditSignature {
   sig: string;
   /** Hex-encoded 32-byte Ed25519 public key (64 chars). */
   pub: string;
+  /**
+   * Bound CLEO session ID that produced this signature via the signing broker
+   * (T15383). Absent on legacy project-key signatures.
+   */
+  sessionId?: string;
+  /** Agent identifier bound to `sessionId` (T15383). */
+  agentId?: string;
+  /** Authenticated role of the signing session (T15383). */
+  role?: SigningAgentRole;
+  /** Signing mode used to produce `sig` (T15383). */
+  mode?: SigningMode;
+  /** ISO-8601 UTC timestamp when the broker signed the payload (T15383). */
+  signedAt?: string;
+}
+
+/**
+ * Options for loading a persisted project key file via
+ * {@link readCleoIdentity} or {@link getCleoIdentity}.
+ *
+ * @task T15383
+ */
+export interface LoadCleoIdentityOptions {
+  /**
+   * When `true`, repair non-`0o600` key file permissions in place via
+   * `chmod(0o600)` and re-verify before reading. When omitted or `false`
+   * (default), loose permissions are refused with
+   * {@link KeyFilePermissionError}. Symlinks are always refused.
+   */
+  readonly repairPermissions?: boolean;
 }
 
 /** Environment variable that overrides the identity with a deterministic seed. */
@@ -126,18 +160,32 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 /**
- * Try to load a persisted identity. Returns `null` when the file is missing
- * or malformed; never throws. Callers should fall back to
- * {@link generateAndPersistIdentity} on `null`.
+ * Try to load a persisted identity using TOCTOU-free `O_NOFOLLOW` + `fstat`
+ * verification (`isFile()` + exact `0o600` on POSIX) on **every load** (T15383).
+ *
+ * Returns `null` ONLY when the file does not exist (`ENOENT`). Any other I/O,
+ * permission, symlink, or non-regular-file error propagates so
+ * {@link getCleoIdentity} NEVER silently overwrites an unreadable or
+ * tampered key file.
  *
  * @internal
  */
-async function loadPersistedIdentity(keyPath: string): Promise<AgentIdentity | null> {
+async function loadPersistedIdentity(
+  keyPath: string,
+  options: LoadCleoIdentityOptions = {},
+): Promise<AgentIdentity | null> {
+  // Dynamic import keeps `key-permissions.js` off CLI startup graphs that never
+  // read a persisted project key (gate 39).
+  const { readVerifiedKeyFile } = await import('./key-permissions.js');
   let raw: string;
   try {
-    raw = await readFile(keyPath, 'utf-8');
-  } catch {
-    return null;
+    const verified = await readVerifiedKeyFile(keyPath, { repair: options.repairPermissions });
+    raw = verified.content;
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
   }
 
   let parsed: unknown;
@@ -189,14 +237,21 @@ async function generateAndPersistIdentity(keyPath: string): Promise<AgentIdentit
     pk: identity.pubkeyHex,
   };
 
-  await mkdir(dirname(keyPath), { recursive: true });
-  await writeFile(keyPath, JSON.stringify(file), { mode: 0o600 });
-  // writeFile's `mode` is advisory on some platforms (umask may intervene);
-  // enforce 0600 explicitly so automated tests can assert the property.
+  await mkdir(dirname(keyPath), { recursive: true, mode: KEY_DIR_MODE });
+  const tmpPath = `${keyPath}.${randomBytes(8).toString('hex')}.tmp`;
   try {
-    await chmod(keyPath, constants.S_IRUSR | constants.S_IWUSR);
-  } catch {
-    // chmod may fail on Windows; the mode argument above is best-effort there.
+    await writeFile(tmpPath, JSON.stringify(file), { mode: 0o600 });
+    // writeFile's `mode` is advisory when umask intervenes; enforce 0600
+    // before moving the file into place so there is no loose-perms window.
+    try {
+      await chmod(tmpPath, constants.S_IRUSR | constants.S_IWUSR);
+    } catch {
+      // chmod may fail on Windows; the mode argument above is best-effort there.
+    }
+    await rename(tmpPath, keyPath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw err;
   }
 
   return identity;
@@ -205,8 +260,15 @@ async function generateAndPersistIdentity(keyPath: string): Promise<AgentIdentit
 /**
  * Read the configured signing identity without generating or changing key files.
  *
+ * Verifies exact `0o600` permissions on every load (T15383) and refuses
+ * loosely permissioned or symlinked key files unless
+ * `options.repairPermissions` is `true`.
+ *
  * @param cwd - Explicit project root used to locate the signing key.
+ * @param options - Optional permission-handling policy.
  * @returns Seed-derived or persisted identity, or null when no usable key exists.
+ * @throws {@link KeyFilePermissionError} When the key file exists with unsafe
+ *   permissions (and repair is not enabled) or is a symlink.
  * @remarks Uses the same seed override and persisted-key validation as provisioning.
  * @example
  * ```ts
@@ -214,12 +276,15 @@ async function generateAndPersistIdentity(keyPath: string): Promise<AgentIdentit
  * if (signer === null) throw new Error('Configure an authorized signer first');
  * ```
  */
-export async function readCleoIdentity(cwd?: string): Promise<AgentIdentity | null> {
+export async function readCleoIdentity(
+  cwd?: string,
+  options: LoadCleoIdentityOptions = {},
+): Promise<AgentIdentity | null> {
   const seedEnv = process.env[SEED_ENV];
   if (seedEnv !== undefined && seedEnv.length === 64) {
     return identityFromSeed(hexToBytes(seedEnv));
   }
-  return loadPersistedIdentity(getCleoIdentityPath(cwd));
+  return loadPersistedIdentity(getCleoIdentityPath(cwd), options);
 }
 
 /**
@@ -228,23 +293,36 @@ export async function readCleoIdentity(cwd?: string): Promise<AgentIdentity | nu
  * Resolution order:
  * 1. `CLEO_IDENTITY_SEED` env var (64-char hex) → derive deterministically,
  *    do NOT persist. Intended for tests and CI.
- * 2. Persisted file at `<cleoDir>/keys/cleo-identity.json` → load.
- * 3. No file present → generate a fresh keypair and persist it with mode 0600.
+ * 2. Persisted file at `<cleoDir>/keys/cleo-identity.json` → verify `0o600`
+ *    permissions (T15383) and load.
+ * 3. No file present → generate a fresh keypair and persist it atomically with
+ *    mode `0o600`.
+ *
+ * For per-agent signing isolation (leads, workers, verifiers), prefer the
+ * signing broker in `./signing-broker.js` rather than this legacy shared
+ * project key.
  *
  * @param cwd - Optional working directory for project-root resolution.
+ * @param options - Optional permission-handling policy.
  * @returns A ready-to-use {@link AgentIdentity}.
+ * @throws {@link KeyFilePermissionError} When an existing key file has unsafe
+ *   permissions (e.g. `0755`) and `repairPermissions` is not enabled.
  *
  * @example
  * ```ts
  * const id = await getCleoIdentity();
- * const { signature, pubkey } = await signAuditLine(id, lineJson);
+ * const { sig, pub } = await signAuditLine(id, lineJson);
  * ```
  *
  * @task T947
+ * @task T15383
  */
-export async function getCleoIdentity(cwd?: string): Promise<AgentIdentity> {
+export async function getCleoIdentity(
+  cwd?: string,
+  options: LoadCleoIdentityOptions = {},
+): Promise<AgentIdentity> {
   const keyPath = getCleoIdentityPath(cwd);
-  const existing = await readCleoIdentity(cwd);
+  const existing = await readCleoIdentity(cwd, options);
   if (existing !== null) {
     return existing;
   }

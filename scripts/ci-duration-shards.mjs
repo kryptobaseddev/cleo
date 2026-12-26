@@ -63,6 +63,46 @@ export function timingsFromVitestReport(raw, repoRoot) {
 }
 
 /**
+ * Per-file test outcomes from a vitest JSON report (T14484), keyed by
+ * repo-relative POSIX path: the file's own status and how many of its tests
+ * passed, failed or did not run. Written by vitest's JSON reporter, never
+ * parsed from log text, so a test's output cannot forge it. The merge sweep
+ * reads it from main's `test-timings-*` artifacts to prove that CI ran a
+ * typed test gate's file green.
+ *
+ * @param {string} raw - The report text.
+ * @param {string} repoRoot - Absolute repo root the report's paths are under.
+ * @returns {Record<string, { status: string, passed: number, failed: number, skipped: number }>}
+ */
+export function resultsFromVitestReport(raw, repoRoot) {
+  /** @type {Record<string, { status: string, passed: number, failed: number, skipped: number }>} */
+  const files = {};
+  let report;
+  try {
+    report = JSON.parse(raw);
+  } catch {
+    return files;
+  }
+  if (!report || !Array.isArray(report.testResults)) return files;
+  for (const r of report.testResults) {
+    if (!r || typeof r.name !== 'string' || !Array.isArray(r.assertionResults)) continue;
+    const rel = path.isAbsolute(r.name) ? path.relative(repoRoot, r.name) : r.name;
+    const file = rel.split(path.sep).join('/');
+    const count = (/** @type {string} */ s) =>
+      r.assertionResults.filter((/** @type {{status?: unknown}} */ a) => a?.status === s).length;
+    const passed = count('passed');
+    const failed = count('failed');
+    files[file] = {
+      status: typeof r.status === 'string' ? r.status : 'unknown',
+      passed,
+      failed,
+      skipped: r.assertionResults.length - passed - failed,
+    };
+  }
+  return files;
+}
+
+/**
  * Merge timing maps; a file seen twice keeps its longest time.
  *
  * @param {readonly Record<string, number>[]} maps

@@ -3,7 +3,7 @@ import type { Provider } from "../../src/types.js";
 
 const mocks = vi.hoisted(() => ({
   existsSync: vi.fn(),
-  execFileSync: vi.fn(),
+  findOnPath: vi.fn(),
   getAllProviders: vi.fn(),
 }));
 
@@ -11,8 +11,9 @@ vi.mock("node:fs", () => ({
   existsSync: mocks.existsSync,
 }));
 
-vi.mock("node:child_process", () => ({
-  execFileSync: mocks.execFileSync,
+vi.mock("@cleocode/paths", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@cleocode/paths")>()),
+  findOnPath: mocks.findOnPath,
 }));
 
 vi.mock("../../src/core/registry/providers.js", () => ({
@@ -80,13 +81,13 @@ function provider(overrides: Partial<Provider> = {}): Provider {
 describe("detection engine", () => {
   beforeEach(() => {
     mocks.existsSync.mockReset();
-    mocks.execFileSync.mockReset();
+    mocks.findOnPath.mockReset();
     mocks.getAllProviders.mockReset();
     resetDetectionCache();
   });
 
   it("detects provider via binary", () => {
-    mocks.execFileSync.mockReturnValue("/usr/bin/test-bin");
+    mocks.findOnPath.mockReturnValue("/usr/bin/test-bin");
 
     const result = detectProvider(provider());
     expect(result.installed).toBe(true);
@@ -105,9 +106,7 @@ describe("detection engine", () => {
   });
 
   it("returns not installed when checks fail", () => {
-    mocks.execFileSync.mockImplementation(() => {
-      throw new Error("not found");
-    });
+    mocks.findOnPath.mockReturnValue(null);
 
     const result = detectProvider(provider());
     expect(result.installed).toBe(false);
@@ -120,10 +119,9 @@ describe("detection engine", () => {
   });
 
   it("detects all providers and installed providers", () => {
-    mocks.execFileSync.mockImplementation((cmd: string, args: string[]) => {
-      if (args[0] === "installed") return "ok";
-      throw new Error("missing");
-    });
+    mocks.findOnPath.mockImplementation((name: string) =>
+      name === "installed" ? "/usr/bin/installed" : null,
+    );
 
     const installed = provider({ id: "installed", detection: { methods: ["binary"], binary: "installed" } });
     const missing = provider({ id: "missing", detection: { methods: ["binary"], binary: "missing" } });
@@ -148,7 +146,7 @@ describe("detection engine", () => {
   });
 
   it("caches detectAllProviders results by default", () => {
-    mocks.execFileSync.mockReturnValue("ok");
+    mocks.findOnPath.mockReturnValue("/usr/bin/test-bin");
     const p = provider({ id: "cached", detection: { methods: ["binary"], binary: "cached-bin" } });
     mocks.getAllProviders.mockReturnValue([p]);
 
@@ -157,17 +155,17 @@ describe("detection engine", () => {
 
     expect(first).toHaveLength(1);
     expect(second).toHaveLength(1);
-    expect(mocks.execFileSync).toHaveBeenCalledTimes(1);
+    expect(mocks.findOnPath).toHaveBeenCalledTimes(1);
   });
 
   it("supports forceRefresh to bypass detection cache", () => {
-    mocks.execFileSync.mockReturnValue("ok");
+    mocks.findOnPath.mockReturnValue("/usr/bin/test-bin");
     const p = provider({ id: "refresh", detection: { methods: ["binary"], binary: "refresh-bin" } });
     mocks.getAllProviders.mockReturnValue([p]);
 
     detectAllProviders();
     detectAllProviders({ forceRefresh: true });
 
-    expect(mocks.execFileSync).toHaveBeenCalledTimes(2);
+    expect(mocks.findOnPath).toHaveBeenCalledTimes(2);
   });
 });

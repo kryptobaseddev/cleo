@@ -618,6 +618,25 @@ export const E_CWD_WALKUP_FORBIDDEN = 'E_CWD_WALKUP_FORBIDDEN' as const;
  */
 export const E_LEAD_TOOLS_UNSTRIPPED = 'E_LEAD_TOOLS_UNSTRIPPED' as const;
 
+/** A negotiated host capability is unavailable or unsafe to call. */
+export const E_HOST_CAPABILITY_UNAVAILABLE = 'E_HOST_CAPABILITY_UNAVAILABLE' as const;
+/** A host call needs a feature its manifest does not declare. */
+export const E_HOST_FEATURE_MISSING = 'E_HOST_FEATURE_MISSING' as const;
+/** A host argument or native payload failed schema validation. */
+export const E_HOST_INPUT_INVALID = 'E_HOST_INPUT_INVALID' as const;
+/** The host binary, server, or process is unreachable. */
+export const E_HOST_UNREACHABLE = 'E_HOST_UNREACHABLE' as const;
+/** The host did not answer in time and no mutation was proven. */
+export const E_HOST_TIMEOUT = 'E_HOST_TIMEOUT' as const;
+/** The host returned an unknown or unreadable protocol response. */
+export const E_HOST_PROTOCOL = 'E_HOST_PROTOCOL' as const;
+/** The host understood an operation and reported failure. */
+export const E_HOST_OPERATION_FAILED = 'E_HOST_OPERATION_FAILED' as const;
+/** Spawn admission does not match the start request. */
+export const E_HOST_ADMISSION_MISMATCH = 'E_HOST_ADMISSION_MISMATCH' as const;
+/** A host adapter method threw and core wrapped the fault. */
+export const E_HOST_ADAPTER_FAULT = 'E_HOST_ADAPTER_FAULT' as const;
+
 /**
  * E_WORKER_REPORT_PROOF — a worker's `WorkerReport` was rejected because its
  * proof does not back its conclusion (no proof entry, or an entry with no

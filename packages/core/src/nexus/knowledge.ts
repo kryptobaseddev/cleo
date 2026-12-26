@@ -7,9 +7,9 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type {
   GraphIndexAssessment,
@@ -44,6 +44,7 @@ import {
   describeGraphOwnershipMismatch,
   graphOwnershipRemedy,
 } from './stored-roots.js';
+import type { VerifiedContent } from './verified-content.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -458,6 +459,24 @@ function strongerStatus(
   return COVERAGE_SEVERITY[b] > COVERAGE_SEVERITY[a] ? b : a;
 }
 
+/** What each append-only list already holds, up to the length last seen. */
+const seenEntries = new WeakMap<string[], { seen: Set<string>; upTo: number }>();
+
+/**
+ * Append `value` unless the list holds it. Indexed (T15476): an `includes` per
+ * entry is quadratic, 450 ms on an index with thousands of gaps. Entries pushed
+ * directly are absorbed on the next call.
+ */
+function pushUnique(list: string[], value: string): void {
+  let index = seenEntries.get(list);
+  if (!index || index.upTo > list.length) {
+    index = { seen: new Set(), upTo: 0 };
+    seenEntries.set(list, index);
+  }
+  for (; index.upTo < list.length; index.upTo++) index.seen.add(list[index.upTo] as string);
+  if (!index.seen.has(value)) list.push(value);
+}
+
 /** Gaps observed for one indexed file. */
 interface FileCoverageGap {
   status: KnowledgeCoverageStatus;
@@ -566,7 +585,7 @@ export function recordKnowledgeGap(
     ledger.project = strongerStatus(ledger.project, status);
   }
   coverage.status = strongerStatus(coverage.status, status);
-  if (!coverage.reasons.includes(reason)) coverage.reasons.push(reason);
+  pushUnique(coverage.reasons, reason);
 }
 
 /** Options for {@link scopeKnowledgeCoverage}. */
@@ -820,8 +839,7 @@ function assessFileCapabilities(file: GraphIndexFileReport, coverage: KnowledgeC
         file.path,
       );
     }
-    for (const limitation of report.limitations)
-      if (!coverage.limitations.includes(limitation)) coverage.limitations.push(limitation);
+    for (const limitation of report.limitations) pushUnique(coverage.limitations, limitation);
   }
   if (file.status === 'failed') {
     summary.extractionFailedFiles++;
@@ -864,14 +882,18 @@ async function assessCoverage(
   coverage: KnowledgeCoverage,
   inventory: NonNullable<KnowledgeCoverage['inventory']>,
 ): Promise<KnowledgeCoverage> {
+  // Once the foreground timer has fired, a lagging wall clock cannot admit another read.
+  const expired = () => coverage.maintenanceState === 'pending' || Date.now() >= deadline;
   const info = getProjectInfoSync(projectRoot);
-  if (Date.now() >= deadline) {
+  if (expired()) {
     markCoveragePending(coverage);
     return coverage;
   }
+  let verified: VerifiedContent | undefined;
+  const listing = new AbortController();
   try {
     const db = await getNexusDb(projectRoot);
-    if (Date.now() >= deadline) {
+    if (expired()) {
       markCoveragePending(coverage);
       return coverage;
     }
@@ -911,7 +933,7 @@ async function assessCoverage(
         coverage.capabilities.unassessedFiles = sourceFiles.length;
         coverage.capabilities.excludedFiles = assessment.files.length - sourceFiles.length;
       }
-      if (Date.now() >= deadline) {
+      if (expired()) {
         markCoveragePending(coverage);
         return coverage;
       }
@@ -1026,20 +1048,36 @@ async function assessCoverage(
         coverage.nextAction = 'cleo nexus status';
       }
       for (const file of assessment.files) {
-        if (Date.now() >= deadline) {
+        if (expired()) {
           markCoveragePending(coverage);
           return coverage;
         }
         assessFileCapabilities(file, coverage);
       }
+      // Started before the inventory loop so the two overlap (T15476). It has no
+      // timeout of its own yet: the loop can block the event loop for longer than
+      // one, which would fail a child that had already answered.
+      const listed = execFileAsync(
+        'git',
+        ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
+        {
+          cwd: sourceRoot,
+          signal: listing.signal,
+          maxBuffer: 1024 * 1024,
+        },
+      );
+      // An early return leaves it unread and stops it in `finally`.
+      listed.catch(() => undefined);
+      const { openVerifiedContent } = await import('./verified-content.js');
+      verified = openVerifiedContent(sourceRoot);
+      const ownedPrefix = sourceRoot.endsWith(sep) ? sourceRoot : sourceRoot + sep;
       for (const file of sourceFiles) {
-        if (Date.now() >= deadline) {
+        if (expired()) {
           markCoveragePending(coverage);
           return coverage;
         }
         const absolute = resolve(sourceRoot, file.path);
-        const relativePath = relative(sourceRoot, absolute);
-        if (relativePath.startsWith('..') || isAbsolute(relativePath)) {
+        if (absolute !== sourceRoot && !absolute.startsWith(ownedPrefix)) {
           inventory.failed++;
           inventory.completed++;
           inventory.unassessed--;
@@ -1051,10 +1089,20 @@ async function assessCoverage(
           continue;
         }
         try {
-          const stat = await fs.stat(absolute);
-          if (Date.now() >= deadline) {
-            markCoveragePending(coverage);
-            return coverage;
+          // Synchronous: awaiting one stat per file cost more than the stats (T15476).
+          // A missing file is an ordinary answer, not an exception with a stack.
+          const stat = statSync(absolute, { throwIfNoEntry: false });
+          if (!stat) {
+            inventory.missing++;
+            recordKnowledgeGap(
+              coverage,
+              'stale',
+              `Indexed source is missing: ${file.path}`,
+              file.path,
+            );
+            inventory.completed++;
+            inventory.unassessed--;
+            continue;
           }
           if (!stat.isFile()) throw new Error('Indexed source is not a regular file');
           let changed = false;
@@ -1067,14 +1115,20 @@ async function assessCoverage(
             );
             coverage.nextAction = 'cleo nexus analyze';
           } else {
-            const content = await fs.readFile(absolute, {
-              signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
-            });
-            if (Date.now() >= deadline) {
-              markCoveragePending(coverage);
-              return coverage;
+            let contentHash = verified.lookup(file.path, stat);
+            if (contentHash === undefined) {
+              const readAt = Date.now();
+              const content = await fs.readFile(absolute, {
+                signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+              });
+              if (expired()) {
+                markCoveragePending(coverage);
+                return coverage;
+              }
+              contentHash = createHash('sha256').update(content).digest('hex');
+              verified.record(file.path, stat, contentHash, readAt);
             }
-            if (createHash('sha256').update(content).digest('hex') !== file.contentHash) {
+            if (contentHash !== file.contentHash) {
               changed = true;
               recordKnowledgeGap(
                 coverage,
@@ -1103,7 +1157,7 @@ async function assessCoverage(
           }
           if (changed) inventory.changed++;
         } catch (error) {
-          if (Date.now() >= deadline) {
+          if (expired()) {
             markCoveragePending(coverage);
             return coverage;
           }
@@ -1132,20 +1186,19 @@ async function assessCoverage(
         inventory.completed++;
         inventory.unassessed--;
       }
-      if (Date.now() >= deadline) {
+      if (expired()) {
         markCoveragePending(coverage);
         return coverage;
       }
+      // One turn of the event loop reads what the child wrote meanwhile and refreshes
+      // the loop's clock, which a timer set right after blocking work would count from.
+      await new Promise((done) => setImmediate(done));
+      const timer = setTimeout(
+        () => listing.abort(),
+        Math.max(1, Math.min(500, deadline - Date.now())),
+      );
       try {
-        const { stdout } = await execFileAsync(
-          'git',
-          ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],
-          {
-            cwd: sourceRoot,
-            timeout: Math.max(1, Math.min(500, deadline - Date.now())),
-            maxBuffer: 1024 * 1024,
-          },
-        );
+        const { stdout } = await listed;
         const recorded = new Set(assessment.files.map((file) => file.path));
         const added = stdout.split('\0').filter((path) => path && !recorded.has(path));
         if (added.length)
@@ -1155,10 +1208,12 @@ async function assessCoverage(
             'Unindexed files exist in the configured source root.',
           );
       } catch {
-        if (Date.now() >= deadline) markCoveragePending(coverage);
+        if (expired()) markCoveragePending(coverage);
         else recordKnowledgeGap(coverage, 'partial', 'Unindexed-file detection was unavailable.');
+      } finally {
+        clearTimeout(timer);
       }
-      if (Date.now() >= deadline) markCoveragePending(coverage);
+      if (expired()) markCoveragePending(coverage);
       coverage.evidence.push({
         id: 'graph_assessment',
         projectId: coverage.projectId,
@@ -1185,7 +1240,7 @@ async function assessCoverage(
     // Legacy graph paths are relative to the project root.
     bindScopeRoots(coverage, root, root);
     for (const file of legacyFiles) {
-      if (Date.now() >= deadline) {
+      if (expired()) {
         markCoveragePending(coverage);
         return coverage;
       }
@@ -1218,7 +1273,7 @@ async function assessCoverage(
           coverage.reasons.push(`Index timestamp is missing or invalid: ${file.filePath}`);
         } else {
           const stat = await fs.stat(absolute);
-          if (Date.now() >= deadline) {
+          if (expired()) {
             markCoveragePending(coverage);
             return coverage;
           }
@@ -1234,7 +1289,7 @@ async function assessCoverage(
           }
         }
       } catch (error) {
-        if (Date.now() >= deadline) {
+        if (expired()) {
           markCoveragePending(coverage);
           return coverage;
         }
@@ -1269,6 +1324,10 @@ async function assessCoverage(
       'failed',
       `Graph assessment failed: ${error instanceof Error ? error.message : String(error)}`,
     );
+  } finally {
+    listing.abort();
+    // Kept after a deadline too, so a cold assessment converges over a few runs.
+    await verified?.save(inventory.unassessed === 0);
   }
   return coverage;
 }

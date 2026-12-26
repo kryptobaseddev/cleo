@@ -15,6 +15,7 @@ import { getBrainAccessor } from '../store/memory-accessor.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { upsertGraphNode } from './graph-auto-populate.js';
 import { computeLearningQuality } from './quality-scoring.js';
+import { typedStoreError } from './typed-store-error.js';
 
 /** Parameters for storing a new learning. */
 export interface StoreLearningParams {
@@ -88,37 +89,18 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
       trusted: false,
     });
     if (gateResult.action !== 'stored') {
-      // Gate merged, rejected, or queued — return best available representation
-      const existing = gateResult.id
-        ? await (await getBrainAccessor(projectRoot)).getLearning(gateResult.id).catch(() => null)
-        : null;
-      if (existing) {
-        return { ...existing, applicableTypes: JSON.parse(existing.applicableTypesJson || '[]') };
-      }
-      // Fallback: return minimal shape when no existing entry found
+      const existing =
+        gateResult.action === 'merged' && gateResult.id
+          ? await (await getBrainAccessor(projectRoot)).getLearning(gateResult.id)
+          : null;
+      // @sync-invariant none:local-only report the existing gate outcome to this caller, without changing the accepted rows
+      if (!existing) throw typedStoreError('learning', gateResult);
       return {
-        id: gateResult.id ?? '',
-        insight: params.insight.trim(),
-        source: params.source,
-        confidence: params.confidence,
-        actionable: params.actionable ?? false,
-        application: params.application ?? null,
-        applicableTypesJson: '[]',
-        applicableTypes: [],
-        qualityScore: 0,
-        memoryTier: 'short' as const,
-        memoryType: 'semantic' as const,
-        sourceConfidence,
-        verified: false,
-        contentHash: '',
-        createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
-        updatedAt: null,
-        tierPromotedAt: null,
-        tierPromotionReason: null,
-        invalidAt: null,
-        pruneCandidateAt: null,
-        citationCount: 0,
-        pruneCandidate: false,
+        ...existing,
+        applicableTypes: JSON.parse(existing.applicableTypesJson || '[]'),
+        stored: false as const,
+        gateAction: 'merged' as const,
+        gateReason: gateResult.reason,
       };
     }
     // Gate approved — fall through to native storage below (no recursion needed).
@@ -141,6 +123,14 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
     });
 
     const updated = await accessor.getLearning(duplicate.id);
+    if (!updated) {
+      // @sync-invariant none:local-only read-back failed after the merge, so this call cannot return the updated row
+      throw typedStoreError('learning', {
+        action: 'merged',
+        id: duplicate.id,
+        reason: 'normalized-duplicate',
+      });
+    }
 
     // Refresh graph node for the updated learning (best-effort, T537).
     upsertGraphNode(
@@ -156,8 +146,11 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
     });
 
     return {
-      ...updated!,
-      applicableTypes: JSON.parse(updated!.applicableTypesJson || '[]'),
+      ...updated,
+      stored: false as const,
+      gateAction: 'merged' as const,
+      gateReason: 'normalized-duplicate',
+      applicableTypes: JSON.parse(updated.applicableTypesJson || '[]'),
     };
   }
 
@@ -218,6 +211,7 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
 
   return {
     ...saved,
+    stored: true as const,
     applicableTypes: JSON.parse(saved.applicableTypesJson || '[]'),
   };
 }

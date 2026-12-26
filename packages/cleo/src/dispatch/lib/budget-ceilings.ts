@@ -90,6 +90,7 @@ export const BUDGET_POLICIES: Readonly<Record<string, BudgetPolicy>> = {
  */
 export const ENVELOPE_BYTE_CAP_VIEWS: Readonly<Record<string, string>> = {
   'session.start': 'cleo session show <id> --full; cleo briefing --full',
+  'session.status': 'cleo session status --full',
   'session.briefing.show': 'cleo briefing --full',
   'memory.find': 'cleo memory find <query> --full, or cleo memory fetch <id>',
   'memory.pattern.find': 'cleo memory find <query> --type pattern --full',

@@ -24,10 +24,19 @@ const BARE_FLAG = /^--[A-Za-z][A-Za-z0-9-]*(=|$)/;
  * @returns The values, empty when the flag is absent.
  */
 export function flagValues(rawArgs: readonly string[], name: string): string[] {
+  return readFlags(rawArgs, name).values;
+}
+
+/** Collect aliases together in argv order and count missing values before the end-of-flags marker. */
+export function readFlags(rawArgs: readonly string[], ...names: string[]) {
   const values: string[] = [];
+  let count = 0;
   for (let i = 0; i < rawArgs.length; i++) {
     const arg = rawArgs[i] ?? '';
     if (arg === '--') break;
+    const name = names.find((key) => arg === '--' + key || arg.startsWith('--' + key + '='));
+    if (!name) continue;
+    count++;
     if (arg === '--' + name) {
       const next = rawArgs[i + 1];
       // A bare flag name (--files, --files=x) is the next flag; anything else, including a
@@ -37,11 +46,11 @@ export function flagValues(rawArgs: readonly string[], name: string): string[] {
         values.push(next);
         i++;
       }
-    } else if (arg.startsWith('--' + name + '=')) {
+    } else {
       values.push(arg.slice(name.length + 3));
     }
   }
-  return values;
+  return { count, values };
 }
 
 /**

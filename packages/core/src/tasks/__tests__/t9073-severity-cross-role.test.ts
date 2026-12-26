@@ -17,6 +17,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  startTestSigningBroker,
+  type TestSigningBrokerEnv,
+} from '../../identity/__tests__/test-signing-broker.js';
+import {
   appendSignedSeverityAttestation,
   SEVERITY_ATTESTATION_AUDIT_FILE,
 } from '../severity-attestation.js';
@@ -70,12 +74,16 @@ afterEach(() => {
 });
 
 describe('T9073 — severity attestation fires for any role', () => {
+  let signingBroker: TestSigningBrokerEnv;
+
   beforeEach(async () => {
     tempDir = await setupTempCleoDir();
     vi.stubEnv('CLEO_DIR', join(tempDir, '.cleo'));
+    signingBroker = await startTestSigningBroker();
   });
 
   afterEach(async () => {
+    await signingBroker.cleanup();
     vi.unstubAllEnvs();
     await rm(tempDir, { recursive: true, force: true });
   });

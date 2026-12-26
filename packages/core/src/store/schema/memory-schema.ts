@@ -467,6 +467,15 @@ export const brainDecisions = sqliteTable(
      */
     validatorRunAt: integer('validator_run_at'),
 
+    /** CLEO session bound to the call that recorded this decision (T15597); NULL when unbound or older. */
+    recorderSessionId: text('recorder_session_id'),
+
+    /**
+     * `CLEO_AGENT_ID` of the call that recorded this decision (T15597); NULL when unset or older.
+     * A same-user convention, not an attestation, until per-agent keys exist (T15383).
+     */
+    recorderAgentId: text('recorder_agent_id'),
+
     // T1830: Decision category separation — AGT-* dispatch vs architectural decisions
 
     /**
@@ -1058,6 +1067,8 @@ export const brainObservations = sqliteTable(
      * @task T1897
      */
     provenanceChain: text('provenance_chain'),
+    /** Immediate replacement in this store. Null for plain retirement or unknown lineage. */
+    supersededBy: text('superseded_by'),
   },
   (table) => [
     index('idx_brain_observations_type').on(table.type),

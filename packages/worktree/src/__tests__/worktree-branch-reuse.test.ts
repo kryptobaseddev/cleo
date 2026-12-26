@@ -20,12 +20,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BRANCH_LOCK_ERROR_CODES } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { computeProjectHash } from '../paths.js';
 import { createWorktree } from '../worktree-create.js';
+import { releaseWorktreeTaskLock } from '../worktree-lock.js';
 
 /** Initialise a bare-minimum git repository in a temp directory. */
 function initTempRepo(): string {
@@ -97,6 +99,29 @@ describe('createWorktree — branch provisioning (T1878)', () => {
       gitShim: { dir: shimDir, installed: false },
     });
     expect(failed.envVars['CLEO_BRANCH_PROTECTION']).toBe('unavailable');
+  });
+
+  it('T15505: a disposed path reprovisions at once; unregistered content there is refused and kept', async () => {
+    // Disposed as `disposeWorktree` leaves it: directory gone, git entry pruned, task lock freed.
+    const dispose = (path: string) => {
+      rmSync(path, { recursive: true, force: true });
+      execFileSync('git', ['worktree', 'prune'], { cwd: projectRoot, stdio: 'pipe' });
+      releaseWorktreeTaskLock(computeProjectHash(projectRoot), 'T9004');
+    };
+    const first = await createWorktree(projectRoot, { taskId: 'T9004', lockWorktree: false });
+    dispose(first.path);
+    const again = await createWorktree(projectRoot, { taskId: 'T9004', lockWorktree: false });
+    expect(again.path).toBe(first.path);
+    expect(existsSync(join(again.path, '.git'))).toBe(true);
+
+    // Genuine unregistered content at the path (what a late writer used to leave).
+    dispose(again.path);
+    mkdirSync(join(again.path, '.cleo'), { recursive: true });
+    writeFileSync(join(again.path, '.cleo', 'merge-sweep.json'), '{}\n');
+    await expect(
+      createWorktree(projectRoot, { taskId: 'T9004', lockWorktree: false }),
+    ).rejects.toMatchObject({ code: BRANCH_LOCK_ERROR_CODES.E_WORKTREE_INVALID });
+    expect(readFileSync(join(again.path, '.cleo', 'merge-sweep.json'), 'utf-8')).toBe('{}\n');
   });
 
   it('reuses an existing task branch and returns reused=true', async () => {

@@ -165,6 +165,11 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     priority: 'critical',
     phase: 'verification',
     notes: 'Evidence note',
+    checkpointPr: 501,
+    confirmDirection: 'a3'.repeat(32),
+    checkpointTask: 'T500',
+    checkpointBlockers: ['Await review', 'Keep release on hold'],
+    retireHandoff: true,
     labels: ['first'],
     addLabels: ['second'],
     removeLabels: ['third'],
@@ -194,6 +199,7 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     addRelates: [{ taskId: 'T031', type: 'blocks', reason: 'Precondition' }],
     removeRelates: ['T032'],
     expectedUpdatedAt: '2026-09-27T00:00:00.000Z',
+    expectedEpoch: 7,
   };
   const contract = INPUT_CONTRACTS['tasks.update'];
   if (!contract) throw new Error('tasks.update missing');

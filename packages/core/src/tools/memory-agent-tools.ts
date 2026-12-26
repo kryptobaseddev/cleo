@@ -38,6 +38,10 @@
  * @see ./exec-code-agent-tool.js — the injectable-seam + self-registering-marker pattern mirrored here
  */
 
+import {
+  type MemoryFetchParams,
+  memoryFetchIdsSchema,
+} from '@cleocode/contracts/operations/memory.js';
 import { z } from 'zod';
 import type { EngineResult } from '../engine-result.js';
 import {
@@ -67,7 +71,7 @@ export interface MemoryOps {
     projectRoot?: string,
   ) => Promise<EngineResult>;
   /** Batch fetch entries by ID (→ `cleo memory fetch`). */
-  readonly fetch: (params: { ids: string[] }, projectRoot?: string) => Promise<EngineResult>;
+  readonly fetch: (params: MemoryFetchParams, projectRoot?: string) => Promise<EngineResult>;
   /** Chronological context around an anchor (→ `cleo memory timeline`). */
   readonly timeline: (
     params: { anchor: string; depthBefore?: number; depthAfter?: number },
@@ -186,15 +190,12 @@ export function registerMemoryAgentTools(
     toolset: 'agent',
     stateless: true,
     available: ALWAYS_AVAILABLE,
-    parameters: z.object({
-      ids: z
-        .array(z.string())
-        .min(1)
-        .describe('One or more BRAIN entry IDs to fetch (e.g. ["O-abc123"]).'),
-    }),
+    parameters: z.object({ ids: memoryFetchIdsSchema }),
     execute: async (rawArgs): Promise<unknown> => {
-      const ids = Array.isArray(rawArgs.ids) ? rawArgs.ids.map(String) : [];
-      const result = await memory.fetch({ ids }, projectRoot);
+      const ids = memoryFetchIdsSchema.safeParse(rawArgs.ids);
+      if (!ids.success)
+        return { ok: false, error: { code: 'E_INVALID_INPUT', message: 'Invalid memory IDs' } };
+      const result = await memory.fetch({ ids: ids.data }, projectRoot);
       return unwrapEngineResult(result);
     },
   });

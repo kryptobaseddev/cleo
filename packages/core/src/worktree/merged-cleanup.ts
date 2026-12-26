@@ -33,6 +33,7 @@ import type {
   MergedCleanupItem,
   MergedCleanupOpts,
   MergedCleanupResult,
+  WorktreeDependentsScan,
 } from '@cleocode/contracts';
 import {
   boundedExecOptions,
@@ -230,6 +231,10 @@ function findNestedRepos(root: string): string[] {
 export async function cleanupMergedWork(
   opts: MergedCleanupOpts,
   deps: {
+    /** One merge sweep's read-only lifecycle preview. Never used for a removal. */
+    mergePreview?: WorktreeDependentsScan;
+    /** A merge sweep applies cleanup only for the tasks on its lifecycle receipts. */
+    mergeApply?: boolean;
     openPrHeads?: (projectRoot: string) => Set<string> | null;
     /** Called after every branch is proven and before any is deleted (tests move a tip here). */
     afterProof?: () => void;
@@ -239,6 +244,11 @@ export async function cleanupMergedWork(
 ): Promise<MergedCleanupResult> {
   const root = opts.projectRoot;
   const dryRun = opts.dryRun !== false;
+  // Limit discovery for merge receipts. Keep the full registry for branch and
+  // dependency checks. Standalone cleanup still reports unrelated kept copies.
+  const preview = dryRun ? deps.mergePreview : undefined;
+  const namedSweep = dryRun ? preview !== undefined : deps.mergeApply;
+  const sweepIds = namedSweep && opts.taskIds !== undefined ? new Set(opts.taskIds) : null;
   const remote = opts.remote !== false;
   const defaultBranch = (
     git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']) ?? 'origin/main'
@@ -289,9 +299,14 @@ export async function cleanupMergedWork(
   }
   const removedPaths = new Set<string>();
   // T14688: a worker's temp/ report counts as redundant only once CLEO holds it.
-  const canonicalTaskWorktrees = registered.filter(
-    (wt) => worktreeRoots.includes(dirname(wt.path)) && /^T\d+$/.test(basename(wt.path)),
-  );
+  const canonicalTaskWorktrees = registered.filter((wt) => {
+    const id = basename(wt.path);
+    return (
+      (sweepIds === null || sweepIds.has(id)) &&
+      worktreeRoots.includes(dirname(wt.path)) &&
+      /^T\d+$/.test(id)
+    );
+  });
   const reports = await ingestedWorkerReports(
     root,
     canonicalTaskWorktrees.map((wt) => wt.path),
@@ -370,6 +385,7 @@ export async function cleanupMergedWork(
         // A merged, clean worktree may drop rebuildable output.
         exemptRegenerable: true,
         ingestedReportDigests: reports(wt.path),
+        dependentsScan: preview,
         inUse: worktreeInUseProbe(readWorktreeTaskLock, root, taskId),
         dryRun,
         probe,
@@ -550,6 +566,7 @@ export async function cleanupMergedWork(
     worktreeDirs = worktreeRoots.flatMap((worktreeRoot) => {
       try {
         return readdirSync(worktreeRoot)
+          .filter((name) => sweepIds === null || sweepIds.has(name))
           .map((n) => join(worktreeRoot, n))
           .filter((d) => insideRoot(d, worktreeRoot));
       } catch {

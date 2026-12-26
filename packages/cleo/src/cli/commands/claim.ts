@@ -22,7 +22,7 @@ export const claimCommand = defineCommand({
   meta: {
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired or closed holder, --force-claim live holder) your session's leased claim on a task",
   },
   args: {
     taskId: {
@@ -49,11 +49,12 @@ export const claimCommand = defineCommand({
     },
     'take-over': {
       type: 'boolean',
-      description: "Take over another session's EXPIRED lease (audited)",
+      description:
+        'Take over an expired lease or a claim left by an ended or orphaned session (audited)',
     },
     'force-claim': {
       type: 'boolean',
-      description: "Take over another session's LIVE lease (audited)",
+      description: 'Override a live claim with an owner decision (audited)',
     },
   },
   async run({ args }) {
@@ -63,7 +64,7 @@ export const claimCommand = defineCommand({
       if (!orphan) {
         cliError('cleo claim adopt needs the orphaned session id', 6, {
           name: 'E_VALIDATION',
-          fix: 'cleo resume (data.orphans[].adopt names the command)',
+          fix: 'cleo resume --board (data.orphans[].adopt names the command)',
         });
         process.exitCode = 6;
         return;
@@ -198,7 +199,8 @@ export const unclaimCommand = defineCommand({
       ...(taskId ? { taskIds: [taskId] } : {}),
     };
     if (args['dry-run'] === true) {
-      cliOutput(await listUnownedClaims(getProjectRoot(), options), {
+      const { recoveryClaims } = await import('@cleocode/core/sessions/resume-board.js');
+      cliOutput(recoveryClaims(await listUnownedClaims(getProjectRoot(), options)), {
         command: 'unclaim',
         operation: 'tasks.unclaim',
       });

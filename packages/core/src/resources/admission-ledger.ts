@@ -32,10 +32,9 @@
  * ## Queue
  *
  * FIFO with backfill: the oldest waiting run starts when it fits; a later run
- * may start ahead of it while it is young, if it fits now. Once the oldest
- * waiting run has waited {@link LEDGER_RESERVATION_MS} it holds a reservation
- * and nothing passes it, so neither a big run nor a stream of small ones can
- * starve the other. Any process that enters the ledger (an arrival, a waiter's
+ * may start ahead of it while it is young, if it fits now. Each reservation
+ * window narrows backfill until even tiny arrivals wait for the head to start.
+ * Any process that enters the ledger (an arrival, a waiter's
  * periodic pass, a release) runs the scheduling pass for everyone; waiters see
  * their admission by reading the file.
  *
@@ -102,6 +101,7 @@ import {
   isHeavyTool,
   isMemoryBoundTool,
   planHeavyToolEnv,
+  planLightToolEnv,
   projectSettingOverrides,
   vitestWorkerCeiling,
 } from '../tasks/heavy-tool-env.js';
@@ -113,6 +113,7 @@ import {
   gitHookPath,
   hookFootprintKey,
   MEASURED_MIN_RUNS,
+  MEASURED_MIN_SAMPLES,
   MEASURED_PEAK_MARGIN,
   readCountedPeak,
   readMeasuredPeak,
@@ -124,28 +125,36 @@ import {
   checkMemoryGate,
   EXTERNAL_PRESSURE_AFTER_MS,
   isCriticalMemory,
+  isCriticalMemoryForLight,
+  LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES,
   MEMORY_GATE_RETRY_AFTER_MS,
+  type MemoryGateQueuePosition,
   type MemoryGateReporter,
 } from './pressure-gate.js';
 import {
+  listRunJobs,
   processAncestors,
   processGroupOf,
   processGroupsOf,
   redactCommandLine,
+  runAdmissionEntries,
 } from './run-admission.js';
 import {
   canonicalForClass,
   type GitAliasLookup,
   gitHookFor,
   heavyScriptReason,
+  isRemoteWaitClient,
   lightCommandReason,
   namedTestFileCount,
+  nativeLightToolOf,
   runFootprint,
   scriptRunOf,
 } from './run-class.js';
 import { ownProcessStartedAt, type PidProbe, systemPidProbe } from './slot-holder.js';
 import { followToolGroups, isProbeableId } from './tool-groups.js';
 import {
+  aggregateMemoryConsumers,
   type CwdLookup,
   memoryPressureCause,
   processCwds,
@@ -169,7 +178,7 @@ function log(): ReturnType<typeof getLogger> {
 /** The env var a grant exports to its children: `<id>.<nonce>`. */
 export const ADMISSION_ENV = 'CLEO_ADMISSION';
 
-/** The oldest waiting run holds a reservation (no backfill passes it) after this long. */
+/** After this long a blocked head stops multi-worker backfill. */
 export const LEDGER_RESERVATION_MS = 120_000;
 
 /** An admitted run refreshes its heartbeat this often. */
@@ -214,17 +223,37 @@ export const GIB = 1024 ** 3;
 export interface ChargeObservation {
   /** The class plan: the entry's `planBytes`, or its `footprintBytes` when not lowered. */
   readonly planBytes: number;
-  /** The current charge: the measured charge it was admitted with, or the plan. */
+  /** The current reservation. */
   readonly chargedBytes: number;
-  /** The tree RSS just measured. */
+  /** Peak tree memory so far, including physical footprint when available. */
   readonly rssBytes: number;
+  /** Positive, swap-aware samples of this run. */
+  readonly samples?: number;
+  /** Running time between footprint samples, excluding queue time and pauses. */
+  readonly observedMs?: number;
+  /** Ledger class label, for late-peaking compilers and test runners. */
+  readonly label?: string;
+}
+
+function measuredFootprint(peakBytes: number): number {
+  return Math.max(LIGHT_FOOTPRINT_BYTES, Math.ceil(peakBytes * MEASURED_PEAK_MARGIN));
+}
+
+function observationWindowMs(label: string | undefined): number {
+  switch (label) {
+    case 'run:full-build':
+      return 180_000;
+    case 'run:scoped-build': // Includes tsc.
+    case 'run:test-run':
+      return 120_000;
+    default:
+      return 60_000;
+  }
 }
 
 /**
- * The charge an admitted run should hold now, or `null` to keep its current
- * one (T14116, T14281). A run admitted at a measured charge whose tree climbs
- * past it goes back to its plan. A charge never falls while a run holds it:
- * the measured charge is decided before admission ({@link planRunFootprint}).
+ * Right-size an unmeasured plan after warm-up. Grow with the peak before it
+ * hits the reservation. A burst past the reservation restores the full plan.
  *
  * @param o - the plan, the current charge and the measurement.
  * @returns the new charge in bytes, or `null` when it stays.
@@ -236,12 +265,132 @@ export interface ChargeObservation {
  * ```
  */
 export function nextCharge(o: ChargeObservation): number | null {
-  const plan = Math.max(0, o.planBytes);
-  return o.rssBytes > o.chargedBytes && o.chargedBytes < plan ? plan : null;
+  if (!Number.isFinite(o.rssBytes) || o.rssBytes <= 0) return null;
+  const target =
+    o.rssBytes > o.chargedBytes
+      ? Math.max(o.planBytes, o.rssBytes)
+      : Math.max(o.rssBytes, Math.min(o.planBytes, measuredFootprint(o.rssBytes)));
+  if (target > o.chargedBytes) return target;
+  return (o.samples ?? 0) >= MEASURED_MIN_SAMPLES &&
+    (o.observedMs ?? 0) >= observationWindowMs(o.label) &&
+    target < o.chargedBytes
+    ? target
+    : null;
 }
 
-/** What a light run (audit, security scan) or a config probe is charged. */
+/** What a light run (audit, security scan, single-file test under `--class light`) or a config probe is charged. */
 export const LIGHT_FOOTPRINT_BYTES = GIB;
+
+/** Static charge for a native linter/formatter under `--class light` (512 MiB, T15243, D11296 Q9). */
+export const LIGHT_NATIVE_FOOTPRINT_BYTES = 512 * 1024 ** 2;
+
+/**
+ * Hard process-tree physical footprint ceiling enforced on bounded `--class light`
+ * runs (1.5 GiB, T15243, D11296 Q9). Any `--class light` child tree exceeding
+ * this ceiling is stopped by the watchdog.
+ */
+export const LIGHT_TREE_CEILING_BYTES = 1536 * 1024 ** 2;
+
+/** Minimum calibrated charge for a measured `--class light` command (4 MiB, D11296 Q9). */
+export const LIGHT_CALIBRATED_MIN_BYTES = 4 * 1024 ** 2;
+
+/** Margin multiplier for a calibrated `--class light` command peak (`ceil(peak * 1.5)`, D11296 Q9). */
+export const LIGHT_CALIBRATED_MARGIN = 1.5;
+
+/**
+ * Continuous non-held duration required before cumulative external-pressure
+ * hold time resets to zero (T15243). Shorter flickers preserve accumulated
+ * hold time so heavy waiters fail fast instead of stalling 10-20 minutes.
+ */
+export const EXTERNAL_HOLD_DECAY_MS = 30_000;
+
+/** Cumulative external-pressure hold tracker (T15243). */
+export interface ExternalHoldState {
+  /** Total accumulated milliseconds held by external pressure. */
+  readonly accumulatedMs: number;
+  /** Timestamp of the previous tick, or `null` before the first tick. */
+  readonly lastTickAtMs: number | null;
+  /** Whether the previous tick was externally held. */
+  readonly wasHeld: boolean;
+  /** When continuous non-held began, or `null` while held (or before ever held). */
+  readonly nonHeldSinceMs: number | null;
+}
+
+/** Initial state for {@link updateExternalHold}. */
+export const INITIAL_EXTERNAL_HOLD: ExternalHoldState = Object.freeze({
+  accumulatedMs: 0,
+  lastTickAtMs: null,
+  wasHeld: false,
+  nonHeldSinceMs: null,
+});
+
+/**
+ * Advance the cumulative external-pressure hold tracker by one tick (T15243).
+ *
+ * - While `held` stays `true`, elapsed time since the previous tick accumulates.
+ * - When `held` dips to `false` briefly (less than `decayMs`), accumulated time
+ *   is preserved and resumes once `held` returns to `true`.
+ * - Once `held` stays `false` continuously for at least `decayMs`, accumulated
+ *   time resets to `0`.
+ *
+ * @param state - Previous tracker state.
+ * @param held - Whether the current tick is externally held ({@link isExternallyHeld}).
+ * @param nowMs - Current timestamp in epoch ms.
+ * @param decayMs - Continuous non-held duration before resetting. @defaultValue {@link EXTERNAL_HOLD_DECAY_MS}
+ * @returns Next tracker state.
+ */
+export function updateExternalHold(
+  state: ExternalHoldState,
+  held: boolean,
+  nowMs: number,
+  decayMs: number = EXTERNAL_HOLD_DECAY_MS,
+): ExternalHoldState {
+  if (held) {
+    if (state.nonHeldSinceMs !== null && nowMs - state.nonHeldSinceMs >= decayMs) {
+      return {
+        accumulatedMs: 0,
+        lastTickAtMs: nowMs,
+        wasHeld: true,
+        nonHeldSinceMs: null,
+      };
+    }
+    const delta =
+      state.wasHeld && state.lastTickAtMs !== null ? Math.max(0, nowMs - state.lastTickAtMs) : 0;
+    return {
+      accumulatedMs: state.accumulatedMs + delta,
+      lastTickAtMs: nowMs,
+      wasHeld: true,
+      nonHeldSinceMs: null,
+    };
+  }
+  const carried =
+    state.wasHeld && state.lastTickAtMs !== null
+      ? state.accumulatedMs + Math.max(0, nowMs - state.lastTickAtMs)
+      : state.accumulatedMs;
+  if (carried === 0) {
+    return {
+      accumulatedMs: 0,
+      lastTickAtMs: nowMs,
+      wasHeld: false,
+      nonHeldSinceMs: null,
+    };
+  }
+  const nonHeldSinceMs = state.nonHeldSinceMs ?? nowMs;
+  if (nowMs - nonHeldSinceMs >= decayMs) {
+    return {
+      accumulatedMs: 0,
+      lastTickAtMs: nowMs,
+      wasHeld: false,
+      nonHeldSinceMs: null,
+    };
+  }
+  return {
+    accumulatedMs: carried,
+    lastTickAtMs: nowMs,
+    wasHeld: false,
+    nonHeldSinceMs,
+  };
+}
 
 /**
  * Resident memory one Node process holds beyond its V8 heap ceiling, in MiB:
@@ -391,6 +540,11 @@ export interface RunFootprintPlan {
   readonly hookKey?: string;
   /** The class plan, when a measured peak lowered the charge below it (T14281). */
   readonly planBytes?: number;
+  /**
+   * Hard process-tree physical footprint ceiling enforced by the runner
+   * watchdog, in bytes (T15243: 1.5 GiB for `--class light`).
+   */
+  readonly treeCeilingBytes?: number;
 }
 
 /** A hook's content key and its measured peak, when measured (T13921). */
@@ -517,6 +671,42 @@ export function planRunFootprint(
   },
   options: RunFootprintOptions = {},
 ): RunFootprintPlan {
+  // T15243 + D11296 Q9: bounded `--class light` (aliases `lint`, `check`):
+  // 512 MiB static budget for native linters or 1 GiB for single-file unit
+  // tests / Node linters, calibrating to max(4 MiB, ceil(peak * 1.5)) once
+  // measured, with 1 GiB V8 heap, 1 worker, and 1.5 GiB tree ceiling.
+  if (cls === 'light') {
+    const nativeTool = nativeLightToolOf(argv);
+    const staticBytes = nativeTool !== null ? LIGHT_NATIVE_FOOTPRINT_BYTES : LIGHT_FOOTPRINT_BYTES;
+    const baseReason =
+      nativeTool !== null
+        ? `light plan (${nativeTool} native linter)`
+        : 'light plan (bounded 1 GiB heap, 1 worker, 1.5 GiB tree ceiling)';
+    const commandKey = commandChargeKey(options.projectRoot ?? cwd, argv);
+    const commandPeak =
+      commandKey === null ? null : (options.commandPeak ?? ((k) => readCountedPeak(k)))(commandKey);
+    // T15385 observed 145 MiB locally with wrappers, above the child tree alone.
+    const minimum = isRemoteWaitClient(argv, cwd, env)
+      ? 256 * 1024 ** 2
+      : LIGHT_CALIBRATED_MIN_BYTES;
+    const charged =
+      commandPeak !== null
+        ? Math.min(staticBytes, Math.max(minimum, Math.ceil(commandPeak * LIGHT_CALIBRATED_MARGIN)))
+        : staticBytes;
+    const { overlay, resources } = planLightToolEnv(env, totalRamGib);
+    return {
+      overlay,
+      resources: withProjectOverrides(resources, overlay, cwd),
+      footprintBytes: charged,
+      footprintReason:
+        commandPeak !== null && charged !== staticBytes
+          ? `${baseReason}, calibrated peak ${gib(commandPeak)} × ${LIGHT_CALIBRATED_MARGIN}`
+          : baseReason,
+      namedFiles: null,
+      treeCeilingBytes: LIGHT_TREE_CEILING_BYTES,
+      ...(commandKey !== null ? { hookKey: commandKey } : {}),
+    };
+  }
   const aliasOf: GitAliasLookup =
     options.gitAlias ?? ((name, globals) => gitAlias(cwd, name, globals));
   let scope = cls === 'full-build' ? null : runFootprint(argv, aliasOf);
@@ -614,9 +804,7 @@ export function planRunFootprint(
   const peak =
     measured?.peakBytes ?? commandPeak ?? (host !== null && raised !== null ? raised : null);
   const charged =
-    peak !== null && planned !== undefined
-      ? Math.min(planned, Math.max(LIGHT_FOOTPRINT_BYTES, Math.ceil(peak * MEASURED_PEAK_MARGIN)))
-      : planned;
+    peak !== null && planned !== undefined ? Math.min(planned, measuredFootprint(peak)) : planned;
   return {
     overlay,
     resources: withProjectOverrides(resources, overlay, cwd),
@@ -668,6 +856,7 @@ function withProjectOverrides(
 
 /** Governor classes whose admission is the ledger's. */
 export const LEDGER_CLASSES: ReadonlySet<ResourceClass> = new Set<ResourceClass>([
+  'light',
   'test-run',
   'scoped-build',
   'full-build',
@@ -689,6 +878,7 @@ export function isLedgerClass(cls: ResourceClass): boolean {
  * @param totalBytes - physical RAM. @defaultValue os.totalmem()
  */
 export function footprintForClass(cls: ResourceClass, totalBytes: number = totalmem()): number {
+  if (cls === 'light') return LIGHT_FOOTPRINT_BYTES;
   return isLedgerClass(cls) ? heavyRunFootprintBytes(totalBytes) : LIGHT_FOOTPRINT_BYTES;
 }
 
@@ -773,13 +963,15 @@ export interface LedgerEntry {
    * (T14281). Absent when the run is charged its plan.
    */
   readonly planBytes?: number;
-  /**
-   * The charge after the run's tree climbed past its measured charge: its
-   * plan (T14116, T14281). Absent while it holds `footprintBytes`.
-   */
+  /** Current reservation after a live adjustment. Defaults to `footprintBytes`. */
   readonly chargedBytes?: number;
-  /** The largest tree RSS measured while admitted (T14116). */
+  /** The largest tree memory measurement while admitted (T14116). */
   readonly measuredPeakBytes?: number;
+  /**
+   * True for a bounded `--class light` run with enforced heap, single-worker,
+   * and 1.5 GiB tree ceiling (T15243, D11296 Q9 Option C).
+   */
+  readonly boundedLight?: boolean;
 }
 
 /** A holder's child process: its pid and start time (`null` when `ps` could not say). */
@@ -855,7 +1047,9 @@ function isEntry(v: unknown): v is LedgerEntry {
     Array.isArray(e.toolGroups) &&
     (e.chargedBytes === undefined ||
       (typeof e.chargedBytes === 'number' && Number.isFinite(e.chargedBytes))) &&
-    (e.planBytes === undefined || (typeof e.planBytes === 'number' && Number.isFinite(e.planBytes)))
+    (e.planBytes === undefined ||
+      (typeof e.planBytes === 'number' && Number.isFinite(e.planBytes))) &&
+    (e.boundedLight === undefined || typeof e.boundedLight === 'boolean')
   );
 }
 
@@ -875,6 +1069,11 @@ interface CachedPressure {
   readonly memAvailableBytes?: number | null;
   /** Memory was critical ({@link isCriticalMemory}, T14206). Absent in caches written before it. */
   readonly critical?: boolean;
+  /**
+   * Memory was critical for bounded `--class light` ({@link isCriticalMemoryForLight},
+   * T15243, D11296 Q9 Option C). Absent in caches written before it.
+   */
+  readonly criticalForLight?: boolean;
 }
 
 /** The ledger file, read. */
@@ -902,6 +1101,7 @@ function isCachedPressure(v: unknown): v is CachedPressure {
     typeof c.sampledAtMs === 'number' &&
     (c.backoff === undefined || typeof c.backoff === 'boolean') &&
     (c.critical === undefined || typeof c.critical === 'boolean') &&
+    (c.criticalForLight === undefined || typeof c.criticalForLight === 'boolean') &&
     (c.memAvailableBytes === undefined ||
       c.memAvailableBytes === null ||
       typeof c.memAvailableBytes === 'number') &&
@@ -979,6 +1179,16 @@ function readLedgerDoc(dir: string, strictRead = false): LedgerDoc {
  */
 export function readLedger(dir: string = admissionDir()): LedgerEntry[] {
   return readLedgerDoc(dir).entries;
+}
+
+/**
+ * Read the local admission snapshot for recovery. Never infer an idle machine
+ * from a corrupt, unreadable or newer ledger. This path never reaps a holder.
+ * @internal
+ */
+export function readRecoveryLedger(dir: string = admissionDir()) {
+  const { entries, foreign } = readLedgerDoc(dir, true);
+  return { entries, incomplete: foreign.length > 0 };
 }
 
 /**
@@ -1382,6 +1592,11 @@ export interface PassContext {
    * refuses, not even a small run starts through the latch.
    */
   readonly criticalMemory?: boolean;
+  /**
+   * Memory is critical for bounded `--class light` ({@link isCriticalMemoryForLight},
+   * T15243, D11296 Q9 Option C). Defaults to {@link criticalMemory} when absent.
+   */
+  readonly criticalMemoryForLight?: boolean;
 }
 
 /**
@@ -1402,7 +1617,9 @@ function firstFittingWaiter(
   if (typeof reclaimableBytes !== 'number' || !(reclaimableBytes > 0)) return null;
   return (
     entries
-      .filter((e) => e.state === 'waiting' && charged(e, capacityBytes) <= reclaimableBytes)
+      .filter(
+        (e) => e.state === 'waiting' && admissionCostBytes(e, capacityBytes) <= reclaimableBytes,
+      )
       .sort(queueOrder(nowMs))[0] ?? null
   );
 }
@@ -1453,35 +1670,57 @@ function admitOneWhenIdle(
 }
 
 /**
- * The progress guarantee while the memory gate refuses (T14206): one small
- * run at a time passes the latch, in queue order, when its charge fits the
- * reclaimable memory.
+ * The progress guarantee while the memory gate refuses (T14206, T15243): one
+ * small run at a time passes the latch, in queue order, when its charge fits
+ * the reclaimable memory.
  *
+ * - A bounded `--class light` run (`boundedLight === true`, T15243, D11296 Q9
+ *   Option C) passes whenever `criticalMemoryForLight !== true` and
+ *   `reclaimableBytes >= LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES` (2 GiB), even
+ *   when macOS dynamic swap >= 90% at `warning` level with >= 4 GiB reclaimable.
  * - A light run (charged {@link LIGHT_FOOTPRINT_BYTES} or less, not lowered
  *   from a heavier plan: a git push with no heavy hook, a global install,
- *   biome on named paths) passes whatever else CLEO runs.
- * - A run whose measured charge (T14281) is under {@link LIGHT_FOOTPRINT_BYTES}
- *   passes only while CLEO holds nothing: the pressure is someone else's.
+ *   biome on named paths) passes while `criticalMemory !== true`.
+ * - A run whose measured charge (T14281) is at or below
+ *   {@link LIGHT_FOOTPRINT_BYTES} (`<= LIGHT_FOOTPRINT_BYTES`, fixed in T15243)
+ *   passes while CLEO holds nothing and `criticalMemory !== true`.
  *
  * Larger waiters keep waiting, and get the external-pressure verdict (T14282).
- * The caller leaves this out while memory is critical.
  *
  * @param entries - the ledger.
  * @param ctx - the pass context (capacity, clock, reclaimable memory).
  */
 function admitSmallThroughLatch(entries: readonly LedgerEntry[], ctx: PassContext): LedgerEntry[] {
   if (entries.some((e) => e.state === 'admitted' && e.admittedBy === 'latch')) return [...entries];
+  const criticalGeneral = ctx.criticalMemory === true;
+  const criticalLight = ctx.criticalMemoryForLight ?? criticalGeneral;
+  if (criticalGeneral && criticalLight) return [...entries];
   const idle = (ctx.foreign?.count ?? 0) === 0 && !entries.some((e) => e.state === 'admitted');
+  const reclaimable = ctx.reclaimableBytes;
+  const lightReclaimableOk =
+    typeof reclaimable === 'number' && reclaimable >= LIGHT_PRESSURE_MIN_RECLAIMABLE_BYTES;
+  const boundedLight = (e: LedgerEntry): boolean =>
+    e.boundedLight === true &&
+    !criticalLight &&
+    lightReclaimableOk &&
+    e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
   const light = (e: LedgerEntry): boolean =>
-    e.planBytes === undefined && e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
+    !criticalGeneral &&
+    e.boundedLight !== true &&
+    e.planBytes === undefined &&
+    e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
   const measuredSmall = (e: LedgerEntry): boolean =>
-    e.planBytes !== undefined && e.footprintBytes < LIGHT_FOOTPRINT_BYTES;
+    !criticalGeneral && e.planBytes !== undefined && e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
   const candidates = entries.filter(
-    (e) => e.state === 'waiting' && (light(e) || (idle && measuredSmall(e))),
+    (e) => e.state === 'waiting' && (boundedLight(e) || light(e) || (idle && measuredSmall(e))),
+  );
+  const used = entries.reduce(
+    (sum, e) => (e.state === 'admitted' ? sum + admissionCostBytes(e, ctx.capacityBytes) : sum),
+    ctx.foreign?.bytes ?? 0,
   );
   const fitting = firstFittingWaiter(
     candidates,
-    ctx.reclaimableBytes,
+    Math.min(ctx.reclaimableBytes ?? 0, ctx.capacityBytes - used),
     ctx.capacityBytes,
     ctx.nowMs,
   );
@@ -1499,12 +1738,11 @@ function admitSmallThroughLatch(entries: readonly LedgerEntry[], ctx: PassContex
   );
 }
 
-function charged(entry: LedgerEntry, capacityBytes: number): number {
-  // T14281: the measured charge it was admitted with, raised to its plan when
-  // its tree climbed past it; never above the plan.
-  const asked = Math.max(0, entry.footprintBytes);
-  const plan = Math.max(asked, entry.planBytes ?? asked);
-  return Math.min(Math.max(asked, entry.chargedBytes ?? asked), plan, capacityBytes);
+/** Keep half of every live reduction unavailable for admission between tree samples. */
+export function admissionCostBytes(entry: LedgerEntry, capacityBytes: number): number {
+  const { chargedBytes } = entryCharge(entry);
+  const freed = Math.max(0, Math.min(entry.footprintBytes, capacityBytes) - chargedBytes);
+  return Math.min(chargedBytes + Math.ceil(freed / 2), capacityBytes);
 }
 
 /**
@@ -1590,7 +1828,7 @@ function latchCause(
     `one run at a time that fits the reclaimable memory is still admitted, in queue order, until pressure resumes ` +
     (fitting === null
       ? `(largest fitting run: none; reclaimable ${reclaim})`
-      : `(next run that fits: ${fitting.label} ${gib(charged(fitting, capacityBytes))}; reclaimable ${reclaim})`)
+      : `(next run that fits: ${fitting.label} ${gib(admissionCostBytes(fitting, capacityBytes))}; reclaimable ${reclaim})`)
   );
 }
 
@@ -1646,19 +1884,17 @@ function budgetPhrase(entry: LedgerEntry, budget: LedgerBudget, usedBytes = 0): 
  *
  * - Urgent entries first (T13921), then FIFO by `enqueuedAtMs`
  *   ({@link queueOrder}). A later entry may be admitted ahead of an older
- *   one that does not fit (backfill) until that older one has waited
- *   `reservationMs`; from then on nothing passes it.
+ *   one that does not fit (backfill), subject to the aging rules below.
  * - A footprint above the capacity is charged the capacity (it runs alone).
  * - Heavy runs (above {@link HEAVY_FOOTPRINT_BYTES}) take `share`: `half`
  *   halves the budget, `one` admits a single heavy run at a time (CPU
  *   saturated). Light runs take `lightShare` (memory alone), so CPU saturation
  *   never serialises them behind a heavy run (T13132). Either still admits the
  *   oldest waiting entry when nothing is admitted; `none` admits nothing.
- * - A head blocked by bytes past its reservation stops everything behind it,
- *   except up to {@link TINY_LANE_SLOTS} tiny runs ({@link LIGHT_FOOTPRINT_BYTES}
- *   or less) that fit the memory budget (T13367). The lane is open only until
- *   the head has waited {@link TINY_LANE_WINDOWS} reservation windows, and
- *   never for a head that needs the whole budget (T13389).
+ * - After one reservation window a byte-blocked head allows only single-worker
+ *   runs that fit now and can coexist with it once holders drain. After two,
+ *   only the bounded tiny lane remains. After {@link TINY_LANE_WINDOWS}, or
+ *   when the reserved head needs the whole budget, even that lane closes.
  * - A run nested in an admitted run (`parentId`, T13452) is considered first,
  *   past any blocked head, and its ancestors are left out of every check: its
  *   parent cannot finish until it runs, so it starts once it fits beside
@@ -1694,9 +1930,9 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
       const idle = admitOneWhenIdle(entries, ctx, entries);
       if (idle.some((e, i) => e !== entries[i])) return idle;
     }
-    // T14206: a small run passes the latch, one at a time, unless memory is
-    // critical; above the refuse line that is all that starts.
-    return ctx.criticalMemory === true ? [...entries] : admitSmallThroughLatch(entries, ctx);
+    // T14206 + T15243: a small or bounded `--class light` run passes the latch,
+    // one at a time, unless memory is critical for its tier.
+    return admitSmallThroughLatch(entries, ctx);
   }
   if (ctx.backoff === true) {
     // T14098: pressure cannot pause a never-paused run later, so at backoff it
@@ -1754,15 +1990,20 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   // can hold the whole capacity, more than the narrowed budget allows; a
   // two-file formatter must not wait behind them. Only then may a waiting
   // tiny run take the reserve past the capacity (at most TINY_LANE_SLOTS
-  // gigabytes), and never beside an exclusive run. At a full share the
+  // gigabytes), and never beside an exclusive run or into a burst reserve. At a full share the
   // capacity bounds the reserve as before (T13367), and the memory gate
   // (`none`) still admits nothing.
+  let hasBurstReserve = false;
   const narrowedOverfull = (): boolean =>
-    lightBudget < ctx.capacityBytes && used > lightBudget && exclusiveRunning === 0;
+    lightBudget < ctx.capacityBytes &&
+    used > lightBudget &&
+    exclusiveRunning === 0 &&
+    !hasBurstReserve;
   const reservedIds = new Set<string>();
   for (const e of entries) {
     if (e.state === 'admitted') {
-      const cost = charged(e, ctx.capacityBytes);
+      const cost = admissionCostBytes(e, ctx.capacityBytes);
+      if (cost < Math.min(e.footprintBytes, ctx.capacityBytes)) hasBurstReserve = true;
       if (isTiny(e)) tinyRunning++;
       // A reserve run still counts as running: the oldest-starts-when-idle rule
       // must not put a capacity-sized run beside it.
@@ -1788,7 +2029,7 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
     let a = w.parentId === undefined ? undefined : byId.get(w.parentId);
     while (a !== undefined && a.state === 'admitted' && !seen.has(a.id)) {
       seen.add(a.id);
-      const cost = charged(a, ctx.capacityBytes);
+      const cost = admissionCostBytes(a, ctx.capacityBytes);
       held.running++;
       if (reservedIds.has(a.id)) {
         held.reserved += cost;
@@ -1830,16 +2071,16 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   const fifoHeadId = byAge[0]?.id;
   const reserveOpen =
     oldestHead === undefined ||
-    (charged(oldestHead, ctx.capacityBytes) < ctx.capacityBytes &&
+    (admissionCostBytes(oldestHead, ctx.capacityBytes) < ctx.capacityBytes &&
       ctx.nowMs - oldestHead.enqueuedAtMs < reservationMs * TINY_LANE_WINDOWS);
   const admit = new Set<string>();
   let blocked = false;
   // Bytes held for a reserved heavy head that only the `one` rule blocks: light
   // runs may still pass it, but only within what is left after its share.
   let reservedForHead: number | null = null;
-  // A head blocked by bytes past its reservation stops every run behind it
-  // except the tiny lane (T13367).
-  let headBlocked = false;
+  // Remaining space beside a byte-blocked head for single-worker backfill.
+  let backfillBytes: number | null = null;
+  let tinyOnly = false;
   /** Admit `w` (every admission goes through here, so the counters stay true). */
   const take = (w: LedgerEntry, cost: number): void => {
     admit.add(w.id);
@@ -1854,16 +2095,17 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
   for (const w of waiting) {
     const held = ancestorsHeld(w);
     if (held.running === 0) continue;
-    const cost = charged(w, ctx.capacityBytes);
+    const cost = admissionCostBytes(w, ctx.capacityBytes);
     if (startable(w, cost, held)) take(w, cost);
   }
   for (const w of waiting) {
     if (admit.has(w.id)) continue;
-    const cost = charged(w, ctx.capacityBytes);
+    const cost = admissionCostBytes(w, ctx.capacityBytes);
     // T13587: the tiny reserve admits a tiny run wherever it waits; the memory
     // gate (`none`) still admits nothing.
     if (
       reserveOpen &&
+      (backfillBytes === null || cost <= backfillBytes) &&
       lightShare !== 'none' &&
       (reserveTakes(w, cost) ||
         (isTiny(w) && w.exclusive !== true && reserved < TINY_LANE_SLOTS && narrowedOverfull()))
@@ -1871,21 +2113,21 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
       admit.add(w.id);
       reserved++;
       reservedBytes += cost;
+      if (backfillBytes !== null) backfillBytes -= cost;
       tinyRunning++;
       running++;
       continue;
     }
-    if (headBlocked) {
-      // Only the tiny lane passes a byte-blocked head: a formatter on two
-      // files, within the memory budget, at most TINY_LANE_SLOTS at once.
+    if (backfillBytes !== null) {
       if (
-        isTiny(w) &&
-        tinyRunning < TINY_LANE_SLOTS &&
         w.exclusive !== true &&
-        lightShare !== 'none' &&
-        within(lightBudget, cost)
+        !isHeavy(w) &&
+        cost <= backfillBytes &&
+        (isTiny(w) ? tinyRunning < TINY_LANE_SLOTS : !tinyOnly) &&
+        fits(w, cost)
       ) {
         take(w, cost);
+        backfillBytes -= cost;
       }
       continue;
     }
@@ -1913,8 +2155,7 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
     if (!blocked && (w.priority !== 'urgent' || w.id === fifoHeadId)) {
       blocked = true;
       if (ctx.nowMs - w.enqueuedAtMs >= reservationMs) {
-        // A heavy head blocked by bytes stops everything behind it. One blocked
-        // only by CPU saturation (`one`) would starve light runs that cannot
+        // A head blocked only by CPU saturation (`one`) would starve light runs that cannot
         // delay it, so its bytes are reserved and light runs keep backfilling
         // around them (T13132, #1865 review MED-1).
         const cpuOnly =
@@ -1931,10 +2172,20 @@ export function schedulePass(entries: readonly LedgerEntry[], ctx: PassContext):
           // needs the whole budget (it starts only once nothing runs). Then
           // the lane closes, running work drains and the head starts: steady
           // small arrivals cannot starve it.
-          const laneOpen =
-            cost < lightBudget && ctx.nowMs - w.enqueuedAtMs < reservationMs * TINY_LANE_WINDOWS;
-          if (!laneOpen) break;
-          headBlocked = true;
+          const ageMs = ctx.nowMs - w.enqueuedAtMs;
+          if (cost >= lightBudget || ageMs >= reservationMs * TINY_LANE_WINDOWS) break;
+          const headBudget = isHeavy(w) ? heavyBudget : lightBudget;
+          // Only holders already running when the head queued are assumed to drain.
+          const backfilled = entries.reduce(
+            (sum, e) =>
+              admit.has(e.id) ||
+              (e.state === 'admitted' && (e.admittedAtMs ?? e.enqueuedAtMs) > w.enqueuedAtMs)
+                ? sum + admissionCostBytes(e, ctx.capacityBytes)
+                : sum,
+            0,
+          );
+          backfillBytes = headBudget - cost - backfilled;
+          tinyOnly = ageMs >= 2 * reservationMs;
           continue;
         }
         reservedForHead = cost;
@@ -1963,14 +2214,14 @@ export const TINY_LANE_SLOTS = 3;
  */
 export const TINY_LANE_WINDOWS = 3;
 
-/** Whether an entry is a tiny run (a formatter on named files): {@link LIGHT_FOOTPRINT_BYTES} or less. */
-function isTiny(e: Pick<LedgerEntry, 'footprintBytes'>): boolean {
-  return e.footprintBytes <= LIGHT_FOOTPRINT_BYTES;
+/** Shrinking a reservation never qualifies a heavy run for the tiny reserve. */
+function isTiny(e: LedgerEntry): boolean {
+  return Math.max(e.footprintBytes, e.chargedBytes ?? 0) <= LIGHT_FOOTPRINT_BYTES;
 }
 
-/** Whether an entry is a heavy (multi-process) run: above {@link HEAVY_FOOTPRINT_BYTES}. */
-function isHeavy(e: Pick<LedgerEntry, 'footprintBytes'>): boolean {
-  return e.footprintBytes > HEAVY_FOOTPRINT_BYTES;
+/** A smaller memory reservation does not reduce a run's worker count. */
+function isHeavy(e: LedgerEntry): boolean {
+  return Math.max(e.footprintBytes, e.chargedBytes ?? 0) > HEAVY_FOOTPRINT_BYTES;
 }
 
 // ---------------------------------------------------------------------------
@@ -2137,31 +2388,79 @@ export function describeHolders(
 
 /** What a ledger entry is charged, for status (T14116, T14281). */
 export interface EntryCharge {
-  /**
-   * What it holds now: the measured charge it was admitted with, or its plan
-   * (unmeasured, or raised when its tree climbed past the measured charge).
-   */
+  /** Current reservation, including live adjustments. */
   readonly chargedBytes: number;
   /** Its class plan (`planBytes`, else `footprintBytes`). */
   readonly plannedBytes: number;
-  /** The largest tree RSS measured while admitted, or `null` before any. */
+  /** The largest tree memory measurement while admitted, or `null` before any. */
   readonly measuredPeakBytes: number | null;
 }
 
 /**
- * An entry's current charge, its plan and its measured peak (T14116). The
- * current charge is never above the plan.
+ * An entry's current charge, its plan and its measured peak (T14116).
+ * Even a peak above the initial plan must count against the budget.
  *
  * @param e - a ledger entry.
  */
 export function entryCharge(e: LedgerEntry): EntryCharge {
   const asked = Math.max(0, e.footprintBytes);
   const plannedBytes = Math.max(asked, e.planBytes ?? asked);
+  // Only trust a reduction backed by a real measurement of a running tree.
+  const peak =
+    e.state === 'admitted' && Number.isFinite(e.measuredPeakBytes) ? (e.measuredPeakBytes ?? 0) : 0;
+  const floor = peak > 0 ? Math.min(asked, measuredFootprint(peak)) : asked;
   return {
-    chargedBytes: Math.min(Math.max(asked, e.chargedBytes ?? asked), plannedBytes),
+    chargedBytes: Math.max(peak, Math.min(Math.max(floor, e.chargedBytes ?? asked), plannedBytes)),
     plannedBytes,
     measuredPeakBytes: e.measuredPeakBytes ?? null,
   };
+}
+
+/** Read-only queue snapshot for `cleo run status`. Only ledger waiters have a position. */
+export function runStatus() {
+  const entries = readLedger();
+  const jobs = listRunJobs();
+  const capacityBytes = admissionCapacityBytes();
+  const waiting = entries.filter((e) => e.state === 'waiting').sort(queueOrder(Date.now()));
+  const positions = new Map(waiting.map((e, i) => [e.id, i + 1]));
+  const runners = new Map(jobs.map((job) => [job.pid, job]));
+  const rows = runAdmissionEntries(entries, jobs).map((e) => {
+    const charge = entryCharge(e);
+    const reservedBytes = e.state === 'admitted' ? Math.min(capacityBytes, charge.chargedBytes) : 0;
+    const measuredRssBytes = runners.get(e.pid)?.measuredRssBytes ?? null;
+    runners.delete(e.pid);
+    return {
+      id: e.id,
+      pid: e.pid,
+      label: e.label,
+      state: e.state,
+      queuePosition: positions.get(e.id) ?? null,
+      plannedBytes: charge.plannedBytes,
+      requestedBytes: e.footprintBytes,
+      reservedBytes,
+      burstReserveBytes:
+        e.state === 'admitted' ? admissionCostBytes(e, capacityBytes) - reservedBytes : 0,
+      measuredRssBytes,
+      measuredPeakBytes: charge.measuredPeakBytes,
+    };
+  });
+  // Nested runs sharing a grant and governor-only jobs hold no ledger bytes.
+  for (const job of runners.values()) {
+    rows.push({
+      id: job.id,
+      pid: job.pid,
+      label: `run:${job.class}`,
+      state: 'admitted',
+      queuePosition: null,
+      plannedBytes: 0,
+      requestedBytes: 0,
+      reservedBytes: 0,
+      burstReserveBytes: 0,
+      measuredRssBytes: job.measuredRssBytes ?? null,
+      measuredPeakBytes: null,
+    });
+  }
+  return { capacityBytes, jobs: rows };
 }
 
 /**
@@ -2207,7 +2506,7 @@ function programOf(command: string): string | null {
   for (const token of command.trim().split(/\s+/)) {
     if (token.startsWith('-') || token.includes('=')) continue;
     const base = token.split('/').pop() ?? token;
-    if (/^(node|bash|sh|zsh|env|nice|nohup|time|python3?)$/.test(base)) continue;
+    if (/^(node|bash|dash|sh|zsh|env|nice|nohup|time|python3?)$/.test(base)) continue;
     return base;
   }
   return null;
@@ -2317,6 +2616,8 @@ export interface AdmissionRequest {
   readonly urgent?: boolean;
   /** Never paused once running: at backoff it starts only by the idle rule (T14098). */
   readonly neverPause?: boolean;
+  /** Bounded `--class light` run (T15243, D11296 Q9 Option C). */
+  readonly boundedLight?: boolean;
 }
 
 /** How to wait, and where to report. */
@@ -2359,6 +2660,11 @@ export interface AdmitOptions {
   readonly facts?: ProcessFacts;
   /** Pid probe for liveness (tests). */
   readonly probe?: PidProbe;
+  /**
+   * Process-table reader for wait-cycle detection in holder reports (tests, T15301).
+   * @defaultValue reads the host process table via `ps`
+   */
+  readonly processTable?: () => ReadonlyMap<number, { ppid: number; command: string }> | null;
   /** The requesting pid (tests). @defaultValue process.pid */
   readonly pid?: number;
   /** Clock (tests). @defaultValue Date.now */
@@ -2409,11 +2715,12 @@ export interface AdmissionGrant {
   /** `idle` when the idle rule admitted it (T14088, T14098). */
   readonly admittedBy?: 'idle' | 'latch';
   /**
-   * Report the run's tree RSS (T14116, T14281): a climb past the measured
-   * charge the run was admitted with restores its plan; a charge never falls
-   * while held. Absent or a no-op on a pass-through grant.
+   * Report tree memory to adjust the reservation against the running peak.
+   * Supply elapsed running time only for a complete physical footprint.
+   * RSS alone can raise the reservation but cannot lower it.
+   * Absent or a no-op on a pass-through grant.
    */
-  observeRss?(rssBytes: number): void;
+  observeRss?(rssBytes: number, footprintRunMs?: number): void;
   /**
    * Drain queued updates and give the share back within the cleanup bound.
    * On timeout the retry, or the reaper after process exit, owns retirement.
@@ -2576,19 +2883,21 @@ async function sampleShare(
       reading,
       sampledAtMs: nowMs,
       backoff,
-      memAvailableBytes: sample.memAvailableBytes,
+      memAvailableBytes: sample.darwinMemory?.reclaimableBytes ?? sample.memAvailableBytes,
       critical: isCriticalMemory(sample),
+      criticalForLight: isCriticalMemoryForLight(sample),
     },
   };
 }
 
 /**
- * A refusing reading with the host's largest memory users (T13914), reusing
- * the last probe for {@link TOP_MEMORY_REUSE_MS} (a failed one for
+ * A refusing reading with the host's largest memory users (T13914, T15243),
+ * reusing the last probe for {@link TOP_MEMORY_REUSE_MS} (a failed one for
  * {@link TOP_MEMORY_FAILED_REUSE_MS}) so a long refusal costs one probe per
- * window, not one per pass. Only a waiting admission probes (`probe`);
- * release, reap and remove carry the last list forward and never run the
- * probe (T13964).
+ * window, not one per pass. Multi-process apps (e.g. multiple Roblox Studio
+ * windows) are aggregated after filtering out CLEO's own processes. Only a
+ * waiting admission probes (`probe`); release, reap and remove carry the last
+ * list forward and never run the probe (T13964).
  */
 function withTopConsumers(
   reading: MemoryPressureReading,
@@ -2608,12 +2917,18 @@ function withTopConsumers(
   if (cleoEntries === null) {
     return last !== undefined ? { ...reading, topConsumers: last } : reading;
   }
-  // Ask for more than are named: CLEO's own runs are left out (T13965).
-  const probed = (opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT * 3)))();
+  // Ask for enough raw rows so multi-process apps aggregate accurately after
+  // leaving out CLEO's own runs (T13965, T15243).
+  const probed = (opts.topMemory ?? (() => topMemoryConsumers(TOP_MEMORY_COUNT * 10)))();
   const outside = probed === null ? null : outsideCleo(probed, cleoEntries, opts);
   const cwdOf = opts.cwdOf ?? (opts.topMemory === undefined ? processCwds : undefined);
-  const processes =
-    outside === null || cwdOf === undefined ? outside : withProjects(outside, cwdOf);
+  const named =
+    outside === null
+      ? null
+      : cwdOf === undefined
+        ? outside
+        : withProjects(outside.slice(0, TOP_MEMORY_COUNT * 5), cwdOf);
+  const processes = named === null ? null : aggregateMemoryConsumers(named, TOP_MEMORY_COUNT);
   return {
     ...reading,
     topConsumers:
@@ -2626,7 +2941,9 @@ function withTopConsumers(
 /**
  * The memory users outside CLEO's own runs (T13965): a ledger entry's pid,
  * a process in one of its tool groups, and this process are CLEO's, so a
- * wait names what else took the memory. At most {@link TOP_MEMORY_COUNT}.
+ * wait names what else took the memory. Returned un-truncated so callers can
+ * aggregate multi-process apps before taking the top {@link TOP_MEMORY_COUNT}
+ * (T15243).
  */
 function outsideCleo(
   processes: readonly MemoryConsumer[],
@@ -2636,18 +2953,16 @@ function outsideCleo(
   const pids = new Set([opts.pid ?? process.pid, ...entries.map((e) => e.pid)]);
   const left = processes.filter((p) => !pids.has(p.pid));
   const groups = new Set(entries.flatMap((e) => e.toolGroups));
-  if (groups.size === 0) return left.slice(0, TOP_MEMORY_COUNT);
+  if (groups.size === 0) return left;
   // One `ps` for every candidate's group, never one per process (T13965).
   const injected = opts.facts?.groupOf;
   const batch = injected === undefined ? processGroupsOf(left.map((p) => p.pid)) : null;
   const groupOf = (pid: number): number | undefined =>
     batch !== null ? batch.get(pid) : (injected?.(pid) ?? undefined);
-  return left
-    .filter((p) => {
-      const g = groupOf(p.pid);
-      return g === undefined || !groups.has(g);
-    })
-    .slice(0, TOP_MEMORY_COUNT);
+  return left.filter((p) => {
+    const g = groupOf(p.pid);
+    return g === undefined || !groups.has(g);
+  });
 }
 
 function isFresh(cached: CachedPressure, nowMs: number): boolean {
@@ -2710,6 +3025,7 @@ function reapAndSchedule(
       reclaimableBytes: reading?.memAvailableBytes ?? cached?.memAvailableBytes ?? null,
       backoff: cached?.backoff === true,
       criticalMemory: cached?.critical === true,
+      criticalMemoryForLight: cached?.criticalForLight ?? cached?.critical === true,
     }),
     foreign,
     pressure: sampled ?? doc.pressure,
@@ -2795,7 +3111,10 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
       return at;
     },
   };
-  const rides = (p: LedgerEntry): boolean => isHeavy(p) || p.footprintBytes >= req.footprintBytes;
+  const rides = (p: LedgerEntry): boolean => {
+    const held = entryCharge(p).chargedBytes;
+    return held > HEAVY_FOOTPRINT_BYTES || held >= req.footprintBytes;
+  };
   const parent = enclosingGrant(readLedger(dir), pid, env, facts);
   if (
     parent !== null &&
@@ -2812,7 +3131,12 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     nonce: randomBytes(12).toString('hex'),
     pid,
     host: hostname(),
-    startedAt: pid === process.pid ? ownProcessStartedAt() : probe.startedAt(pid),
+    startedAt:
+      opts.probe !== undefined
+        ? opts.probe.startedAt(pid)
+        : pid === process.pid
+          ? ownProcessStartedAt()
+          : probe.startedAt(pid),
     label: req.label,
     // T14208: never persist an environment assignment or a secret.
     command: redactCommandLine(req.command ?? process.argv.slice(1).join(' ')),
@@ -2833,6 +3157,7 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     ...(req.exclusive === true ? { exclusive: true } : {}),
     ...(req.urgent === true ? { priority: 'urgent' as const } : {}),
     ...(req.neverPause === true ? { neverPause: true } : {}),
+    ...(req.boundedLight === true ? { boundedLight: true } : {}),
   };
 
   const deadline = t0 + timeoutMs;
@@ -2941,7 +3266,7 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
             ? `another full build holds the machine-wide full-build slot (${exclusiveHolder.label} pid ` +
               `${exclusiveHolder.pid}); one runs at a time, whatever its size${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`
             : `machine budget in use: ${gib(load.bytes)} of ${budgetPhrase(entry, ledgerBudget(doc.pressure, capacityBytes), load.bytes)} by ${load.runs} run(s); ` +
-              `this run needs ${gib(charged(entry, capacityBytes))}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`;
+              `this run needs ${gib(admissionCostBytes(entry, capacityBytes))}${ahead > 0 ? `; ${ahead} waiting ahead` : ''}`;
     return {
       reason,
       retryAfterMs: reading !== null ? MEMORY_GATE_RETRY_AFTER_MS : 2_000,
@@ -2988,13 +3313,23 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
     let lastKeepAliveAt = Number.NEGATIVE_INFINITY;
     let reading = first.reading;
     let seenDoc = first.doc;
-    // T14282: since when the gate has refused above its refuse line while CLEO
-    // held nothing. The pressure is then another program's: say so and stop.
-    let externalSince: number | null = null;
+    // T14282 + T15243: cumulative time held by external memory pressure
+    // (ignores latch-admitted light runs and tolerates brief <30s flickers).
+    let externalHold = INITIAL_EXTERNAL_HOLD;
     const externalAfterMs = opts.externalPressureAfterMs ?? EXTERNAL_PRESSURE_AFTER_MS;
     for (;;) {
-      externalSince = externallyHeld(reading, seenDoc) ? (externalSince ?? now()) : null;
-      if (reading !== null && externalSince !== null && now() - externalSince >= externalAfterMs) {
+      const tickNow = now();
+      const liveReading = reading !== null ? (seenDoc.pressure?.reading ?? reading) : null;
+      externalHold = updateExternalHold(
+        externalHold,
+        isExternallyHeld(liveReading, seenDoc.entries, seenDoc.foreign.length),
+        tickNow,
+      );
+      if (
+        liveReading !== null &&
+        externalHold.wasHeld &&
+        externalHold.accumulatedMs >= externalAfterMs
+      ) {
         const raced = await leave();
         checkQueue();
         if (raced !== null)
@@ -3002,8 +3337,8 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
         return {
           admitted: false,
           refusal: {
-            ...refusal(seenDoc, reading),
-            externalPressure: externalPressureDetails(reading, now() - t0),
+            ...refusal(seenDoc, liveReading),
+            externalPressure: externalPressureDetails(liveReading, now() - t0),
           },
         };
       }
@@ -3012,14 +3347,30 @@ async function admitInner(req: AdmissionRequest, opts: AdmitOptions): Promise<Ad
         await opts.keepAlive().catch(() => undefined);
         checkQueue();
       }
-      // T13965: the first waiting line already says when the wait gives up.
-      if (reading !== null) {
-        opts.memoryPressure?.waiting(reading, now() - t0, timeoutMs - (now() - t0));
+      // T13965 + T15243: report queue position (position N of M) and live
+      // aggregated external holders immediately on t=0 and each notice interval.
+      if (liveReading !== null) {
+        opts.memoryPressure?.waiting(
+          liveReading,
+          now() - t0,
+          timeoutMs - (now() - t0),
+          queuePositionOf(seenDoc.entries, entry, now()),
+        );
       }
       if (now() - lastReportAt >= LEDGER_HOLDER_REPORT_MS && opts.notice) {
         lastReportAt = now();
         opts.notice(
-          holderReport(first.doc, entry, pid, now() - t0, capacityBytes, now(), timeoutMs, probe),
+          holderReport(
+            seenDoc,
+            entry,
+            pid,
+            now() - t0,
+            capacityBytes,
+            now(),
+            timeoutMs,
+            probe,
+            opts.processTable,
+          ),
         );
       }
       const remaining = timeoutMs - (now() - t0);
@@ -3112,14 +3463,42 @@ function passDue(
   return opts.sample !== undefined || pressure === null || !isFresh(pressure, nowMs);
 }
 
+/** Compute 1-based queue position and total waiting count for `mine` from `entries` (T15243). */
+function queuePositionOf(
+  entries: readonly LedgerEntry[],
+  mine: LedgerEntry,
+  nowMs: number,
+): MemoryGateQueuePosition {
+  const ahead = waitingAhead(entries, mine, nowMs);
+  const waitingCount = entries.filter((e) => e.state === 'waiting').length;
+  const includesMine = entries.some((e) => e.id === mine.id && e.state === 'waiting');
+  return {
+    position: ahead + 1,
+    total: Math.max(ahead + 1, includesMine ? waitingCount : waitingCount + 1),
+  };
+}
+
 /**
  * Whether the memory gate holds the queue for a program outside CLEO
- * (T14282): it refuses above its refuse line (not merely latched below it),
- * and CLEO holds nothing — no admitted run, no entry of another CLEO version.
+ * (T14282, T15243): it refuses above its refuse line (not merely latched below
+ * it), and CLEO holds no blocking run — ignoring small/bounded light runs
+ * admitted through the latch (`admittedBy === 'latch'`) so light checks cannot
+ * reset a heavy waiter's external-pressure fail-fast timer.
+ *
+ * @param reading - Current memory gate reading, or `null` when admitting.
+ * @param entries - Current ledger entries.
+ * @param foreignCount - Count of entries from another CLEO version.
+ * @returns `true` when external memory pressure holds heavy waiters.
  */
-function externallyHeld(reading: MemoryPressureReading | null, doc: LedgerDoc): boolean {
+export function isExternallyHeld(
+  reading: MemoryPressureReading | null,
+  entries: readonly LedgerEntry[],
+  foreignCount = 0,
+): boolean {
   if (reading === null || isLatchedBelowRefuse(reading)) return false;
-  return doc.foreign.length === 0 && !doc.entries.some((e) => e.state === 'admitted');
+  return (
+    foreignCount === 0 && !entries.some((e) => e.state === 'admitted' && e.admittedBy !== 'latch')
+  );
 }
 
 /**
@@ -3141,6 +3520,8 @@ export function externalPressureDetails(
       rssBytes: p.footprintBytes,
       // Read back from the shared ledger file: only a string is a project.
       ...(typeof p.project === 'string' && p.project !== '' ? { project: p.project } : {}),
+      ...(typeof p.count === 'number' && p.count > 1 ? { count: p.count } : {}),
+      ...(Array.isArray(p.pids) && p.pids.length > 1 ? { pids: p.pids } : {}),
     })),
     expectedAdmitAt: null,
     waitedMs,
@@ -3156,7 +3537,7 @@ function budgetLoad(
   const admitted = doc.entries.filter((e) => e.state === 'admitted');
   const foreign = foreignLoad(doc.foreign, capacityBytes);
   return {
-    bytes: admitted.reduce((n, e) => n + charged(e, capacityBytes), 0) + foreign.bytes,
+    bytes: admitted.reduce((n, e) => n + admissionCostBytes(e, capacityBytes), 0) + foreign.bytes,
     runs: admitted.length + foreign.count,
   };
 }
@@ -3203,6 +3584,10 @@ function holderReport(
   nowMs: number,
   timeoutMs: number,
   probe: PidProbe,
+  readProcessTable: () => ReadonlyMap<
+    number,
+    { ppid: number; command: string }
+  > | null = processTable,
 ): string {
   const holders = doc.entries.filter((e) => e.state === 'admitted');
   const used = budgetLoad(doc, capacityBytes).bytes;
@@ -3220,7 +3605,7 @@ function holderReport(
         `gives up in ${age(Math.max(0, timeoutMs - waitedMs))}.`,
     );
   }
-  const table = holders.length > 0 ? processTable() : null;
+  const table = holders.length > 0 ? readProcessTable() : null;
   const cycle = table ? suspectCycle(pid, holders, table) : null;
   if (cycle) lines.push(cycle);
   return lines.join(' ');
@@ -3281,6 +3666,18 @@ export async function awaitAdmissionCleanup(
   }
 }
 
+/** Freeing bytes never reopens the queue on a stale or missing pressure reading. */
+function scheduleIfFresh(doc: LedgerDoc, capacityBytes: number, nowMs: number): LedgerDoc {
+  const verdict = doc.pressure;
+  if (verdict === null || !isFresh(verdict, nowMs)) return doc;
+  return reapAndSchedule(
+    doc,
+    NO_DEAD,
+    { capacityBytes, share: verdict.share, lightShare: verdict.lightShare ?? verdict.share, nowMs },
+    null,
+  );
+}
+
 /**
  * Change an admitted entry's charge and schedule in the same pass (T14116):
  * budget a lowered charge frees admits waiters at once. Best effort: a failed
@@ -3300,8 +3697,7 @@ async function rechargeLedgerEntry(
     signal.throwIfAborted();
     const before = readLedgerDoc(dir);
     if (!before.entries.some((e) => e.id === entry.id && e.state === 'admitted')) return false;
-    const nowMs = now();
-    const { share, lightShare, sampled } = await sampleShare(opts, before.pressure, nowMs);
+    const { sampled } = await sampleShare(opts, before.pressure, now());
     const capacityBytes = opts.capacityBytes ?? admissionCapacityBytes();
     return await withLedger(
       dir,
@@ -3309,13 +3705,13 @@ async function rechargeLedgerEntry(
         if (!doc.entries.some((e) => e.id === entry.id && e.state === 'admitted')) {
           return { doc: null, result: false };
         }
+        const pressure =
+          sampled && (!doc.pressure || sampled.sampledAtMs >= doc.pressure.sampledAtMs)
+            ? sampled
+            : doc.pressure;
+        const entries = doc.entries.map((e) => (e.id === entry.id ? patch(e) : e));
         return {
-          doc: reapAndSchedule(
-            { ...doc, entries: doc.entries.map((e) => (e.id === entry.id ? patch(e) : e)) },
-            NO_DEAD,
-            { capacityBytes, share, lightShare, nowMs },
-            sampled,
-          ),
+          doc: scheduleIfFresh({ ...doc, entries, pressure }, capacityBytes, now()),
           result: true,
         };
       },
@@ -3372,25 +3768,7 @@ async function releaseLedgerEntry(
             entries: doc.entries.filter((e) => e.id !== entry.id),
             foreign: doc.foreign.filter((e) => e.id !== entry.id),
           };
-          const nowMs = now();
-          const verdict = doc.pressure;
-          return {
-            doc:
-              verdict !== null && isFresh(verdict, nowMs)
-                ? reapAndSchedule(
-                    removed,
-                    NO_DEAD,
-                    {
-                      capacityBytes,
-                      share: verdict.share,
-                      lightShare: verdict.lightShare ?? verdict.share,
-                      nowMs,
-                    },
-                    null,
-                  )
-                : removed,
-            result: undefined,
-          };
+          return { doc: scheduleIfFresh(removed, capacityBytes, now()), result: undefined };
         },
         signal,
         true,
@@ -3481,15 +3859,13 @@ function holdGrant(
   // T14116: what the run's tree measured, and the charge it holds now.
   let peakBytes = 0;
   let samples = 0;
-  // `chargedBytes` is the charge last decided; `writtenBytes` the one the
-  // ledger holds. A raise to the plan takes effect at once and its write runs
-  // after any earlier one, so a measurement taken while a write is in flight
-  // is judged against the charge already decided (T14281: a charge never falls
-  // while held).
+  let firstFootprintRunMs: number | undefined;
+  // Keep historical charges and a restored plan as floors for the rest of the run.
+  let canShrink = entry.planBytes === undefined && entry.footprintBytes > LIGHT_FOOTPRINT_BYTES;
   let chargedBytes = entry.footprintBytes;
   let writtenBytes = entry.footprintBytes;
   const measured = (e: LedgerEntry): LedgerEntry =>
-    samples > 0 ? { ...e, measuredPeakBytes: peakBytes } : e;
+    peakBytes > 0 ? { ...e, measuredPeakBytes: peakBytes } : e;
   const timer = setInterval(() => {
     update((e) => measured({ ...e, heartbeatAtMs: now() }));
   }, LEDGER_HEARTBEAT_MS);
@@ -3506,23 +3882,38 @@ function holdGrant(
     waitedMs,
     footprintBytes: entry.footprintBytes,
     ...(entry.admittedBy !== undefined ? { admittedBy: entry.admittedBy } : {}),
-    observeRss: (rssBytes) => {
-      if (released || !Number.isFinite(rssBytes) || rssBytes < 0) return;
-      samples++;
+    observeRss: (rssBytes, footprintRunMs) => {
+      if (released || !Number.isFinite(rssBytes) || rssBytes <= 0) return;
       peakBytes = Math.max(peakBytes, rssBytes);
+      let observedMs = 0;
+      if (canShrink && footprintRunMs !== undefined && Number.isFinite(footprintRunMs)) {
+        firstFootprintRunMs ??= footprintRunMs;
+        samples++;
+        observedMs = footprintRunMs - firstFootprintRunMs;
+      }
       const next = nextCharge({
         planBytes: entry.planBytes ?? entry.footprintBytes,
         chargedBytes,
-        rssBytes,
+        rssBytes: peakBytes,
+        samples,
+        label: entry.label,
+        observedMs,
       });
-      if (next === null) return;
-      const patch = (e: LedgerEntry): LedgerEntry => ({ ...measured(e), chargedBytes: next });
-      chargedBytes = next;
+      if (next !== null) {
+        chargedBytes = next;
+        canShrink = false;
+      }
+      if (chargedBytes === writtenBytes && next === null) return;
       writes = writes.then(async () => {
+        if (chargedBytes === writtenBytes) return;
+        // A burst during pressure sampling or lock contention supersedes a pending cut.
+        let applied = writtenBytes;
+        const patch = (e: LedgerEntry): LedgerEntry => {
+          applied = chargedBytes;
+          return { ...measured(e), chargedBytes: applied };
+        };
         if (await rechargeLedgerEntry(entry, dir, opts, patch, stopWrites.signal))
-          writtenBytes = next;
-        // A failed write keeps the ledger's charge; the next measurement decides again.
-        else if (chargedBytes === next) chargedBytes = writtenBytes;
+          writtenBytes = applied;
       });
     },
     recordChild: (child) => {

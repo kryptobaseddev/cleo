@@ -21,6 +21,10 @@ vi.hoisted(() => {
   delete process.env['CLEO_OWNER_OVERRIDE'];
 });
 
+import {
+  startTestSigningBroker,
+  type TestSigningBrokerEnv,
+} from '../../identity/__tests__/test-signing-broker.js';
 import { enrollOwner } from '../../security/override-cap-setting.js';
 import { grantOwnerApproval, OWNER_APPROVAL_AUDIT_FILE } from '../../security/owner-approval.js';
 import { createOwnerAuthVerifier } from '../../security/owner-override-auth.js';
@@ -33,6 +37,7 @@ const LEAD_SESSION = 'ses_lead_t14928';
 let root = '';
 let home = '';
 let sessions = 0;
+let signingBroker: TestSigningBrokerEnv | null = null;
 const saved = {
   stdin: process.stdin.isTTY,
   stderr: process.stderr.isTTY,
@@ -49,10 +54,15 @@ function owner() {
   return { password: 'pw', session: { id, name: id, token: createOwnerAuthVerifier('pw') } };
 }
 
-/** Owner phase: enroll and sign an approval for TASK / qaPassed. */
+/** Owner phase: enroll, commit on the default branch (T15381), and sign an approval for TASK / qaPassed. */
 async function ownerApproves(): Promise<string> {
   const enrolled = await enrollOwner(root, owner());
   if (!enrolled.ok) throw new Error(enrolled.message);
+  execFileSync('git', ['add', '.cleo/owner-settings.json'], { cwd: root, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-q', '-m', 'commit owner enrollment'], {
+    cwd: root,
+    stdio: 'ignore',
+  });
   const granted = await grantOwnerApproval(root, {
     ...owner(),
     tasks: [TASK],
@@ -86,6 +96,11 @@ beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'oa-verify-'));
   home = mkdtempSync(join(tmpdir(), 'oa-verify-home-'));
   process.env['CLEO_HOME'] = home;
+  signingBroker = await startTestSigningBroker({
+    sessionId: LEAD_SESSION,
+    agentId: 'lead-t14928',
+    role: 'lead',
+  });
   // Count every override against the cap, even from a worktree path.
   process.env['CLEO_OVERRIDE_EXEMPT_WORKTREE'] = '0';
   setTty(true);
@@ -128,7 +143,11 @@ beforeEach(async () => {
   );
 });
 
-afterEach(() => {
+afterEach(async () => {
+  if (signingBroker) {
+    await signingBroker.cleanup();
+    signingBroker = null;
+  }
   resetDbState();
   rmSync(root, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });

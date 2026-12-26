@@ -61,6 +61,8 @@ export const NEXUS_ACCOUNT_ERROR_CODES = [
   'E_NEXUS_INSUFFICIENT_SCOPE',
   /** A replica attach from a second device: 409 `replica-copied`. */
   'E_NEXUS_REPLICA_COPIED',
+  /** The current CLEO home cannot prove ownership of the local project replica. */
+  'E_NEXUS_REPLICA_HOME',
   /** Another cleo process holds the device file or an upgrade in flight; retry. */
   'E_NEXUS_BUSY',
   /** Several accounts hold a device credential on one origin and none was named. */

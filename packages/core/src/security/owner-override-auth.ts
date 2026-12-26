@@ -7,12 +7,18 @@
  *         derived from session_id + password, stored in sessions.owner_auth_token.
  * - L4b: CLEO_AGENT_ROLE fence — override is forbidden for worker|lead|subagent roles.
  *         Environment hash is captured at bootstrap; mutations are detected.
+ *         Guardrail only (T15381): a shell without CLEO_AGENT_ROLE passes; role is not authority.
  * - L4c: TTY requirement — override call requires stdin + stderr to be TTYs.
+ *         Guardrail only (T15381): a pty (such as Orca's) passes isTtyPresent(); TTY is not authority.
  * - L4d: Rate limit + webhook — max N overrides per session; every use appended to
  *         force-bypass.jsonl with correct agent_id + session_id; optional webhook POST.
  *
+ * The owner-auth password that derives the enrolled Ed25519 key is the only
+ * owner secret (T15381).
+ *
  * @task T1118
  * @task T1123
+ * @task T15381
  * @adr ADR-055
  */
 
@@ -237,13 +243,15 @@ export function verifyOwnerAuthPassword(
 /**
  * Check that stdin and stderr are both connected to a TTY.
  *
- * Override requires interactive use — piped or agent-driven invocations
- * are rejected at this gate.
+ * Guardrail against non-interactive/piped calls only (T15381): a pty such as
+ * Orca's passes this check, so TTY is NOT owner authority. The owner-auth
+ * password deriving the enrolled key is the only owner secret.
  *
  * @returns true when both TTY checks pass.
  *
  * @task T1118
  * @task T1123
+ * @task T15381
  */
 export function isTtyPresent(): boolean {
   return Boolean(process.stdin.isTTY) && Boolean(process.stderr.isTTY);

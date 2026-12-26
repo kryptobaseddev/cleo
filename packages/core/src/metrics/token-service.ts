@@ -295,13 +295,10 @@ function readOtelTokenUsage(
   };
 }
 
-async function tokenizerCount(
-  text: string,
-  provider: string,
+/** Reuse one local vocabulary for a batch of strings. Unavailable counts return null. */
+export async function loadTokenizer(
   model?: string,
-): Promise<number | null> {
-  if (!text) return 0;
-  if (provider !== 'openai') return null;
+): Promise<((text: string) => number | null) | null> {
   try {
     const mod = await import('js-tiktoken');
     const encoding =
@@ -312,10 +309,26 @@ async function tokenizerCount(
         : (
             mod as { getEncoding: (name: string) => { encode: (value: string) => number[] } }
           ).getEncoding('cl100k_base');
-    return encoding.encode(text).length;
+    return (text) => {
+      try {
+        return encoding.encode(text).length;
+      } catch {
+        return null;
+      }
+    };
   } catch {
     return null;
   }
+}
+
+async function tokenizerCount(
+  text: string,
+  provider: string,
+  model?: string,
+): Promise<number | null> {
+  if (!text) return 0;
+  if (provider !== 'openai') return null;
+  return (await loadTokenizer(model))?.(text) ?? null;
 }
 
 async function measureByTokenizer(

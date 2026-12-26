@@ -105,7 +105,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'tasks',
     operation: 'req.replace',
     description:
-      "Replace a typed requirement gate's definition in place, keeping its AC row and REQ-ID; the superseded gate is kept in AC history (T12988)",
+      'Replace a typed gate by REQ-ID or name an unnamed gate by its stored AC number. The criterion keeps its UID, ordinal and history.',
     tier: 1,
     idempotent: true,
     sessionRequired: true,
@@ -116,14 +116,15 @@ export const OPERATIONS: OperationDef[] = [
         name: 'req',
         type: 'string',
         required: true,
-        description: 'REQ-ID of the gate to replace',
+        description: 'Existing REQ-ID or the AC number of an unnamed gate, for example AC4',
         cli: { positional: true },
       },
       {
         name: 'gate',
         type: 'string',
         required: true,
-        description: 'Replacement AcceptanceGate JSON; its req must be absent or equal the REQ-ID',
+        description:
+          'Replacement gate JSON. Supply a unique non-AC "req" for an unnamed gate. For a named gate, omit "req" or repeat its ID.',
         cli: { flag: 'gate' },
       },
       {
@@ -311,6 +312,22 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description: 'Expand relation/doc lists while preserving compact MVI counts',
+      },
+      {
+        name: 'recentNotes',
+        type: 'number',
+        required: false,
+        description:
+          'Return 1 to 20 recent notes in task.notePage, oldest first. Notes can be superseded.',
+        cli: { flag: 'recent-notes' },
+      },
+      {
+        name: 'beforeNote',
+        type: 'number',
+        required: false,
+        description:
+          'With recentNotes, use notePage.nextBeforeNote for older notes. For later updates, follow notePage.newer.params until absent.',
+        cli: { flag: 'before-note' },
       },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -578,24 +595,95 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'query',
     domain: 'tasks',
     operation: 'find',
-    description: 'tasks.find (query)',
+    description:
+      'Search tasks. Supply query, id, or a filter (status, kind, label, parent or urgent=true).',
     tier: 0,
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Search text or a full task ID',
+        cli: { positional: true },
+      },
+      {
+        name: 'id',
+        type: 'string',
+        required: false,
+        description: 'Case-insensitive ID fragment',
+      },
+      {
+        name: 'exact',
+        type: 'boolean',
+        required: false,
+        description: 'Exact, case-sensitive title. Excludes fuzzy and non-title fields.',
+      },
+      {
+        name: 'fuzzy',
+        type: 'boolean',
+        required: false,
+        description: 'Also match character subsequences',
+      },
+      {
+        name: 'field',
+        type: 'string',
+        required: false,
+        description: 'Search one field (default title and description)',
+        enum: ['title', 'description', 'notes', 'id'],
+        cli: { flag: 'in' },
+      },
+      { name: 'status', type: 'string', required: false, description: 'Filter by task status' },
+      { name: 'kind', type: 'string', required: false, description: 'Filter by task kind' },
+      { name: 'label', type: 'string', required: false, description: 'Require this label' },
+      {
+        name: 'parent',
+        type: 'string',
+        required: false,
+        description: 'Direct children of a task or saga ID',
+      },
+      {
+        name: 'urgent',
+        type: 'boolean',
+        required: false,
+        description: 'Critical/high priority or P0/P1 severity',
+      },
+      {
+        name: 'openOnly',
+        type: 'boolean',
+        required: false,
+        description:
+          'Hide terminal tasks unless matching ID, exact title or status. CLI default unless --all.',
+      },
+      {
+        name: 'includeArchive',
+        type: 'boolean',
+        required: false,
+        description: 'Include archived tasks even with openOnly',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Maximum matches (default 20, 0 for all)',
+      },
+      { name: 'offset', type: 'number', required: false, description: 'Skip this many matches' },
+      {
+        name: 'fields',
+        type: 'string',
+        required: false,
+        description: 'Return only these comma-separated row fields',
+      },
+      {
+        name: 'verbose',
+        type: 'boolean',
+        required: false,
+        description: 'Request full task records',
+      },
+    ],
     mcpExposed: true,
-  },
-  {
-    gateway: 'query',
-    domain: 'tasks',
-    operation: 'tree',
-    description: 'tasks.tree (query)',
-    tier: 1,
-    idempotent: true,
-    sessionRequired: false,
-    requiredParams: [],
-    params: [],
   },
   {
     gateway: 'query',
@@ -1017,12 +1105,20 @@ export const OPERATIONS: OperationDef[] = [
     gateway: 'query',
     domain: 'session',
     operation: 'status',
-    description: 'session.status (query)',
+    description: 'Show current or selected session status without rebinding',
     tier: 0,
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'sessionId',
+        type: 'string',
+        required: false,
+        description: 'Session ID to inspect',
+        cli: { flag: 'session' },
+      },
+    ],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
   },
   {
@@ -1112,6 +1208,144 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'session',
+    operation: 'job.list',
+    description:
+      'Inspect local registered jobs, process state and restart holds. Use id for one job.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'id', type: 'string', required: false, description: 'Registered job id' },
+      {
+        name: 'gone',
+        type: 'boolean',
+        required: false,
+        description: 'Only jobs whose process is gone, including held jobs',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
+    operation: 'directive.list',
+    description:
+      'List standing lead directives with their state: current, superseded or retired. Read only.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'taskId', type: 'string', required: false, description: 'Only this root task' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
+    operation: 'board',
+    description:
+      'Resume or continue any project. First call with only lead=true. Check the current lead, saved next steps, holds and review order. For a separate task list, omit lead. Read only. No IDs required.',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'state',
+        type: 'string',
+        required: false,
+        enum: ['active', 'paused', 'waiting-on-owner', 'blocked', 'ready', 'proposed'],
+        description: 'Filter the task page by board state',
+      },
+      {
+        name: 'limit',
+        type: 'number',
+        required: false,
+        description: 'Page size, 1 to 500 for tasks and Git or 1 to 50 for jobs, default 50',
+      },
+      {
+        name: 'cursor',
+        type: 'string',
+        required: false,
+        description:
+          'Continue tasks with tasks.coverage.nextCursor, read only epic rollups with epics.coverage.nextCursor or continue jobs with coverage.nextCursor',
+      },
+      {
+        name: 'lead',
+        type: 'boolean',
+        required: false,
+        description:
+          'For lead recovery set true alone. No transfer. Add prs=true for live PRs or mbx=false offline. Retain the result and repeat the same flags with cursor=refreshCursor for a replacement on change, or cursor=recheckCursor to reject changes.',
+      },
+      {
+        name: 'crashCheckpoint',
+        type: 'boolean',
+        required: false,
+        description:
+          'Read the saved crash checkpoint with lead=true. Only cursor may be added for previous, tasks or workers. No transfer.',
+      },
+      {
+        name: 'resume',
+        type: 'boolean',
+        required: false,
+        description:
+          'What cleo resume prints, without session recovery: the typed lead handoff in a few KB, or the board when there is none. Use only with prs=false or mbx=false to skip a source.',
+      },
+      {
+        name: 'workers',
+        type: 'boolean',
+        required: false,
+        description:
+          'Read active local Orca dispatches for this project, separately from registered jobs. Use alone or with the previous worker recheck cursor. Check coverage before relying on an empty list.',
+      },
+      {
+        name: 'jobs',
+        type: 'boolean',
+        required: false,
+        description:
+          'Inspect unowned, orphaned and stale jobs only. Use with limit and cursor, without state, gitCursor or live sources.',
+      },
+      {
+        name: 'compact',
+        type: 'boolean',
+        required: false,
+        description:
+          'Share repeated handoff text using $ref on the board or noteParts on lead checkpoints. Retain the entire result. Incompatible with jobs.',
+      },
+      {
+        name: 'gitCursor',
+        type: 'string',
+        required: false,
+        description: 'Continue Git rows separately with git.coverage.nextCursor',
+      },
+      {
+        name: 'gitPage',
+        type: 'boolean',
+        required: false,
+        description:
+          'Set false to skip the separate Git page and checkout status probes. Task branch evidence remains. Omit gitCursor when false.',
+      },
+      {
+        name: 'prs',
+        type: 'boolean',
+        required: false,
+        description:
+          'With lead, opt in to a fresh open PR head check. Otherwise read the GitHub merge queue by default. Set false to skip.',
+      },
+      {
+        name: 'mbx',
+        type: 'boolean',
+        required: false,
+        description: 'Read project mailbox task context by default. Set false to skip.',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'session',
     operation: 'briefing.show',
     description: 'session.briefing.show - Composite session-start context (query)',
     tier: 0,
@@ -1119,6 +1353,12 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [
+      {
+        name: 'prs',
+        type: 'boolean',
+        required: false,
+        description: 'Check PR states for saved actions',
+      },
       { name: 'maxNextTasks', type: 'number', required: false, description: 'Cap on next tasks' },
       { name: 'maxBugs', type: 'number', required: false, description: 'Cap on bugs' },
       { name: 'maxBlocked', type: 'number', required: false, description: 'Cap on blocked tasks' },
@@ -1405,6 +1645,21 @@ export const OPERATIONS: OperationDef[] = [
       },
       { name: 'lessons', type: 'boolean', required: false, description: 'Lessons only' },
       {
+        name: 'includePartial',
+        type: 'boolean',
+        required: false,
+        description:
+          'Include partial full-text matches and current project or owner lesson suggestions after stronger hits. Each fallback is marked partial.',
+        cli: { flag: '--include-partial' },
+      },
+      {
+        name: 'allowIncomplete',
+        type: 'boolean',
+        required: false,
+        description:
+          'Answer from the readable memory stores and name the others in unavailableScopes, instead of refusing partial recall',
+      },
+      {
         name: 'compact',
         type: 'boolean',
         required: false,
@@ -1444,9 +1699,9 @@ export const OPERATIONS: OperationDef[] = [
     params: [
       {
         name: 'ids',
-        type: 'string',
+        type: 'array',
         required: true,
-        description: 'ids parameter',
+        description: 'One or more BRAIN entry IDs, one per array item (e.g. ["O-1", "D-2"]).',
       },
     ] satisfies ParamDef[],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
@@ -1484,6 +1739,33 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
+  },
+  {
+    gateway: 'query',
+    domain: 'memory',
+    operation: 'decision.get',
+    description:
+      'memory.decision.get (query) — one decision by id, with the session and agent that recorded it (the agent id is a convention, not an attestation)',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['id'],
+    params: [
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Decision id (D###)',
+        cli: { positional: true },
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store to read: project (default) or global, the synced main brain',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   {
     gateway: 'query',
@@ -2099,6 +2381,13 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description:
           "The reviewing agent's id. Over cleo-rpc it is the authenticated caller's label and must equal it; omitted, the verdict uses the bound session's own agent handle",
+      },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          'Reject the verdict when its retained claim generation differs (task/v1 fencing)',
       },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -3149,6 +3438,13 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Optional default parent task ID applied when a task spec omits parent',
       },
       {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          "Reject the batch when the parent's retained claim generation differs (task/v1 fencing)",
+      },
+      {
         name: 'dryRun',
         type: 'boolean',
         required: false,
@@ -3206,7 +3502,47 @@ export const OPERATIONS: OperationDef[] = [
         enum: ['low', 'medium', 'high', 'critical'] as const,
         cli: { flag: 'priority', short: '-p' },
       },
-      { name: 'notes', type: 'string', required: false, description: 'Append a note entry' },
+      {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Append a note or an ordered JSON array of notes. Checkpoints take one note.',
+      },
+      {
+        name: 'checkpointPr',
+        type: 'number',
+        required: false,
+        description:
+          'Save one PR action. Separate subsequent PRs with "Queue after it:" and constraints with "Holds:".',
+      },
+      {
+        name: 'confirmDirection',
+        type: 'string',
+        required: false,
+        description:
+          'Confirm a pinned historical direction for review on checkpointPr, preserving the original constraints',
+        cli: { flag: 'confirm-direction' },
+      },
+      {
+        name: 'checkpointTask',
+        type: 'string',
+        required: false,
+        description: 'Save notes as the next action for a distinct open project task without a PR',
+      },
+      {
+        name: 'checkpointBlockers',
+        type: 'array',
+        required: false,
+        description: 'Holds to retain with checkpointPr or checkpointTask',
+        cli: { flag: 'blocker' },
+      },
+      {
+        name: 'retireHandoff',
+        type: 'boolean',
+        required: false,
+        description: 'Retire the saved lead handoff. A plain note always keeps it',
+        cli: { flag: 'retire-handoff' },
+      },
       {
         name: 'labels',
         type: 'array',
@@ -3400,6 +3736,13 @@ export const OPERATIONS: OperationDef[] = [
           'Optimistic-concurrency guard: fail with E_CONFLICT unless the task updatedAt still equals this value',
         cli: { flag: 'expected-updated-at' },
       },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          'Reject the update when its retained claim generation differs (task/v1 fencing)',
+      },
     ] satisfies ParamDef[],
     inputSchema: tasksUpdateInputContract,
     outputSchema: OUTPUT_CONTRACTS['tasks.update'],
@@ -3423,12 +3766,31 @@ export const OPERATIONS: OperationDef[] = [
         cli: { positional: true },
       },
       {
+        name: 'notes',
+        type: 'string',
+        required: false,
+        description: 'Optional completion note recorded on the task',
+      },
+      {
+        name: 'prNumber',
+        type: 'number',
+        required: false,
+        description: 'PR carrying the completion evidence',
+      },
+      {
         name: 'expectedUpdatedAt',
         type: 'string',
         required: false,
         description:
           'Optimistic-concurrency guard: fail with E_CONFLICT unless the task updatedAt still equals this value',
         cli: { flag: 'if-match' },
+      },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          'Reject completion when its retained claim generation differs (task/v1 fencing)',
       },
     ] satisfies ParamDef[],
     mcpExposed: true,
@@ -4317,6 +4679,18 @@ export const OPERATIONS: OperationDef[] = [
         required: false,
         description: "Take over another session's LIVE lease (audited)",
       },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description: 'Reject the claim when its retained generation differs (task/v1 fencing)',
+      },
+      {
+        name: 'note',
+        type: 'string',
+        required: false,
+        description: 'Optional progress note appended atomically with the claim renewal',
+      },
     ],
     mcpExposed: true,
   },
@@ -4363,6 +4737,33 @@ export const OPERATIONS: OperationDef[] = [
         type: 'boolean',
         required: false,
         description: "Release another session's lease (audited)",
+      },
+      {
+        name: 'expectedEpoch',
+        type: 'number',
+        required: false,
+        description:
+          'Reject the release when its retained claim generation differs (task/v1 fencing)',
+      },
+      {
+        name: 'reserveFor',
+        type: 'string',
+        required: false,
+        description:
+          'Reserve the released task for one full target mailbox address (task/v1 handoff)',
+      },
+      {
+        name: 'reserveUntil',
+        type: 'string',
+        required: false,
+        description:
+          'Reservation expiry, at most 15 minutes ahead and never past the intent horizon',
+      },
+      {
+        name: 'note',
+        type: 'string',
+        required: false,
+        description: 'Handoff note appended atomically with the release',
       },
     ],
     mcpExposed: true,
@@ -4443,6 +4844,100 @@ export const OPERATIONS: OperationDef[] = [
     sessionRequired: false,
     requiredParams: [],
     params: [],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'job.hold',
+    description:
+      'Withhold a local job from restart suggestions until explicitly released. Leaves the process alone.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Registered job id' },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why to wait and what to verify before release, up to 300 characters',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'job.release',
+    description:
+      'Clear the observed local restart hold after verifying its condition. Does not start a process.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'holdId'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Registered job id' },
+      {
+        name: 'holdId',
+        type: 'string',
+        required: true,
+        description: 'The current restartHold.id from session job list',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.add',
+    description:
+      'Record a standing directive that every later lead read shows in full until it is replaced or retired.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['text'],
+    params: [
+      { name: 'text', type: 'string', required: true, description: 'The whole instruction' },
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Root task it stands on (default: the declared continuation root)',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.replace',
+    description: 'Replace a current standing directive. The old one stays listed as superseded.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'text'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      { name: 'text', type: 'string', required: true, description: 'The whole new instruction' },
+      { name: 'reason', type: 'string', required: false, description: 'Why it changed' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'mutate',
+    domain: 'session',
+    operation: 'directive.retire',
+    description: 'Withdraw a current standing directive. It stays listed as retired.',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current directive id' },
+      { name: 'reason', type: 'string', required: true, description: 'Why it no longer applies' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
   // T9975 — per-agent session isolation: adopt rebinds env to a specific session.
   {
@@ -4685,6 +5180,38 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'mutate',
     domain: 'memory',
+    operation: 'usage.report',
+    description: 'Record explicit use or non-use of an existing memory for a project task',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['memoryId', 'taskId', 'used'],
+    params: [
+      {
+        name: 'memoryId',
+        type: 'string',
+        required: true,
+        description: 'Existing memory ID',
+        cli: { positional: true },
+      },
+      {
+        name: 'taskId',
+        type: 'string',
+        required: true,
+        description: 'Existing task in the current project',
+      },
+      {
+        name: 'used',
+        type: 'boolean',
+        required: true,
+        description: 'True if applied, false if explicitly unused',
+      },
+      { name: 'scope', type: 'string', required: false, description: 'project or global' },
+    ] satisfies ParamDef[],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'memory',
     operation: 'observe',
     description: 'memory.observe (mutate) — save observation to brain.db',
     tier: 0,
@@ -4696,14 +5223,27 @@ export const OPERATIONS: OperationDef[] = [
         name: 'text',
         type: 'string',
         required: true,
-        description: 'text parameter',
+        description: 'Observation text. For a lesson, explain why the rule applies.',
         cli: { positional: true },
+      },
+      {
+        name: 'type',
+        type: 'string',
+        required: false,
+        description: 'Observation category. Use lesson to save a reusable rule.',
+      },
+      {
+        name: 'title',
+        type: 'string',
+        required: false,
+        description: 'Short title. A lesson requires a one-line rule here.',
       },
       {
         name: 'scope',
         type: 'string',
         required: false,
-        description: 'Store to write: project (default) or global, the synced main brain (T13720)',
+        description:
+          'Lessons default to global (owner memory across projects). Use project for project rules. Other observations default to project.',
       },
     ] satisfies ParamDef[],
   },
@@ -4849,7 +5389,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'project or global for owner memory use in this project',
+      },
+    ] satisfies ParamDef[],
   },
   {
     gateway: 'query',
@@ -5210,6 +5757,55 @@ export const OPERATIONS: OperationDef[] = [
       },
     ],
     mcpExposed: true, // T14879: read-only, for agents without the CLI
+  },
+  // T15658 — replace or retire a lesson
+  {
+    gateway: 'mutate',
+    domain: 'memory',
+    operation: 'lesson.replace',
+    description:
+      'memory.lesson.replace (mutate) — store a new lesson and retire the current one it replaces',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'text', 'title'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current lesson to replace' },
+      { name: 'text', type: 'string', required: true, description: 'Why the new rule applies' },
+      { name: 'title', type: 'string', required: true, description: 'The new one-line rule' },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store holding the lesson: project or global (found by id when omitted)',
+      },
+    ],
+  },
+  {
+    gateway: 'mutate',
+    domain: 'memory',
+    operation: 'lesson.retire',
+    description:
+      'memory.lesson.retire (mutate) — retire a lesson that no longer applies; the row is kept as history',
+    tier: 1,
+    idempotent: false,
+    sessionRequired: false,
+    requiredParams: ['id', 'reason'],
+    params: [
+      { name: 'id', type: 'string', required: true, description: 'Current lesson to retire' },
+      {
+        name: 'reason',
+        type: 'string',
+        required: true,
+        description: 'Why it no longer applies; kept in the audit log',
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Store holding the lesson: project or global (found by id when omitted)',
+      },
+    ],
   },
   // T1006 — long-poll stream of recent brain writes (SSE-style polling stub)
   {
@@ -6196,6 +6792,32 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'tools',
+    operation: 'adapter.capabilities',
+    description: 'tools.adapter.capabilities (query) — negotiated host capabilities and gaps',
+    tier: 2,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['id'],
+    params: [
+      {
+        name: 'id',
+        type: 'string',
+        required: true,
+        description: 'Host ID from the host-plugin specification',
+        cli: { positional: true },
+      },
+      {
+        name: 'compact',
+        type: 'boolean',
+        required: false,
+        description: 'Return the full structured report without duplicate display text',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true, // Local host observation only. Never include in the remote RPC allowlist.
+  },
+  {
+    gateway: 'query',
+    domain: 'tools',
     operation: 'adapter.detect',
     description: 'tools.adapter.detect (query) — detect active providers in current environment',
     tier: 2,
@@ -6555,7 +7177,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'command',
         type: 'string',
         required: false,
-        description: 'Keep only this top-level CLI command and the operations it dispatches to',
+        description:
+          "Select a CLI root with its operation links or a quoted path such as 'memory find' for just that subtree. Nested paths cannot be combined with domain or mcpOnly.",
         cli: { flag: 'command' },
       },
       {
@@ -7076,7 +7699,8 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'nexus',
     operation: 'impact',
     description:
-      'nexus.impact (query) — BFS blast radius for a symbol with optional reasons[] path-strings when why=true',
+      'Find upstream callers of a symbol and report graph coverage. Stale indexes may refresh.',
+    mcpExposed: true,
     tier: 1,
     idempotent: true,
     sessionRequired: false,
@@ -7086,7 +7710,7 @@ export const OPERATIONS: OperationDef[] = [
         name: 'symbol',
         type: 'string',
         required: true,
-        description: 'Symbol name to analyze (case-insensitive substring match)',
+        description: 'Qualified symbol ID, exact name or case-insensitive substring',
       },
       {
         name: 'why',
@@ -7106,6 +7730,30 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: false,
         description: 'Override project ID (default: auto-detected from cwd)',
+      },
+      {
+        name: 'coverageDetail',
+        type: 'boolean',
+        required: false,
+        description: 'Return all coverage reasons instead of a sample',
+      },
+      {
+        name: 'noRefresh',
+        type: 'boolean',
+        required: false,
+        description: 'Read the existing graph without refreshing it',
+      },
+      {
+        name: 'allowStale',
+        type: 'boolean',
+        required: false,
+        description: 'Allow an answer from a stale graph',
+      },
+      {
+        name: 'requireFresh',
+        type: 'boolean',
+        required: false,
+        description: 'Refuse stale results with E_NEXUS_INDEX_STALE',
       },
     ],
   },

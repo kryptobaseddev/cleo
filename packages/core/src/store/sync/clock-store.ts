@@ -169,9 +169,55 @@ export function receiveClock(
 }
 
 /**
- * Heal a replica's clock to the largest HLC it is known to have issued: the
- * stored clock, or the maximum of {@link CLOCK_HEAL_SOURCES}. Caller holds
- * the transaction.
+ * A replica's stored clock and the largest HLC it is known to have issued:
+ * the stored clock, or the maximum of {@link CLOCK_HEAL_SOURCES}. Read-only.
+ *
+ * Only an HLC above the clock can move it, and encoded HLCs sort in clock
+ * order, so each source is read as an index range above the best so far: this
+ * runs on every store open (T15613).
+ */
+function issuedClock(
+  db: DatabaseSync,
+  replica: string,
+  sources: ReadonlyArray<{ table: string; column: string }>,
+): { stored: Hlc; best: Hlc } {
+  const stored = loadClock(db, replica);
+  let best = stored;
+  for (const { table, column } of sources) {
+    if (!/^[a-z_][a-z0-9_]*$/.test(table) || !/^[a-z_][a-z0-9_]*$/.test(column)) {
+      // @sync-invariant none:local-only a heal source is a compiled-in identifier, not row data; the clock is per-store state
+      throw new Error(`invalid clock heal source ${table}.${column}`);
+    }
+    if (!hasTable(db, table)) continue;
+    const row = db
+      .prepare(
+        `SELECT MAX(${column}) AS h FROM ${table} WHERE ${column} > ? AND substr(${column}, ?) = ?`,
+      )
+      .get(encodeHlc(best), REPLICA_OFFSET + 1, replica) as { h: string | null } | undefined;
+    if (row?.h) best = maxHlc(best, { ...parseHlc(row.h), replica });
+  }
+  return { stored, best };
+}
+
+const clockBehind = (c: { stored: Hlc; best: Hlc }): boolean =>
+  c.best.phys !== c.stored.phys || c.best.ctr !== c.stored.ctr;
+
+/**
+ * Whether {@link healClock} would move the replica's clock. Read-only, needs
+ * no transaction; a seal committing between its reads can only answer true.
+ *
+ * @param db - The store.
+ * @param replica - The replica id.
+ * @returns True when the stored clock is behind an HLC the replica issued.
+ * @task T15633
+ */
+export function clockHealDue(db: DatabaseSync, replica: string): boolean {
+  return clockBehind(issuedClock(db, replica, CLOCK_HEAL_SOURCES));
+}
+
+/**
+ * Heal a replica's clock to the largest HLC it is known to have issued
+ * ({@link issuedClock}). Caller holds the transaction.
  *
  * @returns The healed clock.
  */
@@ -181,21 +227,9 @@ export function healClock(
   sources: ReadonlyArray<{ table: string; column: string }> = CLOCK_HEAL_SOURCES,
 ): Hlc {
   assertInTransaction(db, 'healClock');
-  let best = loadClock(db, replica);
-  for (const { table, column } of sources) {
-    if (!/^[a-z_][a-z0-9_]*$/.test(table) || !/^[a-z_][a-z0-9_]*$/.test(column)) {
-      // @sync-invariant none:local-only a heal source is a compiled-in identifier, not row data; the clock is per-store state
-      throw new Error(`invalid clock heal source ${table}.${column}`);
-    }
-    if (!hasTable(db, table)) continue;
-    const row = db
-      .prepare(`SELECT MAX(${column}) AS h FROM ${table} WHERE substr(${column}, ?) = ?`)
-      .get(REPLICA_OFFSET + 1, replica) as { h: string | null } | undefined;
-    if (row?.h) best = maxHlc(best, { ...parseHlc(row.h), replica });
-  }
-  const stored = loadClock(db, replica);
-  if (best.phys !== stored.phys || best.ctr !== stored.ctr) storeClock(db, best);
-  return best;
+  const clock = issuedClock(db, replica, sources);
+  if (clockBehind(clock)) storeClock(db, clock.best);
+  return clock.best;
 }
 
 /**

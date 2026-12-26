@@ -49,7 +49,7 @@ import { setFormatContext } from './format-context.js';
 import { COMMAND_MANIFEST } from './generated/command-manifest.js';
 import { buildAliasMap, createCustomShowUsage } from './help-renderer.js';
 import { extractIdempotencyKeyArg, setIdempotencyKeyContext } from './idempotency-context.js';
-import { lazyCommand } from './lazy-command.js';
+import { lazyCommand, preflightCommand } from './lazy-command.js';
 import { releaseCliThreadpoolEnv } from './lib/cli-threadpool-env.js';
 import { didYouMean, suggestCommands } from './lib/did-you-mean.js';
 import {
@@ -61,7 +61,7 @@ import {
 import { maybePromptFirstRun } from './lib/first-run-detection.js';
 import { isInteractiveInvocation } from './lib/interactive-commands.js';
 import { isWarmDaemonProcess, settleThenExit } from './lib/settle-then-exit.js';
-import { normalizeGlobalValueFlags } from './lib/strict-args.js';
+import { DESCRIBE_SENTINEL, normalizeGlobalValueFlags } from './lib/strict-args.js';
 import { isSyncProbeInvocation } from './lib/sync-probe-commands.js';
 import { resolveFormat } from './middleware/output-format.js';
 import { installModuleResolveFastPath } from './module-resolve-fast-path.js';
@@ -149,6 +149,8 @@ alias('ls', 'listCommand');
 alias('tags', 'labelsCommand');
 alias('pipeline', 'phaseCommand');
 
+const PLAN_OPT_OUT = new Set(['--', '--no-plan']);
+
 /**
  * Core CLI startup: resolves global flags, optionally runs startup maintenance,
  * wires the main command, and hands off to citty's `runMain`.
@@ -159,7 +161,21 @@ alias('pipeline', 'phaseCommand');
 async function startCli(): Promise<void> {
   const { argv, idempotencyKey } = extractIdempotencyKeyArg(process.argv.slice(2));
   setIdempotencyKeyContext(idempotencyKey);
+  // Include checkout discovery during startup in the command's read snapshot.
+  const plan =
+    argv[0] === 'done' &&
+    argv.includes('--plan') &&
+    !argv.some(
+      (arg) => PLAN_OPT_OUT.has(arg) || arg.startsWith('--plan=') || arg.startsWith('--from-merge'),
+    );
+  if (argv[0] === 'resume' || plan) {
+    const { withQueryCache } = await import('@cleocode/paths');
+    return withQueryCache(() => runCli(argv));
+  }
+  return runCli(argv);
+}
 
+async function runCli(argv: string[]): Promise<void> {
   // Parse global format + field flags from argv.
   const rawOpts: Record<string, unknown> = {};
   let verboseFlag = false;
@@ -330,7 +346,21 @@ async function startCli(): Promise<void> {
     return;
   }
 
-  if (!isHelpOrVersion) {
+  // GH #1438 — the global scan above reads `--output id`, but citty parses
+  // `strict: false`, where an undeclared `--output` is a BOOLEAN and its value
+  // stays positional. `find`'s optional `query` is the first positional, so
+  // `cleo find --status pending --output id` searched for "id" and returned a
+  // confident subset. Hand citty the `--flag=value` form so the value binds to
+  // the flag; the scan still sees the original vector.
+  const normalizedArgv = normalizeGlobalValueFlags(argv);
+  // Recovery must work without opening a store or writing to the checkout.
+  const [group, action] = normalizedArgv.filter((arg) => !arg.startsWith('-'));
+  const worktreeInventory = group === 'worktrees' || (group === 'doctor' && action === 'worktrees');
+  // Dispatch the manifest's leaf directly. Loading the parent doctor also initializes
+  // the provider registry, which creates a device-id in an empty CLEO home.
+  if (worktreeInventory && group === 'doctor')
+    normalizedArgv.splice(normalizedArgv.indexOf(group), 1);
+  if (!isHelpOrVersion && !worktreeInventory) {
     // T9933 — propagate --quiet to the logger subsystem BEFORE the file
     // logger starts and before startup maintenance, so the logger's start-up
     // warnings (T14644) and the pino fallback stay off stderr.
@@ -366,7 +396,7 @@ async function startCli(): Promise<void> {
   // block, and any failure inside detection is swallowed so the prompt
   // can never break the CLI.
   // ---------------------------------------------------------------------------
-  if (!isHelpOrVersion) {
+  if (!isHelpOrVersion && !worktreeInventory) {
     try {
       await maybePromptFirstRun();
     } catch {
@@ -418,18 +448,10 @@ async function startCli(): Promise<void> {
   // sentinel positional so that validation passes; the value is never used
   // because run() short-circuits to the describe envelope first. Skipped on the
   // help/version fast-path.
-  //
-  // GH #1438 — the global scan above reads `--output id`, but citty parses
-  // `strict: false`, where an undeclared `--output` is a BOOLEAN and its value
-  // stays positional. `find`'s optional `query` is the first positional, so
-  // `cleo find --status pending --output id` searched for "id" and returned a
-  // confident subset. Hand citty the `--flag=value` form so the value binds to
-  // the flag; the scan still sees the original vector.
-  const normalizedArgv = normalizeGlobalValueFlags(argv);
   const dispatchArgv =
-    describeFlag && !isHelpOrVersion ? [...normalizedArgv, '__cleo_describe__'] : normalizedArgv;
+    describeFlag && !isHelpOrVersion ? [...normalizedArgv, DESCRIBE_SENTINEL] : normalizedArgv;
 
-  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage);
+  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage, worktreeInventory);
 }
 
 /** Structural shape of citty's `CLIError` class. */
@@ -482,6 +504,7 @@ async function runMainWithLafsEnvelope(
   cmd: CommandDef,
   rawArgs: string[],
   showUsage: typeof cittyShowUsage,
+  worktreeInventory: boolean,
 ): Promise<void> {
   // GH #1223 — install the AI SDK warning handler HERE, at the one funnel every
   // command passes through, not at `model-runner.ts` module load.
@@ -567,7 +590,12 @@ async function runMainWithLafsEnvelope(
   // command's work was done.
   preloadExitPath();
 
-  await withWarningCollector(collector, async () => {
+  async function prepareCommand() {
+    // T15764 — refuse an unknown flag or a stray positional BEFORE the startup
+    // bookkeeping below: a refused `cleo cloud sync status` must write no
+    // encounter or heartbeat row and start no presence refresh or auto-sync.
+    await preflightCommand(subCommands, rawArgs);
+
     // T12354 — record this checkout in the registry path map and WAIT for it,
     // BEFORE the command runs: many commands leave through process.exit (an
     // empty `cleo list` exits 100), skipping any hook placed after them, and a
@@ -581,7 +609,8 @@ async function runMainWithLafsEnvelope(
     // resolution does not refuse at a reroot tombstone for it. (Creating an
     // empty store there is still refused by the store guard.)
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
-    if (isDoctor) setProjectMovedRefusal(false);
+    if (isDoctor || worktreeInventory) setProjectMovedRefusal(false);
+    if (worktreeInventory) return;
     // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
     // they write neither the encounter nor the heartbeat (both synced rows) first.
     const syncProbe = isSyncProbeInvocation(rawArgs);
@@ -669,6 +698,10 @@ async function runMainWithLafsEnvelope(
           `[cleo][debug] Presence refresh not started: ${error instanceof Error ? error.message : String(error)}\n`,
         );
     }
+  }
+
+  await withWarningCollector(collector, async () => {
+    await prepareCommand();
     try {
       await runCommand(cmd, { rawArgs });
     } catch (err) {
@@ -847,8 +880,9 @@ const MERGE_SWEEP_COMMANDS = new Set(['briefing', 'next', 'current', 'show', 're
 async function maybeSpawnMergeSweep(command: string | undefined): Promise<void> {
   if (!MERGE_SWEEP_COMMANDS.has(command ?? '')) return;
   try {
-    const { getProjectRoot } = await import('@cleocode/core/project-scope');
-    const root = getProjectRoot();
+    const { getProjectRoot, resolveStoreOwnerRoot } = await import('@cleocode/core/project-scope');
+    // T15505: a worktree's own checkout may lack the context file; its owner has it.
+    const root = resolveStoreOwnerRoot(getProjectRoot());
     // Cheap check first: a project that does not take merged CI as evidence (and every startup
     // probe) never loads the sweep start module (the startup-graph budget counts it).
     const context = JSON.parse(
@@ -879,12 +913,13 @@ async function maybeSpawnCensus(command: string | undefined): Promise<void> {
   // startup probes run with CI set, gate 39).
   if (process.env['CI'] === 'true' || process.env['VITEST'] !== undefined) return;
   try {
+    // T15525: the non-release sweep guard only checks build provenance.
+    // Do it before loading the census and merge modules on every agent read.
+    const { devBuildWorktree } = await import('@cleocode/core/store/worktree-build-guard');
+    if (devBuildWorktree() !== null) return;
     const { censusSpawnAllowed, startLazyCensus } = await import('@cleocode/core/hygiene/census');
     if (!censusSpawnAllowed(process.env)) return;
-    const { lazySweepBlockedReason, mergeSweepChildEnv } = await import(
-      '@cleocode/core/tasks/merge-close.js'
-    );
-    if ((await lazySweepBlockedReason('', process.cwd())) !== null) return;
+    const { mergeSweepChildEnv } = await import('@cleocode/core/tasks/merge-close.js');
     // Skips while a census holds its lock or today's run is claimed; the child
     // is bounded (niced, a wall-clock budget, a partial record) and exits.
     const { getProjectRoot } = await import('@cleocode/core/project-scope');

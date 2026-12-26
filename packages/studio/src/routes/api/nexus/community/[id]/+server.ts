@@ -6,7 +6,7 @@
  */
 
 import { json } from '@sveltejs/kit';
-import { getNexusDb } from '$lib/server/db/connections.js';
+import { closeDbHandle, getNexusDb } from '$lib/server/db/connections.js';
 import type { RequestHandler } from './$types';
 
 export interface NexusNode {
@@ -29,17 +29,18 @@ export interface CommunityDetail {
   edges: NexusEdge[];
 }
 
-export const GET: RequestHandler = ({ params }) => {
-  const db = getNexusDb();
+export const GET: RequestHandler = ({ locals, params }) => {
+  const db = getNexusDb(locals.projectCtx);
   if (!db) {
-    return json({ error: 'nexus.db not available' }, { status: 503 });
+    return json({ error: 'Project code graph database not available' }, { status: 503 });
   }
 
-  const communityId = params.id;
+  try {
+    const communityId = params.id;
 
-  const nodeRows = db
-    .prepare(
-      `SELECT n.id,
+    const nodeRows = db
+      .prepare(
+        `SELECT n.id,
               n.label,
               n.kind,
               n.file_path,
@@ -50,44 +51,47 @@ export const GET: RequestHandler = ({ params }) => {
        GROUP BY n.id
        ORDER BY caller_count DESC
        LIMIT 500`,
-    )
-    .all(communityId) as {
-    id: string;
-    label: string;
-    kind: string;
-    file_path: string;
-    caller_count: number;
-  }[];
+      )
+      .all(communityId) as {
+      id: string;
+      label: string;
+      kind: string;
+      file_path: string;
+      caller_count: number;
+    }[];
 
-  if (nodeRows.length === 0) {
-    return json({ error: `Community ${communityId} not found` }, { status: 404 });
-  }
+    if (nodeRows.length === 0) {
+      return json({ error: `Community ${communityId} not found` }, { status: 404 });
+    }
 
-  const nodeIds = nodeRows.map((n) => n.id);
-  const placeholders = nodeIds.map(() => '?').join(',');
-  const edgeRows = db
-    .prepare(
-      `SELECT source_id, target_id, type
+    const nodeIds = nodeRows.map((n) => n.id);
+    const placeholders = nodeIds.map(() => '?').join(',');
+    const edgeRows = db
+      .prepare(
+        `SELECT source_id, target_id, type
        FROM nexus_relations
        WHERE source_id IN (${placeholders})
          AND target_id IN (${placeholders})
        LIMIT 2000`,
-    )
-    .all(...nodeIds, ...nodeIds) as { source_id: string; target_id: string; type: string }[];
+      )
+      .all(...nodeIds, ...nodeIds) as { source_id: string; target_id: string; type: string }[];
 
-  const nodes: NexusNode[] = nodeRows.map((row) => ({
-    id: row.id,
-    label: row.label,
-    kind: row.kind,
-    filePath: row.file_path ?? '',
-    callerCount: row.caller_count,
-  }));
+    const nodes: NexusNode[] = nodeRows.map((row) => ({
+      id: row.id,
+      label: row.label,
+      kind: row.kind,
+      filePath: row.file_path ?? '',
+      callerCount: row.caller_count,
+    }));
 
-  const edges: NexusEdge[] = edgeRows.map((row) => ({
-    source: row.source_id,
-    target: row.target_id,
-    type: row.type,
-  }));
+    const edges: NexusEdge[] = edgeRows.map((row) => ({
+      source: row.source_id,
+      target: row.target_id,
+      type: row.type,
+    }));
 
-  return json({ communityId, nodes, edges } satisfies CommunityDetail);
+    return json({ communityId, nodes, edges } satisfies CommunityDetail);
+  } finally {
+    closeDbHandle(db);
+  }
 };

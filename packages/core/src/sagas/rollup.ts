@@ -202,12 +202,14 @@ export async function sagaRollup(
 ): Promise<EngineResult<SagaRollupResult>> {
   const sagaId = params.sagaId;
   if (!sagaId) {
+    // @sync-invariant none:input-shape a read refuses an empty id; nothing is written
     return engineError('E_INVALID_INPUT', 'sagaId is required');
   }
   const accessor = await getTaskAccessor(projectRoot);
   try {
     const memberIds = await resolveSagaMemberIds(accessor, sagaId);
     if (memberIds === null) {
+      // @sync-invariant none:input-shape a read of an id that is not a saga; nothing is written
       return engineError('E_NOT_FOUND', `Saga ${sagaId} not found or is not a saga`);
     }
     const total = memberIds.length;

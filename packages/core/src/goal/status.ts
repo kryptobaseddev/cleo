@@ -2,8 +2,9 @@
  * `cleo goal status` — the project's drafted goals, the CLEO tasks they serve,
  * and the live run (T13821).
  *
- * The live run comes only from `cleo-goal status --json` (versioned; an
- * unknown schema version is refused), never from the runtime's internal files.
+ * The live run comes only from what `cleo-goal status --json` reports, read
+ * in-process when the runtime exports it (versioned; an unknown schema version
+ * is refused), never from the runtime's internal files.
  * The drafted goals come from their `goal.yaml`, the contract CLEO writes.
  * Read-only.
  *
@@ -15,7 +16,6 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EngineResult, GoalDraftEntry, GoalStatusReport } from '@cleocode/contracts';
 import { engineSuccess } from '@cleocode/contracts/engine-result.js';
-import { parse as parseYaml } from 'yaml';
 import { getProjectRoot } from '../paths.js';
 import { GOAL_INSTALL_COMMAND, readGoalStatus } from './runtime.js';
 
@@ -44,10 +44,12 @@ function contractTasks(contract: { [key: string]: Json }): string[] {
 /**
  * The drafted goals of a project, from each `.opencode/goals/<slug>/goal.yaml`.
  *
+ * The YAML library loads only when there is a `goal.yaml` to parse (T15623).
+ *
  * @param projectRoot - Project root.
  * @returns One entry per goal directory holding a `goal.yaml`, by slug.
  */
-export function draftedGoals(projectRoot: string): GoalDraftEntry[] {
+export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[]> {
   const dir = join(projectRoot, '.opencode', 'goals');
   if (!existsSync(dir)) return [];
   const entries: GoalDraftEntry[] = [];
@@ -55,6 +57,7 @@ export function draftedGoals(projectRoot: string): GoalDraftEntry[] {
     const contractPath = join(dir, d.name, 'goal.yaml');
     if (!d.isDirectory() || !existsSync(contractPath)) continue;
     const entry: GoalDraftEntry = { slug: d.name, title: null, tasks: [] };
+    const { parse: parseYaml } = await import('yaml');
     try {
       const contract = parseYaml(readFileSync(contractPath, 'utf8')) as Json;
       if (record(contract)) {
@@ -74,24 +77,29 @@ export function draftedGoals(projectRoot: string): GoalDraftEntry[] {
  * (`runtime: 'not-installed'` with the install commands), not a failure; an
  * unknown status schema or a failing bin is a failure.
  *
- * @param opts - Project root, a task to filter by, and the environment.
+ * @param opts - Project root, a task to filter by, the environment, and a
+ *   callback told when a goal's `cleo:` block needs the task store, which
+ *   nothing else here opens (T15623).
  * @returns The report, or the runtime's refusal.
  * @example
  * ```ts
- * const r = goalStatus({ taskId: 'T123' });
+ * const r = await goalStatus({ taskId: 'T123' });
  * if (r.success) r.data.live?.status; // the live run, when there is one
  * ```
  */
-export function goalStatus(
+export async function goalStatus(
   opts: {
     projectRoot?: string;
     taskId?: string;
     env?: Readonly<Record<string, string | undefined>>;
+    onStoreRead?: () => void;
   } = {},
-): EngineResult<GoalStatusReport> {
+): Promise<EngineResult<GoalStatusReport>> {
   const root = opts.projectRoot ?? getProjectRoot();
-  const goals = draftedGoals(root).filter((g) => !opts.taskId || g.tasks.includes(opts.taskId));
-  const live = readGoalStatus(root, opts.env);
+  const goals = (await draftedGoals(root)).filter(
+    (g) => !opts.taskId || g.tasks.includes(opts.taskId),
+  );
+  const live = await readGoalStatus(root, opts.env, undefined, opts.onStoreRead);
   if (!live.success) {
     if (live.error.code !== 'E_GOAL_RUNTIME_MISSING') return live;
     return engineSuccess({
@@ -104,5 +112,31 @@ export function goalStatus(
   // With --task, the live run counts only when it is one of that task's goals.
   const relevant =
     !opts.taskId || (live.data.goal !== null && goals.some((g) => g.slug === live.data.goal));
-  return engineSuccess({ runtime: 'installed', live: relevant ? live.data : null, goals });
+  const run = relevant ? live.data : null;
+  const report: GoalStatusReport = { runtime: 'installed', live: run, goals };
+  if (!run?.goal) return engineSuccess(report);
+  const { refusal, harness } = run;
+  const refused = refusal?.harness === 'kimi' && refusal.goal === run.goal;
+  // Older status replies advertise capabilities but omit the tick's refusal.
+  const profileOnly =
+    !refusal &&
+    harness?.name === 'kimi' &&
+    Array.isArray(harness.capabilities) &&
+    !harness.capabilities.includes('continuation') &&
+    !['complete', 'failed', 'aborted', 'superseded', 'none'].includes(run.status);
+  if (refused || profileOnly) {
+    const limit = refusal ? refusal.limit : harness?.continuationLimit;
+    const retries =
+      limit === 1
+        ? ' Its Stop hook can retry only once.'
+        : typeof limit === 'number' && Number.isSafeInteger(limit) && limit >= 0
+          ? ` Its Stop hook can retry at most ${limit} times.`
+          : '';
+    const remedy =
+      typeof refusal?.remedy === 'string' && refusal.remedy.trim()
+        ? refusal.remedy
+        : 'Send another prompt or use a harness that supports continuation.';
+    report.continuationWarning = `Kimi cannot continue goal ${run.goal} automatically.${retries} ${remedy}`;
+  }
+  return engineSuccess(report);
 }

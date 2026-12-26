@@ -99,6 +99,7 @@ describe('migrateHierarchyDefaults', () => {
     dir = await mkdtemp(join(tmpdir(), 'cleo-hierarchy-defaults-'));
     vi.stubEnv('CLEO_DIR', dir);
     vi.stubEnv('CLEO_HOME', join(dir, 'global'));
+    vi.stubEnv('CLEO_CONFIG_HOME', join(dir, 'global-config'));
   });
   afterEach(async () => {
     vi.unstubAllEnvs();

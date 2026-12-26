@@ -23,7 +23,12 @@ import { SYNC_SCHEMA_VERSION } from '@cleocode/contracts/sync-schema.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateEd25519 } from '../../../cloud/crypto.js';
 import { readStoreSyncStream } from '../../../cloud/nexus-cloud-status.js';
-import { memoryDecisionStore, memoryObserve } from '../../../memory/engine-compat.js';
+import {
+  memoryDecisionStore,
+  memoryLessonReplace,
+  memoryObserve,
+} from '../../../memory/engine-compat.js';
+import { fetchGlobalBrain } from '../../../memory/global-brain.js';
 import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
@@ -444,6 +449,53 @@ describe('the main brain stream (home:<user>) end to end (T13370)', () => {
       n: 0,
     });
     expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+  });
+
+  it('a cited owner lesson on B points to the replacement published by A', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    vi.stubEnv('CLEO_HOME', join(dir, 'a'));
+    const original = await memoryObserve(
+      {
+        title: 'Start workers immediately',
+        type: 'lesson',
+        scope: 'global',
+        text: 'Use the default queue',
+      },
+      dir,
+    );
+    const id = (original.data as { id: string }).id;
+    await push(a, stream);
+    await pull(b, stream);
+    const next = await memoryLessonReplace(
+      {
+        id,
+        title: 'Check worker capacity first',
+        text: 'Respect the shared resource budget',
+        scope: 'global',
+      },
+      dir,
+    );
+    if (!next.data?.id) throw new Error('Expected an owner lesson replacement');
+    await push(a, stream);
+    await pull(b, stream);
+
+    vi.stubEnv('CLEO_HOME', join(dir, 'b'));
+    expect(await fetchGlobalBrain([id, next.data.id])).toMatchObject([
+      {
+        id,
+        data: {
+          title: 'Start workers immediately',
+          invalidAt: expect.any(String),
+          supersededBy: next.data.id,
+        },
+      },
+      {
+        id: next.data.id,
+        data: { title: 'Check worker capacity first', invalidAt: null, supersededBy: null },
+      },
+    ]);
+    expect(rowHashes(b.db, 'brain_observations')).toEqual(rowHashes(a.db, 'brain_observations'));
   });
 
   it('a concurrent edit to one observation resolves to the same row on both, with the same conflicts', async () => {

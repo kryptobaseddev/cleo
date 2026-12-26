@@ -38,7 +38,7 @@ export interface ReviewPacket {
   diff: string;
   /** Changed paths left out of `diff` because they carry the author's own account (changesets). */
   withheldPaths: string[];
-  /** sha256 of the head, the criteria and the diff: a verdict names it to prove what was reviewed. */
+  /** sha256 of the head, the merge base, the criteria and the diff: a verdict names it to prove what was reviewed. */
   packetSha256: string;
 }
 

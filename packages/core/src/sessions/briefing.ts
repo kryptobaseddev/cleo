@@ -18,6 +18,9 @@
  * @epic T4914
  */
 
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   AttachmentMetadata,
   BrainCompactHit,
@@ -29,12 +32,14 @@ import type {
   KnowledgeHealthSummary,
   KnowledgeReplacement,
   ProjectHandoff,
+  ResumeBoard,
   ResumeSummary,
   RetrievalBundle,
   SessionBriefingShowParams,
   Task,
-  UnownedClaimsReport,
 } from '@cleocode/contracts';
+import type { WorktreeRecoverySummary } from '@cleocode/contracts/doctor.js';
+import { computeProjectHash, getCleoStateDir } from '@cleocode/paths';
 import { listKnowledgeRepairReceipts, runKnowledgeDoctor } from '../doctor/knowledge.js';
 import {
   compactKnowledgeCorrections,
@@ -47,6 +52,7 @@ import { assessKnowledgeCoverage } from '../nexus/knowledge.js';
 import type { MbxStuckAgent } from '../orchestrate/agentmbx.js';
 import { pushWarning } from '../output.js';
 import { truncateString } from '../render/helpers.js';
+import { atomicWrite, safeReadFile } from '../store/atomic.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import {
@@ -68,7 +74,13 @@ import {
   staleFocusPointer,
   staleFocusWarning,
 } from './focus-state-store.js';
-import { getLastHandoff, getProjectHandoff, type HandoffData } from './handoff.js';
+import {
+  getLastHandoff,
+  getProjectHandoff,
+  type HandoffData,
+  type HandoffWindow,
+  readHandoffWindow,
+} from './handoff.js';
 import type { TaskWorkStateExt } from './types.js';
 
 /**
@@ -282,9 +294,11 @@ export interface SessionBriefing {
    * the store could not be read (a warning says so).
    */
   resume?: ResumeSummary;
+  /** Checkout counts on the first briefing after an interrupted session. */
+  worktreeRecovery?: WorktreeRecoverySummary;
   /**
-   * Agents of this project that show live but look stuck (T14924): no
-   * activity past the threshold with unacked mail, or a wake that failed.
+   * Project agents with unacked mail and prolonged inactivity while held,
+   * or explicit untaken work after a wake, including idle holders (T14956).
    * A `W_STUCK_AGENTS` line in `warnings` names them.
    */
   stuckAgents?: MbxStuckAgent[];
@@ -293,7 +307,7 @@ export interface SessionBriefing {
    * `W_UNOWNED_CLAIMS` line in `warnings` names them and the one command
    * (`cleo unclaim --unowned`) that releases them for reassignment.
    */
-  unownedClaims?: UnownedClaimsReport;
+  unownedClaims?: ResumeBoard['unowned'];
   /**
    * The project handoff aggregated across sessions (T14958): the newest
    * handoff of every workstream, so ending a small worker never replaces the
@@ -371,6 +385,22 @@ export interface SessionBriefing {
    */
   docsContext?: BriefingDocsContext;
   /**
+   * Owner authority failure state (T15381), or `unknown` when git history could
+   * not be checked within the briefing budget (T15476). `fail` is present only when the project's
+   * owner key differs from tracked `.cleo/owner-settings.json` on the default
+   * branch, is unconfirmed after a password-free reset, or is tampered.
+   * Absent when no owner is enrolled or the enrolled key is confirmed and
+   * matches the default branch.
+   */
+  ownerAuthority?: {
+    status: 'fail' | 'unknown';
+    reason: 'unconfirmed' | 'tampered' | 'history-unproven';
+    message: string;
+    fingerprint?: string;
+    defaultBranchRef?: string;
+    defaultBranchFingerprint?: string;
+  };
+  /**
    * Contract violations detected during briefing computation (T1905 / BBTT-W1-3).
    *
    * Present when a `BriefingFieldContract` is evaluated and at least one violation
@@ -386,6 +416,65 @@ export interface SessionBriefing {
 /** @deprecated Use SessionBriefingShowParams from @cleocode/contracts. */
 export type BriefingOptions = SessionBriefingShowParams;
 
+/** Run Git probes only for a new interruption. A normal briefing leaves no receipt. */
+async function recoveryInventory(root: string, accessor: DataAccessor, window?: HandoffWindow) {
+  const { hostBackgroundJobProbe } = await import('./background-jobs.js');
+  const { sessionLastSeenMs, listSessionBindingKeys, sessionsHeldByBindings } = await import(
+    '../store/session-store.js'
+  );
+  const { bindingProcess } = await import('./terminal-identity.js');
+  const { probePidLiveness } = await import('../store/pid-alive.js');
+  const { resolveStoreOwnerRoot } = await import('../project-scope.js');
+  const owner = resolveStoreOwnerRoot(root);
+  const receipt = join(getCleoStateDir(), 'worktree-recovery', computeProjectHash(owner));
+  const seen = Number(await safeReadFile(receipt).catch(() => null)) || 0;
+  const boot = hostBackgroundJobProbe.bootAtMs();
+  const active = await accessor.loadSessions({ status: 'active', newestStarted: {}, lean: true });
+  const [crash] = await accessor.queryAuditLog({ actions: ['session_crash_resumed'], limit: 1 });
+  const [retired] = await accessor.loadSessions({
+    status: 'orphaned',
+    newestEnded: { limit: 1 },
+    lean: true,
+  });
+  let latest = Math.max(
+    Date.parse(crash?.timestamp ?? '') || 0,
+    Date.parse(retired?.endedAt ?? '') || 0,
+  );
+  for (const { handoff, session } of window?.rows ?? []) {
+    if (handoff && 'orphan' in handoff && handoff.orphan && session.endedAt) {
+      latest = Math.max(latest, Date.parse(session.endedAt) || 0);
+    }
+  }
+  const current = [];
+  for (const session of active) {
+    const at = sessionLastSeenMs(session);
+    if (at < boot) latest = Math.max(latest, at);
+    else if (at > seen) current.push(session.id);
+  }
+  // Before resume closes an orphan, require process evidence. Unknown or live bindings keep it.
+  const keys = await listSessionBindingKeys(current, root);
+  const held = await sessionsHeldByBindings(
+    current,
+    root,
+    (key) => {
+      const proc = bindingProcess(key);
+      return !proc || probePidLiveness(proc.pid) !== 'gone';
+    },
+    { judgeWorktreeByProcess: true },
+  );
+  for (const session of active) {
+    if (!held.has(session.id) && keys.get(session.id)?.some((k) => bindingProcess(k.key))) {
+      latest = Math.max(latest, sessionLastSeenMs(session));
+    }
+  }
+  if (latest <= seen) return;
+  const { auditWorktrees } = await import('../doctor/worktrees.js');
+  const { summary } = await auditWorktrees(owner);
+  // A failed receipt may repeat the notice, but must never hide recovery evidence.
+  await atomicWrite(receipt, String(latest)).catch(() => undefined);
+  return summary;
+}
+
 /**
  * Compute the complete session briefing.
  * Normalized Core signature: (projectRoot, params) → Result.
@@ -396,6 +485,13 @@ export async function computeBriefing(
   projectRoot: string,
   params: SessionBriefingShowParams = {},
 ): Promise<SessionBriefing> {
+  // T15476: these two only wait on subprocesses, so they overlap the store reads
+  // below. Each is awaited, and its failure handled, where its section is built.
+  const stuckProbe = import('./resume-intent.js').then((m) => m.briefingStuckAgents(projectRoot));
+  stuckProbe.catch(() => undefined);
+  const ownerAnchor = hasPotentialOwnerAnchor(projectRoot);
+  ownerAnchor.catch(() => undefined);
+
   const accessor = await getTaskAccessor(projectRoot);
   // Determine scope
   const scopeFilter = await parseScope(params.scope, accessor);
@@ -455,7 +551,7 @@ export async function computeBriefing(
 
   let knowledgeHealth: KnowledgeHealth;
   try {
-    knowledgeHealth = (await runKnowledgeDoctor(projectRoot, { fix: true, budgetMs: 2000 })).health;
+    knowledgeHealth = (await runKnowledgeDoctor(projectRoot, { budgetMs: 2000 })).health;
   } catch (error) {
     const coverage = await assessKnowledgeCoverage(projectRoot);
     const reasons = [
@@ -597,8 +693,17 @@ export async function computeBriefing(
     );
   }
 
+  // T15476: the last session and the project handoff come from one read of the
+  // recent handoffs. Without it each section reads, and reports, on its own.
+  let handoffWindow: HandoffWindow | undefined;
+  try {
+    handoffWindow = await readHandoffWindow(accessor);
+  } catch {
+    handoffWindow = undefined;
+  }
+
   // 1. Last session handoff
-  const lastSession = await computeLastSession(projectRoot, scopeFilter);
+  const lastSession = await computeLastSession(projectRoot, scopeFilter, handoffWindow);
 
   // T14302: open owner questions, and answers that arrived since the last session.
   let openQuestions: OpenOwnerQuestion[] = [];
@@ -616,7 +721,7 @@ export async function computeBriefing(
   // T14958: every workstream's newest handoff, not only the newest session's.
   let projectHandoff: ProjectHandoff | undefined;
   try {
-    const aggregated = await getProjectHandoff(projectRoot);
+    const aggregated = await getProjectHandoff(projectRoot, handoffWindow);
     if (aggregated.workstreams.length > 0) projectHandoff = aggregated;
   } catch (error) {
     knowledgeWarnings.push(
@@ -629,19 +734,22 @@ export async function computeBriefing(
   let resume: ResumeSummary | undefined;
   try {
     const { computeResumeSummary } = await import('./resume-board.js');
-    resume = await computeResumeSummary(projectRoot);
+    resume = await computeResumeSummary(projectRoot, params.prs);
   } catch (error) {
     knowledgeWarnings.push(
       `Resume board unavailable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
   // T14926: claims whose agent went offline past the threshold strand their
-  // tasks (a spawn is refused, mail only queues); name them and the release.
-  let unownedClaims: UnownedClaimsReport | undefined;
+  // tasks. Include checks before advising any release.
+  let unownedClaims: ResumeBoard['unowned'] | undefined;
   try {
     const { listUnownedClaims } = await import('../task-work/unowned-claims.js');
     const report = await listUnownedClaims(projectRoot);
-    if (report.items.length > 0) unownedClaims = report;
+    if (report.items.length > 0) {
+      const { recoveryClaims } = await import('./resume-board.js');
+      unownedClaims = recoveryClaims(report);
+    }
   } catch (error) {
     knowledgeWarnings.push(
       `Unowned claims unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -805,8 +913,28 @@ export async function computeBriefing(
       }
     : null;
 
+  if (params.prs === true) {
+    const { checkSavedActions } = await import('./resume-lead.js');
+    await checkSavedActions(projectRoot, resume?.projectAnchors.continuation?.latestNote, [
+      ...(cleanedLastSession ? [cleanedLastSession.handoff] : []),
+      ...(projectHandoff?.workstreams ?? []),
+    ]);
+  }
+
   // Compute warnings
   const warnings: string[] = [...knowledgeWarnings];
+  let worktreeRecovery: WorktreeRecoverySummary | undefined;
+  try {
+    worktreeRecovery = await recoveryInventory(projectRoot, accessor, handoffWindow);
+    if (worktreeRecovery) {
+      const s = worktreeRecovery;
+      warnings.unshift(
+        `W_WORKTREE_RECOVERY: After an interrupted session, ${s.total} worktrees checked, ${s.dirty} dirty, ${s.untracked} with untracked files, ${s.unpushed} with local commits, ${s.merging} merging, ${s.rebasing} rebasing, ${s.missingUpstream} missing upstream, ${s.incomplete} incomplete. Run ${s.command}`,
+      );
+    }
+  } catch {
+    warnings.push('Worktree recovery check unavailable. Run cleo doctor worktrees');
+  }
   // T12559: a missing or conflicting tracked identity is otherwise invisible
   // until a clone mints its own id; T12716 adds the legacy-only state (migrate
   // to `.cleo/project.json`). One line, only when the state is not ok.
@@ -866,8 +994,8 @@ export async function computeBriefing(
   // T14924: agents that show live but have stopped acting, and failed wakes.
   let stuckAgents: MbxStuckAgent[] = [];
   try {
-    const { listStuckAgents, stuckAgentsLine } = await import('../orchestrate/agentmbx.js');
-    const stuck = await listStuckAgents(projectRoot);
+    const { stuckAgentsLine } = await import('../orchestrate/agentmbx.js');
+    const stuck = await stuckProbe;
     if (stuck.ok) {
       stuckAgents = stuck.value;
       const line = stuckAgentsLine(stuckAgents);
@@ -881,7 +1009,7 @@ export async function computeBriefing(
     const shown =
       ids.slice(0, 10).join(', ') + (ids.length > 10 ? ` (+${ids.length - 10} more)` : '');
     warnings.push(
-      `W_UNOWNED_CLAIMS: ${ids.length} task(s) claimed by an agent offline over ${unownedClaims.thresholdMinutes} min: ${shown}. Release them for reassignment: ${unownedClaims.reassign}`,
+      `W_UNOWNED_CLAIMS: ${ids.length} task(s) claimed by an agent offline over ${unownedClaims.thresholdMinutes} min: ${shown}. Check ownership before reassignment: ${unownedClaims.reassign}`,
     );
   }
   if (staleFocus) {
@@ -917,6 +1045,49 @@ export async function computeBriefing(
     );
   }
 
+  // T15381: report any owner key change, unconfirmed reset, or tampered owner
+  // enrollment as FAIL in briefing (matching `cleo doctor`) until tracked
+  // `.cleo/owner-settings.json` on the default branch matches and the owner
+  // confirms it. Skip loading the security module when neither local/global
+  // anchor nor any git branch ref exists (keeps cold-sandbox briefing under
+  // its Gate 39 module budget).
+  let ownerAuthority: SessionBriefing['ownerAuthority'];
+  try {
+    const anchor = await ownerAnchor;
+    if (anchor === 'unknown') {
+      // T15476: undetermined is reported as such, never as "no owner enrolled".
+      const message =
+        'W_OWNER_HISTORY_UNKNOWN: owner enrollment history was not determined within the briefing budget; run `cleo doctor` for the full check.';
+      ownerAuthority = { status: 'unknown', reason: 'history-unproven', message };
+      warnings.push(message);
+      // @sync-invariant none:local-only advisory read-path warning; the briefing writes nothing
+      pushWarning({ code: 'W_OWNER_HISTORY_UNKNOWN', severity: 'warn', message });
+    } else if (anchor) {
+      const { ownerEnrollmentStatus } = await import('../security/override-cap-setting.js');
+      const owner = await ownerEnrollmentStatus(projectRoot);
+      if (owner.status === 'tampered' || owner.status === 'unconfirmed') {
+        ownerAuthority = {
+          status: 'fail',
+          reason: owner.status,
+          message: owner.message,
+          ...(owner.fingerprint ? { fingerprint: owner.fingerprint } : {}),
+          ...(owner.defaultBranch
+            ? {
+                defaultBranchRef: owner.defaultBranch.ref,
+                defaultBranchFingerprint: owner.defaultBranch.fingerprint,
+              }
+            : {}),
+        };
+        warnings.push(`FAIL [owner_enrollment]: ${owner.message}`);
+      }
+    }
+  } catch (error) {
+    // Finding 4 (T15381): never swallow owner-authority errors silently.
+    warnings.push(
+      `Owner authority check unavailable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
   // T13666: the brief codebase map, when `lean.map` is on (opt-in: it costs
   // up to ~2,000 characters per briefing). Nexus graph only: a briefing never
   // walks the tree. Best-effort.
@@ -938,18 +1109,19 @@ export async function computeBriefing(
 
   // Build partial briefing for contract assertion
   const partialBriefing: SessionBriefing = {
+    ...(resume && { resume }),
+    ...(worktreeRecovery && { worktreeRecovery }),
+    ...(unownedClaims && { unownedClaims }),
+    lastSession: cleanedLastSession,
     currentTask: currentTaskInfo,
     knowledgeCoverage: compactKnowledgeCoverage(knowledgeCoverage),
     currentGuidance,
     ...(lessons.length > 0 && { lessons }),
     corrections: compactKnowledgeCorrections(corrections),
     nextTasks,
-    lastSession: cleanedLastSession,
     ...(openQuestions.length > 0 && { openQuestions }),
     ...(answeredQuestions.length > 0 && { answeredQuestions }),
-    ...(resume && { resume }),
     ...(stuckAgents.length > 0 && { stuckAgents }),
-    ...(unownedClaims && { unownedClaims }),
     ...(projectHandoff && { projectHandoff }),
     knowledgeHealth: compactKnowledgeHealth(knowledgeHealth, '/knowledgeCoverage'),
     openBugs,
@@ -964,6 +1136,7 @@ export async function computeBriefing(
     ...(bundle && { bundle }),
     ...(docsContext && { docsContext }),
     ...(codebaseMap && { codebaseMap }),
+    ...(ownerAuthority && { ownerAuthority }),
   };
 
   // T1905 / BBTT-W1-3: Evaluate default briefing contract.
@@ -1036,6 +1209,48 @@ export async function computeBriefing(
 }
 
 /**
+ * True when a local/global owner enrollment anchor exists or git history on
+ * any ref has ever tracked `.cleo/owner-settings.json` (T15381). Runs git with
+ * `--no-replace-objects` and `GIT_NO_REPLACE_OBJECTS=1` so `git replace`
+ * cannot hide history. Keeps unenrolled repos and cold `cleo init` sandboxes
+ * from loading the security module (staying within the Gate 39 briefing module
+ * budget) without swallowing unexpected git errors.
+ */
+async function hasPotentialOwnerAnchor(projectRoot: string): Promise<boolean | 'unknown'> {
+  const { getCleoHome } = await import('../paths.js');
+  const home = getCleoHome();
+  const local = existsSync(join(projectRoot, '.cleo', 'owner-settings.json'));
+  if (local) {
+    const { rememberOwnerHistory } = await import('./owner-history.js');
+    await rememberOwnerHistory(projectRoot, home);
+    return true;
+  }
+  // A global enrollment may belong to another project. Never pin it to this checkout.
+  if (existsSync(join(home, 'owner-enrollments.json'))) return true;
+  const { boundedExecOptions } = await import('@cleocode/paths');
+  const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
+  let insideWorkTree = false;
+  try {
+    insideWorkTree =
+      execFileSync(
+        'git',
+        ['--no-replace-objects', 'rev-parse', '--is-inside-work-tree'],
+        boundedExecOptions({
+          cwd: projectRoot,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: gitEnv,
+        }),
+      ).trim() === 'true';
+  } catch {
+    return false;
+  }
+  if (!insideWorkTree) return false;
+  const { hasOwnerHistory } = await import('./owner-history.js');
+  return hasOwnerHistory(projectRoot, home);
+}
+
+/**
  * Parse scope string into filter config.
  * Uses resolveCurrentSession() to auto-detect the CALLER's scope when no
  * explicit scope is provided (T11640 — identity, not most-recent-active).
@@ -1105,11 +1320,12 @@ async function idsInSubtree(
 async function computeLastSession(
   projectRoot: string,
   scopeFilter: { type: 'global' | 'epic'; epicId?: string } | undefined,
+  handoffWindow?: HandoffWindow,
 ): Promise<LastSessionInfo | null> {
   try {
     const scope = scopeFilter ? { type: scopeFilter.type, epicId: scopeFilter.epicId } : undefined;
 
-    const handoffResult = await getLastHandoff(projectRoot, scope);
+    const handoffResult = await getLastHandoff(projectRoot, scope, handoffWindow);
     if (handoffResult) {
       const { sessionId, handoff } = handoffResult;
 
@@ -1632,6 +1848,10 @@ function cleanHandoff(handoff: HandoffData): HandoffData {
       delete cleaned[key];
     }
   }
+  // Never inherit a claim of live verification from stored session text.
+  delete cleaned['actionPrStatus'];
+  if (handoff.nextAction || handoff.continuation?.nextActions?.length)
+    cleaned['actionPrStatus'] = 'unknown';
   return cleaned as unknown as HandoffData;
 }
 
