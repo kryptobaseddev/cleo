@@ -11,6 +11,7 @@
  * @epic T9631
  */
 
+import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { type AddressInfo, createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -25,6 +26,7 @@ import {
 } from '../../viewer/pidfile.js';
 import { tryListen } from '../../viewer/port-allocator.js';
 import { startViewer } from '../../viewer/server.js';
+import { type BrowserOpenerSpawn, openInBrowser } from '../commands/docs-viewer.js';
 
 let tmpProjectRoot: string;
 let prevCleoHome: string | undefined;
@@ -366,5 +368,44 @@ describe('T9721 — pidfile lifecycle', () => {
     expect(isProcessAlive(0)).toBe(false);
     expect(isProcessAlive(-1)).toBe(false);
     expect(isProcessAlive(Number.NaN)).toBe(false);
+  });
+});
+
+describe('T15866 — openInBrowser guards against missing browser opener', () => {
+  it.each([
+    ['linux', 'xdg-open', ['http://127.0.0.1:7777']],
+    ['darwin', 'open', ['http://127.0.0.1:7777']],
+    ['win32', 'cmd', ['/c', 'start', '', 'http://127.0.0.1:7777']],
+  ] as const)('attaches an error listener before unref on %s so async ENOENT never crashes', (platform, expectedCmd, expectedArgs) => {
+    const order: string[] = [];
+    let spawnedCmd = '';
+    let spawnedArgs: readonly string[] = [];
+    const fakeChild = Object.assign(new EventEmitter(), {
+      unref: () => {
+        order.push('unref');
+        return fakeChild;
+      },
+    });
+    const origOn = fakeChild.on.bind(fakeChild);
+    fakeChild.on = ((event: string | symbol, listener: (...args: unknown[]) => void) => {
+      if (event === 'error') order.push('on:error');
+      return origOn(event, listener);
+    }) as typeof fakeChild.on;
+
+    const fakeSpawn: BrowserOpenerSpawn = (cmd, args) => {
+      spawnedCmd = cmd;
+      spawnedArgs = args;
+      return fakeChild;
+    };
+
+    expect(() => openInBrowser('http://127.0.0.1:7777', platform, fakeSpawn)).not.toThrow();
+    expect(spawnedCmd).toBe(expectedCmd);
+    expect(spawnedArgs).toEqual(expectedArgs);
+    expect(order).toEqual(['on:error', 'unref']);
+    expect(fakeChild.listenerCount('error')).toBeGreaterThan(0);
+
+    // Emitting an async ENOENT after unref must be swallowed without throwing.
+    const err = Object.assign(new Error(`spawn ${expectedCmd} ENOENT`), { code: 'ENOENT' });
+    expect(() => fakeChild.emit('error', err)).not.toThrow();
   });
 });

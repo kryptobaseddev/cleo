@@ -46,22 +46,47 @@ import { cliError, cliOutput } from '../renderers/index.js';
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/** Open the system default browser at `url`. Best-effort, never throws. */
-function openInBrowser(url: string): void {
+/** Minimal child handle required by {@link openInBrowser}. */
+export interface BrowserOpenerChild {
+  /** Attach an error handler for async spawn failures (`ENOENT`). */
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  /** Detach the child from the parent's event loop. */
+  unref(): unknown;
+}
+
+/** Spawner signature accepted by {@link openInBrowser}. */
+export type BrowserOpenerSpawn = (
+  command: string,
+  args: readonly string[],
+  options: { detached: true; stdio: 'ignore' },
+) => BrowserOpenerChild;
+
+/**
+ * Open the system default browser at `url`. Best-effort, never throws and
+ * guards against async `ENOENT` when the platform opener is missing.
+ *
+ * @param url - URL to open in the default browser.
+ * @param platform - Target OS platform; defaults to `process.platform`.
+ * @param spawnFn - Process spawner; defaults to `node:child_process`'s `spawn`.
+ * @task T15866
+ */
+export function openInBrowser(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+  spawnFn: BrowserOpenerSpawn = spawn,
+): void {
   try {
-    let cmd: string;
-    let args: string[];
-    if (process.platform === 'darwin') {
-      cmd = 'open';
-      args = [url];
-    } else if (process.platform === 'win32') {
-      cmd = 'cmd';
-      args = ['/c', 'start', '', url];
-    } else {
-      cmd = 'xdg-open';
-      args = [url];
-    }
-    spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
+    const [cmd, args]: [string, string[]] =
+      platform === 'darwin'
+        ? ['open', [url]]
+        : platform === 'win32'
+          ? ['cmd', ['/c', 'start', '', url]]
+          : ['xdg-open', [url]];
+    const child = spawnFn(cmd, args, { detached: true, stdio: 'ignore' });
+    child.on('error', () => {
+      /* swallow missing-opener ENOENT — caller has already printed the URL */
+    });
+    child.unref();
   } catch {
     /* swallow — caller has already printed the URL */
   }
