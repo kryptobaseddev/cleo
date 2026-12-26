@@ -180,7 +180,7 @@ export interface GoalMbxWait extends GoalWaitBase {
   awaits: 'reply' | 'ack';
 }
 
-/** A wait for a release tag to become available. */
+/** A wait whose implicit target is publication of a release tag. */
 export interface GoalReleaseWait extends GoalWaitBase {
   /** Release condition discriminant. */
   kind: 'release';
@@ -190,7 +190,7 @@ export interface GoalReleaseWait extends GoalWaitBase {
   tag: string;
 }
 
-/** A wait for a durable CLEO decision to reach an answer. */
+/** A wait whose implicit target is an answered durable CLEO decision. */
 export interface GoalDecisionWait extends GoalWaitBase {
   /** Decision condition discriminant. */
   kind: 'decision';
@@ -218,8 +218,8 @@ export interface GoalTaskWait extends GoalWaitBase {
   kind: 'task';
   /** Stable CLEO task identity. */
   ref: string;
-  /** Target statuses that resolve the wait. */
-  awaits: readonly TaskStatus[];
+  /** Nonempty target-status set that resolves the wait. */
+  awaits: readonly [TaskStatus, ...TaskStatus[]];
 }
 
 /** Durable condition an OpenGoal host can evaluate and CLEO can resume from. */
@@ -244,6 +244,12 @@ export interface GoalUnknownWait {
   kind: string;
   /** Original serialized descriptor, retained without interpreting its fields. */
   raw: string;
+  /** Stable wait identity when the unrecognized descriptor carries it. */
+  waitId?: string;
+  /** Per-holder generation when the unrecognized descriptor carries it. */
+  generation?: number;
+  /** Holder to resume with the error outcome when it can be identified. */
+  holder?: GoalWaitHolder;
 }
 
 interface GoalWaitOutcomeBase {
