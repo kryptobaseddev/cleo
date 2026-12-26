@@ -164,7 +164,9 @@ const CHILD = `
     return reply;
   };
   (async () => {
-    const { retryOrcaWorker } = await import(pathToFileURL(env.ORCA_EXECUTION_DIST).href);
+    const { launchOrcaWorker, retryOrcaWorker } = await import(
+      pathToFileURL(env.ORCA_EXECUTION_DIST).href
+    );
     const { OrcaExecutionBackend } = await import(pathToFileURL(env.ORCA_BACKEND_DIST).href);
     const { listWorkerRecords, setRetryReservationProbe } = await import(
       pathToFileURL(path.join(path.dirname(env.ORCA_EXECUTION_DIST), 'worker-records.js')).href
@@ -173,8 +175,9 @@ const CHILD = `
     await waitForGo();
     const role = env.ROLE || 'free';
     if (env.ROLE) {
-      // Park inside the reservation transaction, just before the CAS, until
-      // both processes are there.
+      // Park inside the reservation transaction, just before the CAS / INSERT,
+      // until both processes are there (or immediately after an unrelated write
+      // in single-launcher tests).
       setRetryReservationProbe(() => {
         if (env.UNRELATED_WRITE) {
           // Invalidate even the latest reader's WAL snapshot without changing custody.
@@ -186,16 +189,27 @@ const CHILD = `
           }
         }
         fs.writeFileSync(marker(role), '');
-        waitForSync([marker('first'), marker('second')]);
+        if (!env.SINGLE_LAUNCHER) {
+          waitForSync([marker('first'), marker('second')]);
+        }
       });
       if (role === 'second') await waitFor([marker('first')]);
     }
     try {
-      const record = await retryOrcaWorker(
-        env.RECORD_ID,
-        env.PROJECT_ROOT,
-        new OrcaExecutionBackend(runner),
-      );
+      const record = env.LAUNCH_JSON
+        ? await (() => {
+            const payload = JSON.parse(fs.readFileSync(env.LAUNCH_JSON, 'utf8'));
+            return launchOrcaWorker(
+              { ...payload.launch, instanceId: payload.launch.instanceId + '-' + role },
+              payload.context,
+              new OrcaExecutionBackend(runner),
+            );
+          })()
+        : await retryOrcaWorker(
+            env.RECORD_ID,
+            env.PROJECT_ROOT,
+            new OrcaExecutionBackend(runner),
+          );
       process.stdout.write(JSON.stringify({
         ok: true,
         pid: process.pid,
@@ -426,5 +440,146 @@ describe.skipIf(DIST_MISSING)('Orca retry reservation — real processes (T14494
     expect(loser.message, `loser errcodes ${JSON.stringify(loser.errcodes)}`).toBe(
       RESERVATION_REFUSAL,
     );
+  }, 90_000);
+
+  it.each([
+    false,
+    true,
+  ])('first launch (no predecessor, T15864): two processes race with unrelated write=%s; exactly one launches and no raw SQLITE_BUSY leaks', async (interfere) => {
+    orcaFixture.start = fixtureStart('ready', 0, 'ctx_first');
+    const workDir = join(env.tempDir, `first-launch-${interfere ? 'unrelated' : 'clean'}`);
+    const stageDir = join(workDir, 'stage');
+    mkdirSync(stageDir, { recursive: true });
+    const responsesFile = join(workDir, 'responses.json');
+    const launchLog = join(workDir, 'launches.jsonl');
+    const launchJson = join(workDir, 'launch.json');
+    writeFileSync(responsesFile, JSON.stringify(await recordedReplies()));
+    writeFileSync(launchLog, '');
+    writeFileSync(launchJson, JSON.stringify({ launch, context: fixtureContext }));
+
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      PROJECT_ROOT: env.tempDir,
+      ROLE: undefined,
+      UNRELATED_WRITE: undefined,
+      SINGLE_LAUNCHER: undefined,
+      RECORD_ID: undefined,
+      LAUNCH_JSON: launchJson,
+      ORCA_RESPONSES: responsesFile,
+      LAUNCH_LOG: launchLog,
+      STAGE_DIR: stageDir,
+      ORCA_EXECUTION_DIST,
+      ORCA_BACKEND_DIST,
+    };
+
+    const outcomes = await runRacingChildren(
+      [
+        { script: CHILD, env: { ...baseEnv, ROLE: 'first' } },
+        {
+          script: CHILD,
+          env: {
+            ...baseEnv,
+            ROLE: 'second',
+            UNRELATED_WRITE: interfere ? getDbPath(env.tempDir) : undefined,
+          },
+        },
+      ],
+      workDir,
+    );
+
+    const results = outcomes.map(lastJson);
+    const winners = results.filter((r) => r.ok);
+    const losers = results.filter((r) => !r.ok);
+    expect(winners, JSON.stringify(results)).toHaveLength(1);
+    expect(losers, JSON.stringify(results)).toHaveLength(1);
+
+    const winner = winners[0] as RetryResult;
+    const loser = losers[0] as RetryResult;
+    expect(winner.dispatchId).toBe('ctx_first');
+    expect(loser.message, `loser errcodes ${JSON.stringify(loser.errcodes)}`).toBe(
+      `Execution custody already exists for ${launch.taskId}; inspect its worker record before recovery.`,
+    );
+    for (const code of loser.errcodes ?? []) {
+      if (typeof code === 'number') {
+        expect(code & 0xff).not.toBe(5);
+      }
+    }
+
+    const launches = readFileSync(launchLog, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as LaunchEntry);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]?.pid).toBe(winner.pid);
+    expect(launches[0]?.args).not.toContain('--retry-of');
+
+    resetDbState();
+    const records = await listWorkerRecords(env.tempDir);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      recordId: winner.recordId,
+      stoppedAt: null,
+      execution: { state: 'ready', dispatchId: 'ctx_first', retryOf: null },
+    });
+  }, 90_000);
+
+  it('first launch (no predecessor, T15864): an unrelated concurrent WAL commit never refuses a single fresh launch', async () => {
+    orcaFixture.start = fixtureStart('ready', 0, 'ctx_first');
+    const workDir = join(env.tempDir, 'first-launch-single-unrelated');
+    const stageDir = join(workDir, 'stage');
+    mkdirSync(stageDir, { recursive: true });
+    const responsesFile = join(workDir, 'responses.json');
+    const launchLog = join(workDir, 'launches.jsonl');
+    const launchJson = join(workDir, 'launch.json');
+    writeFileSync(responsesFile, JSON.stringify(await recordedReplies()));
+    writeFileSync(launchLog, '');
+    writeFileSync(launchJson, JSON.stringify({ launch, context: fixtureContext }));
+
+    const outcomes = await runRacingChildren(
+      [
+        {
+          script: CHILD,
+          env: {
+            ...process.env,
+            PROJECT_ROOT: env.tempDir,
+            ROLE: 'first',
+            SINGLE_LAUNCHER: '1',
+            UNRELATED_WRITE: getDbPath(env.tempDir),
+            RECORD_ID: undefined,
+            LAUNCH_JSON: launchJson,
+            ORCA_RESPONSES: responsesFile,
+            LAUNCH_LOG: launchLog,
+            STAGE_DIR: stageDir,
+            ORCA_EXECUTION_DIST,
+            ORCA_BACKEND_DIST,
+          },
+        },
+      ],
+      workDir,
+    );
+
+    const results = outcomes.map(lastJson);
+    expect(results).toHaveLength(1);
+    const result = results[0] as RetryResult;
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(result.dispatchId).toBe('ctx_first');
+
+    const launches = readFileSync(launchLog, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as LaunchEntry);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]?.pid).toBe(result.pid);
+
+    resetDbState();
+    const records = await listWorkerRecords(env.tempDir);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      recordId: result.recordId,
+      stoppedAt: null,
+      execution: { state: 'ready', dispatchId: 'ctx_first', retryOf: null },
+    });
   }, 90_000);
 });

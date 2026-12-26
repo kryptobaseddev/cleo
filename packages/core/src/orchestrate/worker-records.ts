@@ -224,16 +224,16 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
   };
 }
 
-/** Test-only pause point inside the retry reservation; `null` in production. */
+/** Test-only pause point inside the worker reservation; `null` in production. */
 let retryReservationProbe: (() => void) | null = null;
 
 /**
- * Install a synchronous pause point that runs inside the retry reservation
- * transaction, after the predecessor check and immediately before the
- * `metadataJson` + `stoppedAt` CAS that retires the predecessor.
+ * Install a synchronous pause point that runs inside the deferred worker
+ * reservation transaction, after the custody check and immediately before the
+ * retiring `UPDATE` (retry) or `INSERT` (first launch).
  *
- * @remarks Test seam only (T14494): a multi-process test parks two processes
- * here so both are about to run the CAS. Production code never installs one.
+ * @remarks Test seam only (T14494, T15864): a multi-process test parks two
+ * processes here so both are about to write. Production code never installs one.
  * @param probe - Synchronous callback, or `null` to remove it.
  * @example
  * ```ts
@@ -348,11 +348,18 @@ export async function recordWorker(
       reserveWorkerRow(db, worker, row, predecessor, now, behavior);
       break;
     } catch (err) {
-      if (!predecessor || !isSqliteWriteConflict(err)) throw err;
-      // An unrelated WAL commit can invalidate both readers. Recheck custody once under the writer lock.
+      if (!isSqliteWriteConflict(err)) throw err;
+      // An unrelated WAL commit can invalidate deferred readers. Recheck custody once under the writer lock.
       if (behavior === 'deferred') continue;
       // @sync-invariant none:local-only contention cannot authorize a launch without a committed reservation
-      throw new Error('Orca retry reservation lost; no new launch is authorized.', { cause: err });
+      throw new Error(
+        predecessor
+          ? 'Orca retry reservation lost; no new launch is authorized.'
+          : worker.execution
+            ? `Orca launch reservation lost for ${worker.taskId}; no new launch is authorized.`
+            : `Worker reservation lost for ${worker.taskId}; no new launch is authorized.`,
+        { cause: err },
+      );
     }
   }
   return toWorkerRecord(row, metadata);
@@ -392,7 +399,7 @@ function isSqliteWriteConflict(err: unknown): boolean {
 /**
  * Insert one worker row in a single transaction, retiring the exact predecessor
  * first when this is a retry.
- * @remarks The immediate retry repeats every predecessor check before writing.
+ * @remarks The immediate retry repeats every custody check before writing.
  * The external launch follows a committed reservation and is never retried here.
  */
 function reserveWorkerRow(
@@ -469,13 +476,14 @@ function reserveWorkerRow(
           // @sync-invariant none:local-only only one successor may acquire this exact predecessor's custody
           throw new Error('Orca retry reservation lost; no new launch is authorized.');
         }
-      } else if (
-        open.some((existing) => worker.execution || parseWorkerMetadata(existing)?.execution)
-      ) {
-        // @sync-invariant none:local-only duplicate local execution custody cannot start another editor
-        throw new Error(
-          `Execution custody already exists for ${worker.taskId}; inspect its worker record before recovery.`,
-        );
+      } else {
+        if (open.some((existing) => worker.execution || parseWorkerMetadata(existing)?.execution)) {
+          // @sync-invariant none:local-only duplicate local execution custody cannot start another editor
+          throw new Error(
+            `Execution custody already exists for ${worker.taskId}; inspect its worker record before recovery.`,
+          );
+        }
+        if (behavior === 'deferred') retryReservationProbe?.();
       }
       tx.insert(tasksAgentInstances).values(row).run();
     },
