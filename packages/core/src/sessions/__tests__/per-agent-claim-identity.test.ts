@@ -29,6 +29,13 @@ vi.mock('../terminal-identity.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../terminal-identity.js')>();
   return {
     ...actual,
+    // The simulated harness is judged against the simulated process table too.
+    isBindingProcessLive: (key: string): boolean =>
+      actual.isBindingProcessLive(
+        key,
+        (pid) => sim.table[pid] !== undefined,
+        (pid) => sim.table[pid] ?? null,
+      ),
     resolveTerminalKeys: (options?: ResolveTerminalKeysOptions): TerminalKey[] =>
       actual.resolveTerminalKeys({
         ...options,
