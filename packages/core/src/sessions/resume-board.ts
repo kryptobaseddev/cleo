@@ -1714,6 +1714,7 @@ async function leadInputs(
     pages,
     target,
     observation: seat.incumbent,
+    copies: await (await import('./role-guard.js')).duplicateSessions(projectRoot),
     waitSeat,
     live,
     cloud,
@@ -1831,6 +1832,7 @@ async function projectLeadSnapshot(
       ambiguousDirection: input.ambiguousDirection,
       historicalBlockers: input.historicalBlockers,
     }),
+    ...input.copies,
     // Put the authority boundary and checked handoff before historical
     // notes. The final mailbox observation describes a holder, not the reader.
     leadTransfer: {
@@ -2780,6 +2782,10 @@ async function leadResumeView(
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
   const source: Parameters<typeof fitLeadView>[0] = {
     ...(notice && { notice }),
+    ...(board.duplicateSessions && {
+      duplicateSessions: board.duplicateSessions,
+      moreDuplicates: board.moreDuplicates,
+    }),
     ...(ambiguous
       ? { ambiguousDirection: ambiguous }
       : {
@@ -5053,6 +5059,7 @@ async function readResumeBoardSnapshot(
 
   const board: ResumeBoard = {
     generatedAt: new Date().toISOString(),
+    ...(await (await import('./role-guard.js')).duplicateSessions(projectRoot)),
     // Before the long sections: budget truncation drops keys from the end, so the
     // pointers to each full view outlive the rows they stand for.
     sections,

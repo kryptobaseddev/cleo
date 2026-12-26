@@ -85,6 +85,10 @@ export async function resolveClaimant(cwd?: string, agentId?: string | null): Pr
   await ensureAgentSession(cwd);
   const bound = await resolveBoundSession(cwd);
   const session = bound?.session;
+  if (session) {
+    const { assertSessionHolder } = await import('../sessions/role-guard.js');
+    await assertSessionHolder(cwd, session.id);
+  }
   // T14869: a claim from a linked worktree binds it to the claimant's session.
   if (session && !bound?.adopted) await bindCallerWorktreeIfFree(session.id, cwd);
   return {

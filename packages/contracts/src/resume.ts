@@ -913,6 +913,21 @@ export interface ResumeLeadChecks {
   unknown: number[];
 }
 
+/** A competing local conversation. Bindings distinguish copies of one session without revealing provider tokens. */
+export interface DuplicateSession {
+  role: string;
+  holder: string;
+  duplicate: string;
+  holderBinding?: string;
+  duplicateBinding?: string;
+}
+
+/** Bounded diagnostics for competing role or goal bindings. Only the holder can act. */
+export interface DuplicateSessionReport {
+  duplicateSessions?: DuplicateSession[];
+  moreDuplicates?: { count: number; read: string };
+}
+
 /**
  * What `cleo resume` leads with when the project's continuation root holds a
  * typed handoff (T15646), from any session, bound or not: the saved action,
@@ -921,7 +936,7 @@ export interface ResumeLeadChecks {
  * Nothing is left out without an `omitted` entry. Evidence only: it never grants
  * the lead role.
  */
-export interface ResumeLeadView {
+export interface ResumeLeadView extends DuplicateSessionReport {
   /** Descendants updated since the checkpoint second, newest first. Read the named tasks for evidence only. */
   reviewChildTasks?: { ids: string[]; more?: true } | 'incomplete';
   /** Last local project transfer when space permits. A restore is always unverified here. */
@@ -1483,7 +1498,7 @@ export interface ResumeHarnessJobs {
 }
 
 /** `cleo resume`: the whole project board. */
-export interface ResumeBoard {
+export interface ResumeBoard extends DuplicateSessionReport {
   /** When it was computed. */
   generatedAt: string;
   /** First page only. Latest current project lesson, for review alongside the cited evidence. */

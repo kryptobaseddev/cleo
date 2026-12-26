@@ -179,7 +179,17 @@ function emptyOmitted(): LeadCrashCheckpoint['omitted'] {
   return { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 };
 }
 
-function parseCheckpoint(value: unknown): LeadCrashCheckpoint | null {
+/**
+ * Validate a stored lead checkpoint without probing remote services.
+ * @remarks Check the phase and session liveness separately before giving this seat priority.
+ * @param value - The project metadata entry.
+ * @returns The parsed checkpoint, or null for an absent or invalid entry.
+ * @example
+ * ```typescript
+ * const checkpoint = parseCheckpoint(await accessor.getMetaValue(LEAD_CHECKPOINT_KEY));
+ * ```
+ */
+export function parseCheckpoint(value: unknown): LeadCrashCheckpoint | null {
   const parsed = checkpointSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
 }

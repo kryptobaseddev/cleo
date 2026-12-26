@@ -306,6 +306,10 @@ function build(
   );
   return {
     ...(source.notice && { notice: source.notice }),
+    ...(source.duplicateSessions && {
+      duplicateSessions: source.duplicateSessions,
+      moreDuplicates: source.moreDuplicates,
+    }),
     ...(kept.action && { savedNextAction: kept.action }),
     ...(source.historicalContext && {
       historicalContext: {
