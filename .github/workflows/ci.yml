@@ -127,8 +127,6 @@ jobs:
       # unit-test shards per runner (scripts/ci-platform-matrix.mjs). macOS
       # runs in merge groups and on a pull request labelled `macos`, which CI
       # adds to a darwin-specific one (T14367, owner D11238).
-      # Linux uses 8 shards. macOS uses 8 in merge groups and 4 on a pull
-      # request (T13198, T14104).
       darwin: ${{ steps.platform.outputs.darwin }}
       build_os: ${{ steps.platform.outputs.build_os }}
       test_matrix: ${{ steps.platform.outputs.test_matrix }}
@@ -429,12 +427,18 @@ jobs:
         if: github.event_name == 'schedule' || steps.filter.outputs.code == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/ci-duration-shards.mjs fetch --out "$RUNNER_TEMP/shard-timings.json"
+          MACOS: ${{ contains(fromJSON(steps.platform.outputs.build_os), 'macos-latest') }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/shard-timings"
+          node scripts/ci-duration-shards.mjs fetch --out "$RUNNER_TEMP/shard-timings/ubuntu-latest.json"
+          if [[ "$MACOS" == true ]]; then
+            node scripts/ci-duration-shards.mjs fetch --macos --out "$RUNNER_TEMP/shard-timings/macos-latest.json"
+          fi
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'schedule' || steps.filter.outputs.code == 'true'
         with:
           name: shard-timings
-          path: ${{ runner.temp }}/shard-timings.json
+          path: ${{ runner.temp }}/shard-timings
           if-no-files-found: error
           retention-days: 1
 
@@ -2093,66 +2097,12 @@ jobs:
     needs: [ biome, changes, build ]
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true'
     runs-on: ${{ matrix.os }}
-    # T12073: raised from 35. T12070 restored 199 previously-undiscovered
-    # @cleocode/cleo test files to the run (they had never executed — the
-    # project's include globs matched nothing), which grew the suite enough
-    # that macOS started hitting the ceiling: Ubuntu finishes a shard in ~17
-    # minutes, macOS runners are roughly 2x slower, and both macOS shards were
-    # cancelled at 35m21s / 35m27s — a timeout, not a failure. 55 leaves real
-    # headroom above the ~34-minute macOS baseline instead of sitting on it.
-    # 2026-09-29: with 4 shards and the shared `build` job each shard does a
-    # quarter of the suite and no build, so 55 is now generous on both OSes.
-    # T13198: a darwin pull request runs only 2 macOS shards (the 5-job macOS
-    # pool), each half the suite. macos-main run 37232116799 (2026-10-04)
-    # spent 97 min in "Run unit tests" across its 8 shards (max 16), so a
-    # 2-shard leg is ~49 min of vitest + ~6 min setup, ~65 min with a 60/40
-    # file-count skew: those legs get 90. Recalibrate from that sum if the
-    # suite grows.
-    # T14104 (2026-10-28): the suite outgrew that. #2557's darwin legs hit the
-    # 90-minute ceiling twice on shard 1 of 2 (19:02-20:32, 20:37-22:07) while
-    # still passing tests: slow, not hung. A darwin pull request now runs 4
-    # shards, a quarter of the suite each, and keeps 90: `build` finishes
-    # before the shards start, so at most 4 shards + `Build & Verify` share
-    # the 5-job macOS pool.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && matrix.total <= 4 && 90 || 55 }}
+    # T12768: retain the existing PR ceilings independently of shard count.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && 90 || 55 }}
     strategy:
       matrix:
-        # Windows shards temporarily disabled pending T9182/T9181 follow-up — pre-existing
-        # afterEach hook hangs on injection-chain + orchestrate-engine + paths tests.
-        # Linux + macOS validate cross-platform correctness for v2026.5.50.
-        # T12177 (gh#1359): macOS runs on what LANDS, not on every PR push.
-        # Measured 2026-09-13: `Unit Tests (macos-latest, shard 1)` took 33.0
-        # min against 18.6 min for the identical ubuntu shard, and macOS was
-        # 4,071 s of the run's 8,290 job-seconds (49%). It was therefore both
-        # the entire critical path of every PR and half the cost — while
-        # `required_status_checks.strict` guaranteed the commit it validated
-        # would be invalidated by the next merge to main. The coverage was
-        # real; the commit it covered was never the one that landed.
-        #
-        # So macOS moves to the two events that ARE the landed commit:
-        # `push` to main (post-merge verification, which is what exists today)
-        # and `merge_group`. The merge-queue arm is deliberately kept even
-        # though this repo cannot use it — merge queue requires an
-        # organization-owned repository and `kryptobaseddev` is a personal
-        # account, verified 2026-09-13 by a controlled pair against
-        # POST /rulesets: `{"type":"merge_queue"}` returns 422 "Invalid rule"
-        # while `{"type":"deletion"}` on the same endpoint returns 201. If the
-        # repo is ever transferred to an org, macOS becomes a pre-merge gate
-        # again by enabling the queue, with no change to this file.
-        #
-        # The tradeoff this accepts: a macOS-only regression now lands on main
-        # before it is detected, instead of blocking the PR.
-        #
-        # T13143: `{os, shard, total}` per job from the `changes` job: 8 Linux
-        # shards always (the repo is public, so runners are free); 8 macOS
-        # shards in merge groups, 4 on a darwin-specific pull request
-        # (T13198, T14104: the free plan's 5-job macOS pool) — see
-        # scripts/ci-platform-matrix.mjs. T15791: macos-main.yml now
-        # checks main every six hours and on demand.
-        # 2026-09-29: 4 shards (was 2). Shard 1 of 2 was the whole PR critical
-        # path at ~33 min (~4 min setup + 27-30 min vitest); `--shard` splits
-        # by file count, not duration, so halving the files per shard is the
-        # simple, robust lever.
+        # scripts/ci-platform-matrix.mjs selects the OS, Node version and
+        # shard count. macos-main.yml runs the scheduled macOS suite.
         include: ${{ fromJson(needs.changes.outputs.test_matrix) }}
       fail-fast: false
     steps:
@@ -2229,15 +2179,15 @@ jobs:
         # long before this and names the test file; this is the backstop.
         # T14902 nit 1: 85, not 80: the longest recent macOS shard took 77.5 min, 2.5 min
         # under 80. The job limit is 90, so the step still ends before the job does.
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && matrix.total <= 4 && 85 || 45 }}
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && 85 || 45 }}
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
-          VITEST_SHARD_TIMINGS: ${{ runner.temp }}/shard-timings/shard-timings.json
+          VITEST_SHARD_TIMINGS: ${{ runner.temp }}/shard-timings/${{ matrix.os }}.json
           # T13145: reads the open `flaky-quarantine` issues (the quarantine).
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          # BOTH macOS shards get retry=2 to absorb Darwin vitest+pnpm+timing
+          # All macOS shards get retry=2 to absorb Darwin vitest+pnpm+timing
           # flakes (T10490 — fake-timers cleanup, pnpm worker-pool contention,
           # and the `EnvironmentTeardownError: Closing rpc while onUserConsoleLog
           # was pending` race where deferred best-effort ops emit console output
