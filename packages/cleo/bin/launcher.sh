@@ -16,11 +16,16 @@
 # with exit 1, the same envelope bin/cleo.js prints, and to forward signals so
 # the CLI never outlives it.
 
-# Offline probes, native read-only show, and warm-eligible reads exec the native front door;
-# cleo-warm handles native/warm gating and supervises any fallback Node child.
+# Offline probes, native read-only show, native no-goal hook stop, and warm-eligible reads
+# exec the native front door; cleo-warm handles native/warm gating and supervises any fallback Node child.
 case ${1-} in
   --version|--help)
     if [ "$#" -eq 1 ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
+      CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
+        exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
+    fi ;;
+  hook)
+    if [ "${2-}" = stop ] && [ "${CLEO_NATIVE-}" != 0 ] && [ -x "$CLEO_PKG_DIR/bin/cleo-warm" ]; then
       CLEO_WARM_DIRECT="$CLEO_PKG_DIR/bin" CLEO_LAUNCH_HEAP_MB="${CLEO_LAUNCH_HEAP_MB:-1536}" \
         exec "$CLEO_PKG_DIR/bin/cleo-warm" "$@"
     fi ;;
