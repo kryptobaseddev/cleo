@@ -92,7 +92,7 @@ import {
 import type { OrphanProbeOptions } from './orphan-recovery.js';
 import type { HeadCommit, MbxIntentReader } from './resume-intent.js';
 import type { WaitSeat } from './resume-lead.js';
-import type { LeadHoldSource } from './resume-lead-view.js';
+import type { LeadHoldSource, LeadViewSource } from './resume-lead-view.js';
 import type { MigrationSource, PrMigrationReadout } from './resume-merge-order.js';
 
 /** State classes in board order: work in hand first, then what waits, then what can start. */
@@ -2626,6 +2626,42 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
 }
 
 /**
+ * Fit the lead view with as many crashed sessions as there is room for (T15912).
+ * They displace notes, tasks and PR heads, which stay counted, but never the action,
+ * a hold or a blocker. Their count and the command that lists them always stay.
+ */
+async function fitCrashedSessions(
+  projectRoot: string,
+  uncut: LeadViewSource,
+  readOnly: boolean,
+  fitLeadView: (source: LeadViewSource) => ResumeLeadView,
+) {
+  const { readCrashedSessions, previewCrashedSessions } = await import('./orphan-recovery.js');
+  const found = await readCrashedSessions(projectRoot);
+  if (!found) return { source: uncut, floor: fitLeadView(uncut) };
+  // While another live session leads, the view names no command that writes.
+  const all = readOnly
+    ? { ...found, sessions: found.sessions.map(({ adopt: _, ...session }) => session) }
+    : found;
+  const fit = (rows: number) => {
+    const source = { ...uncut, crashedSessions: previewCrashedSessions(all, rows) };
+    return { source, floor: fitLeadView(source) };
+  };
+  const bare = fit(0);
+  for (const rows of [5, 3, 1]) {
+    const page = fit(rows);
+    if (
+      page.floor.savedNextAction === bare.floor.savedNextAction &&
+      page.floor.holds.length === bare.floor.holds.length &&
+      page.floor.blockers.length === bare.floor.blockers.length &&
+      page.floor.budget.bytes + 48 <= 8192
+    )
+      return page;
+  }
+  return bare;
+}
+
+/**
  * Shape a lead board into the handoff-first view (T15646). Uses the board's own
  * checks and the sources it read, so the two surfaces never disagree. What the board
  * itself had to leave out is taken from those sources, never lost.
@@ -2654,7 +2690,7 @@ async function leadResumeView(
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
   const [
-    { fitLeadView, fitCrashedSessions, noteOmission, compactNoteRead },
+    { fitLeadView, noteOmission, compactNoteRead },
     { isoOf, noteIntent },
     { newestLeadHandoff, leadActionNumber, leadPrMismatch, targetFix, ambiguousDirection },
   ] = await Promise.all([
@@ -2814,7 +2850,7 @@ async function leadResumeView(
   const context = contextOnly
     ? saved.savedNextAction
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
-  const uncut: Parameters<typeof fitLeadView>[0] = {
+  const uncut: LeadViewSource = {
     ...(notice && { notice }),
     ...(board.duplicateSessions && {
       duplicateSessions: board.duplicateSessions,
@@ -2958,9 +2994,11 @@ async function leadResumeView(
     }
     return fallback ?? view;
   };
-  const { source, view: floor } = fitCrashedSessions(
+  const { source, floor } = await fitCrashedSessions(
+    projectRoot,
     uncut,
-    await crashedPreviews(projectRoot, !!notice && incumbent.state === 'live'),
+    !!notice && incumbent.state === 'live',
+    fitLeadView,
   );
   // The no-wait view decides which holds, directives, and tasks are shown.
   // Recount the exact UTF-8 bytes including any cursor change. Do not spend
@@ -3013,18 +3051,6 @@ async function leadResumeView(
     ...fitted,
     budget: { bytes, limitBytes: budget.limitBytes },
   });
-}
-
-/** Crashed sessions for the lead view, from most rows to the count alone (T15912). */
-async function crashedPreviews(projectRoot: string, readOnly: boolean) {
-  const { readCrashedSessions, previewCrashedSessions } = await import('./orphan-recovery.js');
-  const found = await readCrashedSessions(projectRoot);
-  if (!found) return [];
-  // While another live session leads, the view names no command that writes.
-  const all = readOnly
-    ? { ...found, sessions: found.sessions.map(({ adopt: _, ...session }) => session) }
-    : found;
-  return [5, 3, 1, 0].map((rows) => previewCrashedSessions(all, rows));
 }
 
 function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {

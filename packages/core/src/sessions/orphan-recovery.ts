@@ -278,6 +278,8 @@ export interface OrphanProbeOptions {
   onlySessionId?: string;
   /** An explicit request: a session proven gone is closed without the grace window. */
   explicit?: boolean;
+  /** Judge only sessions their recorded processes prove gone, and report no others (T15912). */
+  goneOnly?: boolean;
   /** Absolute epoch ms deadline bounding git probes and orphan closes (T15265). */
   deadline?: number;
   /** Pre-started async worktree list shared with resume to avoid a second registry read. */
@@ -328,7 +330,7 @@ async function findOrphanedSessions(
 ): Promise<{ candidates: OrphanCandidate[]; kept: ResumeKeptSession[] }> {
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(projectRoot);
-  const active = (
+  let active = (
     await accessor.loadSessions(
       opts.onlySessionId ? { id: opts.onlySessionId } : { status: 'active' },
     )
@@ -336,12 +338,22 @@ async function findOrphanedSessions(
   if (active.length === 0) return { candidates: [], kept: [] };
   const now = opts.now ?? Date.now();
   const ids = active.map((s) => s.id);
+  const [keysBySession, byBinding] = await Promise.all([
+    listSessionBindingKeys(ids, projectRoot),
+    sessionsHeldByBindings(ids, projectRoot, opts.isHarnessLive, { judgeWorktreeByProcess: true }),
+  ]);
+  if (opts.goneOnly) {
+    // A healthy board never pays for the claim and worker reads below.
+    active = active.filter(
+      ({ id }) =>
+        !byBinding.has(id) && keysBySession.get(id)?.some((k) => bindingProcess(k.key) !== null),
+    );
+    if (active.length === 0) return { candidates: [], kept: [] };
+  }
   const { sessionsHeldByAgents } = await import('./index.js');
   const { sessionsHoldingLiveClaims } = await import('../task-work/claims.js');
   const { unownedThresholdMs } = await import('../task-work/unowned-claims.js');
-  const [keysBySession, byBinding, liveClaims, byAgent] = await Promise.all([
-    listSessionBindingKeys(ids, projectRoot),
-    sessionsHeldByBindings(ids, projectRoot, opts.isHarnessLive, { judgeWorktreeByProcess: true }),
+  const [liveClaims, byAgent] = await Promise.all([
     sessionsHoldingLiveClaims(projectRoot, ids, new Date(now).toISOString()),
     sessionsHeldByAgents(projectRoot, now, opts.isAlive),
   ]);
@@ -964,7 +976,7 @@ export async function readCrashedSessions(
     // `explicit` skips the grace window, as the adopt command offered here does.
     const { candidates } = await findOrphanedSessions(
       projectRoot,
-      { ...probes, callerSessionId: bound?.session.id, explicit: true },
+      { ...probes, callerSessionId: bound?.session.id, explicit: true, goneOnly: true },
       null,
     );
     const open = candidates
