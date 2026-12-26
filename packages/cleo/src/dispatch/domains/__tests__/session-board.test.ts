@@ -75,11 +75,8 @@ describe('session.board is a read-only project query (T15277)', () => {
       view,
       expect.objectContaining({ operation: 'resume.board' }),
     );
-    expect(leadResume).toHaveBeenLastCalledWith('/local-project', {
-      prs: false,
-      mbx: true,
-      reconcile: true,
-    });
+    // T15912: the bare read adopts, ends and claims nothing.
+    expect(leadResume).toHaveBeenLastCalledWith('/local-project', { prs: false, mbx: true });
     const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
     try {
       await runCommand(sessionCommand, { rawArgs: ['board', '--resume', '--no-prs'] });
@@ -638,6 +635,19 @@ describe('session.board is a read-only project query (T15277)', () => {
     setProjectionOptOut(true);
     await runCommand(resumeCommand, { rawArgs: ['--compact'] });
     expect(output.mock.calls.at(-1)?.[0]).toEqual(board);
+  });
+
+  it.each([
+    ['--board', true],
+    ['--limit=5', true],
+    ['--no-prs', false],
+  ])('T15912: resume %s runs recovery: %s', async (flag, reconcile) => {
+    leadResume.mockResolvedValue(null);
+    await runCommand(resumeCommand, { rawArgs: [flag] });
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      '/local-project',
+      expect.objectContaining({ reconcile }),
+    );
   });
 
   it('T15303 rejects compact jobs on both transports before reading', async () => {
