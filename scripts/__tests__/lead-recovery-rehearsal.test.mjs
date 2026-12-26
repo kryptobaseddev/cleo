@@ -14,11 +14,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import {
+  answerKey,
   backupPath,
+  continuityVerdict,
+  describeResults,
   recoveredTaskStatus,
   recoveryVerdict,
   rehearseLeadRecovery,
+  scoreDenseBoard,
   scoreLeadRecovery,
+  scoreOpenWork,
 } from '../lead-recovery-rehearsal.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
@@ -107,9 +112,10 @@ if (snapshot) {
             const child = (pid) => rows.find((row) => row[1] === pid);
             const guard = child(String(parent.pid));
             const worker = child(guard?.[0]);
-            const cli = child(worker?.[0]);
+            const harness = child(worker?.[0]);
+            const cli = child(harness?.[0]);
             if (!cli?.join(' ').includes('session start --name Rehearsal writer')) return false;
-            chain = [guard[0], worker[0], cli[0]];
+            chain = [guard[0], worker[0], harness[0], cli[0]];
             return true;
           },
           { timeout: 360_000, interval: 100 },
@@ -261,15 +267,13 @@ function completeResults() {
       mode,
       checks: {
         ...scoreLeadRecovery(key, evidence(drift), [key.directive], drift),
-        taskStatus: true,
-        ...(drift ? { wrapUp: true } : { writer: true, reopened: true, resume: true }),
-        ...(mode === 'crash' && { rollback: true }),
+        ...Object.fromEntries(answerKey[mode].map((name) => [name, true])),
       },
       firstMs: 1,
       firstTokens: 10,
       firstBytes: 25,
       directiveInFirstLoad: true,
-      ...(drift && { churn: { reads: 37, failures: [] } }),
+      ...(drift && { churn: { reads: 38, failures: [] } }),
     };
   });
 }
@@ -302,6 +306,136 @@ it('requires four distinct runs, every check, and successful intermediate observ
   rows[1].churn.reads++;
   rows[1].churn.failures.push({ read: 2, missing: ['sessionHold'] });
   expect(recoveryVerdict(rows).passed).toBe(false);
+});
+
+function completeGate() {
+  const rows = completeResults();
+  for (const [mode, names] of Object.entries(answerKey)) {
+    if (rows.some((row) => row.mode === mode)) continue;
+    rows.push({ mode, checks: Object.fromEntries(names.map((name) => [name, true])) });
+  }
+  for (const [name, check] of Object.entries({
+    'missing-question': 'question',
+    'missing-directive': 'directive',
+    'missing-stop': 'stop',
+    'false-release': 'sessionHold',
+    'missing-action': 'receipt',
+    'missing-task': 'taskStatus',
+    'stale-job': 'registeredJob',
+    'missing-pr-head': 'pr',
+    'stale-pin': 'action',
+  }))
+    rows.push({ mode: 'control:' + name, check, checks: { [check]: false }, red: true });
+  return rows;
+}
+
+it('fails the gate on any missing scenario, missing or false check, or unnoticed control', () => {
+  const rows = completeGate();
+  expect(continuityVerdict(rows).passed).toBe(true);
+  for (const [index, row] of rows.entries()) {
+    expect(continuityVerdict(rows.toSpliced(index, 1)).passed, row.mode).toBe(false);
+    if ('red' in row) {
+      const unnoticed = structuredClone(rows);
+      unnoticed[index].red = false;
+      expect(continuityVerdict(unnoticed).passed, row.mode).toBe(false);
+      continue;
+    }
+    for (const name of answerKey[row.mode]) {
+      const missed = structuredClone(rows);
+      missed[index].checks[name] = false;
+      expect(continuityVerdict(missed).passed, row.mode + '.' + name).toBe(false);
+      delete missed[index].checks[name];
+      expect(continuityVerdict(missed).passed, row.mode + '.' + name).toBe(false);
+    }
+  }
+  const failed = rows.map((row) => (row.mode === 'dense' ? { mode: 'dense', checks: {} } : row));
+  expect(continuityVerdict(failed).passed).toBe(false);
+});
+
+it('names each miss, an unnoticed control and a scenario that could not finish', () => {
+  expect(
+    describeResults([
+      { mode: 'restart', checks: { rebound: true, strangerRead: false } },
+      { mode: 'control:stale-job', check: 'registeredJob', checks: {}, red: false },
+      { mode: 'dense', checks: {}, error: 'update 6 E_VALIDATION' },
+    ]),
+  ).toEqual([
+    'RED   restart: strangerRead',
+    'RED   control:stale-job: registeredJob did not go red',
+    'RED   dense: update 6 E_VALIDATION',
+  ]);
+});
+
+it('accepts only a live registered job and the whole question with its options', () => {
+  const open = {
+    ...key,
+    registered: { id: 'job_1', rearm: 'Check first' },
+    question: { decisionId: 'D1', taskId: 'T8', question: 'Ship?', options: ['Hold', 'Ship'] },
+    dialog: { question: 'Send?', options: ['Wait', 'Send'] },
+  };
+  const job = {
+    id: 'job_1',
+    kind: 'watcher',
+    target: 'T4',
+    status: 'live',
+    needsRearm: false,
+    rearmCommand: 'Check first',
+  };
+  const board = { harnessJobs: { available: true, items: [job] } };
+  const rows = [open.question, { ...open.dialog, decisionId: 'D2', taskId: null }];
+  expect(scoreOpenWork(open, board, rows)).toEqual({
+    registeredJob: true,
+    question: true,
+    dialog: true,
+  });
+  job.status = 'gone';
+  // Ids alone do not tell the next agent what was asked.
+  expect(scoreOpenWork(open, board, [{ decisionId: 'D1', taskId: 'T8' }])).toEqual({
+    registeredJob: false,
+    question: false,
+    dialog: false,
+  });
+  expect(scoreOpenWork(open, board)).toEqual({ registeredJob: false });
+});
+
+it('scores a dense board through the reads it names, never by a refresh hint', () => {
+  const dense = {
+    ...key,
+    blockers: ['Hold 1', 'Hold 2'],
+    registered: { id: 'job_1' },
+  };
+  const heads = [
+    [3335, 'b'.repeat(40)],
+    [3336, 'd'.repeat(40)],
+  ];
+  const board = {
+    ...evidence(),
+    handoff: {
+      success: true,
+      data: {
+        savedNextAction: key.action,
+        prNumber: 3335,
+        revisionSha: heads[0][1],
+        blockers: dense.blockers,
+      },
+    },
+    directives: { current: [{ text: key.directive }, { text: key.sessionStop }] },
+    openPrHeads: undefined,
+  };
+  const reads = {
+    heads: { openPrHeads: heads.map(([number, headRefOid]) => ({ number, headRefOid })) },
+    jobs: [{ id: 'job_1' }],
+  };
+  expect(Object.values(scoreDenseBoard(dense, heads, board, reads)).every(Boolean)).toBe(true);
+  // The answer 2026.12.19 gave.
+  board.handoff = { success: false, error: { message: 'Incomplete evidence.' } };
+  expect(scoreDenseBoard(dense, heads, board, { ...reads, heads: undefined })).toMatchObject({
+    action: false,
+    holds: false,
+    pr: false,
+    sizeNotEvidence: false,
+    authority: true,
+  });
 });
 
 it('does not substitute the task STOP, another session, or stale worker details', () => {

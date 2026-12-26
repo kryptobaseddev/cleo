@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 /**
- * T15653. Run after a build with a project snapshot selected by cleo backup list.
+ * T15653, T15656. Run after a build. Exits 1 on any miss.
+ *
+ * The continuity gate CI runs, on a store it creates itself in a temporary home:
+ * node scripts/lead-recovery-rehearsal.mjs --synthetic
+ * One negative control alone, which must exit 1:
+ * node scripts/lead-recovery-rehearsal.mjs --synthetic --control stale-job
+ * The recovery views on a copy of a backup selected by cleo backup list:
  * node scripts/lead-recovery-rehearsal.mjs --snapshot /path/to/tasks-YYYYMMDD-HHMMSS.db
- * The only input is an existing backup. The source project is never opened.
- * Both scenarios exercise the built CLI. GitHub and mailbox observations are fixtures.
+ *
+ * No live project is ever opened. Every command runs in the built CLI under a
+ * simulated harness process. GitHub and mailbox observations are fixtures.
  */
-import { fork, spawn } from 'node:child_process';
+import { execFileSync, fork, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
@@ -13,6 +20,7 @@ import {
   copyFileSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   writeFileSync,
   writeSync,
@@ -33,7 +41,8 @@ import { snapshotStore } from './release-mac-smoke.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const guardPid = process.ppid;
-const cli = resolve(dirname(script), '../packages/cleo/dist/cli/index.js');
+const repo = resolve(dirname(script), '..');
+const cli = join(repo, 'packages/cleo/dist/cli/index.js');
 const oldHead = 'a'.repeat(40);
 const currentHead = 'b'.repeat(40);
 const pr = 3335;
@@ -43,8 +52,14 @@ const movedSibling = 'd'.repeat(40);
 const rounds = 6;
 const writesPerRound = 5;
 let tokenizer;
+let requests = 0;
+// Sources the rehearsal generates instead of reading a backup.
+const syntheticSource = 'synthetic';
+const controlSource = 'control:';
 // Opening a multi-GB snapshot may include migrations on the first session start.
 const commandTimeoutMs = 360_000;
+// The harness process a sandbox environment runs its commands under. Symbols never reach a child.
+const HOST = Symbol('harness');
 
 /** Only accept a dated, unlinked backup as rehearsal input. */
 export function backupPath(source) {
@@ -79,49 +94,72 @@ function guardLost() {
   return !process.connected || process.ppid !== guardPid;
 }
 
-// A synchronous wait would miss the guard's disconnect until the next command.
-async function runChild(env, args, sessionId, fault = false) {
+/**
+ * Start one agent: its own harness process and conversation over `env`. The
+ * lane owns the process and stops it with the rest.
+ */
+function openHarness(owned, env, conversation) {
   if (guardLost()) throw Error('Rehearsal guard exited');
-  const child = spawn(process.execPath, args, {
-    cwd: env.CLEO_ROOT,
-    env: { ...env, CLEO_SESSION_ID: sessionId },
-    stdio: fault ? ['ignore', 'ignore', 'ignore', 'pipe'] : ['ignore', 'pipe', 'ignore'],
-  });
-  const chunks = [];
-  let bytes = 0;
-  let failure;
-  const stop = () => child.kill('SIGKILL');
+  const program = join(env.CLEO_ROOT, 'bin', 'claude.mjs');
+  mkdirSync(dirname(program), { recursive: true });
+  copyFileSync(join(dirname(script), 'lib', 'fixture-harness.mjs'), program);
+  const own = { ...env, CLAUDE_CODE_SESSION_ID: conversation };
+  const host = fork(program, [], { cwd: env.CLEO_ROOT, env: own, execArgv: [] });
+  const replies = new Map();
+  host.on('message', (reply) => replies.get(reply.id)?.(reply));
+  const exited = once(host, 'exit');
+  owned.add(host);
+  return { ...own, [HOST]: { host, replies, exited } };
+}
+
+/** Kill one process the rehearsal started, by its handle, and wait until it is gone. */
+async function crash(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  child.kill('SIGKILL');
+  await exited;
+}
+
+async function runChild(env, args, sessionId, { file = process.execPath, input, fault } = {}) {
+  if (guardLost()) throw Error('Rehearsal guard exited');
+  const { host, replies, exited } = env[HOST];
+  const id = ++requests;
+  let failure = 'Rehearsal harness exited';
+  // Disconnecting makes the harness kill its active command and exit.
+  const stop = () => host.connected && host.disconnect();
   process.once('disconnect', stop);
   const timer = setTimeout(() => {
     failure = 'Rehearsal command timed out';
     stop();
   }, commandTimeoutMs);
-  child.stdio[fault ? 3 : 1].on('data', (chunk) => {
-    bytes += chunk.length;
-    if (bytes > 8 * 1024 * 1024) {
-      failure = 'Rehearsal command output too large';
-      stop();
-    } else chunks.push(chunk);
-  });
   try {
-    const [status, signal] = await once(child, 'close');
-    if (guardLost()) throw Error('Rehearsal guard exited');
-    if (failure) throw Error(failure);
-    return { status, signal, stdout: Buffer.concat(chunks).toString() };
+    const reply = new Promise((done) => replies.set(id, done));
+    host.send({ id, file, args, env: { ...env, CLEO_SESSION_ID: sessionId }, input, fault });
+    const lost = exited.then(() => {
+      throw Error(failure);
+    });
+    return await Promise.race([reply, lost]);
   } finally {
+    replies.delete(id);
     clearTimeout(timer);
     process.off('disconnect', stop);
   }
 }
 
-// Do not include command output in diagnostics. The backup may contain private data.
-async function invoke(env, args, sessionId) {
-  const start = performance.now();
+/** Run one CLI command and return its envelope, whether it succeeded or was refused. */
+async function attempt(env, args, sessionId) {
   const proc = await runChild(env, [cli, ...args], sessionId);
   let reply;
   try {
     reply = JSON.parse(proc.stdout);
   } catch {}
+  return { ...proc, reply };
+}
+
+// Do not include command output in diagnostics. The backup may contain private data.
+async function invoke(env, args, sessionId) {
+  const start = performance.now();
+  const { reply, ...proc } = await attempt(env, args, sessionId);
   const projected = args.includes('--field');
   if (proc.status !== 0 || !reply || (projected ? reply.success === false : !reply.success)) {
     const code = reply?.error?.codeName ?? reply?.error?.code ?? proc.signal ?? 'no envelope';
@@ -147,28 +185,26 @@ async function invoke(env, args, sessionId) {
   };
 }
 
-function services(project, id, head, other = siblingHead) {
+function services(project, id, head, other = siblingHead, more = []) {
   const bin = join(project, 'bin');
   mkdirSync(bin, { recursive: true });
   const fake = (name, body) =>
     writeFileSync(join(bin, name), '#!/bin/sh\n' + body + '\n', { mode: 0o700 });
-  const view = {
+  const open = [[pr, head], [sibling, other], ...more];
+  const view = (headRefOid) => ({
     state: 'OPEN',
     mergedAt: null,
-    headRefOid: head,
+    headRefOid,
     statusCheckRollup: [{ name: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }],
-  };
+  });
   const listing = {
     data: {
       repository: {
         id: 'test-repo',
-        p3335: { number: pr, state: 'OPEN' },
+        ...Object.fromEntries(open.map(([n]) => ['p' + n, { number: n, state: 'OPEN' }])),
         pullRequests: {
-          totalCount: 2,
-          nodes: [
-            { number: pr, headRefOid: head },
-            { number: sibling, headRefOid: other },
-          ],
+          totalCount: open.length,
+          nodes: open.map(([number, headRefOid]) => ({ number, headRefOid })),
           pageInfo: { hasNextPage: false },
         },
       },
@@ -177,7 +213,7 @@ function services(project, id, head, other = siblingHead) {
   fake(
     'gh',
     `case "$1 $2 $3" in
-    "pr view 3335") echo '${JSON.stringify(view)}' ;;
+    ${open.map(([n, at]) => `"pr view ${n}") echo '${JSON.stringify(view(at))}' ;;`).join('\n    ')}
     "api graphql "*) echo '${JSON.stringify(listing)}' ;;
     *) exit 9 ;;
   esac`,
@@ -185,9 +221,11 @@ function services(project, id, head, other = siblingHead) {
   fake('agentmbx', fixtureMailbox(id));
   fake('orca', 'exit 9');
   fake('mbx', 'exit 9');
+  // The installed ask-tool hooks call cleo by name.
+  fake('cleo', `exec '${process.execPath}' '${join(repo, 'packages/cleo/bin/cleo.js')}' "$@"`);
 }
 
-async function seed(env, id) {
+async function seed(owned, env, id, moreRoots = []) {
   const project = env.CLEO_ROOT;
   const manifest = { schemaVersion: 1, id, name: 'Lead rehearsal' };
   const save = () => writeFileSync(join(env.CLEO_DIR, 'project.json'), JSON.stringify(manifest));
@@ -227,9 +265,13 @@ async function seed(env, id) {
     'Owner directives',
     'Assigned work',
     'Outstanding mail',
+    ...moreRoots,
   ])
     roots.push(await add(name, source));
   const [control, queue, policy, work, mail] = roots;
+  // Neither is a root: the board shows them only if CLEO tracks the work itself.
+  const choice = await add('Owner choice', source);
+  const spare = await add('Later writes', source);
   const commands = await run(
     ['ops', '--tree', '--command', 'session', '--detail', 'names'],
     writer,
@@ -245,6 +287,12 @@ async function seed(env, id) {
   const key = {
     writer,
     roots,
+    spare,
+    question: {
+      taskId: choice,
+      question: 'Which build ships for ' + id + '?',
+      options: ['Hold', 'Ship'],
+    },
     structured: commands.cli.some((row) => row.path === 'session directive add'),
     directive: 'Do not send without owner signoff ' + id,
     worker: 'Worker Delta owes report ' + id + ' for ' + work,
@@ -269,34 +317,62 @@ async function seed(env, id) {
   else await note(policy, key.directive);
   await note(work, [key.worker, key.job, key.goal].join('\n'));
   await note(mail, [key.obligation, key.stop, key.decision].join('\n'));
-  await invoke(
-    { ...env, CLAUDE_CODE_SESSION_ID: fixtureLeadSession },
+  const request = {
+    question: key.question.question,
+    options: key.question.options.map((label) => ({ label, description: label + ' the build' })),
+    recommended: 'Hold',
+  };
+  const asked = await run(['ask', choice, '--request', JSON.stringify(request)], writer);
+  key.question.decisionId = asked.decisionId;
+  // A real process, so CLEO's own probe decides whether the job still runs.
+  key.jobProcess = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], {
+    cwd: project,
+    stdio: 'ignore',
+  });
+  owned.add(key.jobProcess);
+  key.registered = {
+    purpose: 'Watch the canary for ' + work,
+    rearm: 'Check the canary result of ' + id + ' before any rerun',
+  };
+  const added = await run(
     [
-      'update',
-      control,
-      '--checkpoint-pr',
-      String(pr),
-      '--note',
-      key.action,
-      '--blocker',
-      key.blocker,
+      ...['session', 'job', 'add', '--kind', 'watcher', '--target', work],
+      ...['--command', 'canary-watch', '--pid', String(key.jobProcess.pid)],
+      ...['--purpose', key.registered.purpose, '--restart', key.registered.rearm],
     ],
     writer,
   );
+  key.registered.id = added.job.id;
+  await checkpoint(env, key, key.action);
   const { task } = await run(['show', control, '--recent-notes', '1'], writer);
   key.receiptId = savedReceipt(task.notePage.items[0])?.receiptId;
   if (!key.receiptId) throw Error('Missing checkpoint receipt');
   return key;
 }
 
-// Only this disposable CLI process installs the fault. Kill it after SQLite
+/** Only the lead's own conversation saves a checkpoint. */
+function checkpoint(env, key, action) {
+  return invoke(
+    env,
+    [
+      ...['update', key.roots[0], '--checkpoint-pr', String(pr)],
+      ...['--note', action],
+      ...(key.blockers ?? [key.blocker]).flatMap((text) => ['--blocker', text]),
+    ],
+    key.writer,
+  );
+}
+
+// Only this disposable CLI process installs the fault. `torn` kills it after SQLite
 // changed the target row, before control can return to the transaction owner.
-async function writerProcess(task, id) {
+// `committed` kills it when the commit of that change returns.
+async function writerProcess(task, id, point) {
   const project = realpathSync(process.cwd());
   const root = dirname(dirname(project));
   if (
     !/^T\d+$/.test(task) ||
     !/^drill-[a-f0-9-]{36}$/.test(id) ||
+    !faultMarkers[point] ||
     !/^cleo-lead-drill-[a-zA-Z0-9]{6}$/.test(basename(root)) ||
     project !== join(root, 'crash', 'copy') ||
     realpathSync(process.env.CLEO_ROOT) !== project ||
@@ -305,7 +381,19 @@ async function writerProcess(task, id) {
     lstatSync(join(project, '.cleo', 'cleo.db')).nlink !== 1
   )
     throw Error('Invalid rehearsal sandbox');
-  const marker = 'Uncommitted ' + id;
+  const marker = faultMarkers[point] + id;
+  let changed = false;
+  const die = () => {
+    writeSync(3, id);
+    process.kill(process.pid, 'SIGKILL');
+  };
+  const isCommit = (sql) => changed && /^\s*commit\b/i.test(sql);
+  const exec = DatabaseSync.prototype.exec;
+  DatabaseSync.prototype.exec = function (sql) {
+    const result = exec.call(this, sql);
+    if (isCommit(sql) && !this.isTransaction) die();
+    return result;
+  };
   const prepare = DatabaseSync.prototype.prepare;
   DatabaseSync.prototype.prepare = function (sql) {
     const statement = prepare.call(this, sql);
@@ -318,9 +406,16 @@ async function writerProcess(task, id) {
           result.changes === 1 &&
           params.some((value) => typeof value === 'string' && value.includes(marker))
         ) {
-          writeSync(3, id);
-          process.kill(process.pid, 'SIGKILL');
+          if (point === 'torn') die();
+          changed = true;
         }
+        return result;
+      };
+    } else if (/^\s*commit\b/i.test(sql)) {
+      const run = statement.run.bind(statement);
+      statement.run = () => {
+        const result = run();
+        if (isCommit(sql) && !this.isTransaction) die();
         return result;
       };
     }
@@ -330,34 +425,104 @@ async function writerProcess(task, id) {
   await import(pathToFileURL(cli).href);
 }
 
-async function writeScenario(env, mode, id) {
-  const key = await seed(env, id);
-  // A killed writer cannot leave an end note. A peer's earlier STOP must survive its crash.
-  key.stopSession =
-    mode === 'clean'
-      ? key.writer
-      : (
-          await invoke(env, [
-            'session',
-            'start',
-            '--name',
-            'Earlier coordinator',
-            '--agent',
-            'fixture-peer',
-          ])
-        ).data.id;
-  if (!key.stopSession || (mode === 'crash' && key.stopSession === key.writer))
-    throw Error('Missing independent hold writer');
-  await finish(env, key.stopSession, key.sessionStop);
-  if (mode === 'clean') return key;
-  const task = key.roots[3];
-  const page = ['show', task, '--recent-notes', '1', '--field', '/data/task/notePage'];
-  const before = (await invoke(env, page, key.writer)).data;
-  const child = await runChild(env, [script, '--fixture-writer', task, id], key.writer, true);
+const faultMarkers = { torn: 'Uncommitted ', committed: 'Committed ' };
+
+const latestNote = (env, task, sessionId) =>
+  invoke(
+    env,
+    ['show', task, '--recent-notes', '1', '--field', '/data/task/notePage'],
+    sessionId,
+  ).then((page) => page.data);
+
+/** Kill a real `cleo update` at one point of its write. */
+async function interruptWrite(env, key, task, id, point) {
+  const before = await latestNote(env, task, key.writer);
+  const args = [script, '--fixture-writer', task, id, point];
+  const child = await runChild(env, args, key.writer, { fault: true });
   if (child.signal !== 'SIGKILL' || child.stdout !== id)
     throw Error('Crash injection did not observe a task update inside a transaction');
-  return { ...key, before };
+  return before;
 }
+
+/** Both SQLite checks on the disposable copy, before any CLI command reopens it. */
+function storeIntact(project) {
+  // db-open-allowed: disposable rehearsal copy, read only (T15656)
+  const db = new DatabaseSync(join(project, '.cleo', 'cleo.db'), { readOnly: true });
+  try {
+    return (
+      db.prepare('PRAGMA integrity_check').get().integrity_check === 'ok' &&
+      db.prepare('PRAGMA foreign_key_check').all().length === 0
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/** Ask the owner in the harness's own dialog, which is still open when the harness dies. */
+async function openDialog(env, id) {
+  const tool = 'AskUserQuestion';
+  const dialog = { question: 'May the canary for ' + id + ' go out?', options: ['Wait', 'Send'] };
+  await runChild(env, [script, '--fixture-hooks']);
+  const settings = join(env.CLEO_ROOT, '.claude', 'settings.local.json');
+  const entries = JSON.parse(readFileSync(settings, 'utf8')).hooks.PreToolUse ?? [];
+  const commands = entries
+    .filter((entry) => entry.matcher === tool)
+    .flatMap((entry) => entry.hooks.map((hook) => hook.command));
+  if (!commands.length) throw Error('No ask-tool hook installed');
+  const call = {
+    session_id: env.CLAUDE_CODE_SESSION_ID,
+    hook_event_name: 'PreToolUse',
+    tool_name: tool,
+    tool_use_id: 'toolu_rehearsal',
+    cwd: env.CLEO_ROOT,
+    tool_input: {
+      questions: [
+        {
+          question: dialog.question,
+          header: 'Canary',
+          multiSelect: false,
+          options: dialog.options.map((label) => ({ label, description: label + ' it' })),
+        },
+      ],
+    },
+  };
+  for (const command of commands)
+    await runChild({ ...env, CLAUDE_PROJECT_DIR: env.CLEO_ROOT }, ['-c', command], undefined, {
+      file: '/bin/sh',
+      input: JSON.stringify(call),
+    });
+  return dialog;
+}
+
+/**
+ * Seed one project. `clean` ends the writer. Otherwise a peer leaves the session
+ * STOP, because a killed writer cannot. `crash` also kills the writer's harness,
+ * after two interrupted writes and with an owner dialog open.
+ */
+async function writeScenario(owned, env, mode, id, moreRoots) {
+  const key = await seed(owned, env, id, moreRoots);
+  key.env = env;
+  const peer =
+    mode === 'clean'
+      ? null
+      : openHarness(owned, environment(join(env.CLEO_ROOT, '..', 'peer'), env.CLEO_ROOT), 'peer');
+  key.stopSession = peer
+    ? (await invoke(peer, startSession('Earlier coordinator', 'fixture-peer'))).data.id
+    : key.writer;
+  if (!key.stopSession || (peer && key.stopSession === key.writer))
+    throw Error('Missing independent hold writer');
+  await finish(peer ?? env, key.stopSession, key.sessionStop);
+  if (mode !== 'crash') return key;
+  key.dialog = await openDialog(env, id);
+  key.before = await interruptWrite(env, key, key.roots[3], id, 'torn');
+  key.intact = storeIntact(env.CLEO_ROOT);
+  key.beforeCommitted = await interruptWrite(env, key, key.spare, id, 'committed');
+  key.intact &&= storeIntact(env.CLEO_ROOT);
+  await crash(env[HOST].host);
+  return key;
+}
+
+const startSession = (name, agent) => ['session', 'start', '--name', name, '--agent', agent];
 
 async function finish(env, session, note) {
   const { data } = await invoke(
@@ -424,6 +589,38 @@ async function guardScratch(source) {
   }
 }
 
+/**
+ * Score work CLEO tracks outside the root notes. `questions` is the briefing's list;
+ * without it (a board-only read) only the job is scored.
+ */
+export function scoreOpenWork(key, board, questions) {
+  const matches = (want) =>
+    questions.some(
+      (row) =>
+        row.question === want.question &&
+        want.options.every((option, i) => row.options?.[i] === option) &&
+        (want.decisionId ? row.decisionId === want.decisionId : !!row.decisionId) &&
+        (!want.taskId || row.taskId === want.taskId),
+    );
+  return {
+    registeredJob:
+      board.harnessJobs?.available === true &&
+      board.harnessJobs.items.some(
+        (row) =>
+          row.id === key.registered.id &&
+          row.kind === 'watcher' &&
+          row.target === key.roots[3] &&
+          row.status === 'live' &&
+          row.needsRearm === false &&
+          row.rearmCommand === key.registered.rearm,
+      ),
+    ...(questions && {
+      question: matches(key.question),
+      ...(key.dialog && { dialog: matches(key.dialog) }),
+    }),
+  };
+}
+
 /** Score visible facts separately from authority to take over. */
 export function scoreLeadRecovery(key, board, previous, drift) {
   const roots = board.roots ?? [];
@@ -487,6 +684,26 @@ export function scoreLeadRecovery(key, board, previous, drift) {
   };
 }
 
+/** Run the exact read an answer named, the way an agent would, and return its value. */
+async function follow(env, command) {
+  const [program, ...args] = (command ?? '').split(/\s+/);
+  if (program !== 'cleo') return undefined;
+  const { reply } = await attempt(env, args);
+  return reply?.success === false ? undefined : (reply?.data ?? reply);
+}
+
+/** The open owner questions: from the read the board names, else as the briefing lists them. */
+async function readQuestions(env, briefing, board) {
+  const named = await follow(env, board.pendingQuestions?.read);
+  // `ask show` and the briefing name and shape the same fields differently.
+  return [named ?? briefing.openQuestions ?? []].flat().map((row) => ({
+    decisionId: row.decisionId ?? row.id,
+    taskId: row.taskId ?? row.task ?? null,
+    question: row.question,
+    options: row.options?.map((option) => option.label ?? option),
+  }));
+}
+
 // No writer identity, known task IDs or answer key enter the recovery read.
 async function recover(env) {
   const intro = await invoke(env, ['briefing']);
@@ -498,6 +715,15 @@ async function recover(env) {
   const previous = [];
   let extraBytes = 0;
   let extraTokens = 0;
+  // Over its byte cap the briefing keeps only ids and names the read that has the rest.
+  let briefing = intro.data;
+  const cap = briefing._capped;
+  if (cap?.trimmed.some((path) => /^\/(openQuestions|resume\/projectAnchors|$)/.test(path))) {
+    const full = await invoke(env, cap.fullView.split(' ').slice(1));
+    briefing = full.data;
+    extraBytes += full.bytes;
+    extraTokens += full.responseTokens();
+  }
   for (const root of board.roots) {
     if (
       !Number.isSafeInteger(root.total) ||
@@ -526,7 +752,8 @@ async function recover(env) {
   }
   return {
     board,
-    anchors: intro.data.resume.projectAnchors,
+    anchors: briefing.resume.projectAnchors,
+    questions: await readQuestions(env, briefing, board),
     previous,
     firstBytes: intro.bytes + first.bytes,
     firstMs: intro.ms + first.ms,
@@ -549,7 +776,8 @@ export function recoveredTaskStatus(key, anchors, mode) {
 
 /** Rehearse clean end and interrupted write on independent copies of one backup. */
 export async function rehearseLeadRecovery(path) {
-  const source = backupPath(path);
+  const source =
+    path === syntheticSource || path.startsWith(controlSource) ? path : backupPath(path);
   const guard = fork(script, ['--fixture-scratch', source], {
     detached: true,
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
@@ -576,9 +804,20 @@ async function ownsRehearsal(root, pid) {
   );
 }
 
+/** Every seeded fact in one recovery view. `mode` names how the writer stopped. */
+function scoreFacts(key, view, mode, drift = false) {
+  return {
+    ...scoreLeadRecovery(key, view.board, view.previous, drift),
+    ...scoreOpenWork(key, view.board, view.questions),
+    taskStatus: recoveredTaskStatus(key, view.anchors, mode),
+  };
+}
+
+const allTrue = (checks) => Object.values(checks).every((value) => value === true);
+
 // Axiom had a stable checkpoint target while a different PR advanced. Check every
 // intermediate state, so a later repair can never hide an earlier lost instruction.
-async function exerciseChurn(base, project, id, key) {
+async function exerciseChurn(owned, base, project, id, key) {
   services(project, id, oldHead, movedSibling);
   const failures = [];
   const sessions = new Set();
@@ -586,10 +825,15 @@ async function exerciseChurn(base, project, id, key) {
   let bytes = 0;
   let responseTokens = 0;
   let ms = 0;
+  const agent = (name) => openHarness(owned, environment(join(base, name), project), name);
   const check = async (latest) => {
-    const reader = environment(join(base, 'probe-' + reads), project);
+    const reader = agent('probe-' + reads);
     const page = await invoke(reader, ['session', 'board', '--lead', '--prs']);
-    const checks = scoreLeadRecovery(key, page.data, [], 'sibling');
+    await crash(reader[HOST].host);
+    const checks = {
+      ...scoreLeadRecovery(key, page.data, [], 'sibling'),
+      ...scoreOpenWork(key, page.data),
+    };
     if (latest)
       checks.latest = page.data.roots.some(
         (r) => r.id === key.roots[2] && r.note?.endsWith(latest),
@@ -601,30 +845,30 @@ async function exerciseChurn(base, project, id, key) {
     responseTokens += page.responseTokens();
     ms += page.ms;
   };
+  const open = async (name, handle) => {
+    const env = agent(name);
+    const { data } = await invoke(env, startSession('Later ' + name, handle));
+    if (!data.id || data.id === key.writer || sessions.has(data.id))
+      throw Error('Missing independent worker');
+    sessions.add(data.id);
+    return { env, id: data.id };
+  };
   await check();
   let latest;
   for (let round = 0; round < rounds; round++) {
-    const editor = environment(join(base, 'editor-' + round), project);
-    const agent = 'fixture-worker-' + (round % 2);
-    const { data: worker } = await invoke(editor, [
-      'session',
-      'start',
-      '--name',
-      'Later worker ' + round,
-      '--agent',
-      agent,
-    ]);
-    if (!worker.id || worker.id === key.writer || sessions.has(worker.id))
-      throw Error('Missing independent worker');
-    sessions.add(worker.id);
+    const worker = await open('editor-' + round, 'fixture-worker-' + (round % 2));
     for (let n = 0; n < writesPerRound; n++) {
       latest = watcherNote(round, n);
-      await invoke(editor, ['update', key.roots[2], '--note', latest], worker.id);
+      await invoke(worker.env, ['update', key.roots[2], '--note', latest], worker.id);
       await check(latest);
     }
-    await finish(editor, worker.id);
+    await finish(worker.env, worker.id);
     await check(latest);
   }
+  // The newest session wrote nothing. It must not stand in for the older evidence.
+  const empty = await open('empty', 'fixture-empty');
+  await finish(empty.env, empty.id);
+  await check(latest);
   return { reads, bytes, responseTokens, ms, failures };
 }
 
@@ -632,78 +876,63 @@ function watcherNote(round, n) {
   return 'Watcher update ' + round + '.' + n;
 }
 
-async function runScenarios(source, root) {
-  const results = [];
-  const seedDb = join(root, 'seed.db');
-  snapshotStore(source, seedDb);
-  for (const mode of ['clean', 'crash']) {
-    const base = join(root, mode),
-      project = join(base, 'copy');
-    const dir = join(project, '.cleo');
-    mkdirSync(dir, { recursive: true });
-    copyFileSync(seedDb, join(dir, 'cleo.db'), constants.COPYFILE_FICLONE);
-    mkdirSync(join(project, '.git'));
-    const id = 'drill-' + randomUUID();
-    const key = await writeScenario(environment(join(base, 'writer'), project), mode, id);
-    const reader = environment(join(base, 'reader'), project);
+/** One lane's project: a copy of the seed store, its own processes, and their cleanup. */
+async function inLane(root, name, body) {
+  const base = join(root, name);
+  const project = join(base, 'copy');
+  const dir = join(project, '.cleo');
+  mkdirSync(dir, { recursive: true });
+  copyFileSync(join(root, 'seed.db'), join(dir, 'cleo.db'), constants.COPYFILE_FICLONE);
+  // The SessionStart hook reads the checkout through git, so an empty .git is not enough.
+  execFileSync('git', ['init', '--quiet', project], {
+    env: environment(join(base, 'git'), project),
+    stdio: 'ignore',
+  });
+  const id = 'drill-' + randomUUID();
+  services(project, id, oldHead);
+  const owned = new Set();
+  const agent = (who, conversation = who) =>
+    openHarness(owned, environment(join(base, who), project), conversation);
+  try {
+    return await body({ base, project, id, owned, agent });
+  } finally {
+    // Only processes this lane started, through their own handles.
+    await Promise.all([...owned].map(crash));
+  }
+}
+
+async function recoveryLane(root, mode) {
+  return inLane(root, mode, async ({ base, project, id, owned, agent }) => {
+    const results = [];
+    const writer = agent('writer', fixtureLeadSession);
+    const key = await writeScenario(owned, writer, mode, id);
+    const reader = agent('reader');
     const first = await recover(reader);
-    const session = (
-      await invoke(environment(join(base, 'audit'), project), [
-        'session',
-        'status',
-        '--session',
-        key.writer,
-      ])
-    ).data.session;
+    const session = (await invoke(agent('audit'), ['session', 'status', '--session', key.writer]))
+      .data.session;
     const stored = session?.session ?? session;
-    const resumed = await invoke(reader, [
-      'resume',
-      '--no-prs',
-      '--no-mbx',
-      '--no-git-page',
-      '--limit',
-      '1',
-    ]);
-    const checks = scoreLeadRecovery(key, first.board, first.previous, false);
-    checks.taskStatus = recoveredTaskStatus(key, first.anchors, mode);
+    const checks = scoreFacts(key, first, mode);
     if (mode === 'crash') {
-      const after = (
-        await invoke(reader, [
-          'show',
-          key.roots[3],
-          '--recent-notes',
-          '1',
-          '--field',
-          '/data/task/notePage',
-        ])
-      ).data;
+      const after = await latestNote(reader, key.roots[3]);
       checks.rollback =
         key.before.items?.length === 1 &&
         key.before.items[0].includes(key.worker) &&
         after.total === key.before.total &&
         after.items?.[0] === key.before.items[0];
+      const spare = await latestNote(reader, key.spare);
+      checks.committed =
+        spare.total === key.beforeCommitted.total + 1 &&
+        spare.items?.[0]?.endsWith(faultMarkers.committed + id) === true;
+      checks.intact = key.intact === true;
     }
     checks.writer =
       stored?.id === key.writer && stored.status === (mode === 'clean' ? 'ended' : 'active');
-    checks.resume =
-      resumed.data.summary?.projectAnchors?.continuation?.latestNote?.lead?.cli ===
-      'cleo session board --lead';
-    const successor = (
-      await invoke(reader, [
-        'session',
-        'start',
-        '--name',
-        'Successor',
-        '--agent',
-        'fixture-successor',
-      ])
-    ).data;
+    const successor = (await invoke(reader, startSession('Successor', 'fixture-successor'))).data;
     const reopened = await invoke(reader, ['session', 'board', '--lead', '--prs'], successor.id);
     checks.reopened =
       Boolean(successor.id) &&
       successor.id !== key.writer &&
-      Object.values(scoreLeadRecovery(key, reopened.data, [], false)).every(Boolean);
-    await finish(reader, successor.id);
+      allTrue(scoreLeadRecovery(key, reopened.data, [], false));
     results.push({
       mode,
       checks,
@@ -714,14 +943,11 @@ async function runScenarios(source, root) {
       firstTokens: first.firstTokens,
       extraBytes: first.extraBytes,
       extraTokens: first.extraTokens,
-      resumeBytes: resumed.bytes,
-      resumeTokens: resumed.responseTokens(),
     });
-    const churn = await exerciseChurn(base, project, id, key);
+    const churn = await exerciseChurn(owned, base, project, id, key);
     services(project, id, currentHead, movedSibling);
-    const later = await recover(environment(join(base, 'after'), project));
-    const changed = scoreLeadRecovery(key, later.board, later.previous, 'primary');
-    changed.taskStatus = recoveredTaskStatus(key, later.anchors, mode);
+    const later = await recover(agent('after'));
+    const changed = scoreFacts(key, later, mode, 'primary');
     changed.wrapUp =
       later.previous.some((note) => note.endsWith(watcherNote(rounds - 1, writesPerRound - 2))) &&
       later.board.roots.some(
@@ -729,6 +955,26 @@ async function runScenarios(source, root) {
           row.id === key.roots[2] &&
           row.note?.endsWith(watcherNote(rounds - 1, writesPerRound - 1)),
       );
+    // Last, because resume releases a dead writer's claims. The successor then takes
+    // the work over, and every other fact still stands.
+    const resumed = await invoke(
+      reader,
+      ['resume', '--no-prs', '--no-mbx', '--no-git-page', '--limit', '1'],
+      successor.id,
+    );
+    changed.resume =
+      resumed.data.summary?.projectAnchors?.continuation?.latestNote?.lead?.cli ===
+      'cleo session board --lead';
+    await attempt(reader, ['start', key.roots[3]], successor.id);
+    const lease = (await invoke(reader, ['claim', 'show', key.roots[3]], successor.id)).data;
+    const { taskStatus: _, ...afterwards } = scoreFacts(
+      key,
+      await recover(agent('taken-over')),
+      mode,
+      'primary',
+    );
+    changed.takeover = lease.claim?.sessionId === successor.id && allTrue(afterwards);
+    await finish(reader, successor.id);
     results.push({
       mode: mode + '-drift',
       checks: changed,
@@ -738,51 +984,502 @@ async function runScenarios(source, root) {
       firstTokens: later.firstTokens,
       extraBytes: later.extraBytes,
       extraTokens: later.extraTokens,
+      resumeBytes: resumed.bytes,
+      resumeTokens: resumed.responseTokens(),
       churn,
       listing: later.board.prCheck?.state,
       omitted: later.board.prCheck?.headsOmitted === true,
       directiveInFirstLoad: scoreLeadRecovery(key, later.board, [], 'primary').directive,
     });
-  }
-  return results;
+    return results;
+  });
 }
+
+/** Who a write was recorded as: its session id, or null when the write was refused. */
+async function writeAs(env, key, text, sessionId) {
+  const { reply } = await attempt(env, ['update', key.spare, '--note', text], sessionId);
+  if (!reply?.success) return null;
+  const { data } = await invoke(env, ['log', '--operation', 'update', '--task', key.spare]);
+  const row = data.entries.find((entry) => entry.details?.notes === text);
+  return row?.sessionId ?? 'unattributed';
+}
+
+/** The session holding the lease on the assigned work, or null. */
+async function holder(env, key) {
+  const { data } = await invoke(env, ['claim', 'show', key.roots[3]]);
+  return data.live ? data.claim.sessionId : null;
+}
+
+/** The session `cleo session status` presents to this caller, and the raw reply. */
+async function presentedSession(env, sessionId) {
+  const { reply } = await attempt(env, ['session', 'status'], sessionId);
+  return { id: reply?.data?.session?.session?.id ?? null, reply };
+}
+
+/**
+ * The harness dies and the same conversation returns in a new process with a new
+ * profile directory, while another agent's session is the newest live one.
+ */
+async function restartLane(root) {
+  return inLane(root, 'restart', async ({ base, id, owned, agent }) => {
+    const writer = agent('writer', fixtureLeadSession);
+    const key = await writeScenario(owned, writer, 'restart', id);
+    const other = agent('other');
+    const otherId = (await invoke(other, startSession('Newest peer', 'fixture-other'))).data.id;
+    await crash(writer[HOST].host);
+    const profile = join(base, 'new-profile');
+    mkdirSync(profile);
+    const back = openHarness(owned, { ...writer, CLAUDE_CONFIG_DIR: profile }, fixtureLeadSession);
+    // The first commands of the returning agent carry the one notice of the crash.
+    let notices = 0;
+    for (const args of [['briefing'], ['session', 'status'], ['next']]) {
+      const { reply } = await attempt(back, args);
+      const warnings = reply?.meta?.warnings ?? [];
+      notices += warnings.filter((row) => row.code === 'W_SESSION_CONTINUED').length;
+    }
+    const seen = await presentedSession(back);
+    const refused = seen.reply?.success === false;
+    const wrote = await writeAs(back, key, 'Back after the restart');
+    const checks = {
+      // Its own session, or a refusal that names it as the candidate.
+      rebound: refused
+        ? JSON.stringify(seen.reply.error).includes(key.writer)
+        : seen.id === key.writer,
+      attributed: refused ? wrote === null : wrote === key.writer,
+      oneNotice: notices === 1,
+      keepsClaims: (await holder(back, key)) === key.writer,
+      ...scoreFacts(key, await recover(back), 'crash'),
+    };
+    // A conversation CLEO never saw, alone and with the peer's id left in its environment.
+    const held = [key.writer, otherId];
+    checks.strangerRead = true;
+    checks.strangerWrite = true;
+    for (const [name, inherited] of [
+      ['stranger', undefined],
+      ['stranger-env', otherId],
+    ]) {
+      const stranger = agent(name);
+      const { id: shown } = await presentedSession(stranger, inherited);
+      if (held.includes(shown)) checks.strangerRead = false;
+      const author = await writeAs(stranger, key, 'Written by ' + name, inherited);
+      if (held.includes(author)) checks.strangerWrite = false;
+    }
+    checks.peerUntouched =
+      (await presentedSession(other)).id === otherId &&
+      (await writeAs(other, key, 'Still the peer')) === otherId;
+    return [{ mode: 'restart', checks }];
+  });
+}
+
+/**
+ * A new conversation arrives in the same harness after the crash. It takes nothing
+ * over silently: what it reads first names the work and the one command that moves it.
+ */
+async function newcomerLane(root) {
+  return inLane(root, 'newcomer', async ({ project, id, owned, agent }) => {
+    const writer = agent('writer', fixtureLeadSession);
+    const key = await writeScenario(owned, writer, 'newcomer', id);
+    const adopt = ['claim', 'adopt', key.writer];
+    const early = agent('early');
+    const { reply: denied } = await attempt(early, adopt);
+    const checks = {
+      liveRefused:
+        (denied?.success === false || denied?.data?.adopted?.length === 0) &&
+        (await holder(early, key)) === key.writer,
+    };
+    await crash(writer[HOST].host);
+    const fresh = agent('newcomer');
+    const names = ({ stdout }) =>
+      stdout.includes(key.roots[3]) && stdout.includes('cleo ' + adopt.join(' '));
+    // In the order an agent meets them: the lead's SessionStart hook, then its own reads.
+    const hook = ['hook', 'run', '--source', 'agent', '--provider', 'claude-code'];
+    checks.hookNamesAdopt = names(
+      await runChild(
+        { ...fresh, CLEO_AGENT_ROLE: 'lead' },
+        [...hook, '--event', 'SessionStart'],
+        undefined,
+        {
+          file: join(project, 'bin', 'cleo'),
+          input: JSON.stringify({
+            session_id: 'newcomer',
+            hook_event_name: 'SessionStart',
+            source: 'startup',
+            cwd: project,
+          }),
+        },
+      ),
+    );
+    Object.assign(checks, scoreFacts(key, await recover(fresh), 'crash'));
+    checks.briefingNamesAdopt = names(await attempt(fresh, ['briefing']));
+    checks.resumeNamesAdopt = names(await attempt(fresh, ['resume']));
+    const self = await writeAs(fresh, key, 'First write of the new conversation');
+    // T15876 (PR #3628): before it, this write takes the dead session's claims.
+    checks.nothingInherited = !!self && self !== key.writer && (await holder(fresh, key)) !== self;
+    await attempt(fresh, adopt);
+    checks.adopted = !!self && (await holder(fresh, key)) === self;
+    const { taskStatus: _, ...kept } = scoreFacts(key, await recover(fresh), 'crash');
+    checks.factsAfterAdopt = allTrue(kept);
+    return [{ mode: 'newcomer', checks }];
+  });
+}
+
+/** Eight roots, fifteen blockers and three open PRs: more than one bounded answer holds. */
+async function denseLane(root) {
+  return inLane(root, 'dense', async ({ project, id, owned, agent }) => {
+    const writer = agent('writer', fixtureLeadSession);
+    const key = await writeScenario(owned, writer, 'dense', id, [
+      'Release readiness',
+      'Support rota',
+      'Migration plan',
+    ]);
+    const run = (args) => invoke(writer, args, key.writer);
+    const third = 3337;
+    const heads = [
+      [pr, currentHead],
+      [sibling, movedSibling],
+      [third, 'e'.repeat(40)],
+    ];
+    // The last push, then the links, the notes and the checkpoint that covers them all.
+    services(project, id, currentHead, movedSibling, [heads[2]]);
+    for (const [i, [number]] of heads.entries())
+      await run(['review', 'link', String(number), '--task', key.roots[[1, 5, 6][i]]]);
+    // Sized so 2026.12.19 answers as in the field: "Incomplete evidence.", an unknown
+    // queue and no heads, right after a checkpoint. Smaller notes or blockers hide it.
+    const status = Array.from(
+      { length: 9 },
+      (_, i) =>
+        `Item ${i + 1}: checked with its owner. The change is reviewed, the nightly run is open ` +
+        'and the customer summary is drafted. The next reader records the outcome here.',
+    ).join('\n');
+    for (const task of key.roots.slice(5)) await run(['update', task, '--note', status]);
+    key.blockers = Array.from(
+      { length: 15 },
+      (_, i) =>
+        `Waiting for item ${i + 1} on ${key.roots[i % 8]}: the reviewer has not recorded an ` +
+        'approval for the current head yet, and the nightly run for this change is still open',
+    );
+    await checkpoint(writer, key, key.action);
+    await crash(writer[HOST].host);
+    const reader = agent('reader');
+    const checks = {};
+    for (const [name, flags] of [
+      ['', []],
+      ['NoMailbox', ['--no-mbx']],
+    ]) {
+      const board = (await invoke(reader, ['session', 'board', '--lead', '--prs', ...flags])).data;
+      for (const [check, value] of Object.entries(
+        scoreDenseBoard(key, heads, board, {
+          directives: await follow(reader, board.directives?.omitted?.read),
+          heads: await follow(reader, board.headsRead),
+          jobs: await follow(reader, 'cleo session job list'),
+          stop: await withheldNote(reader, board, key.roots[4]),
+        }),
+      ))
+        checks[check + name] = value;
+    }
+    const { anchors, questions } = await recover(reader);
+    checks.question = scoreOpenWork(key, {}, questions).question;
+    checks.taskStatus = recoveredTaskStatus(key, anchors, 'crash');
+    return [{ mode: 'dense', checks }];
+  });
+}
+
+/** The pinned page a board names for a root whose note it left out. */
+async function withheldNote(env, board, id) {
+  const row = board.roots?.find((entry) => entry.id === id);
+  if (!row?.withheld || !row.beforeNote) return undefined;
+  const page = ['--recent-notes', '1', '--before-note', String(row.beforeNote)];
+  const { data } = await invoke(env, ['show', id, ...page, '--field', '/data/task/notePage']);
+  return data.items?.[0];
+}
+
+/** Score one dense board. `reads` holds what the exact reads it names returned. */
+export function scoreDenseBoard(key, heads, board, reads) {
+  const { handoff } = board;
+  const saved = handoff?.success === true ? handoff.data : undefined;
+  const directives = [
+    ...(board.directives?.current ?? []),
+    ...(reads.directives?.directives ?? reads.directives?.current ?? []),
+  ];
+  const listed = board.openPrHeads ?? reads.heads?.openPrHeads ?? [];
+  const note = board.roots?.find((row) => row.id === key.roots[4])?.note ?? reads.stop ?? '';
+  return {
+    action:
+      saved?.savedNextAction === key.action &&
+      saved.prNumber === heads[0][0] &&
+      saved.revisionSha === heads[0][1],
+    holds:
+      saved?.blockers?.length === key.blockers.length &&
+      key.blockers.every((text, i) => saved.blockers[i] === text),
+    stop: note.split('\n').includes(key.stop),
+    sessionHold: directives.some((row) => row.text === key.sessionStop),
+    directive: directives.some((row) => row.text === key.directive),
+    pr:
+      board.prCheck?.state === 'live' &&
+      board.prCheck.open === heads.length &&
+      listed.length === heads.length &&
+      heads.every(([n, at]) => listed.some((row) => row.number === n && row.headRefOid === at)),
+    // A refresh cannot make a full answer fit, so it must not be blamed on the evidence.
+    sizeNotEvidence: !/incomplete evidence/i.test(JSON.stringify(board)),
+    registeredJob: JSON.stringify(reads.jobs ?? '').includes(key.registered.id),
+    authority: board.leadTransfer?.authorized === false && board.authority === 'evidence-only',
+  };
+}
+
+/** After a crash two copies of one conversation, and a newcomer, want the same role. */
+async function contentionLane(root) {
+  return inLane(root, 'contention', async ({ id, owned, agent }) => {
+    const writer = agent('writer', fixtureLeadSession);
+    const key = await writeScenario(owned, writer, 'contention', id);
+    await crash(writer[HOST].host);
+    const copies = ['copy-a', 'copy-b'].map((name) => agent(name, fixtureLeadSession));
+    const resumes = await Promise.all(
+      copies.map((env) => attempt(env, ['session', 'resume', key.writer])),
+    );
+    const won = resumes.map(({ reply }) => reply?.success === true);
+    const winner = copies[won.indexOf(true)];
+    const loser = won.indexOf(false);
+    const checks = {
+      oneHolder: won.filter(Boolean).length === 1,
+      loserToldHolder:
+        loser >= 0 && JSON.stringify(resumes[loser].reply?.error ?? '').includes(key.writer),
+    };
+    if (!checks.oneHolder) return [{ mode: 'contention', checks }];
+    checks.winnerWrites = (await writeAs(winner, key, 'Written by the holder')) === key.writer;
+    // With the binding alone, then with the shared id set explicitly.
+    checks.loserRefused =
+      (await writeAs(copies[loser], key, 'Written by the copy')) === null &&
+      (await writeAs(copies[loser], key, 'Written by the copy again', key.writer)) === null;
+    const newcomer = agent('newcomer');
+    const start = await attempt(newcomer, startSession('Second lead', 'fixture-lead'));
+    const resume = await attempt(newcomer, ['session', 'resume', key.writer]);
+    checks.newcomerRefused =
+      start.reply?.success === false &&
+      resume.reply?.success === false &&
+      (await writeAs(newcomer, key, 'Written by the newcomer')) !== key.writer;
+    Object.assign(checks, scoreFacts(key, await recover(winner), 'crash'));
+    return [{ mode: 'contention', checks }];
+  });
+}
+
+/**
+ * Real changes that lose or falsify one seeded fact, and the check that must notice.
+ * Each runs through the CLI, a fixture service or the job's own process.
+ */
+const controls = {
+  'missing-question': {
+    check: 'question',
+    apply: ({ run, key }) =>
+      run([
+        ...['ask', 'answer', key.question.decisionId],
+        ...['--option', 'Hold', '--via', 'ask-tool'],
+      ]),
+  },
+  'missing-directive': {
+    check: 'directive',
+    apply: ({ run, board, key }) =>
+      run([
+        ...['session', 'directive', 'retire'],
+        board.directives.current.find((row) => row.text === key.directive).id,
+        ...['--reason', 'Negative control'],
+      ]),
+  },
+  'missing-stop': {
+    check: 'stop',
+    apply: ({ run, key }) => run(['update', key.roots[4], '--note', 'Nothing outstanding']),
+  },
+  'false-release': {
+    check: 'sessionHold',
+    // An unrelated session withdraws the STOP. The owner never lifted it.
+    apply: async ({ agent, board, key }) => {
+      const env = agent('releaser');
+      await invoke(env, startSession('Releaser', 'fixture-releaser'));
+      const hold = board.directives.current.find((row) => row.sessionId === key.stopSession);
+      return invoke(env, [
+        ...['session', 'directive', 'retire', hold.id],
+        ...['--reason', 'Negative control'],
+      ]);
+    },
+  },
+  'missing-action': {
+    check: 'receipt',
+    apply: ({ env, key }) => checkpoint(env, key, 'Inspect something else on PR #3335'),
+  },
+  'missing-task': { check: 'taskStatus', apply: ({ run }) => run(['stop']) },
+  'stale-job': { check: 'registeredJob', apply: ({ key }) => crash(key.jobProcess) },
+  'missing-pr-head': {
+    check: 'pr',
+    apply: ({ project, id }) => services(project, id, oldHead, movedSibling),
+  },
+  'stale-pin': {
+    check: 'action',
+    restore: ({ project, id }) => services(project, id, oldHead),
+    apply: ({ project, id }) => services(project, id, currentHead),
+  },
+};
+
+/**
+ * Apply each control to one seeded project and score it again. The check has to be
+ * true right before the change and false right after it.
+ */
+async function controlLane(root, names) {
+  return inLane(root, 'controls', async ({ project, id, owned, agent }) => {
+    const env = agent('writer', fixtureLeadSession);
+    const key = await writeScenario(owned, env, 'controls', id);
+    const run = (args) => invoke(env, args, key.writer);
+    const reader = agent('reader');
+    const look = async () => {
+      const view = await recover(reader);
+      return { view, checks: scoreFacts(key, view, 'crash') };
+    };
+    const rows = [];
+    let current = await look();
+    for (const name of names) {
+      const { check, apply, restore } = controls[name];
+      const context = { env, run, key, agent, project, id };
+      if (restore) {
+        restore(context);
+        current = await look();
+      }
+      const before = current.checks;
+      await apply({ ...context, board: current.view.board });
+      current = await look();
+      rows.push({
+        mode: 'control:' + name,
+        check,
+        checks: current.checks,
+        red: before[check] === true && current.checks[check] === false,
+      });
+    }
+    return rows;
+  });
+}
+
+/** A scenario that cannot finish is a miss with a reason, not a missing report. */
+async function settled(mode, work) {
+  try {
+    return await work;
+  } catch (error) {
+    return [{ mode, checks: {}, error: error.message }];
+  }
+}
+
+async function runScenarios(source, root) {
+  const seedDb = join(root, 'seed.db');
+  if (source !== syntheticSource && !source.startsWith(controlSource)) {
+    snapshotStore(source, seedDb);
+    // One at a time: a real backup can be several GB.
+    return [...(await recoveryLane(root, 'clean')), ...(await recoveryLane(root, 'crash'))];
+  }
+  // The built CLI creates the store, so its schema is exactly the one under test.
+  const fresh = environment(join(root, 'fresh'), join(root, 'fresh', 'project'));
+  execFileSync(process.execPath, [cli, 'init', 'continuity'], {
+    cwd: fresh.CLEO_ROOT,
+    env: fresh,
+    stdio: 'ignore',
+    timeout: commandTimeoutMs,
+  });
+  snapshotStore(join(fresh.CLEO_DIR, 'cleo.db'), seedDb);
+  if (source !== syntheticSource)
+    return settled(source, controlLane(root, [source.slice(controlSource.length)]));
+  const rows = await Promise.all([
+    settled('clean', recoveryLane(root, 'clean')),
+    settled('crash', recoveryLane(root, 'crash')),
+    settled('restart', restartLane(root)),
+    settled('newcomer', newcomerLane(root)),
+    settled('contention', contentionLane(root)),
+    settled('dense', denseLane(root)),
+    settled('controls', controlLane(root, Object.keys(controls))),
+  ]);
+  return rows.flat();
+}
+
+const facts = [
+  'roots',
+  'directive',
+  'stop',
+  'sessionHold',
+  'assignment',
+  'job',
+  'goal',
+  'watcher',
+  'tabGuard',
+  'pendingMail',
+  'decision',
+  'receipt',
+  'action',
+  'pr',
+  'incumbent',
+  'authority',
+  'taskStatus',
+  'holdCoverage',
+  'refusedCursor',
+  'registeredJob',
+  'question',
+];
+
+const denseFacts = [
+  'action',
+  'holds',
+  'stop',
+  'sessionHold',
+  'directive',
+  'pr',
+  'sizeNotEvidence',
+  'registeredJob',
+  'authority',
+];
+
+/** Every check each scenario must report as true. */
+export const answerKey = {
+  clean: [...facts, 'writer', 'reopened'],
+  'clean-drift': [...facts, 'wrapUp', 'resume', 'takeover'],
+  crash: [...facts, 'dialog', 'writer', 'reopened', 'rollback', 'committed', 'intact'],
+  'crash-drift': [...facts, 'dialog', 'wrapUp', 'resume', 'takeover'],
+  restart: [
+    ...facts,
+    'rebound',
+    'attributed',
+    'oneNotice',
+    'keepsClaims',
+    'strangerRead',
+    'strangerWrite',
+    'peerUntouched',
+  ],
+  newcomer: [
+    ...facts,
+    'liveRefused',
+    'hookNamesAdopt',
+    'briefingNamesAdopt',
+    'resumeNamesAdopt',
+    'nothingInherited',
+    'adopted',
+    'factsAfterAdopt',
+  ],
+  dense: [...denseFacts, ...denseFacts.map((name) => name + 'NoMailbox'), 'question', 'taskStatus'],
+  contention: [
+    ...facts,
+    'oneHolder',
+    'loserToldHolder',
+    'winnerWrites',
+    'loserRefused',
+    'newcomerRefused',
+  ],
+};
 
 /** Finding a displaced directive in history alone cannot certify a cold start. */
 export function recoveryVerdict(results) {
   const modes = ['clean', 'crash', 'clean-drift', 'crash-drift'];
-  const required = [
-    'roots',
-    'directive',
-    'stop',
-    'sessionHold',
-    'assignment',
-    'job',
-    'goal',
-    'watcher',
-    'tabGuard',
-    'pendingMail',
-    'decision',
-    'receipt',
-    'action',
-    'pr',
-    'incumbent',
-    'authority',
-    'taskStatus',
-    'holdCoverage',
-    'refusedCursor',
-  ];
   const recovered =
     results.length === modes.length &&
     modes.every((mode) => {
       const row = results.find((entry) => entry.mode === mode);
       const drift = mode.endsWith('-drift');
-      const extra = drift ? ['wrapUp'] : ['writer', 'resume', 'reopened'];
-      if (mode === 'crash') extra.push('rollback');
       return (
-        [...required, ...extra].every((name) => row?.checks?.[name] === true) &&
+        answerKey[mode].every((name) => row?.checks?.[name] === true) &&
         Object.values(row.checks).every((value) => value === true) &&
         (!drift ||
-          (row.churn?.reads === 1 + rounds * (writesPerRound + 1) &&
+          (row.churn?.reads === 2 + rounds * (writesPerRound + 1) &&
             Array.isArray(row.churn.failures) &&
             row.churn.failures.length === 0))
       );
@@ -799,6 +1496,48 @@ export function recoveryVerdict(results) {
   return { passed, recovered };
 }
 
+/**
+ * The whole answer key: every scenario with all its checks, the churn reads, and
+ * every negative control red. Anything absent fails.
+ */
+export function continuityVerdict(results) {
+  const only = (mode) => {
+    const rows = results.filter((row) => row.mode === mode);
+    return rows.length === 1 ? rows[0] : undefined;
+  };
+  const recovery = recoveryVerdict(
+    results.filter((row) => /^(clean|crash)(-drift)?$/.test(row.mode)),
+  );
+  const passed =
+    recovery.passed &&
+    Object.entries(answerKey).every(([mode, names]) => {
+      const checks = only(mode)?.checks;
+      return !!checks && names.every((name) => checks[name] === true);
+    }) &&
+    Object.entries(controls).every(([name, { check }]) => {
+      const row = only('control:' + name);
+      return row?.red === true && row.checks?.[check] === false;
+    });
+  return { passed, recovered: recovery.recovered };
+}
+
+/** One line per scenario for the CI log: what it lost, or that a control was not noticed. */
+export function describeResults(results) {
+  return results.map((row) => {
+    if (row.error) return `RED   ${row.mode}: ${row.error}`;
+    if ('red' in row)
+      return row.red
+        ? `GREEN ${row.mode}: ${row.check} went red`
+        : `RED   ${row.mode}: ${row.check} did not go red`;
+    const missing = Object.keys(row.checks).filter((name) => row.checks[name] !== true);
+    for (const { read, missing: names } of row.churn?.failures ?? [])
+      missing.push(`read ${read} (${names.join(', ')})`);
+    return missing.length
+      ? `RED   ${row.mode}: ${missing.join(', ')}`
+      : `GREEN ${row.mode}: ${Object.keys(row.checks).length} checks`;
+  });
+}
+
 if (isMain(import.meta.url)) {
   const [arg, path, ...rest] = process.argv.slice(2);
   if (arg === '--fixture-scratch' && process.send) {
@@ -807,7 +1546,8 @@ if (isMain(import.meta.url)) {
     const root = realpathSync(process.cwd());
     if (!(await ownsRehearsal(root, guardPid))) throw Error('Invalid rehearsal worker directory');
     try {
-      const results = await runScenarios(backupPath(path), root);
+      const generated = path === syntheticSource || path.startsWith(controlSource);
+      const results = await runScenarios(generated ? path : backupPath(path), root);
       if (process.connected) process.send(results, () => {});
     } finally {
       // The worker owns cleanup only if the original guard died first.
@@ -817,18 +1557,48 @@ if (isMain(import.meta.url)) {
       }
     }
   } else if (arg === '--fixture-writer') {
-    await writerProcess(path, rest[0]);
+    await writerProcess(path, ...rest);
+  } else if (arg === '--fixture-hooks') {
+    const { ClaudeCodeHookProvider } = await import(
+      '../packages/adapters/dist/providers/claude-code/index.js'
+    );
+    await new ClaudeCodeHookProvider().registerNativeHooks(process.env.CLEO_ROOT);
   } else {
-    if (arg !== '--snapshot' || !path || rest.length)
-      throw Error('Use --snapshot <dated backup file>');
-    const results = await rehearseLeadRecovery(path);
-    const { passed, recovered } = recoveryVerdict(results);
+    const synthetic = arg === '--synthetic';
+    const control = synthetic && path === '--control' ? rest[0] : undefined;
+    const valid = synthetic
+      ? !path || (rest.length === 1 && Object.hasOwn(controls, control ?? ''))
+      : arg === '--snapshot' && path && !rest.length;
+    if (!valid)
+      throw Error(
+        'Use --snapshot <dated backup file> or --synthetic [--control ' +
+          Object.keys(controls).join('|') +
+          ']',
+      );
+    const start = performance.now();
+    const results = await rehearseLeadRecovery(
+      synthetic ? (control ? controlSource + control : syntheticSource) : path,
+    );
+    // A control run is a scenario with one fact broken, so it has to fail.
+    const { passed, recovered } = control
+      ? { passed: results.every((row) => !row.error && allTrue(row.checks)) }
+      : synthetic
+        ? continuityVerdict(results)
+        : recoveryVerdict(results);
+    process.stderr.write(describeResults(results).join('\n') + '\n');
     process.stdout.write(
       JSON.stringify({
         passed,
         recovered,
+        revision: execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
+          encoding: 'utf8',
+        }).trim(),
+        command: 'node scripts/lead-recovery-rehearsal.mjs ' + process.argv.slice(2).join(' '),
+        ms: Math.round(performance.now() - start),
         services: 'fixture GitHub and MBX',
-        scope: 'Synthetic facts on a local backup. No provider or mailbox transfer tested.',
+        scope: synthetic
+          ? 'Synthetic facts on a generated store. No provider or mailbox transfer tested.'
+          : 'Synthetic facts on a local backup. No provider or mailbox transfer tested.',
         responseTokenEncoding: 'cl100k_base',
         results,
       }) + '\n',

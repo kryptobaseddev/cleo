@@ -1831,6 +1831,12 @@ jobs:
       - name: "First-Open Budget Smoke (T15691): built first open stays under budget"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         run: node scripts/smoke-first-open-budget.mjs
+      # T15656: the BUILT CLI must return every seeded fact after a clean end, a
+      # crash, a restart and a contested takeover, on a store it creates itself,
+      # and every negative control must turn its check red. No scenario is skipped.
+      - name: "Continuity Gate (T15656): agents resume and recover on the built CLI"
+        if: ${{ !cancelled() && (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true') }}
+        run: node scripts/lead-recovery-rehearsal.mjs --synthetic
       # T14367: formerly the Install Test job; runs on code changes, as it did.
       - name: "Install Test: Test global link (simulates global install)"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
