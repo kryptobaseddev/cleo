@@ -342,6 +342,7 @@ function build(
     directives: kept.directives
       ? source.directives.map((d) => ({ taskId: d.taskId, ...noteOf(d, noteBytes) }))
       : [],
+    ...(source.unknownHolders && { unknownHolders: source.unknownHolders }),
     inFlight: source.inFlight.slice(0, rows).map(({ note, title, ...row }) => ({
       ...row,
       ...(title && { title: cut(title, 72) }),

@@ -2647,9 +2647,10 @@ async function recordedWorkers(projectRoot: string): Promise<number | null> {
 /**
  * Fit the lead view with as many crashed sessions as there is room for (T15912).
  * They displace notes, tasks and PR heads, which stay counted, but never the action,
- * a hold or a blocker. Holders of unknown liveness may still be working, so `finish`
- * adds them last, in the room left over. The counts and the command that lists
- * them always stay: the bare count of holders alone may pass the ceiling.
+ * a hold or a blocker. Their count and the command that lists them always stay.
+ * Holders of unknown liveness may still be working, so they go in only while the
+ * action, holds, blockers, directives and status stay exactly as they are. A view
+ * that STOPs already fill leaves them to the board (`more.board`) and the briefing.
  */
 async function fitHeldWork(
   projectRoot: string,
@@ -2661,41 +2662,33 @@ async function fitHeldWork(
   const all = await readHeldWork(projectRoot);
   if (liveLead) markLiveLead(all, leadDecidesLine(liveLead));
   const { crashedSessions, unknownHolders } = all;
-  const finish = (view: ResumeLeadView): ResumeLeadView => {
-    if (!unknownHolders) return view;
-    const { budget, ...body } = view;
-    const add = (rows: number) => {
-      const next = { ...body, ...previewHeldWork({ unknownHolders }, rows) };
-      return { next, bytes: Buffer.byteLength(JSON.stringify(next)) };
-    };
-    for (const [rows, limitBytes] of [
-      [3, budget.limitBytes],
-      [1, budget.limitBytes],
-      [1, Math.max(8192, budget.limitBytes)],
-    ] as const) {
-      const { next, bytes } = add(rows);
-      if (bytes + 48 <= limitBytes) return { ...next, budget: { bytes, limitBytes } };
+  const fit = (source: LeadViewSource) => ({ source, floor: fitLeadView(source) });
+  const crashed = (rows: number) =>
+    fit({ ...uncut, ...previewHeldWork({ crashedSessions }, rows) });
+  let best = crashed(0);
+  if (crashedSessions) {
+    const bare = best.floor;
+    for (const rows of [5, 3, 1]) {
+      const page = crashed(rows);
+      if (
+        page.floor.savedNextAction === bare.savedNextAction &&
+        page.floor.holds.length === bare.holds.length &&
+        page.floor.blockers.length === bare.blockers.length &&
+        page.floor.budget.bytes + 48 <= 8192
+      ) {
+        best = page;
+        break;
+      }
     }
-    const { next, bytes } = add(0);
-    return { ...next, budget: { bytes, limitBytes: Math.max(budget.limitBytes, bytes + 48) } };
-  };
-  if (!crashedSessions) return { source: uncut, floor: fitLeadView(uncut), finish };
-  const fit = (rows: number) => {
-    const source = { ...uncut, ...previewHeldWork({ crashedSessions }, rows) };
-    return { source, floor: fitLeadView(source), finish };
-  };
-  const bare = fit(0);
-  for (const rows of [5, 3, 1]) {
-    const page = fit(rows);
-    if (
-      page.floor.savedNextAction === bare.floor.savedNextAction &&
-      page.floor.holds.length === bare.floor.holds.length &&
-      page.floor.blockers.length === bare.floor.blockers.length &&
-      page.floor.budget.bytes + 48 <= 8192
-    )
-      return page;
   }
-  return bare;
+  if (!unknownHolders) return best;
+  const firm = ({ savedNextAction, status, holds, blockers, directives }: ResumeLeadView) =>
+    JSON.stringify([savedNextAction, status, holds, blockers, directives.length]);
+  for (const rows of [3, 1, 0]) {
+    const page = fit({ ...best.source, ...previewHeldWork({ unknownHolders }, rows) });
+    if (firm(page.floor) === firm(best.floor) && page.floor.budget.bytes + 48 <= 8192) return page;
+  }
+  return best;
 }
 
 /**
@@ -3032,7 +3025,7 @@ async function leadResumeView(
     }
     return fallback ?? view;
   };
-  const { source, floor, finish } = await fitHeldWork(
+  const { source, floor } = await fitHeldWork(
     projectRoot,
     uncut,
     incumbent.state === 'live' && notice && head ? `${head.agent}@${head.host}` : undefined,
@@ -3082,15 +3075,13 @@ async function leadResumeView(
       view.blockers.every((row, i) => alternate.blockers[i] === row) &&
       view.directives.every((row, i) => alternate.directives[i]?.text === row.text)
     )
-      return finish(explain(alternate));
+      return explain(alternate);
   }
   const bytes = Buffer.byteLength(JSON.stringify(fitted));
-  return finish(
-    explain({
-      ...fitted,
-      budget: { bytes, limitBytes: budget.limitBytes },
-    }),
-  );
+  return explain({
+    ...fitted,
+    budget: { bytes, limitBytes: budget.limitBytes },
+  });
 }
 
 function withProjectSync(view: ResumeLeadView, hint: ProjectSyncHint): ResumeLeadView {
