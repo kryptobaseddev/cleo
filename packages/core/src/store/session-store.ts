@@ -49,7 +49,6 @@ import {
   isResumableProviderKey,
   parentTerminalKeys,
   resolveTerminalKeys,
-  sessionProcessKey,
   TERMINAL_KEY_SOURCES,
   type TerminalKey,
   type TerminalKeyKind,
@@ -1330,14 +1329,6 @@ export async function bindCallingTerminal(sessionId: string, cwd?: string): Prom
   return (await bindCallingTerminalKinds(sessionId, cwd)).length > 0;
 }
 
-/** A script can return to its own explicit start, never to an arbitrary active row. */
-function sessionKeys(): TerminalKey[] {
-  const keys = resolveTerminalKeys();
-  if (keys.length || isServingConnection() || process.env['CLEO_AGENT_ID']?.trim()) return keys;
-  const processKey = sessionProcessKey();
-  return processKey ? [processKey] : [];
-}
-
 /**
  * {@link bindCallingTerminal}, reporting WHAT was bound (T14869): the kinds of
  * the keys now naming the session (`worktree`, `provider`, `terminal`, …),
@@ -1360,7 +1351,7 @@ export async function bindCallingTerminalKinds(
     // naming an ended row must not stop the new session from being bound —
     // unbound, it would block every terminal's start as unclaimed.
     if (envId !== null && (await getSession(envId, cwd))?.status === 'active') return [];
-    const bound = await bindTerminalToSession(sessionId, cwd, sessionKeys());
+    const bound = await bindTerminalToSession(sessionId, cwd);
     return [...new Set(bound.map((k) => k.kind))];
   } catch {
     // Best-effort — without a binding, mutations from this terminal are
@@ -1580,17 +1571,41 @@ async function matchesCaller(
   if (agentId && name && name !== agentId) return false;
   const provider = keys.find((k) => k.kind === 'provider');
   if (!provider) return true;
+  return (await boundConversations(session.id, root)).every((key) => key === provider.key);
+}
+
+/** Provider conversations that own a binding to the session. */
+async function boundConversations(sessionId: string, root: string): Promise<string[]> {
   const db = await getDb(root);
   const t = sessionTerminalBindings;
-  const bindings = db
+  return db
     .select({ key: t.bindingKey })
     .from(t)
-    .where(and(eq(t.sessionId, session.id), eq(t.boundByProvider, true)))
-    .all();
-  return bindings.every((binding) => {
-    const recorded = conversationKey([binding]);
-    return !recorded || recorded === provider.key;
-  });
+    .where(and(eq(t.sessionId, sessionId), eq(t.boundByProvider, true)))
+    .all()
+    .flatMap((binding) => conversationKey([binding]) ?? []);
+}
+
+/**
+ * Whether resuming would hand a provider conversation's session to a caller
+ * that has no conversation id. `matchesCaller` cannot tell: with no id there is
+ * nothing to compare. A caller the session already names (its own tab, pane or
+ * worktree, or `CLEO_SESSION_ID`) takes nothing over, and a session proven gone
+ * is free. Unknown liveness counts as live.
+ */
+async function takesOverConversation(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  const { agent, worktree, provider, pane, tab } = splitTerminalKeys(keys);
+  if (provider || resolveSessionIdFromEnv() === session.id) return false;
+  if ((await boundConversations(session.id, root)).length === 0) return false;
+  const db = await getDb(root);
+  for (const key of agent ? [agent, worktree] : [worktree, pane ?? tab]) {
+    if (key && (await readBinding(db, key))?.sessionId === session.id) return false;
+  }
+  return !(await isSessionProvenGone(session.id, root));
 }
 
 function refuseUnbound(operation: string, reason = sessionUnboundMessage(operation)): never {
@@ -1632,7 +1647,10 @@ export async function checkSessionSelection(
     return;
   }
   const keys = resolveTerminalKeys();
-  if (!(await matchesCaller(session, root, keys, process.env['CLEO_AGENT_ID']?.trim()))) {
+  if (
+    !(await matchesCaller(session, root, keys, process.env['CLEO_AGENT_ID']?.trim())) ||
+    (operation === 'resume' && (await takesOverConversation(session, root, keys)))
+  ) {
     // Preserve the duplicate-holder diagnostic for an explicitly requested resume.
     if (operation === 'resume') {
       const { assertSessionHolder } = await import('../sessions/role-guard.js');
@@ -2819,8 +2837,7 @@ export async function resolveBoundSession(
       // connection named a session with no row yet — fall through to env.
     }
     const agentId = (env ?? process.env)['CLEO_AGENT_ID']?.trim();
-    const keys =
-      env === undefined || env === process.env ? sessionKeys() : resolveTerminalKeys({ env });
+    const keys = env === undefined ? resolveTerminalKeys() : resolveTerminalKeys({ env });
     const envId = resolveSessionIdFromEnv(env);
     if (envId) {
       const byEnv = await getSession(envId, scope.worktreeRoot);

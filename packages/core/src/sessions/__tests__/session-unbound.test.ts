@@ -18,6 +18,7 @@
  * @epic T12497
  */
 
+import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,7 +59,7 @@ import {
 import { safestop } from '../../system/safestop.js';
 import { endSession, startSession } from '../index.js';
 import { SESSION_ENV_KEY_PRECEDENCE } from '../session-id.js';
-import { TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
+import { setCallerDirectory, TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
 
 // T13228: fixture spawns allocate sessions for task ids that are never seeded; they run with foreign keys OFF.
 optOutOfForeignKeys();
@@ -210,13 +211,40 @@ describe('unbound callers (T12500)', () => {
   });
 
   it('session resume of an active session binds the resuming terminal', async () => {
-    const sessionA = await startIn(TERMINAL_A, 'agent-a');
-    await startIn(TERMINAL_B, 'agent-b');
-    const resumed = await inTerminal(TERMINAL_C, () => sessionResume(tempDir, sessionA));
+    await startIn(TERMINAL_A, 'agent-a');
+    const sessionB = await startIn(TERMINAL_B, 'agent-b');
+    const resumed = await inTerminal(TERMINAL_C, () => sessionResume(tempDir, sessionB));
     expect(resumed.success).toBe(true);
     const bound = await inTerminal(TERMINAL_C, () => resolveBoundSession(tempDir));
-    expect(bound?.session.id).toBe(sessionA);
+    expect(bound?.session.id).toBe(sessionB);
     expect(bound?.via).toBe('terminal');
+  });
+
+  it('T15876: a caller with no conversation id cannot take over a live conversation by resuming it', async () => {
+    const tab = { TERM_SESSION_ID: 'w0t1p0:CLAUDE-TAB' };
+    const conversation = await startIn({ ...TERMINAL_A, ...tab }, 'agent-x');
+    const own = await startIn(TERMINAL_C, 'agent-a');
+
+    for (const caller of [TERMINAL_C, {}]) {
+      const refused = await inTerminal(caller, () => sessionResume(tempDir, conversation));
+      expect(refused).toMatchObject({
+        success: false,
+        error: { code: 'E_SESSION_UNBOUND', fix: expect.stringContaining('CLEO_SESSION_ID') },
+      });
+    }
+    // The refused caller still writes as itself.
+    expect((await inTerminal(TERMINAL_C, () => requireBoundSession('write', tempDir)))?.id).toBe(
+      own,
+    );
+    // An explicit id still selects the session, as does the tab it runs in.
+    const explicit = { ...TERMINAL_C, CLEO_SESSION_ID: conversation };
+    expect((await inTerminal(explicit, () => requireBoundSession('write', tempDir)))?.id).toBe(
+      conversation,
+    );
+    for (const caller of [explicit, tab]) {
+      const resumed = await inTerminal(caller, () => sessionResume(tempDir, conversation));
+      expect(resumed.success).toBe(true);
+    }
   });
 
   it('keeps E_SESSION_NOT_FOUND when no session is active at all', async () => {
@@ -277,18 +305,35 @@ describe('unbound callers (T12500)', () => {
     }
   });
 
-  it('T15876: a terminal-less script can write only through its own explicit start', async () => {
-    const id = await startIn({}, 'script');
-    await startIn(TERMINAL_A, 'peer');
-    await inTerminal({}, async () => {
-      expect(await resolveBoundSessionId(tempDir)).toBe(id);
-      expect((await requireBoundSession('write', tempDir))?.id).toBe(id);
-    });
-    await expect(
-      inTerminal(TERMINAL_C, () => requireBoundSession('write', tempDir)),
-    ).rejects.toMatchObject({
-      code: ExitCode.SESSION_UNBOUND,
-    });
+  it.each([
+    'CLI calls below one node host',
+    'SDK calls in one process',
+  ])('T15876: %s never inherit a session another agent started there', async (host) => {
+    let child: ReturnType<typeof spawn> | undefined;
+    try {
+      if (host.startsWith('CLI')) {
+        // A real host process, so the ancestor walk reads a live node command line.
+        child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+        vi.spyOn(process, 'ppid', 'get').mockReturnValue(child.pid ?? 1);
+        setCallerDirectory(tempDir);
+      }
+      const id = await startIn({}, 'agent-a');
+      await inTerminal({}, async () => {
+        expect(await resolveBoundSessionId(tempDir)).toBeNull();
+        await expect(requireBoundSession('write', tempDir)).rejects.toMatchObject({
+          code: ExitCode.SESSION_UNBOUND,
+          fix: expect.stringContaining('CLEO_SESSION_ID'),
+        });
+      });
+      // The agent that started it names it explicitly.
+      expect(
+        (await inTerminal({ CLEO_SESSION_ID: id }, () => requireBoundSession('write', tempDir)))
+          ?.id,
+      ).toBe(id);
+    } finally {
+      setCallerDirectory(null);
+      child?.kill('SIGKILL');
+    }
   });
 
   it('T15876: the owning conversation retains status and write access after an idle hour', async () => {
