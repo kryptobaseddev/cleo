@@ -166,6 +166,7 @@ function assertSuccessorLink(
   successorWaitId: string,
 ): GoalWaitSelectRow {
   if (!current) {
+    // @sync-invariant none:input-shape a superseding wait requires a stored predecessor
     throw new GoalWaitStoreError(
       'E_WAIT_SUPERSEDES_NOT_FOUND',
       `Goal wait successor ${successorWaitId} does not exist.`,
@@ -174,6 +175,7 @@ function assertSuccessorLink(
   }
   const successor = getWaitRow(db, successorWaitId);
   if (!successor) {
+    // @sync-invariant none:input-shape a superseding wait requires a stored successor
     throw new GoalWaitStoreError(
       'E_WAIT_SUPERSEDES_NOT_FOUND',
       `Goal wait successor ${successorWaitId} does not exist.`,
@@ -183,6 +185,7 @@ function assertSuccessorLink(
   const before = current.descriptor.holder;
   const after = successor.descriptor.holder;
   if (before.goalSlug !== after.goalSlug || before.runId !== after.runId) {
+    // @sync-invariant none:input-shape supersession cannot cross goal runs
     throw new GoalWaitStoreError(
       'E_WAIT_SUPERSEDES_HOLDER_MISMATCH',
       `Goal wait ${current.descriptor.waitId} and successor ${successorWaitId} have different holders.`,
@@ -190,6 +193,7 @@ function assertSuccessorLink(
     );
   }
   if (successor.descriptor.supersedesWaitId !== current.descriptor.waitId) {
+    // @sync-invariant none:input-shape a direct superseding outcome requires a linked successor
     throw new GoalWaitStoreError(
       'E_WAIT_SUPERSEDES_CONFLICT',
       `Goal wait ${successorWaitId} does not name ${current.descriptor.waitId} as its predecessor.`,
@@ -197,6 +201,7 @@ function assertSuccessorLink(
     );
   }
   if (successor.generation <= current.generation) {
+    // @sync-invariant none:input-shape a superseding successor must advance the generation fence
     throw new GoalWaitStoreError(
       'E_WAIT_STALE_GENERATION',
       `Goal wait successor ${successorWaitId} must advance generation ${current.generation}.`,
@@ -455,6 +460,7 @@ export async function recordGoalWait(
       if (wait.supersedesWaitId) {
         const predecessor = getWaitRow(tx, wait.supersedesWaitId);
         if (!predecessor) {
+          // @sync-invariant none:input-shape a superseding wait requires a stored predecessor
           throw new GoalWaitStoreError(
             'E_WAIT_SUPERSEDES_NOT_FOUND',
             `Goal wait ${wait.waitId} supersedes missing wait ${wait.supersedesWaitId}.`,
@@ -465,6 +471,7 @@ export async function recordGoalWait(
           predecessor.descriptor.holder.goalSlug !== wait.holder.goalSlug ||
           predecessor.descriptor.holder.runId !== wait.holder.runId
         ) {
+          // @sync-invariant none:input-shape supersession cannot cross goal runs
           throw new GoalWaitStoreError(
             'E_WAIT_SUPERSEDES_HOLDER_MISMATCH',
             `Goal wait ${wait.waitId} and predecessor ${wait.supersedesWaitId} have different holders.`,
