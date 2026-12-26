@@ -467,6 +467,17 @@ export function countForeignKeyViolations(db: DatabaseSync): number {
 }
 
 /**
+ * The sync machinery's own tables (T12343): on a store stamped for sync, the
+ * capture triggers journal every write a step makes (`_sync_capture`,
+ * `_sync_undo`, row metadata), so these tables are not carried and are left
+ * out of the default fingerprint set. The step's writes are verified on their
+ * own tables; the journal is the sync machinery's to verify.
+ */
+function isSyncMachineryTable(name: string): boolean {
+  return name.startsWith('_sync_');
+}
+
+/**
  * List user tables (everything except `sqlite_*` internals) in name order.
  * Read-only.
  */
@@ -499,7 +510,7 @@ function captureFingerprints(
   tables: readonly string[] | undefined,
   sampleSize: number,
 ): { fingerprints: TableFingerprint[]; skipped: UnreadableTable[] } {
-  const names = tables ?? listUserTables(db);
+  const names = tables ?? listUserTables(db).filter((name) => !isSyncMachineryTable(name));
   const fingerprints: TableFingerprint[] = [];
   const skipped: UnreadableTable[] = [];
   for (const table of names) {

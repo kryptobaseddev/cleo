@@ -26,6 +26,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -408,11 +409,11 @@ describe('modernize tree apply: merged, deleted and linked mirrors (T14631)', ()
     expect(await readBlobHolderShas(projectRoot)).toContain(oldSha);
   });
 
-  it('keeps a deleted mirror row whose only-held blob cannot be archived (its doc is not adopted)', async () => {
+  it('archives a deleted mirror row’s only-held blob into the deleted doc’s own record (D11279)', async () => {
     const slug = await survivorSlug();
     const oldSha = await seedDriftedMirror(slug, false);
-    // No survivor: the file is stored under a fresh legacy slug with no
-    // conduit history, so there is nowhere to archive the blob.
+    // No survivor: the file is stored under a fresh slug, and every stored doc
+    // has its identity (D11279), so the blob is archived into that doc.
     const plan = await planDocsModernize({
       root: docsRoot,
       projectRoot,
@@ -422,8 +423,12 @@ describe('modernize tree apply: merged, deleted and linked mirrors (T14631)', ()
 
     const receipt = await applyDocsModernize({ plan, projectRoot, allowDirty: true });
     expect(existsSync(join(docsRoot, 'adr', 'store-notes.md'))).toBe(false);
-    expect((await ledgerRows(projectRoot)).map((r) => r.lastBlobSha)).toEqual([oldSha]);
-    expect(receipt.ops.some((o) => o.op === 'move-publication')).toBe(false);
+    expect(await ledgerRows(projectRoot)).toEqual([]);
+    const step = receipt.ops.find((o) => o.op === 'move-publication');
+    const into = step?.prior?.publication?.archivedInto ?? '';
+    expect(into).not.toBe('');
+    const versions = await listDocVersions({ ownerId: into, projectRoot });
+    expect(versions.versions.map((v) => v.sha256)).toContain(oldSha);
   });
 
   /** Turn the fixture's stand-in `.git` into a real repository with `docs/` committed. */
@@ -463,10 +468,18 @@ describe('modernize tree apply: merged, deleted and linked mirrors (T14631)', ()
     return path;
   }
 
-  /** Delete the drifted mirror through modernize, commit the removal, and return the kept-row warning. */
+  /**
+   * Delete the drifted mirror through modernize, commit the removal, and return
+   * the kept-row warning. Every doc has its identity (D11279), so the row is
+   * kept because its bytes are not local when modernize runs; they come back
+   * before the doctor repairs it, as when the repair runs on a device that
+   * holds them.
+   */
   async function deleteKeptMirror(adopted: boolean): Promise<{ oldSha: string; message: string }> {
     const slug = await survivorSlug();
     const oldSha = await seedDriftedMirror(slug, adopted);
+    const blobFile = join(projectRoot, '.cleo', 'blobs', 'blobs', oldSha);
+    renameSync(blobFile, `${blobFile}.away`);
     gitInit();
     const plan = await planDocsModernize({
       root: docsRoot,
@@ -478,6 +491,7 @@ describe('modernize tree apply: merged, deleted and linked mirrors (T14631)', ()
     await applyDocsModernize({ plan, projectRoot, allowDirty: true });
     const kept = drainWarnings()?.find((w) => w.code === 'W_DOCS_MODERNIZE_PUBLICATION_KEPT');
     expect((await ledgerRows(projectRoot)).map((r) => r.lastBlobSha)).toEqual([oldSha]);
+    renameSync(`${blobFile}.away`, blobFile);
     git(['add', '-A', 'docs']);
     git(['commit', '-q', '-m', 'modernize']);
     return { oldSha, message: kept?.message ?? '' };
@@ -485,25 +499,14 @@ describe('modernize tree apply: merged, deleted and linked mirrors (T14631)', ()
 
   it('the kept-row warning names a doctor command that archives the blob, then prunes the row (T14651)', async () => {
     const { oldSha, message } = await deleteKeptMirror(false);
-    expect(message).toContain('cleo docs migrate');
+    expect(message).toContain("not in this device's blob store");
+    expect(message).not.toContain('cleo docs migrate');
     const opts = followPrinted(message);
     const slug = opts.archiveInto?.slug ?? '';
     expect(opts.archiveInto?.publishedPath).toBe('docs/adr/store-notes.md');
 
-    // Before adoption the printed command changes nothing and says why.
-    const early = await runDocsDoctor(projectRoot, { ...opts, backupReceiptPath: receiptFile() });
-    expect(early.ok).toBe(true);
-    if (!early.ok) return;
-    expect(early.report.repairs.find((r) => r.kind === 'publication-ledger-drift')).toMatchObject({
-      action: 'republish-or-prune',
-      applied: false,
-    });
-
-    // Follow the warning: adopt the doc (an update gives it conduit history),
-    // then run the printed command twice.
-    expect(
-      (await updateDocBySlug(projectRoot, { slug, content: `${merged}\nAdopted.\n` })).ok,
-    ).toBe(true);
+    // Follow the warning on a device holding the bytes: run the printed
+    // command twice.
     const archived = await runDocsDoctor(projectRoot, {
       ...opts,
       backupReceiptPath: receiptFile(),

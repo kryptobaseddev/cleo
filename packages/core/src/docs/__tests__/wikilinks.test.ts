@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import { eq, sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createAttachmentStore } from '../../store/attachment-store.js';
+import { mirrorConduitDocMeta } from '../../store/conduit-doc-history.js';
 import { docsWikilinks } from '../../store/schema/attachments.js';
 import { closeDb, getDb } from '../../store/sqlite.js';
 import { attachments } from '../../store/tasks-schema.js';
@@ -170,11 +171,19 @@ describe('T11826/T11825 — end-to-end (live DB + migration)', () => {
     return result.id;
   }
 
+  /**
+   * A seeded doc has its identity (T14288), whose metadata every writer
+   * mirrors; the raw registry updates below mirror it the same way.
+   */
+  async function mirror(...ids: string[]): Promise<void> {
+    for (const rowId of ids) await mirrorConduitDocMeta(tmpRoot, { rowId });
+  }
+
   it('creates docs_wikilinks via the live migration and derives bidirectional edges', async () => {
     const idOld = await seedDoc('adr-001', '# ADR 001\nold decision');
     const idNew = await seedDoc('adr-002', '# ADR 002\nnew decision');
-    await seedDoc('note-alpha', '# Note Alpha');
-    await seedDoc('note-beta', '# Note Beta');
+    const idAlpha = await seedDoc('note-alpha', '# Note Alpha');
+    const idBeta = await seedDoc('note-beta', '# Note Beta');
 
     const db = await getDb(tmpRoot);
     // Wire a supersession edge + topic co-membership + a related task.
@@ -198,6 +207,7 @@ describe('T11826/T11825 — end-to-end (live DB + migration)', () => {
       .set({ topics: JSON.stringify(['vault']) })
       .where(eq(attachments.slug, 'note-beta'))
       .run();
+    await mirror(idOld, idNew, idAlpha, idBeta);
 
     const result = await rebuildDocsWikilinks({ projectRoot: tmpRoot });
     expect(result.edgeCount).toBeGreaterThan(0);
@@ -322,6 +332,7 @@ describe('T11826/T11825 — end-to-end (live DB + migration)', () => {
       .set({ supersededBy: idNew })
       .where(eq(attachments.id, idOld))
       .run();
+    await mirror(idOld, idNew);
 
     const doc = await readDoc('adr-011', { projectRoot: tmpRoot });
     expect(doc.frontmatter.slug).toBe('adr-011');
