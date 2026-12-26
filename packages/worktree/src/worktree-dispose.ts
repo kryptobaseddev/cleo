@@ -603,28 +603,119 @@ function* commitProof(
 }
 
 /** At most this many checkouts are read at once by {@link readWorktreeProofReads}. */
-const MAX_PROOF_READ_CONCURRENCY = 8;
+const MAX_PROOF_READ_CONCURRENCY = 16;
+
+/**
+ * Decide whether a checkout's `git status` needs an eager `.pnpm-store` walk
+ * (T15113):
+ * - `'skip'` when `status` failed, lists no `.pnpm-store` untracked/ignored
+ *   entry, or hits a tracked change before `.pnpm-store`;
+ * - `'defer'` when an earlier unchecked untracked/ignored entry precedes
+ *   `.pnpm-store` (e.g. `.cleo/audit/.audit-secret`), so `unprovenContent` can
+ *   short-circuit on it without ever walking `.pnpm-store`;
+ * - `'walk'` when `.pnpm-store` is reached with no blocking earlier entries.
+ */
+function classifyPnpmWalkNeed(status: string | null): 'skip' | 'defer' | 'walk' {
+  const entries = parseStatus(status);
+  if (entries === null) return 'skip';
+  let sawUncheckedBefore = false;
+  for (const { code, rel } of entries) {
+    const untrackedOrIgnored = code === '??' || code === '!!';
+    if (!untrackedOrIgnored) return 'skip';
+    if (rel === '.pnpm-store' || rel.startsWith('.pnpm-store/')) {
+      return sawUncheckedBefore ? 'defer' : 'walk';
+    }
+    if (rel !== '.npmrc' && !rel.split('/').includes('node_modules')) {
+      sawUncheckedBefore = true;
+    }
+  }
+  return 'skip';
+}
+
+/**
+ * Pre-resolved repo-level commit-proof settings shared across all worktrees of
+ * one repository (T15113): `origin` presence and local default branch are
+ * repository-wide, so resolving them once avoids 2–3 redundant git spawns per
+ * worktree.
+ */
+interface SharedCommitProofContext {
+  readonly requirePushed: boolean;
+  readonly base: string | null;
+}
+
+/** Resolve shared repo-level commit-proof settings once for `projectRoot`. */
+async function resolveSharedCommitProofContext(
+  projectRoot: string,
+  defaultBranch: string | undefined,
+  opts: { requirePushed?: boolean },
+): Promise<SharedCommitProofContext | null> {
+  if ((await gitAsync(projectRoot, ['rev-parse', '--git-dir'])) === null) return null;
+  const hasOrigin = (await gitAsync(projectRoot, ['remote', 'get-url', 'origin'])) !== null;
+  const requirePushed = (opts.requirePushed ?? hasOrigin) && hasOrigin;
+  const base = requirePushed
+    ? null
+    : await runGitStepsAsync(projectRoot, localDefaultBranch(defaultBranch));
+  return { requirePushed, base };
+}
+
+/**
+ * Fast commit proof using pre-resolved repo settings (1 git spawn on the
+ * common path, falling back to full {@link commitProof} on unborn HEAD or
+ * unreadable checkout).
+ */
+async function fastCommitProofAsync(
+  path: string,
+  shared: SharedCommitProofContext,
+  defaultBranch: string | undefined,
+  opts: { requirePushed?: boolean },
+): Promise<string | null> {
+  const out = await gitAsync(path, [
+    'rev-list',
+    '--count',
+    'HEAD',
+    '--not',
+    '--remotes',
+    ...(shared.base ? [shared.base] : []),
+  ]);
+  if (out === null) {
+    return runGitStepsAsync(path, commitProof(defaultBranch, opts));
+  }
+  const count = Number.parseInt(out.trim(), 10);
+  if (Number.isNaN(count)) return GIT_CANNOT_COUNT;
+  if (count === 0) return null;
+  return shared.requirePushed
+    ? `${count} commit(s) not pushed to a remote (a local main does not count; run "cleo worktree publish")`
+    : `${count} commit(s) on no remote and not on the default branch`;
+}
 
 /**
  * Read the git answers of several checkouts' disposal proofs concurrently
  * (T15084), at most `concurrency` checkouts at a time: each one's status read,
- * its pnpm store walk (the same walk, over non-blocking reads) and its commit
- * proof ({@link unpreservedCommits}, the same proof, over non-blocking git calls). Pass each result as `proofReads` to that
+ * its pnpm store walk only when `status` reaches `.pnpm-store` (T15113) and
+ * its commit proof ({@link unpreservedCommits}, the same proof, over
+ * non-blocking git calls). Pass each result as `proofReads` to that
  * checkout's `disposeWorktree({ dryRun: true })`, which then judges it
  * exactly as it judges its own reads. Nothing is kept between calls: every
  * listing reads afresh, and only a dry run accepts the reads.
  *
  * @param paths - Checkout roots.
- * @param opts - The commit proof's options (as {@link unpreservedCommits}) and the parallelism bound.
+ * @param opts - The commit proof's options (as {@link unpreservedCommits}), optional shared `projectRoot`, and the parallelism bound.
  * @returns Each checkout's reads, keyed by its path.
  * @task T15084
+ * @task T15113
  */
 export async function readWorktreeProofReads(
   paths: readonly string[],
-  opts: { defaultBranch?: string; requirePushed?: boolean; concurrency?: number } = {},
+  opts: {
+    defaultBranch?: string;
+    requirePushed?: boolean;
+    concurrency?: number;
+    projectRoot?: string;
+  } = {},
 ): Promise<Map<string, WorktreeProofReads>> {
   const out = new Map<string, WorktreeProofReads>();
   const queue = [...new Set(paths)];
+  if (queue.length === 0) return out;
   const limit = Math.max(
     1,
     Math.min(opts.concurrency ?? MAX_PROOF_READ_CONCURRENCY, availableParallelism(), queue.length),
@@ -634,22 +725,36 @@ export async function readWorktreeProofReads(
     ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
     ...commitOpts,
   };
+  const sharedCommitPromise =
+    opts.projectRoot !== undefined
+      ? resolveSharedCommitProofContext(opts.projectRoot, opts.defaultBranch, commitOpts)
+      : Promise.resolve(null);
   const worker = async (): Promise<void> => {
     for (let path = queue.shift(); path !== undefined; path = queue.shift()) {
-      const [status, pnpmStore, commits] = await Promise.all([
-        gitAsync(path, STATUS_ARGS),
-        readPnpmStoreProvisioning(path),
-        runGitStepsAsync(path, commitProof(opts.defaultBranch, commitOpts)),
-      ]);
+      // Start `git status` immediately so all workers overlap with repo-level commit setup (T15113).
+      const statusPromise = gitAsync(path, STATUS_ARGS);
+      const sharedCommit = await sharedCommitPromise;
+      const commitsPromise =
+        sharedCommit !== null
+          ? fastCommitProofAsync(path, sharedCommit, opts.defaultBranch, commitOpts)
+          : runGitStepsAsync(path, commitProof(opts.defaultBranch, commitOpts));
+      const [status, commits] = await Promise.all([statusPromise, commitsPromise]);
+      const walkNeed = classifyPnpmWalkNeed(status);
+      const pnpmStore =
+        walkNeed === 'walk'
+          ? await readPnpmStoreProvisioning(path)
+          : walkNeed === 'skip'
+            ? false
+            : undefined;
       out.set(path, {
         status,
-        pnpmStore,
+        ...(pnpmStore !== undefined ? { pnpmStore } : {}),
         unpreservedCommits: commits,
         commitProof: commitProofOpts,
       });
     }
   };
-  await Promise.all(Array.from({ length: queue.length === 0 ? 0 : limit }, worker));
+  await Promise.all(Array.from({ length: limit }, worker));
   return out;
 }
 
@@ -880,7 +985,10 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
     ...extra,
   });
   if (!existsSync(worktreePath)) return { worktreePath, removed: true };
-  const repo = repositoryOf(worktreePath);
+  const repo =
+    opts.gitRoot !== undefined && opts.projectRoot !== undefined
+      ? undefined
+      : repositoryOf(worktreePath);
   const gitRoot = opts.gitRoot ?? repo?.gitRoot;
   const projectRoot = opts.projectRoot ?? repo?.mainCheckout;
   if (gitRoot === undefined || projectRoot === undefined) {
@@ -920,7 +1028,12 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
       exemptRegenerable: opts.exemptRegenerable,
       outputPaths: declared.globs,
       ...(opts.ingestedReportDigests ? { ingestedReports: opts.ingestedReportDigests } : {}),
-      ...(reads ? { status: reads.status, pnpmStore: reads.pnpmStore } : {}),
+      ...(reads
+        ? {
+            status: reads.status,
+            ...(reads.pnpmStore !== undefined ? { pnpmStore: reads.pnpmStore } : {}),
+          }
+        : {}),
     }) ??
     (reads &&
     reads.commitProof.defaultBranch === opts.defaultBranch &&

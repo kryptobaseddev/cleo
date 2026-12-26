@@ -763,8 +763,11 @@ export type WorktreeBinding = Pick<WorktreeInfo, 'path' | 'branch' | 'taskId'>;
 export interface WorktreeProofReads {
   /** `git status --porcelain -z -uall --ignored=matching` stdout, or `null` when git failed. */
   status: string | null;
-  /** Whether the checkout's `.pnpm-store` is a real pnpm store directory and nothing else (T14552). */
-  pnpmStore: boolean;
+  /**
+   * Whether the checkout's `.pnpm-store` is a real pnpm store directory and nothing else (T14552),
+   * or `undefined` when deferred to the lazy probe because an earlier status entry may short-circuit (T15113).
+   */
+  pnpmStore?: boolean;
   /** The commit proof's answer: why the commits are not preserved, or `null` when they are. */
   unpreservedCommits: string | null;
   /**
