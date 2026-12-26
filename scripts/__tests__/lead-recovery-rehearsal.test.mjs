@@ -280,6 +280,9 @@ function completeResults() {
       firstMs: 1,
       firstTokens: 10,
       firstBytes: 25,
+      commands: 3,
+      extraMs: 1,
+      extraTokens: 5,
       directiveInFirstLoad: true,
       ...(drift && { churn: { reads: 38, failures: [] } }),
     };
@@ -289,6 +292,9 @@ function completeResults() {
 it('cannot pass a cold start by retrieving an old note on a second read', () => {
   const rows = completeResults();
   expect(recoveryVerdict(rows).passed).toBe(true);
+  // The read for the open question belongs in the cost.
+  for (const cost of [{ commands: 2 }, { extraMs: 0 }, { extraTokens: 0 }])
+    expect(recoveryVerdict(rows.with(0, { ...rows[0], ...cost })).passed).toBe(false);
   rows[3].directiveInFirstLoad = false;
   expect(recoveryVerdict(rows)).toEqual({ passed: false, recovered: true });
   rows[3].checks.directive = false;

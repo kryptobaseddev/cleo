@@ -60,6 +60,8 @@ const controlSource = 'control:';
 const commandTimeoutMs = 360_000;
 // The harness process a sandbox environment runs its commands under. Symbols never reach a child.
 const HOST = Symbol('harness');
+/** An environment's list of the commands to count, when a recovery is being measured. */
+const METER = Symbol('meter');
 
 /** Only accept a dated, unlinked backup as rehearsal input. */
 export function backupPath(source) {
@@ -148,17 +150,27 @@ async function runChild(env, args, sessionId, { file = process.execPath, input, 
 
 /** Run one CLI command and return its envelope, whether it succeeded or was refused. */
 async function attempt(env, args, sessionId) {
+  const start = performance.now();
   const proc = await runChild(env, [cli, ...args], sessionId);
+  const cost = {
+    bytes: Buffer.byteLength(proc.stdout),
+    ms: Math.ceil(performance.now() - start),
+    // Count only reads we would show a returning agent. Never persist their text.
+    responseTokens: () => {
+      tokenizer ??= getEncoding('cl100k_base');
+      return tokenizer.encode(proc.stdout, [], []).length;
+    },
+  };
+  env[METER]?.push(cost);
   let reply;
   try {
     reply = JSON.parse(proc.stdout);
   } catch {}
-  return { ...proc, reply };
+  return { ...proc, ...cost, reply };
 }
 
 // Do not include command output in diagnostics. The backup may contain private data.
 async function invoke(env, args, sessionId) {
-  const start = performance.now();
   const { reply, ...proc } = await attempt(env, args, sessionId);
   const projected = args.includes('--field');
   if (proc.status !== 0 || !reply || (projected ? reply.success === false : !reply.success)) {
@@ -175,13 +187,19 @@ async function invoke(env, args, sessionId) {
   }
   return {
     data: projected ? reply : reply.data,
-    bytes: Buffer.byteLength(proc.stdout),
-    ms: Math.ceil(performance.now() - start),
-    // Count only reads we would show a returning agent. Never persist their text.
-    responseTokens: () => {
-      tokenizer ??= getEncoding('cl100k_base');
-      return tokenizer.encode(proc.stdout, [], []).length;
-    },
+    bytes: proc.bytes,
+    ms: proc.ms,
+    responseTokens: proc.responseTokens,
+  };
+}
+
+/** Add up commands: bytes, tokens and time. */
+export function totalCost(commands) {
+  const sum = (value) => commands.reduce((total, one) => total + value(one), 0);
+  return {
+    bytes: sum((one) => one.bytes),
+    ms: sum((one) => one.ms),
+    tokens: sum((one) => one.responseTokens()),
   };
 }
 
@@ -778,7 +796,10 @@ async function readQuestions(env, briefing, board) {
 }
 
 // No writer identity, known task IDs or answer key enter the recovery read.
-async function recover(env) {
+async function recover(reader) {
+  // Every command run with this environment is counted, whichever helper runs it.
+  const commands = [];
+  const env = { ...reader, [METER]: commands };
   const intro = await invoke(env, ['briefing']);
   if (intro.data.resume?.projectAnchors?.leadRead?.cli !== 'cleo session board --lead')
     throw Error('Missing lead-board discovery');
@@ -786,16 +807,12 @@ async function recover(env) {
   const board = first.data;
   // One bounded diagnostic page per changed root, even after multiple wrap-ups.
   const previous = [];
-  let extraBytes = 0;
-  let extraTokens = 0;
   // Over its byte cap the briefing keeps only ids and names the read that has the rest.
   let briefing = intro.data;
   const cap = briefing._capped;
   if (cap?.trimmed.some((path) => /^\/(openQuestions|resume\/projectAnchors|$)/.test(path))) {
     const full = await invoke(env, cap.fullView.split(' ').slice(1));
     briefing = full.data;
-    extraBytes += full.bytes;
-    extraTokens += full.responseTokens();
   }
   for (const root of board.roots) {
     if (
@@ -820,19 +837,24 @@ async function recover(env) {
     if (page.total !== root.total || page.items?.length !== count)
       throw Error('Source changed during recovery');
     previous.push(...page.items);
-    extraBytes += earlier.bytes;
-    extraTokens += earlier.responseTokens();
   }
+  const questions = await readQuestions(env, briefing, board);
+  const opening = totalCost(commands.slice(0, 2));
+  const extra = totalCost(commands.slice(2));
   return {
     board,
     anchors: briefing.resume.projectAnchors,
-    questions: await readQuestions(env, briefing, board),
+    questions,
     previous,
-    firstBytes: intro.bytes + first.bytes,
-    firstMs: intro.ms + first.ms,
-    firstTokens: intro.responseTokens() + first.responseTokens(),
-    extraBytes,
-    extraTokens,
+    cost: {
+      commands: commands.length,
+      firstBytes: opening.bytes,
+      firstMs: opening.ms,
+      firstTokens: opening.tokens,
+      extraBytes: extra.bytes,
+      extraMs: extra.ms,
+      extraTokens: extra.tokens,
+    },
   };
 }
 
@@ -1011,11 +1033,7 @@ async function recoveryLane(root, mode) {
       checks,
       unscannedSessions: first.board.unscannedSessions ?? 0,
       directiveInFirstLoad: scoreLeadRecovery(key, first.board, [], false).directive,
-      firstBytes: first.firstBytes,
-      firstMs: first.firstMs,
-      firstTokens: first.firstTokens,
-      extraBytes: first.extraBytes,
-      extraTokens: first.extraTokens,
+      ...first.cost,
     });
     const churn = await exerciseChurn(owned, base, project, id, key);
     services(project, id, currentHead, movedSibling);
@@ -1057,11 +1075,7 @@ async function recoveryLane(root, mode) {
       mode: mode + '-drift',
       checks: changed,
       unscannedSessions: later.board.unscannedSessions ?? 0,
-      firstBytes: later.firstBytes,
-      firstMs: later.firstMs,
-      firstTokens: later.firstTokens,
-      extraBytes: later.extraBytes,
-      extraTokens: later.extraTokens,
+      ...later.cost,
       resumeBytes: resumed.bytes,
       resumeTokens: resumed.responseTokens(),
       churn,
@@ -2084,7 +2098,11 @@ export function recoveryVerdict(results) {
         row.directiveInFirstLoad === true &&
         row.firstTokens > 0 &&
         row.firstBytes > 0 &&
-        row.firstMs > 0,
+        row.firstMs > 0 &&
+        // The open question always takes one more read.
+        row.commands > 2 &&
+        row.extraTokens > 0 &&
+        row.extraMs > 0,
     );
   return { passed, recovered };
 }
