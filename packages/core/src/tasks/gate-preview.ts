@@ -31,7 +31,12 @@
 
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import type { AcceptanceGateResult, Task, ValidateGateParams } from '@cleocode/contracts';
+import type {
+  AcceptanceGateResult,
+  Task,
+  ValidateGateParams,
+  ValidateGateRunResult,
+} from '@cleocode/contracts';
 import { readProjectInfoAtDirectorySync } from '../project-scope.js';
 import { createOperationExecutionContext } from '../store/background-ops.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -50,54 +55,9 @@ import {
 } from './gate-runner.js';
 
 /** Outcome of a typed-gate preview run. */
-export interface TaskGatePreview {
-  /** Task whose gates were run. */
-  taskId: string;
-  /** Number of typed gates found on the task's acceptance array. */
-  gateCount: number;
+export interface TaskGatePreview extends ValidateGateRunResult {
   /** One result per typed gate, in acceptance-array order. */
   results: AcceptanceGateResult[];
-  /**
-   * True when no gate returned `fail` or `error`.
-   *
-   * `warn` (a failed advisory gate) and `skipped` (a manual gate) do not
-   * withhold it — they carry their own meaning in `results`.
-   */
-  passed: boolean;
-  /**
-   * Always `false`, and present on purpose.
-   *
-   * The caller is reading gate outcomes outside the attestation path, and the
-   * response has to say so in its own data rather than relying on the reader
-   * knowing which verb they used. It is about VERIFICATION only: a pass is
-   * still cached for the attesting write — see {@link TaskGatePreview.cache}.
-   */
-  persisted: false;
-  /**
-   * Whether each result was cached for a later `--no-run` or attesting write
-   * (T13512), and why not when it was not. A cached pass is keyed on `head`,
-   * the dirty-tree fingerprint, the cwd and the gate's inputs, so a write after
-   * any of those changes misses it.
-   */
-  cache?: {
-    /** HEAD the passes were cached under, or null outside a git checkout. */
-    head: string | null;
-    /**
-     * One entry per result, in `results` order. A gate that runs in a declared
-     * evidence repository (`repo`, T14078) names it and the HEAD its pass is
-     * keyed under there.
-     */
-    entries: Array<{
-      index: number;
-      req?: string;
-      cached: boolean;
-      reason?: string;
-      repo?: string;
-      head?: string | null;
-    }>;
-  };
-  /** Present when the task carries no typed gates, explaining the empty result. */
-  note?: string;
 }
 
 /**
@@ -209,8 +169,13 @@ export async function previewTaskGates(
       } else {
         repoHeads.push(undefined);
       }
+      let captureError: string | undefined;
       const captured = allowCachedGates
-        ? await captureGateInputs(task, gate, execution).catch(() => undefined)
+        ? await captureGateInputs(task, gate, execution).catch((error: unknown) => {
+            execution.assertActive();
+            captureError = error instanceof Error ? error.message : String(error);
+            return undefined;
+          })
         : undefined;
       const cacheInputsHash = captured?.hash;
       notCachedWhy.push(
@@ -222,9 +187,7 @@ export async function previewTaskGates(
               : 'the project root is not a git checkout (passes are keyed by HEAD)'
             : !isCacheableGate(gate)
               ? `a ${gate.kind} gate is never cached`
-              : cacheInputsHash === undefined
-                ? "the gate's inputs could not be captured"
-                : undefined,
+              : captureError,
       );
       observed.push(
         ...(await runGates(
@@ -262,11 +225,17 @@ export async function previewTaskGates(
             (result.result === 'pass'
               ? undefined
               : `the gate's result is ${result.result}; only a pass is cached`);
+          const fix = why?.startsWith('Typed input escapes the captured project:')
+            ? 'Move the input inside the gate tree and use cleo req replace with a repo-relative path.'
+            : why?.startsWith('Typed input is not an unambiguous regular file:')
+              ? 'For a task directory, use cleo update --files to list individual files. For a script, use cleo req replace with a repo-relative regular file.'
+              : undefined;
           return {
             index: result.index,
             ...(result.req ? { req: result.req } : {}),
             cached: why === undefined,
-            ...(why ? { reason: why } : {}),
+            ...(why !== undefined ? { reason: why } : {}),
+            ...(fix && { fix }),
             ...(gates[i]?.repo !== undefined
               ? { repo: gates[i]?.repo, head: repoHeads[i] ?? null }
               : {}),
